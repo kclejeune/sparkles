@@ -6,10 +6,10 @@
   "name": "boat:bx_4xarzecx",
   "note": "Boat worker; timings are approximate and decide nothing (an Intel A/B on atlas is open under roadmap item 1365)"
  },
- "provenance": "Manual record of the item 1254 A/Bs. Run 1 (bench4.log.txt, first-edit.txt): base built from 9621fb27, tip built from an uncommitted working state of the lane at 15:47Z, before the lane's first commit 0a173fef, identified by its digest only. Run 2 (bench-f6afc3bb.log.txt): fresh builds of 9621fb27 and of the round-1 fix commit f6afc3bb, from clean checkouts, at 18:33Z on the same worker, which ran slower overall than during run 1.",
+ "provenance": "Manual record of the item 1254 A/Bs. Run 1 (bench4.log.txt, first-edit.txt): base built from 9621fb27, tip built from an uncommitted working state of the item's branch at 15:47Z, before the branch's first commit 0a173fef, identified by its digest only. Run 2 (bench-f6afc3bb.log.txt): fresh builds of 9621fb27 and of commit f6afc3bb, which holds the item's later fixes, from clean checkouts, at 18:33Z on the same worker, which ran slower overall than during run 1.",
  "base_commit": "9621fb27ac7cd7c0bdb87468f115f2e88ead2ce8",
  "candidate_commit": {
-  "run1": "uncommitted lane state before 0a173fef (binary identified by its digest only)",
+  "run1": "uncommitted state of the item's branch before 0a173fef (binary identified by its digest only)",
   "run2": "f6afc3bb2e137734f2106d0b57c3fc67b115270b"
  },
  "native_sha256": {

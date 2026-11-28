@@ -1712,9 +1712,9 @@
    "metadata_note": "Manual generated-corpus agreement and accounting record for items 1231 and 1247 on boat:bx_azx7qhs7."
   },
   {
-   "run_id": "sha256-6868af7e20358234e42eebaee45ee56db4a4b39d21e0a3b5805e6a9b5b5b83c9",
+   "run_id": "sha256-1f2cc23cb922413e69f76d5f5c35ae6aaf7c5a9cc93a2f446107b57bc4750e35",
    "path": "runs/2026-11-28-el-incr-norm-boat/record.json",
-   "sha256": "6868af7e20358234e42eebaee45ee56db4a4b39d21e0a3b5805e6a9b5b5b83c9",
+   "sha256": "1f2cc23cb922413e69f76d5f5c35ae6aaf7c5a9cc93a2f446107b57bc4750e35",
    "format": "legacy-assessment",
    "context": {
     "suite": "el-classification",
@@ -1723,14 +1723,14 @@
     "settings": null,
     "durability_classes": [],
     "legacy_metadata": {
-     "provenance": "Manual record of the item 1254 A/Bs. Run 1 (bench4.log.txt, first-edit.txt): base built from 9621fb27, tip built from an uncommitted working state of the lane at 15:47Z, before the lane's first commit 0a173fef, identified by its digest only. Run 2 (bench-f6afc3bb.log.txt): fresh builds of 9621fb27 and of the round-1 fix commit f6afc3bb, from clean checkouts, at 18:33Z on the same worker, which ran slower overall than during run 1.",
+     "provenance": "Manual record of the item 1254 A/Bs. Run 1 (bench4.log.txt, first-edit.txt): base built from 9621fb27, tip built from an uncommitted working state of the item's branch at 15:47Z, before the branch's first commit 0a173fef, identified by its digest only. Run 2 (bench-f6afc3bb.log.txt): fresh builds of 9621fb27 and of commit f6afc3bb, which holds the item's later fixes, from clean checkouts, at 18:33Z on the same worker, which ran slower overall than during run 1.",
      "host": {
       "name": "boat:bx_4xarzecx",
       "note": "Boat worker; timings are approximate and decide nothing (an Intel A/B on atlas is open under roadmap item 1365)"
      },
      "base_commit": "9621fb27ac7cd7c0bdb87468f115f2e88ead2ce8",
      "candidate_commit": {
-      "run1": "uncommitted lane state before 0a173fef (binary identified by its digest only)",
+      "run1": "uncommitted state of the item's branch before 0a173fef (binary identified by its digest only)",
       "run2": "f6afc3bb2e137734f2106d0b57c3fc67b115270b"
      },
      "native_compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13), mbx 1.29.1, release profile, example incremental_classify of sparkles-owl",

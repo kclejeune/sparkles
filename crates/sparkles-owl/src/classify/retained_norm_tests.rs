@@ -903,3 +903,262 @@ fn removing_the_last_occurrences_keeps_the_order() {
     assert_eq!(v, want);
     assert!(!retained_norm::remove_last(&mut v, &[99], &lim(1)).unwrap());
 }
+
+/// About 3,300 distinct inclusions over 100 classes, near the capacity of their table, and
+/// the edit that adds enough new inclusions between those classes to grow the table.
+fn dense() -> (String, impl Fn(usize) -> String) {
+    let mut body = String::from(BASE);
+    for i in 0..100 {
+        for j in (i + 1)..(i + 43).min(100) {
+            body.push_str(&format!("\nSubClassOf(:T{i} :T{j})"));
+        }
+    }
+    let pairs: Vec<(usize, usize)> = (0..100)
+        .flat_map(|i| ((i + 1)..(i + 43).min(100)).map(move |j| (j, i)))
+        .collect();
+    let more = move |k: usize| {
+        pairs[..k]
+            .iter()
+            .map(|(a, b)| format!("\nSubClassOf(:T{a} :T{b})"))
+            .collect::<String>()
+    };
+    (body, more)
+}
+
+/// The patch counts on the build's budget, before it allocates, what it holds beside the
+/// kept state: the normalized edit, the growth of the table of inclusions and the
+/// flattened axioms. The heap the patch allocates, on top of the kept state and the
+/// interner it starts from, stays under the budget's peak.
+#[test]
+fn a_patch_counts_what_it_allocates() {
+    let (body, more) = dense();
+    let base = kinds(&body);
+    let warm = kinds(&format!("{body}\nSubClassOf(:H :A)"));
+    let mut sat = Saturation::new();
+    let refs: Vec<&AxiomKind> = base.iter().collect();
+    sat.classify(&refs, None, &lim(1)).unwrap();
+    edit(&mut sat, &base, &warm, 1);
+    let (len, bytes) = sat.retained_norm.as_ref().unwrap().subs_table();
+    // a table of b buckets of 12-byte entries takes 13 b + 16 bytes and holds 7 b / 8
+    let buckets = (bytes - 16) / 13;
+    let k = buckets * 7 / 8 - len + 8;
+    assert!(k <= patch_bound(warm.len()), "{k} added axioms patch");
+    let now = kinds(&format!("{body}\nSubClassOf(:H :A){}", more(k)));
+    let added: Vec<&AxiomKind> = now[warm.len()..].iter().collect();
+    assert_eq!(added.len(), k);
+    let refs: Vec<&AxiomKind> = now.iter().collect();
+    let r = sat.retained_norm.take().unwrap();
+    let limits = lim(1);
+    let budget = numeric::Budget::new(&limits, r.bytes(), None);
+    budget.baseline(sat.interner.bytes()).unwrap();
+    sat.interner.ranges.begin(budget.clone());
+    let pre = r.bytes() + sat.interner.bytes();
+    let (out, sample) = numeric::tests::measure(|| {
+        sat.patch_norm(
+            r,
+            &refs,
+            Changes {
+                added: &added,
+                removed: &[],
+            },
+            &limits,
+        )
+    });
+    sat.interner.ranges.end();
+    let (r, ax, grown) = out.unwrap().expect("the edit patches");
+    assert!(r.subs_table().1 > bytes, "the table of inclusions grew");
+    assert!(sample.peak > 0);
+    assert!(
+        budget.peak() >= pre + sample.peak,
+        "the budget's peak {} covers the {pre} bytes held before and the {} the patch allocated",
+        budget.peak(),
+        sample.peak
+    );
+    drop((r, ax, grown));
+}
+
+/// A kept run whose tracked EL dependencies are dropped starts again next time, so it
+/// keeps no normalized axioms, also when it patched them.
+#[test]
+fn a_run_that_drops_its_el_dependencies_keeps_no_state() {
+    let base = "SubClassOf(:A :B)\n\
+        ClassAssertion(:A :a)\n\
+        SubClassOf(:N ObjectOneOf(:a))\n\
+        SubClassOf(:B ObjectSomeValuesFrom(:p ObjectOneOf(:c)))\n\
+        SubClassOf(:W ObjectOneOf(:w))\n\
+        SubClassOf(:W :WTag)\n\
+        SubClassOf(ObjectIntersectionOf(ObjectOneOf(:w) :WTag) :WHit)\n\
+        SubClassOf(:Q1 ObjectSomeValuesFrom(:s :W))\n\
+        SubClassOf(:Q2 ObjectSomeValuesFrom(:s :W))";
+    let mut sat = Saturation::new();
+    let held = kinds(base);
+    let refs: Vec<&AxiomKind> = held.iter().collect();
+    sat.classify(&refs, None, &lim(1)).unwrap();
+    let warm = kinds(&format!("{base}\nSubClassOf(:H :A)"));
+    edit(&mut sat, &held, &warm, 1);
+    assert!(
+        sat.retained_norm.is_some(),
+        "the warm-up edit keeps the state"
+    );
+    let now = kinds(&format!("{base}\nSubClassOf(:H :A)\nSubClassOf(:I :N)"));
+    let before = patches();
+    el_test_hooks::with_force_no_track(|| edit(&mut sat, &warm, &now, 1));
+    assert_eq!(patches(), before + 1, "the edit patched");
+    assert!(sat.entangled, "the run dropped its tracked EL dependencies");
+    assert!(sat.retained_norm.is_none(), "and keeps no state");
+}
+
+/// The fixture of the partial-answer tests: a kept state from a warm-up edit, then a
+/// patched edit that gives each of 600 kept contexts 101 more subsumers, so that most of
+/// the edit's memory grows inside its saturation.
+fn capped_edit(limits: &Limits) -> (Result<Classification, Error>, Vec<AxiomKind>) {
+    let mut body = String::from(BASE);
+    for i in 1..600 {
+        body.push_str(&format!(
+            "\nSubClassOf(:K{i} :K{})\nSubClassOf(:K{i} ObjectSomeValuesFrom(:r :K{}))",
+            i / 2,
+            i / 3
+        ));
+    }
+    for j in 0..100 {
+        body.push_str(&format!("\nSubClassOf(:V{j} :V{})", j + 1));
+    }
+    let base = kinds(&body);
+    let warm = kinds(&format!("{body}\nSubClassOf(:W :A)"));
+    let now = kinds(&format!("{body}\nSubClassOf(:W :A)\nSubClassOf(:K0 :V0)"));
+    let mut sat = Saturation::new();
+    let refs: Vec<&AxiomKind> = base.iter().collect();
+    sat.classify(&refs, None, &lim(1)).unwrap();
+    let w: Vec<&AxiomKind> = warm.iter().collect();
+    sat.classify(
+        &w,
+        Some(Changes {
+            added: &[w[w.len() - 1]],
+            removed: &[],
+        }),
+        &lim(1),
+    )
+    .unwrap();
+    assert!(sat.retained_norm.is_some());
+    let n: Vec<&AxiomKind> = now.iter().collect();
+    let out = sat.classify(
+        &n,
+        Some(Changes {
+            added: &[n[n.len() - 1]],
+            removed: &[],
+        }),
+        limits,
+    );
+    if out.as_ref().is_ok_and(|o| !o.complete) {
+        assert!(
+            sat.retained_norm.is_none(),
+            "a partial answer keeps no state"
+        );
+    }
+    (out, now)
+}
+
+/// Caps below the peak of a patched edit, with partial answers allowed, never give a
+/// partial answer where a fresh run under the same cap answers in full, and at least one
+/// of them stops a patched run inside its saturation, which then starts again.
+#[test]
+fn a_partial_memory_stop_inside_saturation_retries_fresh() {
+    let _retries = retained_norm::Scoped::set(&retained_norm::PARTIAL_RETRIES, 0);
+    let (top, now) = capped_edit(&lim(1));
+    let top = top.unwrap();
+    assert!(top.stats.incremental);
+    let refs: Vec<&AxiomKind> = now.iter().collect();
+    let peak = top.stats.peak_memory;
+    for i in 1..=120 {
+        let limits = Limits {
+            max_memory: Some(peak - peak * i / 240),
+            partial: true,
+            ..lim(1)
+        };
+        let (kept, _) = capped_edit(&limits);
+        let fresh = Saturation::new().classify(&refs, None, &limits);
+        if let (Ok(kept), Ok(fresh)) = (&kept, &fresh)
+            && fresh.complete
+        {
+            assert!(
+                kept.complete,
+                "cap {:?}: the patched run answers in full",
+                limits.max_memory
+            );
+            assert_eq!(kept.taxonomy, fresh.taxonomy);
+        }
+    }
+    assert!(
+        retained_norm::PARTIAL_RETRIES.with(|c| c.get()) > 0,
+        "a cap stopped a patched run inside its saturation"
+    );
+}
+
+/// A cancellation that lands inside a patched run's saturation, with partial answers
+/// allowed, gives a partial answer that keeps no state.
+#[test]
+fn a_partial_answer_after_a_cancellation_keeps_no_state() {
+    let count = |k: usize| {
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        let p = polls.clone();
+        let limits = Limits {
+            partial: true,
+            cancelled: Some(std::sync::Arc::new(move || {
+                p.fetch_add(1, Ordering::Relaxed) + 1 >= k
+            })),
+            ..lim(1)
+        };
+        let (out, _) = capped_edit(&limits);
+        (out, polls.load(Ordering::Relaxed))
+    };
+    let (full, polls) = count(usize::MAX);
+    assert!(full.unwrap().complete);
+    let mut incomplete = 0;
+    for k in (1..polls).step_by((polls / 200).max(1)) {
+        if let (Ok(out), _) = count(k)
+            && !out.complete
+        {
+            incomplete += 1;
+        }
+    }
+    assert!(
+        incomplete > 0,
+        "a cancellation of {polls} polls gave a partial answer"
+    );
+}
+
+/// The first edit of a run with tracked EL dependencies normalizes every axiom, and the
+/// assembly of the dependencies counts the normalized axioms the run keeps beside them.
+#[test]
+fn the_dependency_assembly_counts_the_kept_axioms() {
+    let _assembly = retained_norm::Scoped::set(&retained_norm::ASSEMBLY, (0, 0));
+    let base = "SubClassOf(:A :B)\n\
+        ClassAssertion(:A :a)\n\
+        SubClassOf(:W ObjectOneOf(:w))\n\
+        SubClassOf(:W :WTag)\n\
+        SubClassOf(ObjectIntersectionOf(ObjectOneOf(:w) :WTag) :WHit)\n\
+        SubClassOf(:Q1 ObjectSomeValuesFrom(:s :W))";
+    let mut sat = Saturation::new();
+    let held = kinds(base);
+    let refs: Vec<&AxiomKind> = held.iter().collect();
+    sat.classify(&refs, None, &lim(1)).unwrap();
+    let warm = kinds(&format!(
+        "{base}\nSubClassOf(:Q2 ObjectSomeValuesFrom(:s :W))"
+    ));
+    let w: Vec<&AxiomKind> = warm.iter().collect();
+    let out = sat
+        .classify(
+            &w,
+            Some(Changes {
+                added: &[w[w.len() - 1]],
+                removed: &[],
+            }),
+            &lim(1),
+        )
+        .unwrap();
+    assert!(out.stats.incremental);
+    let (peak, src) = retained_norm::ASSEMBLY.with(|c| c.get());
+    assert!(peak > 0, "the run assembled its tracked EL dependencies");
+    assert!(src > 0, "beside the normalized axioms it keeps");
+    assert!(sat.retained_norm.is_some());
+}

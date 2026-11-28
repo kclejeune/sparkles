@@ -239,8 +239,9 @@ admit a patched edit.
 The patch admits the normalization of the edit, a bound of what it allocates and the
 growth of the kept state on the build's budget before it allocates them. The growth stays
 counted until the run stores the state, since the build's floor counts the state at its
-size before the edit. Retention counts the classes that each axiom names with one stamp per
-class, whose size the estimate holds before the walk starts. The normalized axioms that a
+size before the edit. Retention and the patch count the classes that each axiom names with
+one stamp per class, whose size the estimate and the patch's bound hold before the walk
+starts. The normalized axioms that a
 run keeps count in the assembly of the tracked EL dependencies, which sheds them before the
 dependencies. The table of inclusion counts tracks the size of its live table, so removals
 that leave tombstones do not lower its bytes. A caller other than a `Classifier`, whose list
@@ -268,7 +269,12 @@ without the state gives the fresh run's answer with and without partial answers,
 `Stats::memory` counts the state. Further tests cover a repeat that appears after the state
 is kept, swapped datatype definitions under `el_only`, removals that leave tombstones, the
 admitted bound of a wide edit, a poll inside a wide axiom, and a parallel normalization
-whose kept state comes from more than one chunk. Two tests that calibrate memory caps
+whose kept state comes from more than one chunk. A counting allocator checks that the
+budget's peak covers the heap a patch allocates on top of the state and the interner it
+starts from, while a table of inclusions grows. Sweeps of memory caps and of
+cancellations with partial answers allowed check that a patched run's memory stop inside
+its saturation starts again as a fresh run and that a partial answer keeps no state, and
+another test checks that a run that drops its tracked EL dependencies keeps none. Two tests that calibrate memory caps
 on the peaks of EL Phase 2 run with the state turned off, since its bytes raise the later
 stages' peaks. So does the test of the Phase 3 join over a worlds table with tombstones,
 whose calibration run drops its tracked EL dependencies and so keeps no state.
@@ -286,9 +292,9 @@ against 31.8 ms, recovers that cost. A fresh classifier run beside the kept one 
 of the earlier time in every round with one thread and between 0.92 and 1.04 with four. Boat
 timings are approximate, and item 1365 checks that effect on `atlas`. The [benchmark report](../../benchmarks/el-classification/RESULTS.md#incremental-el-normalization-item-1254)
 records that run, whose tip binary came from a working state before the item's first
-commit. A second run on the same worker at the review fix commit `f6afc3bb`, during which
-the worker ran slower overall, measured the kept edit at 0.60 to 0.82 of the base's time
-with one thread and 0.65 to 0.71 with four, and a state of 1,075,505 bytes. Item 1365 also patches
+commit. A second run on the same worker at commit `f6afc3bb`, which holds the later fixes,
+measured the kept edit at 0.60 to 0.82 of the base's time with one thread and 0.65 to
+0.71 with four, and a state of 1,075,505 bytes, while the worker ran slower overall. Item 1365 also patches
 the index and takes edits of assertions, which item 590 now waits for.
 
 Item 1277 charges the modules' pass of [completeness for the whole

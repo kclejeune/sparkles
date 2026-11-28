@@ -2259,8 +2259,8 @@ Manual report from two A/Bs on Boat worker `bx_4xarzecx`, cataloged in the
 [incremental normalization record](runs/2026-11-28-el-incr-norm-boat/record.json). In the
 first run the base binary was built from commit `9621fb27`, and the tip binary from a
 working state of the item's branch before its first commit `0a173fef`, which the record
-identifies only by its digest. The second run built `9621fb27` and the review fix commit
-`f6afc3bb` from clean checkouts. Boat timings are approximate, and an `atlas` A/B is open
+identifies only by its digest. The second run built `9621fb27` and commit `f6afc3bb`, which
+holds the item's later fixes, from clean checkouts. Boat timings are approximate, and an `atlas` A/B is open
 under roadmap item 1365.
 
 The input is a synthetic EL ontology of 52,668 axioms and 20,000 classes. Each process made

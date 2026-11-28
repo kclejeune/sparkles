@@ -8306,13 +8306,7 @@ impl Saturation {
         // Both normalizations, and what the patch allocates, are admitted before it
         // runs. The state is in the build's floor at its size before the edit.
         let before = r.bytes();
-        let bound = r.apply_bound(
-            &gone.ax,
-            c.removed,
-            &new.ax,
-            c.added,
-            self.interner.classes.len(),
-        );
+        let bound = r.apply_bound(&gone.ax, &new.ax, self.interner.classes.len());
         let edit_held = match &budget {
             Some(b) => {
                 let bytes = new.ax.bytes().checked_add(bound).ok_or_else(overflow)?;
@@ -8335,13 +8329,14 @@ impl Saturation {
         drop(new);
         #[cfg(test)]
         retained_norm::GROWTH.with(|g| g.set((bound, r.bytes().saturating_sub(before))));
-        // the growth of the state stays reserved until the caller stores it
+        // the growth of the state, which the edit's reservation covered, stays reserved
+        // until the caller stores it
+        drop(edit_held);
+        drop(gone_held);
         let grown = budget
             .as_ref()
             .map(|b| b.reserve(r.bytes().saturating_sub(before)))
             .transpose()?;
-        drop(edit_held);
-        drop(gone_held);
         // the normalized axioms that the patch gives count as a normalization's do
         if let Some(b) = &budget {
             let live = self
@@ -13966,6 +13961,8 @@ impl Saturation {
         // again does not, so its memory stop goes back as the error that the kept run's
         // fresh retry takes instead of a partial answer (roadmap item 1254).
         if self.retained_norm.is_some() && matches!(halted, Some(Error::Memory { .. })) {
+            #[cfg(test)]
+            retained_norm::PARTIAL_RETRIES.with(|c| c.set(c.get() + 1));
             return Err(halted.take().expect("a memory stop"));
         }
         if !disj && halted.is_some() {
@@ -14670,6 +14667,8 @@ impl Saturation {
                 .saturating_add(new_world_dep_staging)
                 .saturating_add(new_world_dep_payload)
                 .saturating_add(world_map_grow);
+            #[cfg(test)]
+            retained_norm::ASSEMBLY.with(|c| c.set((assemble_peak, src_bytes)));
             // the kept normalized axioms are optional too, and go first (item 1254)
             if src_bytes > 0 {
                 let with_src = assemble_peak.saturating_add(src_bytes);

@@ -32,6 +32,13 @@ thread_local! {
     /// kept state grew.
     pub(super) static GROWTH: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
+    /// The memory stops of patched runs that went back to the fresh retry instead of a
+    /// partial answer.
+    pub(super) static PARTIAL_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The peak of the last assembly of tracked EL dependencies without the kept
+    /// normalized axioms, and their bytes, which the assembly counts beside it.
+    pub(super) static ASSEMBLY: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
 /// Sets one of the test flags above for the life of the guard and gives back the value
@@ -145,34 +152,6 @@ pub(super) fn each_class(
         return Err(e);
     }
     Ok(!missing)
-}
-
-/// The number of class occurrences in the signature of `k`, counting repeats, which
-/// bounds the scratch that [`class_ids`] takes for it.
-fn occurrences(k: &AxiomKind) -> usize {
-    let mut n = 0usize;
-    crate::model::Signature::visit_classes_and_individuals(k, &mut |_| n += 1, &mut |_| {});
-    n
-}
-
-/// The class ids that the signature of `k` names, each once, in `out`, whose capacity
-/// the caller has sized with [`occurrences`]. `Ok(false)` when the interner lacks one.
-fn class_ids(
-    k: &AxiomKind,
-    it: &Interner,
-    limits: &Limits,
-    out: &mut Vec<u32>,
-) -> Result<bool, Error> {
-    out.clear();
-    if !each_class(k, it, limits, &mut |id| out.push(id))? {
-        return Ok(false);
-    }
-    if out.len() > POLL_STEP {
-        poll(limits)?;
-    }
-    out.sort_unstable();
-    out.dedup();
-    Ok(true)
 }
 
 /// The bytes that growing a vector of `len` entries of `size` bytes with capacity `cap`
@@ -420,19 +399,13 @@ impl RetainedNorm {
     }
 
     /// An upper bound of the bytes that [`RetainedNorm::apply`] allocates for the edit
-    /// whose removed axioms `removed` normalize to `gone` and whose added axioms `added`
-    /// normalize to `new`, over an interner with `classes` classes: the growth of the
+    /// whose removed axioms normalize to `gone` and whose added axioms normalize to `new`,
+    /// over an interner with `classes` classes: the growth of the
     /// table of inclusions, of the lists of disjointness sets, declared classes and
-    /// mention counts, the copied sets, and the scratch of the removal and of the class
-    /// ids of the edit's axioms. The caller admits it before the patch allocates.
-    pub fn apply_bound(
-        &self,
-        gone: &Axioms,
-        removed: &[&AxiomKind],
-        new: &Axioms,
-        added: &[&AxiomKind],
-        classes: usize,
-    ) -> usize {
+    /// mention counts, the copied sets, and the scratch of the removal and of the stamps
+    /// that count the classes of the edit's axioms. The caller admits it before the patch
+    /// allocates.
+    pub fn apply_bound(&self, gone: &Axioms, new: &Axioms, classes: usize) -> usize {
         let subs = self.subs.grow_bound(new.subs.len()).unwrap_or(usize::MAX);
         let disjoint = vec_growth(
             self.disjoint.len(),
@@ -461,18 +434,13 @@ impl RetainedNorm {
         let removal = remove_scratch(gone.disjoint.len(), std::mem::size_of::<&Vec<Ex>>()).max(
             remove_scratch(gone.classes.len(), std::mem::size_of::<&Ex>()),
         );
-        let ids = removed
-            .iter()
-            .chain(added)
-            .map(|k| occurrences(k))
-            .max()
-            .unwrap_or(0)
-            .saturating_mul(4);
+        // the stamps that count each class of an edit's axiom once
+        let stamps = classes.saturating_mul(4);
         subs.saturating_add(disjoint)
             .saturating_add(declared)
             .saturating_add(mentions)
             .saturating_add(removal)
-            .saturating_add(ids)
+            .saturating_add(stamps)
     }
 
     /// Takes the normalization `gone` of the removed axioms `removed` out of the
@@ -512,25 +480,32 @@ impl RetainedNorm {
         for d in &gone.disjoint {
             self.disjoint_elems -= d.len();
         }
-        let widest = removed
-            .iter()
-            .chain(added)
-            .map(|k| occurrences(k))
-            .max()
-            .unwrap_or(0);
-        let mut ids = Vec::with_capacity(widest);
+        // the ordinal of the last edit axiom that named each class, so that an axiom
+        // counts a class once however often it names it
+        let mut stamps = vec![0u32; it.classes.len()];
+        let mut ordinal = 0u32;
         for &k in removed {
             if !super::logical(k) {
                 continue;
             }
-            if !class_ids(k, it, limits, &mut ids)? {
+            let Some(next) = ordinal.checked_add(1) else {
                 return Ok(false);
-            }
-            for &id in &ids {
-                match self.mentions.get_mut(id as usize) {
-                    Some(c) if *c > 0 => *c -= 1,
-                    _ => return Ok(false),
+            };
+            ordinal = next;
+            let mut held = true;
+            let named = each_class(k, it, limits, &mut |id| {
+                let id = id as usize;
+                if stamps[id] == ordinal {
+                    return;
                 }
+                stamps[id] = ordinal;
+                match self.mentions.get_mut(id) {
+                    Some(c) if *c > 0 => *c -= 1,
+                    _ => held = false,
+                }
+            })?;
+            if !named || !held {
+                return Ok(false);
             }
         }
         for (i, &pair) in new.subs.iter().enumerate() {
@@ -562,14 +537,24 @@ impl RetainedNorm {
             if !super::logical(k) {
                 continue;
             }
-            if !class_ids(k, it, limits, &mut ids)? {
+            let Some(next) = ordinal.checked_add(1) else {
                 return Ok(false);
-            }
-            for &id in &ids {
-                match self.mentions.get_mut(id as usize) {
-                    Some(c) => *c += 1,
-                    None => return Ok(false),
+            };
+            ordinal = next;
+            let mut held = true;
+            let named = each_class(k, it, limits, &mut |id| {
+                let id = id as usize;
+                if stamps[id] == ordinal {
+                    return;
                 }
+                stamps[id] = ordinal;
+                match self.mentions.get_mut(id) {
+                    Some(c) => *c += 1,
+                    None => held = false,
+                }
+            })?;
+            if !named || !held {
+                return Ok(false);
             }
         }
         Ok(true)
