@@ -1685,6 +1685,20 @@ impl Defs {
         )
     }
 
+    /// [`Defs::map_bytes`], calling `tick` once for each definition and each node of its
+    /// range.
+    pub fn map_bytes_poll<E>(&self, tick: &mut impl FnMut() -> Result<(), E>) -> Result<usize, E> {
+        let mut total = map_backing_bytes(&self.map);
+        for (d, r) in &self.map {
+            tick()?;
+            total = total
+                .saturating_add(d.as_str().len())
+                .saturating_add(data_range_bytes_poll(r, tick)?)
+                .saturating_add(16);
+        }
+        Ok(total)
+    }
+
     /// The bytes of the memoized conversions table.
     pub fn memo_bytes(&self) -> usize {
         map_backing_bytes(&self.memo)
@@ -1731,6 +1745,53 @@ pub fn data_range_bytes(r: &DataRange) -> usize {
                     .sum::<usize>()
         }
     }
+}
+
+/// [`data_range_bytes`], calling `tick` once for each node, literal and facet.
+pub fn data_range_bytes_poll<E>(
+    r: &DataRange,
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<usize, E> {
+    tick()?;
+    let base = std::mem::size_of::<DataRange>();
+    Ok(match r {
+        DataRange::Datatype(d) => base + d.as_str().len(),
+        DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
+            let mut total = base;
+            for x in rs {
+                total = total.saturating_add(data_range_bytes_poll(x, tick)?);
+            }
+            total
+        }
+        DataRange::ComplementOf(x) => base.saturating_add(data_range_bytes_poll(x, tick)?),
+        DataRange::OneOf(ls) => {
+            let mut total = base;
+            for l in ls {
+                tick()?;
+                total = total.saturating_add(
+                    std::mem::size_of::<Literal>()
+                        + l.value().len()
+                        + l.datatype().len()
+                        + l.language().map_or(0, str::len),
+                );
+            }
+            total
+        }
+        DataRange::DatatypeRestriction(d, fs) => {
+            let mut total = base + d.as_str().len();
+            for f in fs {
+                tick()?;
+                total = total.saturating_add(
+                    std::mem::size_of_val(f)
+                        + f.facet.as_str().len()
+                        + f.value.value().len()
+                        + f.value.datatype().len()
+                        + f.value.language().map_or(0, str::len),
+                );
+            }
+            total
+        }
+    })
 }
 
 /// Why [`Ranges::of_stopping`] gave no range.

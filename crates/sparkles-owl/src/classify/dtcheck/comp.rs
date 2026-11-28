@@ -131,6 +131,12 @@ impl Comps {
         Ok(Comps { comp, checker })
     }
 
+    /// Puts every component on the checker, as a Tier D run that takes its data
+    /// restrictions as atoms of its clauses does (roadmap item 768).
+    pub fn set_all_checker(&mut self) {
+        self.checker.iter_mut().for_each(|c| *c = true);
+    }
+
     /// The component of a data property, when the axioms name it.
     pub fn component(&self, d: &DataProperty) -> Option<u32> {
         self.comp.get(d).copied()
@@ -169,6 +175,18 @@ impl Comps {
         super::range::map_backing_bytes(&self.comp)
             .saturating_add(self.comp.keys().map(|d| d.as_str().len()).sum::<usize>())
             .saturating_add(self.checker.capacity())
+    }
+
+    /// [`Comps::bytes`], calling `tick` once for each key.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut() -> Result<(), E>) -> Result<usize, E> {
+        let mut names = 0usize;
+        for d in self.comp.keys() {
+            tick()?;
+            names = names.saturating_add(d.as_str().len());
+        }
+        Ok(super::range::map_backing_bytes(&self.comp)
+            .saturating_add(names)
+            .saturating_add(self.checker.capacity()))
     }
 }
 
@@ -394,7 +412,7 @@ impl Walk<'_> {
             return false;
         }
         if self.scratch.is_none() {
-            let init_est = 4096;
+            let init_est = Ranges::default_bytes();
             if !self.admit_bytes(init_est) {
                 return false;
             }

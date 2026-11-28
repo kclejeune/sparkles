@@ -106,6 +106,51 @@ enum Run {
 /// How many search nodes pass between two reads of the stop flag.
 const POLL: u64 = 1024;
 
+/// How many index comparisons pass between two reads of the stop flag while the solver
+/// relates its counts to its constraints before the search.
+const SCAN_POLL: usize = 1 << 16;
+
+/// The stop flag over the membership tests that precede the search, read once each
+/// [`SCAN_POLL`] index comparisons.
+struct Scan<'a> {
+    stop: &'a dyn Fn() -> bool,
+    work: usize,
+}
+
+impl Scan<'_> {
+    /// Counts `n` comparisons, at least one, and whether the flag is set once they pass
+    /// the interval.
+    fn step(&mut self, n: usize) -> bool {
+        self.work = self.work.saturating_add(n.max(1));
+        if self.work < SCAN_POLL {
+            return false;
+        }
+        self.work = 0;
+        (self.stop)()
+    }
+
+    /// Whether `v` is among `vars`, or `None` once the flag is set.
+    fn has(&mut self, vars: &[usize], v: usize) -> Option<bool> {
+        if self.step(vars.len()) {
+            return None;
+        }
+        Some(vars.contains(&v))
+    }
+
+    /// Whether every count of `a` is among those of `b`, or `None` once the flag is set.
+    fn within(&mut self, a: &Lin, b: &Lin) -> Option<bool> {
+        if self.step(1) {
+            return None;
+        }
+        for &v in &a.vars {
+            if !self.has(&b.vars, v)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+}
+
 /// Scoped temporary-memory reservation over a signed admission callback (`+n` reserves,
 /// `-n` releases). Releases all bytes it reserved when dropped.
 pub(super) struct MemScope<'a> {
@@ -152,8 +197,15 @@ fn solve(
 ) -> Run {
     const INF: u128 = u128::MAX;
     let mut scope = MemScope::new(mem);
+    // the buffers of the counts that live together: the bounds `ub` and the values
+    // `val`, the live counts `vars`, and the flags `live`, `in_min`, `free` and
+    // `assigned`
     let prep_bytes = nvars
-        .saturating_mul(std::mem::size_of::<u128>() * 2 + 4)
+        .saturating_mul(
+            std::mem::size_of::<u128>() * 2
+                + std::mem::size_of::<usize>()
+                + std::mem::size_of::<bool>() * 4,
+        )
         .saturating_add(64);
     if !scope.take(prep_bytes) {
         return Run::Stopped;
@@ -207,30 +259,43 @@ fn solve(
             break;
         }
     }
-    let vars: Vec<usize> = (0..nvars).filter(|&v| live[v]).collect();
+    let mut vars: Vec<usize> = Vec::with_capacity(live.iter().filter(|&&l| l).count());
+    vars.extend((0..nvars).filter(|&v| live[v]));
+    // the membership tests below read the stop flag at intervals of their comparisons,
+    // since the search's polling starts only after them
+    let mut scan = Scan { stop, work: 0 };
     for &v in &vars {
-        let most = cons
-            .iter()
-            .filter(|c| c.at_least && c.vars.contains(&v))
-            .map(|c| c.n)
-            .max()
-            .unwrap_or(0);
+        let mut most = 0;
+        for c in cons.iter().filter(|c| c.at_least) {
+            match scan.has(&c.vars, v) {
+                None => return Run::Stopped,
+                Some(true) => most = most.max(c.n),
+                Some(false) => {}
+            }
+        }
         ub[v] = ub[v].min(most);
     }
-    // each minimum whose counts are all among those of a maximum
-    let mins = cons.iter().filter(|c| c.at_least).count();
-    let maxs = cons.len().saturating_sub(mins);
-    let pairs_est = mins
-        .saturating_mul(maxs)
-        .saturating_mul(std::mem::size_of::<(usize, usize)>());
-    if !scope.take(pairs_est) {
+    // each minimum whose counts are all among those of a maximum, counted first so that
+    // the list is admitted and made at its size
+    let mut n_pairs = 0usize;
+    for ca in cons.iter().filter(|c| c.at_least) {
+        for cb in cons.iter().filter(|c| !c.at_least) {
+            let Some(w) = scan.within(ca, cb) else {
+                return Run::Stopped;
+            };
+            n_pairs += usize::from(w);
+        }
+    }
+    if !scope.take(n_pairs.saturating_mul(std::mem::size_of::<(usize, usize)>())) {
         return Run::Stopped;
     }
-    let mut pairs = Vec::new();
+    let mut pairs = Vec::with_capacity(n_pairs);
     for (a, ca) in cons.iter().enumerate().filter(|(_, c)| c.at_least) {
         for (b, cb) in cons.iter().enumerate().filter(|(_, c)| !c.at_least) {
-            if ca.vars.iter().all(|v| cb.vars.contains(v)) {
-                pairs.push((a, b));
+            match scan.within(ca, cb) {
+                None => return Run::Stopped,
+                Some(true) => pairs.push((a, b)),
+                Some(false) => {}
             }
         }
     }
@@ -749,6 +814,121 @@ mod tests {
                 Run::Bound | Run::Stopped => panic!("bound on a small system"),
             };
             prop_assert_eq!(got, want);
+        }
+    }
+
+    /// The solver admits every buffer it makes before it makes it: a minimum and a
+    /// maximum over the same 64 counts, and three of each over nested sets, whose pairs
+    /// fill the pair list.
+    #[test]
+    fn the_solver_admits_its_scratch_before_it_makes_it() {
+        use crate::classify::numeric::tests::{admit_add, admit_begin, admit_end, measure};
+        let all: Vec<usize> = (0..64).collect();
+        let cases = [
+            vec![
+                Lin {
+                    vars: all.clone(),
+                    at_least: true,
+                    n: 1,
+                },
+                Lin {
+                    vars: all.clone(),
+                    at_least: false,
+                    n: 5,
+                },
+            ],
+            (0..6)
+                .map(|i| Lin {
+                    vars: (0..64 - i).collect(),
+                    at_least: i % 2 == 0,
+                    n: 3,
+                })
+                .collect(),
+        ];
+        for cons in cases {
+            let mem = |d: isize| {
+                admit_add(d);
+                true
+            };
+            admit_begin();
+            let (run, _) = measure(|| solve(64, cons, 1_000_000, &|| false, &mem));
+            let (admitted, over) = admit_end();
+            assert!(matches!(run, Run::Sat), "a satisfiable system");
+            assert!(admitted > 0);
+            assert_eq!(over, 0, "{over} live bytes past the {admitted} admitted");
+        }
+    }
+
+    /// The solver reads the stop flag while it counts its pairs and while it fills them,
+    /// before the search polls. Four minimums and 64 maximums over the same 64 counts
+    /// leave the bounding of the counts under one interval of the flag, about 16,000
+    /// comparisons, and give each pair pass about a million. A budget of one node keeps
+    /// the search from reading the flag, and the pair list's admission tells the count
+    /// from the fill, so the polls before it are the count's and those after it the
+    /// fill's. The two passes test the same pairs and poll about as often.
+    #[test]
+    fn the_solver_polls_while_it_pairs_its_constraints() {
+        use std::cell::Cell;
+        const N: usize = 64;
+        let mut cons: Vec<Lin> = (0..4)
+            .map(|_| Lin {
+                vars: (0..N).collect(),
+                at_least: true,
+                n: 2,
+            })
+            .collect();
+        cons.extend((0..64).map(|_| Lin {
+            vars: (0..N).collect(),
+            at_least: false,
+            n: 1_000_000,
+        }));
+        // the number of reservations made at each poll of a run that never stops
+        let takes = Cell::new(0usize);
+        let at_poll = std::cell::RefCell::new(Vec::new());
+        let never = || {
+            at_poll.borrow_mut().push(takes.get());
+            false
+        };
+        let mem = |d: isize| {
+            if d > 0 {
+                takes.set(takes.get() + 1);
+            }
+            true
+        };
+        let run = solve(N, cons.clone(), 1, &never, &mem);
+        assert!(matches!(run, Run::Bound), "one node bounds the search");
+        let at_poll = at_poll.into_inner();
+        // before the pair list's reservation the scratch is the only one, after it two
+        let before = at_poll.iter().filter(|&&t| t == 1).count();
+        let fill = at_poll.iter().filter(|&&t| t == 2).count();
+        assert_eq!(before + fill, at_poll.len());
+        assert!(
+            before >= 2 && fill >= 2 && before.abs_diff(fill) <= 1,
+            "polls {before} in the count and {fill} in the fill"
+        );
+        // the first and last polls of the count and of the fill
+        for at in [1, before, before + 1, at_poll.len()] {
+            let calls = Cell::new(0usize);
+            let stop = || {
+                calls.set(calls.get() + 1);
+                calls.get() >= at
+            };
+            let held = Cell::new(0isize);
+            let mem = |d: isize| {
+                held.set(held.get() + d);
+                true
+            };
+            let run = solve(N, cons.clone(), 1, &stop, &mem);
+            assert!(
+                matches!(run, Run::Stopped),
+                "a stop at poll {at} propagates"
+            );
+            assert_eq!(
+                calls.get(),
+                at,
+                "the solver returns at the poll that stops it"
+            );
+            assert_eq!(held.get(), 0, "the reservations are released");
         }
     }
 }

@@ -69,7 +69,7 @@ pub fn refuses(
     roles: Roles<'_>,
     stop: &dyn Fn() -> bool,
 ) -> Result<bool, Halt> {
-    Ok(refusing(candidates, it, roles, stop, true)?.is_some())
+    Ok(refusing(candidates, it, roles, false, stop, true)?.is_some())
 }
 
 /// The same coverage check for an unrooted run newly eligible through diagonals.
@@ -79,14 +79,35 @@ pub(super) fn unrooted_refuses(
     ax: &Axioms,
     stop: &dyn Fn() -> bool,
 ) -> Result<bool, Halt> {
-    Ok(refusing(candidates, it, Roles::El(ax), stop, false)?.is_some())
+    Ok(refusing(candidates, it, Roles::El(ax), false, stop, false)?.is_some())
 }
 
-/// The candidate that [`refuses`] refuses for, the first one.
+/// Whether an unrooted Tier D run without counting that takes the run's data restrictions
+/// through the datatype checker would leave out an axiom outside OWL 2 EL that the Horn
+/// rules take, so that the run keeps the Horn rules (roadmap item 768).
+///
+/// The check is a cheap filter in front of the data attempt, which itself declines when its
+/// normalization leaves any candidate out. Its Tier D half reports an axiom as left out for
+/// any construct that the unrooted normalization without counting may refuse, a data key
+/// among them, and its Horn half reads a data restriction as one that the Horn rules take.
+/// Both answers err towards refusing, which keeps the run on the Horn rules as a run
+/// without the data attempt is.
+pub fn refuses_unrooted(
+    candidates: &[&AxiomKind],
+    it: &Interner,
+    ax: &Axioms,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, Halt> {
+    Ok(refusing(candidates, it, Roles::El(ax), true, stop, false)?.is_some())
+}
+
+/// The candidate that [`refuses`] refuses for, the first one. `unrooted` reads the
+/// candidates as [`refuses_unrooted`] does.
 fn refusing(
     candidates: &[&AxiomKind],
     it: &Interner,
     roles: Roles<'_>,
+    unrooted: bool,
     stop: &dyn Fn() -> bool,
     require_individual: bool,
 ) -> Result<Option<usize>, Halt> {
@@ -95,6 +116,7 @@ fn refusing(
         Roles::Original(red, original) => (Some((red, original)), original, None),
     };
     let mut s = Scan::new(role_axioms, el, it, stop);
+    s.data = unrooted;
     for (i, k) in candidates.iter().enumerate() {
         if !s.tick() {
             return Err(Halt::Stopped);
@@ -106,6 +128,9 @@ fn refusing(
             };
         if s.halted {
             return Err(Halt::Stopped);
+        }
+        if takes && unrooted {
+            return Ok(Some(i));
         }
         if takes {
             // the run is rooted, as the normalization reads it, only with an individual
@@ -187,6 +212,18 @@ enum Fill<'c> {
 
 fn fill(g: Option<&ClassExpression>) -> Fill<'_> {
     g.map_or(Fill::Top, Fill::Expr)
+}
+
+fn is_data(c: &ClassExpression) -> bool {
+    matches!(
+        c,
+        C::DataSomeValuesFrom(..)
+            | C::DataAllValuesFrom(..)
+            | C::DataHasValue(..)
+            | C::DataMinCardinality(..)
+            | C::DataMaxCardinality(..)
+            | C::DataExactCardinality(..)
+    )
 }
 
 fn class_of(c: &ClassExpression) -> Option<V> {
@@ -308,6 +345,10 @@ struct Scan<'a> {
     /// the roles on the path of the search for a chain, which it does not enter again
     path: [(Key<'a>, bool); ROLE_DEPTH],
     path_len: usize,
+    /// whether the check reads the candidates of an unrooted data attempt: the Tier D
+    /// walk takes a data restriction as the datatype checker does and reports an axiom as
+    /// left out for any reason, and the Horn walk reads a data restriction as taken
+    data: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -326,6 +367,7 @@ impl<'a> Scan<'a> {
             halted: false,
             path: [(Key::Fresh(u32::MAX), false); ROLE_DEPTH],
             path_len: 0,
+            data: false,
         }
     }
 
@@ -514,8 +556,16 @@ impl<'a> Scan<'a> {
                 self.td(c, 0, Pol::POS, &mut f);
             }
             K::ClassAssertion(c, _) => self.td(c, 0, Pol::POS, &mut f),
+            // `∃d.⊤ ⊑ c`, whose restriction the checker takes
+            K::DataPropertyDomain(_, c) if self.data => self.td(c, 0, Pol::POS, &mut f),
+            // the data attempt leaves keys out
+            K::HasKey(..) if self.data => f.other = true,
             // the other axioms hold no construct that needs counting
             _ => return false,
+        }
+        if self.data {
+            // any reason the unrooted normalization may leave the axiom out
+            return (f.counting || f.other) && !self.halted;
         }
         f.counting && !f.other && !self.halted
     }
@@ -586,6 +636,8 @@ impl<'a> Scan<'a> {
         }
         let d = depth + 1;
         match c {
+            // the unrooted normalization refuses individuals
+            C::ObjectOneOf(_) | C::ObjectHasValue(..) if self.data => f.other = true,
             C::Class(_) | C::ObjectOneOf(_) | C::ObjectMinCardinality(0, ..) => {}
             C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
                 for c in cs {
@@ -636,7 +688,20 @@ impl<'a> Scan<'a> {
                 }
             }
             C::ObjectHasValue(p, _) | C::ObjectHasSelf(p) => self.td_role(p, f),
-            // data restrictions
+            // The unrooted normalization of a data attempt refuses an exact cardinality in a
+            // negative position. It also refuses a universal or a maximum in a negative
+            // position and a restriction over several properties, which this scan takes as
+            // checker atoms, so such an axiom costs an attempt that declines and never an
+            // answer (roadmap item 1387).
+            C::DataExactCardinality(..) if self.data && pol.neg => f.other = true,
+            C::DataSomeValuesFrom(..)
+            | C::DataAllValuesFrom(..)
+            | C::DataHasValue(..)
+            | C::DataMinCardinality(..)
+            | C::DataMaxCardinality(..)
+            | C::DataExactCardinality(..)
+                if self.data => {}
+            // other unsupported restrictions
             _ => f.other = true,
         }
     }
@@ -778,6 +843,16 @@ impl<'a> Scan<'a> {
                 }
                 Some(())
             }
+            // `∃d.⊤ ⊑ c`
+            K::DataPropertyDomain(_, c) if self.data => {
+                let mut s = Sub::default();
+                self.h_step(&mut s)?;
+                s.left(V::Other);
+                self.h_right(Head::Expr(c), &mut s)?;
+                s.finish()
+            }
+            // the Horn rules take a key, as far as a data attempt reads it
+            K::HasKey(..) if self.data => Some(()),
             _ => None,
         }
     }
@@ -1198,6 +1273,8 @@ impl<'a> Scan<'a> {
                 self.h_role(p)?;
                 V::Other
             }
+            // a data attempt reads a data restriction as one the Horn rules take
+            c if self.data && is_data(c) => V::Other,
             _ => return None,
         })
     }
@@ -1260,6 +1337,7 @@ impl<'a> Scan<'a> {
                 self.h_role(p)?;
                 V::Other
             }
+            c if self.data && is_data(c) => V::Other,
             _ => return None,
         })
     }
@@ -1654,6 +1732,71 @@ mod tests {
             C::ObjectHasSelf(prop("t")),
             min(2, "r", None)
         )]));
+    }
+
+    fn unrooted(axioms: &[AxiomKind]) -> Option<usize> {
+        let it = Interner::default();
+        let refs: Vec<&AxiomKind> = axioms.iter().collect();
+        let ax = Axioms::default();
+        let at = refusing(&refs, &it, Roles::El(&ax), true, &|| false).unwrap();
+        assert_eq!(
+            refuses_unrooted(&refs, &it, &ax, &|| false).unwrap(),
+            at.is_some()
+        );
+        at
+    }
+
+    fn dprop() -> DataProperty {
+        DataProperty::new("http://example.org/d")
+    }
+
+    fn has_one() -> ClassExpression {
+        C::DataHasValue(dprop(), Literal::typed("1", vocab::XSD_INTEGER))
+    }
+
+    /// A data restriction nested in a counting axiom is not a reason of its own for the
+    /// data attempt: `DataHasValue(d, 1) ⊑ ≤1 r` needs counting, the Horn rules take it, and
+    /// the data attempt keeps the Horn rules, while an unrelated union does not refuse.
+    #[test]
+    fn a_nested_data_restriction_refuses_the_unrooted_data_attempt() {
+        let union = sub(class("A"), or([class("B"), class("C")]));
+        let counting = sub(has_one(), max(1, "r", None));
+        assert_eq!(unrooted(&[union.clone(), counting.clone()]), Some(1));
+        assert_eq!(unrooted(&[counting.clone(), union.clone()]), Some(0));
+        assert_eq!(unrooted(std::slice::from_ref(&union)), None);
+        // the rooted check reads the data restriction as a reason of its own, as before
+        assert!(!check(&[counting]));
+        // a data restriction beside a union, and a data domain with a union, do not refuse
+        let data_union = sub(class("A"), or([class("B"), has_one()]));
+        let domain = K::DataPropertyDomain(dprop(), or([class("B"), class("C")]));
+        assert_eq!(unrooted(&[data_union, domain, union]), None);
+    }
+
+    /// Whatever the unrooted data normalization may leave out and the Horn rules take
+    /// refuses: a key, an exact data cardinality in a negative position, a nominal.
+    #[test]
+    fn the_unrooted_data_check_refuses_on_any_horn_loss() {
+        let key = K::HasKey(
+            class("A"),
+            std::collections::BTreeSet::new(),
+            [dprop()].into_iter().collect(),
+        );
+        assert_eq!(unrooted(&[key]), Some(0));
+        let exact = sub(C::DataExactCardinality(1, dprop(), None), class("A"));
+        assert_eq!(unrooted(&[exact]), Some(0));
+        let a = Individual::named("http://example.org/a");
+        let nominal = sub(
+            class("A"),
+            C::ObjectSomeValuesFrom(
+                prop("r"),
+                Box::new(C::ObjectOneOf([a].into_iter().collect())),
+            ),
+        );
+        let union = sub(class("A"), or([class("B"), class("C")]));
+        assert_eq!(unrooted(&[union, nominal]), Some(1));
+        // an exact data cardinality in a positive position is one checker atom
+        let positive = sub(class("A"), C::DataExactCardinality(2, dprop(), None));
+        assert_eq!(unrooted(&[positive]), None);
     }
 
     #[test]
@@ -2052,7 +2195,7 @@ mod tests {
         for (name, input) in &inputs {
             let (it, ax, outside) = built(input);
             let refs: Vec<&AxiomKind> = outside.iter().collect();
-            let Some(i) = refusing(&refs, &it, Roles::El(&ax), &|| false, true).unwrap() else {
+            let Some(i) = refusing(&refs, &it, Roles::El(&ax), false, &|| false, true).unwrap() else {
                 // an axiom that only counting keeps from the rooted rules and that the Horn
                 // rules take, which the check misses
                 if let (Some(without), Some(with)) = (tier_d(input, false), tier_d(input, true)) {

@@ -141,6 +141,18 @@ impl DtRun {
         self.comps.bytes().saturating_add(self.defs.map_bytes())
     }
 
+    /// [`DtRun::static_bytes`], calling `tick` once for each component key, each
+    /// definition and each node of a definition's range.
+    pub fn static_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<usize, E> {
+        Ok(self
+            .comps
+            .bytes_poll(tick)?
+            .saturating_add(self.defs.map_bytes_poll(tick)?))
+    }
+
     /// O(1) bytes of the mutable conversion memo table.
     pub fn memo_bytes(&self) -> usize {
         self.defs.memo_bytes()
@@ -188,7 +200,7 @@ impl DtRun {
                 true
             }
         };
-        if table.ranges.is_none() && !admit(4096) {
+        if table.ranges.is_none() && !admit(Ranges::default_bytes()) {
             *stopped = Some(Halted::Memory(mem_used.get().max(1)));
             return Err(STOPPED);
         }

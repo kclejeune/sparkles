@@ -25,10 +25,34 @@ fn axioms(body: &str) -> Vec<Axiom> {
     doc.axioms
 }
 
+thread_local! {
+    /// set by the tests of the Horn tier's checker index, whose ontologies a data attempt
+    /// of Tier D now takes (roadmap item 768)
+    static NO_TIERD_DATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn limits(threads: usize) -> Limits {
     Limits {
         threads,
+        tierd_data: !NO_TIERD_DATA.with(|c| c.get()),
         ..Limits::default()
+    }
+}
+
+/// Keeps the test's runs on the paths they took before data attempts, until the guard
+/// drops, so a later test on the same thread runs with the default again.
+#[must_use]
+fn without_tierd_data() -> TierdData {
+    NO_TIERD_DATA.with(|c| c.set(true));
+    TierdData
+}
+
+/// Restores the default data attempts of [`limits`] on drop.
+struct TierdData;
+
+impl Drop for TierdData {
+    fn drop(&mut self) {
+        NO_TIERD_DATA.with(|c| c.set(false));
     }
 }
 
@@ -2355,6 +2379,7 @@ fn removing_data_axiom_later_allows_tier_d_to_take_added_disjunction() {
 
 #[test]
 fn deleting_data_axiom_with_mixed_zero_min_disjunction_restarts_into_tier_d() {
+    let _tierd = without_tierd_data();
     // Tier D short-circuits ObjectMinCardinality(0, ..) to TOP without inspecting its
     // filler, so a disjunctive axiom containing data only beneath a zero minimum is
     // accepted by Tier D once the blocking EL data axiom is removed.
@@ -2528,6 +2553,7 @@ fn deleting_data_axiom_with_mixed_zero_min_disjunction_restarts_into_tier_d() {
 
 #[test]
 fn dtix_multi_component_edits_preserve_untouched_components_across_renumbering() {
+    let _tierd = without_tierd_data();
     // Component 1 (:d): facet + cover; Component 2 (:e1, :e2): disjoint/cardinality;
     // Component 3 (:g): unrelated EL data property.
     let base = "SubClassOf(:A DataSomeValuesFrom(:d DataUnionOf(xsd:integer xsd:string)))
@@ -2611,6 +2637,7 @@ fn dtix_multi_component_edits_preserve_untouched_components_across_renumbering()
 
 #[test]
 fn dtix_orphan_and_cyclic_cover_cleanup_and_reconnection() {
+    let _tierd = without_tierd_data();
     // Anonymous conjunction successor (:X ⊓ ∃d.(int ∪ str)) produces COVER on :d,
     // and links to a kept successor :U via :s, while :KeepD holds a FINE atom on :d.
     let base = "SubClassOf(:A ObjectSomeValuesFrom(:r ObjectIntersectionOf(:X DataSomeValuesFrom(:d DataUnionOf(xsd:integer xsd:string)))))

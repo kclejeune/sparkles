@@ -79,6 +79,7 @@ mod coverage_memory_tests;
 mod data;
 mod dl;
 mod dl_clause;
+mod dl_data;
 mod dl_eq;
 mod dl_norm;
 mod dl_reduce;
@@ -114,6 +115,8 @@ mod scratch_admission_tests;
 #[cfg(test)]
 mod shared_world_found_row_tests;
 mod taxonomy;
+#[cfg(test)]
+mod tierd_data_tests;
 #[cfg(test)]
 mod tierd_memory_tests;
 mod top_chain;
@@ -881,6 +884,12 @@ pub struct Limits {
     /// `SPARKLES_ROOTED_EQ_SPLIT=1` turns it on).
     #[doc(hidden)]
     pub rooted_eq_split: bool,
+    /// whether an unrooted run without counting that Tier D refuses only for its data
+    /// properties, or whose Tier D would leave out axioms for their data restrictions,
+    /// starts again with every data component on the datatype checker (roadmap item 768,
+    /// default on; `SPARKLES_TIERD_DATA=0` turns it off).
+    #[doc(hidden)]
+    pub tierd_data: bool,
     /// whether a run that counts without the root orders its number restrictions by
     /// entailment (F24, "The order between number restrictions"), which is on by default
     /// and changes nothing without [`counting`](Limits::counting). `≥m r.F` entails
@@ -957,6 +966,7 @@ impl Default for Limits {
             rooted_marker_repair: true,
             rooted_merge: rooted_merge_switch(),
             rooted_eq_split: rooted_eq_split_switch(),
+            tierd_data: tierd_data_on(),
             number_order: true,
             dl_steps: true,
             dl_automata: None,
@@ -2116,6 +2126,37 @@ pub struct Saturation {
     /// gives them too, until [`Saturation::run`] plans the rewriting again (roadmap
     /// item 1286)
     horn_share: bool,
+    /// how the current pass of [`Saturation::run`] treats the data of an unrooted run
+    /// without counting (roadmap item 768)
+    dl_data: DataMode,
+    /// the pass that a build asks [`Saturation::run`] to start: an attempt with every data
+    /// component on the checker, or the run without it after an attempt declined
+    dl_data_next: Option<DataMode>,
+    /// why the last data attempt declined, for the diagnostics
+    #[cfg_attr(not(test), allow(dead_code))]
+    dl_data_why: Option<String>,
+    /// the checker atoms of a data attempt once its clauses are in, which the index may
+    /// not add to
+    dl_data_atoms: Option<usize>,
+    /// whether the last answer came from a data attempt
+    #[cfg_attr(not(test), allow(dead_code))]
+    dl_data_last: bool,
+    /// whether the last answer came from the pass after a declined data attempt, so that
+    /// an edit that only adds axioms that cannot remove the decline's cause keeps that
+    /// pass and its contexts
+    dl_data_declined: bool,
+    /// in tests, the data attempt reads every atom as a body atom
+    #[cfg(test)]
+    dl_data_all_body: bool,
+    /// in tests, the probe never asks for a data attempt, as a run before them
+    #[cfg(test)]
+    dl_data_no_probe: bool,
+    /// in tests, the calls of [`Saturation::wire_data`], which a declined attempt skips
+    #[cfg(test)]
+    dl_data_wired: usize,
+    /// in tests, the cap on the enumeration of one component
+    #[cfg(test)]
+    dl_data_cap: Option<usize>,
     /// set while a run classifies again without Tier D, past Tier D's memory budget
     skip_dl: bool,
     /// set while a run classifies again without counting, past Tier D's bound on derived
@@ -4239,8 +4280,45 @@ enum AttemptProvenance {
 /// Why an incremental attempt must start over after building its index.
 #[derive(Debug)]
 enum LateRestart {
-    Incompatible { normalized_peak: usize },
-    NamedDomain { normalized_peak: usize },
+    Incompatible {
+        normalized_peak: usize,
+    },
+    NamedDomain {
+        normalized_peak: usize,
+    },
+    /// the build asks for another pass with [`Saturation::dl_data_next`] (roadmap item 768)
+    Data {
+        normalized_peak: usize,
+    },
+}
+
+/// How a pass of [`Saturation::run`] treats the data of an unrooted run without counting
+/// whose axioms outside OWL 2 EL Tier D would take but for its data properties (roadmap
+/// item 768, F24 "The disjunctive rules").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DataMode {
+    /// the first pass, which builds as before and asks for an attempt when the run's
+    /// tier decision fails only for its data
+    Probe,
+    /// every data component is the checker's and Tier D takes the data restrictions as
+    /// atoms of its clauses, or the pass declines as a whole
+    Attempt,
+    /// the pass after a declined attempt, which builds as a run without the attempt does
+    Off,
+}
+
+/// Whether runs may try Tier D with their data on the checker, `SPARKLES_TIERD_DATA=0`
+/// turning it off for comparisons.
+fn tierd_data_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_TIERD_DATA").is_none_or(|v| v != "0"))
+}
+
+/// Whether data attempts report their decisions on standard error,
+/// `SPARKLES_TIERD_DATA_DIAG=1`.
+fn tierd_data_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_TIERD_DATA_DIAG").is_some_and(|v| v == "1"))
 }
 
 impl Saturation {
@@ -4269,6 +4347,20 @@ impl Saturation {
             horn_tried: false,
             dl_tried: false,
             horn_share: false,
+            dl_data: DataMode::Probe,
+            dl_data_next: None,
+            dl_data_why: None,
+            dl_data_atoms: None,
+            dl_data_last: false,
+            dl_data_declined: false,
+            #[cfg(test)]
+            dl_data_all_body: false,
+            #[cfg(test)]
+            dl_data_no_probe: false,
+            #[cfg(test)]
+            dl_data_cap: None,
+            #[cfg(test)]
+            dl_data_wired: 0,
             skip_dl: false,
             no_counting: false,
             no_rooted: false,
@@ -8263,17 +8355,20 @@ impl Saturation {
         // plain built-in EL data ontologies (while still letting `rdf:langString` and
         // defined datatypes through).
         self.interner.dt_run = None;
+        // A data attempt puts every component on the checker (roadmap item 768).
+        let data_attempt = self.dl_data == DataMode::Attempt;
         if !limits.el_only {
-            let may = match dtcheck::comp::Comps::may_trigger(axioms, &|| poll(limits).is_err()) {
-                Ok(v) => v,
-                Err(dtcheck::comp::CompFail::Stopped) => {
-                    poll(limits)?;
-                    return Err(Error::Cancelled);
-                }
-                Err(dtcheck::comp::CompFail::Memory) => {
-                    unreachable!("may_trigger allocates nothing")
-                }
-            };
+            let may = data_attempt
+                || match dtcheck::comp::Comps::may_trigger(axioms, &|| poll(limits).is_err()) {
+                    Ok(v) => v,
+                    Err(dtcheck::comp::CompFail::Stopped) => {
+                        poll(limits)?;
+                        return Err(Error::Cancelled);
+                    }
+                    Err(dtcheck::comp::CompFail::Memory) => {
+                        unreachable!("may_trigger allocates nothing")
+                    }
+                };
             if may {
                 let budget = self
                     .interner
@@ -8281,7 +8376,10 @@ impl Saturation {
                     .budget
                     .clone()
                     .expect("build installs a numeric budget");
-                let (comps, dt_defs, guard) = dt_comps(axioms, axioms, &budget, limits)?;
+                let (mut comps, dt_defs, guard) = dt_comps(axioms, axioms, &budget, limits)?;
+                if data_attempt {
+                    comps.set_all_checker();
+                }
                 if comps.any() {
                     let retained = comps.bytes().saturating_add(dt_defs.bytes());
                     self.interner.dt_run = Some(Box::new(dtcheck::atoms::DtRun {
@@ -8648,12 +8746,96 @@ impl Saturation {
         // without the option does and leaves the axioms with individuals out (roadmap
         // items 1265 and 1281).
         let rooted = limits.rooted && !self.no_rooted && self.rooted_allowed(&ax);
-        let tier_d = !candidates.is_empty()
+        let tier_d = if data_attempt {
+            !candidates.is_empty()
+                && !limits.el_only
+                && !self.skip_dl
+                && !rooted
+                && self.disj_allowed_data(&ax)
+                && candidates.iter().any(|k| !dl::shape(k).horn)
+                && dl_norm::eligible_data(&self.interner, &ax, false)
+        } else {
+            !candidates.is_empty()
+                && !limits.el_only
+                && !self.skip_dl
+                && (self.disj_allowed(&ax) || rooted)
+                && candidates.iter().any(|k| !dl::shape(k).horn)
+                && dl_norm::eligible(&self.interner, &ax, rooted)
+        };
+        // A data attempt declines as a whole when the EL normalization used an axiom in
+        // part, such as a key or a data range outside the checker, or the tier decision
+        // fails (roadmap item 768).
+        if data_attempt && (!tier_d || !partial.is_empty()) {
+            let why = if tier_d {
+                format!("{} axioms used in part", partial.len())
+            } else {
+                "the tier decision".to_string()
+            };
+            self.decline_data(why);
+            return self.declined_build(limits);
+        }
+        // A run whose tier decision fails only for its data properties, or whose Tier D
+        // would leave out axioms outside OWL 2 EL for their data restrictions, starts again
+        // with every data component on the checker, when it is unrooted, does not count,
+        // and Tier D would take every axiom outside OWL 2 EL that the Horn rules take
+        // (roadmap item 768). The pass builds on as before, and [`Saturation::run_once`]
+        // starts the attempt once the build ends.
+        let data_candidates = self.dl_data == DataMode::Probe
+            && candidates
+                .iter()
+                .any(|k| !dl_norm::may_accept(k) && dl_norm::may_accept_data(k));
+        if tierd_data_diag() && self.dl_data == DataMode::Probe {
+            eprintln!(
+                "tierd-data: tier decision {tier_d}, {} candidates, rooted {rooted}, reduction {}",
+                candidates.len(),
+                reduction.is_some()
+            );
+        }
+        #[cfg(test)]
+        let probe_on = !self.dl_data_no_probe;
+        #[cfg(not(test))]
+        let probe_on = true;
+        if self.dl_data == DataMode::Probe
+            && (!tier_d || data_candidates)
+            && probe_on
+            && limits.tierd_data
+            && reduction.is_none()
+            && !candidates.is_empty()
             && !limits.el_only
             && !self.skip_dl
-            && (self.disj_allowed(&ax) || rooted)
-            && candidates.iter().any(|k| !dl::shape(k).horn)
-            && dl_norm::eligible(&self.interner, &ax, rooted);
+            && (data_candidates
+                || self
+                    .interner
+                    .roles
+                    .iter()
+                    .any(|r| matches!(r, index::RoleName::Data(_))))
+        {
+            let refused = if rooted || limits.counting {
+                Some("rooted or counting")
+            } else if !self.disj_allowed_data(&ax) {
+                Some("individuals, functional object properties or top properties")
+            } else if !candidates.iter().any(|k| !dl::shape(k).horn) {
+                Some("no axiom with case analysis")
+            } else if !dl_norm::eligible_data(&self.interner, &ax, true) {
+                Some("the EL part")
+            } else if horn_share::refuses_unrooted(&candidates, &self.interner, &ax, &stop)
+                .map_err(halt)?
+            {
+                Some("the Horn rules take an axiom that Tier D leaves out")
+            } else {
+                None
+            };
+            if tierd_data_diag() {
+                eprintln!(
+                    "tierd-data: probe of {} candidates: {}",
+                    candidates.len(),
+                    refused.unwrap_or("asks for an attempt")
+                );
+            }
+            if refused.is_none() {
+                self.dl_data_next = Some(DataMode::Attempt);
+            }
+        }
         // A rooted run does not trade the Horn share for its disjunctive axioms. When the
         // rooted rules without counting would leave out a Horn axiom for lack of counting,
         // such as a functional property or a minimum above one, and the Horn rules take
@@ -8695,10 +8877,18 @@ impl Saturation {
                     rooted,
                     order: limits.number_order,
                     automata: limits.dl_automata_level(),
+                    data: data_attempt,
                 },
             )
             .map_err(halt)?
             {
+                if data_attempt && let Some(i) = flags.iter().position(|t| !*t) {
+                    self.decline_data(format!(
+                        "Tier D leaves out axiom {i} of the {} outside OWL 2 EL",
+                        candidates.len()
+                    ));
+                    return self.declined_build(limits);
+                }
                 taken.extend(
                     candidates
                         .iter()
@@ -8708,9 +8898,22 @@ impl Saturation {
                 );
                 ax.dl = Some(Box::new(d));
                 dl_taken = true;
-                // Tier D leaves out data axioms and builds no checker atoms; drop dt_run
-                // so Index::build keeps ix.dt = None and preserves incremental Disj reuse.
+                if data_attempt {
+                    // a conversion that the run's stop interrupted stops the run, before
+                    // the clauses of the checker components read the atoms
+                    self.interner.check_dt_stop(limits)?;
+                    self.wire_data(&mut ax, limits, chain_ranges_bytes)?;
+                    if self.dl_data_next.is_some() {
+                        return self.declined_build(limits);
+                    }
+                }
+                // Tier D builds no checker index, whose rule its clauses stand for in a
+                // data attempt; drop dt_run so Index::build keeps ix.dt = None and
+                // preserves incremental Disj reuse.
                 self.interner.dt_run = None;
+            } else if data_attempt {
+                self.decline_data("Tier D takes no axiom with case analysis".to_string());
+                return self.declined_build(limits);
             }
         }
         if !dl_taken && !candidates.is_empty() && !limits.el_only {
@@ -8790,6 +8993,11 @@ impl Saturation {
         }
         let mut ix =
             Index::build(&ax, &mut self.interner, limits.max_memory, &stop).map_err(halt)?;
+        if let Some(n) = self.dl_data_atoms.take()
+            && self.interner.dt.atoms.len() != n
+        {
+            self.decline_data("the index made checker atoms after the clauses".to_string());
+        }
         if plan_named_domains && ax.horn.is_none() && ax.dl.is_none() {
             let budget = self.interner.ranges.budget.as_ref().expect("build budget");
             let base = self
@@ -8975,6 +9183,100 @@ impl Saturation {
                 .is_none()
     }
 
+    /// [`Saturation::disj_allowed`] for a run whose data properties may all be the
+    /// checker's: its functional properties may be data properties (roadmap item 768).
+    fn disj_allowed_data(&self, ax: &Axioms) -> bool {
+        let it = &self.interner;
+        it.individuals.is_empty()
+            && ax
+                .functional
+                .iter()
+                .all(|&r| matches!(it.roles[r as usize], index::RoleName::Data(_)))
+            && it
+                .role_id(&index::RoleName::Object(ObjectProperty::top()))
+                .is_none()
+            && it
+                .role_id(&index::RoleName::Data(DataProperty::top()))
+                .is_none()
+    }
+
+    /// Ends a data attempt: the build goes on, and [`Saturation::run`] runs again without
+    /// the attempt once it ends.
+    fn decline_data(&mut self, why: String) {
+        if tierd_data_diag() {
+            eprintln!("tierd-data: attempt declines: {why}");
+        }
+        self.dl_data_next = Some(DataMode::Off);
+        self.dl_data_why = Some(why);
+    }
+
+    /// The empty build of a data attempt that declined, which ends the pass at once so
+    /// that no work past the decline can stop it, after the stops that the work so far
+    /// latched. [`Saturation::run_once`] reads the restart and the peak comes from the
+    /// build's budget.
+    fn declined_build(
+        &mut self,
+        limits: &Limits,
+    ) -> Result<(Axioms, Index, usize, OutsideEl, usize), Error> {
+        debug_assert_eq!(self.dl_data_next, Some(DataMode::Off));
+        self.dl_data_atoms = None;
+        self.interner.check_dt_stop(limits)?;
+        self.interner.ranges.check()?;
+        Ok((
+            Axioms::default(),
+            Index::default(),
+            0,
+            OutsideEl::default(),
+            0,
+        ))
+    }
+
+    /// The clauses of the checker components of a data attempt, after its normalization.
+    fn wire_data(
+        &mut self,
+        ax: &mut Axioms,
+        limits: &Limits,
+        chain_ranges_bytes: usize,
+    ) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            self.dl_data_wired += 1;
+        }
+        #[cfg(test)]
+        let (all_body, cap) = (
+            self.dl_data_all_body,
+            self.dl_data_cap.unwrap_or(dl_data::CAP),
+        );
+        #[cfg(not(test))]
+        let (all_body, cap) = (false, dl_data::CAP);
+        match dl_data::wire(&mut self.interner, ax, all_body, cap, chain_ranges_bytes) {
+            dl_data::Wired::Added {
+                comps,
+                heads,
+                body,
+                clauses,
+                atoms,
+            } => {
+                if tierd_data_diag() {
+                    eprintln!(
+                        "tierd-data: {clauses} clauses from {comps} components, at most {heads} heads and {body} body atoms in one"
+                    );
+                }
+                self.dl_data_atoms = Some(atoms);
+                Ok(())
+            }
+            dl_data::Wired::Declined(why) => {
+                self.decline_data(why);
+                Ok(())
+            }
+            dl_data::Wired::Stopped => {
+                self.interner.check_dt_stop(limits)?;
+                poll(limits)?;
+                Err(Error::Cancelled)
+            }
+        }
+    }
+
     /// One run of the fallback chain of [`Saturation::run_with`]. A run with changes
     /// that finds, once its index is built, that it cannot keep the contexts of the
     /// last run starts again without them and with a new interner.
@@ -8990,6 +9292,10 @@ impl Saturation {
         with_taxonomy: bool,
         attempt: AttemptProvenance,
     ) -> Result<(bool, Option<Taxonomy>, Stats), Error> {
+        // every run starts with the probe, and only the passes below change it
+        self.dl_data = DataMode::Probe;
+        self.dl_data_next = None;
+        self.dl_data_atoms = None;
         let want_canon = if limits.rooted
             && ((limits.rooted_merge && !self.merge_disabled) || self.split_cfg.is_some())
             && !self.no_rooted
@@ -9254,46 +9560,99 @@ impl Saturation {
         if was {
             self.reset_empty();
         }
-        let changes = changes.filter(|_| !was);
-        let step_limits = Limits {
-            charge: Self::charge_drawing_on(limits, admitted),
-            ..limits.clone()
-        };
-        let restart = match self.run_once(
-            axioms,
-            None,
-            changes,
-            held_bytes,
-            &step_limits,
-            with_taxonomy,
-            attempt,
-        )? {
-            ControlFlow::Continue(r) => return Ok(r),
-            ControlFlow::Break(restart) => restart,
-        };
-        self.reset_empty();
-        let discarded_peak = match restart {
-            LateRestart::Incompatible { normalized_peak }
-            | LateRestart::NamedDomain { normalized_peak } => normalized_peak,
-        };
-        let retry_limits = Limits {
-            charge: Self::charge_drawing_on(limits, admitted),
-            ..limits.clone()
-        };
-        let ControlFlow::Continue(mut r) = self.run_once(
-            axioms,
-            None,
-            None,
-            held_bytes,
-            &retry_limits,
-            with_taxonomy,
-            attempt,
-        )?
-        else {
-            unreachable!("a run without changes starts fresh");
-        };
-        r.2.peak_memory = r.2.peak_memory.max(discarded_peak);
-        Ok(r)
+        let mut changes = changes.filter(|_| !was);
+        // A pass with changes that cannot keep the last run's contexts starts again
+        // without them. A probe that finds Tier D refused only for the run's data starts
+        // a data attempt, and an attempt that declines starts the pass without it, which
+        // builds as the run did before data attempts (roadmap item 768). Each data
+        // restart moves the mode on and the first pass alone has changes, so a run makes
+        // at most four passes, and the last cannot ask for another.
+        let mut discarded_peak = 0usize;
+        self.dl_data_last = false;
+        // An edit after a declined attempt that only adds axioms neutral to the tier and
+        // inside OWL 2 EL would decline again, so it runs as the pass without the attempt
+        // and keeps that pass's contexts. Every cause of a decline is an axiom the run
+        // holds: one the EL normalization uses in part, one Tier D leaves out, or the
+        // data of a component past its cap. An added axiom of that kind removes none of
+        // them and is no candidate of Tier D. A removed axiom may be the cause, even one
+        // inside OWL 2 EL, which the normalization can use in part when it nests too
+        // deeply, so an edit that removes any axiom probes again.
+        if std::mem::take(&mut self.dl_data_declined)
+            && changes.as_ref().is_some_and(|c| {
+                c.removed.is_empty()
+                    && c.added
+                        .iter()
+                        .all(|k| tier_neutral(k) && el_break(k).is_none())
+            })
+        {
+            self.dl_data = DataMode::Off;
+        }
+        loop {
+            let pass_limits = Limits {
+                charge: Self::charge_drawing_on(limits, admitted),
+                ..limits.clone()
+            };
+            let had_changes = changes.is_some();
+            let out = self.run_once(
+                axioms,
+                None,
+                changes.take(),
+                held_bytes,
+                &pass_limits,
+                with_taxonomy,
+                attempt,
+            );
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    if tierd_data_diag() && self.dl_data != DataMode::Probe {
+                        eprintln!("tierd-data: the {:?} pass stops: {e:?}", self.dl_data);
+                    }
+                    self.dl_data = DataMode::Probe;
+                    self.dl_data_next = None;
+                    return Err(e);
+                }
+            };
+            let restart = match out {
+                ControlFlow::Continue(mut r) => {
+                    if self.dl_data == DataMode::Attempt {
+                        // a data attempt keeps no contexts for a later run, which starts
+                        // again from nothing
+                        self.kept = None;
+                        self.dl_data_last = true;
+                    }
+                    self.dl_data_declined = self.dl_data == DataMode::Off;
+                    self.dl_data = DataMode::Probe;
+                    r.2.peak_memory = r.2.peak_memory.max(discarded_peak);
+                    return Ok(r);
+                }
+                ControlFlow::Break(restart) => restart,
+            };
+            self.reset_empty();
+            let peak = match restart {
+                LateRestart::Incompatible { normalized_peak }
+                | LateRestart::NamedDomain { normalized_peak }
+                | LateRestart::Data { normalized_peak } => normalized_peak,
+            };
+            discarded_peak = discarded_peak.max(peak);
+            match self.dl_data_next.take() {
+                Some(next) => {
+                    debug_assert!(
+                        matches!(
+                            (self.dl_data, next),
+                            (DataMode::Probe, DataMode::Attempt)
+                                | (DataMode::Attempt, DataMode::Off)
+                        ),
+                        "a data restart moves the mode on"
+                    );
+                    self.dl_data = next;
+                }
+                None if !had_changes => {
+                    unreachable!("a run without changes starts fresh");
+                }
+                None => {}
+            }
+        }
     }
 
     /// [`Saturation::run`], with a reason when a run with changes must start again.
@@ -9514,6 +9873,10 @@ impl Saturation {
                     self.partial_over = true;
                 }
             })?;
+        // the build asks for a data attempt, or for the pass without it (roadmap item 768)
+        if self.dl_data_next.is_some() {
+            return Ok(ControlFlow::Break(LateRestart::Data { normalized_peak }));
+        }
         if kept.is_some() && ix.top_chain.is_some() {
             #[cfg(test)]
             admission_test::hit(admission_test::Point::TopChainKeptPlan);
