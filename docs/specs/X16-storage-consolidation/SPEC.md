@@ -1061,8 +1061,9 @@ The native writes benchmark on `forge` compared `a599af6a` with the pre-merge `3
 All eleven serial cases met the 10% p50 and p90 limit. With batching enabled, paired
 p50 rose by 2.4% to 3.8% for commits without messages and fell by 24.3% for annotated
 literal inserts. The newer build includes intervening engine changes. Item 1490 tracks
-isolating and recovering the measured costs. Every receipt matched the reopened history.
-[Writes results](../../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)
+isolating and recovering the measured costs. Every receipt matched the reopened history,
+and the [writes results](../../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)
+record the full measurements.
 
 [Item 455](../../ROADMAP.md) tracks the remaining work. The plan above replaced
 the earlier candidate list for the first eight phases on 2026-11-09 after an audit of the

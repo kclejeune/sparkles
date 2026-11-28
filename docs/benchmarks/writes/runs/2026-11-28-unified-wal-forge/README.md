@@ -1,7 +1,7 @@
 # Serial WAL commit latency on forge
 
 The native write campaigns compare `3ba8f6d6`, the first parent of the merge that
-unified persistent WAL commits, with the Batch 79 binary at `a599af6a`. Both binaries
+unified persistent WAL commits, with `a599af6a`. Both binaries
 were built in release mode on `wally`. The comparison spans changes between these
 revisions, including the idle-writer and persistent-collection changes. Their full
 revisions, binary hashes, filesystem, drive and runtime settings are in [record.json](record.json).

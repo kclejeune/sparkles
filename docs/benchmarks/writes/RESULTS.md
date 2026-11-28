@@ -66,7 +66,7 @@ and recovery recognizes a torn tail.
 ### Serial latency of the unified WAL path
 
 The native serial runs on `forge` compare the build immediately before the unified WAL
-merge, `3ba8f6d6`, with the Batch 79 build, `a599af6a`. The newer build includes later
+merge, `3ba8f6d6`, with `a599af6a`. The newer build includes later
 engine changes. Every process started from a fresh copy of a 1.05M-triple dataset and
 sent one update at a time, with 200 warmups and 2,000 timed requests. The client checked
 commit receipts and the harness reopened the store to verify durable data and history.
