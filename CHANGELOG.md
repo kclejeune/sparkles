@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Rooted maximal literal selection
+
+Rooted classification selects maximal literals in linear time for heads of atoms over
+the local variable, heads whose atoms include a successor term, and function-free
+ground atom heads under the shared ground order. Selection preserves all maximal
+literals in head order.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body
