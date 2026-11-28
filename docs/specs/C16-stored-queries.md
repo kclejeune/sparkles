@@ -468,9 +468,11 @@ parameters ([C11](C11-mcp-server.md#outcome)).
 - **Local CLI and bindings.** `sparkles queries` keeps `kind` on a JSON put, collects a
   repeated `--set` into a list and runs a stored update through the update engine. The
   Python binding binds list parameters as list values of `bindings`, and refuses to run
-  a stored update. Both work on dataset-visible queries.
-- **Not built.** A `--server` mode for `sparkles queries` and the UI's private query
-  list ([ROADMAP](../ROADMAP.md) item 1355).
+  a stored update. Both work on dataset-visible queries. The JVM binding's
+  `queries_bind` refuses list parameters and stored updates.
+- **Not built.** A `--server` mode for `sparkles queries`, the UI's private query list
+  and list parameters and stored updates in the JVM binding ([ROADMAP](../ROADMAP.md)
+  item 1355).
 
 ### Scope changes
 
