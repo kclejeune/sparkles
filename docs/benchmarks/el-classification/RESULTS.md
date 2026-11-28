@@ -1987,6 +1987,38 @@ every universal kept, and the rule leaves a universal out on 886 of them. HermiT
 gives the same taxonomy on 853 of those 886 and refuses the other 33 as property
 hierarchies that are not regular.
 
+### Deferred root-unit notices (items 1337 and 1338)
+
+The measurement used Boxington 1.29.1 on Boat worker `bx_z8s55a5v`, with
+`61dabc06` as the baseline and the deferred-notice implementation on that base.
+The figures count work against the rooted bound, including work before a restart.
+
+| Input and configuration | Conclusions with repair | HermiT taxonomy |
+|---|---:|---|
+| ore_ont_14924 with shared facts, merging and one cautious thread, borrowed input | 325,143 | Exact |
+| ore_ont_14924 with shared facts and merging, owned classifier, one cautious or four eager threads requested | 325,926 | Exact |
+| shoi-022 with merging and one cautious thread | 510,508 | Exact |
+| shoi-022 with shared facts and merging, four eager threads requested | 503,918 | Exact |
+| 300 different individuals with merging and one cautious thread | 471,887 | Exact against the fresh-name oracle |
+| shoi-042 with merging and equality splitting, one cautious thread | 38,624 | Exact |
+
+The baseline borrowed-input ore_ont_14924 run needed 587,367 conclusions under a
+raised bound and reported 261,686 holder notices. The deferred version reported 294
+notices and sent the same 715 markers. Peak estimated memory fell from 291,334,736 to
+278,254,120 bytes. For the 300-individual fixture, HermiT requires fresh names for the
+two anonymous witnesses in singleton class expressions. The fresh-name oracle is
+equivalent for class subsumptions.
+
+Across the 36,360 usable result rows from the generated corpus of item 1231, the
+deferred version claims 34,811 results, one more than the baseline, with no newly
+disagreeing answer. Both builds retain the two s2-g2-150 disagreements. The 34,810
+common claims take 137,083,052 conclusions, down from 138,971,723. The median change in
+peak estimated memory per common claim is a decrease of 0.10%. All 50 shoi fixtures
+match HermiT with shared facts, merging and splitting in both stepped configurations.
+
+The eager merge-only run of shoi-022 takes 532,653 conclusions under a raised bound.
+Its trace contains roughly 16,000 M-return products. Item 1425 tracks the excess.
+
 ## Records
 
 The [record of the guarded Horn rules](runs/sha256-e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548/record.json) holds the Atlas process reports and taxonomy hashes, the HermiT comparison summary, the original count-only witness diagnostics and the separate four-round Atlas control of the default Uberon attempt. The [same-snapshot witness record](runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json) holds the later correctness comparison of the named-class sets.

@@ -5991,21 +5991,45 @@ fn post_merge_replan_admits_long_iri_key_expansion_and_polls_cancellation() {
             restarts: 1,
             outcome: PlanKind::PollErr
         }));
-        // the 300 individuals take 475,505 conclusions without item 1231's repair, and the
-        // repair's notices take the run past the rooted bound, so the recovery runs without
-        // it and with the check, which item 1327 follows
         let rec = k
             .classify(&Limits {
                 threads: 1,
                 rooted: true,
                 rooted_merge: true,
-                rooted_marker_repair: false,
-                rooted_decline: true,
                 ..Limits::default()
             })
             .expect("recovery after wide DifferentIndividuals cancel");
         assert!(rec.complete);
+        assert!(!rec.stats.dl_rooted_over);
         assert_eq!(rec.stats.dl_rooted_restarts, 1);
+        assert!(rec.stats.dl_rooted_spent > 0);
+        assert!(rec.stats.dl_rooted_spent + rec.stats.dl_work <= (1 << 19));
+        // HermiT gives only the built-in and reflexive subsumptions when the two
+        // anonymous witnesses are given fresh names.
+        assert_eq!(rec.consistency, Consistency::Consistent);
+        let mut classes: Vec<_> = rec.taxonomy.classes().map(Class::as_str).collect();
+        classes.sort_unstable();
+        assert_eq!(
+            classes,
+            ["Bridge", "Q", "Tag", "Z", "Z1", "Z2"].map(|name| format!("urn:tierd1291:{name}"))
+        );
+        let classes: Vec<_> = rec
+            .taxonomy
+            .nodes()
+            .iter()
+            .flat_map(|n| &n.classes)
+            .collect();
+        for &sub in &classes {
+            for &sup in &classes {
+                assert_eq!(
+                    rec.taxonomy.is_subclass(sub, sup),
+                    sub == sup
+                        || sub.as_str() == crate::vocab::OWL_NOTHING
+                        || sup.as_str() == crate::vocab::OWL_THING,
+                    "{sub:?} ⊑ {sup:?}"
+                );
+            }
+        }
     }
 
     // 3b. Cancellation AND deadline expiry inside wide `EquivalentObjectProperties` retarget

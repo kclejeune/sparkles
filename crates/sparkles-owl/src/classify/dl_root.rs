@@ -152,6 +152,9 @@ pub(super) struct MRep {
 #[derive(Default)]
 pub struct MTab {
     slots: parking_lot::Mutex<Vec<Option<Box<MRep>>>>,
+    /// A known root unit can defer notices until a root clause needs it for a return.
+    /// A demand closes the entry without removing its key.
+    deferred_units: parking_lot::Mutex<FxHashMap<Lit, Option<Vec<Ex>>>>,
     #[cfg(test)]
     _live: MTabLive,
 }
@@ -197,9 +200,79 @@ impl MTab {
     /// saturation and the partial-answer record and in the tests that recount the table.
     pub(super) fn bytes(&self) -> usize {
         let slots = self.slots.lock();
+        let deferred = self.deferred_units.lock();
         MTAB_BYTES
             + slots.capacity() * std::mem::size_of::<Option<Box<MRep>>>()
             + slots.iter().flatten().map(|m| m.bytes()).sum::<usize>()
+            + hash_table_bytes(
+                deferred.capacity(),
+                std::mem::size_of::<(Lit, Option<Vec<Ex>>)>(),
+            )
+            + deferred
+                .values()
+                .flatten()
+                .map(|v| v.capacity() * std::mem::size_of::<Ex>())
+                .sum::<usize>()
+    }
+
+    /// Publishes a processed root unit with no return demand yet. Only the root adds
+    /// keys, so admitting its map growth outside the lock cannot race another insertion.
+    fn open_unit<S: Sink>(&self, l: Lit, out: &mut S) -> bool {
+        let entry = std::mem::size_of::<(Lit, Option<Vec<Ex>>)>();
+        let bound = {
+            let units = self.deferred_units.lock();
+            if units.contains_key(&l) {
+                return true;
+            }
+            hash_table_grow_bound(units.len(), units.capacity(), 1, entry)
+        };
+        let Some(bound) = bound else {
+            out.speculative_overflow();
+            return false;
+        };
+        if bound > 0 && !out.admit_dl(bound) {
+            return false;
+        }
+        let delta = {
+            let mut units = self.deferred_units.lock();
+            let before = hash_table_bytes(units.capacity(), entry);
+            units.insert(l, Some(Vec::new()));
+            hash_table_bytes(units.capacity(), entry) - before
+        };
+        if bound > 0 {
+            out.commit_dl(bound, delta);
+        }
+        true
+    }
+
+    /// Atomically defers a holder or reports that it must send the notice. Admission
+    /// runs outside the lock. A demand that arrived during admission wins the race.
+    fn defer_unit<S: Sink>(&self, l: Lit, holder: Ex, out: &mut S) -> Option<bool> {
+        let mut guard = DlGuard::new(out);
+        loop {
+            let bound = {
+                let mut units = self.deferred_units.lock();
+                let Some(Some(holders)) = units.get_mut(&l) else {
+                    return Some(false);
+                };
+                match vec_grow_bound(holders) {
+                    Some(need) if need <= guard.bytes() => {
+                        let delta = vec_push_delta(holders, holder);
+                        drop(units);
+                        guard.commit(delta);
+                        return Some(true);
+                    }
+                    need => need,
+                }
+            };
+            let Some(bound) = bound else {
+                guard.speculative_overflow();
+                return None;
+            };
+            if !guard.admit_add(bound - guard.bytes()) {
+                return None;
+            }
+        }
     }
     /// The slots that hold a state, taken or not, for tests.
     #[cfg(test)]
@@ -4280,11 +4353,18 @@ fn m_note<S: Sink>(
         return false;
     };
     match RootSt::ins_admit(&mut m.mheld, l, out) {
-        Some(true) => {
-            out.dl().count_mrepair(1);
-            out.worked(1);
-            out.send(root, Concl::RMark(me, l.xid()));
-        }
+        Some(true) => match m.tab.defer_unit(l, me, out) {
+            Some(true) => {}
+            Some(false) => {
+                out.dl().count_mrepair(1);
+                out.worked(1);
+                out.send(root, Concl::RMark(me, l.xid()));
+            }
+            None => {
+                x.store.interrupted = true;
+                return false;
+            }
+        },
         Some(false) => {}
         None => {
             x.store.interrupted = true;
@@ -4644,6 +4724,64 @@ fn ret_id<S: Sink>(x: &mut DlSt, i: u32, out: &mut S) -> Option<u32> {
     Some(id)
 }
 
+/// Records a root notice once. `us` indexes literals that can still send a marker
+/// for later registrations. A deferred unit restored for a return needs no such index.
+fn record_holder<S: Sink>(m: &mut MRep, h: Ex, l: Lit, us: &[u32], out: &mut S) -> Option<bool> {
+    if m.hold_set.contains(&(h, l)) {
+        return Some(false);
+    }
+    let first = !m.holders.contains_key(&l);
+    let Some(bound) = (|| {
+        let mut b = set_insert_bound(&m.hold_set, &(h, l))?;
+        b = b.checked_add(map_vec_push_bound(&m.holders, &l)?)?;
+        if first {
+            b = b.checked_add(map_vec_push_keys_bound(&m.held_at, us)?)?;
+        }
+        Some(b)
+    })() else {
+        out.speculative_overflow();
+        return None;
+    };
+    if bound > 0 && !out.admit_dl(bound) {
+        return None;
+    }
+    let mut delta = set_insert_delta(&mut m.hold_set, (h, l)).unwrap_or(0)
+        + map_vec_push_dedup(&mut m.holders, l, h);
+    if first {
+        for &u in us {
+            delta += map_vec_push_dedup(&mut m.held_at, u, l.xid());
+        }
+    }
+    if bound > 0 {
+        out.commit_dl(bound, delta);
+    }
+    Some(true)
+}
+
+/// Closes deferral for a body literal and records every holder before the first
+/// return body that mentions it is matched. Later holders queue ordinary notices.
+fn demand_unit_notices<S: Sink>(m: &mut MHeld, l: Lit, scan: &Meter, out: &mut S) -> bool {
+    let mut credit = CreditGuard::new(out, 0);
+    let held = m
+        .tab
+        .deferred_units
+        .lock()
+        .get_mut(&l)
+        .and_then(Option::take);
+    let Some(held) = held else { return true };
+    credit.arm(held.capacity() * std::mem::size_of::<Ex>());
+    if credit.stopped() {
+        return false;
+    }
+    for &holder in &held {
+        if !scan.read_mut(1, &mut credit) || record_holder(m, holder, l, &[], &mut credit).is_none()
+        {
+            return false;
+        }
+    }
+    !credit.stopped()
+}
+
 /// The root takes M-send's notice that the context `h` holds the ground literal `xid`:
 /// the contexts registered for one of its constants take its marker, unless it is a live
 /// unit of the root, which they take as a fact already, and `h` takes the root's clauses
@@ -4671,35 +4809,13 @@ pub fn rmark<S: Sink>(ix: &Index, st: &mut State, h: Ex, xid: u32, out: &mut S) 
         x.store.interrupted = true;
         return false;
     };
-    if m.hold_set.contains(&(h, l)) {
-        return false;
-    }
-    let first = !m.holders.contains_key(&l);
-    let Some(bound) = (|| {
-        let mut b = set_insert_bound(&m.hold_set, &(h, l))?;
-        b = b.checked_add(map_vec_push_bound(&m.holders, &l)?)?;
-        if first {
-            b = b.checked_add(map_vec_push_keys_bound(&m.held_at, &us)?)?;
+    match record_holder(&mut m, h, l, &us, out) {
+        Some(true) => {}
+        Some(false) => return false,
+        None => {
+            x.store.interrupted = true;
+            return false;
         }
-        Some(b)
-    })() else {
-        out.speculative_overflow();
-        x.store.interrupted = true;
-        return false;
-    };
-    if bound > 0 && !out.admit_dl(bound) {
-        x.store.interrupted = true;
-        return false;
-    }
-    let mut delta = set_insert_delta(&mut m.hold_set, (h, l)).unwrap_or(0)
-        + map_vec_push_dedup(&mut m.holders, l, h);
-    if first {
-        for &u in &us {
-            delta += map_vec_push_dedup(&mut m.held_at, u, xid);
-        }
-    }
-    if bound > 0 {
-        out.commit_dl(bound, delta);
     }
     out.dl().mcount[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let unit = mode & MREPAIR_UNITS == 0 && root_unit(x, &m, l);
@@ -4911,7 +5027,14 @@ fn m_offer<S: Sink>(ix: &Index, st: &mut State, id: u32, c: &Clause, out: &mut S
                 x.store.interrupted = true;
                 return;
             };
-            if !RootSt::push_admit(&mut m.units, l, id, out) {
+            if !RootSt::push_admit(&mut m.units, l, id, out)
+                || (mode & MREPAIR_UNITS == 0
+                    && !x.store.interrupted
+                    && !x.store.clauses[id as usize].dead
+                    && !m.gbody.contains_key(&l)
+                    && ground_trigger(out.dl().lits.view(l, inv_of(ix, dix(ix))))
+                    && !m.tab.open_unit(l, out))
+            {
                 x.store.interrupted = true;
             }
         }
@@ -4943,6 +5066,13 @@ fn m_offer<S: Sink>(ix: &Index, st: &mut State, id: u32, c: &Clause, out: &mut S
         x.store.interrupted = true;
         return;
     };
+    for &l in c.body() {
+        if !scan.read_mut(1, out) || !demand_unit_notices(&mut m, l, &scan, out) {
+            scan.end(out);
+            x.store.interrupted = true;
+            return;
+        }
+    }
     let Some(gbody_bound) =
         map_vec_push_keys_bound_with(&m.gbody, c.body(), || scan.read(1, &*out))
     else {
@@ -8639,6 +8769,219 @@ pub(super) mod tests {
             m_offer(&ix, &mut st, 2, &c, &mut out);
             assert!(run.work() - work <= 1, "mode {mode}: the shorter list");
         }
+    }
+
+    #[test]
+    fn a_return_body_takes_deferred_unit_notices_and_later_notices() {
+        for mode in MODES {
+            let mut sig = Sig::new();
+            let [a, b] = ["A", "B"].map(|name| sig.class(name));
+            let u = sig.ind("u");
+            let (ix, root) = probe_ix(sig);
+            let mut run = DlRun::new(false, Default::default());
+            run.mrepair = mode;
+            let [a, b] = [a, b].map(|p| glit(&run, &ix, p, u));
+            let mut hub = State::default();
+            let mut out = Stops::new(&run);
+            let fact = Clause::new(vec![], vec![a]);
+            let other_fact = Clause::new(vec![], vec![b]);
+            ds(&mut hub).store.add(fact.clone());
+            ds(&mut hub).store.add(other_fact.clone());
+            m_offer(&ix, &mut hub, 0, &fact, &mut out);
+            m_offer(&ix, &mut hub, 1, &other_fact, &mut out);
+
+            let mut early = State::default();
+            let mut late = State::default();
+            let (early_id, late_id) = (501, 502);
+            let work = run.work();
+            assert!(m_note(
+                &ix,
+                root,
+                early_id,
+                &mut early,
+                a,
+                &unit(),
+                &mut out
+            ));
+            assert!(m_note(
+                &ix,
+                root,
+                early_id,
+                &mut early,
+                b,
+                &unit(),
+                &mut out
+            ));
+            assert!(m_note(&ix, root, late_id, &mut late, b, &unit(), &mut out));
+            assert!(out.sent.is_empty());
+            assert_eq!(run.work(), work);
+
+            let ret = Clause::new(vec![a, b], vec![]);
+            ds(&mut hub).store.add(ret.clone());
+            m_offer(&ix, &mut hub, 2, &ret, &mut out);
+            let [(dest, Concl::RRet(cid))] = out.sent.as_slice() else {
+                panic!(
+                    "expected one return to the early holder, got {:?}",
+                    out.sent
+                );
+            };
+            assert_eq!(*dest, early_id);
+            let cid = *cid;
+            assert_eq!(*out.dl().table.get(cid), ret);
+            out.sent.clear();
+
+            assert!(m_note(&ix, root, late_id, &mut late, a, &unit(), &mut out));
+            assert_eq!(out.sent, [(root, Concl::RMark(late_id, a.xid()))]);
+            out.sent.clear();
+            assert!(rmark(&ix, &mut hub, late_id, a.xid(), &mut out));
+            assert_eq!(out.sent, [(late_id, Concl::RRet(cid))]);
+        }
+    }
+
+    #[test]
+    fn a_return_body_offered_before_a_unit_keeps_its_notices_open() {
+        let mut sig = Sig::new();
+        let a = sig.class("A");
+        let u = sig.ind("u");
+        let (ix, root) = probe_ix(sig);
+        let mut run = DlRun::new(false, Default::default());
+        run.mrepair = MREPAIR_ON | MREPAIR_CF;
+        let a = glit(&run, &ix, a, u);
+        let ret = Clause::new(vec![a], vec![]);
+        let fact = Clause::new(vec![], vec![a]);
+        let mut hub = State::default();
+        let mut out = Stops::new(&run);
+        ds(&mut hub).store.add(ret.clone());
+        ds(&mut hub).store.add(fact.clone());
+        m_offer(&ix, &mut hub, 0, &ret, &mut out);
+        m_offer(&ix, &mut hub, 1, &fact, &mut out);
+        assert!(m_note(
+            &ix,
+            root,
+            501,
+            &mut State::default(),
+            a,
+            &unit(),
+            &mut out
+        ));
+        assert_eq!(out.sent, [(root, Concl::RMark(501, a.xid()))]);
+    }
+
+    #[test]
+    fn stopped_deferred_replay_releases_its_buffer_and_sends_no_return() {
+        let mut sig = Sig::new();
+        let a = sig.class("A");
+        let u = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let mut run = DlRun::new(false, Default::default());
+        run.mrepair = MREPAIR_ON | MREPAIR_CF;
+        let a = glit(&run, &ix, a, u);
+        let ret = Clause::new(vec![a], vec![]);
+        let fact = Clause::new(vec![], vec![a]);
+        let mut hub = State::default();
+        let mut out = Stops::new(&run);
+        ds(&mut hub).store.add(fact.clone());
+        ds(&mut hub).store.add(ret.clone());
+        m_offer(&ix, &mut hub, 0, &fact, &mut out);
+        let tab = run.mtab.get().unwrap();
+        let initial = tab.bytes();
+        let count = 2 * super::super::dl_rules::METER_CHECK;
+        for h in 0..count as Ex {
+            assert_eq!(tab.defer_unit(a, h, &mut out), Some(true));
+        }
+        let deferred_bytes = tab.bytes() - initial;
+        assert!(deferred_bytes >= count * std::mem::size_of::<Ex>());
+        let ledger = run.bytes();
+        out.refuse = true;
+        m_offer(&ix, &mut hub, 1, &ret, &mut out);
+        assert!(dl(&hub).unwrap().store.interrupted);
+        assert!(out.stopped() && out.polls.get() > 0);
+        assert!(out.sent.is_empty());
+        let m = mrep_get(dl(&hub).unwrap(), &out).unwrap();
+        assert!((1..count).contains(&m.holders[&a].len()));
+        assert!(!m.gbody.contains_key(&a));
+        drop(m);
+        assert_eq!(
+            run.bytes() + deferred_bytes,
+            ledger + (tab.bytes() - initial)
+        );
+    }
+
+    #[test]
+    fn demand_wins_against_three_unstepped_writers_during_admission() {
+        use std::sync::Barrier;
+
+        struct Writer<'a> {
+            run: &'a DlRun,
+            admissions: &'a Barrier,
+            detached: &'a Barrier,
+            reserved: usize,
+        }
+        impl Sink for Writer<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn admit_dl(&mut self, bytes: usize) -> bool {
+                assert!(bytes > 0);
+                self.reserved += bytes;
+                self.admissions.wait();
+                self.detached.wait();
+                true
+            }
+            fn commit_dl(&mut self, reserved: usize, retained: usize) {
+                assert_eq!(retained, 0, "the demand detached the vector");
+                self.reserved -= reserved;
+            }
+        }
+
+        let mut sig = Sig::new();
+        let a = sig.class("A");
+        let u = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let mut run = DlRun::new(false, Default::default());
+        run.mrepair = MREPAIR_ON | MREPAIR_CF;
+        let a = glit(&run, &ix, a, u);
+        let ret = Clause::new(vec![a], vec![]);
+        let fact = Clause::new(vec![], vec![a]);
+        let mut hub = State::default();
+        let mut root_sink = Stops::new(&run);
+        ds(&mut hub).store.add(fact.clone());
+        ds(&mut hub).store.add(ret.clone());
+        m_offer(&ix, &mut hub, 0, &fact, &mut root_sink);
+        let admissions = Barrier::new(4);
+        let detached = Barrier::new(4);
+        let run = &run;
+        std::thread::scope(|scope| {
+            for holder in [501, 502, 503] {
+                let mut writer = Writer {
+                    run,
+                    admissions: &admissions,
+                    detached: &detached,
+                    reserved: 0,
+                };
+                scope.spawn(move || {
+                    let tab = run.mtab.get().unwrap();
+                    assert_eq!(tab.defer_unit(a, holder, &mut writer), Some(false));
+                    assert_eq!(writer.reserved, 0);
+                });
+            }
+            admissions.wait();
+            m_offer(&ix, &mut hub, 1, &ret, &mut root_sink);
+            detached.wait();
+        });
+        assert!(root_sink.sent.is_empty());
+        for holder in [501, 502, 503] {
+            assert!(rmark(&ix, &mut hub, holder, a.xid(), &mut root_sink));
+        }
+        assert_eq!(root_sink.sent.len(), 3);
+        assert!(
+            root_sink
+                .sent
+                .iter()
+                .all(|&(_, c)| matches!(c, Concl::RRet(_)))
+        );
     }
 
     #[test]
