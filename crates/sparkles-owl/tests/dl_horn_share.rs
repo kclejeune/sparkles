@@ -30,6 +30,13 @@ const DEFAULT_TIER_D: [&str; 2] = ["sroiq-004", "sroiq-040"];
 /// default, which the disjunctive rules leave out in every run (items 768 and 1303).
 const DATA: [&str; 4] = ["data-015", "mixed-000", "mixed-001", "mixed-010"];
 
+/// The fixtures whose default run is a data attempt of Tier D, which takes universal,
+/// maximum and exact data restrictions in negative positions (item 1388). A rooted run
+/// makes no data attempt (item 1385), so it leaves out axioms the attempt takes, and
+/// each leaves out more axioms than the default run. A default run that leaves nothing
+/// out gives HermiT's answer.
+const DATA_ATTEMPT: [&str; 4] = ["data-004", "data-040", "data-046", "data-047"];
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl603")
 }
@@ -247,8 +254,8 @@ fn the_four_fixtures_keep_the_horn_share() {
 
 /// Across the 640 fixtures of item 603, a rooted run leaves out no axiom that the default
 /// run takes, apart from the cases of [`DEFAULT_TIER_D`], which leave out fewer axioms than
-/// the default run, and the data axioms of [`DATA`]. Every subsumption either run answers
-/// is one HermiT entails.
+/// the default run, the data axioms of [`DATA`] and the data attempts of [`DATA_ATTEMPT`].
+/// Every subsumption either run answers is one HermiT entails.
 #[test]
 fn a_rooted_run_leaves_out_nothing_the_default_run_takes() {
     let mut failures = Vec::new();
@@ -275,6 +282,23 @@ fn a_rooted_run_leaves_out_nothing_the_default_run_takes() {
                     want.left_out.len()
                 ));
             }
+        } else if DATA_ATTEMPT.contains(&c.name.as_str()) {
+            seen.insert(c.name.clone());
+            // a data attempt that leaves nothing out gives HermiT's answer
+            if want.left_out.is_empty() && want.subsumptions != c.hermit {
+                failures.push(format!(
+                    "{}: the data attempt misses HermiT's answer",
+                    c.name
+                ));
+            }
+            if lost.is_empty() || want.left_out.len() >= got.left_out.len() {
+                failures.push(format!(
+                    "{}: the rooted run leaves out {} where the data attempt leaves out {}",
+                    c.name,
+                    got.left_out.len(),
+                    want.left_out.len()
+                ));
+            }
         } else if DATA.contains(&c.name.as_str()) {
             seen.insert(c.name.clone());
             if lost.is_empty() || lost.iter().any(|a| !a.contains("Data")) {
@@ -285,7 +309,10 @@ fn a_rooted_run_leaves_out_nothing_the_default_run_takes() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
-    assert_eq!(seen.len(), DEFAULT_TIER_D.len() + DATA.len());
+    assert_eq!(
+        seen.len(),
+        DEFAULT_TIER_D.len() + DATA.len() + DATA_ATTEMPT.len()
+    );
 }
 
 /// A classifier reused across changes answers as a new one does: a rooted run that the

@@ -2879,6 +2879,92 @@ fn incremental_data_and_dtix_memory_budget_and_cancellation() {
     same_as_fresh(&mut k, &h, 1, "after expired deadline");
 }
 
+/// A run kept with the Horn rules, whose normalization interned data nodes that the probe
+/// of a data attempt reads, starts again over a new interner when its probe refuses for
+/// what the interner holds, so that an edit adding an axiom that only a data attempt
+/// takes, here a universal data restriction on the left, answers as a fresh run (roadmap
+/// item 1388).
+#[test]
+fn a_horn_run_starts_again_for_an_axiom_only_a_data_attempt_takes() {
+    let base = data_axioms(
+        "FunctionalDataProperty(:d0)
+         DataPropertyRange(:d1 xsd:integer)
+         SubClassOf(:C0 DataAllValuesFrom(:d2 xsd:integer))
+         SubClassOf(:C1 DataSomeValuesFrom(:d3 xsd:int))
+         Declaration(Class(:C2))
+         Declaration(Class(:C4))
+         Declaration(Class(:C5))
+         SubClassOf(DataSomeValuesFrom(:d0 xsd:integer) :C0)
+         SubClassOf(:C0 DataSomeValuesFrom(:d3 DatatypeRestriction(xsd:integer xsd:minInclusive \"0\"^^xsd:integer)))
+         SubClassOf(:C4 DataSomeValuesFrom(:d4 xsd:decimal))
+         SubClassOf(DataSomeValuesFrom(:d0 xsd:integer) :C4)
+         SubClassOf(:C4 DataSomeValuesFrom(:d0 xsd:string))
+         SubClassOf(DataSomeValuesFrom(:d4 xsd:string) :C0)
+         SubClassOf(:C3 ObjectSomeValuesFrom(:r :C1))
+         DataPropertyDomain(:d1 :C4)
+         SubClassOf(DataHasValue(:d1 \"2\"^^xsd:integer) :C1)
+         SubClassOf(DataSomeValuesFrom(:d2 DataUnionOf(xsd:integer xsd:string)) :C3)
+         DataPropertyDomain(:d2 :C4)
+         DisjointClasses(:C0 :C3)
+         SubClassOf(DataSomeValuesFrom(:d2 xsd:integer) :C4)
+         SubClassOf(:C2 ObjectSomeValuesFrom(:r :C3))",
+    );
+    let added = data_axioms(
+        "SubClassOf(DataHasValue(:d0 \"1\"^^xsd:integer) :C4)
+         SubClassOf(DataAllValuesFrom(:d2 xsd:string) :C0)",
+    );
+    for threads in [1, 4] {
+        let mut held = base.clone();
+        let mut k = Classifier::of(&held);
+        same_as_fresh(&mut k, &held, threads, "before the edit");
+        k.add(&added);
+        held.extend(added.iter().cloned());
+        let out = same_as_fresh(&mut k, &held, threads, "after the edit");
+        // C3 is disjoint from C0, so it has a d2 value outside xsd:string, and d2's domain
+        // is C4
+        assert!(out.complete, "threads {threads}");
+        assert!(
+            out.taxonomy.is_subclass(&c("C3"), &c("C4")),
+            "threads {threads}"
+        );
+    }
+}
+
+/// A run kept with the Horn rules whose probe refuses over an interner that holds the Horn
+/// normalization's nodes keeps its contexts across edits of data axioms and of named
+/// classes when the axioms alone refuse the attempt, here for the Horn share of a
+/// functional object property (roadmap item 1388).
+#[test]
+fn a_refusal_by_the_axioms_alone_keeps_the_horn_contexts() {
+    let base = data_axioms(
+        "FunctionalObjectProperty(:f)
+         SubClassOf(:A ObjectSomeValuesFrom(:f :B))
+         SubClassOf(:A DataSomeValuesFrom(:d DataUnionOf(xsd:integer xsd:string)))
+         SubClassOf(DataSomeValuesFrom(:d xsd:integer) :B1)
+         SubClassOf(DataSomeValuesFrom(:d xsd:string) :B2)
+         SubClassOf(:E DataMinCardinality(2 :e1 xsd:integer))
+         SubClassOf(:G DataSomeValuesFrom(:g xsd:string))
+         SubClassOf(DataSomeValuesFrom(:g xsd:string) :GOut)
+         SubClassOf(:K :L)",
+    );
+    for threads in [1, 4] {
+        let mut held = base.clone();
+        let mut k = Classifier::of(&held);
+        same_as_fresh(&mut k, &held, threads, "before the edits");
+        for edit in [
+            "SubClassOf(:K2 DataSomeValuesFrom(:g xsd:string))",
+            "SubClassOf(:M :L)",
+            "SubClassOf(:E2 DataSomeValuesFrom(:e1 xsd:int))",
+        ] {
+            let added = data_axioms(edit);
+            k.add(&added);
+            held.extend(added);
+            let out = same_as_fresh(&mut k, &held, threads, edit);
+            assert!(out.stats.incremental, "threads {threads}: {edit}");
+        }
+    }
+}
+
 #[test]
 fn random_horn_el_data_and_dtix_edit_sequences_match_fresh() {
     struct Rng(u64);

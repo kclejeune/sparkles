@@ -220,9 +220,9 @@ pub fn may_accept(ax: &AxiomKind) -> bool {
 
 /// [`may_accept`] for a run whose data properties are all the datatype checker's (roadmap
 /// item 768): data restrictions over one property are atoms too, and so are the domains,
-/// ranges and functionality of data properties. A universal or maximum data restriction
-/// in a negative position, which [`Norm::neg`] leaves out, is accepted here, since the
-/// answer only selects the axioms whose tier the run reports.
+/// ranges and functionality of data properties. A universal, maximum or exact data
+/// restriction in a negative position is accepted too, since [`Norm::neg`] takes it
+/// through its dual (roadmap item 1388).
 pub fn may_accept_data(ax: &AxiomKind) -> bool {
     use AxiomKind as K;
     use ClassExpression as C;
@@ -355,6 +355,8 @@ struct Out {
     /// restrictions as checker atoms (roadmap item 768)
     dt_ranges: Vec<(Role, super::dtcheck::range::Rid)>,
     functional: Vec<Role>,
+    /// the disjoint pairs of checker properties of such a run (roadmap item 1388)
+    dt_disjoint: Vec<(Role, Role)>,
 }
 
 #[derive(Clone, Copy)]
@@ -376,6 +378,7 @@ struct OutMark {
     inverse: bool,
     dt_ranges: usize,
     functional: usize,
+    dt_disjoint: usize,
 }
 
 impl Out {
@@ -398,6 +401,7 @@ impl Out {
             inverse: self.inverse,
             dt_ranges: self.dt_ranges.len(),
             functional: self.functional.len(),
+            dt_disjoint: self.dt_disjoint.len(),
         }
     }
 
@@ -419,6 +423,7 @@ impl Out {
         self.inverse = m.inverse;
         self.dt_ranges.truncate(m.dt_ranges);
         self.functional.truncate(m.functional);
+        self.dt_disjoint.truncate(m.dt_disjoint);
     }
 
     fn bytes(&self) -> usize {
@@ -442,7 +447,8 @@ impl Out {
             + self.low.capacity() * 4
             + self.least.capacity() * 20
             + self.dt_ranges.capacity() * 8
-            + self.functional.capacity() * 4;
+            + self.functional.capacity() * 4
+            + self.dt_disjoint.capacity() * 8;
         for es in &self.disjoint {
             tick(1)?;
             total += 24 + es.capacity() * 4;
@@ -488,6 +494,11 @@ impl Out {
         self.inverse |= o.inverse;
         self.dt_ranges.extend(o.dt_ranges);
         self.functional.extend(o.functional);
+        if self.dt_disjoint.is_empty() && self.dt_disjoint.capacity() == 0 {
+            self.dt_disjoint = o.dt_disjoint;
+        } else {
+            self.dt_disjoint.extend(o.dt_disjoint);
+        }
     }
 }
 
@@ -514,6 +525,15 @@ struct Norm<'a, 'b> {
 
 /// The largest minimum that becomes that many existential restrictions.
 pub(super) const MAX_MIN: u32 = 64;
+
+/// A clause head of two disjuncts, sorted and without a repeat.
+fn sorted2(a: Ex, b: Ex) -> Vec<Ex> {
+    match a.cmp(&b) {
+        std::cmp::Ordering::Less => vec![a, b],
+        std::cmp::Ordering::Equal => vec![a],
+        std::cmp::Ordering::Greater => vec![b, a],
+    }
+}
 
 /// Whether a class expression in a positive (`pos`) or negative position needs counting: a
 /// maximum above zero in a positive position or a minimum above one in a negative one, and
@@ -1222,6 +1242,34 @@ impl Norm<'_, '_> {
             C::ObjectHasSelf(_) => return Err("self restrictions"),
             C::DataSomeValuesFrom(..) | C::DataHasValue(..) if self.data => self.el(c)?,
             C::DataMinCardinality(..) if self.data => self.dt(c, false)?,
+            // ∀d.R ⊑ y is ⊤ ⊑ y ⊔ ∃d.¬R, and ≤n d.R ⊑ y is ⊤ ⊑ y ⊔ ≥(n+1) d.R, so the
+            // body keeps only atoms of the at-least kind (roadmap item 1388)
+            C::DataAllValuesFrom(..) | C::DataMaxCardinality(..)
+                if self.data && self.dual(c).is_some() =>
+            {
+                let dual = self.dual(c).expect("a data restriction with a dual");
+                let m = self.pos(&dual, d)?;
+                self.global_or(m)?
+            }
+            // =n d.R ⊑ y is ≥n d.R ⊑ y ⊔ ≥(n+1) d.R
+            C::DataExactCardinality(n, p, r) if self.data => {
+                let n1 = n.checked_add(1).ok_or("a cardinality too large")?;
+                let lo = self.dt(&C::DataMinCardinality(*n, p.clone(), r.clone()), false)?;
+                let hi = self.dt(&C::DataMinCardinality(n1, p.clone(), r.clone()), true)?;
+                if lo == BOTTOM || hi == TOP {
+                    return Ok(BOTTOM);
+                }
+                if lo == TOP && hi == BOTTOM {
+                    return Ok(TOP);
+                }
+                let y = self.it.fresh_class();
+                match (lo, hi) {
+                    (_, BOTTOM) => self.out.subs.push((lo, y)),
+                    (TOP, _) => self.out.clauses.push((Vec::new(), sorted2(hi, y))),
+                    _ => self.out.clauses.push((vec![lo], sorted2(hi, y))),
+                }
+                y
+            }
             _ => return Err("data restrictions"),
         })
     }
@@ -1243,6 +1291,17 @@ impl Norm<'_, '_> {
                 n.checked_add(1)?,
                 p.clone(),
                 f.clone(),
+            )),
+            // the data restrictions of a run whose data are the checker's: `∃d.¬R` for
+            // `∀d.R` and `≥(n+1) d.R` for `≤n d.R`, which keep every body atom of the
+            // at-least kind (roadmap item 1388)
+            C::DataAllValuesFrom(ps, r) if self.data && ps.len() == 1 => Some(
+                C::DataSomeValuesFrom(ps.clone(), DataRange::ComplementOf(Box::new(r.clone()))),
+            ),
+            C::DataMaxCardinality(n, d, r) if self.data => Some(C::DataMinCardinality(
+                n.checked_add(1)?,
+                d.clone(),
+                r.clone(),
             )),
             _ => None,
         }
@@ -1820,6 +1879,52 @@ impl Norm<'_, '_> {
                 self.out.functional.push(r);
                 Ok(())
             }
+            // the pairs of a disjointness of checker properties, which the components put
+            // in one component and the checker reads as disjoint pairs, as the Horn rules
+            // take them; one with a property outside the checker, such as the top or
+            // bottom data property, is left out (roadmap item 1388)
+            K::DisjointDataProperties(ps) if self.data => {
+                let slice = ps.as_slice();
+                let mut work = 0usize;
+                for d in slice {
+                    work += 1;
+                    if work.is_multiple_of(super::index::POLL_WORK) && (self.stop)() {
+                        self.halt = Some(Halt::Stopped);
+                        return Err("cancelled");
+                    }
+                    if !self.it.dt_checker(d) {
+                        return Err("a data property outside the datatype checker");
+                    }
+                }
+                let other_bytes = self
+                    .out
+                    .bytes()
+                    .saturating_sub(self.out.dt_disjoint.capacity() * 8);
+                super::horn::emit_role_pairs(
+                    slice,
+                    false,
+                    self.it,
+                    |it, d| Ok(it.role(RoleName::Data(d.clone()))),
+                    &mut self.out.dt_disjoint,
+                    other_bytes,
+                    self.budget.as_deref_mut(),
+                    self.stop,
+                    &mut self.halt,
+                )
+            }
+            // a definition outside OWL 2 EL, which the checker's atoms read in place of its
+            // datatype, as the Horn rules take it; another definition of the same
+            // datatype and one of a reserved name stay out
+            K::DatatypeDefinition(d, r)
+                if self.data
+                    && !vocab::is_reserved(d.as_str())
+                    && self.it.dt_run.as_ref().is_some_and(|run| {
+                        run.defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
+                    }) =>
+            {
+                self.it.dt_range(&DataRange::Datatype(d.clone()))?;
+                Ok(())
+            }
             _ => Err("an axiom Tier D does not take"),
         }
     }
@@ -2155,6 +2260,7 @@ fn normalize_within(
     ax.ranges.append(&mut all.ranges);
     ax.dt_ranges.append(&mut all.dt_ranges);
     ax.functional.append(&mut all.functional);
+    ax.dt_disjoint.append(&mut all.dt_disjoint);
     // a domain of r is a range of r⁻, which the successors of r⁻ take at once
     let domains: Vec<(Role, Ex)> = ax
         .subs

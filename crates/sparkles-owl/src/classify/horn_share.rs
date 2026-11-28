@@ -121,7 +121,16 @@ fn refusing(
         if !s.tick() {
             return Err(Halt::Stopped);
         }
-        let takes = s.tier_d_needs_counting(k)
+        let needs = s.tier_d_needs_counting(k);
+        if s.halted {
+            return Err(Halt::Stopped);
+        }
+        // an axiom that the attempt's normalization always leaves out makes the attempt
+        // decline, so the probe does not ask for it (roadmap item 1387)
+        if unrooted && s.declines {
+            return Ok(Some(i));
+        }
+        let takes = needs
             && match reduction {
                 None => s.horn_takes(k),
                 Some((red, original)) => s.horn_takes_origin(k, red, original),
@@ -285,6 +294,9 @@ enum Key<'a> {
 struct Td {
     counting: bool,
     other: bool,
+    /// the data attempt's normalization leaves the axiom out whatever the rest of the run
+    /// holds, as it does a data restriction over several properties
+    declines: bool,
 }
 
 /// What one Horn inclusion `⊓lhs ⊑ ⊔rhs` holds as its flattening reads it.
@@ -349,6 +361,9 @@ struct Scan<'a> {
     /// walk takes a data restriction as the datatype checker does and reports an axiom as
     /// left out for any reason, and the Horn walk reads a data restriction as taken
     data: bool,
+    /// whether the last Tier D walk of a data attempt met a construct that its
+    /// normalization always leaves out, so that the attempt would decline
+    declines: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -368,6 +383,7 @@ impl<'a> Scan<'a> {
             path: [(Key::Fresh(u32::MAX), false); ROLE_DEPTH],
             path_len: 0,
             data: false,
+            declines: false,
         }
     }
 
@@ -483,6 +499,7 @@ impl<'a> Scan<'a> {
     /// Whether the rooted Tier D normalization without counting leaves the axiom out for
     /// a construct that needs counting and for nothing else.
     fn tier_d_needs_counting(&mut self, k: &AxiomKind) -> bool {
+        self.declines = false;
         let mut f = Td::default();
         match k {
             K::FunctionalObjectProperty(p)
@@ -564,6 +581,7 @@ impl<'a> Scan<'a> {
             _ => return false,
         }
         if self.data {
+            self.declines = f.declines && !self.halted;
             // any reason the unrooted normalization may leave the axiom out
             return (f.counting || f.other) && !self.halted;
         }
@@ -688,12 +706,16 @@ impl<'a> Scan<'a> {
                 }
             }
             C::ObjectHasValue(p, _) | C::ObjectHasSelf(p) => self.td_role(p, f),
-            // The unrooted normalization of a data attempt refuses an exact cardinality in a
-            // negative position. It also refuses a universal or a maximum in a negative
-            // position and a restriction over several properties, which this scan takes as
-            // checker atoms, so such an axiom costs an attempt that declines and never an
-            // answer (roadmap item 1387).
-            C::DataExactCardinality(..) if self.data && pol.neg => f.other = true,
+            // The unrooted normalization of a data attempt takes a universal, a maximum or
+            // an exact cardinality in a negative position through its dual (roadmap item
+            // 1388), and refuses a restriction over several properties, which makes the
+            // attempt decline, so the probe asks for none (roadmap item 1387).
+            C::DataSomeValuesFrom(ps, _) | C::DataAllValuesFrom(ps, _)
+                if self.data && ps.len() != 1 =>
+            {
+                f.other = true;
+                f.declines = true;
+            }
             C::DataSomeValuesFrom(..)
             | C::DataAllValuesFrom(..)
             | C::DataHasValue(..)
@@ -1773,7 +1795,9 @@ mod tests {
     }
 
     /// Whatever the unrooted data normalization may leave out and the Horn rules take
-    /// refuses: a key, an exact data cardinality in a negative position, a nominal.
+    /// refuses: a key, a nominal. An exact data cardinality in a negative position is taken
+    /// through its dual (roadmap item 1388), and a data restriction over several properties
+    /// refuses whether or not the Horn rules take it (roadmap item 1387).
     #[test]
     fn the_unrooted_data_check_refuses_on_any_horn_loss() {
         let key = K::HasKey(
@@ -1783,7 +1807,18 @@ mod tests {
         );
         assert_eq!(unrooted(&[key]), Some(0));
         let exact = sub(C::DataExactCardinality(1, dprop(), None), class("A"));
-        assert_eq!(unrooted(&[exact]), Some(0));
+        assert_eq!(unrooted(std::slice::from_ref(&exact)), None);
+        let wide = sub(
+            class("A"),
+            or([
+                class("B"),
+                C::DataSomeValuesFrom(
+                    vec![dprop(), DataProperty::new("http://example.org/e")],
+                    DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+                ),
+            ]),
+        );
+        assert_eq!(unrooted(&[exact.clone(), wide]), Some(1));
         let a = Individual::named("http://example.org/a");
         let nominal = sub(
             class("A"),
