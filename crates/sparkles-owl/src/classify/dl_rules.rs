@@ -37,9 +37,10 @@
 //! successors it registered with or to the predecessors it holds, as the EL rules do.
 
 use super::dl_clause::{
-    Clause, EQ, F, Lit, Lits, Made, NE, RL, RTerm, RY, Store, Table, Term, X, XL, Y,
-    hash_table_bytes, map_vec_bytes, map_vec_push, map_vec_push_bound, next_hash_table_bytes,
-    next_vec_cap, set_insert_bound, set_insert_delta, vec_grow_bound, vec_push_delta,
+    Clause, EQ, F, Lit, Lits, Made, NE, RL, RTerm, RY, Store, Table, Term, X, XL, XLit, Y,
+    admit_lit, hash_table_bytes, map_vec_bytes, map_vec_push, map_vec_push_bound,
+    next_hash_table_bytes, next_vec_cap, set_insert_bound, set_insert_delta, vec_grow_bound,
+    vec_push_delta,
 };
 use super::index::{BOTTOM, Ex, Index, Node, POLL_CHANGED, Role, TOP};
 use super::saturate::{Concl, DlGuard, DynamicBudget, Guard, Sink, State, flatten, table_bytes};
@@ -440,7 +441,7 @@ impl DlIx {
     /// With counting, whether a role literal below t can hold over a successor term, so
     /// that a clause with the body atom `t(y, x)` can meet a predecessor.
     #[inline]
-    fn carries(&self, t: Role) -> bool {
+    pub(super) fn carries(&self, t: Role) -> bool {
         !self.counting || self.carry.get(t as usize).copied().unwrap_or(false)
     }
 
@@ -2676,10 +2677,10 @@ fn for_each_partner_rl(
 
 /// The successor terms with a role below `t`, each with its premises: the unit existential
 /// restrictions, and the stored clauses whose maximal literal is a role below t.
-fn partners_rf(ix: &Index, st: &State, t: Role) -> Vec<(Ex, Vec<Side>)> {
+fn partners_rf(ix: &Index, st: &State, t: Role, allow_uncarried: bool) -> Vec<(Ex, Vec<Side>)> {
     let dx = dix(ix);
     let mut out: Vec<(Ex, Vec<Side>)> = Vec::new();
-    if t < dx.base && !dx.reaches(t) && !dx.counting || !dx.carries(t) {
+    if !allow_uncarried && (t < dx.base && !dx.reaches(t) && !dx.counting || !dx.carries(t)) {
         return out;
     }
     let mut units: Vec<Ex> = Vec::new();
@@ -5712,12 +5713,22 @@ fn for_each_holder(
     }
 }
 
+#[derive(Clone, Copy)]
+enum AtMostFixed<'a> {
+    Edge(RTerm, &'a Side),
+    Predecessor,
+}
+
+fn has_predecessor(st: &State) -> bool {
+    !st.back.is_empty() || dl(st).is_some_and(|d| !d.dpreds.is_empty())
+}
+
 /// The at-most restriction `≤n q` of a holder: each choice of n+1 different neighbour
-/// terms, among the predecessor and the successor terms that x reaches by a role below q,
+/// terms that x reaches by a role below q, including rooted edges to ground terms,
 /// with a premise for each and for the holder, gives the equalities of every pair (DL4).
-/// The predecessor is a neighbour through the body atom `q(x, y)`. `fixed` is a new premise
-/// of one successor term, which the inference must use, and `holder` the holder's borrowed
-/// premise source. Compact candidate metadata buffers (`refs`, `cands`) are pre-admitted
+/// The predecessor is a neighbour through the body atom `q(x, y)`. A fixed candidate is
+/// the neighbour whose premise arrived last, and `holder` is the holder's borrowed premise
+/// source. Compact candidate metadata buffers (`refs`, `cands`) are pre-admitted
 /// before allocation and remain covered for their full lifetime across product reservations
 /// and prune.
 #[allow(clippy::too_many_arguments)]
@@ -5727,7 +5738,7 @@ fn at_most<S: Sink>(
     n: u32,
     q: Role,
     holder: Holder<'_>,
-    fixed: Option<(Ex, &Side)>,
+    fixed: Option<AtMostFixed<'_>>,
     extra: &[Ex],
     found: &mut Found,
     guard: &mut Guard<'_, S>,
@@ -5740,7 +5751,7 @@ fn at_most<S: Sink>(
         Refs(usize, usize),
     }
     struct AtMostCand {
-        term: Term,
+        term: RTerm,
         kind: CandKind,
         count: usize,
         bytes: usize,
@@ -5784,6 +5795,11 @@ fn at_most<S: Sink>(
         return false;
     };
 
+    let predecessor_only = matches!(fixed, Some(AtMostFixed::Predecessor));
+    let fixed = match fixed {
+        Some(AtMostFixed::Edge(t, p)) => Some((t, p)),
+        _ => None,
+    };
     let fixed_bytes = if let Some((_, p)) = fixed {
         let Some(b) =
             side_exact_bytes(p.0.len(), p.1.len()).and_then(|sb| sb.checked_add(size_of::<Side>()))
@@ -5797,7 +5813,12 @@ fn at_most<S: Sink>(
     };
 
     // 2. Count unit successor terms and non-unit stored role clause references (0 allocs).
-    let has_y = dx.inv(ix, q).filter(|&i| dx.carries(i));
+    let mixed = dx.root.is_some() && super::dl_root::count::enabled();
+    // Pred checks this body atom against the predecessor's actual role premises.
+    let has_y = dx
+        .inv(ix, q)
+        .filter(|&i| dx.carries(i) || mixed && has_predecessor(st));
+    debug_assert!(!predecessor_only || has_y.is_some());
     let rf_possible = !((q < dx.base && !dx.reaches(q) && !dx.counting) || !dx.carries(q));
     let is_unit_rf = |e: Ex| -> bool {
         q < dx.base
@@ -5814,7 +5835,7 @@ fn at_most<S: Sink>(
             for &e in below {
                 if st.subs.contains(&e) && into_nominal(ix, e).is_none() {
                     units_count += 1;
-                    if fixed.is_some_and(|(g, _)| g == e) {
+                    if fixed.is_some_and(|(g, _)| g == RTerm::Fx(e)) {
                         fixed_in_units = true;
                     }
                 }
@@ -5825,7 +5846,7 @@ fn at_most<S: Sink>(
                     && into_nominal(ix, e).is_none()
                 {
                     units_count += 1;
-                    if fixed.is_some_and(|(g, _)| g == e) {
+                    if fixed.is_some_and(|(g, _)| g == RTerm::Fx(e)) {
                         fixed_in_units = true;
                     }
                 }
@@ -5834,8 +5855,11 @@ fn at_most<S: Sink>(
     }
 
     let mut refs_len = 0usize;
-    let mut fixed_in_refs = false;
-    if rf_possible && let Some(d) = dl(st) {
+    // The carried-role estimate describes ordinary existential witnesses. A
+    // rooted store can also hold an actual role premise from a rewrite.
+    if (rf_possible || mixed)
+        && let Some(d) = dl(st)
+    {
         for (&s, v) in &d.store.by_rl {
             if dx.sub(ix, s, q) {
                 for &i in v {
@@ -5849,8 +5873,7 @@ fn at_most<S: Sink>(
                     if is_unit_rf(f) {
                         continue;
                     }
-                    if fixed.is_some_and(|(g, _)| g == f) {
-                        fixed_in_refs = true;
+                    if fixed.is_some_and(|(g, _)| g == RTerm::Fx(f)) {
                         continue;
                     }
                     let Some(nr) = refs_len.checked_add(1) else {
@@ -5863,8 +5886,29 @@ fn at_most<S: Sink>(
         }
     }
 
-    // 3. Admit and build exact-capacity `refs` metadata buffer (12/16 B per clause, no `Side`s).
-    let Some(refs_bytes) = refs_len.checked_mul(size_of::<(Ex, u32, Lit)>()) else {
+    let rf_refs_len = refs_len;
+    let mut mixed_overflow = false;
+    if mixed
+        && !super::dl_root::count::local_edges(ix, st, q, found, guard, |t, _, _| {
+            if fixed.is_some_and(|(g, _)| g == t) {
+                return true;
+            }
+            let Some(n) = refs_len.checked_add(1) else {
+                mixed_overflow = true;
+                return false;
+            };
+            refs_len = n;
+            true
+        })
+    {
+        if mixed_overflow {
+            guard.speculative_overflow();
+        }
+        return false;
+    }
+
+    // 3. Admit and build exact-capacity edge references, without materializing sides.
+    let Some(refs_bytes) = refs_len.checked_mul(size_of::<(RTerm, u32, Lit)>()) else {
         guard.speculative_overflow();
         return false;
     };
@@ -5875,8 +5919,8 @@ fn at_most<S: Sink>(
     if !guard.ensure_admitted(need_refs) {
         return false;
     }
-    let mut refs: Vec<(Ex, u32, Lit)> = Vec::with_capacity(refs_len);
-    if refs_len > 0
+    let mut refs: Vec<(RTerm, u32, Lit)> = Vec::with_capacity(refs_len);
+    if rf_refs_len > 0
         && let Some(d) = dl(st)
     {
         for (&s, v) in &d.store.by_rl {
@@ -5889,38 +5933,52 @@ fn at_most<S: Sink>(
                         continue;
                     };
                     let f = l.fun();
-                    if is_unit_rf(f) || fixed.is_some_and(|(g, _)| g == f) {
+                    if is_unit_rf(f) || fixed.is_some_and(|(g, _)| g == RTerm::Fx(f)) {
                         continue;
                     }
-                    refs.push((f, i, l));
+                    refs.push((RTerm::Fx(f), i, l));
                 }
             }
         }
-        refs.sort_unstable();
+    }
+    if mixed
+        && refs.len() < refs_len
+        && !super::dl_root::count::local_edges(ix, st, q, found, guard, |t, i, l| {
+            if fixed.is_none_or(|(g, _)| g != t) {
+                refs.push((t, i, l));
+            }
+            true
+        })
+    {
+        drop(refs);
+        guard.release_to(found.held_bytes());
+        return false;
     }
     debug_assert_eq!(refs.len(), refs_len);
+    refs.sort_unstable();
     debug_assert_eq!(refs.capacity(), refs_len);
 
     // 4. Count exact candidate terms and check bounds BEFORE allocating `cands`.
-    let mut distinct_ref_fs = 0usize;
-    let mut prev_f: Option<Ex> = None;
+    let mut distinct_ref_terms = 0usize;
+    let mut prev_term: Option<RTerm> = None;
     for &(f, _, _) in &refs {
-        if prev_f != Some(f) {
-            distinct_ref_fs += 1;
-            prev_f = Some(f);
+        if prev_term != Some(f) {
+            distinct_ref_terms += 1;
+            prev_term = Some(f);
         }
     }
     let fixed_extra = usize::from(fixed.is_some() && !fixed_in_units);
-    let cand_len = usize::from(has_y.is_some()) + units_count + distinct_ref_fs + fixed_extra;
+    let cand_len = usize::from(has_y.is_some()) + units_count + distinct_ref_terms + fixed_extra;
     let k = n as usize + 1;
     if cand_len < k {
         drop(refs);
         guard.release_to(found.held_bytes());
         return true;
     }
-    let subsets = match fixed {
-        Some(_) => choose(cand_len - 1, k - 1),
-        None => choose(cand_len, k),
+    let subsets = if predecessor_only || fixed.is_some() {
+        choose(cand_len - 1, k - 1)
+    } else {
+        choose(cand_len, k)
     };
     let payload = subsets.saturating_mul(k * (k - 1) / 2 + k + 1);
     if k > AT_MOST_WIDEST || subsets > AT_MOST_SUBSETS || payload > AT_MOST_PAYLOAD {
@@ -5965,7 +6023,7 @@ fn at_most<S: Sink>(
     let mut cands: Vec<AtMostCand> = Vec::with_capacity(cand_len);
     if let Some(i) = has_y {
         cands.push(AtMostCand {
-            term: Term::Y,
+            term: RTerm::Y,
             kind: CandKind::Y(i),
             count: 1,
             bytes: size_of::<Side>() + size_of::<Lit>(),
@@ -5975,16 +6033,16 @@ fn at_most<S: Sink>(
     if rf_possible && q < dx.base {
         let below = dx.below.get(q as usize).map_or(&[][..], |v| v.as_slice());
         let mut push_unit = |e: Ex| {
-            if fixed.is_some_and(|(g, _)| g == e) {
+            if fixed.is_some_and(|(g, _)| g == RTerm::Fx(e)) {
                 cands.push(AtMostCand {
-                    term: Term::Fun(e),
+                    term: RTerm::Fx(e),
                     kind: CandKind::Fixed,
                     count: 1,
                     bytes: fixed_bytes,
                 });
             } else {
                 cands.push(AtMostCand {
-                    term: Term::Fun(e),
+                    term: RTerm::Fx(e),
                     kind: CandKind::Unit,
                     count: 1,
                     bytes: size_of::<Side>(),
@@ -6006,17 +6064,6 @@ fn at_most<S: Sink>(
                 }
             }
         }
-    }
-    if let Some((g, _)) = fixed
-        && fixed_in_refs
-        && !fixed_in_units
-    {
-        cands.push(AtMostCand {
-            term: Term::Fun(g),
-            kind: CandKind::Fixed,
-            count: 1,
-            bytes: fixed_bytes,
-        });
     }
     if !refs.is_empty()
         && let Some(d) = dl(st)
@@ -6056,7 +6103,7 @@ fn at_most<S: Sink>(
                 return false;
             };
             cands.push(AtMostCand {
-                term: Term::Fun(f),
+                term: f,
                 kind: CandKind::Refs(start, end),
                 count,
                 bytes,
@@ -6064,137 +6111,141 @@ fn at_most<S: Sink>(
             start = end;
         }
     }
-    cands[fun_start..].sort_unstable_by_key(|c| match c.term {
-        Term::Fun(f) => f,
-        Term::Y => Ex::MAX,
+    if let Some((g, _)) = fixed
+        && !fixed_in_units
+    {
+        cands.push(AtMostCand {
+            term: g,
+            kind: CandKind::Fixed,
+            count: 1,
+            bytes: fixed_bytes,
+        });
+    }
+    cands[fun_start..].sort_unstable_by_key(|c| c.term);
+    let must = fixed.map(|(g, _)| {
+        fun_start
+            + cands[fun_start..]
+                .binary_search_by_key(&g, |c| c.term)
+                .expect("fixed candidate")
     });
-    let must = if let Some((g, _)) = fixed {
-        if let Some(pos) = cands[fun_start..]
-            .iter()
-            .position(|c| c.term == Term::Fun(g))
-        {
-            Some(fun_start + pos)
-        } else {
-            cands.push(AtMostCand {
-                term: Term::Fun(g),
-                kind: CandKind::Fixed,
-                count: 1,
-                bytes: fixed_bytes,
-            });
-            Some(cands.len() - 1)
-        }
-    } else {
-        None
-    };
     debug_assert_eq!(cands.len(), cand_len);
     debug_assert_eq!(cands.capacity(), cand_len);
 
-    // 6. Enumerate k-subsets with stack-allocated `pick`, admitting each product with
-    //    `setup_bytes` live and materializing premise lists ONLY after slot admission.
+    // 6. Admit each product before constructing its equalities and premise lists.
     let mut pick = [0usize; AT_MOST_WIDEST];
     for (idx, slot) in pick[..k].iter_mut().enumerate() {
         *slot = idx;
     }
+    // In a predecessor replay, leave the y candidate at position zero.
+    let first_movable = usize::from(predecessor_only);
     let mut ok = true;
-    loop {
+    'subsets: loop {
+        if guard.stopped() {
+            ok = false;
+            break;
+        }
         let cur = &pick[..k];
         if must.is_none_or(|m| cur.contains(&m)) {
-            let empty_cand = cur.iter().any(|&i| cands[i].count == 0);
-            if !empty_cand {
-                let mut eqs_len = extra.len();
-                let mut max_len = holder_count;
-                let mut prod_bytes = (1 + k)
-                    .checked_mul(size_of::<Vec<Side>>())
-                    .and_then(|b| b.checked_add(holder_bytes));
-                for (a, &i) in cur.iter().enumerate() {
-                    max_len = max_len.max(cands[i].count);
-                    prod_bytes = prod_bytes.and_then(|b| b.checked_add(cands[i].bytes));
-                    for &j in &cur[a + 1..] {
-                        if let Made::Lit(_) = Lit::eq(cands[i].term, cands[j].term) {
-                            eqs_len += 1;
-                        }
-                    }
-                }
-                let Some(prod_bytes) =
-                    prod_bytes.and_then(|b| b.checked_add(side_exact_bytes(0, eqs_len)?))
-                else {
+            let mut max_len = holder_count;
+            let mut prod_bytes = (1 + k)
+                .checked_mul(size_of::<Vec<Side>>())
+                .and_then(|b| b.checked_add(holder_bytes));
+            for &i in cur {
+                max_len = max_len.max(cands[i].count);
+                prod_bytes = prod_bytes.and_then(|b| b.checked_add(cands[i].bytes));
+            }
+            let Some(eqs_len) = extra.len().checked_add(k * (k - 1) / 2) else {
+                guard.speculative_overflow();
+                ok = false;
+                break;
+            };
+            let Some(prod_bytes) =
+                prod_bytes.and_then(|b| b.checked_add(side_exact_bytes(0, eqs_len)?))
+            else {
+                guard.speculative_overflow();
+                ok = false;
+                break;
+            };
+            let prune_scratch = if max_len < 2 {
+                0
+            } else {
+                let Some(ps) = max_len.checked_mul(PRUNE_SCRATCH_ELEM) else {
                     guard.speculative_overflow();
                     ok = false;
                     break;
                 };
-                let prune_scratch = if max_len < 2 {
-                    0
-                } else {
-                    let Some(ps) = max_len.checked_mul(PRUNE_SCRATCH_ELEM) else {
-                        guard.speculative_overflow();
+                ps
+            };
+            if !found.reserve_prod_admitted(prod_bytes, prune_scratch, setup_bytes, guard) {
+                ok = false;
+                break;
+            }
+            let mut head = Vec::with_capacity(eqs_len);
+            head.extend(extra.iter().map(|&a| Lit::x(a)));
+            for (a, &i) in cur.iter().enumerate() {
+                for &j in &cur[a + 1..] {
+                    let v = XLit::Eq(cands[i].term, cands[j].term);
+                    let made = admit_lit(v, |s| dx.inv(ix, s), guard);
+                    let Some(Made::Lit(l)) = made else {
+                        debug_assert!(
+                            made.is_none(),
+                            "distinct neighbours give an equality literal"
+                        );
                         ok = false;
-                        break;
+                        break 'subsets;
                     };
-                    ps
-                };
-                if !found.push_product_admitted(
-                    prod_bytes,
-                    prune_scratch,
-                    setup_bytes,
-                    false,
-                    || {
-                        let mut lists: Vec<Vec<Side>> = Vec::with_capacity(1 + k);
-                        let mut h_list = Vec::with_capacity(holder_count);
-                        for_each_holder(st, holder, |pb, ph, without| {
-                            h_list.push(merge_parts(&empty_side, pb, ph, without, None));
-                            true
-                        });
-                        lists.push(h_list);
-                        let mut eqs: Vec<Lit> = Vec::with_capacity(eqs_len);
-                        eqs.extend(extra.iter().map(|&a| Lit::x(a)));
-                        let store = dl(st).map(|d| &d.store);
-                        for (a, &i) in cur.iter().enumerate() {
-                            let cand = &cands[i];
-                            let list = match cand.kind {
-                                CandKind::Y(inv_q) => vec![(vec![Lit::ry(inv_q)], Vec::new())],
-                                CandKind::Unit => vec![unit()],
-                                CandKind::Fixed => {
-                                    let (_, p) = fixed.expect("fixed candidate");
-                                    vec![(p.0.clone(), p.1.clone())]
-                                }
-                                CandKind::Refs(start, end) => {
-                                    let store = store.expect("dl store for role refs");
-                                    let mut v = Vec::with_capacity(end - start);
-                                    for &(_, ci, l) in &refs[start..end] {
-                                        let cl = &store.clauses[ci as usize].c;
-                                        v.push(merge_parts(
-                                            &empty_side,
-                                            cl.body(),
-                                            cl.head(),
-                                            Some(l),
-                                            None,
-                                        ));
-                                    }
-                                    v
-                                }
-                            };
-                            lists.push(list);
-                            for &j in &cur[a + 1..] {
-                                if let Made::Lit(l) = Lit::eq(cands[i].term, cands[j].term) {
-                                    eqs.push(l);
-                                }
-                            }
-                        }
-                        (lists, (Vec::new(), eqs))
-                    },
-                    guard,
-                ) {
-                    ok = false;
-                    break;
+                    head.push(l);
                 }
             }
+
+            let mut lists = Vec::with_capacity(1 + k);
+            let mut h_list = Vec::with_capacity(holder_count);
+            for_each_holder(st, holder, |pb, ph, without| {
+                h_list.push(merge_parts(&empty_side, pb, ph, without, None));
+                true
+            });
+            lists.push(h_list);
+            let store = dl(st).map(|d| &d.store);
+            for &i in cur {
+                let list = match cands[i].kind {
+                    CandKind::Y(inv_q) => vec![(vec![Lit::ry(inv_q)], Vec::new())],
+                    CandKind::Unit => vec![unit()],
+                    CandKind::Fixed => {
+                        let (_, p) = fixed.expect("fixed candidate");
+                        vec![(p.0.clone(), p.1.clone())]
+                    }
+                    CandKind::Refs(start, end) => {
+                        let store = store.expect("dl store for role refs");
+                        let mut v = Vec::with_capacity(end - start);
+                        for &(_, ci, l) in &refs[start..end] {
+                            let cl = &store.clauses[ci as usize].c;
+                            v.push(merge_parts(
+                                &empty_side,
+                                cl.body(),
+                                cl.head(),
+                                Some(l),
+                                None,
+                            ));
+                        }
+                        v
+                    }
+                };
+                lists.push(list);
+            }
+            let base = (Vec::new(), head);
+            debug_assert_eq!(
+                prod_inner_bytes(lists.capacity(), &lists, &base),
+                prod_bytes
+            );
+            found.products(lists, base);
+            guard.release_to(found.held_bytes() + setup_bytes);
         }
         // the next subset in lexicographic order
         let m = cands.len();
         let mut i = k;
         let mut done = false;
         loop {
-            if i == 0 {
+            if i == first_movable {
                 done = true;
                 break;
             }
@@ -6266,34 +6317,8 @@ fn on_rl<S: Sink>(
     if !dx.counting {
         return true;
     }
-    for &(m, n, q) in &dx.atmosts {
-        if dx.sub(ix, s, q)
-            && !at_most(
-                ix,
-                st,
-                n,
-                q,
-                Holder::Class(m),
-                Some((f, prem)),
-                &[],
-                found,
-                guard,
-            )
-        {
-            return false;
-        }
-    }
-    // item 728 / item 896 (R4) lazy clauses, with the new premise fixed in the product
-    for (lguard, n, q, head) in &dx.lazy {
-        let holder = match *lguard {
-            Some(g) => Holder::Class(g),
-            None => Holder::Unit,
-        };
-        if dx.sub(ix, s, *q)
-            && !at_most(ix, st, *n, *q, holder, Some((f, prem)), head, found, guard)
-        {
-            return false;
-        }
+    if !at_most_edge(ix, st, s, RTerm::Fx(f), prem, found, guard) {
+        return false;
     }
     found.rule = "qual";
     for (k, &(r, b)) in dx.quals.iter().enumerate() {
@@ -6329,6 +6354,59 @@ fn on_rl<S: Sink>(
     true
 }
 
+/// An edge from x arrived after the holder or the other neighbours.
+fn at_most_edge<S: Sink>(
+    ix: &Index,
+    st: &State,
+    s: Role,
+    term: RTerm,
+    prem: &Side,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> bool {
+    let dx = dix(ix);
+    for &(m, n, q) in &dx.atmosts {
+        if dx.sub(ix, s, q)
+            && !at_most(
+                ix,
+                st,
+                n,
+                q,
+                Holder::Class(m),
+                Some(AtMostFixed::Edge(term, prem)),
+                &[],
+                found,
+                guard,
+            )
+        {
+            return false;
+        }
+    }
+    // item 728 / item 896 (R4) lazy clauses, with the new premise fixed in the product
+    for (lguard, n, q, head) in &dx.lazy {
+        let holder = match *lguard {
+            Some(g) => Holder::Class(g),
+            None => Holder::Unit,
+        };
+        if dx.sub(ix, s, *q)
+            && !at_most(
+                ix,
+                st,
+                *n,
+                *q,
+                holder,
+                Some(AtMostFixed::Edge(term, prem)),
+                head,
+                found,
+                guard,
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// The rules of a new premise `prem` of `b(x)` for the qualified roles `S_B` with B = b:
 /// `S(z, x) ∧ b(x) → S_B(z, x)` with z ↦ y, which the body atom `S(y, x)` carries, and
 /// with z ↦ f(x) for each premise of `S(f(x), x)`.
@@ -6345,9 +6423,11 @@ fn on_filler<S: Sink>(
     let Some(qs) = dx.quals_of.get(&b) else {
         return true;
     };
+    // Rooted Eq can supply role premises outside the implicit witness estimate.
+    let mixed = dx.root.is_some() && super::dl_root::count::enabled();
     for &q in qs {
         let r = dx.quals[((q - dx.base) / 2) as usize].0;
-        if dx.carries(r) {
+        if dx.carries(r) || mixed {
             let Some(bytes) = side_exact_bytes(prem.0.len() + 1, prem.1.len() + 1) else {
                 guard.speculative_overflow();
                 return false;
@@ -6369,7 +6449,7 @@ fn on_filler<S: Sink>(
             }
         }
         if let Some(i) = dx.inv(ix, r) {
-            for (f, ps) in partners_rf(ix, st, i) {
+            for (f, ps) in partners_rf(ix, st, i, mixed) {
                 for p in ps {
                     let add = Lit::rl(f, q ^ 1);
                     let Some(bytes) = side_parts_bytes(prem, &p.0, &p.1, None, Some(add)) else {
@@ -6384,6 +6464,44 @@ fn on_filler<S: Sink>(
         }
     }
     true
+}
+
+/// The first predecessor makes the guarded counting cases outside `carries` relevant.
+/// Replay the stored maxima, making only products that need the predecessor.
+fn replay_counting_predecessor<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+    let dx = dix(ix);
+    if !super::dl_root::count::enabled() {
+        return;
+    }
+    let maxima =
+        dx.atmosts
+            .iter()
+            .map(|&(m, n, q)| (Holder::Class(m), n, q, &[][..]))
+            .chain(dx.lazy.iter().map(|(m, n, q, head)| {
+                (m.map_or(Holder::Unit, Holder::Class), *n, *q, head.as_ref())
+            }));
+    let mut guard = Guard::new(out);
+    let mut found = Found::default();
+    for (holder, n, q, head) in maxima {
+        if guard.stopped()
+            || dx.inv(ix, q).is_some_and(|i| !dx.carries(i))
+                && !at_most(
+                    ix,
+                    st,
+                    n,
+                    q,
+                    holder,
+                    Some(AtMostFixed::Predecessor),
+                    head,
+                    &mut found,
+                    &mut guard,
+                )
+        {
+            mark_interrupted(st);
+            return;
+        }
+    }
+    drain_admitted(ix, st, found, &mut guard);
 }
 
 /// `l` with its successor term f(x) replaced by t, the Eq rule's conclusion literal.
@@ -6653,7 +6771,7 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
     alls(ix, d, &mut ps);
     for &(t, c) in &ps {
         // over the successors
-        for (e, prems) in partners_rf(ix, st, t) {
+        for (e, prems) in partners_rf(ix, st, t, false) {
             for p in prems {
                 let add = Lit::f(e, c);
                 let Some(bytes) = side_parts_bytes(&p, &[], &[], None, Some(add)) else {
@@ -6794,7 +6912,15 @@ fn rooted_max<S: Sink>(
     if dx.counting && matches!(l.kind(), X | Y | F) && super::dl_root::count::enabled() {
         let inv = |s| dx.inv(ix, s);
         if let super::dl_clause::XLit::Atom(a, t) = guard.dl().lits.view(l, inv)
-            && !super::dl_root::count::on_filler(ix, st, a, t, prem, found, guard)
+            && !super::dl_root::count::on_filler(ix, st, a, t, prem, gbody, found, guard)
+        {
+            return false;
+        }
+    }
+    if dx.counting && l.kind() == XL && super::dl_root::count::enabled() {
+        let inv = |s| dx.inv(ix, s);
+        if let Some((s, t)) = super::dl_root::count::local_edge(guard.dl().lits.view(l, inv), inv)
+            && !at_most_edge(ix, st, s, t, prem, found, guard)
         {
             return false;
         }
@@ -6842,7 +6968,7 @@ fn rooted_unit<S: Sink>(
         query: query_of(ix, me),
     };
     let count = dx.counting && super::dl_root::count::enabled();
-    if count && !super::dl_root::count::on_filler(ix, st, d, RTerm::X, &u, found, guard) {
+    if count && !super::dl_root::count::on_filler(ix, st, d, RTerm::X, &u, false, found, guard) {
         return false;
     }
     if !q.on_unit(st, XLit::Atom(d, RTerm::X), found, guard) {
@@ -6882,7 +7008,8 @@ fn rooted_unit<S: Sink>(
         for &a in dx.core(d) {
             if a != TOP
                 && (!q.on_unit(st, XLit::Atom(a, f), found, guard)
-                    || count && !super::dl_root::count::on_filler(ix, st, a, f, &u, found, guard))
+                    || count
+                        && !super::dl_root::count::on_filler(ix, st, a, f, &u, false, found, guard))
             {
                 return false;
             }
@@ -7122,7 +7249,8 @@ pub(super) fn pred_id<S: Sink>(x: &mut DlSt, i: u32, out: &mut S) -> Option<u32>
 /// A new backward link from `e` by `r`: the source takes the clauses over the predecessor
 /// that the role meets, and with counting the propagations whose role is not above r.
 pub fn back<S: Sink>(ix: &Index, me: Ex, st: &mut State, e: Ex, r: Role, out: &mut S) {
-    if dix(ix).counting {
+    let dx = dix(ix);
+    if dx.counting {
         let props: Vec<(Role, Ex)> = st
             .props
             .iter()
@@ -7138,6 +7266,14 @@ pub fn back<S: Sink>(ix: &Index, me: Ex, st: &mut State, e: Ex, r: Role, out: &m
                 out.send(e, Concl::PredC(me, id));
             }
         }
+    }
+    // The Back handler has already inserted this link.
+    if dx.counting
+        && dx.root.is_some()
+        && matches!(st.back.as_slice(), [(_, srcs)] if srcs.list.as_slice() == [e])
+        && dl(st).is_none_or(|d| d.dpreds.is_empty())
+    {
+        replay_counting_predecessor(ix, st, out);
     }
     let Some(x) = st.extra.as_mut().and_then(|x| x.dl.as_deref_mut()) else {
         return;
@@ -7185,11 +7321,13 @@ pub fn hyp<S: Sink>(st: &mut State, a: Ex, out: &mut S) -> bool {
 /// A predecessor registers by its existential restriction e: it takes the clauses over the
 /// predecessor that e's role meets, the propagations, and unsatisfiability.
 pub fn dedge<S: Sink>(ix: &Index, me: Ex, st: &mut State, u: Ex, e: Ex, out: &mut S) -> bool {
+    let dx = dix(ix);
     let bottom = st.bottom;
+    let first = dx.counting && dx.root.is_some() && !has_predecessor(st);
     let props: Vec<(Role, Ex)> = st.props.clone();
     // a predecessor of a rooted run may reach the context over f_e(u) and finds the role
     // premises itself, with every role over f_e(u)
-    let any = dix(ix).counting || dix(ix).root.is_some();
+    let any = dx.counting || dx.root.is_some();
     if tracing() {
         eprintln!(
             "TR REG {} me={me} hyp={:?} u={u} e={e}",
@@ -7240,6 +7378,9 @@ pub fn dedge<S: Sink>(ix: &Index, me: Ex, st: &mut State, u: Ex, e: Ex, out: &mu
             };
             out.send(u, Concl::PredC(me, id));
         }
+    }
+    if first {
+        replay_counting_predecessor(ix, st, out);
     }
     true
 }
@@ -8130,7 +8271,7 @@ fn process<S: Sink>(
                 found.rule = "all";
                 alls(ix, d, &mut ps);
                 for &(t, x) in &ps {
-                    for (e, qs) in partners_rf(ix, st, t) {
+                    for (e, qs) in partners_rf(ix, st, t, false) {
                         for q in qs {
                             let add = Lit::f(e, x);
                             let Some(bytes) = side_parts_bytes(&prem, &q.0, &q.1, None, Some(add))
@@ -8332,7 +8473,7 @@ fn process<S: Sink>(
                             return;
                         }
                     }
-                    for (e, qs) in partners_rf(ix, st, t) {
+                    for (e, qs) in partners_rf(ix, st, t, false) {
                         for q in qs {
                             let add = Lit::f(e, x);
                             let Some(bytes) = side_parts_bytes(&prem, &q.0, &q.1, None, Some(add))

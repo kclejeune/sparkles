@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Rooted OWL cardinality counting
+
+A rooted run with counting enabled includes role atoms from the local element
+to named individuals and their successor terms when applying object maximum
+cardinalities. A qualified edge keeps the conditions and alternatives of its
+role and filler premises, so a query-dependent merge stays conditional.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in

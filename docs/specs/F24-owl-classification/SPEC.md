@@ -415,8 +415,8 @@ through premises whose own arrival replays Pred, and runs that force the replay 
 case change no taxonomy. A run that counts or is rooted now replays every clause that the
 successor already sent with the late restriction, for a new unit, for a unit whose earlier
 edge went to another successor, and for a new edge, whose replay of the literal that made
-it is then left out for that successor as already included. The repair is adopted on a measured gate and
-item 1229 stays open for the proof that it covers every order of arrival. On generated and
+it is then left out for that successor as already included. The [arrival-order argument](#when-pred-replays-a-restriction) covers the
+received clauses for both forms of successor edge. On generated and
 fixture ontologies built around the loss and on the selection's sets, on one and four
 threads with both strategies, every run that answers in full, with nothing left out
 and no fallback, agrees with HermiT wherever HermiT gives a taxonomy, and the cautious and
@@ -448,8 +448,7 @@ them. With `SPARKLES_COUNTING_LATE_UNIT=0` it found open contexts in 5,902, 370 
 runs that reported a complete answer on those routes. The dedicated unit tests run the
 check on the ontologies built around each order of arrival. Their version replays in a copy
 of the run, reads only saturations that finished, and also counts the ground facts that a
-hypothetical context promotes to the root. The check is a measurement, and item 1229 stays
-open for the proof that the replay covers every order.
+hypothetical context promotes to the root.
 
 On the same corpora and 4,000 further generated ontologies, 170,620 rooted runs that count
 gave 89,134 answers in full. Apart from one row of a search whose temporary files
@@ -478,8 +477,24 @@ records coverage and the distribution of derived conclusions for that revision. 
 subsequent repair narrowed the ground-body cut to ground inferences and charged
 short index scans to the work bound. Tests exercise conditional counting in a successor,
 the bounds on counting products and the propagation of an equality between two
-successors of one individual. Item 1229 stays open for the completeness argument for
-ground counting and late Pred replay.
+successors of one individual. A maximum at the local element also reads role atoms
+to individuals and their successor terms. The [counting argument](#closure-of-counting)
+covers these premises and preserves the ground-body cut. Separate staged tests
+put the filler and role last for each form of ground neighbour. When the holder
+arrives last, the stored-role lookup also finds witness roles outside the
+carried-role estimate. When the witness role arrives last, it supplies the
+fixed premise and the lookup finds the stored ground neighbour. A separate
+test rewrites a role onto a local witness and checks that Pred resolves the
+successor's conditional predecessor merge with that role. When the first link
+arrives after the other premises, replay supplies the predecessor product.
+Tests cover both backward links and explicit registrations and keep the
+residual disjunct of a lazy maximum. Further tests put the filler last in
+both directions of an uncarried role over a witness. A maximum of two checks
+the predecessor, a local witness and a ground neighbour in the same product
+after the ground neighbour arrives. Two
+classification fixtures recover `A ⊑ Ans` against HermiT 1.4.5.519 through a
+query-conditional qualifier and through a disjunctive qualifier. Removing the
+axiom that excludes the other disjunct leaves the subsumption open.
 
 Item 1231 recorded a loss of rooted runs. A fact that holds in a context only under the
 queried class and concerns an individual reached from another individual must reach the
@@ -3186,8 +3201,10 @@ and JVM bindings and `sparkles ontology classify --partial --expansion` take the
 answer gives `tier` and `consistency`, and a partial one has `partial` true, `complete`
 false and the open classes under `incomplete` with `incompleteCount`. The `complete` of
 the JSON and of `Classified::complete` stays true only for a run that finished and reported
-no axiom left out. The completeness of a rooted run with the flag true is not proved, which
-item 823 records, and a run that counts rests on item 1229's repair, which is not proved. The dataset keeps no partial answer. A request that writes its taxonomy,
+no axiom left out. The flag records the run's termination and coverage. Item 823
+tracks calculus completeness, including the selection and delivery assumptions
+that item 1229's [counting argument](#closure-of-counting) uses. The dataset
+keeps no partial answer. A request that writes its taxonomy,
 asks for the functional-style answer or runs a ROBOT-compatible command refuses or ignores
 the flag, since none of them can say that a taxonomy is partial. The command line takes
 `--timeout`, notes a partial answer on stderr and exits with status 2 for one that is
@@ -6358,9 +6375,9 @@ For a maximum at `x`, counting disables the nominal-successor shortcut in
 `into_nominal`. An existential into a singleton therefore supplies a successor term
 `f(x)` to the ordinary `at_most` rule. The nominal and equality rules then identify the
 term with the named value and rewrite the consequences of the merge. This covers
-two named existential values and a named value beside an anonymous one. An edge
-to a constant or its successor term with no corresponding existential witness is
-outside this argument.
+two named existential values and a named value beside an anonymous one.
+Counting and qualification also read maximal role atoms from `x` to constants
+and their successor terms directly, alongside existential witnesses.
 
 Qualification combines a matching edge, including one on a subrole, with a premise
 for the filler at its other end. Either arrival can complete the inference. Likewise
@@ -6375,8 +6392,110 @@ The rule draws its terms from the premises and creates neither individuals nor n
 successor terms. It uses the existing limits on group width, subset count and product
 payload. Scratch space and stored products count against the memory budget. The
 diagnostic switch `SPARKLES_ROOTED_ATMOST=0` disables these additional inferences.
-Relative completeness under the rooted calculus's selection and delivery restrictions,
-and the proof for all orders of late Pred replay, remain part of item 1229.
+
+##### When Pred replays a restriction
+
+With replay enabled, consider a context that reaches a successor over a term
+`f(x)` or `f(u)`.
+Take a successor clause accepted by the corresponding Pred rule, with an
+available maximal premise for every body atom that the rule resolves. Pred
+carries the rest of the body and the residual head through the substitution.
+The context processes one given event at a time. Its cache records the received
+clause under the successor at the same time as it records that it has seen the
+message. Deduplication therefore cannot hide the clause from a replay.
+
+There are three possible last events for this inference.
+
+1. The successor clause arrives last. The receiver takes every explicit
+   edge to the successor and, for `f(x)`, every unit restriction whose
+   EL successor is that context. For `f(u)` it takes each registered
+   pair of restriction and constant. A duplicate message from a second
+   registration has the same cache entry.
+2. The edge or unit restriction arrives last. A new explicit edge replays
+   the cache with every eligible premise. A unit replays both its EL
+   successor's cache and that of its earlier explicit edge when their
+   targets differ. This includes the role and core premises that become
+   available with the unit. The replay of a new edge also includes the
+   premise that triggered the edge, so an additional replay with just that
+   premise fixed would duplicate it. A new edge over `f(u)` replays the
+   cache for that pair independently of other pairs to the same successor.
+3. A stored premise for a resolved atom arrives last. Processing the
+   maximal literal replays the cached clauses with that premise fixed at
+   each position it matches. The ordinary path checks the explicit
+   successor and the EL successor of a current unit. The path over
+   `f(u)` checks the registered successor of that term.
+
+Taking a unit in place of a stored premise removes its body and residual
+head. Removing a premise side that contains another side componentwise
+likewise leaves a product whose body and head are subsets of the earlier
+product. The full replay therefore subsumes the skipped fixed-premise replay
+even when the two enumerate different partner lists. A work or memory stop
+leaves the context open and is outside the claim.
+
+An unconditional root unit shared through the fact table has the same clause
+under either substitution. A successor can omit sending it to the root that
+already holds it. Non-root recipients retain ordinary live delivery and
+registration replay. The recipient installs a constants-only clause once
+after its first eligible edge, including a clause that arrived before that
+edge. A constants-only marker is handled by the marker rules. These cases do
+not depend on which restriction supplies the edge. The claim about order
+does not require ordinary Pred to accept the role heads that are reserved
+for Pred over `f(u)`. The closure tests disable replay as a control and
+count missing products from received clauses, including ground promotions
+from a hypothetical context.
+
+##### Closure of counting
+
+Under the repaired selection and delivery rules, fix a completed saturation
+and a maximal holder and edge product that those rules admit. A qualified role first resolves the
+base role with its filler. The later of the two premises sees the earlier
+one, through the term or literal index or through the unit premises in
+place. Its conclusion keeps both bodies and both residual heads. A
+pre-existing unit for that qualified role subsumes a second derivation of
+it. For a local edge, one term is `x`, so the ground-body cut does not
+exclude the product. In particular, the filler of `r(x,u)` can have a
+ground body in either arrival order.
+
+For a ground holder, the constant role index supplies stored role premises
+at a constant and the term index supplies those at a constant's successor.
+For a local holder, the predecessor marker supplies a conditional `y`
+candidate for a carried inverse role, or for an inverse role outside the
+estimate once a predecessor has registered. The first backward link or
+explicit registration replays the products that include `y` with the
+stored premises and units already present. This includes guarded and
+unguarded lazy restrictions, with any residual head. Later registrations
+take the same clauses through the ordinary predecessor delivery. Pred
+discharges the role marker against a premise in the receiving context.
+The existential index and stored roles over `f(x)` supply the local
+successors. The term index at `x` supplies both forms of ground neighbour. The carried-role
+estimate describes implicit existential witnesses. Rooted Eq can rewrite
+`r(x,g(u))` with `g(u) ≈ f(x)` when the term order allows it, leaving a role
+over `f(x)` outside the estimate. Counting and qualification read these
+stored role premises and leave predecessor role checks to Pred. The stores
+index processed maximal premises, and the lookups discard dead clauses.
+A unit role can replace a stored side for the same term and role requirement.
+Role inclusion and canonicalisation can give more than one premise for one
+term. The product has one group per distinct term and chooses one premise
+from each of `n+1` groups. If the holder arrives last it takes all
+groups. If an edge arrives last, its premise supplies its own group and the
+product chooses `n` other groups and a holder. The same conclusion therefore
+appears in either order, up to subsumption. Its head includes all pairwise
+equalities and every residual disjunct. Its body includes every premise
+condition. A result with no `x` or `y` in the head still depends on any
+condition in the body and follows the usual clause delivery.
+
+Together these arguments establish closure for the represented counting
+premises and the successor clauses eligible for delivery. To lift this
+closure to completeness of the rooted run, every required product cut in a
+non-root context must have an eligible counterpart. For a ground-body
+literal over constants, one such counterpart can be made by successive
+Joins with uncut producers. This retains the holder and edge literals when
+the residual heads of those producers leave them maximal. The argument
+requires the producers to be present in the receiving context. A body over
+`f(u)` has no such Join pivot, and an equality over `f(u)` can occur in a
+head that `pred_ready` does not send. Arrival-order closure cannot supply
+either missing producer. The [selection and delivery obligations in the
+Outcome](#outcome) still govern those cases.
 
 #### Equality rewrites to known query atoms (item 1284)
 
