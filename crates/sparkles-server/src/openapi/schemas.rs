@@ -912,11 +912,81 @@ pub(super) fn schemas() -> Map<String, J> {
                 "limit": { "type": "integer" },
                 "message": { "type": "string" },
                 "dryRun": { "type": "boolean" },
+                "gateOverride": sref("GateOverride"),
                 "entailments": {"type":"boolean","description":"Include complete candidate entailment changes. Requires dryRun=true."},
                 "profile":string(),"rules":string(),"inputs":sref("AnalysisInputs"),"vocabularies":strings(),"geoDefaultGeometry":boolean(),
                 "timeout":{"type":"number","exclusiveMinimum":0},"maxMemory":int(),"maxInferred":int(),"threads":int(),
             }),
         ),
+    );
+    put(
+        "GateOverride",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reason", "checks"],
+            "description": "An override of a failing merge gate. It needs admin on the target and `expect` with both heads, and it must name every blocking check. A missing, invalid or changed suite cannot be overridden. The run record keeps the caller's name and the reason.",
+            "properties": {
+                "reason": { "type": "string", "maxLength": 4096 },
+                "checks": { "type": "array", "items": { "type": "string" }, "description": "The IRIs of the blocking checks the override accepts." },
+            },
+        }),
+    );
+    put(
+        "GateRequirement",
+        obj(
+            &["suites"],
+            json!({ "suites": { "type": "array", "maxItems": 32, "items": { "type": "string" }, "description": "The IRIs of the suites, each stored in the graph of that name." } }),
+        ),
+    );
+    put(
+        "GateSuites",
+        json!({
+            "type": "object",
+            "required": ["branch", "suites"],
+            "properties": {
+                "branch": { "type": "string" },
+                "suites": array(json!({
+                    "type": "object",
+                    "required": ["suite", "revision", "state"],
+                    "properties": {
+                        "suite": { "type": "string" },
+                        "revision": { "type": "string" },
+                        "state": string_enum(&["current", "changed", "missing", "invalid"]),
+                        "currentRevision": { "type": ["string", "null"] },
+                    },
+                })),
+            },
+        }),
+    );
+    put(
+        "GateRuns",
+        json!({
+            "type": "object",
+            "required": ["branch", "runs"],
+            "properties": {
+                "branch": { "type": "string" },
+                "runs": array(json!({
+                    "type": "object",
+                    "additionalProperties": true,
+                    "required": ["run", "suite", "revision", "passed", "stale"],
+                    "properties": {
+                        "run": { "type": "string" },
+                        "suite": { "type": "string" },
+                        "revision": { "type": "string" },
+                        "passed": { "type": "boolean" },
+                        "source": { "type": "object" },
+                        "target": { "type": "object" },
+                        "created": { "type": ["string", "null"] },
+                        "inputs": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "overridden": { "type": ["object", "null"] },
+                        "report": { "type": "object" },
+                        "stale": { "type": "boolean" },
+                        "staleInputs": strings(),
+                    },
+                })),
+            },
+        }),
     );
     put(
         "PickRequest",
@@ -966,6 +1036,7 @@ pub(super) fn schemas() -> Map<String, J> {
                     "items": { "type": "object", "properties": { "from": commit_ref(), "commit": { "type": ["integer", "null"] } } },
                 },
                 "inferences": { "type": ["object", "null"] },
+                "gate": { "type": "object", "additionalProperties": true, "description": "The verdict of the target's required gate suites: `passed`, `overridden` and each suite's report." },
                 "entailments":{"anyOf":[sref("EntailmentDiff"),{"type":"null"}]},
                 "entailmentsUnavailable":string(), "previewOutcome":string(),
             },

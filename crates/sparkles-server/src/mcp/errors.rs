@@ -184,6 +184,10 @@ impl ErrorContext<'_> {
                 "nothing was written: change the update so that the data conforms to the dataset's shapes",
             ),
             Error::GuardMissing(m) => ToolError::new("write-failed", 503, m),
+            Error::GateFailed(v) => ToolError::new("gate-failed", 422, format!("merge gate failed: {v}")).hint(
+                "nothing was merged: fix the source branch so that the required gate suites pass, or ask an administrator to override the gate through the HTTP API",
+            ),
+            Error::GateMissing(m) => ToolError::new("gate-missing", 503, m),
             Error::StorageFull(m) => ToolError::new("storage-full", 507, m),
             Error::PreconditionFailed(m) => ToolError::new("precondition-failed", 412, m).hint(
                 "nothing was written: read the current state again, then retry with the head commit (list_commits) as ifHead",

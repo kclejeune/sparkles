@@ -49,7 +49,10 @@ fn err(e: EngineError) -> napi::Error {
         EngineError::NotPermitted(_) => "PermissionDeniedError",
         EngineError::BudgetExceeded(_) => "BudgetExceededError",
         EngineError::Locked { .. } => "DatasetLockedError",
-        EngineError::Rejected(_) | EngineError::GuardMissing(_) => "WriteRejectedError",
+        EngineError::Rejected(_)
+        | EngineError::GuardMissing(_)
+        | EngineError::GateFailed(_)
+        | EngineError::GateMissing(_) => "WriteRejectedError",
         EngineError::Service(_) => "ServiceError",
         EngineError::Component(c) if c.code == "invalid-manchester" => "InvalidInputError",
         // a strict classification that would leave axioms out

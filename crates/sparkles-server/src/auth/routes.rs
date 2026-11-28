@@ -238,6 +238,8 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/branches/{ds}", &["GET", "POST", "PATCH"]),
     ("/$/branches/{ds}/{name}", &["GET", "PATCH", "DELETE"]),
     ("/$/branches/{ds}/{name}/relink", &["POST"]),
+    ("/$/gate/{ds}/{name}", &["GET", "PUT"]),
+    ("/$/gate/{ds}/{name}/runs", &["GET"]),
     ("/$/merge/{ds}", &["GET", "POST"]),
     ("/$/revert/{ds}", &["GET", "POST"]),
     ("/$/cherry-pick/{ds}", &["GET", "POST"]),
@@ -535,6 +537,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/branches/{ds}"
         | "/$/branches/{ds}/{name}"
         | "/$/branches/{ds}/{name}/relink"
+        | "/$/gate/{ds}/{name}"
+        | "/$/gate/{ds}/{name}/runs"
         | "/$/merge/{ds}"
         | "/$/revert/{ds}"
         | "/$/cherry-pick/{ds}"
@@ -1678,6 +1682,7 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
             // the branch routes need the dataset visible on some branch; their handlers
             // check each branch a request names
             let branch_routes = route.starts_with("/$/branches/")
+                || route.starts_with("/$/gate/")
                 || route.starts_with("/$/merge/")
                 || route.starts_with("/$/revert/")
                 || route.starts_with("/$/cherry-pick/")

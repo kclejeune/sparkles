@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Required gate suites on protected branches
+
+A protected branch can require gate suites, each pinned at its revision with
+`PUT /$/gate/{ds}/{branch}`, and every merge into it runs them on
+the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with
+each failed check, and nothing is written, unless an administrator's `gateOverride`,
+bound to both expected heads, names every blocking check. Each gated merge writes its run
+record into `urn:x-sparkles:checks:runs` in the merge commit, merges never carry that
+graph between branches, and `GET /$/gate/{ds}/{branch}/runs` marks a record stale when the
+suite or a shapes graph it read has changed. A replay into a gated branch answers
+`409 cannot-replay`, and a branch that requires suites keeps its protection. This
+completes roadmap item 1136.
+
+- **Format.** `branches.json` is stamped format 4 while a branch requires gate suites.
+  Older builds refuse such a dataset.
+- **Rust compatibility.** `MergeOptions` has a new public field `gate_override`, and
+  `MergeReport` has `gate`. `Error` has the variants `GateFailed` and `GateMissing`.
+  `sparkles::write_guard::install` also installs the merge gate.
+
 ### View access by grant containment
 
 A caller reads an incremental view when its grants cover every quad of the dataset, when

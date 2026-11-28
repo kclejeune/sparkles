@@ -564,6 +564,15 @@ impl Store {
             }
             report.fast_forward = ff;
             if o.replay {
+                if !set.required_suites_by_id(tid).is_empty() {
+                    return Err(branch::conflict(
+                        "cannot-replay",
+                        format!(
+                            "{target} requires gate suites, which judge one merge commit; \
+                             merge without replay"
+                        ),
+                    ));
+                }
                 if virtual_base.is_some() {
                     return Err(branch::conflict(
                         "cannot-replay",
@@ -683,6 +692,12 @@ impl Store {
         } else {
             changes_to(theirs)?
         };
+        // Run records stay on the branch whose gated merge wrote them (C31): neither
+        // side's changes to the runs graph are merged.
+        let runs = crate::id::iri_key(crate::guard::RUNS_GRAPH);
+        let (mut t_o, mut t_t) = (t_o, t_t);
+        t_o.retain(|k, _| *k[0] != *runs.as_slice());
+        t_t.retain(|k, _| *k[0] != *runs.as_slice());
         let snap = tgt.snapshot();
         o.progress.report(0.5, "finding conflicts");
         let exempt = exempt_keys(set, o);
@@ -756,35 +771,48 @@ impl Store {
                 None => {}
             }
         }
-        // gate suites (C31): run required checks on the merge candidate
-        if tgt.gate_required() {
-            let gate = tgt.merge_gate().ok_or_else(|| {
-                Error::GateMissing(
-                    "this branch requires gate suites; install the gate \
-                     (sparkles::gate) or remove the requirement"
-                        .into(),
-                )
-            })?;
-            let required = report
-                .target
-                .branch
-                .as_deref()
-                .map(|n| set.required_suites_for(n))
-                .unwrap_or_default();
-            if !required.is_empty() {
-                let base = std::sync::Arc::new(snap.clone());
-                let candidate = std::sync::Arc::new(txn.view());
-                let gate_opts = crate::guard::GateOptions {
-                    deadline: o.deadline,
-                    cancel: o.cancel.clone(),
-                    timeout_per_check: None,
-                };
-                let verdict = gate.check(&base, &candidate, &required, &gate_opts)?;
-                if !verdict.passed {
-                    return Err(Error::GateFailed(Box::new(verdict)));
+        // Gate suites (C31): the required checks judge the candidate under the writer
+        // lock, so the verdict is about the commit that lands. The requirement is read
+        // from the branch table by the target's id, and a missing gate refuses.
+        let required = set.required_suites_by_id(tgt.dataset_id);
+        if !required.is_empty() {
+            let gate = self
+                .merge_gate()
+                .or_else(|| tgt.merge_gate())
+                .ok_or_else(|| {
+                    Error::GateMissing(format!(
+                        "{} requires gate suites, but no merge gate is installed in this \
+                     process (sparkles::gate::install)",
+                        report.target.branch.as_deref().unwrap_or("the target")
+                    ))
+                })?;
+            let base = std::sync::Arc::new(snap.clone());
+            let candidate = std::sync::Arc::new(txn.view());
+            let gate_opts = crate::guard::GateOptions {
+                deadline: o.deadline,
+                cancel: o.cancel.clone(),
+                timeout_per_check: None,
+            };
+            let verdict = gate.check(&base, &candidate, &required, &gate_opts)?;
+            let verdict = admit_override(verdict, o)?;
+            txn.opts.check()?;
+            let ctx = crate::guard::GateRecordContext {
+                source: report.source.clone(),
+                target: report.target.clone(),
+                at_millis: crate::commit::now_ms(),
+            };
+            let mut labels = std::collections::HashMap::new();
+            for q in gate.record(&verdict, &ctx)? {
+                if !matches!(&q.graph_name, oxrdf::GraphName::NamedNode(g) if g.as_str() == crate::guard::RUNS_GRAPH)
+                {
+                    return Err(Error::invalid(
+                        "a merge gate's run record is written to the runs graph only",
+                    ));
                 }
-                report.gate = Some(verdict);
+                let ids = txn.encode_quad(&q, &mut labels)?;
+                txn.insert(ids)?;
             }
+            report.gate = Some(verdict);
         }
         // a cancel that came while the changes were applied publishes nothing
         txn.opts.check()?;
@@ -985,7 +1013,51 @@ pub(crate) fn check_options(o: &MergeOptions) -> Result<()> {
             "onConflict takes ours, theirs, union or fail",
         ));
     }
+    if let Some(g) = &o.gate_override {
+        if o.expect_source.is_none() || o.expect_target.is_none() {
+            return Err(branch::invalid_merge(
+                "a gate override names the source and target heads it was given for \
+                 (expect.source and expect.target)",
+            ));
+        }
+        if g.principal.trim().is_empty() || g.reason.trim().is_empty() {
+            return Err(branch::invalid_merge(
+                "a gate override records who overrides and why",
+            ));
+        }
+        if g.reason.len() > 4096 || g.checks.len() > 4096 {
+            return Err(branch::invalid_merge(
+                "a gate override's reason is at most 4096 bytes and it names at most 4096 checks",
+            ));
+        }
+    }
     Ok(())
+}
+
+/// A verdict that lets the merge through: a passed one, or a failed one that the
+/// merge's override covers. An override covers a failure when every failed suite was
+/// judged (a missing, invalid or changed suite is never overridden) and every blocking
+/// check is named in it. Otherwise [`Error::GateFailed`].
+fn admit_override(
+    mut v: crate::guard::GateVerdict,
+    o: &MergeOptions,
+) -> Result<crate::guard::GateVerdict> {
+    if v.passed {
+        return Ok(v);
+    }
+    let Some(ov) = &o.gate_override else {
+        return Err(Error::GateFailed(Box::new(v)));
+    };
+    let covered = v.suites.iter().filter(|s| !s.passed).all(|s| {
+        s.error.is_none()
+            && !s.blocked.is_empty()
+            && s.blocked.iter().all(|c| ov.checks.iter().any(|n| n == c))
+    });
+    if !covered {
+        return Err(Error::GateFailed(Box::new(v)));
+    }
+    v.overridden = Some(ov.clone());
+    Ok(v)
 }
 
 /// How the result of a three-way merge is committed.

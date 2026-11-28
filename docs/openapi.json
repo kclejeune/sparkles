@@ -12783,6 +12783,166 @@
         ],
         "type": "object"
       },
+      "GateOverride": {
+        "additionalProperties": false,
+        "description": "An override of a failing merge gate. It needs admin on the target and `expect` with both heads, and it must name every blocking check. A missing, invalid or changed suite cannot be overridden. The run record keeps the caller's name and the reason.",
+        "properties": {
+          "checks": {
+            "description": "The IRIs of the blocking checks the override accepts.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "checks"
+        ],
+        "type": "object"
+      },
+      "GateRequirement": {
+        "properties": {
+          "suites": {
+            "description": "The IRIs of the suites, each stored in the graph of that name.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "type": "array"
+          }
+        },
+        "required": [
+          "suites"
+        ],
+        "type": "object"
+      },
+      "GateRuns": {
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "runs": {
+            "items": {
+              "additionalProperties": true,
+              "properties": {
+                "created": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "inputs": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "overridden": {
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "passed": {
+                  "type": "boolean"
+                },
+                "report": {
+                  "type": "object"
+                },
+                "revision": {
+                  "type": "string"
+                },
+                "run": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "object"
+                },
+                "stale": {
+                  "type": "boolean"
+                },
+                "staleInputs": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "suite": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "run",
+                "suite",
+                "revision",
+                "passed",
+                "stale"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branch",
+          "runs"
+        ],
+        "type": "object"
+      },
+      "GateSuites": {
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "suites": {
+            "items": {
+              "properties": {
+                "currentRevision": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "revision": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "current",
+                    "changed",
+                    "missing",
+                    "invalid"
+                  ],
+                  "type": "string"
+                },
+                "suite": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "suite",
+                "revision",
+                "state"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branch",
+          "suites"
+        ],
+        "type": "object"
+      },
       "GcRequest": {
         "description": "A garbage collection of a repository.",
         "externalDocs": {
@@ -17434,6 +17594,9 @@
             ],
             "type": "string"
           },
+          "gateOverride": {
+            "$ref": "#/components/schemas/GateOverride"
+          },
           "geoDefaultGeometry": {
             "type": "boolean"
           },
@@ -17605,6 +17768,11 @@
           },
           "fastForward": {
             "type": "boolean"
+          },
+          "gate": {
+            "additionalProperties": true,
+            "description": "The verdict of the target's required gate suites: `passed`, `overridden` and each suite's report.",
+            "type": "object"
           },
           "inferences": {
             "type": [
@@ -38253,6 +38421,177 @@
         "x-sparkles-permission": "read"
       }
     },
+    "/$/gate/{ds}/{name}": {
+      "get": {
+        "description": "The gate suites that merges into the branch must pass, each with the revision the branch pins and its `state` on the branch now: `current`, `changed` when the suite graph holds another revision, `missing` or `invalid`. Needs read on the branch and grants without graph restrictions.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#merges"
+        },
+        "operationId": "getGate",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/name"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateSuites"
+                }
+              }
+            },
+            "description": "The required suites."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get a branch's required gate suites",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "put": {
+        "description": "Requires the listed gate suites on every merge into the branch, each pinned at the revision of the suite graph the branch holds now. Each suite is the graph named by its IRI. An empty list removes the requirement. The branch must be protected (`409 branch-not-protected`), so reverts and cherry-picks onto it are refused, and while it requires suites its protection cannot be removed (`409 gate-suites-required`). A suite that is missing or invalid answers `400`. Needs admin on the branch.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#merges"
+        },
+        "operationId": "setGate",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/name"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GateRequirement"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateSuites"
+                }
+              }
+            },
+            "description": "The required suites."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Require gate suites on a branch",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/gate/{ds}/{name}/runs": {
+      "get": {
+        "description": "The run record of each suite of each gated merge into the branch, which the merge commit wrote to the graph `urn:x-sparkles:checks:runs`. A record is `stale` when an input it read, the suite or a shapes graph, is different on the branch now, and `staleInputs` names those inputs. Needs read on the branch and grants without graph restrictions.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#merges"
+        },
+        "operationId": "listGateRuns",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/name"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateRuns"
+                }
+              }
+            },
+            "description": "The run records."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List a branch's gate run records",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
     "/$/geo/convert": {
       "post": {
         "description": "Converts WKT and GeoJSON literals for the UI's maps. Reads no dataset.",
@@ -44328,7 +44667,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.",
+        "description": "A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would, and `GET /$/merge/{ds}` does not. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#merges"
         },
@@ -44408,6 +44747,9 @@
           },
           "422": {
             "$ref": "#/components/responses/Unprocessable"
+          },
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
           },
           "507": {
             "$ref": "#/components/responses/InsufficientStorage"

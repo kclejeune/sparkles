@@ -5145,7 +5145,7 @@ through the merge base, because it merged the target after the target moved, ans
 `409 cannot-replay`. A replay commits as it goes. When the target moves during the
 replay, or the merge is cancelled, the replay stops after the commits it made, each of
 which is complete, and a later merge goes on from there. A protected target accepts a
-replay, as it accepts other merges.
+replay, as it accepts other merges, unless it requires gate suites.
 
 **Squash merges.** With `squash: true`, the merge applies the same changes as one commit
 of kind `merge` that records no second parent. The commit carries no `mergedFrom`, and
@@ -5253,8 +5253,60 @@ its own range, so labels never collide across branches.
 | The target's validation refuses the result | 422 | as for any write |
 | The change sets exceed `--max-rows` or the quota | 507 | `budget` |
 | A write to a protected branch outside a merge | 403 | `branch-protected` |
+| A required gate suite fails and no override covers it | 422 | `gate-failed`, with the verdict under `gate` |
+| The target requires gate suites and the server has no merge gate | 501 | `gate-missing` |
+| A replay into a target that requires gate suites | 409 | `cannot-replay` |
 | An unknown or hidden branch | 404 | `no-such-branch` |
 | A bad name or request | 400 | `invalid-branch` or `invalid-merge` |
+
+### Required gate suites
+
+A protected branch can require gate suites on every merge into it. A protected branch
+refuses reverts and cherry-picks, so none reaches a gated branch. A gate suite is an RDF description of checks with severities, as the
+[reasoning and validation guide](reasoning/README.md#gate-suite-validation) describes,
+stored in the named graph whose name is the suite's IRI. `PUT /$/gate/{ds}/{name}` with
+`{"suites": [IRI, …]}` requires the suites and pins each one at the revision the branch
+holds now. An empty list removes the requirement. The route needs `admin` on the branch,
+and the branch must be protected, which `409 branch-not-protected` reports otherwise. A
+branch that requires suites keeps its protection, and removing it answers
+`409 gate-suites-required`. `GET /$/gate/{ds}/{name}` lists the required suites and the
+`state` of each on the branch, which is `current`, `changed`, `missing` or `invalid`.
+The requirement is kept in `branches.json`, which a build that requires suites stamps
+format 4, so that older builds refuse the dataset rather than merge without the checks.
+
+A merge into such a branch builds its candidate, reads each suite and its shapes graphs
+from the state the merge starts from and runs the suite on the candidate under the
+target's writer lock, so the verdict is about the commit that lands and a source branch
+cannot weaken the checks it is judged by. A suite fails when a check of severity
+`sh:Violation` does not pass. A failing merge answers `422 gate-failed` with the verdict
+under `gate`, which lists each suite, the checks that block it and the suite's report,
+and nothing is written. A suite that is missing, invalid or no longer at its pinned
+revision fails as well, and requiring the suite again pins the new revision. A replay
+answers `409 cannot-replay`, since the gate judges one merge commit. A merge that passes
+returns the verdict under `gate` in its result. A merge with `dryRun: true` runs the gate
+as the merge would, and the preview `GET /$/merge/{ds}` does not.
+
+An administrator of the target overrides a failing gate with
+`"gateOverride": {"reason": "…", "checks": [IRI, …]}` in the merge body. The override
+must name every blocking check and comes with `expect` naming both heads, so it applies
+to the one merge the administrator saw. Without both heads the merge answers
+`400 invalid-merge`, and a caller without `admin` on the target gets `403`. A suite that
+could not be judged cannot be overridden. The override records the caller's
+authenticated name and the reason. Changes to the required suites and accepted overrides
+are also written to the `sparkles::audit` log as `gate_requirement` and `gate_override`
+events.
+
+Each gated merge writes one run record per required suite into the graph
+`urn:x-sparkles:checks:runs` in the merge commit itself. A record names the suite and its
+revision, the source and target heads, the report, the digests of the shapes graphs the
+suite read and any override. Merges never carry the runs graph from one branch to
+another, so a record exists only on the branch whose gated merge wrote it.
+`GET /$/gate/{ds}/{name}/runs` lists the records of the gated merges into the branch,
+leaving out the records it inherited from its upstream, and marks a record `stale`
+when the suite or a shapes graph it read is different on the branch now, with the changed
+inputs under `staleInputs`. The gate and run routes need read on the branch and grants
+without graph restrictions. Merges through MCP and the CLI run the same gate, and an
+override is given through the HTTP API.
 
 ### Reverts and cherry-picks
 

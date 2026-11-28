@@ -283,6 +283,9 @@ pub struct MergeOptions {
     pub deadline: Option<Instant>,
     /// where the merge reports how far it got
     pub progress: crate::task::Progress,
+    /// an administrator's override of a failing merge gate (spec C31). The caller
+    /// authorizes it; the merge requires `expect_source` and `expect_target` with it.
+    pub gate_override: Option<crate::guard::GateOverride>,
 }
 
 impl MergeOptions {

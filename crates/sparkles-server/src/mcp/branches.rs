@@ -194,6 +194,9 @@ fn store_error(e: Error, request_id: &str) -> ToolError {
         Error::Timeout => ToolError::new("timeout", 408, "the call exceeded its timeout"),
         Error::StorageFull(m) => ToolError::new("storage-full", 507, m),
         Error::Rejected(r) => ToolError::new("validation-failed", 422, r.to_string()),
+        Error::GateFailed(v) => ToolError::new("gate-failed", 422, format!("merge gate failed: {v}"))
+            .hint("nothing was merged: fix the source branch so that the required gate suites pass, or ask an administrator to override the gate through the HTTP API"),
+        Error::GateMissing(m) => ToolError::new("gate-missing", 503, m),
         e => {
             tracing::error!(request_id, "MCP branch tool failed: {e}");
             ToolError::internal(request_id)

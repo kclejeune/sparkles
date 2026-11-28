@@ -75,6 +75,9 @@
 //! the merge starts from and never from the candidate, so a merge cannot weaken the checks
 //! it is gated by.
 
+pub mod merge;
+#[cfg(test)]
+mod merge_tests;
 mod run;
 #[cfg(test)]
 mod tests;
@@ -171,8 +174,8 @@ impl DataGraph {
     }
 }
 
-/// The graph that will hold the gate's run records, which no check reads.
-pub const RUNS_GRAPH: &str = "urn:x-sparkles:checks:runs";
+/// The graph that holds the gate's run records, which no check reads.
+pub use sparkles_core::guard::RUNS_GRAPH;
 
 /// The query of a must-be-empty check.
 #[derive(Clone, Debug, PartialEq, Eq)]

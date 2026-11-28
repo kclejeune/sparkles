@@ -555,34 +555,92 @@ mod tests {
 // Merge gates (spec C31, roadmap item 1136)
 // ---------------------------------------------------------------------------
 
-/// The result of one suite evaluated on a merge candidate.
-#[derive(Clone, Debug)]
+/// The managed graph that holds the run record of each gated merge. Merges never carry
+/// it from one branch to another, so a record exists only on the branch whose gated merge
+/// wrote it.
+pub const RUNS_GRAPH: &str = "urn:x-sparkles:checks:runs";
+
+/// The result of one required suite evaluated on a merge candidate.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SuiteVerdict {
     pub suite_iri: String,
+    /// the revision the branch pins
     pub revision: String,
     pub passed: bool,
+    /// the IRIs of the checks that block the suite
+    pub blocked: Vec<String>,
+    /// why the suite could not be judged at all, such as `suite-missing`,
+    /// `suite-invalid` or `suite-revision-mismatch`. Such a failure cannot be
+    /// overridden.
+    pub error: Option<String>,
+    /// the suite's report (`SuiteReport::to_json` of the runner), or the error
     pub report_json: serde_json::Value,
 }
 
+/// An administrator's override of a failed gate, bound to the exact source and target
+/// heads of one merge (`MergeOptions::expect_source` and `expect_target` must be set)
+/// and to the checks it names.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GateOverride {
+    /// who overrides, as the caller authenticated them
+    pub principal: String,
+    pub reason: String,
+    /// the IRIs of the blocking checks the override accepts. Every blocking check must
+    /// be named.
+    pub checks: Vec<String>,
+}
+
 /// What a merge gate found about one merge candidate.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GateVerdict {
     pub passed: bool,
     pub suites: Vec<SuiteVerdict>,
+    /// the override that let a failed gate merge
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overridden: Option<GateOverride>,
+}
+
+impl GateVerdict {
+    /// The verdict as JSON: `passed`, `overridden` and each suite's report.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "passed": self.passed,
+            "overridden": self.overridden,
+            "suites": self.suites.iter().map(|s| serde_json::json!({
+                "suite": s.suite_iri,
+                "revision": s.revision,
+                "passed": s.passed,
+                "blocked": s.blocked,
+                "error": s.error,
+                "report": s.report_json,
+            })).collect::<Vec<_>>(),
+        })
+    }
 }
 
 impl std::fmt::Display for GateVerdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let failed: Vec<&str> = self
+        let failed: Vec<String> = self
             .suites
             .iter()
             .filter(|s| !s.passed)
-            .map(|s| s.suite_iri.as_str())
+            .map(|s| match &s.error {
+                Some(code) => format!("<{}> ({code})", s.suite_iri),
+                None => format!("<{}> (blocked by {})", s.suite_iri, s.blocked.join(", ")),
+            })
             .collect();
         if failed.is_empty() {
             write!(f, "all required gate suites passed")
         } else {
-            write!(f, "{} required gate suite(s) failed", failed.len())
+            write!(
+                f,
+                "{} required gate suite(s) failed: {}",
+                failed.len(),
+                failed.join("; ")
+            )
         }
     }
 }
@@ -593,6 +651,16 @@ pub struct GateOptions {
     pub deadline: Option<Instant>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub timeout_per_check: Option<Duration>,
+}
+
+/// The merge a run record describes.
+#[derive(Clone, Debug)]
+pub struct GateRecordContext {
+    pub source: crate::branch::NamedCommitRef,
+    /// the target head the merge commit follows
+    pub target: crate::branch::NamedCommitRef,
+    /// milliseconds since the Unix epoch
+    pub at_millis: i64,
 }
 
 /// A check that runs required gate suites on a merge candidate and may refuse the
@@ -610,4 +678,8 @@ pub trait MergeGate: Send + Sync {
         required: &[crate::store::RequiredSuite],
         opts: &GateOptions,
     ) -> Result<GateVerdict>;
+
+    /// The quads of the run record of a merge the verdict lets through, all in
+    /// [`RUNS_GRAPH`]. They are written in the merge commit itself.
+    fn record(&self, verdict: &GateVerdict, ctx: &GateRecordContext) -> Result<Vec<oxrdf::Quad>>;
 }

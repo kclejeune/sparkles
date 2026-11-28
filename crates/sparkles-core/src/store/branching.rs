@@ -86,6 +86,9 @@ pub(crate) struct GenHold {
 /// SHA-256 revision of its canonical N-Triples at configuration time. A merge into the
 /// branch refuses unless the suite's graph matches the pinned revision, the suite
 /// passes on the merge candidate, or an authorized override is recorded.
+/// The most gate suites one branch requires.
+pub const MAX_REQUIRED_SUITES: usize = 32;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RequiredSuite {
@@ -145,7 +148,8 @@ pub(crate) struct MainEntry {
 pub(crate) struct TableFile {
     /// 1, 2 while the table lists retired branches, which an older build that reads
     /// format 1 would remove, and 3 while a scratch branch is kept from expiry, which an
-    /// older build that reads format 2 would expire (see [`TableFile::stamped_format`])
+    /// older build that reads format 2 would expire, and 4 while a branch requires gate
+    /// suites, which an older build would not enforce (see [`TableFile::stamped_format`])
     pub format: u32,
     pub dataset_id: uuid::Uuid,
     pub next_ordinal: u32,
@@ -835,6 +839,19 @@ impl BranchSet {
 
     pub(crate) fn table_len(&self) -> usize {
         self.table.lock().branches.len()
+    }
+
+    /// The gate suites required on the merges into the branch with id `id` (the
+    /// dataset id for `main`). A branch the table no longer lists requires none.
+    pub(crate) fn required_suites_by_id(&self, id: uuid::Uuid) -> Vec<RequiredSuite> {
+        let t = self.table.lock();
+        if id == self.dataset_id {
+            t.main.required_suites.clone()
+        } else {
+            t.by_id(id)
+                .map(|e| e.required_suites.clone())
+                .unwrap_or_default()
+        }
     }
 
     pub(crate) fn required_suites_for(&self, branch: &str) -> Vec<RequiredSuite> {
@@ -2159,13 +2176,94 @@ impl Store {
             .sum()
     }
 
-    /// Change a branch's protection (any branch, `main` included).
+    /// Change a branch's protection (any branch, `main` included). A branch that
+    /// requires gate suites stays protected until its requirement is removed, since its
+    /// gate checks merges only.
     pub fn set_branch_protected(&self, name: &str, on: bool) -> Result<BranchInfo> {
-        self.update_entry(name, |m, e| match e {
-            Some(e) => e.protected = on,
-            None => m.protected = on,
+        self.try_update_entry(name, |m, e| {
+            let (protected, suites) = match e {
+                Some(e) => (&mut e.protected, &e.required_suites),
+                None => (&mut m.protected, &m.required_suites),
+            };
+            if !on && !suites.is_empty() {
+                return Err(branch::conflict(
+                    "gate-suites-required",
+                    format!(
+                        "branch {name} requires gate suites; remove the requirement before \
+                         removing its protection"
+                    ),
+                ));
+            }
+            *protected = on;
+            Ok(())
         })?;
         self.branch_info(name)
+    }
+
+    /// The gate suites that merges into branch `name` must pass (spec C31).
+    pub fn required_suites(&self, name: &str) -> Result<Vec<RequiredSuite>> {
+        let set = self.owned_set()?;
+        if name != MAIN {
+            set.entry(name)?;
+        }
+        Ok(set.required_suites_for(name))
+    }
+
+    /// Set the gate suites that merges into branch `name` must pass (spec C31, roadmap
+    /// item 1136), each pinned to its revision. The branch must be protected, so that
+    /// every change reaches it through a gated merge. An empty list removes the
+    /// requirement. The caller computes each revision from the suite as the branch holds
+    /// it and authorizes the change, which needs the same right as an override.
+    pub fn set_required_suites(
+        &self,
+        name: &str,
+        suites: &[RequiredSuite],
+    ) -> Result<Vec<RequiredSuite>> {
+        if suites.len() > MAX_REQUIRED_SUITES {
+            return Err(branch::invalid_branch(format!(
+                "at most {MAX_REQUIRED_SUITES} required gate suites"
+            )));
+        }
+        let mut seen = HashSet::new();
+        for r in suites {
+            if NamedNode::new(r.iri.as_str()).is_err() {
+                return Err(branch::invalid_branch(format!(
+                    "the gate suite {:?} is not an absolute IRI",
+                    r.iri
+                )));
+            }
+            let hex = r.revision.strip_prefix("sha256:").unwrap_or("");
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(branch::invalid_branch(format!(
+                    "the revision of gate suite <{}> is not a sha256: digest",
+                    r.iri
+                )));
+            }
+            if !seen.insert(r.iri.as_str()) {
+                return Err(branch::invalid_branch(format!(
+                    "the gate suite <{}> is listed twice",
+                    r.iri
+                )));
+            }
+        }
+        self.try_update_entry(name, |m, e| {
+            let (protected, list) = match e {
+                Some(e) => (e.protected, &mut e.required_suites),
+                None => (m.protected, &mut m.required_suites),
+            };
+            if !suites.is_empty() && !protected {
+                return Err(branch::conflict(
+                    "branch-not-protected",
+                    format!(
+                        "branch {name} is not protected; protect it before requiring gate \
+                         suites, so that every change reaches it through a gated merge"
+                    ),
+                ));
+            }
+            *list = suites.to_vec();
+            Ok(())
+        })?;
+        self.required_suites(name)
     }
 
     /// The predicates whose cells never conflict in this dataset's merges: both sides'
@@ -2228,13 +2326,26 @@ impl Store {
         name: &str,
         f: impl Fn(&mut MainEntry, Option<&mut Entry>),
     ) -> Result<()> {
+        self.try_update_entry(name, |m, e| {
+            f(m, e);
+            Ok(())
+        })
+    }
+
+    /// [`update_entry`](Self::update_entry) with a change that can refuse under the
+    /// table lock, which leaves the table as it was.
+    fn try_update_entry(
+        &self,
+        name: &str,
+        f: impl Fn(&mut MainEntry, Option<&mut Entry>) -> Result<()>,
+    ) -> Result<()> {
         let _family = self.shared_family(&Default::default())?;
         let set = self.owned_set()?;
         self.check_branch_info_writers(set, name)?;
         let mut t = set.table.lock();
         let mut next = t.clone();
         if name == MAIN {
-            f(&mut next.main, None);
+            f(&mut next.main, None)?;
         } else {
             let mut main = next.main.clone();
             let e = next
@@ -2242,7 +2353,7 @@ impl Store {
                 .iter_mut()
                 .find(|e| e.name == name)
                 .ok_or_else(|| branch::no_such_branch(name))?;
-            f(&mut main, Some(e));
+            f(&mut main, Some(e))?;
         }
         set.save(&next)?;
         *t = next;

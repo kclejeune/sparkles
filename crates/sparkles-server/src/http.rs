@@ -360,6 +360,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/$/branches/{ds}/{name}/relink", post(branches::relink))
         .route(
+            "/$/gate/{ds}/{name}",
+            get(branches::get_gate).put(branches::put_gate),
+        )
+        .route("/$/gate/{ds}/{name}/runs", get(branches::gate_runs))
+        .route(
             "/$/merge/{ds}",
             get(branches::preview).post(branches::merge),
         )
@@ -963,7 +968,8 @@ impl From<Error> for ApiError {
             Error::HistoryUnsupported(_) => StatusCode::NOT_IMPLEMENTED,
             Error::Conflict(_) | Error::Locked { .. } => StatusCode::CONFLICT,
             Error::Rejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Error::GuardMissing(_) => StatusCode::NOT_IMPLEMENTED,
+            Error::GuardMissing(_) | Error::GateMissing(_) => StatusCode::NOT_IMPLEMENTED,
+            Error::GateFailed(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Error::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             Error::Patch(p) if p.kind == sparkles::patch::PatchErrorKind::PrevMismatch => {
                 StatusCode::PRECONDITION_FAILED
@@ -999,6 +1005,10 @@ impl From<Error> for ApiError {
             Error::PreconditionFailed(_) => json!({ "error": msg, "code": "precondition-failed" }),
             Error::Patch(p) => json!({ "error": msg, "code": p.kind.code() }),
             Error::Branch(b) => branches::error_body(&b),
+            Error::GateFailed(v) => {
+                json!({ "error": msg, "code": "gate-failed", "gate": v.to_json() })
+            }
+            Error::GateMissing(_) => json!({ "error": msg, "code": "gate-missing" }),
             Error::Managed(m) => json!({ "error": m.message, "code": m.code }),
             Error::Component(c) if c.component == "views" => {
                 json!({ "error": c.message, "code": c.code })

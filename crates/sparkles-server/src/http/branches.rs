@@ -756,6 +756,111 @@ pub(crate) async fn get_branch(
     Ok(Json(branch_json(&info)).into_response())
 }
 
+/// The gate suites a branch requires, each with its state on the branch now: `current`
+/// when the branch holds the pinned revision, `changed`, `missing` or `invalid`.
+fn gate_json(name: &str, store: &sparkles::store::Store) -> sparkles::Result<J> {
+    let required = store.required_suites(name)?;
+    let snap = store.branch(name)?.snapshot();
+    let suites: Vec<J> = required
+        .iter()
+        .map(|r| {
+            let (state, now) = match sparkles::gate::merge::read_suite(&snap, &r.iri, None) {
+                Ok(s) if s.revision() == r.revision => ("current", Some(s.revision())),
+                Ok(s) => ("changed", Some(s.revision())),
+                Err(("suite-missing", _)) => ("missing", None),
+                Err(_) => ("invalid", None),
+            };
+            json!({ "suite": r.iri, "revision": r.revision, "state": state, "currentRevision": now })
+        })
+        .collect();
+    Ok(json!({ "branch": name, "suites": suites }))
+}
+
+/// `GET /$/gate/{ds}/{branch}`: the gate suites that merges into the branch must pass.
+pub(crate) async fn get_gate(
+    State(st): St,
+    Path((name, branch)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult {
+    let ds = main_dataset(&st, &name)?;
+    check(&p, &name, &branch, Level::Read, None)?;
+    whole(&p, &name, &branch)?;
+    let j = blocking(move || Ok(gate_json(&branch, &ds.store)?)).await?;
+    Ok(Json(j).into_response())
+}
+
+/// `PUT /$/gate/{ds}/{branch}`: require gate suites on the branch's merges, each pinned
+/// at the revision the branch holds now (`{"suites": [IRI, …]}`, empty to remove the
+/// requirement). Needs `admin` on the branch, which must be protected.
+pub(crate) async fn put_gate(
+    State(st): St,
+    Path((name, branch)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+    body: Bytes,
+) -> ApiResult {
+    writable(&st)?;
+    let ds = main_dataset(&st, &name)?;
+    check(&p, &name, &branch, Level::Admin, None)?;
+    whole(&p, &name, &branch)?;
+    let bad = || invalid("invalid-gate", "the body is {\"suites\": [IRI, …]}");
+    let v: J = serde_json::from_slice(&body).map_err(|_| bad())?;
+    let obj = v.as_object().ok_or_else(bad)?;
+    if obj.keys().any(|k| k != "suites") {
+        return Err(bad());
+    }
+    let iris = obj
+        .get("suites")
+        .and_then(J::as_array)
+        .ok_or_else(bad)?
+        .iter()
+        .map(|i| i.as_str().map(str::to_string).ok_or_else(bad))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let j = blocking(move || {
+        sparkles::gate::merge::require(&ds.store, &branch, &iris)?;
+        Ok(gate_json(&branch, &ds.store)?)
+    })
+    .await?;
+    tracing::info!(
+        target: "sparkles::audit",
+        event = "gate_requirement",
+        principal = %p.log_name().unwrap_or_else(|| "local".into()),
+        dataset = %name,
+        suites = %j["suites"],
+        "required gate suites changed"
+    );
+    Ok(Json(j).into_response())
+}
+
+/// `GET /$/gate/{ds}/{branch}/runs`: the run records of the gated merges into the
+/// branch, each marked `stale` when an input it read, the suite or a shapes graph, is
+/// different on the branch now.
+pub(crate) async fn gate_runs(
+    State(st): St,
+    Path((name, branch)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult {
+    let ds = main_dataset(&st, &name)?;
+    check(&p, &name, &branch, Level::Read, None)?;
+    whole(&p, &name, &branch)?;
+    let j = blocking(move || {
+        let b = ds.store.branch(&branch)?;
+        let snap = b.snapshot();
+        let id = b.branch_id().to_string();
+        // a branch's runs graph holds the records it inherited from its upstream too
+        let runs: Vec<J> = sparkles::gate::merge::runs(&snap)?
+            .iter()
+            .filter(|r| r.target_branch == id)
+            .map(|r| {
+                let stale = sparkles::gate::merge::stale_inputs(r, &snap);
+                r.to_json(Some(&stale))
+            })
+            .collect();
+        Ok(json!({ "branch": branch, "runs": runs }))
+    })
+    .await?;
+    Ok(Json(j).into_response())
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
@@ -1255,12 +1360,48 @@ fn merge_options(st: &AppState, v: &J, preview: bool) -> ApiResult<MergeAsk> {
     if let Some(m) = s("message") {
         o.write.message = Some(m.into());
     }
+    if let Some(g) = v.get("gateOverride") {
+        o.gate_override = Some(gate_override(g)?);
+    }
     let dry_run = v.get("dryRun").and_then(J::as_bool).unwrap_or(false) && !preview;
     Ok(MergeAsk {
         source,
         target,
         o,
         dry_run,
+    })
+}
+
+/// `gateOverride` of a merge body: the reason and the blocking checks it accepts. The
+/// principal is the caller, filled in once `admin` on the target is checked.
+fn gate_override(v: &J) -> ApiResult<sparkles::guard::GateOverride> {
+    let bad = || {
+        invalid(
+            "invalid-merge",
+            "gateOverride: an object with a reason and the IRIs of the checks it accepts",
+        )
+    };
+    let obj = v.as_object().ok_or_else(bad)?;
+    if obj.keys().any(|k| k != "reason" && k != "checks") {
+        return Err(bad());
+    }
+    let reason = obj
+        .get("reason")
+        .and_then(J::as_str)
+        .filter(|r| !r.trim().is_empty())
+        .ok_or_else(bad)?
+        .to_string();
+    let checks = obj
+        .get("checks")
+        .and_then(J::as_array)
+        .ok_or_else(bad)?
+        .iter()
+        .map(|c| c.as_str().map(str::to_string).ok_or_else(bad))
+        .collect::<ApiResult<Vec<_>>>()?;
+    Ok(sparkles::guard::GateOverride {
+        principal: String::new(),
+        reason,
+        checks,
     })
 }
 
@@ -1306,6 +1447,9 @@ pub(crate) fn merge_json(r: &MergeReport, stale: Option<bool>) -> J {
     });
     if let Some(v) = r.commit.as_ref().and_then(|rc| rc.validation.as_ref()) {
         j["validation"] = json!(v.as_ref());
+    }
+    if let Some(g) = &r.gate {
+        j["gate"] = g.to_json();
     }
     if let Some(c) = &r.conflicts
         && let (Some(obj), Ok(J::Object(cj))) = (j.as_object_mut(), serde_json::to_value(c))
@@ -1649,6 +1793,12 @@ fn pick_options(st: &AppState, body: &Bytes, preview: bool) -> ApiResult<(J, Mer
     let obj = v
         .as_object_mut()
         .ok_or_else(|| invalid("invalid-merge", "the body is a JSON object"))?;
+    if obj.contains_key("gateOverride") {
+        return Err(invalid(
+            "invalid-merge",
+            "gateOverride applies to merges: a branch that requires gate suites is protected, and a protected branch refuses reverts and cherry-picks",
+        ));
+    }
     for k in ["source", "target", "ff", "squash", "base"] {
         if obj.contains_key(k) {
             return Err(invalid(
@@ -1743,6 +1893,13 @@ async fn execute(
     op.access(p, name)?;
     if let Some(a) = p.log_name() {
         o.write.author = Some(a.into());
+    }
+    // A gate override is an administrator's decision about this target, recorded under
+    // the name the caller authenticated with (spec C31).
+    if let Some(g) = &mut o.gate_override {
+        check(p, name, op.target(), Level::Admin, None)?;
+        // without authentication, the server's operator
+        g.principal = p.log_name().unwrap_or_else(|| "local".into());
     }
     let params = analysis_parameters(v)?;
     let requested = params.get("entailments").is_some();
@@ -1867,6 +2024,18 @@ async fn execute(
             ))
         }
         Ok(MergeOutcome::Merged(r)) => {
+            if let Some(ov) = r.gate.as_ref().and_then(|g| g.overridden.as_ref()) {
+                tracing::info!(
+                    target: "sparkles::audit",
+                    event = "gate_override",
+                    principal = %ov.principal,
+                    dataset = %name,
+                    target_branch = ?r.target.branch,
+                    reason = %ov.reason,
+                    checks = ?ov.checks,
+                    "a failing merge gate was overridden"
+                );
+            }
             // a merged review branch leaves the memory review inbox
             #[cfg(feature = "mcp")]
             crate::mcp::memory::pending::touch(st, name);
@@ -1918,6 +2087,9 @@ fn start_task(
         match out {
             Err(e) => {
                 count_merge(&st2, &n, "refused", None, secs);
+                if let Error::GateFailed(v) = &e {
+                    h.set_detail(json!({ "code": "gate-failed", "gate": v.to_json() }));
+                }
                 Err(e.into())
             }
             Ok(out) => {

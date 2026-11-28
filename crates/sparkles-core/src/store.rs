@@ -19,6 +19,8 @@ mod branch_tests;
 mod branching;
 pub mod caches;
 mod changelog;
+#[cfg(test)]
+mod gate_tests;
 pub(crate) use changelog::HistoryPages;
 mod changes;
 mod clone;
@@ -2717,8 +2719,6 @@ pub struct Store {
     guard_missing_reason: parking_lot::RwLock<Option<String>>,
     /// merge gate checked on merge candidates of branches with required suites (C31)
     merge_gate: parking_lot::RwLock<Option<Arc<dyn crate::guard::MergeGate>>>,
-    /// the branch's `branches.json` requires gate suites: merges fail without a gate
-    gate_required: AtomicBool,
     /// write transactions waiting for the writer lock
     writers_waiting: AtomicUsize,
     /// the newest published commit, for waiters on new commits (change feeds)
@@ -3147,7 +3147,6 @@ impl Store {
             guard_required: AtomicBool::new(false),
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
-            gate_required: AtomicBool::new(false),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(0),
             commits: tokio::sync::watch::Sender::new(root.seq),
@@ -3805,7 +3804,6 @@ impl Store {
             guard_required: AtomicBool::new(guard_required_by(root)),
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
-            gate_required: AtomicBool::new(false),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(wal_len),
             commits: tokio::sync::watch::Sender::new(head.seq),
@@ -7013,7 +7011,9 @@ impl Store {
     }
 
     /// Install (or remove) the merge gate checked on merge candidates of branches with
-    /// required gate suites (spec C31, roadmap item 1136). The write guard's
+    /// required gate suites (spec C31, roadmap item 1136). A merge looks for the gate on
+    /// the dataset's own store and then on the target branch's store, and refuses with
+    /// `gate-missing` when a required suite finds neither. The write guard's
     /// `bypass_validation` does not reach this gate.
     pub fn set_merge_gate(&self, g: Option<Arc<dyn crate::guard::MergeGate>>) {
         *self.merge_gate.write() = g;
@@ -7022,16 +7022,6 @@ impl Store {
     /// The installed merge gate, if any.
     pub fn merge_gate(&self) -> Option<Arc<dyn crate::guard::MergeGate>> {
         self.merge_gate.read().clone()
-    }
-
-    /// Whether this branch's `branches.json` requires gate suites on its merges.
-    pub fn gate_required(&self) -> bool {
-        self.gate_required.load(Ordering::Relaxed)
-    }
-
-    /// Mark whether this branch requires gate suites (set when the branch table is read).
-    pub fn set_gate_required(&self, required: bool) {
-        self.gate_required.store(required, Ordering::Relaxed);
     }
 
     /// Run the write guard on a candidate commit (writer lock held): `Ok(None)` when no

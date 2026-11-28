@@ -1,6 +1,6 @@
 # C31: Checks and protected merges
 
-> **Status:** in progress.
+> **Status:** in progress. Gate suites and required checks shipped.
 >
 > **Roadmap:** [item 459](../../ROADMAP.md) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -73,9 +73,42 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
-The gate-suite and required-check phases are in progress under
-[item 1136](../../ROADMAP.md). The other checks, workflow and badge phases are not built,
-and [item 459](../../ROADMAP.md) tracks them.
+The gate-suite and required-check phases shipped under [item 1136](../../ROADMAP.md). The
+other checks, workflow and badge phases are not built, and [item 459](../../ROADMAP.md)
+tracks them.
+
+A suite is stored in the named graph whose name is its IRI, and a protected branch pins
+each suite it requires at its revision in `branches.json`. A table that requires suites is
+stamped format 4, so an older build refuses the dataset instead of merging without the
+checks. Requiring suites needs a protected branch, and a branch keeps its protection while
+it requires them. The requirement is read from the branch table by the target's id on
+every merge, so a store opened without the gate refuses with
+`gate-missing` rather than merging unchecked. `sparkles::write_guard::install`, which
+every surface calls when it opens a dataset, installs the gate.
+
+The gate reads each suite and its shapes graphs from the state the merge starts from and
+runs them on the candidate after the merge's changes are applied and before the commit,
+under the target's writer lock, so the verdict describes the commit that lands. The
+write guard's `bypass_validation` does not reach the gate. A suite that is missing,
+invalid or no longer at its pinned revision fails and cannot be overridden. An
+administrator's override is bound to both expected heads and must name every blocking
+check, and the HTTP route records the caller's authenticated name. A replay into a gated
+branch is refused, since the gate judges one merge commit, and
+[item 1377](../../ROADMAP.md) covers gated replays.
+
+The record design writes each run into `urn:x-sparkles:checks:runs` in the merge commit
+itself rather than in a second write after it, so a crash cannot leave an overridden merge
+without its record. Three-way merges leave both sides' changes to the runs graph out of
+the plan, so a record never reaches another branch and a source branch cannot forge one.
+An unprotected branch still accepts ordinary writes to that graph, and
+[item 1378](../../ROADMAP.md) registers it as a managed graph. A record keeps the digest of
+each shapes graph its suite read, and a record is stale when the suite's revision or one
+of those digests differs on the branch now. Stored queries are pinned by digest inside the
+suite, so they count in its revision. Reverts and cherry-picks never reach a gated branch,
+since a protected branch refuses them. A merge with `dryRun` runs the gate as the merge
+would, but the merge preview does not ([item 1375](../../ROADMAP.md)), and the CLI, MCP and bindings run the gate on their
+merges but cannot require suites or override ([item 1376](../../ROADMAP.md)). Commits of
+the embedding worker, which a protected branch accepts beside merges, are not gated.
 
 Item 1136 leaves lint out of the gate suites, since lint reads document text and not a
 dataset state, and [item 1138](../../ROADMAP.md) adds a lint check for stored queries and
