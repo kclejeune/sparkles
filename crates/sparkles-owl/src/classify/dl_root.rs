@@ -4052,19 +4052,9 @@ fn root_pred_of_admitted<S: Sink>(
         }
         let mut head_len = 0usize;
         for &l in c.head() {
-            let v = lits.view(l, inv);
-            let Some(w) = map_head_xl(v) else {
+            let Some(w) = map_head_xl(lits.view(l, inv)) else {
                 return true;
             };
-            // A ground body literal survives every choice of a Pred product. If
-            // the substitution leaves it on both sides, no choice can survive
-            // the tautology check in derive.
-            if super::dl_rules::pred_tautology_probe() && ground_len > 0 && w.is_ground() && !matches!(w, XLit::Atom(TOP | BOTTOM, _)) {
-                let mapped = if w == v { Some(l) } else { lits.get(w, inv) };
-                if mapped.is_some_and(|m| c.body().binary_search(&m).is_ok()) {
-                    return true;
-                }
-            }
             match w {
                 XLit::Eq(a, b) if a == b => return true,
                 XLit::Ne(a, b) if a == b => {}

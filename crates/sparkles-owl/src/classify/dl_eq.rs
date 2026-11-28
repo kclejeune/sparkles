@@ -30,7 +30,7 @@
 
 use super::dl_clause::{Lit, Lits, Made, RTerm, Rooted, XLit, admit_lit, rank, terms_of};
 use super::dl_rules::{
-    Bill, DlIx, Found, Meter, SUBSUMPTION_LITERALS, Side, dl, local, probe_subsumption, merge_parts, no_xy, side_exact_bytes, side_parts_bytes,
+    DlIx, Found, Meter, Side, dl, local, merge_parts, no_xy, side_exact_bytes, side_parts_bytes,
     unit,
 };
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
@@ -112,15 +112,6 @@ fn side_eq(prem: &Side, body: &[Lit], head: &[Lit], without: Option<Lit>) -> boo
             .iter()
             .copied()
             .eq(head.iter().copied().filter(|&l| Some(l) != without))
-}
-
-fn short_side(buffer: &mut [Lit], literals: impl Iterator<Item = Lit>) -> Option<usize> {
-    let mut len = 0;
-    for literal in literals {
-        *buffer.get_mut(len)? = literal;
-        len += 1;
-    }
-    Some(len)
 }
 
 impl Eqs<'_> {
@@ -710,67 +701,6 @@ impl Eqs<'_> {
         !matches!(l.kind(), super::dl_clause::F if l.atom() == BOTTOM || l.atom() == TOP)
     }
 
-    /// A live clause can block a short ground Eq conclusion before it is built.
-    /// Do not use local storage as a blocker in the empty-core promotion or root
-    /// fact delivery paths, which can export or mark the result before subsumption.
-    #[allow(clippy::too_many_arguments)]
-    fn already_stored<S: Sink>(
-        &self,
-        st: &State,
-        prem: &Side,
-        part_body: &[Lit],
-        part_head: &[Lit],
-        without: Option<Lit>,
-        add: Option<Lit>,
-        meter: &Meter,
-        guard: &mut Guard<'_, S>,
-    ) -> Option<bool> {
-        let Some(state) = dl(st) else { return Some(false) };
-        if self.dx.counting || (!self.root && (state.empty_core || state.taking_fact)) {
-            return Some(false);
-        }
-        let mut body = [Lit::x(TOP); SUBSUMPTION_LITERALS];
-        let mut head = [Lit::x(TOP); SUBSUMPTION_LITERALS];
-        let Some(nb) = short_side(&mut body, prem.0.iter().chain(part_body).copied()) else {
-            return Some(false);
-        };
-        let Some(nh) = short_side(
-            &mut head,
-            prem.1.iter().copied()
-                .chain(part_head.iter().copied().filter(|l| Some(*l) != without))
-                .chain(add),
-        ) else {
-            return Some(false);
-        };
-        if nh == 0 {
-            return Some(false);
-        }
-        let body = &mut body[..nb];
-        let head = &mut head[..nh];
-        let ordinary_ground = |&literal: &Lit| {
-            let value = self.view(&guard.dl().lits, literal);
-            no_xy(value)
-                && !matches!(value, XLit::Atom(super::index::BOTTOM | TOP, _))
-        };
-        if !body.iter().chain(head.iter()).all(ordinary_ground) {
-            return Some(false);
-        }
-        fn sort_unique(side: &mut [Lit]) -> &[Lit] {
-            side.sort_unstable();
-            let mut kept = 0;
-            for i in 0..side.len() {
-                if kept == 0 || side[i] != side[kept - 1] {
-                    side[kept] = side[i];
-                    kept += 1;
-                }
-            }
-            &side[..kept]
-        }
-        let body = sort_unique(body);
-        let head = sort_unique(head);
-        probe_subsumption(&state.store, body, head, meter, guard)
-    }
-
     /// The conclusions of rewriting with `prem` and borrowed `(part_body, part_head, without)`,
     /// one for each literal made: a false literal leaves the clause without it, and a true
     /// one makes no conclusion. The restriction on ground inferences applies when `ground`,
@@ -835,15 +765,6 @@ impl Eqs<'_> {
                     return false;
                 }
                 continue;
-            }
-            static PROBE_EQ: OnceLock<bool> = OnceLock::new();
-            if *PROBE_EQ.get_or_init(|| std::env::var_os("WC1324_EQ").is_some()) {
-                let meter = found.blocked_probe.get_or_insert_with(|| Meter::new(Bill::Work));
-                match self.already_stored(st, prem, part_body, part_head, without, add, meter, guard) {
-                    Some(true) => continue,
-                    Some(false) => {},
-                    None => return false,
-                }
             }
             let Some(bytes) = side_parts_bytes(prem, part_body, part_head, without, add) else {
                 guard.speculative_overflow();

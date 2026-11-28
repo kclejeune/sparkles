@@ -3670,7 +3670,6 @@ pub(super) struct Found {
     pub(super) rule: &'static str,
     /// whether the conclusions are the root's, for the derivation trace
     pub(super) root: bool,
-    pub(super) blocked_probe: Option<Meter>,
 }
 
 #[cfg(test)]
@@ -4141,87 +4140,6 @@ pub(super) const RECORD_SLACK: usize = 64 * 1024;
 /// the sides kept before it.
 const FOLD_PRUNE: usize = 4096;
 
-/// Probe only a short side and a bounded portion of the live clause store. Exhausting
-/// the probe leaves the existing inference in place. A stop interrupts the inference.
-pub(super) const SUBSUMPTION_LITERALS: usize = 16;
-
-pub(super) fn pred_tautology_probe() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WC1324_PRED").is_some())
-}
-
-pub(super) fn probe_subsumption<S: Sink>(
-    store: &Store,
-    body: &[Lit],
-    head: &[Lit],
-    meter: &Meter,
-    out: &mut S,
-) -> Option<bool> {
-    let sig = body.iter().chain(head).fold(0, |s, lit| s | lit.sig_bit());
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    let mut remaining = *LIMIT.get_or_init(|| std::env::var("WC1324_PROBE_READS").ok().and_then(|s| s.parse().ok()).unwrap_or(256));
-    let mut stopped = false;
-    let hit = store.subsumed_with(body, head, sig, &mut |n| {
-        let Some(left) = remaining.checked_sub(n) else {
-            return false;
-        };
-        remaining = left;
-        stopped = !meter.read_mut(n, out);
-        !stopped
-    });
-    (!stopped).then_some(hit.unwrap_or(false))
-}
-
-/// The short subset of a marker return that would reach the ordinary clause store.
-/// Preserve the separate routes for root facts, local units and clashes. Counting can
-/// strengthen an equality after this point, so its products take the ordinary path.
-fn returned_clause_subsumed<S: Sink>(ix: &Index, st: &State, s: &Side, meter: &Meter, out: &mut S) -> Option<bool> {
-    let Some(x) = dl(st) else {
-        return Some(false);
-    };
-    let dx = dix(ix);
-    let width = SUBSUMPTION_LITERALS;
-    if dx.counting || dx.order || x.taking_fact || s.0.len() > width || s.1.len() > width {
-        return Some(false);
-    }
-    let lits = &out.dl().lits;
-    let view = |l| lits.view(l, |r| dx.inv(ix, r));
-    let mut body = [Lit::x(TOP); SUBSUMPTION_LITERALS];
-    let mut head = [Lit::x(TOP); SUBSUMPTION_LITERALS];
-    let mut nb = 0;
-    let mut nh = 0;
-    for &l in &s.0 {
-        if l.kind() == X && (l.atom() == TOP || st.subs.contains(&l.atom()))
-            || l.kind() == XL && matches!(view(l), XLit::Atom(TOP, _))
-        {
-            continue;
-        }
-        body[nb] = l;
-        nb += 1;
-    }
-    for &l in &s.1 {
-        if l.kind() == X && x.neg.binary_search(&l.atom()).is_ok()
-            || matches!(view(l), XLit::Atom(BOTTOM, _))
-        {
-            continue;
-        }
-        head[nh] = l;
-        nh += 1;
-    }
-    let body = &body[..nb];
-    let head = &head[..nh];
-    if body.is_empty()
-        && (head.is_empty()
-            || matches!(head, [l] if l.kind() == X)
-            || x.empty_core
-                && x.neg.is_empty()
-                && head.iter().all(|&l| l.kind() == XL && no_xy(view(l))))
-    {
-        return Some(false);
-    }
-    probe_subsumption(&x.store, body, head, meter, out)
-}
-
 /// Derives the conclusions of a product that is not ground (item 969): the union of one
 /// premise from every list with `base`, list after list. Each step keeps the unions it
 /// makes once, and, up to [`FOLD_PRUNE`] of them, only those that no other union of the
@@ -4355,9 +4273,6 @@ fn fold<S: Sink, D: Deriver>(
     let last = lists.len().saturating_sub(1);
     let mut built = 0usize;
     let mut streaming = false;
-    let probe = Meter::new(Bill::Work);
-    static PROBE_RETURNS: OnceLock<bool> = OnceLock::new();
-    let probe_returns = rule == "mret" && *PROBE_RETURNS.get_or_init(|| std::env::var_os("WC1324_RETURNS").is_some());
     for (i, l) in lists.iter().enumerate() {
         let mut seen: FxHashSet<Side> = FxHashSet::default();
         let mut next: Vec<Side> = Vec::new();
@@ -4413,17 +4328,7 @@ fn fold<S: Sink, D: Deriver>(
                 if tautology {
                     shadow_tautological_union(ix, st, &s, guard.dl(), deriver);
                 }
-                let mut fresh = !tautology && !seen.contains(&s);
-                if fresh && probe_returns && i == last {
-                    match returned_clause_subsumed(ix, st, &s, &probe, &mut guard) {
-                        Some(covered) => fresh = !covered,
-                        None => {
-                            mark_interrupted(st);
-                            return false;
-                        }
-                    }
-                }
-                if fresh {
+                if !tautology && !seen.contains(&s) {
                     let s_lits = lits_bytes(&s);
                     let cloned_lits = (s.0.len() + s.1.len()) * std::mem::size_of::<Lit>();
                     let seen_rehash = if seen.len() >= seen.capacity() {
@@ -4596,7 +4501,6 @@ fn fold<S: Sink, D: Deriver>(
             }
         }
     }
-    probe.end(&mut guard);
     // `acc` has been consumed and dropped; `guard` drops here and releases its reservation.
     true
 }
@@ -4695,7 +4599,7 @@ fn drain_with_covered<S: Sink, D: Deriver>(
     // early stop or callback panic unwind during single-conclusion delivery.
     let mut held_guard = Guard::new(out);
     let Found {
-        one, prods, root, blocked_probe, ..
+        one, prods, root, ..
     } = found;
     if h > 0 {
         if !held_guard.admit_add(h) {
@@ -4706,7 +4610,6 @@ fn drain_with_covered<S: Sink, D: Deriver>(
         mark_interrupted(st);
         return;
     }
-    if let Some(probe) = blocked_probe { probe.end(&mut held_guard); }
     let trace = tracing();
     for (c, rule) in one {
         if trace {
@@ -7918,14 +7821,6 @@ fn pred<S: Sink>(
             match l.kind() {
                 Y | RY => head_len += 1,
                 XL if dx.root.is_some() => match map_xl(lits, l) {
-                    // Ground literals remain on both sides of every Pred conclusion.
-                    Ok(None)
-                        if pred_tautology_probe() && ground_len > 0
-                            && c.body().binary_search(&l).is_ok()
-                            && !matches!(lits.view(l, inv), XLit::Atom(TOP | BOTTOM, _)) =>
-                    {
-                        return true;
-                    }
                     Ok(None) => head_len += 1,
                     Ok(Some(XLit::Ne(a, b))) if a == b => {}
                     Ok(Some(_)) => head_len += 1,
