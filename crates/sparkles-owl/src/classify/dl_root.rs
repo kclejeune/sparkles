@@ -3180,6 +3180,18 @@ pub fn rpred_c<S: Sink>(ix: &Index, st: &mut State, cid: u32, out: &mut S) -> bo
     }
     let c = out.dl().table.get(cid);
     debug_assert!(c.body().is_empty(), "the root sends its facts");
+    if c.is_root_atom() {
+        // A published atom is already normalized. It enters the ordinary store queue
+        // as a premise, so only inferences from the atom charge a derived conclusion.
+        if super::dl_rules::tracing() {
+            eprintln!(
+                "TR {} root-atom [] -> {}",
+                super::dl_rules::tr_ctx(st, false),
+                super::dl_rules::tr(ix, &out.dl().lits, c.head()),
+            );
+        }
+        return ds(st).store.add_root_atom(cid, out);
+    }
     let mut found = Found::default();
     found.rule = "rpred";
     found.push((Vec::new(), c.head().to_vec()));
@@ -3291,24 +3303,53 @@ fn register<S: Sink>(st: &mut State, v: Ex, mut us: Vec<u32>, out: &mut S) -> bo
         out.send(v, Concl::RPred(id));
         return true;
     }
-    let mut ids: Vec<u32> = Vec::new();
+    let meter = Meter::checks();
+    let mut guard = Guard::new(out);
     {
         let r = x.root.as_deref().expect("made above");
+        let mut count = Some(0usize);
+        for u in &new {
+            if !meter.read(1, &guard) {
+                x.store.interrupted = true;
+                return false;
+            }
+            count = count.and_then(|n| n.checked_add(r.ready.get(u).map_or(0, Vec::len)));
+        }
+        let Some(bytes) = count.and_then(|n| n.checked_mul(std::mem::size_of::<u32>())) else {
+            guard.speculative_overflow();
+            x.store.interrupted = true;
+            return false;
+        };
+        if !guard.admit_add(bytes) {
+            x.store.interrupted = true;
+            return false;
+        }
+        let mut ids = Vec::with_capacity(count.unwrap_or(0));
         for &u in &new {
             for &i in r.ready.get(&u).into_iter().flatten() {
+                if !meter.read(1, &guard) {
+                    x.store.interrupted = true;
+                    return false;
+                }
                 if !x.store.clauses[i as usize].dead {
                     ids.push(i);
                 }
             }
         }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    for i in ids {
-        if let Some(cid) = pred_id(x, i, out) {
-            out.send(v, Concl::RPred(cid));
+        ids.sort_unstable();
+        ids.dedup();
+        for i in ids {
+            if !meter.read(1, &guard) || guard.stopped() {
+                x.store.interrupted = true;
+                return false;
+            }
+            let Some(cid) = pred_id(x, i, &mut guard) else {
+                return false;
+            };
+            guard.send(v, Concl::RPred(cid));
         }
     }
+    drop(guard);
     if out.dl().mrepair & MREPAIR_ON != 0 {
         let m = held.or_else(|| mrep_get(x, out));
         if !pairs || m.as_ref().is_some_and(|m| m.reach_set.contains(&v)) {
@@ -3324,7 +3365,8 @@ fn offer<S: Sink>(ix: &Index, st: &mut State, id: u32, c: &Clause, out: &mut S) 
     if st.bottom || !c.body().is_empty() {
         return;
     }
-    let inv = inv_of(ix, dix(ix));
+    let dx = dix(ix);
+    let inv = inv_of(ix, dx);
     // the head's literals, the constants' lookups and their registrations are each a read
     // of the meter (item 1280), and the destinations are admitted before they are listed
     let meter = Meter::checks();
@@ -3339,7 +3381,30 @@ fn offer<S: Sink>(ix: &Index, st: &mut State, id: u32, c: &Clause, out: &mut S) 
     }
     keys.sort_unstable();
     keys.dedup();
+    let shared_atom = out.dl().share_root_atoms
+        && out.dl().forwards_facts()
+        && !dx.counting
+        && c.head().len() == 1
+        && matches!(lits.view(c.head()[0], inv), XLit::Atom(_, RTerm::C(_)));
     let Some(x) = ds_admit(st, out) else { return };
+    if shared_atom {
+        let entry = &mut x.store.clauses[id as usize];
+        if entry.dead {
+            return;
+        }
+        if entry.sent.is_none() {
+            let l = c.head()[0];
+            let Some(cid) =
+                super::dl_clause::push_clause_admitted(out, Clause::ROOT_ATOM_BYTES, || {
+                    Clause::root_atom(l)
+                })
+            else {
+                x.store.interrupted = true;
+                return;
+            };
+            entry.sent = Some(cid);
+        }
+    }
     let Some(r) = root_admit(x, out) else {
         x.store.interrupted = true;
         return;
@@ -12620,6 +12685,192 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn shared_root_atoms_preserve_private_inferences_in_both_orders() {
+        let mut sig = Sig::new();
+        let [a, b, hyper, joined, query] =
+            ["A", "B", "Hyper", "Joined", "Query"].map(|name| sig.class(name));
+        let nominal = sig.ind("u");
+        sig.dl.clauses.push((vec![a, b], vec![hyper]));
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let RTerm::C(u) = c(nominal, &ix) else {
+            unreachable!()
+        };
+
+        for root_first in [false, true] {
+            let mut run = DlRun::new(false, Default::default())
+                .with_shared_facts(true)
+                .with_forward_facts(true);
+            run.share_root_atoms = true;
+            let mut out = Probe {
+                run: &run,
+                sent: Vec::new(),
+                mine: Vec::new(),
+            };
+            let [la, lb, lh] = [a, b, hyper].map(|class| atom(&ix, &out, class, u));
+            let Made::Lit(eq) = run.lits.lit(XLit::Eq(RTerm::X, RTerm::C(u)), inv) else {
+                unreachable!()
+            };
+            let mut root = State::default();
+            if !root_first {
+                assert!(redge(&mut root, query, u, &mut out));
+            }
+            derive(&ix, &mut root, (vec![], vec![la]), &mut out);
+            assert_eq!(flush(&ix, &mut root, &mut out, 64), 1);
+            if root_first {
+                assert!(out.sent.is_empty());
+                assert!(redge(&mut root, query, u, &mut out));
+            }
+            let cid = out
+                .sent
+                .iter()
+                .find_map(|&(dest, message)| match message {
+                    Concl::RPred(cid) if dest == query && run.table.get(cid).head() == [la] => {
+                        Some(cid)
+                    }
+                    _ => None,
+                })
+                .expect("root delivery");
+            assert!(run.table.get(cid).is_root_atom());
+            let mut state = State::default();
+            let flush_context = |state: &mut State, out: &mut Probe<'_>| {
+                while super::super::dl_rules::flush(&ix, query, state, out, 64) > 0 {}
+            };
+            if root_first {
+                assert!(rpred_c(&ix, &mut state, cid, &mut out));
+                flush_context(&mut state, &mut out);
+            }
+            for clause in [
+                (vec![la], vec![Lit::x(joined)]),
+                (vec![], vec![lb]),
+                (vec![], vec![eq]),
+            ] {
+                super::super::dl_rules::derive(&ix, &mut state, clause, &mut out);
+                flush_context(&mut state, &mut out);
+            }
+            if !root_first {
+                assert!(rpred_c(&ix, &mut state, cid, &mut out));
+                flush_context(&mut state, &mut out);
+            }
+            assert!(!rpred_c(&ix, &mut state, cid, &mut out));
+            let store = &dl(&state).unwrap().store;
+            let shared = store
+                .clauses
+                .iter()
+                .find(|cl| !cl.dead && cl.c.head() == [la])
+                .expect("root atom remains live");
+            assert!(shared.fact && shared.done);
+            assert_eq!(shared.sent, Some(cid));
+            assert!(std::ptr::eq(shared.c.head(), run.table.get(cid).head()));
+            assert_eq!(store.bytes(), store.scan_bytes());
+            assert!(
+                out.mine.contains(&Concl::Sub(a)),
+                "Eq in order {root_first}"
+            );
+            assert!(
+                out.mine.contains(&Concl::Sub(joined)),
+                "Join in order {root_first}"
+            );
+            assert!(
+                store.clauses.iter().any(|cl| {
+                    !cl.dead && !cl.fact && cl.c.body().is_empty() && cl.c.head() == [lh]
+                }),
+                "Hyper in order {root_first}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_root_atom_meets_marker_returns_in_both_orders() {
+        let mut sig = Sig::new();
+        let [a, b, c, query] = ["A", "B", "C", "Query"].map(|name| sig.class(name));
+        let nominal = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        for atom_first in [false, true] {
+            let mut run = DlRun::new(false, Default::default())
+                .with_shared_facts(true)
+                .with_forward_facts(true);
+            run.share_root_atoms = true;
+            run.mrepair = MREPAIR_ON | MREPAIR_CF;
+            let [la, lb, lc] = [a, b, c].map(|class| glit(&run, &ix, class, nominal));
+            let cid = run.table.push(Clause::root_atom(la));
+            let ret = run.table.push(Clause::new(vec![la, lb], vec![lc]));
+            let mut out = Probe {
+                run: &run,
+                sent: Vec::new(),
+                mine: Vec::new(),
+            };
+            let mut state = State::default();
+            let flush_context = |state: &mut State, out: &mut Probe<'_>| {
+                while super::super::dl_rules::flush(&ix, query, state, out, 64) > 0 {}
+            };
+            super::super::dl_rules::derive(&ix, &mut state, (vec![], vec![lb]), &mut out);
+            flush_context(&mut state, &mut out);
+            if atom_first {
+                assert!(rpred_c(&ix, &mut state, cid, &mut out));
+                flush_context(&mut state, &mut out);
+                assert!(rret(&ix, &mut state, ret, &mut out));
+            } else {
+                assert!(rret(&ix, &mut state, ret, &mut out));
+                assert!(rpred_c(&ix, &mut state, cid, &mut out));
+                flush_context(&mut state, &mut out);
+            }
+            assert!(
+                dl(&state).unwrap().store.clauses.iter().any(|cl| {
+                    !cl.dead && !cl.fact && cl.c.body().is_empty() && cl.c.head() == [lc]
+                }),
+                "marker return with atom first {atom_first}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_root_atom_insertion_and_late_replay_honor_bounds() {
+        let mut sig = Sig::new();
+        let a = sig.class("A");
+        let q = sig.class("Query");
+        let nominal = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let l = glit(&run, &ix, a, nominal);
+        let cid = run.table.push(Clause::root_atom(l));
+        let mut store = super::super::dl_clause::Store::default();
+        let mut stop = Stops::new(&run);
+        stop.refuse = true;
+        assert!(!store.add_root_atom(cid, &mut stop));
+        assert!(store.interrupted);
+        assert!(store.clauses.is_empty());
+        assert_eq!(stop.polls.get(), 1);
+
+        for memory in [false, true] {
+            let mut root = State::default();
+            let x = ds(&mut root);
+            let id = x.store.clauses.len() as u32;
+            assert!(x.store.add(run.table.get(cid).clone()).is_some());
+            x.store.clauses[id as usize].sent = Some(cid);
+            let RTerm::C(u) = c(nominal, &ix) else {
+                unreachable!()
+            };
+            let r = x.root.get_or_insert_with(Default::default);
+            r.ready.insert(u, vec![id; METER_CHECK + 1]);
+
+            let mut out = Stops::new(&run);
+            out.grant = true;
+            if memory {
+                out.budget = Some(0);
+            } else {
+                out.refuse = true;
+            }
+            assert!(!redge(&mut root, q, u, &mut out));
+            assert!(dl(&root).unwrap().store.interrupted);
+            assert!(out.sent.is_empty(), "no partial replay");
+            assert_eq!(out.held, 0);
+            assert!(out.asked > 0);
+        }
+    }
+
+    #[test]
     fn exact_root_unit_provenance_and_duplicate_marking() {
         let mut s = Sig::new();
         let na = s.ind("a");
@@ -12739,7 +12990,7 @@ pub(super) mod tests {
             let RTerm::C(u) = c(na, &ix) else {
                 unreachable!()
             };
-            for forward in [false, true] {
+            for (forward, shared) in [(false, false), (true, false), (true, true)] {
                 let run = DlRun::new(false, Default::default())
                     .with_shared_facts(true)
                     .with_forward_facts(forward);
@@ -12788,7 +13039,11 @@ pub(super) mod tests {
                     live[0]
                 };
                 assert_eq!(unit(&st), (false, Some(local_cid)));
-                let root_cid = run.table.push(Clause::new(Vec::new(), vec![la]));
+                let root_cid = run.table.push(if shared {
+                    Clause::root_atom(la)
+                } else {
+                    Clause::new(Vec::new(), vec![la])
+                });
                 assert_ne!(root_cid, local_cid);
                 assert!(rpred_c(&ix, &mut st, root_cid, &mut out));
                 super::super::dl_rules::flush(&ix, z, &mut st, &mut out, 100);
@@ -13905,11 +14160,19 @@ Ontology(<http://example.org/g6>
                     })
                     .collect()
             }
-            for (forward, root_first) in [(false, true), (true, true), (true, false)] {
-                let cfg = format!("forward={forward} root_first={root_first}");
-                let run = DlRun::new(false, Default::default())
+            for (forward, root_first, shared_atom) in [
+                (false, true, false),
+                (true, true, false),
+                (true, false, false),
+                (true, true, true),
+                (true, false, true),
+            ] {
+                let cfg =
+                    format!("forward={forward} root_first={root_first} shared_atom={shared_atom}");
+                let mut run = DlRun::new(false, Default::default())
                     .with_shared_facts(true)
                     .with_forward_facts(forward);
+                run.share_root_atoms = shared_atom;
                 let mut out = Probe {
                     run: &run,
                     sent: Vec::new(),

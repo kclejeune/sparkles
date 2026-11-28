@@ -1085,6 +1085,8 @@ pub struct DlRun {
     /// id) in place of Pred, item 1061's forwarding of facts. It holds only with
     /// [`DlRun::shared_facts`], and `SPARKLES_ROOTED_FACT_FORWARD=0` turns it off
     pub(super) forward_facts: bool,
+    /// Whether forwarded, non-counting root atoms share their table payload (item 1410).
+    pub(super) share_root_atoms: bool,
     /// Skip a constant-to-x rewrite when its new atom is already a query unit.
     pub(super) skip_known_eq_atoms: bool,
     /// whether item 1061 phase 2 root unit constant-equality discovery is active during
@@ -1155,6 +1157,7 @@ impl DlRun {
             worked,
             shared_facts: shared_facts_switch(),
             forward_facts: forward_facts_switch(),
+            share_root_atoms: share_root_atoms_switch(),
             skip_known_eq_atoms: super::dl_eq::skip_known_atoms_switch(),
             ..DlRun::default()
         }
@@ -1184,6 +1187,7 @@ impl DlRun {
             mrepair: self.mrepair,
             shared_facts: self.shared_facts,
             forward_facts: self.forward_facts,
+            share_root_atoms: self.share_root_atoms,
             merge: std::sync::atomic::AtomicBool::new(self.merge.load(Ordering::Relaxed)),
             merge_skip: self.merge_skip,
             split_mode: std::sync::atomic::AtomicU8::new(self.split_mode.load(Ordering::Relaxed)),
@@ -3102,6 +3106,11 @@ pub fn forward_facts_switch() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_FACT_FORWARD").is_none_or(|v| v != "0"))
+}
+
+fn share_root_atoms_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_SHARED_ATOMS").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
