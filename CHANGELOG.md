@@ -108,6 +108,13 @@ for schema imports.
 Dataset quotas now exclude unused write-ahead log, delta vocabulary and change-log
 segment space independently for each branch. Change records and sealed segment indexes
 count toward the shared quota.
+### Ordinary counting rule dispatch
+
+Role premises in ordinary counting look up maximum, lazy cardinality and
+qualification rules by the role each rule requires. Matching premises retain
+their original order. The classifier charges the lookup tables to its memory
+budget and uses the scan when it cannot admit them.
+
 ### Counting with the order between number restrictions
 
 A run that counts without the root, with `Limits::number_order`, blocks a minimum by a

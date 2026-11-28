@@ -1961,6 +1961,22 @@ axioms, which item 1451 follows. The data gate on `ore_ont_4827` leaves 12 axiom
 its taxonomy misses seven HermiT edges. Every reported subsumption of that file is
 entailed.
 
+### Item 1520 ordinary counting rule dispatch
+
+The Tier D index groups original row IDs by the role required by each maximum,
+lazy cardinality clause and qualification rule. A role premise selects the
+buckets for its superroles, including itself. A synthetic qualified role selects
+its own bucket. A qualification rule is posted under the inverse of its base
+role, the role the ordinary edge test uses.
+
+The dispatcher streams candidate rows in their original order and the rule
+applies its existing eligibility tests to each candidate. The tables take space
+linear in the rule count and the populated buckets. Construction pre-admits
+their allocations and polls for cancellation. Small tables, dense matches and
+memory refusals use the original scan. Filler, guard and first-predecessor joins
+use the tables they already read. Item 1535 follows role and guard lookup on the
+rooted path, where each visited row contributes to the work bound.
+
 ### The OWL 2 EL classifier
 
 **The calculus.** `sparkles_owl::classify` follows the consequence-based calculus of
