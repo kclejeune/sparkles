@@ -1733,14 +1733,13 @@ fn a_deep_axiom_admits_its_signature() {
 
 /// A disjointness that repeats a long class name the interner holds, beside an
 /// expression nested past the depth limit, interns its signature with one borrowed entry
-/// for each repeat and no copy of the name. Its bound stays below one copy of the name,
-/// and a cap far below the copies' total admits it.
+/// for each repeat and no copy of the name. A cap of a few times what it allocates admits
+/// it, and its bound stays below one copy of the name.
 #[test]
 fn a_deep_axiom_with_repeated_names_admits_near_its_need() {
     use crate::model::{Class, ClassExpression as C, ObjectProperty};
     const COPIES: usize = 64;
     const LEN: usize = 16_384;
-    const ROOM: usize = 65_536;
     let long = Class::new(format!("urn:norm:{}", "L".repeat(LEN)));
     let a = Class::new("urn:norm:A");
     let r = ObjectProperty::new("urn:norm:r");
@@ -1777,15 +1776,18 @@ fn a_deep_axiom_with_repeated_names_admits_near_its_need() {
         need <= bound,
         "the bound {bound} covers the {need} bytes allocated"
     );
+    let room = 4 * need;
+    assert!(room < COPIES * LEN, "the copies of the name would not fit");
+    let (capped, _, _) = run(Some(room));
+    assert_eq!(
+        capped.unwrap_or_else(|e| panic!(
+            "a cap of 4 x {need} bytes above the interner admits the axiom, bound {bound}: {e:?}"
+        )),
+        1
+    );
     assert!(
         bound < LEN,
         "the bound {bound} holds no copy of the repeated name"
-    );
-    assert!(need < ROOM, "the axiom allocates {need} bytes");
-    let (capped, _, _) = run(Some(ROOM));
-    assert_eq!(
-        capped.expect("a cap of 64 KiB above the interner admits the axiom"),
-        1
     );
 }
 

@@ -8514,9 +8514,9 @@ impl Saturation {
     /// The normalization of the added and then the removed axioms of `c`, whose premises
     /// the invalidation of a kept OWL 2 EL run follows, over the interner before the
     /// index of the new axioms is built and before the run clears its met classes. Each
-    /// axiom is admitted on the build's budget before it allocates
-    /// ([`normalize_admitted`]), every axiom normalizes as in any other run, and the
-    /// normalization's answers are not read.
+    /// axiom with logical content is admitted on the build's budget before it allocates
+    /// ([`normalize_admitted`]) and normalizes as in any other run, an annotation, which
+    /// normalizes to nothing, is passed over, and the normalization's answers are not read.
     fn normalize_premises(&mut self, c: Changes<'_>, limits: &Limits) -> Result<Axioms, Error> {
         #[cfg(test)]
         let probe = retained_norm::PremiseProbe::enter(&self.interner);
