@@ -284,7 +284,11 @@ tradeoff this item takes. The first edit after a run without kept axioms counts 
 every axiom, which took it from 33.1 to 42.6 ms over 24 runs, and the second edit, at 20.6
 against 31.8 ms, recovers that cost. A fresh classifier run beside the kept one measured 1.05
 of the earlier time in every round with one thread and between 0.92 and 1.04 with four. Boat
-timings are approximate, and item 1365 checks that effect on `atlas`. Item 1365 also patches
+timings are approximate, and item 1365 checks that effect on `atlas`. The [benchmark report](../../benchmarks/el-classification/RESULTS.md#incremental-el-normalization-item-1254)
+records that run, whose tip binary came from a working state before the item's first
+commit. A second run on the same worker at the review fix commit `f6afc3bb`, during which
+the worker ran slower overall, measured the kept edit at 0.60 to 0.82 of the base's time
+with one thread and 0.65 to 0.71 with four, and a state of 1,075,505 bytes. Item 1365 also patches
 the index and takes edits of assertions, which item 590 now waits for.
 
 Item 1277 charges the modules' pass of [completeness for the whole
