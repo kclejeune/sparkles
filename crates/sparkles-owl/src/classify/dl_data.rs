@@ -139,6 +139,20 @@ pub(super) mod probe {
         pub excess: usize,
         pub grows: usize,
         pub polls: usize,
+        /// the construction of the shared ranges' first table, and how many the attempt
+        /// made
+        pub table: Phase,
+        pub tables: usize,
+        /// the bytes of the refreshed baseline before the attempt, and the Tier D
+        /// clauses the axioms held then
+        pub base: usize,
+        pub dl_clauses: usize,
+        pub dl_capacity: usize,
+        /// the meter's steps in the walk of the roots of the body atoms, in the first
+        /// count of the held bytes and in the publication
+        pub root_ticks: usize,
+        pub held_ticks: usize,
+        pub publish_ticks: usize,
     }
 
     thread_local! {
@@ -146,6 +160,8 @@ pub(super) mod probe {
         pub static ON: Cell<bool> = const { Cell::new(false) };
         /// start the publication with full destinations
         pub static FULL: Cell<bool> = const { Cell::new(false) };
+        /// spare slots reserved in the Tier D clauses before the attempt counts them
+        pub static SPARE: Cell<usize> = const { Cell::new(0) };
         /// refuse the n-th admission, from 1
         pub static REFUSE: Cell<Option<usize>> = const { Cell::new(None) };
         /// stop at the n-th poll, from 1
@@ -156,6 +172,9 @@ pub(super) mod probe {
             prepare: Phase { events: 0, admitted: 0, over: 0, after_refusal: 0 },
             publish: Phase { events: 0, admitted: 0, over: 0, after_refusal: 0 },
             refused_in: 0, stopped_in: 0, after_latch: 0, excess: 0, grows: 0, polls: 0,
+            table: Phase { events: 0, admitted: 0, over: 0, after_refusal: 0 },
+            tables: 0, base: 0, dl_clauses: 0, dl_capacity: 0, root_ticks: 0, held_ticks: 0,
+            publish_ticks: 0,
         }) };
     }
 
@@ -172,6 +191,7 @@ pub(super) mod probe {
         REPORT.with(|r| r.set(Report::default()));
         REFUSE.with(|c| c.set(None));
         STOP.with(|c| c.set(None));
+        SPARE.with(|c| c.set(0));
         PHASE.with(|c| c.set(0));
     }
 
@@ -207,6 +227,7 @@ pub(super) mod probe {
         };
         update(|r| match p {
             1 => r.prepare = ph,
+            2 => r.table = ph,
             _ => r.publish = ph,
         });
         PHASE.with(|c| c.set(0));
@@ -683,6 +704,68 @@ impl Meter<'_> {
     }
 }
 
+/// Moves `v[i]` down the heap of `v[..n]` until neither child is larger.
+fn sift<T: Ord + Copy>(v: &mut [T], mut i: usize, n: usize) {
+    loop {
+        let l = 2 * i + 1;
+        if l >= n {
+            return;
+        }
+        let c = if l + 1 < n && v[l + 1] > v[l] {
+            l + 1
+        } else {
+            l
+        };
+        if v[i] >= v[c] {
+            return;
+        }
+        v.swap(i, c);
+        i = c;
+    }
+}
+
+/// Sorts `v` in place, and with `dedup` removes repeats, stepping the meter between
+/// bounded pieces of work: a list of at most [`POLL`] items sorts at once, and a longer
+/// one by a heap sort that steps the meter at each sift, of at most a logarithm of its
+/// length in moves. `false` once the meter stops, with `v` in some order.
+fn sort_polled<T: Ord + Copy>(v: &mut Vec<T>, dedup: bool, m: &Meter<'_>) -> bool {
+    let n = v.len();
+    if n <= POLL {
+        v.sort_unstable();
+        if dedup {
+            v.dedup();
+        }
+        return !m.tick();
+    }
+    for i in (0..n / 2).rev() {
+        if m.tick() {
+            return false;
+        }
+        sift(v, i, n);
+    }
+    for end in (1..n).rev() {
+        if m.tick() {
+            return false;
+        }
+        v.swap(0, end);
+        sift(v, 0, end);
+    }
+    if dedup {
+        let mut w = 1;
+        for r in 1..n {
+            if m.tick() {
+                return false;
+            }
+            if v[r] != v[w - 1] {
+                v[w] = v[r];
+                w += 1;
+            }
+        }
+        v.truncate(w);
+    }
+    true
+}
+
 /// Items grouped by a key, in the order the items come: the items of key `k` are
 /// `items[start[k]..start[k + 1]]`.
 struct Groups {
@@ -800,6 +883,8 @@ fn body_atoms(it: &Interner, ax: &Axioms, m: &Meter<'_>) -> Option<Vec<bool>> {
         roots.push(e);
         true
     };
+    #[cfg(test)]
+    let ticks0 = m.ticks.get();
     let ok = 'roots: {
         let mut add = |e: Ex| !m.tick() && push(&mut roots, &mut seen, e);
         for &(a, _) in &ax.subs {
@@ -807,9 +892,15 @@ fn body_atoms(it: &Interner, ax: &Axioms, m: &Meter<'_>) -> Option<Vec<bool>> {
                 break 'roots false;
             }
         }
-        for &e in ax.disjoint.iter().flatten() {
-            if !add(e) {
+        // every row steps the meter, a row without entries too
+        for d in &ax.disjoint {
+            if m.tick() {
                 break 'roots false;
+            }
+            for &e in d {
+                if !add(e) {
+                    break 'roots false;
+                }
             }
         }
         for k in &ax.keys {
@@ -825,9 +916,14 @@ fn body_atoms(it: &Interner, ax: &Axioms, m: &Meter<'_>) -> Option<Vec<bool>> {
             }
         }
         if let Some(d) = &ax.dl {
-            for &e in d.clauses.iter().flat_map(|(b, _)| b.iter()) {
-                if !add(e) {
+            for (b, _) in &d.clauses {
+                if m.tick() {
                     break 'roots false;
+                }
+                for &e in b {
+                    if !add(e) {
+                        break 'roots false;
+                    }
                 }
             }
             for &(_, _, _, b) in &d.atmost {
@@ -843,6 +939,8 @@ fn body_atoms(it: &Interner, ax: &Axioms, m: &Meter<'_>) -> Option<Vec<bool>> {
         }
         true
     };
+    #[cfg(test)]
+    probe::update(|r| r.root_ticks = m.ticks.get().wrapping_sub(ticks0));
     let mut ok = ok;
     while ok && let Some(e) = roots.pop() {
         if m.tick() {
@@ -1120,7 +1218,9 @@ fn prepare(it: &Interner, ax: &Axioms, all_body: bool, m: &Meter<'_>) -> Result<
                     supers.push(i);
                 }
             }
-            supers.sort_unstable();
+            if !sort_polled(&mut supers, false, m) {
+                return Err(Wired::Stopped);
+            }
             let mut rs: Vec<Rid> = Vec::with_capacity(ranges.len());
             for &i in ranges {
                 if m.tick() {
@@ -1152,8 +1252,9 @@ fn prepare(it: &Interner, ax: &Axioms, all_body: bool, m: &Meter<'_>) -> Result<
                 disjoint.push((x, y));
             }
         }
-        disjoint.sort_unstable();
-        disjoint.dedup();
+        if !sort_polled(&mut disjoint, true, m) {
+            return Err(Wired::Stopped);
+        }
         let nh = heads_of.len();
         let atom_bytes = nh.saturating_mul(
             u32_.saturating_add(std::mem::size_of::<Atom>())
@@ -1210,13 +1311,34 @@ fn prepare(it: &Interner, ax: &Axioms, all_body: bool, m: &Meter<'_>) -> Result<
     })
 }
 
-/// The bytes the interner and the axioms take, in the units of the build's baseline, or
-/// `None` once the meter stops.
-fn held_bytes(it: &Interner, ax: &Axioms, m: &Meter<'_>) -> Option<usize> {
+/// The bytes of the run's component and definition tables, which stay as they are while
+/// the attempt runs, or `None` once the meter stops.
+fn static_bytes(it: &Interner, m: &Meter<'_>) -> Option<usize> {
+    let Some(run) = it.dt_run.as_deref() else {
+        return Some(0);
+    };
+    let out = run
+        .static_bytes_poll(&mut || if m.tick() { Err(()) } else { Ok(()) })
+        .ok()?;
+    #[cfg(test)]
+    assert_eq!(out, run.static_bytes());
+    Some(out)
+}
+
+/// The bytes the interner and the axioms take, in the units of the build's baseline and
+/// of [`Interner::bytes`], with `stat` the bytes of the run's immutable tables from
+/// [`static_bytes`], or `None` once the meter stops.
+fn held_bytes(it: &Interner, ax: &Axioms, stat: usize, m: &Meter<'_>) -> Option<usize> {
     let ax_bytes = ax
         .bytes_poll(&mut |_| if m.tick() { Err(()) } else { Ok(()) })
         .ok()?;
-    Some(it.bytes().saturating_add(ax_bytes))
+    Some(
+        it.core_bytes()
+            .saturating_add(stat)
+            .saturating_add(it.dt_run_memo_bytes())
+            .saturating_add(it.canon_bytes())
+            .saturating_add(ax_bytes),
+    )
 }
 
 /// Puts the clauses into the axioms, or `None` once the meter stops. The output is sized
@@ -1236,16 +1358,22 @@ fn publish(
 ) -> Option<usize> {
     let ex = std::mem::size_of::<Ex>();
     let (mut rows, mut conjs, mut subs, mut wide) = (0usize, 0usize, 0usize, 0usize);
-    for cl in found.iter().flatten() {
+    // every output steps the meter, an empty one too, and every clause in it
+    for cs in found {
         if m.tick() {
             return None;
         }
-        rows = rows.saturating_add(cl.s.len().saturating_add(cl.q.len()).saturating_mul(ex));
-        conjs = conjs.saturating_add(cl.s.len().saturating_sub(1));
-        if cl.q.len() <= 1 {
-            subs += 1;
-        } else {
-            wide += 1;
+        for cl in cs {
+            if m.tick() {
+                return None;
+            }
+            rows = rows.saturating_add(cl.s.len().saturating_add(cl.q.len()).saturating_mul(ex));
+            conjs = conjs.saturating_add(cl.s.len().saturating_sub(1));
+            if cl.q.len() <= 1 {
+                subs += 1;
+            } else {
+                wide += 1;
+            }
         }
     }
     let grows = |len: usize, cap: usize, more: usize, size: usize| {
@@ -1298,6 +1426,9 @@ fn publish(
     it.reserve_nodes(conjs);
     let mut n_clauses = 0;
     for (j, cs) in jobs.iter().zip(found) {
+        if m.tick() {
+            return None;
+        }
         for cl in cs {
             if m.tick() {
                 return None;
@@ -1382,11 +1513,33 @@ pub fn wire(
         }
         it.shrink_nodes();
     }
+    #[cfg(test)]
+    {
+        let spare = probe::SPARE.with(Cell::get);
+        if let Some(d) = ax.dl.as_mut() {
+            d.clauses.reserve_exact(spare);
+            let (n, cap) = (d.clauses.len(), d.clauses.capacity());
+            probe::update(|r| {
+                r.dl_clauses = n;
+                r.dl_capacity = cap;
+            });
+        }
+    }
     // the bytes before the attempt adds to the axioms and the interner, which the
     // build's baseline holds
-    let Some(before) = held_bytes(it, ax, &m) else {
+    #[cfg(test)]
+    let ticks0 = m.ticks.get();
+    let Some(stat) = static_bytes(it, &m) else {
         return latch(&mut it.dt_run, &m);
     };
+    let Some(before) = held_bytes(it, ax, stat, &m) else {
+        return latch(&mut it.dt_run, &m);
+    };
+    #[cfg(test)]
+    probe::update(|r| {
+        r.held_ticks = m.ticks.get().wrapping_sub(ticks0);
+        r.base = before;
+    });
     // The EL side last set the budget's baseline, before the Tier D normalization added
     // its axioms, so the baseline is brought up to what the interner and the axioms hold,
     // with the build's `base_extra` as its final baseline counts it, before the
@@ -1427,11 +1580,28 @@ pub fn wire(
         mem: &mem,
         keep: &grow,
     };
-    // the shared ranges, whose first table the guard admits as the conversions do
-    if it.dt.ranges().is_none() && !m.grow(4096) {
+    // The shared ranges, whose first table the guard admits at the bytes of a new table
+    // before it is made. An attempt without jobs makes none.
+    let made = jobs.is_empty()
+        || probe::phase(2, || {
+            if it.dt.ranges().is_none() {
+                #[cfg(test)]
+                probe::update(|r| r.tables += 1);
+                if !m.grow(Ranges::default_bytes()) {
+                    return false;
+                }
+                it.dt.ranges_mut();
+            }
+            true
+        });
+    if !made {
         return latch(&mut it.dt_run, &m);
     }
-    let ranges = it.dt.ranges_mut();
+    let mut table = if jobs.is_empty() {
+        None
+    } else {
+        Some(it.dt.ranges_mut())
+    };
     if !m.grow(
         prepared
             .len()
@@ -1452,6 +1622,9 @@ pub fn wire(
             heads,
             body,
         };
+        let ranges = table
+            .as_deref_mut()
+            .expect("the table of an attempt with jobs");
         match clauses(ranges, &c, &limits) {
             Outcome::Clauses(cs) => found.push(cs),
             Outcome::Declined(d) => {
@@ -1470,14 +1643,18 @@ pub fn wire(
     // rows and the conjunctions of their heads are admitted first, with the growth of the
     // interner's node table they may cause, and the bytes they keep then pass to the
     // baseline in one step.
+    #[cfg(test)]
+    let ticks0 = m.ticks.get();
     let published = probe::phase(3, || publish(it, ax, &jobs, &found, &node_of, &m));
+    #[cfg(test)]
+    probe::update(|r| r.publish_ticks = m.ticks.get().wrapping_sub(ticks0));
     drop(found);
     let Some(n_clauses) = published else {
         return latch(&mut it.dt_run, &m);
     };
     // the bytes the axioms and the interner keep since the attempt began, with the
     // growth of the shared ranges, pass to the baseline
-    let Some(after) = held_bytes(it, ax, &m) else {
+    let Some(after) = held_bytes(it, ax, stat, &m) else {
         return latch(&mut it.dt_run, &m);
     };
     let kept = after.saturating_sub(before);
@@ -2208,6 +2385,51 @@ mod tests {
         assert_eq!(polls.get(), 2, "the scan's first poll stops it");
         assert!(most.get() > 0);
         assert_eq!(net.get(), 0, "every admitted byte is released");
+    }
+
+    /// The polled sort orders and deduplicates as the library does, steps the meter at
+    /// least once for each item of a long list, and ends at the first poll that stops.
+    #[test]
+    fn the_polled_sort_matches_the_library_sort_and_ends_on_a_stop() {
+        let stop = super::super::dtcheck::atoms::Stop::default();
+        let meter = || Meter {
+            guard: std::cell::RefCell::new(None),
+            stop: &stop,
+            latched: Cell::new(None),
+            ticks: Cell::new(0),
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m) as usize
+        };
+        probe::reset();
+        for len in [0, 1, 7, POLL, POLL + 1, 1000, 5000] {
+            for dedup in [false, true] {
+                let mut v: Vec<(usize, usize)> = (0..len).map(|_| (next(40), next(40))).collect();
+                let mut want = v.clone();
+                want.sort_unstable();
+                if dedup {
+                    want.dedup();
+                }
+                let m = meter();
+                assert!(sort_polled(&mut v, dedup, &m), "{len} {dedup}");
+                assert_eq!(v, want, "{len} {dedup}");
+                if len > POLL {
+                    assert!(m.ticks.get() >= len, "{} steps for {len}", m.ticks.get());
+                }
+            }
+        }
+        // the first poll stops the sort of a long list
+        probe::reset();
+        probe::STOP.with(|c| c.set(Some(1)));
+        let mut v: Vec<usize> = (0..5000).map(|_| next(1000)).collect();
+        let m = meter();
+        assert!(!sort_polled(&mut v, true, &m));
+        assert_eq!(m.ticks.get(), POLL);
+        probe::reset();
     }
 
     /// Random small components against the brute-force oracle.

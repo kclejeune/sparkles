@@ -1807,6 +1807,7 @@ impl Axioms {
             + self.dt_ranges.capacity() * 8
             + self.dt_disjoint.capacity() * 8
             + self.functional.capacity() * 4
+            + self.keys.capacity() * std::mem::size_of::<Key>()
             + self.individuals.capacity() * 4
             + self.classes.capacity() * 4;
         for d in &self.disjoint {
@@ -1819,7 +1820,7 @@ impl Axioms {
         }
         for k in &self.keys {
             tick(1)?;
-            total += 56 + (k.objects.len() + k.data.len()) * 4;
+            total += (k.objects.capacity() + k.data.capacity()) * std::mem::size_of::<Role>();
         }
         if let Some(h) = &self.horn {
             total += h.bytes_poll(tick)?;

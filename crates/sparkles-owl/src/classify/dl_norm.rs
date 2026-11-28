@@ -91,7 +91,10 @@ pub struct DlAx {
 
 impl DlAx {
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        // every slot of a table is counted once at its capacity, and each slot's own
+        // buffers in the walk, so that spare slots count as the allocation holds them
         let mut total = super::saturate::table_bytes(self.hyp.capacity(), 8)
+            + self.clauses.capacity() * std::mem::size_of::<(Vec<Ex>, Vec<Ex>)>()
             + self.atmost.capacity() * 16
             + self.rdis.capacity() * 8
             + self.ne.capacity() * std::mem::size_of::<(Ex, Vec<Ex>)>()
@@ -108,7 +111,7 @@ impl DlAx {
             );
         for (b, h) in &self.clauses {
             tick(1)?;
-            total += 48 + (b.capacity() + h.capacity()) * 4;
+            total += (b.capacity() + h.capacity()) * 4;
         }
         for (_, es) in &self.ne {
             tick(1)?;

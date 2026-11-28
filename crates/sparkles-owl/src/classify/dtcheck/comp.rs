@@ -176,6 +176,18 @@ impl Comps {
             .saturating_add(self.comp.keys().map(|d| d.as_str().len()).sum::<usize>())
             .saturating_add(self.checker.capacity())
     }
+
+    /// [`Comps::bytes`], calling `tick` once for each key.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut() -> Result<(), E>) -> Result<usize, E> {
+        let mut names = 0usize;
+        for d in self.comp.keys() {
+            tick()?;
+            names = names.saturating_add(d.as_str().len());
+        }
+        Ok(super::range::map_backing_bytes(&self.comp)
+            .saturating_add(names)
+            .saturating_add(self.checker.capacity()))
+    }
 }
 
 fn is_special(d: &DataProperty) -> bool {
@@ -400,7 +412,7 @@ impl Walk<'_> {
             return false;
         }
         if self.scratch.is_none() {
-            let init_est = 4096;
+            let init_est = Ranges::default_bytes();
             if !self.admit_bytes(init_est) {
                 return false;
             }

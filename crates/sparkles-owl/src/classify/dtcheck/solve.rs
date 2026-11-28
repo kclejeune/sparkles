@@ -152,8 +152,15 @@ fn solve(
 ) -> Run {
     const INF: u128 = u128::MAX;
     let mut scope = MemScope::new(mem);
+    // the buffers of the counts that live together: the bounds `ub` and the values
+    // `val`, the live counts `vars`, and the flags `live`, `in_min`, `free` and
+    // `assigned`
     let prep_bytes = nvars
-        .saturating_mul(std::mem::size_of::<u128>() * 2 + 4)
+        .saturating_mul(
+            std::mem::size_of::<u128>() * 2
+                + std::mem::size_of::<usize>()
+                + std::mem::size_of::<bool>() * 4,
+        )
         .saturating_add(64);
     if !scope.take(prep_bytes) {
         return Run::Stopped;
@@ -207,7 +214,8 @@ fn solve(
             break;
         }
     }
-    let vars: Vec<usize> = (0..nvars).filter(|&v| live[v]).collect();
+    let mut vars: Vec<usize> = Vec::with_capacity(live.iter().filter(|&&l| l).count());
+    vars.extend((0..nvars).filter(|&v| live[v]));
     for &v in &vars {
         let most = cons
             .iter()
@@ -217,19 +225,22 @@ fn solve(
             .unwrap_or(0);
         ub[v] = ub[v].min(most);
     }
-    // each minimum whose counts are all among those of a maximum
-    let mins = cons.iter().filter(|c| c.at_least).count();
-    let maxs = cons.len().saturating_sub(mins);
-    let pairs_est = mins
-        .saturating_mul(maxs)
-        .saturating_mul(std::mem::size_of::<(usize, usize)>());
-    if !scope.take(pairs_est) {
+    // each minimum whose counts are all among those of a maximum, counted first so that
+    // the list is admitted and made at its size
+    let within = |ca: &Lin, cb: &Lin| ca.vars.iter().all(|v| cb.vars.contains(v));
+    let mut n_pairs = 0usize;
+    for ca in cons.iter().filter(|c| c.at_least) {
+        for cb in cons.iter().filter(|c| !c.at_least) {
+            n_pairs += usize::from(within(ca, cb));
+        }
+    }
+    if !scope.take(n_pairs.saturating_mul(std::mem::size_of::<(usize, usize)>())) {
         return Run::Stopped;
     }
-    let mut pairs = Vec::new();
+    let mut pairs = Vec::with_capacity(n_pairs);
     for (a, ca) in cons.iter().enumerate().filter(|(_, c)| c.at_least) {
         for (b, cb) in cons.iter().enumerate().filter(|(_, c)| !c.at_least) {
-            if ca.vars.iter().all(|v| cb.vars.contains(v)) {
+            if within(ca, cb) {
                 pairs.push((a, b));
             }
         }
@@ -749,6 +760,48 @@ mod tests {
                 Run::Bound | Run::Stopped => panic!("bound on a small system"),
             };
             prop_assert_eq!(got, want);
+        }
+    }
+
+    /// The solver admits every buffer it makes before it makes it: a minimum and a
+    /// maximum over the same 64 counts, and three of each over nested sets, whose pairs
+    /// fill the pair list.
+    #[test]
+    fn the_solver_admits_its_scratch_before_it_makes_it() {
+        use crate::classify::numeric::tests::{admit_add, admit_begin, admit_end, measure};
+        let all: Vec<usize> = (0..64).collect();
+        let cases = [
+            vec![
+                Lin {
+                    vars: all.clone(),
+                    at_least: true,
+                    n: 1,
+                },
+                Lin {
+                    vars: all.clone(),
+                    at_least: false,
+                    n: 5,
+                },
+            ],
+            (0..6)
+                .map(|i| Lin {
+                    vars: (0..64 - i).collect(),
+                    at_least: i % 2 == 0,
+                    n: 3,
+                })
+                .collect(),
+        ];
+        for cons in cases {
+            let mem = |d: isize| {
+                admit_add(d);
+                true
+            };
+            admit_begin();
+            let (run, _) = measure(|| solve(64, cons, 1_000_000, &|| false, &mem));
+            let (admitted, over) = admit_end();
+            assert!(matches!(run, Run::Sat), "a satisfiable system");
+            assert!(admitted > 0);
+            assert_eq!(over, 0, "{over} live bytes past the {admitted} admitted");
         }
     }
 }

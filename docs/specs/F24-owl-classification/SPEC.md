@@ -203,9 +203,10 @@ records. The
 rooted run's data and keys over data properties are item 1385, and runs that count are
 item 1386.
 Among the twelve development files of the ORE 2015 DL sample that the item's design
-selected, two move to Tier D and become complete. An uncommitted development build that
-preceded the commit of the attempt and its later changes to the preparation and the
-publication of the clauses gave these times on a Boat worker with four threads.
+selected, two that already ran in Tier D become complete there. An uncommitted
+development build that preceded the commit of the attempt and its later changes to the
+preparation and the publication of the clauses gave these times on a Boat worker with
+four threads.
 ore_ont_11401 left no axiom out where it left 15 out in about 0.9 ms, and classified in
 about 4.1 ms. On the same worker ore_ont_7525 left none out where it left 12 out in about
 1.0 ms, and classified in about 3.2 ms. Both times matched those of the files without

@@ -1009,7 +1009,8 @@ fn a_refused_admission_in_the_preparation_or_the_publication_allocates_nothing_a
         let res = sat.saturate(&all, None, &limits(o));
         let r = p.report();
         // the refusal latches, so the meter counts no admission after it; a refusal
-        // between the phases, such as the shared ranges' first table, counts as phase 0
+        // between the phases counts as phase 0, and one at the enumeration or at the
+        // shared ranges' first table as phase 2
         assert_eq!(r.grows, n, "n = {n}: {r:?}");
         hit[usize::from(r.refused_in)] += 1;
         match &res {
@@ -1055,4 +1056,178 @@ fn a_stop_in_the_preparation_or_the_publication_ends_its_loops_at_once() {
         assert!(r.after_latch <= 4, "n = {n}: {r:?}");
     }
     assert!(hit[1] > 0 && hit[3] > 0, "stops by phase {hit:?}");
+}
+
+#[test]
+fn the_refreshed_baseline_counts_the_spare_slots_of_the_tier_d_clauses() {
+    // spare slots that the normalization leaves in the Tier D clauses live beside the
+    // attempt's scratch, so the refreshed baseline counts them, and a cap that only an
+    // omission of them meets refuses the attempt before its preparation
+    let body = components(8, 0);
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let o = Opts::default();
+    let (base0, cap0, peak0) = {
+        let p = Probe::on(false);
+        let mut sat = fresh(o);
+        let out = sat.saturate(&all, None, &limits(o)).unwrap();
+        assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+        let r = p.report();
+        assert!(r.dl_clauses > 0, "{r:?}");
+        (r.base, r.dl_capacity, out.stats.peak_memory)
+    };
+    let slot = std::mem::size_of::<(Vec<super::index::Ex>, Vec<super::index::Ex>)>();
+    // several times the whole run's peak
+    let spare = peak0.saturating_mul(4) / slot + 1;
+    {
+        let p = Probe::on(false);
+        super::dl_data::probe::SPARE.with(|c| c.set(spare));
+        let mut sat = fresh(o);
+        sat.saturate(&all, None, &limits(o)).unwrap();
+        let r = p.report();
+        // the reserve keeps the spare slots the normalization left, so the table holds
+        // `r.dl_capacity - cap0` more slots than without it
+        let more = r.dl_capacity.saturating_sub(cap0).saturating_mul(slot);
+        assert!(
+            more >= spare.saturating_sub(cap0).saturating_mul(slot),
+            "{r:?}"
+        );
+        assert!(
+            r.base.saturating_sub(base0) >= more,
+            "the baseline grew {} for {more} spare bytes",
+            r.base.saturating_sub(base0)
+        );
+    }
+    let cap = peak0.saturating_mul(2);
+    let capped = Limits {
+        threads: 1,
+        max_memory: Some(cap),
+        ..Limits::default()
+    };
+    // the control under the same cap takes the attempt
+    {
+        let _p = Probe::on(false);
+        let mut sat = fresh(o);
+        sat.saturate(&all, None, &capped).unwrap();
+        assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    }
+    let p = Probe::on(false);
+    super::dl_data::probe::SPARE.with(|c| c.set(spare));
+    let mut sat = fresh(o);
+    let res = sat.saturate(&all, None, &capped);
+    let r = p.report();
+    match &res {
+        Err(Error::Memory { .. }) => {}
+        Ok(out) => assert!(
+            out.stats.dl_over_budget || !sat.dl_data_last,
+            "the attempt took the run under the cap of {cap}: {r:?}"
+        ),
+        Err(e) => panic!("{e:?}"),
+    }
+    assert_eq!(
+        r.prepare.events, 0,
+        "the refusal precedes the preparation: {r:?}"
+    );
+}
+
+/// A Tier D data attempt whose only atom is an unqualified minimum, which converts no
+/// data range, so the shared ranges have no table when the attempt starts.
+const UNQUALIFIED: &str = "SubClassOf(:A DataMinCardinality(2 :d))\n\
+     SubClassOf(:X ObjectUnionOf(:Y :Z))";
+
+#[test]
+fn the_shared_ranges_table_is_admitted_before_it_is_made_and_only_for_jobs() {
+    let ax = axioms(UNQUALIFIED);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let o = Opts::default();
+    let p = Probe::on(false);
+    let mut sat = fresh(o);
+    sat.saturate(&all, None, &limits(o)).unwrap();
+    let r = p.report();
+    assert!(sat.dl_data_wired > 0, "{:?}", sat.dl_data_why);
+    assert_eq!(r.tables, 1, "{r:?}");
+    assert!(r.table.events > 0 && r.table.admitted > 0, "{r:?}");
+    assert_eq!(
+        r.table.over, 0,
+        "the table's constructor passed its grant: {r:?}"
+    );
+    drop(p);
+    // an attempt without atoms has no job and makes no table
+    let body = "FunctionalDataProperty(:d)\n{UNION}".replace("{UNION}", UNION);
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let p = Probe::on(false);
+    let mut sat = fresh(o);
+    sat.saturate(&all, None, &limits(o)).unwrap();
+    let r = p.report();
+    assert!(sat.dl_data_wired > 0, "{:?}", sat.dl_data_why);
+    assert_eq!(r.tables, 0, "an attempt without jobs made a table: {r:?}");
+}
+
+/// The meter's steps of the walks of one data attempt on `body`.
+fn walk_ticks(body: &str) -> super::dl_data::probe::Report {
+    let ax = axioms(body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let o = Opts::default();
+    let p = Probe::on(false);
+    let mut sat = fresh(o);
+    sat.saturate(&all, None, &limits(o)).unwrap();
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    p.report()
+}
+
+/// `n` clauses without premises, which the walk of the roots reads as rows with no
+/// entry, beside one component.
+fn empty_premises(n: usize) -> String {
+    let mut body = components(1, 0);
+    for i in 0..n {
+        body.push_str(&format!(
+            "\nSubClassOf(owl:Thing ObjectUnionOf(:Top :Top{i}))"
+        ));
+    }
+    body
+}
+
+/// `n` components whose enumeration finds no clause, which the publication reads as
+/// empty outputs, each with its own data property that the held bytes count, beside one
+/// component.
+fn quiet_components(n: usize) -> String {
+    let mut body = components(1, 0);
+    for i in 0..n {
+        body.push_str(&format!(
+            "\nSubClassOf(:Q{i} DataSomeValuesFrom(:q{i} xsd:integer))"
+        ));
+    }
+    body
+}
+
+#[test]
+fn clauses_without_premises_step_the_walk_of_the_roots() {
+    let n = 4 * super::dl_data::POLL;
+    let d = walk_ticks(&empty_premises(n))
+        .root_ticks
+        .saturating_sub(walk_ticks(&empty_premises(0)).root_ticks);
+    assert!(d >= n, "{d} root steps for {n} clauses without premises");
+}
+
+#[test]
+fn empty_outputs_step_the_publication() {
+    let n = 4 * super::dl_data::POLL;
+    let d = walk_ticks(&quiet_components(n))
+        .publish_ticks
+        .saturating_sub(walk_ticks(&quiet_components(0)).publish_ticks);
+    // the sizing pass and the insertion each step once per output
+    assert!(d >= 2 * n, "{d} publication steps for {n} empty outputs");
+}
+
+#[test]
+fn the_held_bytes_step_across_the_data_properties() {
+    let n = 4 * super::dl_data::POLL;
+    let d = walk_ticks(&quiet_components(n))
+        .held_ticks
+        .saturating_sub(walk_ticks(&quiet_components(0)).held_ticks);
+    assert!(
+        d >= n,
+        "{d} steps of the held bytes for {n} more data properties"
+    );
 }
