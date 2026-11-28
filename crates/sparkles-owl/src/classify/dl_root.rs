@@ -9425,6 +9425,30 @@ pub(super) mod tests {
     }
 
     impl Done {
+        /// Adds a given premise only after the earlier ones have been processed.
+        fn add_last(&self, body: &[XLit], head: &[XLit]) {
+            let inv = inv_of(&self.ix, dix(&self.ix));
+            let l = |&v: &XLit| match self.run.lits.lit(v, inv) {
+                Made::Lit(l) => l,
+                _ => panic!("a literal"),
+            };
+            {
+                let mut st = self.ctx[self.root as usize].get().unwrap().st.lock();
+                let clause =
+                    Clause::new(body.iter().map(l).collect(), head.iter().map(l).collect());
+                assert!(ds(&mut st).store.add(clause).is_some());
+            }
+            saturate(
+                &self.ix,
+                &self.ctx,
+                &[self.root],
+                &[self.root],
+                &[],
+                &test_bounds(&self.run),
+            )
+            .unwrap();
+        }
+
         fn bottom(&self) -> bool {
             self.ctx[self.root as usize].get().unwrap().st.lock().bottom
         }
@@ -9467,6 +9491,24 @@ pub(super) mod tests {
                 .lock()
                 .subs
                 .contains(&a)
+        }
+    }
+
+    fn test_bounds(run: &DlRun) -> Bounds<'_> {
+        Bounds {
+            threads: 1,
+            deadline: None,
+            max_memory: None,
+            cancelled: None,
+            charge: None,
+            base_memory: 0,
+            base_queued: 0,
+            peak_memory: 0,
+            paid_memory: 0,
+            dynamic: None,
+            dl: Some(run),
+            partial: false,
+            steps: false,
         }
     }
 
@@ -9518,21 +9560,7 @@ pub(super) mod tests {
         s.ax.dl = Some(Box::new(std::mem::take(&mut s.dl)));
         let ix = Index::build(&s.ax, &mut s.it, None, &|| false).unwrap();
         let ctx: Contexts = (0..s.it.nodes.len()).map(|_| OnceLock::new()).collect();
-        let bounds = Bounds {
-            threads: 1,
-            deadline: None,
-            max_memory: None,
-            cancelled: None,
-            charge: None,
-            base_memory: 0,
-            base_queued: 0,
-            peak_memory: 0,
-            paid_memory: 0,
-            dynamic: None,
-            dl: Some(&run),
-            partial: false,
-            steps: false,
-        };
+        let bounds = test_bounds(&run);
         let seeds = seed(&ix, &mut s.it);
         if !seeds.is_empty() {
             let dx = dix(&ix);
@@ -10823,6 +10851,158 @@ pub(super) mod tests {
             assert!(
                 !done.has(&[eq]),
                 "the conditional equality must keep its marker"
+            );
+        }
+    }
+
+    #[test]
+    fn local_maximum_counts_role_atoms_to_named_values() {
+        local_maximum_with_ground_neighbours(false);
+    }
+
+    #[test]
+    fn local_maximum_counts_role_atoms_to_successors_of_named_values() {
+        local_maximum_with_ground_neighbours(true);
+    }
+
+    fn local_maximum_with_ground_neighbours(ground_successor: bool) {
+        for edge_last in [false, true] {
+            let mut s = Sig::new();
+            let [a, b] = ["a", "b"].map(|n| s.ind(n));
+            let [w, holder, filler, condition] = ["W", "M", "Q", "D"].map(|n| s.class(n));
+            let r = s.role("r");
+            let sub = s.role("sub");
+            let g = s.role("g");
+            let e = s.some_h(g, TOP);
+            s.ax.role_subs.push((sub, r));
+            s.dl.atmost.push((holder, 1, r, filler));
+            s.dl.counting = true;
+            let neighbour = |ix: &Index| {
+                if ground_successor {
+                    RTerm::Fc(e, k(c(a, ix)))
+                } else {
+                    c(a, ix)
+                }
+            };
+            let marker = |ix: &Index| XLit::Atom(condition, c(a, ix));
+            let edge = |ix: &Index| (vec![], vec![XLit::Role(sub, RTerm::X, neighbour(ix))]);
+            let qualification =
+                |ix: &Index| (vec![marker(ix)], vec![XLit::Atom(filler, neighbour(ix))]);
+            let done = saturate_after(s, &[w], Some(w), |ix, _| {
+                let q = dix(ix).atmosts[0].2;
+                vec![
+                    (vec![], vec![XLit::Atom(holder, RTerm::X)]),
+                    (vec![], vec![XLit::Role(q, RTerm::X, c(b, ix))]),
+                    if edge_last {
+                        qualification(ix)
+                    } else {
+                        edge(ix)
+                    },
+                ]
+            });
+            let inv = inv_of(&done.ix, dix(&done.ix));
+            let eq = XLit::Eq(neighbour(&done.ix), c(b, &done.ix)).canon(inv);
+            let contains_merge = || {
+                done.clauses()
+                    .iter()
+                    .any(|(body, head)| body == &[marker(&done.ix)] && head == &[eq])
+            };
+            assert!(!contains_merge(), "the last premise is necessary");
+            let (body, head) = if edge_last {
+                edge(&done.ix)
+            } else {
+                qualification(&done.ix)
+            };
+            done.add_last(&body, &head);
+            assert!(
+                contains_merge(),
+                "missing conditional equality, edge last = {edge_last}"
+            );
+            assert!(!done.has(&[eq]), "the equality needs the qualifier's body");
+            assert!(!done.bottom());
+        }
+    }
+
+    #[test]
+    fn local_maximum_uses_a_stored_role_beyond_the_carried_roles() {
+        for holder_last in [false, true] {
+            let mut s = Sig::new();
+            let a = s.ind("a");
+            let [w, holder] = ["W", "M"].map(|n| s.class(n));
+            let r = s.role("r");
+            let g = s.role("g");
+            let e = s.some_h(g, TOP);
+            s.dl.atmost.push((holder, 1, r, TOP));
+            s.dl.counting = true;
+            let hold = XLit::Atom(holder, RTerm::X);
+            let edge = XLit::Role(r, RTerm::X, RTerm::Fx(e));
+            let done = saturate_after(s, &[w], Some(w), |ix, _| {
+                assert!(!dix(ix).carries(r));
+                vec![
+                    (vec![], vec![XLit::Role(r, RTerm::X, c(a, ix))]),
+                    (vec![], vec![if holder_last { edge } else { hold }]),
+                ]
+            });
+            let inv = inv_of(&done.ix, dix(&done.ix));
+            let eq = XLit::Eq(RTerm::Fx(e), c(a, &done.ix)).canon(inv);
+            assert!(!done.has(&[eq]));
+            done.add_last(&[], &[if holder_last { hold } else { edge }]);
+            assert!(done.has(&[eq]), "holder last = {holder_last}");
+        }
+    }
+
+    #[test]
+    fn local_maximum_of_two_counts_the_predecessor_and_both_kinds_of_successor() {
+        for ground_successor in [false, true] {
+            let mut s = Sig::new();
+            let a = s.ind("a");
+            let [w, holder, condition] = ["W", "M", "D"].map(|n| s.class(n));
+            let r = s.role("r");
+            let ri = s.it.role(RoleName::Inverse(ObjectProperty::new("urn:t:r")));
+            let e = s.some_h(ri, TOP);
+            s.dl.atmost.push((holder, 2, r, TOP));
+            s.dl.counting = true;
+            let neighbour = |ix: &Index| {
+                if ground_successor {
+                    RTerm::Fc(e, k(c(a, ix)))
+                } else {
+                    c(a, ix)
+                }
+            };
+            let done = saturate_after(s, &[w], Some(w), |ix, _| {
+                assert!(dix(ix).carries(ri));
+                vec![
+                    (vec![], vec![XLit::Atom(holder, RTerm::X)]),
+                    (vec![], vec![XLit::Role(r, RTerm::X, RTerm::Fx(e))]),
+                    (
+                        vec![XLit::Atom(condition, c(a, ix))],
+                        vec![XLit::Role(r, RTerm::X, neighbour(ix))],
+                    ),
+                ]
+            });
+            let inv = inv_of(&done.ix, dix(&done.ix));
+            let ground_term = neighbour(&done.ix);
+            let body = [
+                XLit::Atom(condition, c(a, &done.ix)),
+                XLit::Role(r, RTerm::X, RTerm::Y).canon(inv),
+            ];
+            let head = [
+                XLit::Eq(RTerm::Y, RTerm::Fx(e)).canon(inv),
+                XLit::Eq(RTerm::Y, ground_term).canon(inv),
+                XLit::Eq(RTerm::Fx(e), ground_term).canon(inv),
+            ];
+            assert!(
+                done.clauses().iter().any(|(b, h)| {
+                    b.len() == body.len()
+                        && h.len() == head.len()
+                        && body.iter().all(|l| b.contains(l))
+                        && head.iter().all(|l| h.contains(l))
+                }),
+                "missing three-way equality with ground successor = {ground_successor}"
+            );
+            assert!(
+                !done.has(&head),
+                "the disjunction needs both premises in its body"
             );
         }
     }

@@ -39,6 +39,60 @@ fn directions(
     edges.into_iter().flatten()
 }
 
+/// A rooted role atom that gives the local element a ground neighbour.
+pub(in crate::classify) fn local_edge(
+    v: XLit,
+    inv: impl Fn(Role) -> Option<Role>,
+) -> Option<(Role, RTerm)> {
+    match v {
+        XLit::Role(s, RTerm::X, t) if ground(t) => Some((s, t)),
+        XLit::Role(s, t, RTerm::X) if ground(t) => inv(s).map(|r| (r, t)),
+        _ => None,
+    }
+}
+
+fn qualification_directions(
+    v: XLit,
+    inv: impl Fn(Role) -> Option<Role> + Copy,
+) -> impl Iterator<Item = (RTerm, Role, RTerm)> {
+    directions(v, inv).chain(local_edge(v, inv).map(|(s, t)| (RTerm::X, s, t)))
+}
+
+/// Visit processed maximal role atoms from x to constants or their successor terms.
+pub(in crate::classify) fn local_edges<S: Sink>(
+    ix: &Index,
+    st: &State,
+    q: Role,
+    found: &mut Found,
+    out: &mut Guard<'_, S>,
+    mut visit: impl FnMut(RTerm, u32, Lit) -> bool,
+) -> bool {
+    let Some(d) = dl(st) else { return true };
+    if d.store.by_xl.is_empty() {
+        return true;
+    }
+    let dx = dix(ix);
+    let inv = inv_of(ix, dx);
+    for &i in with_term(d, RTerm::X) {
+        if !scanning(found, out) {
+            return false;
+        }
+        for &l in maxima(d, i) {
+            if !scanning(found, out) {
+                return false;
+            }
+            if l.kind() == XL
+                && let Some((s, t)) = local_edge(out.dl().lits.view(l, inv), inv)
+                && dx.sub(ix, s, q)
+                && !visit(t, i, l)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 type Pivot = (u32, Lit);
 
 fn with_term(d: &DlSt, t: RTerm) -> &[u32] {
@@ -156,14 +210,15 @@ pub(super) fn on_max<S: Sink>(
         return true;
     }
     if let XLit::Atom(a, t) = v {
-        if !(gbody && ground(t)) && !on_filler(ix, st, a, t, prem, found, out) {
+        if !on_filler(ix, st, a, t, prem, gbody, found, out) {
             return false;
         }
     } else if !matches!(v, XLit::Role(..)) {
         return true;
     }
-    for (u, s, t) in directions(v, inv) {
-        if ground(t) && gbody {
+    for (u, s, t) in qualification_directions(v, inv) {
+        let pure = ground(u) && ground(t);
+        if pure && gbody {
             continue;
         }
         for (k, &(r, b)) in dx.quals.iter().enumerate() {
@@ -199,7 +254,7 @@ pub(super) fn on_max<S: Sink>(
                         return false;
                     }
                     let s = &d.store.clauses[i as usize];
-                    if s.dead || s.gbody {
+                    if s.dead || pure && s.gbody {
                         continue;
                     }
                     let p = (i, a);
@@ -260,12 +315,14 @@ pub(super) fn on_max<S: Sink>(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::classify) fn on_filler<S: Sink>(
     ix: &Index,
     st: &State,
     a: Ex,
     t: RTerm,
     prem: &Side,
+    gbody: bool,
     found: &mut Found,
     out: &mut Guard<'_, S>,
 ) -> bool {
@@ -287,15 +344,15 @@ pub(in crate::classify) fn on_filler<S: Sink>(
             if !scanning(found, out) {
                 return false;
             }
-            if ground(t) && d.store.clauses[i as usize].gbody {
-                continue;
-            }
             for &l in maxima(d, i) {
                 if !scanning(found, out) {
                     return false;
                 }
-                for (u, s, z) in directions(out.dl().lits.view(l, inv), inv) {
-                    if z != t || !dx.sub(ix, s, r) {
+                for (u, s, z) in qualification_directions(out.dl().lits.view(l, inv), inv) {
+                    if z != t
+                        || !dx.sub(ix, s, r)
+                        || ground(u) && ground(t) && (gbody || d.store.clauses[i as usize].gbody)
+                    {
                         continue;
                     }
                     let v = XLit::Role(q, u, t);

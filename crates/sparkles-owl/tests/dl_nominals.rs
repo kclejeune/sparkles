@@ -6083,3 +6083,52 @@ fn ground_maximum_leaves_an_unqualified_value_distinct() {
         &[("K", "Ans")],
     );
 }
+
+#[test]
+fn local_maximum_counts_a_qualified_named_role_atom() {
+    check_subsumptions(
+        "SubClassOf(:A ObjectMaxCardinality(1 :r :Q))
+         SubClassOf(:A ObjectHasValue(:r :b))
+         ClassAssertion(:Q :b)
+         SubClassOf(:A ObjectSomeValuesFrom(:r ObjectIntersectionOf(:Q :C)))
+         SubClassOf(:A ObjectHasValue(:p :b))
+         SubClassOf(ObjectSomeValuesFrom(:p :C) :Ans)",
+        true,
+        &[("A", "Ans")],
+        &[("Ans", "A")],
+    );
+}
+
+#[test]
+fn local_maximum_counts_a_named_value_qualified_only_under_the_query() {
+    check_subsumptions(
+        "SubClassOf(:A ObjectMaxCardinality(1 :r :Q))
+         SubClassOf(:A ObjectHasValue(:r :b))
+         SubClassOf(:A ObjectSomeValuesFrom(:r ObjectIntersectionOf(:Q :C)))
+         SubClassOf(:A ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:a) ObjectAllValuesFrom(:s :Q))))
+         ObjectPropertyAssertion(:s :a :b)
+         SubClassOf(:A ObjectHasValue(:p :b))
+         SubClassOf(:U ObjectHasValue(:p :b))
+         SubClassOf(ObjectSomeValuesFrom(:p :C) :Ans)",
+        true,
+        &[("A", "Ans")],
+        &[("U", "Ans"), ("Ans", "A")],
+    );
+}
+
+#[test]
+fn local_maximum_keeps_the_alternative_of_a_disjunctive_qualifier() {
+    let body = "SubClassOf(:A ObjectMaxCardinality(1 :r :Q))
+                SubClassOf(:A ObjectHasValue(:r :b))
+                SubClassOf(:A ObjectSomeValuesFrom(:r ObjectIntersectionOf(:Q :C)))
+                ClassAssertion(ObjectUnionOf(:Q :D) :b)
+                SubClassOf(:A ObjectHasValue(:p :b))
+                SubClassOf(ObjectSomeValuesFrom(:p :C) :Ans)";
+    check_subsumptions(body, true, &[], &[("A", "Ans")]);
+    check_subsumptions(
+        &format!("{body} SubClassOf(:A ObjectAllValuesFrom(:p ObjectComplementOf(:D)))"),
+        true,
+        &[("A", "Ans")],
+        &[("Ans", "A")],
+    );
+}

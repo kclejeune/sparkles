@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Rooted OWL cardinality counting
+
+A rooted run with counting enabled includes role atoms from the local element
+to named individuals and their successor terms when applying object maximum
+cardinalities. A qualified edge keeps the conditions and alternatives of its
+role and filler premises, so a query-dependent merge stays conditional.
+
 ### Combined SHACL and ShEx write-time validation
 
 A dataset can enforce both languages with independent modes, data graphs and baseline
