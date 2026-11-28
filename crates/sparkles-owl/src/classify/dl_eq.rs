@@ -50,6 +50,15 @@ pub(super) fn skip_known_atoms_switch() -> bool {
     *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_KNOWN").is_some_and(|v| v == "1"))
 }
 
+/// Whether Eq leaves out a rewriting whose rewritten literal the context holds as a unit,
+/// item 1406. Every conclusion of such a rewriting holds the literal in its head, so the
+/// unit subsumes it and the store would discard it. `SPARKLES_ROOTED_EQ_UNITS=0` turns it
+/// off, and the run then derives exactly what it derived before.
+pub(super) fn eq_units_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_UNITS").is_none_or(|v| v != "0"))
+}
+
 /// The rule's name in the derivation trace with the shape of its rewriting equality
 /// `s₁ ↦ t₁`, by the kinds of terms: x, a constant, `f(x)` and `f(u)`.
 fn shape(rule: &'static str, s1: RTerm, t1: RTerm) -> &'static str {
@@ -628,6 +637,39 @@ impl Eqs<'_> {
         true
     }
 
+    /// Whether the rewritings of this context leave out a rewritten literal that a live unit
+    /// of its store holds, item 1406, and if so whether that unit must be one the root
+    /// delivered. A context whose empty-body conclusions over constants go to the root as
+    /// facts takes only such a unit, since the root then holds the unit and discards the
+    /// fact. Counting runs keep every rewriting, since their derivation of an equality or
+    /// inequality can strengthen a clause before the store reads it, and so does a context
+    /// that is taking a root fact, whose unit may change the stored copy's provenance.
+    fn held_units(&self, st: &State, on: bool) -> Option<bool> {
+        if !on || self.dx.counting {
+            return None;
+        }
+        let x = dl(st)?;
+        if x.taking_fact || x.taking_root_id.is_some() {
+            return None;
+        }
+        let promotes = !self.root && super::dl_rules::promote() && x.empty_core && x.neg.is_empty();
+        Some(promotes)
+    }
+
+    /// Whether the store's derive keeps `l` in a conclusion's head unchanged: a literal other
+    /// than an atom over x or y, and not an atom of owl:Nothing or owl:Thing, which derive
+    /// removes or reads as true.
+    fn unit_literal(&self, lits: &Lits, l: Lit) -> bool {
+        use super::dl_clause::{X, XL, Y};
+        if matches!(l.kind(), X | Y) {
+            return false;
+        }
+        if l.kind() == XL {
+            return !matches!(self.view(lits, l), XLit::Atom(a, _) if a == BOTTOM || a == TOP);
+        }
+        !matches!(l.kind(), super::dl_clause::F if l.atom() == BOTTOM || l.atom() == TOP)
+    }
+
     /// The conclusions of rewriting with `prem` and borrowed `(part_body, part_head, without)`,
     /// one for each literal made: a false literal leaves the clause without it, and a true
     /// one makes no conclusion. The restriction on ground inferences applies when `ground`,
@@ -647,6 +689,9 @@ impl Eqs<'_> {
         guard: &mut Guard<'_, S>,
     ) -> bool {
         let given_fact = !self.root && fact && dl(st).is_some_and(|x| x.given_fact);
+        let units = self.held_units(st, guard.dl().eq_units);
+        // a left-out rewriting reaches no admission, so its scan polls the bounds here
+        let scan = Meter::checks();
         for &m in made {
             let add = match m {
                 Made::Lit(l) => Some(l),
@@ -678,6 +723,15 @@ impl Eqs<'_> {
                         self.ix, st, lits, found.rule, &prem.0, part_body, &prem.1, part_head,
                         without, add,
                     );
+                }
+                continue;
+            }
+            if let (Some(need_fact), Some(l), Some(x)) = (units, add, dl(st))
+                && self.unit_literal(&guard.dl().lits, l)
+                && x.store.holds_unit(l, need_fact)
+            {
+                if !scan.read(1, guard) {
+                    return false;
                 }
                 continue;
             }

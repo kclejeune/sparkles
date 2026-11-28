@@ -1088,6 +1088,9 @@ pub struct DlRun {
     pub(super) forward_facts: bool,
     /// Skip a constant-to-x rewrite when its new atom is already a query unit.
     pub(super) skip_known_eq_atoms: bool,
+    /// whether Eq leaves out a rewriting whose rewritten literal is a live unit of the
+    /// context's store, item 1406 (on unless `SPARKLES_ROOTED_EQ_UNITS=0`)
+    pub(super) eq_units: bool,
     /// whether item 1061 phase 2 root unit constant-equality discovery is active during
     /// the current saturation round (default off, disabled after the main round)
     pub(super) merge: std::sync::atomic::AtomicBool,
@@ -1157,6 +1160,7 @@ impl DlRun {
             shared_facts: shared_facts_switch(),
             forward_facts: forward_facts_switch(),
             skip_known_eq_atoms: super::dl_eq::skip_known_atoms_switch(),
+            eq_units: super::dl_eq::eq_units_switch(),
             ..DlRun::default()
         }
     }
@@ -1185,6 +1189,7 @@ impl DlRun {
             mrepair: self.mrepair,
             shared_facts: self.shared_facts,
             forward_facts: self.forward_facts,
+            eq_units: self.eq_units,
             merge: std::sync::atomic::AtomicBool::new(self.merge.load(Ordering::Relaxed)),
             merge_skip: self.merge_skip,
             split_mode: std::sync::atomic::AtomicU8::new(self.split_mode.load(Ordering::Relaxed)),

@@ -6896,6 +6896,86 @@ files, and disjunctive root facts are not given the shared-facts rule, which wou
 its own completeness argument. Item 1405 follows the growth of distinct clauses in these
 files and item 1406 the repeated conclusions, and item 823 follows both.
 
+#### Item 1406: equality rewritings into held units
+
+A rooted run without counting leaves out an Eq rewriting whose rewritten literal `L` a
+context already holds as a live unit `→ L` of its store, in the root and in every other
+context. A context whose empty-body conclusions over constants go to the root as facts
+uses only a unit that the root delivered. The rule is on by default in rooted runs without
+counting, and `SPARKLES_ROOTED_EQ_UNITS=0` turns it off, after which the run derives
+exactly what it derived before. Each conclusion of such a
+rewriting is the union of the rest of its premises with `L` in its head, so the unit
+subsumes it, and the bound no longer counts a conclusion that the store would discard.
+
+In a saturation that completes, the rule leaves the stored clauses of every context the
+same. A bounded run can finish within its bound where it did not before, or stop at a
+different point. The rule takes no class atom on x or y and no atom of owl:Nothing or
+owl:Thing. Other literals that involve x, such as a role literal from x to a successor
+term, stay eligible, since derive never removes them from a head. A context's derive removes from a head only
+atoms of owl:Nothing, atoms over x that a test context denies or that the order between
+number restrictions rules out, and it reads owl:Thing as true, so `L` stays in the head of
+the clause that reaches the store and the unit subsumes that clause. The other exits of
+derive before the store leave its clauses unchanged. A conclusion that holds or is a
+tautology is dropped, and the conclusion cannot be a unit over x or the empty clause
+because it holds `L`. Two exits act outside the store. A context whose empty-body
+conclusions over constants go to the root as facts would send such a conclusion to the
+root, so there the rule takes only a unit that the root delivered. The root holds that
+unit, or a clause that subsumes it, and its own store discards the fact. While a context
+takes a root fact, a discarded copy can change the provenance of the stored one, so the
+rule does nothing in that step. Counting runs keep every rewriting, since their derive
+can strengthen a clause with an inequality before the store reads it. A unit leaves the
+store only for a clause that subsumes it, or when a new subsumer of the context makes its
+literal over a successor term hold, and derive then drops any clause with that literal
+as one that holds. A rewriting's conclusions are derived in the step that makes them, so
+the rule's reading of the unit still decides what the store does with them. The rule
+reads each rewriting it leaves out against the run's bounds, as admission would. Its
+lookup reads only the newest clause whose head ends in `L`, since a live unit `→ L`
+subsumes every later clause with `L` in its head and is therefore always that clause. What
+changes is the count of derived conclusions, the copies of facts that the root receives
+and discards, and the points at which a bounded run checks its bounds.
+
+With shared facts and merging on, s1-g1-112 needed 531,154 conclusions and passed the
+bound of 524,288. With the rule it finishes within the bound after 300,911 conclusions on
+one thread and on four eager threads, with HermiT's taxonomy. The rule leaves out 208,579
+rewritings there, mostly Eq of `f_e(u) ≈ c` into atoms over successor terms whose
+rewritten atom is a fact that the root delivered. The other 32 of the 33 generated
+ontologies of item 805 that passed the bound still pass it. Under a bound of 3 million
+conclusions on one thread, the eight of the 36 that finish hold the same live clauses and
+units in every context with the rule on and off. Three of them finish after 0.96 to 1.10
+million conclusions in both arms, and the rule removes at most 592 conclusions from any
+of the seven other than s1-g1-112. Item 1284's adaptive bound finishes 8 of the 32 with
+HermiT's taxonomies, as before the rule, and s2-g2-121 then needs 4,416,925 conclusions
+where it needed 5,678,310.
+
+On one thread within the bound, the 360 generated ontologies of item 805 that finish with
+the rule on and off hold the same live clauses and units in every context, and 57 of them
+derive fewer conclusions with it, 2.4% fewer over all 360. On one and four eager threads,
+the rule finishes s1-g1-112 and changes no other outcome of the generated ontologies, and
+s2-g2-150 gives the same extra pairs against HermiT in both arms. The 50 `shoi` fixtures
+with merging and item 1075's splitting and the 76 files of the dl1061 family all finish
+with HermiT's taxonomies. Without the splitting, the 49 `shoi` fixtures and the 76 files
+that finish within the bound on one thread hold the same live clauses and units with the
+rule on and off.
+
+In a rooted run without shared facts or merging, no unit is a fact the root delivered, so
+the rule fires only in the root and in the contexts that do not send their ground facts
+to the root. On one thread within the bound, the 348 generated ontologies that finish
+with the rule on and off hold the same live clauses and units in every context, and 230
+of them derive fewer conclusions with it, 3.6% fewer over all 348. On one and four eager
+threads, the rule also finishes s2-g2-087 on one thread and changes no other outcome, and
+s2-g2-150 gives the same extra pairs in both arms. The `shoi` fixtures and the dl1061
+family give the same outcomes as before, with HermiT's taxonomies wherever they finish,
+and the 48 `shoi` fixtures and 76 files that finish hold the same live clauses and units
+with the rule on and off.
+
+The conclusions of s1-g1-112 with the rule on still hold 62,421 exact copies of stored
+clauses and 192,022 clauses that a smaller stored clause subsumes, out of 300,061 that
+the contexts derive. Pred over the edges `f_e(u)` makes about 47,000 of them and Eq
+into constants about 91,000. A rule that left out a product of premise lists whose part
+without the premises' sides the store already subsumes would leave out only 611
+conclusions of s1-g1-112, so it is not built. Item 1435 follows these repeats, and item 1405
+follows the growth of distinct clauses in the other 32 ontologies.
+
 #### Item 1075: binary splitting over disjunctive equalities of constants
 
 When a rooted non-counting classification enables `Limits::rooted_eq_split` or sets
