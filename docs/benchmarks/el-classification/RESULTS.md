@@ -38,8 +38,8 @@ Item 1232 tracks the cost of repeated products.
 
 On Boat `bx_z8s55a5v`, the rooted classifier ran the original generated
 s2-g2-011 and the prepared shoi-022 with its equal individuals already merged.
-All rows used eager expansion, unmerged classifier settings, Rust 1.99.1
-and Boxington 1.29.1. The baseline is `a599af6a`. Baseline work comes from
+All rows used eager expansion with `rooted_merge` and equality splitting off.
+The builds used Rust 1.99.1 and Boxington 1.29.1. The baseline is `a599af6a`. Baseline work comes from
 the same input and settings at a diagnostic cap of 2,000,000 because the
 524,288-conclusion cap stops those runs. The recovered runs use 524,288 and
 finish with no differences against HermiT in consistency, unsatisfiability
