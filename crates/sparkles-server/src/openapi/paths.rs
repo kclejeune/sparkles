@@ -4418,6 +4418,61 @@ fn assist(p: &mut Paths) {
             .errors(&[400, 403, 409, 503]),
     );
     p.add(
+        op(GET, "/$/jobs/{ds}/deliveries", "listJobDeliveries", "Datasets", "List redacted outbox deliveries")
+            .doc("Needs dataset admin. Returns up to 256 entries in UUID order. Event payloads and lease credentials are excluded.")
+            .see("durable-jobs")
+            .query("after", s(), "The last event UUID from the previous page.")
+            .query("limit", int(), "The page size. Defaults to 100.")
+            .json("200", "Delivery state and metadata.", "JobDeliveries")
+            .errors(&[400, 403, 503]),
+    );
+    p.add(
+        op(POST, "/$/jobs/{ds}/deliveries/{id}", "resolveJobDelivery", "Datasets", "Resolve a paused or dead-lettered delivery")
+            .doc("Needs dataset admin. Set discard to true to release the stream or to false to resume with the same event ID after checking authorization and uncertain prior sends.")
+            .see("durable-jobs")
+            .json_body(true, "JobDeliveryDecision")
+            .json("200", "The delivery state.", "JobDelivery")
+            .errors(&[400, 403, 404, 409, 429, 503]),
+    );
+    let recurring = "/$/jobs/{ds}/recurring";
+    let named_recurring = "/$/jobs/{ds}/recurring/{name}";
+    p.add(
+        op(
+            GET,
+            recurring,
+            "listRecurringJobs",
+            "Datasets",
+            "List recurring jobs",
+        )
+        .doc("Needs dataset admin. A schedule restored from a backup reports as paused.")
+        .see("durable-jobs")
+        .json("200", "Recurring jobs and their cursors.", "RecurringJobs")
+        .errors(&[403, 503]),
+    );
+    p.add(
+        op(PUT, named_recurring, "putRecurringJob", "Datasets", "Create or update a recurring job")
+            .doc("Needs dataset admin. Records an interval or UTC cron schedule and its principal for a registered job definition. Editing starts the revised schedule at the next future slot.")
+            .see("durable-jobs")
+            .json_body(true, "RecurringJobRequest")
+            .json("200", "The recurring job.", "RecurringJob")
+            .errors(&[400, 403, 404, 409, 429, 503]),
+    );
+    p.add(
+        op(POST, named_recurring, "pauseRecurringJob", "Datasets", "Pause or resume a recurring job")
+            .doc("Needs dataset admin. Resuming starts at the next future slot. This route also resumes restored schedules.")
+            .see("durable-jobs")
+            .json_body(true, "RecurringJobDecision")
+            .json("200", "The recurring job.", "RecurringJob")
+            .errors(&[400, 403, 404, 409, 503]),
+    );
+    p.add(
+        op(DELETE, named_recurring, "deleteRecurringJob", "Datasets", "Delete a recurring job")
+            .doc("Needs dataset admin. Stops future occurrences. Runs already admitted retain their own lifecycle.")
+            .see("durable-jobs")
+            .no_content("The recurring job was deleted.")
+            .errors(&[403, 404, 409, 503]),
+    );
+    p.add(
         op(GET, "/$/jobs/{ds}/{id}", "getJob", "Datasets", "Inspect a run")
             .doc("Needs `read` on the dataset through the query endpoint. An unknown run and a run the caller may not see share the same `404`. The response never carries a lease token or its verifier.")
             .see("durable-jobs")
@@ -4435,12 +4490,12 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(POST, "/$/jobs/{ds}/{id}/publish", "publishJob", "Datasets", "Publish a run's result")
-            .doc("Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads and checkpoint answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed` and `401 lease-missing`.")
+            .doc("Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint, the outbox entries and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads, checkpoint and deliveries answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed` and `401 lease-missing`.")
             .see("durable-jobs")
             .header_req("Sparkles-Job-Lease", s(), "The bearer lease token the claim returned.")
             .json_body(true, "JobPublish")
             .json("200", "The receipt of the publication.", "JobPublished")
-            .errors(&[400, 401, 403, 409, 412, 503]),
+            .errors(&[400, 401, 403, 409, 412, 429, 503]),
     );
     p.add(
         op(POST, "/$/jobs/{ds}/{id}/fail", "failJob", "Datasets", "Record a failure")

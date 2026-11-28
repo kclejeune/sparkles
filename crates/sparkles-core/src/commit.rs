@@ -441,11 +441,12 @@ pub const DATASET_FORMAT: u32 = 2;
 /// configuration history, see [`crate::store::managed_history`], 9: the durable job
 /// ledger, see [`crate::jobs`], 10: version 2 staged prefix recovery with control-only
 /// sequence tracking, see `prefixes.staged.tmp`, and 11: imported configuration history
-/// origins, see [`crate::store::configuration_history`]). Readers 1 to 4 named the pre-release
+/// origins, see [`crate::store::configuration_history`], and 12: the C26 outbox and recurring
+/// jobs, see [`crate::jobs`]). Readers 1 to 4 named the pre-release
 /// forms, a dataset without branches, relinked generations, framed delta vocabularies or
 /// log headers, and [`OLDEST_DATASET_READER`] is the first one this build reads.
 /// [`crate::formats::DATASET`] lists them.
-pub const DATASET_READER: u32 = 11;
+pub const DATASET_READER: u32 = crate::jobs::DELIVERY_READER;
 
 /// The reader an imported destination (clones and new-identity restores of stores with
 /// activated configuration history) requires: reader 11, so releases before format 2
@@ -482,6 +483,7 @@ fn parse_dataset_with<C: crate::budgeted::BudgetControl, const PROJECT_FIELDS: b
         } else {
             control.value(raw.value, "dataset.json")?
         };
+        parsed.check_reader_contract()?;
         control.check(0)?;
         Ok((parsed, raw.charge))
     })();
@@ -565,7 +567,7 @@ pub(crate) fn read_dataset_file_with<C: crate::budgeted::BudgetControl>(
             }
             Err(error) => return Err(error),
         };
-        let (id, _) = dataset_identity_and_reader_bytes_with(&bytes, control)?;
+        let (id, _, _) = dataset_identity_reader_and_history_with(&bytes, control)?;
         control.drop_vec(bytes);
         control.check(0)?;
         Ok(Some(id))
@@ -579,12 +581,16 @@ pub(crate) fn read_dataset_file_with<C: crate::budgeted::BudgetControl>(
     })
 }
 
-pub(crate) fn dataset_identity_and_reader_bytes_with<C: crate::budgeted::BudgetControl>(
+pub(crate) fn dataset_identity_reader_and_history_with<C: crate::budgeted::BudgetControl>(
     bytes: &[u8],
     control: &mut C,
-) -> Result<(uuid::Uuid, u32)> {
+) -> Result<(uuid::Uuid, u32, ConfigurationHistoryRequirement)> {
     let (parsed, charge) = parse_dataset_with::<_, true>(bytes, control)?;
-    let identity = (parsed.id, parsed.minimum_reader);
+    let identity = (
+        parsed.id,
+        parsed.minimum_reader,
+        parsed.configuration_history(),
+    );
     drop(parsed);
     control.release(charge);
     control.check(0)?;
@@ -627,6 +633,37 @@ pub fn read_dataset_versions(root: &Path) -> Result<Option<DatasetVersions>> {
     }))
 }
 
+/// Whether the identity file itself requires configuration history or an imported origin.
+pub(crate) fn dataset_configuration_history(
+    root: &Path,
+) -> Result<ConfigurationHistoryRequirement> {
+    Ok(
+        read_dataset(root)?.map_or(ConfigurationHistoryRequirement::None, |file| {
+            file.configuration_history()
+        }),
+    )
+}
+
+/// The codec gates for the whole store and for configuration history.
+pub(crate) struct DatasetReaderRequirements {
+    pub minimum: u32,
+    pub configuration: u32,
+}
+
+pub(crate) fn dataset_reader_requirements(
+    root: &Path,
+) -> Result<Option<DatasetReaderRequirements>> {
+    Ok(read_dataset(root)?.map(|file| DatasetReaderRequirements {
+        minimum: file.minimum_reader,
+        configuration: match file.configuration_requirement {
+            None => file.minimum_reader,
+            Some(ConfigurationHistoryRequirement::None) => OLDEST_DATASET_READER,
+            Some(ConfigurationHistoryRequirement::Native) => crate::store::managed_history::READER,
+            Some(ConfigurationHistoryRequirement::Imported) => IMPORTED_DESTINATION_READER,
+        },
+    }))
+}
+
 /// `writtenBy` of `<root>/dataset.json` without checking its reader, for messages about
 /// a database this build may not read.
 pub fn read_written_by(root: &Path) -> Option<String> {
@@ -660,14 +697,17 @@ pub fn check_dataset_compatibility(root: &Path) -> Result<()> {
 /// for a copy that holds files that reader needs.
 pub(crate) fn with_reader(bytes: &[u8], reader: u32) -> Result<Vec<u8>> {
     let mut ds = parse_dataset(bytes)?;
-    if ds.minimum_reader >= reader {
+    if !ds.raise_reader(reader) {
         return Ok(bytes.to_vec());
     }
-    ds.minimum_reader = reader;
     Ok(serde_json::to_vec_pretty(&ds).unwrap())
 }
 
 pub(crate) fn require_reader(root: &Path, reader: u32) -> Result<()> {
+    require_reader_with_history(root, reader, false)
+}
+
+pub(crate) fn require_reader_with_history(root: &Path, reader: u32, activated: bool) -> Result<()> {
     // Callers under different locks, such as a managed-graph enablement under the
     // writer lock and a source hold under the holds' lock, share `dataset.tmp`.
     static RAISING: parking_lot::Mutex<()> = parking_lot::const_mutex(());
@@ -675,8 +715,11 @@ pub(crate) fn require_reader(root: &Path, reader: u32) -> Result<()> {
     let Some(mut ds) = read_dataset(root)? else {
         return Ok(());
     };
-    if ds.minimum_reader < reader {
-        ds.minimum_reader = reader;
+    let mut changed = ds.raise_reader(reader);
+    if activated && ds.minimum_reader >= crate::jobs::DELIVERY_READER {
+        changed |= ds.raise_reader(crate::store::managed_history::READER);
+    }
+    if changed {
         write_dataset(root, &ds)?;
     }
     Ok(())
@@ -702,6 +745,8 @@ dataset_file! {
     #[serde(default = "absent_reader")]
     minimum_reader: u32 => "minimumReader",
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    configuration_requirement: Option<ConfigurationHistoryRequirement> => "configurationRequirement",
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     written_by: Option<String> => "writtenBy",
     id: uuid::Uuid => "id",
     created: String => "created",
@@ -710,6 +755,61 @@ dataset_file! {
     forked_from: Option<ForkedFrom> => "forkedFrom",
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored_from: Option<RestoredFrom> => "restoredFrom",
+}
+
+/// Configuration history proofs required independently of the minimum codec reader.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ConfigurationHistoryRequirement {
+    None,
+    Native,
+    Imported,
+}
+
+impl ConfigurationHistoryRequirement {
+    fn from_legacy_reader(reader: u32) -> Self {
+        match reader {
+            crate::store::managed_history::READER => Self::Native,
+            IMPORTED_DESTINATION_READER => Self::Imported,
+            _ => Self::None,
+        }
+    }
+}
+
+impl DatasetFile {
+    fn check_reader_contract(&self) -> Result<()> {
+        if (self.minimum_reader >= crate::jobs::DELIVERY_READER)
+            != self.configuration_requirement.is_some()
+        {
+            return Err(Error::Corrupt(format!(
+                "dataset.json: reader {} disagrees with configurationRequirement",
+                self.minimum_reader
+            )));
+        }
+        Ok(())
+    }
+
+    fn configuration_history(&self) -> ConfigurationHistoryRequirement {
+        self.configuration_requirement.unwrap_or_else(|| {
+            ConfigurationHistoryRequirement::from_legacy_reader(self.minimum_reader)
+        })
+    }
+
+    /// Preserve independently required proofs when a new feature raises the reader.
+    fn raise_reader(&mut self, reader: u32) -> bool {
+        let minimum_reader = self.minimum_reader.max(reader);
+        let requirement = (minimum_reader >= crate::jobs::DELIVERY_READER).then(|| {
+            self.configuration_history()
+                .max(ConfigurationHistoryRequirement::from_legacy_reader(reader))
+        });
+        let changed =
+            minimum_reader != self.minimum_reader || requirement != self.configuration_requirement;
+        self.minimum_reader = minimum_reader;
+        self.configuration_requirement = requirement;
+        changed
+    }
 }
 
 /// Where a cloned dataset came from: the source's dataset id and the commit (`seq`) of
@@ -902,6 +1002,7 @@ pub(crate) fn reidentified_dataset_bytes(
     // Keep additive original fields. The scalar-only identity helper omits
     // extensions intentionally, so it is not used to rewrite this document.
     let mut file: DatasetFile = budget.value(raw.value)?;
+    file.check_reader_contract()?;
     if file.id != old {
         return Err(Error::Corrupt(
             "original dataset belongs to another logical source".into(),
@@ -912,7 +1013,7 @@ pub(crate) fn reidentified_dataset_bytes(
     file.created = rfc3339_ms(created_ms);
     file.forked_from = Some(ForkedFrom { id: old, seq });
     file.written_by = Some(crate::formats::SPARKLES_VERSION.to_owned());
-    file.minimum_reader = file.minimum_reader.max(IMPORTED_DESTINATION_READER);
+    file.raise_reader(IMPORTED_DESTINATION_READER);
     held.release_to(budget.used());
     preparation.check()?;
     managed_history::encode_pretty(&file, preparation)
@@ -932,6 +1033,7 @@ pub(crate) fn clone_dataset_file_bytes(
     serde_json::to_vec_pretty(&DatasetFile {
         format: DATASET_FORMAT,
         minimum_reader: OLDEST_DATASET_READER,
+        configuration_requirement: None,
         written_by: Some(crate::formats::SPARKLES_VERSION.to_string()),
         id,
         created: rfc3339_ms(created_ms),
@@ -966,6 +1068,7 @@ pub(crate) fn dataset_file_bytes(id: uuid::Uuid, origin: &str, created_ms: i64) 
     serde_json::to_vec_pretty(&DatasetFile {
         format: DATASET_FORMAT,
         minimum_reader: OLDEST_DATASET_READER,
+        configuration_requirement: None,
         written_by: Some(crate::formats::SPARKLES_VERSION.to_string()),
         id,
         created: rfc3339_ms(created_ms),
@@ -2815,7 +2918,7 @@ mod tests {
         let preparation = Preparation::new(Control::none(), 4 << 20).unwrap();
         let room = preparation.room();
         let mut original = parse_dataset(&dataset_file_bytes(old, "restore", 1000)).unwrap();
-        original.minimum_reader = DATASET_READER;
+        original.raise_reader(IMPORTED_DESTINATION_READER);
         original.extra.insert(
             "futureMetadata".to_owned(),
             serde_json::json!({"retained":[1,2,3]}),
@@ -2833,7 +2936,7 @@ mod tests {
                 reidentified_dataset_bytes(&raw, old, destination, 42, 2000, &preparation).unwrap();
             let value: serde_json::Value = serde_json::from_slice(&output.value).unwrap();
             // readers before 11 refuse an imported destination; this build accepts it
-            const { assert!(IMPORTED_DESTINATION_READER == DATASET_READER) };
+            const { assert!(IMPORTED_DESTINATION_READER <= DATASET_READER) };
             assert!(matches!(
                 check_dataset_value_as(&value, IMPORTED_DESTINATION_READER - 1),
                 Err(Error::Unsupported(_))
@@ -2857,6 +2960,70 @@ mod tests {
             assert_eq!(preparation.room(), room);
         }
         assert_eq!(raw, before);
+    }
+
+    #[test]
+    fn c26_reader_preserves_the_configuration_requirement() {
+        use crate::{access::Preparation, task::Control};
+        use ConfigurationHistoryRequirement as History;
+        let source = uuid::Uuid::new_v4();
+        let plain = dataset_file_bytes(source, "create", 0);
+        for (reader, expected) in [
+            (crate::jobs::READER, History::None),
+            (crate::store::managed_history::READER, History::Native),
+            (IMPORTED_DESTINATION_READER, History::Imported),
+        ] {
+            let legacy = with_reader(&plain, reader).unwrap();
+            let upgraded = with_reader(&legacy, crate::jobs::DELIVERY_READER).unwrap();
+            let file = parse_dataset(&upgraded).unwrap();
+            assert_eq!(file.minimum_reader, crate::jobs::DELIVERY_READER);
+            assert_eq!(file.configuration_history(), expected);
+            let mut damaged: serde_json::Value = serde_json::from_slice(&upgraded).unwrap();
+            damaged
+                .as_object_mut()
+                .unwrap()
+                .remove("configurationRequirement");
+            assert!(matches!(
+                parse_dataset(damaged.to_string().as_bytes()),
+                Err(Error::Corrupt(_))
+            ));
+
+            let preparation = Preparation::new(Control::none(), 4 << 20).unwrap();
+            let imported = reidentified_dataset_bytes(
+                &upgraded,
+                source,
+                uuid::Uuid::new_v4(),
+                0,
+                0,
+                &preparation,
+            )
+            .unwrap();
+            let file = parse_dataset(&imported.value).unwrap();
+            assert_eq!(file.minimum_reader, crate::jobs::DELIVERY_READER);
+            assert_eq!(file.configuration_history(), History::Imported);
+        }
+    }
+
+    #[test]
+    fn c26_reader_checks_generation_versions_against_its_configuration_requirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plain = dataset_file_bytes(uuid::Uuid::new_v4(), "create", 0);
+        let raised = with_reader(&plain, crate::jobs::DELIVERY_READER).unwrap();
+        std::fs::write(root.join("dataset.json"), &raised).unwrap();
+        let generation = root.join("gen-0001");
+        std::fs::create_dir(&generation).unwrap();
+        std::fs::write(generation.join("commit.json"), br#"{"format":2}"#).unwrap();
+        assert!(matches!(
+            crate::formats::check_configuration_versions(root),
+            Err(Error::Unsupported(_))
+        ));
+        require_reader(root, crate::store::managed_history::READER).unwrap();
+        crate::formats::check_configuration_versions(root).unwrap();
+        assert_eq!(
+            dataset_configuration_history(root).unwrap(),
+            ConfigurationHistoryRequirement::Native,
+        );
     }
 
     #[test]

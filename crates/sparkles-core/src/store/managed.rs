@@ -31,10 +31,10 @@ pub(super) fn load_dir(root: &Path) -> Option<ManagedState> {
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(format) = value.get("format").and_then(serde_json::Value::as_u64)
         && (format == 3 || (format >= 4 && value.get("configurationHistory").is_some()))
-        && let Some(reader) = crate::commit::read_dataset_versions(root)
+        && let Some(reader) = crate::commit::dataset_reader_requirements(root)
             .ok()
             .flatten()
-            .map(|versions| versions.minimum_reader)
+            .map(|readers| readers.configuration)
         && let Err(error) = crate::formats::admit_configuration_version(
             reader,
             crate::managed::FILE,
@@ -128,6 +128,13 @@ impl Store {
             )));
         }
         match self.managed_root() {
+            Some(root) if reader == crate::jobs::DELIVERY_READER => {
+                crate::commit::require_reader_with_history(
+                    &root,
+                    reader,
+                    self.configuration_activated(),
+                )
+            }
             Some(root) => crate::commit::require_reader(&root, reader),
             None => Ok(()),
         }

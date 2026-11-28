@@ -349,3 +349,108 @@ async fn the_recovery_route_resumes_only_paused_restored_work() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn manages_recurring_jobs_and_redacts_outbox_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+    );
+    state.attach("d", DbType::Persistent, None).unwrap();
+    let app = router(state.clone());
+    let mut config = settings();
+    config["profile"] = json!(2);
+    config["destinations"] = json!({
+        "sink": {"channel": "signed", "recipient": "urn:x-sparkles:principal:local", "definitions": ["collect"]}
+    });
+    assert_eq!(
+        call(&app, "PUT", "/$/jobs/d/settings", None, Some(config))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let uri = "/$/jobs/d/recurring/collector";
+    let def = json!({"definition": {
+        "definition": "collect",
+        "principal": "urn:x-sparkles:principal:local",
+        "schedule": {"kind": "interval", "everyMs": 1000}
+    }});
+    let (status, created, _) = call(&app, "PUT", uri, None, Some(def.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let (_, repeated, _) = call(&app, "PUT", uri, None, Some(def)).await;
+    assert_eq!(created, repeated);
+    let (_, paused, _) = call(&app, "POST", uri, None, Some(json!({"paused": true}))).await;
+    assert_eq!(paused["paused"], true);
+    let (_, list, _) = call(&app, "GET", "/$/jobs/d/recurring", None, None).await;
+    assert_eq!(list[0]["name"], "collector");
+    assert_eq!(
+        call(&app, "DELETE", uri, None, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    let (status, job, _) = call(
+        &app,
+        "POST",
+        "/$/jobs/d",
+        None,
+        Some(json!({"definition": "collect", "idempotencyKey": "delivery"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+    let (_, claim, _) = call(&app, "POST", "/$/jobs/d/claim", None, None).await;
+    let publish = format!("/$/jobs/d/{}/publish", job["run"].as_str().unwrap());
+    let (status, receipt, _) = call(&app, "POST", &publish, claim["token"].as_str(), Some(json!({
+        "operation": uuid::Uuid::new_v4(),
+        "deliveries": [{"destination": "sink", "eventType": "collector.done", "schemaVersion": 1, "payload": {"message": "private value"}}]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let (status, entries, _) = call(&app, "GET", "/$/jobs/d/deliveries", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(entries[0]["state"], "pending");
+    assert!(entries[0].get("payload").is_none());
+    assert!(!entries.to_string().contains("private value"));
+    let ds = state.get("d").unwrap();
+    super::dispatch_delivery(&state, "d", &ds.dataset.jobs()).unwrap();
+    let (_, entries, _) = call(&app, "GET", "/$/jobs/d/deliveries", None, None).await;
+    assert_eq!(entries[0]["state"], "paused");
+}
+
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn durable_work_routes_require_dataset_admin() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("auth.toml");
+    let hash = crate::auth::hash_password_with("reader-pw", 8, 1, 1).unwrap();
+    std::fs::write(&cfg, format!(
+        "version = 1\n[[users]]\nname = \"reader\"\npassword = \"{hash}\"\ndatasets = {{ d = \"write\" }}\n"
+    )).unwrap();
+    let mut state =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    state.auth = Some(Arc::new(
+        crate::auth::Auth::open(&cfg, dir.path()).unwrap().0,
+    ));
+    state.attach("d", DbType::Persistent, None).unwrap();
+    let app = router(Arc::new(state));
+    let credential = base64::engine::general_purpose::STANDARD.encode("reader:reader-pw");
+    for (method, path) in [
+        ("GET", "/$/jobs/d/deliveries"),
+        ("GET", "/$/jobs/d/recurring"),
+        ("PUT", "/$/jobs/d/recurring/name"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Basic {credential}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+}

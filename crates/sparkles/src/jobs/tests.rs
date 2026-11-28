@@ -1862,3 +1862,319 @@ fn a_failed_attempt_keeps_the_lease_of_the_claim_that_follows_it() {
         "the failed attempt's cleanup ended the later lease: {renewed:?}"
     );
 }
+
+fn delivery_settings() -> Settings {
+    let mut settings = settings();
+    settings.profile = DELIVERY_PROFILE;
+    settings.destinations.insert(
+        "sink".into(),
+        Destination {
+            channel: "webhook".into(),
+            recipient: principal("recipient").as_str().to_owned(),
+            definitions: vec!["collect".into()],
+        },
+    );
+    settings
+}
+
+fn event(destination: &str) -> DeliveryInput {
+    DeliveryInput {
+        destination: destination.into(),
+        event_type: "collector.changed".into(),
+        schema_version: 1,
+        payload: serde_json::json!({"secretEvidence": "redact this"}),
+        stream: Some("ordered".into()),
+    }
+}
+
+#[test]
+fn outbox_publication_refusal_and_replay_are_atomic() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    jobs.configure(&delivery_settings()).unwrap();
+    submit(&ds, "k");
+    let worker = worker("alice");
+    let run = claim(&ds, &worker);
+    let mut p = publication(Uuid::new_v4(), 1);
+    p.deliveries = vec![event("sink"), event("invalid")];
+    assert!(jobs.publish(run.run, &run.token, &p, &worker).is_err());
+    assert!(!has(&ds, 1));
+    assert!(jobs.deliveries(None, 100, &admin()).unwrap().is_empty());
+
+    p.deliveries.pop();
+    assert!(
+        jobs.publish_with_delivery_grants(
+            run.run,
+            &run.token,
+            &p,
+            &worker,
+            &DeliveryReadAccess::Denied
+        )
+        .is_err()
+    );
+    assert!(!has(&ds, 1));
+    assert!(jobs.deliveries(None, 100, &admin()).unwrap().is_empty());
+    let receipt = jobs.publish(run.run, &run.token, &p, &worker).unwrap();
+    assert!(has(&ds, 1));
+    let rows = jobs.deliveries(None, 100, &admin()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].commit, receipt.commit);
+    assert!(
+        jobs.publish(run.run, &run.token, &p, &worker)
+            .unwrap()
+            .replayed
+    );
+    p.deliveries[0].payload = serde_json::json!({"changed": true});
+    assert_eq!(
+        code(jobs.publish(run.run, &run.token, &p, &worker)),
+        "publication-conflict"
+    );
+    assert_eq!(
+        jobs.deliveries(None, 100, &admin()).unwrap()[0].id,
+        rows[0].id
+    );
+    assert!(jobs.deliveries(None, 100, &worker).is_err());
+}
+
+#[test]
+fn outbox_retry_dead_letter_stream_order_and_fencing() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    let admin = admin();
+    jobs.configure(&delivery_settings()).unwrap();
+    submit(&ds, "k");
+    let worker = worker("alice");
+    let run = claim(&ds, &worker);
+    let mut p = publication(Uuid::new_v4(), 1);
+    p.deliveries = vec![event("sink"), event("sink")];
+    jobs.publish(run.run, &run.token, &p, &worker).unwrap();
+    let mut claim = jobs.claim_delivery(&admin).unwrap().unwrap();
+    let first = claim.id;
+    assert!(jobs.claim_delivery(&admin).unwrap().is_none());
+    let stored = jobs.delivery_event(&claim, &admin).unwrap().unwrap();
+    assert_eq!(stored.payload["secretEvidence"], "redact this");
+    assert!(
+        !serde_json::to_string(&stored.delivery)
+            .unwrap()
+            .contains("secretEvidence")
+    );
+
+    for attempt in 1..=8 {
+        let before = ledger::now_ms();
+        let row = jobs
+            .finish_delivery(
+                &claim,
+                &admin,
+                DeliveryOutcome::Retry {
+                    after_ms: Some(10_000),
+                },
+            )
+            .unwrap();
+        assert_eq!(row.attempts, attempt);
+        assert_eq!(
+            code(jobs.finish_delivery(&claim, &admin, DeliveryOutcome::Delivered)),
+            "lease-lost"
+        );
+        if attempt == 8 {
+            assert_eq!(row.state, DeliveryState::DeadLetter);
+            break;
+        }
+        assert_eq!(row.state, DeliveryState::RetryWait);
+        assert!(row.next_eligible_ms >= before + 10_000);
+        assert!(
+            jobs.claim_delivery_at(&admin, row.next_eligible_ms - 1)
+                .unwrap()
+                .is_none()
+        );
+        claim = jobs
+            .claim_delivery_at(&admin, row.next_eligible_ms)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.id, first);
+    }
+    assert!(jobs.claim_delivery(&admin).unwrap().is_none());
+    let row = jobs.resolve_delivery(first, false, &admin).unwrap();
+    assert_eq!(row.attempts, 8);
+    let redelivery = jobs.claim_delivery(&admin).unwrap().unwrap();
+    assert_eq!(redelivery.id, first);
+    assert_eq!(
+        code(jobs.finish_delivery(&claim, &admin, DeliveryOutcome::Delivered)),
+        "lease-lost"
+    );
+    jobs.finish_delivery(&redelivery, &admin, DeliveryOutcome::Delivered)
+        .unwrap();
+    assert_ne!(jobs.claim_delivery(&admin).unwrap().unwrap().id, first);
+}
+
+fn interval(overlap: Overlap, catch_up: usize) -> RecurringDefinition {
+    RecurringDefinition {
+        definition: "collect".into(),
+        principal: principal("ops"),
+        schedule: Schedule::Interval { every_ms: 1000 },
+        payload: serde_json::json!({"page": 1}),
+        catch_up,
+        overlap,
+    }
+}
+
+#[test]
+fn scheduler_coalesces_and_does_not_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    configured(&ds);
+    let jobs = ds.jobs();
+    let item = jobs
+        .put_recurring("nightly", &interval(Overlap::Skip, 1), &admin())
+        .unwrap();
+    let due = item.next_ms + 5000;
+    let run = jobs.schedule_at(due, |_| Some(admin())).unwrap()[0];
+    assert!(jobs.schedule_at(due, |_| Some(admin())).unwrap().is_empty());
+    assert_eq!(jobs.recurring(&admin()).unwrap()[0].skipped, 5);
+    assert!(
+        jobs.schedule_at(due + 1000, |_| Some(admin()))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(jobs.recurring(&admin()).unwrap()[0].skipped, 6);
+    drop((jobs, ds));
+    let ds = Dataset::open(dir.path()).unwrap();
+    let jobs = ds.jobs();
+    assert!(
+        jobs.schedule_at(due + 1000, |_| Some(admin()))
+            .unwrap()
+            .is_empty()
+    );
+    jobs.cancel(run, &admin()).unwrap();
+    assert_eq!(
+        jobs.schedule_at(due + 2000, |_| Some(admin()))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        jobs.pause_recurring("nightly", true, &admin())
+            .unwrap()
+            .paused
+    );
+    assert!(
+        jobs.schedule_at(due + 100_000, |_| Some(admin()))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !jobs
+            .pause_recurring("nightly", false, &admin())
+            .unwrap()
+            .paused
+    );
+    jobs.delete_recurring("nightly", &admin()).unwrap();
+    assert!(jobs.recurring(&admin()).unwrap().is_empty());
+}
+
+#[test]
+fn scheduler_catch_up_is_bounded_and_uses_current_authority() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let jobs = ds.jobs();
+    let mut def = interval(Overlap::Allow, 2);
+    def.schedule = Schedule::Cron {
+        expression: "*/10 * * * * *".into(),
+    };
+    let item = jobs.put_recurring("schedule", &def, &admin()).unwrap();
+    let due = item.next_ms + 60_000;
+    assert_eq!(jobs.schedule_at(due, |_| Some(admin())).unwrap().len(), 2);
+    assert!(jobs.schedule_at(due, |_| Some(admin())).unwrap().is_empty());
+    assert_eq!(jobs.recurring(&admin()).unwrap()[0].skipped, 5);
+    assert!(jobs.schedule_at(due + 10_000, |_| None).unwrap().is_empty());
+    assert_eq!(jobs.recurring(&admin()).unwrap()[0].skipped, 6);
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn outbox_and_schedule_reopen_across_the_commit_boundary() {
+    for committed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        let jobs = ds.jobs();
+        jobs.configure(&delivery_settings()).unwrap();
+        submit(&ds, "k");
+        let w = worker("alice");
+        let run = claim(&ds, &w);
+        let mut p = publication(Uuid::new_v4(), 1);
+        p.deliveries.push(event("sink"));
+        let fail = if committed {
+            "jobs-published"
+        } else {
+            "jobs-before-publish-commit"
+        };
+        ds.store()
+            .set_failpoint(fail, Some(Arc::new(|_| panic!("simulated interruption"))));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                jobs.publish(run.run, &run.token, &p, &w)
+            }))
+            .is_err()
+        );
+        drop((jobs, ds));
+        let ds = Dataset::open(dir.path()).unwrap();
+        let jobs = ds.jobs();
+        let rows = jobs.deliveries(None, 100, &admin()).unwrap();
+        assert_eq!(rows.len(), usize::from(committed));
+        assert_eq!(has(&ds, 1), committed);
+        if committed {
+            assert!(jobs.publish(run.run, &run.token, &p, &w).unwrap().replayed);
+            let claim = jobs.claim_delivery(&admin()).unwrap().unwrap();
+            drop((jobs, ds));
+            let ds = Dataset::open(dir.path()).unwrap();
+            let jobs = ds.jobs();
+            assert_eq!(
+                code(jobs.finish_delivery(&claim, &admin(), DeliveryOutcome::Delivered)),
+                "lease-lost"
+            );
+            assert!(jobs.claim_delivery(&admin()).unwrap().is_none());
+            let row = &jobs.deliveries(None, 100, &admin()).unwrap()[0];
+            let next = jobs
+                .claim_delivery_at(&admin(), row.next_eligible_ms)
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.id, claim.id);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    configured(&ds);
+    let jobs = ds.jobs();
+    let item = jobs
+        .put_recurring("scheduler", &interval(Overlap::Skip, 1), &admin())
+        .unwrap();
+    ds.store().set_failpoint(
+        "jobs-before-scheduled-commit",
+        Some(Arc::new(|_| panic!("simulated interruption"))),
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            jobs.schedule_at(item.next_ms, |_| Some(admin()))
+        }))
+        .is_err()
+    );
+    drop((jobs, ds));
+    let ds = Dataset::open(dir.path()).unwrap();
+    let jobs = ds.jobs();
+    assert!(
+        jobs.list(&ListFilter::default(), &admin())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        jobs.schedule_at(item.next_ms, |_| Some(admin()))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        jobs.schedule_at(item.next_ms, |_| Some(admin()))
+            .unwrap()
+            .is_empty()
+    );
+}

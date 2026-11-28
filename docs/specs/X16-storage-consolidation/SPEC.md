@@ -504,6 +504,12 @@ written under the writer before a compaction or a bulk commit switches `CURRENT`
 generation switch never discards a control frame that no other file holds, and a switch
 installs a new log only at the version the store writes at that moment.
 
+Dataset reader 12 adds the [C26 application outbox and recurring jobs](../C26-durable-jobs-and-delivery.md#outcome).
+Their version 1 values use the existing control frame. Jobs settings keep format 1,
+with profile 2 for application destinations. Captures declare reader 12 when they
+contain these settings or records. The `configurationRequirement` field preserves
+the native or imported history requirement when another feature raises the dataset reader.
+
 The writer drains earlier commits and encodes the control frame in the same WAL
 transaction as the quads. It seals and leads a fence for that commit alone while
 holding the writer lock. The fence makes the commit durable, then publishes the snapshot

@@ -113,10 +113,21 @@ Local availability is server-owned: authenticated claim proposals stamp each new
 
 ### Durable jobs
 
-Durable jobs persist accepted background work inside a dataset's control keyspace (outside the RDF quad indexes, invisible to SPARQL, exports, and history) so collectors and workers resume safely after restarts and publish results atomically ([C26](../specs/C26-durable-jobs-and-delivery.md)). Quad-mutating transitions write control records inside WAL version 3 records alongside their quads, while quad-free transitions append to `control.log` without creating commits. Enabling jobs via `jobs.json` raises the dataset reader to version 9, and control state is bounded in memory (`maxControlBytes`, default 256 MiB, returning `jobs-overloaded` to new submissions while admitted runs finish).
+Durable jobs keep accepted work in the dataset's control keyspace outside the quad
+indexes. Workers claim a run with a lease tied to the current process epoch. A
+publication can atomically commit quad changes, a source checkpoint and application
+events. Repeating a publication operation returns the recorded result.
+[C26](../specs/C26-durable-jobs-and-delivery.md)
 
-* **Idempotency, fenced leases, and atomic publication.** The available job kind is `quads`, publishing bounded quad inserts/deletes with an opaque source checkpoint. Submissions use scoped idempotency keys (returning existing runs on identical retries and conflicting on mismatches). Workers claim eligible runs with SHA-256-verified bearer lease tokens fenced by lease generation and process boot epoch, returning `lease-lost` on expiry, supersession, restart, or definition removal. Publications commit quads, checkpoint, and completion atomically (returning the original receipt on duplicate retries, and skipping commit creation when net changes are empty). Exponential-backoff retries, permanent failures, cancellation fencing, and explicit linked retries follow the definition policy locked at submission.
-* **APIs and restore recovery.** Managed via Rust `Dataset::jobs()` and HTTP `/$/jobs/{ds}` ([API.md](../API.md#durable-jobs)). Backups capture the ledger at the backed-up commit; restored datasets pause all in-flight runs (`jobs-recovering`) until an administrator selectively resumes them with `POST /$/jobs/{ds}/recover` or `Jobs::resume`. Clones start with definitions and an empty ledger.
+An application event keeps its UUID across signed webhook attempts. The outbox
+records retries, pauses and dead letters. Recurring jobs invoke a registered
+definition on an interval or a UTC cron schedule. Each occurrence records its cursor
+and run together. Rust callers use `Dataset::jobs()` and HTTP callers use
+`/$/jobs/{ds}`. [API reference](../API.md#durable-jobs)
+
+A backup captures the ledger at its captured commit. A restore holds its runs,
+deliveries and schedules until a dataset administrator reviews them. Clones get
+the registered job definitions and an empty ledger. [Operations guide](../USAGE.md#running-durable-jobs)
 
 ## Configuration and usage
 

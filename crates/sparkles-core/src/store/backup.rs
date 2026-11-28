@@ -1976,8 +1976,12 @@ impl Store {
         } else if activated {
             dataset = crate::commit::with_reader(&dataset, super::managed_history::READER)?;
         }
-        if control_state.is_some() {
-            dataset = crate::commit::with_reader(&dataset, crate::jobs::READER)?;
+        if let Some(state) = &control_state {
+            let jobs = managed
+                .iter()
+                .find_map(|(name, bytes)| (*name == crate::jobs::FILE).then_some(bytes.as_ref()));
+            dataset =
+                crate::commit::with_reader(&dataset, crate::jobs::capture_reader(jobs, state))?;
         }
         files.push(meta_file("dataset.json", dataset));
         for (name, bytes) in managed {
@@ -2451,7 +2455,12 @@ impl Store {
             crate::commit::with_reader(&dataset, super::managed_history::READER)?
         };
         let dataset = match &control_state {
-            Some(_) => crate::commit::with_reader(&dataset, crate::jobs::READER)?,
+            Some(state) => {
+                let jobs = managed.iter().find_map(|(name, bytes)| {
+                    (*name == crate::jobs::FILE).then_some(bytes.as_ref())
+                });
+                crate::commit::with_reader(&dataset, crate::jobs::capture_reader(jobs, state))?
+            }
             None => dataset,
         };
         files.push(meta("dataset.json", dataset));

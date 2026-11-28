@@ -832,6 +832,17 @@ fn attempt(
     env: &Value,
     delivery: &Delivery,
 ) -> Attempt {
+    attempt_before(st, name, channel, env, delivery, None)
+}
+
+fn attempt_before(
+    st: &AppState,
+    name: &str,
+    channel: &Channel,
+    env: &Value,
+    delivery: &Delivery,
+    fence: Option<(Instant, sparkles::outbound::AbortCheck)>,
+) -> Attempt {
     let timeout = Duration::from_secs_f64(delivery.timeout_secs).min(st.outbound.timeout);
     let mut secrets: Vec<String> = Vec::new();
     let read = |s: &str, secrets: &mut Vec<String>| -> Result<String, Attempt> {
@@ -929,7 +940,32 @@ fn attempt(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    match sparkles::outbound::post_json(&st.outbound, &url, &hdrs, body, timeout) {
+    let posted = if let Some((lease, abort)) = fence {
+        use sparkles::outbound::PostAbort;
+        let now = Instant::now();
+        let deadline =
+            (now + timeout).min(lease.checked_sub(Duration::from_secs(1)).unwrap_or(now));
+        match sparkles::outbound::post_json_until_cancellable(
+            &st.outbound,
+            &url,
+            &hdrs,
+            body,
+            deadline,
+            Some(abort),
+        ) {
+            Ok(response) => Ok(response),
+            Err(PostAbort::Failed(failure)) => Err(failure),
+            Err(PostAbort::Cancelled | PostAbort::TimedOutBeforeSend) => {
+                return Attempt::Retry(
+                    "the durable delivery was interrupted before send".into(),
+                    None,
+                );
+            }
+        }
+    } else {
+        sparkles::outbound::post_json(&st.outbound, &url, &hdrs, body, timeout)
+    };
+    match posted {
         Ok(p) => {
             let status = p.status.as_u16();
             if (200..300).contains(&status) {
@@ -956,6 +992,71 @@ fn attempt(
         Err(sparkles::outbound::Failure::Budget(b)) => {
             Attempt::Failed(scrub(format!("{b:?}"), &refs))
         }
+    }
+}
+
+/// Send one authorized C26 event using the configured webhook transport.
+pub(crate) fn durable_webhook(
+    st: &Arc<AppState>,
+    dataset: &str,
+    event: &sparkles::jobs::DeliveryEvent,
+    access_epoch: u64,
+) -> sparkles::jobs::DeliveryOutcome {
+    use sparkles::jobs::DeliveryOutcome;
+    let Ok(settings) = effective(st) else {
+        return DeliveryOutcome::Pause;
+    };
+    let name = &event.destination.channel;
+    let Some(channel @ Channel::Webhook(webhook)) = settings.channels.get(name) else {
+        return DeliveryOutcome::Pause;
+    };
+    if webhook.signing_secret.is_none() {
+        return DeliveryOutcome::Pause;
+    }
+    let Some(time) = DateTime::<Utc>::from_timestamp_millis(event.delivery.created_ms) else {
+        return DeliveryOutcome::PermanentFailure;
+    };
+    let env = json!({
+        "version": 1,
+        "id": event.delivery.id,
+        "type": event.delivery.event_type,
+        "time": rfc3339(time),
+        "server": settings.server.unwrap_or_else(host_name),
+        "dataset": dataset,
+        "severity": "info",
+        "title": event.delivery.event_type,
+        "summary": event.delivery.event_type,
+        "data": {
+            "schemaVersion": event.delivery.schema_version,
+            "payloadDigest": event.delivery.payload_digest,
+            "commit": event.delivery.commit,
+            "payload": event.payload,
+        },
+    });
+    let weak = Arc::downgrade(st);
+    let abort: sparkles::outbound::AbortCheck = Arc::new(move || {
+        weak.upgrade()
+            .is_none_or(|st| {
+                access_epoch != st.access_epoch() || st.phase() == crate::obs::Phase::Draining
+            })
+            .then_some(true)
+    });
+    match attempt_before(
+        st,
+        name,
+        channel,
+        &env,
+        &settings.delivery,
+        Some((event.expires_at, abort)),
+    ) {
+        Attempt::Ok(_) => DeliveryOutcome::Delivered,
+        Attempt::Retry(_, after) => DeliveryOutcome::Retry {
+            after_ms: after
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .map(|s| (s * 1000.0) as u64),
+        },
+        Attempt::Failed(_) => DeliveryOutcome::PermanentFailure,
+        Attempt::Refused(_) | Attempt::Dropped(_) => DeliveryOutcome::Pause,
     }
 }
 

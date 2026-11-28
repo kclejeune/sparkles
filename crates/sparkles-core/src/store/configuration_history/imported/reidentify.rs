@@ -2233,15 +2233,18 @@ pub(in crate::store) fn reidentify_activated_dir_with(
     let old_dataset_bytes = root_dir
         .child("dataset.json", false, preparation)?
         .bytes(None, preparation)?;
-    let (old_id, old_reader) =
-        documents::dataset_id_and_reader(&old_dataset_bytes.value, preparation)?;
+    let (old_id, old_reader, history) =
+        documents::dataset_identity(&old_dataset_bytes.value, preparation)?;
     if old_id != forked_from.id {
         return Err(managed_history::unavailable(
             "restored dataset identity differs from backup source",
         ));
     }
     let _ = opening_origin_info(root, preparation)?;
-    if old_reader < managed_history::READER {
+    if old_reader < managed_history::READER
+        || (old_reader >= crate::jobs::DELIVERY_READER
+            && history == crate::commit::ConfigurationHistoryRequirement::None)
+    {
         return Err(Error::Unsupported(format!(
             "activated configuration history requires dataset reader {}; this dataset records reader {old_reader}",
             managed_history::READER

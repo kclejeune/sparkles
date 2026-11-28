@@ -3532,6 +3532,7 @@ fn run() -> Result<()> {
                 assistant::spawn_pruning(st.clone());
                 // the lasting conditions of outbound notifications (C21 §6.4)
                 notify::events::spawn(st.clone());
+                jobs::spawn(&st);
                 watches::spawn(&st);
                 // scheduled consolidation and retention of agent memory (C18 §8.3, §8.4)
                 #[cfg(feature = "mcp")]

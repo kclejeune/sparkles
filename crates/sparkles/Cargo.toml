@@ -45,7 +45,8 @@ sparkles-fmt = { workspace = true, optional = true }
 # the runtime that the blocking backup calls run on (feature `backup`)
 tokio = { workspace = true, optional = true }
 toml = { version = "1", optional = true }
-chrono = { workspace = true, optional = true }
+chrono.workspace = true
+croner.workspace = true
 zeroize = { version = "=1.9.0", optional = true }
 
 [[example]]
@@ -91,7 +92,7 @@ shex = ["dep:sparkles-shex"]
 graphql = ["dep:sparkles-graphql"]
 # backup repositories: `ds.backups(&repo)` and `sparkles::backup` (file systems and S3,
 # the backup crate's defaults)
-backup = ["dep:sparkles-backup", "dep:tokio", "dep:toml", "dep:chrono", "dep:zeroize"]
+backup = ["dep:sparkles-backup", "dep:tokio", "dep:toml", "dep:zeroize"]
 backup-s3 = ["backup", "sparkles-backup/s3"]
 backup-encryption = ["backup", "sparkles-backup/encryption"]
 backup-gcs = ["backup", "sparkles-backup/gcs"]

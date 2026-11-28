@@ -513,10 +513,10 @@ pub(super) fn source_identities(
     preparation.check()
 }
 
-pub(super) fn dataset_id_and_reader(
+pub(super) fn dataset_identity(
     bytes: &[u8],
     preparation: &Preparation,
-) -> Result<(Uuid, u32)> {
+) -> Result<(Uuid, u32, crate::commit::ConfigurationHistoryRequirement)> {
     let allowance = preparation.room();
     let _loan = preparation.reserve(allowance)?;
     let options = crate::history::HistoryOptions {
@@ -528,11 +528,11 @@ pub(super) fn dataset_id_and_reader(
         memory: Some(allowance),
         held: 0,
     })?;
-    crate::commit::dataset_identity_and_reader_bytes_with(bytes, &mut budget)
+    crate::commit::dataset_identity_reader_and_history_with(bytes, &mut budget)
 }
 
 pub(super) fn dataset_id(bytes: &[u8], preparation: &Preparation) -> Result<Uuid> {
-    dataset_id_and_reader(bytes, preparation).map(|(id, _)| id)
+    dataset_identity(bytes, preparation).map(|(id, _, _)| id)
 }
 
 pub(super) fn branch_identity(

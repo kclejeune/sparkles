@@ -257,6 +257,7 @@ pub struct Publication {
     pub delete: Vec<Quad>,
     pub checkpoint: Option<String>,
     pub message: Option<String>,
+    pub deliveries: Vec<super::DeliveryInput>,
 }
 
 impl Publication {
@@ -268,6 +269,7 @@ impl Publication {
             delete: Vec::new(),
             checkpoint: None,
             message: None,
+            deliveries: Vec::new(),
         }
     }
 
@@ -288,6 +290,11 @@ impl Publication {
             &mut bytes,
             self.checkpoint.as_ref().map(|c| c.as_bytes().to_vec()),
         );
+        // Keep Phase 1 operation digests replayable.
+        if !self.deliveries.is_empty() {
+            let value = serde_json::to_value(&self.deliveries).expect("deliveries serialize");
+            frame(&mut bytes, &canonical_json(&value));
+        }
         digest_hex(&bytes)
     }
 }
@@ -430,23 +437,24 @@ fn after_failure(
 
 /// A transaction under the jobs owner's control capability, with the recorded settings
 /// and the control state it starts from.
-struct Begun<'s> {
-    t: WriteTxn<'s>,
-    settings: Settings,
-    base: Arc<ControlState>,
+pub(super) struct Begun<'s> {
+    pub(super) t: WriteTxn<'s>,
+    pub(super) settings: Settings,
+    pub(super) base: Arc<ControlState>,
 }
 
 /// What a submission checked before it took the writer.
-struct Staging<'a> {
-    s: &'a Submission,
-    caller: &'a Caller,
-    def: &'a Definition,
-    payload: &'a str,
-    inputs: &'a [CommitRef],
-    digest: &'a str,
-    revision: &'a str,
-    op: Uuid,
-    run: Uuid,
+pub(super) struct Staging<'a> {
+    pub(super) s: &'a Submission,
+    pub(super) caller: &'a Caller,
+    pub(super) def: &'a Definition,
+    pub(super) payload: &'a str,
+    pub(super) inputs: &'a [CommitRef],
+    pub(super) digest: &'a str,
+    pub(super) revision: &'a str,
+    pub(super) op: Uuid,
+    pub(super) run: Uuid,
+    pub(super) operation_kind: &'a str,
 }
 
 /// A submission under the writer: its staged transaction, or the receipt of the run
@@ -489,7 +497,7 @@ impl Drop for HeldForPublication {
 }
 
 impl Jobs {
-    fn begin<'s>(
+    pub(super) fn begin<'s>(
         &'s self,
         operation: Uuid,
         write: Option<Arc<crate::access::GraphAccess>>,
@@ -572,6 +580,9 @@ impl Jobs {
                 interrupted: Vec::new(),
             });
         }
+        let published = self.published()?;
+        super::outbox::validate_records(&published)?;
+        super::schedule::validate_records(&published)?;
         // Restored work is paused before the epoch is installed, so no admission check
         // passes before then (spec C26 §7.3).
         self.pause_restored()?;
@@ -627,6 +638,7 @@ impl Jobs {
                 }
                 interrupted.push(run.id);
             }
+            full |= super::outbox::interrupt_leases(&mut t, &base, rt.epoch(), now)?;
             if !full {
                 ch.epoch(&Epoch {
                     epoch: rt.epoch(),
@@ -651,7 +663,7 @@ impl Jobs {
 
     /// The published control state, read outside the writer. A dataset whose keyspace
     /// is not enabled reads as an empty ledger.
-    fn published(&self) -> Result<Arc<ControlState>> {
+    pub(super) fn published(&self) -> Result<Arc<ControlState>> {
         Ok(self.main()?.store().control_state().unwrap_or_default())
     }
 
@@ -762,6 +774,7 @@ impl Jobs {
                 }
             }
             rec.paused += paused as u64;
+            full |= super::outbox::pause_restored(&mut t, &base, rec.id)?;
             if !full {
                 rec.phase = RecoveryPhase::AwaitingDecision;
             }
@@ -773,7 +786,7 @@ impl Jobs {
     }
 
     /// Refuse `what` while a recovery is pausing restored work (spec C26 §7.3).
-    fn refuse_while_recovering(&self, l: &mut Ledger<'_>, what: &str) -> Result<()> {
+    pub(super) fn refuse_while_recovering(&self, l: &mut Ledger<'_>, what: &str) -> Result<()> {
         if l.recovery()?
             .is_some_and(|r| r.phase == RecoveryPhase::Pausing)
         {
@@ -883,7 +896,7 @@ impl Jobs {
         Ok(left)
     }
 
-    fn ensure_epoch(&self) -> Result<()> {
+    pub(super) fn ensure_epoch(&self) -> Result<()> {
         self.recover().map(|_| ())
     }
 
@@ -967,34 +980,7 @@ impl Jobs {
         let def = settings.definitions.get(&s.definition).ok_or_else(|| {
             Error::NotFound(format!("definition {:?} is not registered", s.definition))
         })?;
-        if !def.enabled {
-            return Err(Error::Conflict(format!(
-                "definition {:?} is disabled",
-                s.definition
-            )));
-        }
-        if !def.submitters.is_empty()
-            && !def
-                .submitters
-                .iter()
-                .any(|p| p == caller.principal.as_str())
-        {
-            return Err(Error::NotPermitted(format!(
-                "{} may not submit runs of {:?}",
-                caller.principal.as_str(),
-                s.definition
-            )));
-        }
-        // A submitter whose own grants do not reach a definition graph cannot have
-        // work published there on its behalf (C26 §4.2).
-        if let Some(access) = &caller.write {
-            for g in &def.graphs {
-                let term = Term::NamedNode(NamedNode::new_unchecked(g));
-                if !access.writable(Some(&term)) {
-                    return Err(crate::access::GraphAccess::refused(Some(&term)));
-                }
-            }
-        }
+        Self::may_submit(def, &s.definition, caller)?;
         let payload = canonical_json(&s.payload);
         if payload.len() as u64 > def.max_input_bytes {
             return Err(Error::invalid(format!(
@@ -1070,6 +1056,7 @@ impl Jobs {
                 revision: &revision,
                 op,
                 run,
+                operation_kind: s.operation_kind(),
             },
             hook,
         );
@@ -1116,6 +1103,38 @@ impl Jobs {
         })
     }
 
+    pub(super) fn may_submit(def: &Definition, name: &str, caller: &Caller) -> Result<()> {
+        if !def.enabled {
+            return Err(Error::Conflict(format!(
+                "definition {:?} is disabled",
+                name
+            )));
+        }
+        if !def.submitters.is_empty()
+            && !def
+                .submitters
+                .iter()
+                .any(|p| p == caller.principal.as_str())
+        {
+            return Err(Error::NotPermitted(format!(
+                "{} may not submit runs of {:?}",
+                caller.principal.as_str(),
+                name
+            )));
+        }
+        // A submitter whose own grants do not reach a definition graph cannot have
+        // work published there on its behalf (C26 §4.2).
+        if let Some(access) = &caller.write {
+            for g in &def.graphs {
+                let term = Term::NamedNode(NamedNode::new_unchecked(g));
+                if !access.writable(Some(&term)) {
+                    return Err(crate::access::GraphAccess::refused(Some(&term)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Take the writer and stage the run of a submission, or answer a key that another
     /// submission recorded in the meantime. Nothing is committed.
     fn stage_submission<'s>(
@@ -1123,8 +1142,6 @@ impl Jobs {
         st: Staging<'_>,
         hook: Option<crate::guard::PublishHook>,
     ) -> Result<Staged<'s>> {
-        let ds = self.main()?;
-        let store = ds.store();
         let Begun {
             mut t,
             settings,
@@ -1145,9 +1162,22 @@ impl Jobs {
                 .replay(&mut l, found, st.digest, base.follows)
                 .map(Staged::Replayed);
         }
-        self.refuse_while_recovering(&mut l, "a submission")?;
-        let waiting = Self::exact_count(&mut l, State::Queued)?
-            + Self::exact_count(&mut l, State::RetryWait)?;
+        let state = self.stage_new_run(&mut t, &settings, &mut l, st)?;
+        Ok(Staged::Ready(Box::new(t), state))
+    }
+
+    pub(super) fn stage_new_run(
+        &self,
+        t: &mut WriteTxn<'_>,
+        settings: &Settings,
+        l: &mut Ledger<'_>,
+        st: Staging<'_>,
+    ) -> Result<State> {
+        let ds = self.main()?;
+        let store = ds.store();
+        self.refuse_while_recovering(l, "a submission")?;
+        let waiting =
+            Self::exact_count(l, State::Queued)? + Self::exact_count(l, State::RetryWait)?;
         if waiting >= settings.max_queued as usize {
             return Err(managed(
                 ManagedErrorKind::JobsOverloaded,
@@ -1187,7 +1217,7 @@ impl Jobs {
                 run: st.run,
                 request_digest: st.digest.to_string(),
                 idempotency_key: st.s.idempotency_key.clone(),
-                operation_kind: st.s.operation_kind().to_string(),
+                operation_kind: st.operation_kind.to_string(),
                 principal: st.caller.principal.clone(),
                 definition: st.s.definition.clone(),
                 revision: st.revision.to_string(),
@@ -1226,7 +1256,7 @@ impl Jobs {
             },
             &input,
         );
-        ch.apply(&mut t)?;
+        ch.apply(t)?;
         // Admission is bounded by the size of the control state with every record the
         // submission stages, so that the memory it takes stays within the settings'
         // bound. A transition of an admitted run is never refused for it (spec C26 §7).
@@ -1239,7 +1269,7 @@ impl Jobs {
                 ),
             ));
         }
-        Ok(Staged::Ready(Box::new(t), state))
+        Ok(state)
     }
 
     fn replay(
@@ -1613,6 +1643,18 @@ impl Jobs {
         p: &Publication,
         caller: &Caller,
     ) -> Result<Published> {
+        self.publish_with_delivery_grants(run_id, token, p, caller, &super::DeliveryReadAccess::All)
+    }
+
+    /// Publish with additional query grants for the event's graph footprint.
+    pub fn publish_with_delivery_grants(
+        &self,
+        run_id: Uuid,
+        token: &str,
+        p: &Publication,
+        caller: &Caller,
+        read: &super::DeliveryReadAccess,
+    ) -> Result<Published> {
         let ds = self.main()?;
         self.ensure_epoch()?;
         let digest = p.digest();
@@ -1635,6 +1677,17 @@ impl Jobs {
         self.refuse_while_recovering(&mut l, "a publication")?;
         let (run, attempt, def) = self.check_lease(&mut l, &settings, run_id, token, caller)?;
         Self::expect_version(&run, p.expected_version)?;
+        if !p.deliveries.is_empty()
+            && (!read.allows(&def.graphs)
+                || caller
+                    .write
+                    .as_ref()
+                    .is_some_and(|view| def.graphs.iter().any(|graph| !view.writable_iri(graph))))
+        {
+            return Err(Error::NotPermitted(
+                "the publisher cannot authorize the delivery footprint".into(),
+            ));
+        }
         let count = (p.insert.len() + p.delete.len()) as u64;
         if count > def.max_output_quads {
             return Err(Error::invalid(format!(
@@ -1710,6 +1763,15 @@ impl Jobs {
         ch.run(&run).publication = Some(p.operation);
         ch.attempt(&attempt).state = AttemptState::Published;
         ch.apply(&mut t)?;
+        super::outbox::stage(
+            &mut t,
+            &base,
+            &settings,
+            &run,
+            &attempt,
+            p.operation,
+            &p.deliveries,
+        )?;
         ds.store().failpoint("jobs-before-publish-commit");
         let receipt = t.commit()?;
         ds.store().failpoint("jobs-published");

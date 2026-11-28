@@ -67,7 +67,7 @@ pub(in crate::store) fn opening_origin_selection(
 
 /// Select the small origin root and its format version (`1` or `2`). Format 2
 /// requires [`crate::commit::IMPORTED_DESTINATION_READER`] in `dataset.json`,
-/// and a dataset advertising that reader requires a format 2 origin root.
+/// and a dataset requiring imported history must have its format 2 origin root.
 pub(in crate::store) fn opening_origin_info(
     root: &Path,
     preparation: &Preparation,
@@ -109,10 +109,10 @@ pub(in crate::store) fn opening_origin_info(
     } else {
         false
     };
+    use crate::commit::ConfigurationHistoryRequirement::Imported;
     if !has_origin_file {
-        // Check if dataset.json advertises IMPORTED_DESTINATION_READER (11), which
-        // requires a format 2 origin.json even if both origin.json and imports/ were
-        // removed. Ordinary native/legacy datasets return Ok(None) without anchored
+        // An imported dataset requires an origin even if both origin.json and
+        // imports/ were removed. Ordinary native/legacy datasets return Ok(None) without anchored
         // reads on non-Unix platforms.
         let ds_path = root.join("dataset.json");
         match std::fs::symlink_metadata(&ds_path) {
@@ -123,17 +123,18 @@ pub(in crate::store) fn opening_origin_info(
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
-        let reader = if cfg!(unix) {
+        let identity = if cfg!(unix) {
             let family = documents::Opened::root(root, preparation)?;
             let identity = family
                 .child("dataset.json", false, preparation)?
                 .bytes(None, preparation)?;
-            documents::dataset_id_and_reader(&identity.value, preparation)?.1
+            documents::dataset_identity(&identity.value, preparation)?
         } else {
             let identity = managed_history::read_bytes(&ds_path, preparation)?;
-            documents::dataset_id_and_reader(&identity.value, preparation)?.1
+            documents::dataset_identity(&identity.value, preparation)?
         };
-        if reader >= crate::commit::IMPORTED_DESTINATION_READER {
+        let (_, reader, history) = identity;
+        if history == Imported {
             return Err(managed_history::unavailable(format!(
                 "dataset reader {reader} requires a format 2 evidence-history/origin.json"
             )));
@@ -150,7 +151,7 @@ pub(in crate::store) fn opening_origin_info(
     let identity = family
         .child("dataset.json", false, preparation)?
         .bytes(None, preparation)?;
-    let (dataset_id, reader) = documents::dataset_id_and_reader(&identity.value, preparation)?;
+    let (dataset_id, reader, history) = documents::dataset_identity(&identity.value, preparation)?;
     if origin.value.dataset_id != dataset_id {
         return Err(managed_history::unavailable(
             "opening origin belongs to another family",
@@ -162,11 +163,16 @@ pub(in crate::store) fn opening_origin_info(
             crate::commit::IMPORTED_DESTINATION_READER
         )));
     }
-    if origin.value.format != 2 && reader >= crate::commit::IMPORTED_DESTINATION_READER {
+    if history == Imported && origin.value.format != 2 {
         return Err(managed_history::unavailable(format!(
             "dataset reader {reader} requires a format 2 evidence-history/origin.json, not format {}",
             origin.value.format
         )));
+    }
+    if origin.value.format == 2 && history != Imported {
+        return Err(managed_history::unavailable(
+            "format 2 evidence-history/origin.json lacks the imported history requirement",
+        ));
     }
     let digest = Sha256Digest::of_bytes(&encoded.value, preparation.control())?;
     preparation.check()?;
@@ -885,4 +891,23 @@ mod tests {
         source.files.get_mut("dataset.json").unwrap().bytes = u64::MAX;
         assert!(source.validate(&preparation).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn c26_reader_requires_a_missing_origin_only_for_imported_history() {
+    use crate::commit::{IMPORTED_DESTINATION_READER, dataset_file_bytes, with_reader};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let plain = dataset_file_bytes(Uuid::new_v4(), "create", 0);
+    let preparation = Preparation::new(crate::task::Control::none(), 4 << 20).unwrap();
+    let raised = with_reader(&plain, crate::jobs::DELIVERY_READER).unwrap();
+    std::fs::write(root.join("dataset.json"), &raised).unwrap();
+    assert_eq!(opening_origin_info(root, &preparation).unwrap(), None);
+    let imported = with_reader(&raised, IMPORTED_DESTINATION_READER).unwrap();
+    std::fs::write(root.join("dataset.json"), imported).unwrap();
+    assert_eq!(
+        opening_origin_info(root, &preparation).unwrap_err().code(),
+        "evidence-unavailable"
+    );
 }

@@ -17,7 +17,7 @@ without a migration path, so keep backups of anything you cannot regenerate.
 | **Server & security** | [Running the server](#running-the-server) | [Network exposure](#network-exposure), [TLS](#tls), [Endpoints](#endpoints-and-operations), [Write previews](#previewing-a-write), [Fuseki & Jena clients](#fuseki-and-jena-clients), [Migrating from Fuseki](#migrating-from-fuseki), [Graph & triple access](#restricting-users-to-some-graphs), [`serve` options](#serve-options), [Memory & caches](#memory-and-caches) |
 | **CLI & data tools** | [Command-line tools](#command-line-tools) | [File tools (`convert`, `qparse`)](#file-tools), [SHACL & ShEx](#validating-with-shacl-and-shex), [Stored queries](#stored-queries), [Incremental views](#incremental-views), [GraphQL](#graphql), [CSV/TSV](#loading-csv-and-tsv), [R2RML/RML/YARRRML](#mappings-r2rml-rml-and-yarrrml), [Formatting](#formatting), [Linting](#linting) |
 | **Versioning, branches & analytics** | [Branches and merges](#branches-and-merges) | [Branches, relink, merge & revert](#branches-and-merges), [Path search](#finding-paths), [Graph algorithms](#graph-algorithms), [Embeddings on write](#embeddings-computed-on-write), [Local embedding models](#local-embedding-models) |
-| **Backups & maintenance** | [Backup repositories](#backup-repositories) | [Automatic compaction](#automatic-compaction), [Encrypted repositories](#encrypted-repositories), [Checking a database](#checking-a-database), [Upgrading databases](#upgrading-databases), [Outbound SERVICE/LOAD](#outbound-requests-service-and-load), [Notifications](#sending-notifications) |
+| **Backups & maintenance** | [Backup repositories](#backup-repositories) | [Automatic compaction](#automatic-compaction), [Encrypted repositories](#encrypted-repositories), [Checking a database](#checking-a-database), [Upgrading databases](#upgrading-databases), [Outbound SERVICE/LOAD](#outbound-requests-service-and-load), [Notifications](#sending-notifications), [Durable jobs](#running-durable-jobs) |
 | **Web UI** | [The Explore overview](#the-explore-overview) | [Arcs on the map](#arcs-on-the-map), [Facets](#facets-and-use-in-query), [Embedding map](#the-embedding-map), [Pattern pane](#the-pattern-pane), [Lenses](#lenses-on-the-graph), [Validation overlay](#the-validation-overlay), [Editing forms](#editing-forms), [Time slider](#the-time-slider) |
 | **MCP & AI agents** | [MCP server (LLM agents)](#mcp-server-llm-agents) | [MCP over HTTP](#over-http), [OAuth](#connecting-with-oauth), [Agent memory](#agent-memory), [Session transcripts](#session-transcripts), [Document ingestion](#ingesting-documents-in-the-server), [Asking questions with a model](#asking-questions-with-a-model), [Community reports (GraphRAG)](#community-reports-graphrag) |
 | **Embeddings & bindings** | [Embedding the library](#embedding-the-library) | [Rust library](#embedding-the-library), [Python](#python), [JVM (Apache Jena)](#jvm-apache-jena), [JavaScript & TypeScript](#javascript-and-typescript), [Rust HTTP client](#rust-client) |
@@ -2463,6 +2463,32 @@ caller's entries apart. `cache+clear:` refreshes the entries a query reads, and
 `POST /$/cache/clear/{ds}` drops them all. `SERVICE <loop:> { … }` and
 `SERVICE <urn:x-arq:self> { … }` read the dataset itself without a request. The options
 and the request shapes are in [API.md](API.md#service-options-loop-bulk-and-cache).
+
+## Running durable jobs
+
+Use a registered `quads` definition to collect data with an external worker. A dataset
+administrator enables jobs through `PUT /$/jobs/{ds}/settings`. A worker claims a run
+and publishes its changes and checkpoint under the lease. Keep the publication UUID
+until the server returns the receipt so an interrupted request can be replayed.
+[Durable jobs API](API.md#durable-jobs)
+
+To deliver an application event, register a signed webhook channel in
+[Notifications](#sending-notifications) and reference it in a profile 2 jobs destination.
+Grant the destination's recipient query access to the definition's graphs. Add the
+event to the worker's publication so the data and event commit together. Receivers
+deduplicate using the signed webhook ID. Review retry and dead-letter status at
+`GET /$/jobs/{ds}/deliveries` before resuming a failed event.
+
+To run a collector periodically, create a recurring job that names its registered
+definition and effective principal. Its interval or UTC cron cursor survives restart.
+The default policy coalesces missed intervals and skips a slot while an earlier
+occurrence is active. The recurring API reports the next slot and skipped count.
+[Recurring jobs API](API.md#recurring-jobs)
+
+After restoring a backup, check the jobs, delivery configuration, secrets and caller
+grants before resuming work. Run recovery, delivery decisions and schedule resume
+each require dataset administration. A cloned dataset can accept new work under the
+copied registered definitions and starts with no scheduled occurrences or deliveries.
 
 ## Sending notifications
 

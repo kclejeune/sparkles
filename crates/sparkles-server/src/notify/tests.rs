@@ -1923,3 +1923,106 @@ async fn concurrent_verifications_keep_the_repository_condition_consistent() {
     );
     assert!(active_keys(&f.st).iter().all(|k| !k.starts_with(key)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_outbox_reuses_the_signed_id_after_a_lost_acknowledgement() {
+    use sparkles::jobs::{
+        Caller, DELIVERY_PROFILE, Definition, DeliveryInput, DeliveryOutcome, DeliveryState,
+        Destination, Publication, Settings, Submission,
+    };
+
+    let rx = Receiver::start(vec![]);
+    let f = fixture(None, true);
+    let secret = "test-signing-key-for-durable-jobs";
+    f.secret("application-signing", secret);
+    let (status, _) = f.patch(json!({
+        "channels": {"hook": {"type": "webhook", "url": rx.url(), "signingSecret": {"secret": "application-signing"}}}
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let db = f._dir.path().join("durable");
+    let ds = sparkles::Dataset::open(&db).unwrap();
+    let jobs = ds.jobs();
+    let admin = Caller::admin(oxrdf::NamedNode::new_unchecked("urn:admin"));
+    let mut settings = Settings {
+        enabled: true,
+        profile: DELIVERY_PROFILE,
+        ..Settings::default()
+    };
+    settings
+        .definitions
+        .insert("collect".into(), Definition::quads(vec!["urn:g".into()]));
+    settings.destinations.insert(
+        "sink".into(),
+        Destination {
+            channel: "hook".into(),
+            recipient: "urn:recipient".into(),
+            definitions: vec!["collect".into()],
+        },
+    );
+    jobs.configure(&settings).unwrap();
+    let run = jobs
+        .submit(&Submission::new("collect", Value::Null, "setup"), &admin)
+        .unwrap();
+    let lease = jobs.claim(&[], &admin).unwrap().unwrap();
+    let mut publication = Publication::new(uuid::Uuid::new_v4());
+    publication.deliveries.push(DeliveryInput {
+        destination: "sink".into(),
+        event_type: "collection.changed".into(),
+        schema_version: 1,
+        payload: json!({"record": 42}),
+        stream: None,
+    });
+    jobs.publish(run.run, &lease.token, &publication, &admin)
+        .unwrap();
+    let first = jobs.claim_delivery(&admin).unwrap().unwrap();
+    let event = jobs.delivery_event(&first, &admin).unwrap().unwrap();
+    let event_id = event.delivery.id.to_string();
+    let st = f.st.clone();
+    assert!(matches!(
+        tokio::task::spawn_blocking(move || durable_webhook(
+            &st,
+            "durable",
+            &event,
+            st.access_epoch()
+        ))
+        .await
+        .unwrap(),
+        DeliveryOutcome::Delivered
+    ));
+    drop((jobs, ds));
+
+    let jobs = sparkles::Dataset::open(&db).unwrap().jobs();
+    assert!(
+        jobs.finish_delivery(&first, &admin, DeliveryOutcome::Delivered)
+            .is_err()
+    );
+    assert!(jobs.claim_delivery(&admin).unwrap().is_none());
+    let row = &jobs.deliveries(None, 1, &admin).unwrap()[0];
+    assert_eq!(row.state, DeliveryState::RetryWait);
+    let wait = (row.next_eligible_ms - Utc::now().timestamp_millis()).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(wait + 10)).await;
+    let second = jobs.claim_delivery(&admin).unwrap().unwrap();
+    let event = jobs.delivery_event(&second, &admin).unwrap().unwrap();
+    let st = f.st.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        durable_webhook(&st, "durable", &event, st.access_epoch())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        jobs.finish_delivery(&second, &admin, outcome)
+            .unwrap()
+            .state,
+        DeliveryState::Delivered
+    );
+
+    let got = rx.got();
+    assert_eq!(got.len(), 2);
+    for attempt in &got {
+        assert_eq!(attempt.headers["webhook-id"], event_id);
+        verify(attempt, &sign::key_of(secret));
+    }
+    let deduplicated: std::collections::BTreeSet<_> =
+        got.iter().map(|got| &got.headers["webhook-id"]).collect();
+    assert_eq!(deduplicated.len(), 1);
+}
