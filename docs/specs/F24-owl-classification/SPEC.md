@@ -959,8 +959,8 @@ When a non-root context holds a live, processed marker `G(u) → G(u)`, Hyper al
 local role can use that marker in place of a singleton premise `H(v) → G(u)` whose one
 condition is a distinct plain ground trigger. The inference under `G(u)` remains, and
 `H(v) → G(u)` stays in the store for Join and Pred. Both orders of arrival make the
-same check. A denial can subsume the marker, in which case the original premise stays
-eligible. A condition over a successor term of a constant stays eligible because Join
+same check. A denial can subsume the marker, in which case premises that arrive after the
+denial stay eligible, while a premise deferred before a later denial is not replayed. A condition over a successor term of a constant stays eligible because Join
 cannot discharge it. Premises with a residue or a local condition keep their original
 rule.
 
@@ -977,11 +977,11 @@ the conjunction.
 The replacement is exact when discharge of `H(v)` produces a clause in which
 `G(u)` stays maximal. That clause can meet the local role while keeping the
 discharge producer's residual head. The argument is conditional when another ground
-literal dominates the intermediate `G(u)`. The soundness consult with Claude
-Fable 5.2 identified this case and a return to a holder of `H(v)` that never announces
+literal dominates the intermediate `G(u)`. The soundness consult identified
+this case and a return to a holder of `H(v)` that never announces
 `G(u)`. A fixture with an intervening ground disjunct agrees exactly with HermiT
 1.4.5 in both declaration orders. Items 1515 and 1516 track the remaining proof
-obligations for the stall and the return.
+obligations for the stall, a denial arriving after deferral, and the return.
 
 At `dcdf4726`, three of the 24 generated inputs pass 524,288 conclusions with the
 repair on, also with its returns disabled. With the repair off their runs take 2,995,
