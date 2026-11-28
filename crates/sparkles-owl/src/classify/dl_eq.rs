@@ -19,6 +19,9 @@
 //! and 22 use. A diagonal role atom can also cross this equality. A mixed edge between
 //! x and u can use it to yield the diagonal at either endpoint. The equality is still a
 //! rewritten literal, so `u ≈ v` turns `x ≈ u` into `x ≈ v`, and Factor takes it as any equality.
+//! When a role between x and u is irreflexive, the equality can instead remove
+//! that role literal from the combined conclusion. The rule keeps the rest of
+//! both clauses and does not derive a replacement role atom.
 //!
 //! An Eq or Factor whose equality and rewritten literal hold neither `x` nor `y` is a ground
 //! inference, and the restriction on ground inferences (F24, item 804's first departure)
@@ -29,6 +32,7 @@
 //! successor term.
 
 use super::dl_clause::{Lit, Lits, Made, RTerm, Rooted, XLit, admit_lit, rank, terms_of};
+use super::dl_root::{merge_parts_read, side_parts_bytes_read};
 use super::dl_rules::{
     DlIx, Found, Meter, Side, dl, local, merge_parts, no_xy, side_exact_bytes, side_parts_bytes,
     unit,
@@ -136,6 +140,18 @@ impl Eqs<'_> {
     fn orients(s1: RTerm, t1: RTerm) -> bool {
         use RTerm::*;
         !Rooted::a_gt(t1, s1) && !matches!((s1, t1), (X, Y) | (Y, X) | (Y, C(_)) | (C(_), Y))
+    }
+
+    /// Whether the blocked equality and the role literal have the same two endpoints.
+    /// In that case discard the contradicted role without publishing a rewritten role.
+    fn irreflexive_pair(&self, s: RTerm, t: RTerm, v: XLit) -> bool {
+        matches!(
+            v,
+            XLit::Role(r, a, b)
+                if s == RTerm::X && matches!(t, RTerm::C(_))
+                    && ((a, b) == (s, t) || (a, b) == (t, s))
+                    && self.dx.is_irreflexive(r)
+        )
     }
 
     /// Whether Eq with `s₁ ↦ t₁` may rewrite the literal `v` of the premise `(body, head)`
@@ -415,10 +431,12 @@ impl Eqs<'_> {
                     let skip_known = guard.dl().skip_known_eq_atoms
                         && self.query.is_some()
                         && matches!((s1, t1), (RTerm::C(_), RTerm::X));
-                    // Known pairs do not reach literal admission, so poll their scan
-                    // even when it produces no conclusions.
+                    let poll_pairs = skip_known
+                        || !self.dx.irreflexive.is_empty()
+                            && matches!((s1, t1), (RTerm::X, RTerm::C(_)));
+                    // These scans can skip every candidate without admitting a literal.
                     let scan = Meter::checks();
-                    let poll_scan = skip_known || diagonals;
+                    let poll_scan = poll_pairs || diagonals;
                     if poll_scan && guard.stopped() {
                         return false;
                     }
@@ -435,9 +453,18 @@ impl Eqs<'_> {
                                 return false;
                             }
                             let v2 = self.view(&guard.dl().lits, l2);
+                            let clash = self.irreflexive_pair(s1, t1, v2);
                             if (skip_known && Self::known_atom_constant(st, v2) == Some(s1))
                                 || (v2 == v && side_eq(prem, s.c.body(), s.c.head(), Some(l2)))
-                                || !self.admits_parts(s1, t1, v2, s.c.body(), s.c.head(), Some(l2))
+                                || (!clash
+                                    && !self.admits_parts(
+                                        s1,
+                                        t1,
+                                        v2,
+                                        s.c.body(),
+                                        s.c.head(),
+                                        Some(l2),
+                                    ))
                             {
                                 continue;
                             }
@@ -447,11 +474,17 @@ impl Eqs<'_> {
                             {
                                 continue;
                             }
-                            made.clear();
-                            if !self.rewrites(v2, s1, t1, &mut made, guard) {
-                                return false;
-                            }
-                            found.rule = shape("eq", s1, t1);
+                            let result = if clash {
+                                found.rule = "irreflexive";
+                                &[Made::False][..]
+                            } else {
+                                made.clear();
+                                if !self.rewrites(v2, s1, t1, &mut made, guard) {
+                                    return false;
+                                }
+                                found.rule = shape("eq", s1, t1);
+                                &made
+                            };
                             if !self.push_parts(
                                 st,
                                 found,
@@ -459,7 +492,7 @@ impl Eqs<'_> {
                                 s.c.body(),
                                 s.c.head(),
                                 Some(l2),
-                                &made,
+                                result,
                                 pure,
                                 s.fact,
                                 guard,
@@ -509,8 +542,14 @@ impl Eqs<'_> {
         } else {
             None
         };
+        let poll_pairs = known.is_some()
+            || matches!(
+                v,
+                XLit::Role(r, RTerm::X, RTerm::C(_)) | XLit::Role(r, RTerm::C(_), RTerm::X)
+                    if self.dx.is_irreflexive(r)
+            );
         let scan = Meter::checks();
-        let poll_scan = known.is_some() || !self.ix.selfs.is_empty();
+        let poll_scan = poll_pairs || !self.ix.selfs.is_empty();
         if poll_scan && guard.stopped() {
             return false;
         }
@@ -554,7 +593,8 @@ impl Eqs<'_> {
                         {
                             continue;
                         }
-                        if !self.admits_parts(s1, t1, v, &prem.0, &prem.1, None) {
+                        let clash = self.irreflexive_pair(s1, t1, v);
+                        if !clash && !self.admits_parts(s1, t1, v, &prem.0, &prem.1, None) {
                             continue;
                         }
                         let pure = no_xy(ve) && no_xy(v);
@@ -566,11 +606,17 @@ impl Eqs<'_> {
                         if ve == v && side_eq(prem, s.c.body(), s.c.head(), Some(e)) {
                             continue;
                         }
-                        made.clear();
-                        if !self.rewrites(v, s1, t1, &mut made, guard) {
-                            return false;
-                        }
-                        found.rule = shape("eqinto", s1, t1);
+                        let result = if clash {
+                            found.rule = "irreflexive";
+                            &[Made::False][..]
+                        } else {
+                            made.clear();
+                            if !self.rewrites(v, s1, t1, &mut made, guard) {
+                                return false;
+                            }
+                            found.rule = shape("eqinto", s1, t1);
+                            &made
+                        };
                         if !self.push_parts(
                             st,
                             found,
@@ -578,7 +624,7 @@ impl Eqs<'_> {
                             s.c.body(),
                             s.c.head(),
                             Some(e),
-                            &made,
+                            result,
                             pure,
                             s.fact,
                             guard,
@@ -762,6 +808,26 @@ impl Eqs<'_> {
                 && x.store.holds_unit(l, need_fact)
             {
                 if !scan.read(1, guard) {
+                    return false;
+                }
+                continue;
+            }
+            if matches!(m, Made::False) {
+                let meter = Meter::checks();
+                let Some(bytes) =
+                    side_parts_bytes_read(&meter, guard, prem, part_body, part_head, without, add)
+                else {
+                    return false;
+                };
+                let Some(bytes) = bytes else {
+                    guard.speculative_overflow();
+                    return false;
+                };
+                if !found.try_push_admitted(
+                    bytes,
+                    |out| merge_parts_read(&meter, out, prem, part_body, part_head, without, add),
+                    guard,
+                ) {
                     return false;
                 }
                 continue;

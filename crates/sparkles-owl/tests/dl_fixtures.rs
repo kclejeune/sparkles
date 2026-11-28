@@ -689,6 +689,162 @@ fn the_rooted_run_is_exact_on_the_shoi_fixtures_within_its_bound() {
     assert_eq!(exact, 96);
 }
 
+#[test]
+fn rooted_irreflexivity_clashes_only_when_an_edge_closes() {
+    use sparkles_owl::classify::Consistency;
+
+    let classify = |case: &str| {
+        let text =
+            format!("Prefix(:=<urn:test:>) Ontology(SubClassOf(:D ObjectUnionOf(:E :F)) {case})");
+        let doc = ofn_read::parse(&text).unwrap();
+        let mut k = Classifier::of(&doc.axioms);
+        let result = k
+            .classify(&Limits {
+                rooted: true,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert!(result.complete, "{case}: {:?}", k.excluded());
+        result
+    };
+    for (irreflexive, axiom) in [
+        (":r", "ObjectPropertyAssertion(:r :a :a)"),
+        (
+            ":r",
+            "ObjectPropertyAssertion(:r :a :b) SameIndividual(:a :b)",
+        ),
+        (
+            "ObjectInverseOf(:r)",
+            "SubObjectPropertyOf(:s :m) SubObjectPropertyOf(:m :r)
+             ObjectPropertyAssertion(ObjectInverseOf(:s) :a :b) SameIndividual(:a :b)",
+        ),
+    ] {
+        let out = classify(&format!("IrreflexiveObjectProperty({irreflexive}) {axiom}"));
+        assert_eq!(out.consistency, Consistency::Inconsistent, "{axiom}");
+    }
+
+    let out = classify(
+        "IrreflexiveObjectProperty(:r)
+         DifferentIndividuals(:a :b)
+         ObjectPropertyAssertion(:r :a :b)
+         ObjectPropertyAssertion(:r :b :a)
+         SubClassOf(:Impossible ObjectOneOf(:a :b))
+         SubClassOf(:Impossible ObjectHasValue(:r :a))
+         SubClassOf(:Impossible ObjectHasValue(:r :b))",
+    );
+    assert_eq!(out.consistency, Consistency::Consistent);
+    assert!(
+        out.taxonomy
+            .is_subclass(&Class::new("urn:test:Impossible"), &Class::new(NOTHING))
+    );
+}
+
+/// Check the public dl603 ontologies with individuals and an irreflexive role.
+#[test]
+fn rooted_irreflexivity_agrees_with_hermit_on_dl603() {
+    use sparkles_owl::classify::Consistency;
+
+    let mut cases: Vec<_> = std::fs::read_dir(fixtures())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".ofn") && n.matches('.').count() == 1)
+        })
+        .collect();
+    cases.sort();
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    let mut known_omissions = 0;
+    for case in cases {
+        let text = std::fs::read_to_string(&case).unwrap();
+        if !text.contains("IrreflexiveObjectProperty(") {
+            continue;
+        }
+        let doc = ofn_read::parse(&text).unwrap();
+        if !doc.axioms.iter().any(|a| {
+            !matches!(a.kind, AxiomKind::Declaration(_))
+                && a.signature()
+                    .iter()
+                    .any(|e| matches!(e, Entity::NamedIndividual(_)))
+        }) {
+            continue;
+        }
+        let mut classes: BTreeSet<String> = doc
+            .axioms
+            .iter()
+            .filter_map(|a| match &a.kind {
+                AxiomKind::Declaration(Entity::Class(c)) => Some(c.as_str().to_string()),
+                _ => None,
+            })
+            .collect();
+        classes.extend([THING.to_string(), NOTHING.to_string()]);
+        let want = reference(
+            &std::fs::read_to_string(case.with_extension("hermit.ofn")).unwrap(),
+            &classes,
+        );
+        let inconsistent = want.contains(&(THING.to_string(), NOTHING.to_string()));
+        let stem = case.file_stem().unwrap().to_string_lossy();
+        // Item 1475 tracks the pre-existing omission of mixed-038's disjoint union.
+        let known_missing = |a: &str, b: &str| {
+            stem == "mixed-038"
+                && matches!(a, "http://example.org/d#C0" | "http://example.org/d#C4")
+                && b == "http://example.org/d#C3"
+        };
+        for (threads, expansion) in [(1, Expansion::Cautious), (4, Expansion::Eager)] {
+            let mut k = Classifier::of(&doc.axioms);
+            let out = k
+                .classify(&Limits {
+                    rooted: true,
+                    threads,
+                    expansion,
+                    ..Limits::default()
+                })
+                .unwrap();
+            let mut extra = 0;
+            let mut missing = 0;
+            for a in &classes {
+                for b in &classes {
+                    let got = out
+                        .taxonomy
+                        .is_subclass(&Class::new(a.as_str()), &Class::new(b.as_str()));
+                    match (got, want.contains(&(a.clone(), b.clone()))) {
+                        (true, false) => extra += 1,
+                        (false, true) if known_missing(a, b) => known_omissions += 1,
+                        (false, true) => missing += 1,
+                        _ => {}
+                    }
+                }
+            }
+            let role_excluded = k
+                .excluded()
+                .iter()
+                .any(|e| matches!(e.axiom, AxiomKind::IrreflexiveObjectProperty(_)));
+            let consistency_differs = out.consistency != Consistency::Unknown
+                && (out.consistency == Consistency::Inconsistent) != inconsistent;
+            if extra != 0 || missing != 0 || role_excluded || consistency_differs {
+                failures.push(format!(
+                    "{stem} {threads} {expansion:?}: {extra} extra, {missing} missing, \
+                     irreflexivity excluded {role_excluded}, consistency {:?}, \
+                     HermiT inconsistent {inconsistent}, tier {:?}, {} excluded",
+                    out.consistency,
+                    out.stats.tier,
+                    k.excluded().len(),
+                ));
+            }
+            checked += 1;
+        }
+    }
+    eprintln!(
+        "HermiT irreflexivity comparisons {checked}, new differences {}, \
+         baseline omissions {known_omissions}",
+        failures.len()
+    );
+    assert_eq!(checked, 20);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// The coverage of a run that leaves axioms out (roadmap item 1271): on every case, for
 /// the default run and for a run by the OWL 2 EL rules alone, each class outside
 /// `incomplete` has HermiT's superclasses, and HermiT's equivalent classes when it is

@@ -50,6 +50,8 @@ pub struct DlAx {
     pub atmost: Vec<(Ex, u32, Role, Ex)>,
     /// the pairs of disjoint roles
     pub rdis: Vec<(Role, Role)>,
+    /// Simple irreflexive roles whose loops the rooted rules check.
+    pub irreflexive: Vec<Role>,
     /// whether the run takes a number restriction, so that successors can be equal
     pub counting: bool,
     /// in a run with individuals, nominals or the universal property, the fresh class
@@ -97,6 +99,7 @@ impl DlAx {
             + self.clauses.capacity() * std::mem::size_of::<(Vec<Ex>, Vec<Ex>)>()
             + self.atmost.capacity() * 16
             + self.rdis.capacity() * 8
+            + self.irreflexive.capacity() * size_of::<Role>()
             + self.ne.capacity() * std::mem::size_of::<(Ex, Vec<Ex>)>()
             + self.lazy.capacity() * std::mem::size_of::<LazyAx>()
             + self.low.capacity() * 4
@@ -140,6 +143,7 @@ impl DlAx {
             + super::saturate::table_bytes(self.hyp.len(), 8)
             + self.atmost.len() * 16
             + self.rdis.len() * 8
+            + self.irreflexive.len() * size_of::<Role>()
             + self.ne.len() * std::mem::size_of::<(Ex, Vec<Ex>)>()
             + self.ne.iter().map(|(_, es)| es.len() * 4).sum::<usize>()
             + self.lazy.len() * std::mem::size_of::<LazyAx>()
@@ -1612,7 +1616,8 @@ impl Norm<'_, '_> {
         )
     }
 
-    fn role_axiom(&mut self, ax: &AxiomKind) -> Result<(), Why> {
+    /// Normalize a role axiom, returning the role itself for an irreflexivity declaration.
+    fn role_axiom(&mut self, ax: &AxiomKind) -> Result<Option<Role>, Why> {
         use AxiomKind as K;
         match ax {
             K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(p), s) => {
@@ -1697,8 +1702,10 @@ impl Norm<'_, '_> {
                 let (r, i) = (self.role(p)?, self.role(&p.inverse())?);
                 self.out.rdis.push((r, i));
             }
-            K::IrreflexiveObjectProperty(_) if self.rooted => {
-                return Err("irreflexive properties with individuals");
+            K::IrreflexiveObjectProperty(p) if self.rooted => {
+                // A role and its inverse have the same loops. This declaration
+                // introduces no inverse edge that could require the Nom rule.
+                return role_in(self.it, &mut false, p).map(Some);
             }
             K::IrreflexiveObjectProperty(p) => {
                 let r = role_in(self.it, &mut false, p)?;
@@ -1706,7 +1713,7 @@ impl Norm<'_, '_> {
             }
             _ => return Err("not a role axiom"),
         }
-        Ok(())
+        Ok(None)
     }
 
     fn axiom(&mut self, ax: &AxiomKind) -> Result<(), Why> {
@@ -1922,6 +1929,7 @@ fn normalize_within(
     }
     let mut all = Out::default();
     let mut all_chain_inner_bytes = 0usize;
+    let mut irreflexive = Vec::new();
     let mut budget = super::horn::PairBudget::new(limit, ax);
     for (i, k) in axioms.iter().enumerate() {
         if !Norm::is_role_axiom(k) {
@@ -1944,14 +1952,30 @@ fn normalize_within(
             stop,
             halt: None,
         };
-        let ok = n.role_axiom(k).is_ok();
+        let result = n.role_axiom(k);
         let halted = n.halt;
         n.it.end_scope();
+        let out = n.out;
         if let Some(h) = halted {
             return Err(h);
         }
-        if ok {
-            let out = n.out;
+        if let Ok(irreflexive_role) = result {
+            if let Some(r) = irreflexive_role {
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                let needed = if irreflexive.len() == irreflexive.capacity() {
+                    let capacity = irreflexive.capacity().saturating_mul(2).max(4);
+                    capacity.saturating_mul(size_of::<Role>())
+                } else {
+                    0
+                };
+                budget.check(it, needed)?;
+                if needed != 0 {
+                    irreflexive.reserve_exact(needed / size_of::<Role>() - irreflexive.len());
+                }
+                irreflexive.push(r);
+            }
             if budget.is_bounded() {
                 if !out.rdis.is_empty() && (!all.rdis.is_empty() || all.rdis.capacity() > 0) {
                     let old_cap = all.rdis.capacity();
@@ -1982,7 +2006,8 @@ fn normalize_within(
                     + all.subs.capacity() * 8
                     + all.rdis.capacity() * 8
                     + all.irreflexive.capacity() * 4
-                    + all.reflexive.capacity() * 4;
+                    + all.reflexive.capacity() * 4
+                    + irreflexive.capacity() * size_of::<Role>();
                 budget.set_accum(retained);
             }
             taken[i] = true;
@@ -2037,35 +2062,9 @@ fn normalize_within(
         return Ok(None);
     }
     if rooted && diagonals {
-        // Rooted irreflexivity is handled only once the active ontology supplies
-        // diagonal rules. In other rooted runs its role is left unnormalized.
-        if budget.is_bounded() {
-            budget.set_accum(all.bytes_poll(&mut |work| {
-                if work != 0 && stop() {
-                    Err(Halt::Stopped)
-                } else {
-                    Ok(())
-                }
-            })?);
-        }
-        for (i, k) in axioms.iter().enumerate() {
-            if i.is_multiple_of(256) && stop() {
-                return Err(Halt::Stopped);
-            }
-            let AxiomKind::IrreflexiveObjectProperty(p) = k else {
-                continue;
-            };
-            if let Ok(r) = role_in(it, &mut false, p) {
-                let cap = all.irreflexive.capacity();
-                budget.check(
-                    it,
-                    super::dl_clause::vec_grow_bound(&all.irreflexive).unwrap_or(usize::MAX),
-                )?;
-                all.irreflexive.push(r);
-                budget.add_accum((all.irreflexive.capacity() - cap) * 4);
-                taken[i] = true;
-            }
-        }
+        // With diagonal rules, the rooted run checks irreflexivity through them.
+        // Other rooted runs check it through `DlAx::irreflexive`.
+        all.irreflexive = std::mem::take(&mut irreflexive);
     }
     // the role box: the inclusions closed under inverses, with the chains
     let inv = super::horn::inverses(it);
@@ -2098,6 +2097,18 @@ fn normalize_within(
     if non_simple && !diagonals {
         return Ok(None);
     }
+    // Without diagonal rules, a rooted run checks irreflexive loops through its
+    // equality rules and loop simplification, which need simple roles.
+    if !diagonals {
+        for &r in &irreflexive {
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+            if !rb.simple(r) {
+                return Ok(None);
+            }
+        }
+    }
     // Counted clauses cannot yet use the current node as a neighbour. In an
     // unrooted run a loop on a simple counted role needs a self restriction or
     // reflexive subrole of that role. A rooted equality can also make a loop.
@@ -2123,6 +2134,7 @@ fn normalize_within(
         || self_roles.iter().any(|&r| !rb.simple(r))
     {
         drop(all);
+        drop(irreflexive);
         drop(rb);
         drop(taken);
         drop(self_roles);
@@ -2221,6 +2233,14 @@ fn normalize_within(
         clauses: all.clauses,
         atmost: all.atmost,
         rdis: all.rdis,
+        // Without nominals, self restrictions or reflexive properties, tree
+        // unravelling prevents loops on the simple roles. A rooted run with
+        // diagonal rules checks irreflexivity through those rules instead.
+        irreflexive: if rooted && !diagonals {
+            irreflexive
+        } else {
+            Vec::new()
+        },
         counting,
         ne: all.ne,
         lazy: all.lazy,
@@ -3750,14 +3770,28 @@ mod tests {
     }
 
     #[test]
-    fn an_irreflexive_property_is_left_out_with_individuals() {
-        let (t, _, _, _) = run_rooted(&[
+    fn an_irreflexive_property_is_taken_with_individuals() {
+        let (t, d, _, _) = run_rooted(&[
             union(),
             AxiomKind::ClassAssertion(c("D"), ind("a")),
             AxiomKind::IrreflexiveObjectProperty(role("r")),
         ])
         .unwrap();
-        assert!(t[0] && !t[2], "{t:?}");
+        assert!(t[0] && t[2], "{t:?}");
+        assert_eq!(d.irreflexive.len(), 1);
+    }
+
+    #[test]
+    fn an_irreflexive_property_must_be_simple_in_the_rooted_run() {
+        assert!(
+            run_rooted(&[
+                union(),
+                AxiomKind::ClassAssertion(c("D"), ind("a")),
+                AxiomKind::TransitiveObjectProperty(role("r")),
+                AxiomKind::IrreflexiveObjectProperty(role("r")),
+            ])
+            .is_none()
+        );
     }
 
     #[test]

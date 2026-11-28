@@ -364,33 +364,21 @@ fn minimum_fillers_are_not_coloured_across_individuals() {
     assert!(!out.taxonomy.is_unsatisfiable(&c("M")));
 }
 
-/// An irreflexive property beside a nominal is left out and reported, and the rooted run
-/// takes the rest. The Horn rules take the property too, but an irreflexive property does
-/// not give the axioms to them (roadmap item 1323).
 #[test]
-fn an_irreflexive_property_beside_a_nominal_is_left_out() {
-    // r(a, a) closes a loop that the rules check only on simple properties without loops
-    let ax = axioms(
+fn an_irreflexive_property_beside_a_nominal_keeps_other_entailments() {
+    let out = rooted(
         "IrreflexiveObjectProperty(:r)
          SubClassOf(:A ObjectSomeValuesFrom(:r ObjectOneOf(:o)))
          SubClassOf(ObjectOneOf(:o) :B)
-         SubClassOf(ObjectSomeValuesFrom(:r :B) :C)",
+         SubClassOf(ObjectSomeValuesFrom(:r :B) :C)
+         SubClassOf(:Impossible :A)
+         SubClassOf(:Impossible ObjectOneOf(:o))",
+        false,
+        &[("A", "C"), ("Impossible", "Nothing")],
     );
-    let mut k = Classifier::of(&ax);
-    let out = k
-        .classify(&Limits {
-            rooted: true,
-            ..Limits::default()
-        })
-        .unwrap();
-    let left: Vec<_> = k.excluded().into_iter().map(|e| e.axiom).collect();
-    assert!(
-        matches!(left[..], [AxiomKind::IrreflexiveObjectProperty(_)]),
-        "only the irreflexive axiom is left out: {left:#?}"
-    );
-    assert_eq!(out.stats.tier, Tier::Disjunctive);
-    assert!(out.stats.clauses > 0, "the rooted run takes the rest");
+    assert_eq!(out.consistency, Consistency::Consistent);
     assert!(out.taxonomy.is_subclass(&c("A"), &c("C")));
+    assert!(out.taxonomy.is_unsatisfiable(&c("Impossible")));
 }
 
 /// A rooted run without counting has a bound on its derived conclusions, `Limits::dl_work`.
@@ -5785,6 +5773,10 @@ fn split_lifecycle_strict_error_invalidation_incremental_reuse_and_inclusive_bou
         ..Limits::default()
     };
 
+    let unsupported = Axiom::new(AxiomKind::ReflexiveObjectProperty(
+        ObjectPropertyExpression::InverseOf(ObjectProperty::new("http://example.org/d#unused")),
+    ));
+
     // 1. Strict `Error::Incomplete` invalidation on BOTH `Classifier::classify` AND
     //    `Saturation::classify`: after a successful forked classify (`describe` works!),
     //    a strict call that returns `Err(Error::Incomplete(_))` MUST leave `describe == None`!
@@ -5794,13 +5786,9 @@ fn split_lifecycle_strict_error_invalidation_incremental_reuse_and_inclusive_bou
         assert!(ok.complete && ok.stats.dl_rooted_splits >= 1);
         assert!(k.describe(&c0).is_some());
 
-        // Add an unsupported axiom (`IrreflexiveObjectProperty` beside nominal) and call
-        // with `strict: true` -> returns `Err(Error::Incomplete(_))` and invalidates prior
-        // `SplitAnswer` immediately!
-        let irref = Axiom::new(AxiomKind::IrreflexiveObjectProperty(
-            ObjectProperty::new("http://example.org/d#r0").into(),
-        ));
-        k.add([&irref]);
+        // The excluded inverse reflexivity axiom makes strict classification fail
+        // and invalidates the previous split answer.
+        k.add([&unsupported]);
         let err = k
             .classify(&Limits {
                 strict: true,
@@ -5813,7 +5801,7 @@ fn split_lifecycle_strict_error_invalidation_incremental_reuse_and_inclusive_bou
             "Classifier::describe must return None immediately after Err(Error::Incomplete)"
         );
         // Remove the unsupported axiom -> subsequent classify recovers cleanly.
-        k.remove([&irref]);
+        k.remove([&unsupported]);
         let recovered = k.classify(&lim_split).unwrap();
         assert!(recovered.complete);
         assert!(k.describe(&c0).is_some());
@@ -5825,11 +5813,8 @@ fn split_lifecycle_strict_error_invalidation_incremental_reuse_and_inclusive_bou
         assert!(ok.complete && ok.stats.dl_rooted_splits >= 1);
         assert!(sat.describe(&c0).is_some());
 
-        let irref = AxiomKind::IrreflexiveObjectProperty(
-            ObjectProperty::new("http://example.org/d#r0").into(),
-        );
         let mut refs2 = refs.clone();
-        refs2.push(&irref);
+        refs2.push(&unsupported.kind);
         let err = sat
             .classify(
                 &refs2,
