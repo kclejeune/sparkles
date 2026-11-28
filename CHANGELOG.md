@@ -73,6 +73,13 @@ ore_ont_541 and ore_ont_14817 cost 3.4 to 3.5 times their runs without counting 
 counting requested, in approximate measurements on a Boat worker. Roadmap items 1395 and 1396 follow them.
 ### Lemmas of the rooted selection and ground-body cut
 
+Item 1220 records single-edge Pred transport, Join with exact producers in any holder,
+and ordinary-edge simulations of the query core's forward Eq rewrite and of Factor.
+Rule tests witness these steps, the blocked second Pred hop for a conditional head over
+a constant's successor, loss of maximality after Join, and the two repaired partner
+lookups with the repair on and off. The proof still needs producer availability or
+replacement reducts across successors and the remaining query Eq and Factor cases.
+
 Item 1220's proof work closes the fourth and fifth obligations of item 1250's ground-body
 cut and the finite part of the sixth, and an independent audit checked each argument against
 the code. No body of a context other than the root holds a literal over a successor term of

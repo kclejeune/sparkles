@@ -9715,27 +9715,27 @@ pub(super) mod tests {
     }
 
     /// A small signature: classes, individuals and roles by name.
-    struct Sig {
+    pub(in crate::classify) struct Sig {
         it: Interner,
         ax: Axioms,
         dl: DlAx,
     }
 
     impl Sig {
-        fn new() -> Sig {
+        pub(in crate::classify) fn new() -> Sig {
             Sig {
                 it: Interner::new(),
                 ax: Axioms::default(),
                 dl: DlAx::default(),
             }
         }
-        fn class(&mut self, n: &str) -> Ex {
+        pub(in crate::classify) fn class(&mut self, n: &str) -> Ex {
             self.it.class(&Class::new(format!("urn:t:{n}")))
         }
-        fn ind(&mut self, n: &str) -> Ex {
+        pub(in crate::classify) fn ind(&mut self, n: &str) -> Ex {
             self.it.nominal(&NamedIndividual::new(format!("urn:t:{n}")))
         }
-        fn role(&mut self, n: &str) -> Role {
+        pub(in crate::classify) fn role(&mut self, n: &str) -> Role {
             self.it
                 .role(RoleName::Object(ObjectProperty::new(format!("urn:t:{n}"))))
         }
@@ -9744,11 +9744,14 @@ pub(super) mod tests {
         }
         /// An existential restriction with its hypothetical successor, as normalization
         /// gives every existential restriction of a run.
-        fn some_h(&mut self, r: Role, c: Ex) -> Ex {
+        pub(in crate::classify) fn some_h(&mut self, r: Role, c: Ex) -> Ex {
             let e = self.some(r, c);
             let h = self.it.fresh_class();
             self.dl.hyp.insert(e, h);
             e
+        }
+        pub(in crate::classify) fn clause(&mut self, body: Vec<Ex>, head: Vec<Ex>) {
+            self.dl.clauses.push((body, head));
         }
         fn all(&mut self, r: Role, c: Ex) -> Ex {
             self.it.node(Node::Forall(r, c))
@@ -9959,7 +9962,7 @@ pub(super) mod tests {
         Done { ix, ctx, root, run }
     }
 
-    fn c(u: Ex, ix: &Index) -> RTerm {
+    pub(in crate::classify) fn c(u: Ex, ix: &Index) -> RTerm {
         match ix.head(u).node {
             Node::Nominal(k) => RTerm::C(k),
             _ => panic!("not a nominal"),
@@ -12584,10 +12587,10 @@ pub(super) mod tests {
     }
 
     /// A sink that keeps what the rules send.
-    struct Probe<'a> {
-        run: &'a DlRun,
-        sent: Vec<(Ex, Concl)>,
-        mine: Vec<Concl>,
+    pub(in crate::classify) struct Probe<'a> {
+        pub(in crate::classify) run: &'a DlRun,
+        pub(in crate::classify) sent: Vec<(Ex, Concl)>,
+        pub(in crate::classify) mine: Vec<Concl>,
     }
 
     impl Sink for Probe<'_> {
@@ -12962,7 +12965,7 @@ pub(super) mod tests {
     }
 
     /// The index and a probe over a signature whose root is made here.
-    fn probe_ix(mut s: Sig) -> (Index, Ex) {
+    pub(in crate::classify) fn probe_ix(mut s: Sig) -> (Index, Ex) {
         let root = s.it.fresh_class();
         s.dl.root = Some(root);
         s.ax.dl = Some(Box::new(std::mem::take(&mut s.dl)));
