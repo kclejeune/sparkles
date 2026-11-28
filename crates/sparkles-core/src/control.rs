@@ -699,6 +699,7 @@ pub fn check_restored(root: &Path, feature: bool, dataset: uuid::Uuid, commit: u
         return refuse(format!("{CHECKPOINT_FILE} needs the feature control/1"));
     }
     let state = decode_checkpoint(&bin)?;
+    crate::jobs::check_control_reader(root, &state)?;
     match state.origin()? {
         Some(o)
             if o.kind == "capture"

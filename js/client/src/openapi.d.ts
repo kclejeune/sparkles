@@ -9653,6 +9653,7 @@ export interface components {
             id: string;
             nextEligibleMs: number;
             payloadDigest: string;
+            possibleDuplicate: boolean;
             /**
              * Format: uuid
              * @description The publishing run.
@@ -9715,7 +9716,7 @@ export interface components {
                 eventType: string;
                 payload: unknown;
                 schemaVersion: number;
-                stream?: string;
+                stream?: string | null;
             }[];
             expectedVersion?: number;
             /** @constant */
@@ -12698,6 +12699,7 @@ export interface components {
             revision: string;
             skipped: number;
             skippedIsLowerBound: boolean;
+            updatedBy: string | null;
         };
         RecurringJobDecision: {
             /** @constant */

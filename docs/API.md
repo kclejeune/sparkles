@@ -14456,25 +14456,34 @@ named graphs are the delivery footprint. Include only data within that footprint
 The publishing worker needs current query and update grants for the footprint. Before
 every send the server rechecks the publishing worker and submitting principal's
 grants, the definition and destination, and the recipient's query grants for the
-footprint. Configured local users and static tokens can be resolved outside a request.
-When authentication is off, use `urn:x-sparkles:principal:local`.
+footprint. Outbox publication requires a run submitted under profile 2 with a durable
+submitter and a durable publishing worker. Configured local users, static tokens and
+the anonymous policy principal can be resolved outside a request. Minted tokens,
+token-backed sessions, OIDC and proxy credentials can publish quads without deliveries.
+When authentication is off, the durable principal is `urn:x-sparkles:principal:local`.
 
 The signed event UUID is the receiver's deduplication key. Retries have a 24-hour
 horizon and at most eight attempts per retry cycle with jitter and a bounded
-`Retry-After`. A permanent failure ends in `dead-letter`. Changing authorization
-pauses the entry. Earlier unresolved entries block the same destination and stream.
-Failure to admit new entries returns `429 jobs-overloaded` and leaves the lease
-and publication available to retry. The outbox uses the C21 webhook transport
-and outbound policy.
+`Retry-After`. A permanent failure ends in `dead-letter`. Loss of authorization,
+a changed destination or an unreadable webhook secret pauses the entry. Shutdown
+or a policy reload that stops a send before transmission releases the claim
+without spending the retry budget. Earlier unresolved entries block the same
+destination and stream. Failure to admit new entries returns `429 jobs-overloaded`
+and leaves the lease and publication available to retry. A delivered or discarded
+event retains its header and digest while releasing its payload. Retained headers
+and unresolved payloads count toward `maxControlBytes`. The outbox uses the C21
+webhook transport and outbound policy.
 
 | Method and path | Effect |
 |---|---|
-| `GET /$/jobs/{ds}/deliveries` | Lists redacted entries in UUID order. Pass `after` with the previous page's last UUID and `limit` up to 256. |
+| `GET /$/jobs/{ds}/deliveries` | Lists redacted entries in UUID order. The page starts after `after`, the previous page's last UUID. The server clamps `limit` to 1–256 and defaults it to 100. |
 | `POST /$/jobs/{ds}/deliveries/{id}` | Accepts `{"discard": false}` to resume a paused or dead-lettered event under the same UUID. Set `discard` to `true` to release any blocked stream without sending the event. |
 
 Both routes require dataset admin. A restore pauses pending, retrying and leased
 deliveries until an administrator decides whether to resume or discard them. A send
 that reached the receiver before the prior process recorded its result may be repeated.
+The `possibleDuplicate` field flags an event with more than one claim as a precaution
+for receivers that could have acted on a prior attempt.
 
 #### Recurring jobs
 
@@ -14488,13 +14497,14 @@ rechecks the effective principal on each occurrence.
 
 `catchUp` retains the latest missed slots, from 1 to 32. It defaults to 1.
 `overlap` defaults to `skip`, which skips new slots while a run of the schedule
-is still active. Use `allow` to admit up to 32 concurrent active runs of the schedule.
-The cursor counts skipped slots. For large cron backlogs, `skippedIsLowerBound`
+is still active. When multiple retained slots are due together, the first admitted
+run causes the rest to be skipped. The `allow` policy admits up to 32 concurrent active
+runs of the schedule. The cursor counts skipped slots. For large cron backlogs, `skippedIsLowerBound`
 indicates that the count exceeds the bounded scan.
 
 | Method and path | Effect |
 |---|---|
-| `GET /$/jobs/{ds}/recurring` | Lists definitions and their next slot, skipped count and pause status. |
+| `GET /$/jobs/{ds}/recurring` | Lists definitions and their next slot, skipped count, pause status and last administrator in `updatedBy`. |
 | `PUT /$/jobs/{ds}/recurring/{name}` | Creates or updates the definition. Changes take effect at the next future slot. |
 | `POST /$/jobs/{ds}/recurring/{name}` | Accepts `{"paused": true}` to pause or `{"paused": false}` to resume at its next future slot. |
 | `DELETE /$/jobs/{ds}/recurring/{name}` | Deletes the schedule. Previously admitted runs keep their lifecycle. |

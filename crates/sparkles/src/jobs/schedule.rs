@@ -2,7 +2,7 @@
 //! Moving the cursor and admitting a run use the same transaction.
 
 use super::ledger::{self, Ledger, now_ms};
-use super::ops::{Begun, Staging};
+use super::ops::{Begun, Staging, jobs_disabled};
 use super::{Caller, Jobs, Submission, managed};
 use crate::managed::ManagedErrorKind;
 use crate::{Error, Result};
@@ -77,6 +77,9 @@ pub struct RecurringJob {
     /// True when the missed cron slots exceed the counting bound. `skipped` is
     /// then a lower bound.
     pub skipped_is_lower_bound: bool,
+    /// The administrator who last changed this schedule, if recorded.
+    #[serde(default)]
+    pub updated_by: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -242,6 +245,7 @@ impl Jobs {
         if !valid_name(name)
             || !(1..=MAX_ACTIVE).contains(&definition.catch_up)
             || definition.principal.as_str().len() > 512
+            || caller.principal.as_str().len() > 512
         {
             return Err(Error::invalid(
                 "invalid recurring name, principal or catch-up bound",
@@ -308,6 +312,7 @@ impl Jobs {
                 next_ms,
                 skipped: 0,
                 skipped_is_lower_bound: false,
+                updated_by: None,
             },
             active: Vec::new(),
             seq: stamp.seq,
@@ -316,6 +321,7 @@ impl Jobs {
         r.job.paused |= r.held_by_restore(ledger.recovery()?.as_ref());
         r.job.revision = Uuid::new_v4();
         r.job.definition = definition.clone();
+        r.job.updated_by = Some(caller.principal.as_str().to_owned());
         r.job.next_ms = next_ms;
         self.main()?
             .store()
@@ -348,12 +354,18 @@ impl Jobs {
         if r.job.paused == paused && !held {
             return Ok(r.job);
         }
+        if caller.principal.as_str().len() > 512 {
+            return Err(Error::invalid(
+                "a recurring job actor IRI exceeds 512 bytes",
+            ));
+        }
         if !paused {
             // Resume from the next future slot, including after explicit restore approval.
             r.job.next_ms =
                 Plan::parse(&r.job.definition.schedule)?.next(now_ms().max(r.last_slot_ms))?;
         }
         r.job.paused = paused;
+        r.job.updated_by = Some(caller.principal.as_str().to_owned());
         r.seq = t.control_stamp()?.seq;
         t.control_put(&key, ledger::encode(&r))?;
         t.commit()?;
@@ -412,12 +424,23 @@ impl Jobs {
         if snapshot.prefix(PREFIX).next().is_none() {
             return Ok(Vec::new());
         }
-        self.ensure_epoch()?;
+        if !self.ensure_background_epoch()? {
+            return Ok(Vec::new());
+        }
         let snapshot = self.published()?;
         let recovery = Ledger::new(&snapshot).recovery()?;
         let mut submitted = Vec::new();
-        for item in records(&snapshot) {
-            let item = item?;
+        for (key, value) in snapshot.prefix(PREFIX) {
+            if !current() {
+                break;
+            }
+            let item = match read(key, value) {
+                Ok(item) => item,
+                Err(error) => {
+                    tracing::warn!(schedule = %String::from_utf8_lossy(key), %error, "recurring job record could not be read");
+                    continue;
+                }
+            };
             if item.job.paused || item.held_by_restore(recovery.as_ref()) || item.job.next_ms > now
             {
                 continue;
@@ -425,10 +448,15 @@ impl Jobs {
             let caller = resolve(&item.job.definition.principal)
                 .filter(|c| c.principal == item.job.definition.principal);
             for _ in 0..item.job.definition.catch_up {
-                let Some(id) = self.schedule_one(&item.job, now, caller.as_ref(), &current)? else {
-                    break;
-                };
-                submitted.push(id);
+                match self.schedule_one(&item.job, now, caller.as_ref(), &current) {
+                    Ok(Some(id)) => submitted.push(id),
+                    Ok(None) => break,
+                    Err(error) if jobs_disabled(&error) => return Ok(submitted),
+                    Err(error) => {
+                        tracing::warn!(schedule = %item.job.name, %error, "recurring job admission failed");
+                        break;
+                    }
+                }
             }
         }
         Ok(submitted)
@@ -560,5 +588,47 @@ impl Jobs {
             .failpoint("jobs-before-scheduled-commit");
         t.commit()?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cron(expression: &str) -> Result<Plan> {
+        Plan::parse(&Schedule::Cron {
+            expression: expression.into(),
+        })
+    }
+
+    fn millis(time: &str) -> i64 {
+        DateTime::parse_from_rfc3339(time)
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn utc_cron_finds_leap_day_and_refuses_year_fields() {
+        let leap = cron("0 0 29 2 *").unwrap();
+        let feb_2024 = millis("2024-02-29T00:00:00Z");
+        let feb_2028 = millis("2028-02-29T00:00:00Z");
+        assert_eq!(leap.next(feb_2024).unwrap(), feb_2028);
+        assert_eq!(
+            leap.due(feb_2024, feb_2028, 2).unwrap(),
+            (feb_2024, 0, false)
+        );
+        assert!(cron("0 0 29 2 * 2028").is_err());
+        assert!(cron("0 0 0 29 2 * 2028").is_err());
+    }
+
+    #[test]
+    fn cron_count_reports_a_lower_bound() {
+        let plan = cron("* * * * * *").unwrap();
+        let first = millis("2024-01-01T00:00:00Z");
+        let now = first + MAX_CRON_COUNT as i64 * 1_000;
+        assert_eq!(
+            plan.due(first, now, 2).unwrap(),
+            (now - 1_000, (MAX_CRON_COUNT - 2) as u64, true)
+        );
     }
 }

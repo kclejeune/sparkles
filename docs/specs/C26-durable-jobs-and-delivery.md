@@ -325,7 +325,8 @@ put the delivery in `paused` or replace it with a newly authorized redacted even
 a new event UUID. A signature authenticates the transmitted event, not its factual truth.
 
 The network send occurs without the dataset writer. After an accepted response, a
-separate transaction marks it delivered. A crash after the receiver accepts but before
+separate transaction marks it delivered and removes the payload record. Discarding
+an event also removes its payload. The header and digest stay available for inspection. A crash after the receiver accepts but before
 that transaction can cause a duplicate send. Consumers receive the stable event UUID
 as their deduplication key. Ordered delivery requires an explicit stream key and sequence,
 allows only one active delivery per stream and blocks later events on an unresolved
@@ -357,7 +358,7 @@ discard durable state without a recorded transition.
 | `POST /$/jobs/{ds}/{id}/fail` | Record a typed failure under the current lease. |
 | `POST /$/jobs/{ds}/{id}/cancel` | Durably fence the run and request cancellation. |
 | `POST /$/jobs/{ds}/{id}/retry` | Create an explicitly authorized new run from a terminal one. |
-| `GET /$/jobs/{ds}/deliveries` | Inspect deliveries with payloads redacted. |
+| `GET /$/jobs/{ds}/deliveries` | Let dataset administrators inspect deliveries with payloads redacted. |
 | `POST /$/jobs/{ds}/deliveries/{id}` | Resume or discard a paused or dead-lettered delivery. |
 | `GET /$/jobs/{ds}/recurring` | Inspect recurring jobs and their cursors. |
 | `PUT /$/jobs/{ds}/recurring/{name}` | Create or update a recurring invocation. |
@@ -374,8 +375,9 @@ invisible runs share the same not-found response.
 `Dataset::jobs()` exposes a library handle following P06. Trusted callers supply
 the same authorization context and typed transition checks the server uses. The
 transactional publication method is owned by this handle and wraps one `WriteTxn`.
-It does not accept an arbitrary callback that can perform network effects under the
-writer. Bindings use the same typed requests and receipts, and parity tests cover them.
+The publication authority check resolves in-process grants and can hold a revocation
+guard through commit. The writer admits only the typed effects in the publication
+request. Bindings use the same typed requests and receipts, and parity tests cover them.
 
 Dataset settings contain registered definitions, concurrency and retention bounds,
 allowed worker kinds and destination references through C19. Definitions have immutable
@@ -691,10 +693,11 @@ dispatched as usual, and the paused ones wait. This holds whether the restore ke
 dataset's UUID or minted a new one, including a retry of an older same-UUID backup. Old
 lease tokens fail the epoch check of the new process. An operator must map principals and
 secret references, confirm source continuity and choose whether previously uncertain
-external effects may be retried before resuming selected paused work through the recovery
-route of §6. That route refuses while the record is `pausing`, and it checks under the
-writer that each run or delivery it resumes is paused and belongs to the restored set. A
-paused run can be cancelled meanwhile.
+external effects may be retried. The recovery route in §6 resumes selected paused runs.
+It refuses while the record is `pausing` and checks under the writer that each resumed
+run is paused and belongs to the restored set. A paused run can be cancelled meanwhile.
+Restored deliveries and schedules stay held until an administrator releases them through
+their respective decision routes.
 
 Membership in the restored set is decided from the record itself. The recovery record
 keeps the checkpoint's sequence number, and every run records the sequence number of the
@@ -944,9 +947,9 @@ which the control state is published after the snapshot.
 
 Several parts of the design wait for later items. The dispatcher scans the committed ledger
 by state within the bound of 4096 runs per state instead of keeping a ready-time index,
-inspection has no cursor, quotas are per dataset, a server shutdown does not fence claims,
-and the authority fence between a publication's preparation and its commit is the next
-request's recheck, all under item 902. A submission is refused when the submitter's own
+inspection has no cursor, quotas are per dataset and a server shutdown does not fence
+run claims. Item 902 covers these limitations. The HTTP publication authority fence orders revocation and policy
+reload against the commit. A submission is refused when the submitter's own
 view cannot write a definition graph, but the submitter's effective grants are not
 recorded and intersected with the worker's at claim and publication, which item 903 adds.
 Terminal records are retained without a bound in time, which item 934 covers, and the
@@ -969,7 +972,11 @@ Phase 1 encoding when absent. The outbox admits up to 16 events per publication 
 run's lease and its publication eligible for retry. A stream orders events by control
 sequence and ordinal, and a dead letter holds that stream until an administrator retries
 or discards it. Control-only frames record the lease, retries and acknowledgement.
-The transport sends outside the writer through the C21 signed webhook implementation.
+Delivered and discarded events keep their header and digest and release their payload.
+The dispatcher runs bounded batches per dataset outside the scheduler. It sends through
+the C21 signed webhook transport under the current grants of the recorded principals.
+A pre-send interruption releases the claim without consuming the retry budget. An
+authorization refusal under the current policy pauses the event.
 
 A delivery copied from a capture remains fenced by its control sequence and the current
 recovery ID until explicit release. This also applies to a subsequent restore of that
@@ -980,8 +987,9 @@ The registered execution definitions stay in `jobs.json`. A recurring invocation
 cursor share a version 1 control record. A future slot, run and operation index are
 written in one frame, so a replay or restart cannot enqueue the slot again. UTC cron
 and interval schedules support coalescing, bounded catch-up and skip or allow overlap.
-The scheduler checks the effective principal at dispatch, starts edits at future
-slots and holds restored schedules until an administrator resumes them.
+The scheduler checks the effective principal at dispatch, starts edits at future slots
+and holds restored schedules until an administrator resumes them. The record identifies
+the administrator who last changed the schedule.
 
 Profile 2 adds destination references to the existing settings format. Profile 1 remains
 readable with its original definition digests. Reader 12 gates profile 2 settings and
@@ -989,6 +997,7 @@ new records and is declared by captures that contain them. Reader 12 stores the
 configuration history requirement separately in `dataset.json`, so raising the
 reader preserves the proofs an activated or imported dataset requires. A clone with profile 2
 keeps the destination settings and starts with an empty outbox and schedule ledger.
+Item 339 covers Phase 2. Items 899, 900 and 901 track Phase 3.
 
 ### Roadmap follow-ups
 

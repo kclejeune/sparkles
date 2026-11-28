@@ -2466,29 +2466,28 @@ and the request shapes are in [API.md](API.md#service-options-loop-bulk-and-cach
 
 ## Running durable jobs
 
-Use a registered `quads` definition to collect data with an external worker. A dataset
-administrator enables jobs through `PUT /$/jobs/{ds}/settings`. A worker claims a run
-and publishes its changes and checkpoint under the lease. Keep the publication UUID
-until the server returns the receipt so an interrupted request can be replayed.
+An external worker runs a registered `quads` definition. A dataset administrator
+enables jobs through `PUT /$/jobs/{ds}/settings`. The worker claims a run and publishes
+its changes and checkpoint under the lease. A worker retries an interrupted
+publication with the same UUID. A committed publication returns its original receipt.
 [Durable jobs API](API.md#durable-jobs)
 
-To deliver an application event, register a signed webhook channel in
-[Notifications](#sending-notifications) and reference it in a profile 2 jobs destination.
-Grant the destination's recipient query access to the definition's graphs. Add the
-event to the worker's publication so the data and event commit together. Receivers
-deduplicate using the signed webhook ID. Review retry and dead-letter status at
-`GET /$/jobs/{ds}/deliveries` before resuming a failed event.
+A profile 2 jobs destination references a signed webhook channel from
+[Notifications](#sending-notifications). Its recipient needs query access to the
+definition's graphs. An event in the worker's publication commits with the data
+and reaches receivers with a stable signed webhook ID for deduplication.
+Dataset administrators inspect retry and dead-letter status at
+`GET /$/jobs/{ds}/deliveries`.
 
-To run a collector periodically, create a recurring job that names its registered
-definition and effective principal. Its interval or UTC cron cursor survives restart.
-The default policy coalesces missed intervals and skips a slot while an earlier
-occurrence is active. The recurring API reports the next slot and skipped count.
+A recurring job names a registered definition and effective principal. Its interval
+or UTC cron cursor survives restart. The default policy coalesces missed intervals
+and skips a slot while an earlier occurrence is active. The recurring API reports
+the next slot and skipped count.
 [Recurring jobs API](API.md#recurring-jobs)
 
-After restoring a backup, check the jobs, delivery configuration, secrets and caller
-grants before resuming work. Run recovery, delivery decisions and schedule resume
-each require dataset administration. A cloned dataset can accept new work under the
-copied registered definitions and starts with no scheduled occurrences or deliveries.
+A restored backup holds runs, deliveries and schedules for dataset administrators
+to review before resuming them. A clone accepts new work under the copied registered
+definitions and starts with no scheduled occurrences or deliveries.
 
 ## Sending notifications
 

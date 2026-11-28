@@ -166,6 +166,7 @@ pub(crate) fn recover_at_open(
     };
     let checkpoint_seq = checkpoint.seq;
     let state = control::recover(checkpoint, wal, &frames, head)?;
+    crate::jobs::check_control_reader(root, &state)?;
     let origin_consumed = origin.is_some() && state.get(control::ORIGIN_KEY).is_none();
     Ok(Some(Opened {
         state,

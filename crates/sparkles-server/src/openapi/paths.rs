@@ -4422,7 +4422,7 @@ fn assist(p: &mut Paths) {
             .doc("Needs dataset admin. Returns up to 256 entries in UUID order. Event payloads and lease credentials are excluded.")
             .see("durable-jobs")
             .query("after", s(), "The last event UUID from the previous page.")
-            .query("limit", int(), "The page size. Defaults to 100.")
+            .query("limit", json!({"type": "integer", "minimum": 1, "maximum": 256}), "The page size. Defaults to 100.")
             .json("200", "Delivery state and metadata.", "JobDeliveries")
             .errors(&[400, 403, 503]),
     );

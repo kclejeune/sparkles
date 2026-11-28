@@ -15171,6 +15171,9 @@
           "payloadDigest": {
             "type": "string"
           },
+          "possibleDuplicate": {
+            "type": "boolean"
+          },
           "run": {
             "description": "The publishing run.",
             "format": "uuid",
@@ -15211,6 +15214,7 @@
           "payloadDigest",
           "state",
           "attempts",
+          "possibleDuplicate",
           "nextEligibleMs",
           "createdMs",
           "stream",
@@ -15349,7 +15353,14 @@
                   "type": "integer"
                 },
                 "stream": {
-                  "type": "string"
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -24625,6 +24636,16 @@
           },
           "skippedIsLowerBound": {
             "type": "boolean"
+          },
+          "updatedBy": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -24634,7 +24655,8 @@
           "paused",
           "nextMs",
           "skipped",
-          "skippedIsLowerBound"
+          "skippedIsLowerBound",
+          "updatedBy"
         ],
         "type": "object"
       },
@@ -41188,6 +41210,8 @@
             "in": "query",
             "name": "limit",
             "schema": {
+              "maximum": 256,
+              "minimum": 1,
               "type": "integer"
             }
           }

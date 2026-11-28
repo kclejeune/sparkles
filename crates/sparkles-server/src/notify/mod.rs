@@ -661,6 +661,8 @@ enum Attempt {
     /// nothing to send: a delivery to the owner of watches that the owner's access,
     /// address or the settings no longer allow
     Dropped(String),
+    /// A durable send was cancelled before it could transmit any bytes.
+    NotSent,
 }
 
 /// The worker of channel `name`: it sends the deliveries of the channel's queue in
@@ -754,6 +756,7 @@ fn worker(shared: Arc<Shared>, weak: Weak<AppState>, name: String) {
                     "notification refused by the outbound policy: {e}");
                 g.record(&job, "refused", json!({ "error": e }), job.attempt);
             }
+            Attempt::NotSent => g.record(&job, "dropped", json!({}), job.attempt),
             Attempt::Dropped(e) => {
                 tracing::info!(target: "sparkles::notify", channel = job.channel.as_str(), event = job.event,
                     "notification not sent: {e}");
@@ -835,32 +838,49 @@ fn attempt(
     attempt_before(st, name, channel, env, delivery, None)
 }
 
+struct DurableSend {
+    lease: Instant,
+    abort: sparkles::outbound::AbortCheck,
+    body: Vec<u8>,
+}
+
 fn attempt_before(
     st: &AppState,
     name: &str,
     channel: &Channel,
     env: &Value,
     delivery: &Delivery,
-    fence: Option<(Instant, sparkles::outbound::AbortCheck)>,
+    durable: Option<DurableSend>,
 ) -> Attempt {
     let timeout = Duration::from_secs_f64(delivery.timeout_secs).min(st.outbound.timeout);
     let mut secrets: Vec<String> = Vec::new();
+    let durable_delivery = durable.is_some();
     let read = |s: &str, secrets: &mut Vec<String>| -> Result<String, Attempt> {
-        let v = read_secret(st, s).map_err(|e| Attempt::Failed(format!("channel {name}: {e}")))?;
+        let v = read_secret(st, s).map_err(|e| {
+            let message = format!("channel {name}: {e}");
+            if durable_delivery {
+                Attempt::Refused(message)
+            } else {
+                Attempt::Failed(message)
+            }
+        })?;
         secrets.push(v.clone());
         Ok(v)
     };
-    let (url, headers, body) = match channel {
+    let (url, headers, body, durable) = match channel {
         Channel::Webhook(w) => {
             let url = match (&w.url, &w.url_secret) {
                 (Some(u), _) => u.clone(),
                 (None, Some(s)) => match read(&s.secret, &mut secrets) {
                     Ok(u) => {
                         if let Err(e) = config::check_url(&u, false) {
-                            return Attempt::Failed(format!(
-                                "channel {name}: the URL in secret {:?}: {e}",
-                                s.secret
-                            ));
+                            let message =
+                                format!("channel {name}: the URL in secret {:?}: {e}", s.secret);
+                            return if durable_delivery {
+                                Attempt::Refused(message)
+                            } else {
+                                Attempt::Failed(message)
+                            };
                         }
                         u
                     }
@@ -868,7 +888,11 @@ fn attempt_before(
                 },
                 (None, None) => return Attempt::Failed(format!("channel {name} has no URL")),
             };
-            let body = serde_json::to_vec(env).unwrap_or_default();
+            let mut durable = durable;
+            let body = durable.as_mut().map_or_else(
+                || serde_json::to_vec(env).unwrap_or_default(),
+                |send| std::mem::take(&mut send.body),
+            );
             let mut headers = Vec::new();
             if let Some(s) = &w.signing_secret {
                 let key = match read(&s.secret, &mut secrets) {
@@ -884,7 +908,7 @@ fn attempt_before(
                 headers.push(("webhook-id".to_string(), id));
                 headers.push(("webhook-timestamp".to_string(), ts.to_string()));
             }
-            (url, headers, body)
+            (url, headers, body, durable)
         }
         Channel::Email(e) => {
             let password = match &e.password {
@@ -901,6 +925,7 @@ fn attempt_before(
                 Attempt::Failed(m) => Attempt::Failed(scrub(m, &refs)),
                 Attempt::Refused(m) => Attempt::Refused(scrub(m, &refs)),
                 Attempt::Dropped(m) => Attempt::Dropped(m),
+                Attempt::NotSent => Attempt::NotSent,
             };
         }
         Channel::Ntfy(n) => {
@@ -932,7 +957,12 @@ fn attempt_before(
                 }
             }
             let url = format!("{}/", n.server.trim_end_matches('/'));
-            (url, headers, serde_json::to_vec(&msg).unwrap_or_default())
+            (
+                url,
+                headers,
+                serde_json::to_vec(&msg).unwrap_or_default(),
+                None,
+            )
         }
     };
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -940,7 +970,7 @@ fn attempt_before(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let posted = if let Some((lease, abort)) = fence {
+    let posted = if let Some(DurableSend { lease, abort, .. }) = durable {
         use sparkles::outbound::PostAbort;
         let now = Instant::now();
         let deadline =
@@ -956,10 +986,7 @@ fn attempt_before(
             Ok(response) => Ok(response),
             Err(PostAbort::Failed(failure)) => Err(failure),
             Err(PostAbort::Cancelled | PostAbort::TimedOutBeforeSend) => {
-                return Attempt::Retry(
-                    "the durable delivery was interrupted before send".into(),
-                    None,
-                );
+                return Attempt::NotSent;
             }
         }
     } else {
@@ -1026,13 +1053,33 @@ pub(crate) fn durable_webhook(
         "severity": "info",
         "title": event.delivery.event_type,
         "summary": event.delivery.event_type,
-        "data": {
-            "schemaVersion": event.delivery.schema_version,
-            "payloadDigest": event.delivery.payload_digest,
-            "commit": event.delivery.commit,
-            "payload": event.payload,
-        },
     });
+    // Serialize the durable data directly so a float is never decoded and
+    // rounded between the stored digest and the signed envelope.
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Data<'a> {
+        schema_version: u32,
+        payload_digest: &'a str,
+        commit: u64,
+        payload: &'a serde_json::value::RawValue,
+    }
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        #[serde(flatten)]
+        common: &'a Value,
+        data: Data<'a>,
+    }
+    let body = serde_json::to_vec(&Envelope {
+        common: &env,
+        data: Data {
+            schema_version: event.delivery.schema_version,
+            payload_digest: &event.delivery.payload_digest,
+            commit: event.delivery.commit,
+            payload: &event.payload,
+        },
+    })
+    .expect("the durable envelope is JSON");
     let weak = Arc::downgrade(st);
     let abort: sparkles::outbound::AbortCheck = Arc::new(move || {
         weak.upgrade()
@@ -1047,9 +1094,14 @@ pub(crate) fn durable_webhook(
         channel,
         &env,
         &settings.delivery,
-        Some((event.expires_at, abort)),
+        Some(DurableSend {
+            lease: event.expires_at,
+            abort,
+            body,
+        }),
     ) {
         Attempt::Ok(_) => DeliveryOutcome::Delivered,
+        Attempt::NotSent => DeliveryOutcome::Release,
         Attempt::Retry(_, after) => DeliveryOutcome::Retry {
             after_ms: after
                 .filter(|s| s.is_finite() && *s >= 0.0)
@@ -1106,6 +1158,10 @@ pub fn test_send(st: &AppState, channel: &str) -> Result<Value, (&'static str, S
                 "latencyMs": ms,
             }))
         }
+        Attempt::NotSent => Err((
+            "delivery-failed",
+            "the notification was interrupted before send".into(),
+        )),
         Attempt::Refused(e) => {
             g.record(&job, "refused", json!({ "error": e }), 1);
             Err(("outbound-refused", e))

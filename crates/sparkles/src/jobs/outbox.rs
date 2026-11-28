@@ -2,14 +2,14 @@
 //! the publication's control frame. Dispatch performs no I/O under the writer.
 
 use super::ledger::{self, Attempt, Ledger, Run, now_ms};
-use super::ops::Begun;
+use super::ops::{Begun, jobs_disabled};
 use super::{Caller, Destination, Jobs, Settings, managed};
 use crate::managed::ManagedErrorKind;
 use crate::store::WriteTxn;
 use crate::{Error, Result};
 use oxrdf::NamedNode;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use sparkles_core::control::ControlState;
 use sparkles_core::jobs::{
     backoff_ms, canonical_json, digest_hex, new_token, operation_id, token_matches, valid_name,
@@ -85,6 +85,9 @@ pub struct Delivery {
     pub payload_digest: String,
     pub state: DeliveryState,
     pub attempts: u64,
+    /// More than one claim may have transmitted this event.
+    #[serde(default)]
+    pub possible_duplicate: bool,
     pub next_eligible_ms: i64,
     pub created_ms: i64,
     pub stream: Option<String>,
@@ -102,7 +105,7 @@ pub struct DeliveryClaim {
 #[derive(Debug)]
 pub struct DeliveryEvent {
     pub delivery: Delivery,
-    pub payload: Value,
+    pub payload: Box<RawValue>,
     pub destination: Destination,
     pub graphs: Vec<String>,
     pub submitter: NamedNode,
@@ -113,7 +116,12 @@ pub struct DeliveryEvent {
 #[derive(Clone, Copy, Debug)]
 pub enum DeliveryOutcome {
     Delivered,
-    Retry { after_ms: Option<u64> },
+    Retry {
+        after_ms: Option<u64>,
+    },
+    /// The transport confirms nothing was sent. Release the lease without
+    /// spending an attempt from the retry budget.
+    Release,
     PermanentFailure,
     Pause,
 }
@@ -139,6 +147,9 @@ struct Record {
     #[serde(with = "ledger::iri")]
     sender: NamedNode,
     destination_revision: String,
+    // Old delivery headers may have collapsed a scoped credential into its owner.
+    #[serde(default)]
+    authority_recorded: bool,
     seq: u64,
     ordinal: usize,
     horizon_ms: i64,
@@ -152,7 +163,7 @@ struct Record {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Payload {
-    value: Value,
+    value: Box<RawValue>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -170,6 +181,13 @@ fn destination_revision(destination: &Destination) -> String {
 }
 
 impl Record {
+    fn needs_payload(&self) -> bool {
+        !matches!(
+            self.view.state,
+            DeliveryState::Delivered | DeliveryState::Discarded
+        )
+    }
+
     fn active(&self) -> bool {
         match self.view.state {
             DeliveryState::Delivered | DeliveryState::Discarded => false,
@@ -188,6 +206,11 @@ impl Record {
             DeliveryOutcome::Delivered => DeliveryState::Delivered,
             DeliveryOutcome::PermanentFailure => DeliveryState::DeadLetter,
             DeliveryOutcome::Pause => DeliveryState::Paused,
+            DeliveryOutcome::Release => {
+                self.cycle_attempts -= 1;
+                self.view.next_eligible_ms = now;
+                DeliveryState::Pending
+            }
             DeliveryOutcome::Retry { after_ms } => {
                 let delay = backoff_ms(self.cycle_attempts, 300_000).max(after_ms.unwrap_or(0));
                 let next = now.saturating_add(i64::try_from(delay).unwrap_or(i64::MAX));
@@ -208,10 +231,11 @@ impl Record {
     }
 
     fn destination_current(&self, settings: &Settings) -> bool {
-        settings
-            .destinations
-            .get(&self.view.destination)
-            .is_some_and(|dest| destination_revision(dest) == self.destination_revision)
+        self.authority_recorded
+            && settings
+                .destinations
+                .get(&self.view.destination)
+                .is_some_and(|dest| destination_revision(dest) == self.destination_revision)
             && settings.definitions.get(&self.definition).is_some_and(|d| {
                 d.enabled
                     && d.revision() == self.revision
@@ -236,6 +260,7 @@ fn read(key_bytes: &[u8], value: &[u8]) -> Result<Record> {
     let record: Record = ledger::decode(key_bytes, value)?;
     if key(DELIVERY_PREFIX, record.view.id) != key_bytes
         || record.lease.is_some() != (record.view.state == DeliveryState::Leased)
+        || (record.lease.is_some() && record.cycle_attempts == 0)
         || record.decisions.len() > 8
     {
         return Err(Error::Corrupt(
@@ -265,7 +290,11 @@ pub(super) fn validate_records(base: &ControlState) -> Result<()> {
     for (k, v) in base.prefix(DELIVERY_PREFIX) {
         let record = read(k, v)?;
         let payload = key(PAYLOAD_PREFIX, record.view.id);
-        if base.get(&payload).and_then(|bytes| bytes.first()) != Some(&ledger::RECORD_VERSION)
+        let payload_valid = match base.get(&payload) {
+            Some(bytes) => bytes.first() == Some(&ledger::RECORD_VERSION),
+            None => !record.needs_payload(),
+        };
+        if !payload_valid
             || record.active() != base.get(&key(ACTIVE_PREFIX, record.view.id)).is_some()
         {
             return Err(Error::Corrupt(
@@ -281,6 +310,9 @@ pub(super) fn validate_records(base: &ControlState) -> Result<()> {
 
 fn put(t: &mut WriteTxn<'_>, r: &Record, was_active: bool) -> Result<()> {
     t.control_put(&key(DELIVERY_PREFIX, r.view.id), ledger::encode(r))?;
+    if !r.needs_payload() {
+        t.control_delete(&key(PAYLOAD_PREFIX, r.view.id))?;
+    }
     let index = key(ACTIVE_PREFIX, r.view.id);
     match (was_active, r.active()) {
         (false, true) => t.control_put(&index, std::sync::Arc::from([ledger::RECORD_VERSION])),
@@ -350,10 +382,12 @@ pub(super) fn stage(
             &operation.to_string(),
             &ordinal.to_string(),
         );
+        let payload_digest = digest_hex(&payload);
+        let payload = String::from_utf8(payload).expect("JSON is UTF-8");
         t.control_put(
             &key(PAYLOAD_PREFIX, id),
             ledger::encode(&Payload {
-                value: input.payload.clone(),
+                value: RawValue::from_string(payload).expect("canonical payload is JSON"),
             }),
         )?;
         put(
@@ -365,9 +399,10 @@ pub(super) fn stage(
                     destination: input.destination.clone(),
                     event_type: input.event_type.clone(),
                     schema_version: input.schema_version,
-                    payload_digest: digest_hex(&payload),
+                    payload_digest,
                     state: DeliveryState::Pending,
                     attempts: 0,
+                    possible_duplicate: false,
                     next_eligible_ms: now,
                     created_ms: now,
                     stream: input.stream.clone(),
@@ -378,6 +413,7 @@ pub(super) fn stage(
                 submitter: run.principal.clone(),
                 sender: attempt.worker.clone(),
                 destination_revision: destination_revision(destination),
+                authority_recorded: true,
                 seq: stamp.seq,
                 ordinal,
                 horizon_ms: now.saturating_add(RETRY_HORIZON_MS),
@@ -463,6 +499,15 @@ fn lease_lost() -> Error {
     )
 }
 
+fn delivery_ready(record: &Record, recovery: Option<&ledger::Recovery>, now: i64) -> bool {
+    record.held_by(recovery).is_none()
+        && matches!(
+            record.view.state,
+            DeliveryState::Pending | DeliveryState::RetryWait
+        )
+        && record.view.next_eligible_ms <= now
+}
+
 impl Jobs {
     /// Inspect up to 256 redacted delivery records in UUID order.
     pub fn deliveries(
@@ -476,13 +521,18 @@ impl Jobs {
         let after = after.map(|id| key(DELIVERY_PREFIX, id));
         base.prefix(DELIVERY_PREFIX)
             .filter(|(key, _)| after.as_ref().is_none_or(|a| key.as_ref() > a.as_slice()))
-            .take(limit.min(256))
+            .take(limit.clamp(1, 256))
             .map(|(k, v)| Ok(read(k, v)?.view))
             .collect()
     }
 
-    /// Claim the oldest eligible delivery. The token must be used before the lease
-    /// expires, and a process restart invalidates it.
+    /// Whether the outbox has active entries, including held stream heads.
+    pub fn has_active_deliveries(&self) -> Result<bool> {
+        Ok(self.published()?.prefix(ACTIVE_PREFIX).next().is_some())
+    }
+
+    /// Claim the oldest eligible delivery. A send must begin before the lease
+    /// expires, and a process restart invalidates its token.
     pub fn claim_delivery(&self, worker: &Caller) -> Result<Option<DeliveryClaim>> {
         self.claim_delivery_at(worker, now_ms())
     }
@@ -496,83 +546,99 @@ impl Jobs {
         if worker.principal.as_str().len() > 512 {
             return Err(Error::invalid("a delivery principal IRI exceeds 512 bytes"));
         }
-        if self.published()?.prefix(ACTIVE_PREFIX).next().is_none() {
+        if !self.has_active_deliveries()? {
             return Ok(None);
         }
-        self.ensure_epoch()?;
+        if !self.ensure_background_epoch()? {
+            return Ok(None);
+        }
         let Begun {
             mut t,
             settings,
             base,
-        } = self.begin(Uuid::new_v4(), None, None)?;
+        } = match self.begin(Uuid::new_v4(), None, None) {
+            Err(error) if jobs_disabled(&error) => return Ok(None),
+            begun => begun?,
+        };
         let mut ledger = Ledger::new(&base);
         self.refuse_while_recovering(&mut ledger, "a delivery claim")?;
         let recovery = ledger.recovery()?;
         let rt = self.runtime();
-        let mut streams = BTreeMap::new();
-        let mut candidate: Option<Record> = None;
+        let mut streams = BTreeMap::<_, Record>::new();
+        let mut candidates = Vec::new();
+        let mut interrupted = Vec::new();
+        let mut changed = 0;
         for record in active(&base) {
-            let record = record?;
-            if let Some(s) = &record.view.stream {
-                let first = streams
-                    .entry((record.view.destination.clone(), s.clone()))
-                    .or_insert(record.order());
-                *first = (*first).min(record.order());
-            }
-            // An uncertain attempt survives as leased in the ledger. Interrupt it
-            // before any new claim, accounting for the attempt in the retry policy.
-            if let Some(lease) = &record.lease
+            let mut record = record?;
+            // Recover expired leases in the same bounded frame as a new claim.
+            if changed < MAX_EVENTS
+                && let Some(lease) = &record.lease
                 && (lease.epoch != rt.epoch()
                     || rt.lease_expired(record.view.id, record.view.attempts))
             {
-                let mut record = record;
                 record.finish(now, DeliveryOutcome::Retry { after_ms: None });
                 put(&mut t, &record, true)?;
-                t.commit()?;
-                rt.revoke_through(record.view.id, record.view.attempts);
-                return Ok(None);
+                interrupted.push((record.view.id, record.view.attempts));
+                changed += 1;
+            }
+            if let Some(stream) = &record.view.stream {
+                let key = (record.view.destination.clone(), stream.clone());
+                match streams.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(record);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        if record.order() < slot.get().order() {
+                            slot.insert(record);
+                        }
+                    }
+                }
+            } else if delivery_ready(&record, recovery.as_ref(), now) {
+                candidates.push(record);
             }
         }
-        for record in active(&base) {
-            let record = record?;
-            if record.held_by(recovery.as_ref()).is_some()
-                || !matches!(
-                    record.view.state,
-                    DeliveryState::Pending | DeliveryState::RetryWait
-                )
-                || record.view.next_eligible_ms > now
-                || record.view.stream.as_ref().is_some_and(|s| {
-                    streams.get(&(record.view.destination.clone(), s.clone()))
-                        != Some(&record.order())
-                })
+        candidates.extend(
+            streams
+                .into_values()
+                .filter(|r| delivery_ready(r, recovery.as_ref(), now)),
+        );
+        let mut candidate: Option<Record> = None;
+        for mut record in candidates {
+            if candidate
+                .as_ref()
+                .is_some_and(|old| old.order() < record.order())
             {
                 continue;
             }
-            if candidate
-                .as_ref()
-                .is_none_or(|c| record.order() < c.order())
-            {
-                candidate = Some(record);
+            let destination_current = record.destination_current(&settings);
+            if !destination_current || record.horizon_ms <= now {
+                if changed < MAX_EVENTS {
+                    let outcome = if destination_current {
+                        DeliveryOutcome::PermanentFailure
+                    } else {
+                        DeliveryOutcome::Pause
+                    };
+                    record.finish(now, outcome);
+                    put(&mut t, &record, true)?;
+                    changed += 1;
+                }
+                continue;
             }
+            candidate = Some(record);
         }
         let Some(mut record) = candidate else {
+            if changed != 0 {
+                t.commit()?;
+                for (id, attempts) in interrupted {
+                    rt.revoke_through(id, attempts);
+                }
+            }
             return Ok(None);
         };
-        if !record.destination_current(&settings) {
-            record.finish(now, DeliveryOutcome::Pause);
-            put(&mut t, &record, true)?;
-            t.commit()?;
-            return Ok(None);
-        }
-        if record.horizon_ms <= now {
-            record.finish(now, DeliveryOutcome::PermanentFailure);
-            put(&mut t, &record, true)?;
-            t.commit()?;
-            return Ok(None);
-        }
         let (token, verifier) = new_token();
         let id = record.view.id;
         record.view.attempts += 1;
+        record.view.possible_duplicate |= record.view.attempts > 1;
         record.cycle_attempts += 1;
         record.view.state = DeliveryState::Leased;
         record.lease = Some(Lease {
@@ -585,6 +651,9 @@ impl Jobs {
         put(&mut t, &record, true)?;
         t.commit()?;
         grant.keep();
+        for (id, attempts) in interrupted {
+            rt.revoke_through(id, attempts);
+        }
         Ok(Some(DeliveryClaim { id, token }))
     }
 
@@ -593,6 +662,7 @@ impl Jobs {
         base: &ControlState,
         claim: &DeliveryClaim,
         worker: &Caller,
+        accept_expired: bool,
     ) -> Result<Record> {
         let r = get(base, claim.id)?.ok_or_else(lease_lost)?;
         let rt = self.runtime();
@@ -601,7 +671,7 @@ impl Jobs {
                 lease.worker == worker.principal
                     && lease.epoch == rt.epoch()
                     && token_matches(&claim.token, &lease.verifier)
-                    && !rt.lease_expired(r.view.id, r.view.attempts)
+                    && (accept_expired || !rt.lease_expired(r.view.id, r.view.attempts))
             })
         {
             return Err(lease_lost());
@@ -625,7 +695,7 @@ impl Jobs {
         } = self.begin(Uuid::new_v4(), None, None)?;
         let mut ledger = Ledger::new(&base);
         self.refuse_while_recovering(&mut ledger, "a delivery send")?;
-        let mut r = self.delivery_lease(&base, claim, worker)?;
+        let mut r = self.delivery_lease(&base, claim, worker, false)?;
         if r.held_by(ledger.recovery()?.as_ref()).is_some() {
             return Err(lease_lost());
         }
@@ -643,7 +713,7 @@ impl Jobs {
             base.get(&payload_key)
                 .ok_or_else(|| Error::Corrupt("delivery payload is missing".into()))?,
         )?;
-        if digest_hex(&canonical_json(&payload.value)) != r.view.payload_digest {
+        if digest_hex(payload.value.get().as_bytes()) != r.view.payload_digest {
             return Err(Error::Corrupt(
                 "delivery payload digest does not match".into(),
             ));
@@ -674,7 +744,13 @@ impl Jobs {
         admin(worker)?;
         self.ensure_epoch()?;
         let Begun { mut t, base, .. } = self.begin(Uuid::new_v4(), None, None)?;
-        let mut r = self.delivery_lease(&base, claim, worker)?;
+        // If recording an acknowledgement or a clean pre-send release waited
+        // on the writer, the exact unsuperseded lease can still be settled safely.
+        let accept_expired = matches!(
+            outcome,
+            DeliveryOutcome::Delivered | DeliveryOutcome::Release
+        );
+        let mut r = self.delivery_lease(&base, claim, worker, accept_expired)?;
         r.finish(now_ms(), outcome);
         put(&mut t, &r, true)?;
         t.commit()?;

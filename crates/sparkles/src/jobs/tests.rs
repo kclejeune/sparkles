@@ -1952,7 +1952,7 @@ fn outbox_retry_dead_letter_stream_order_and_fencing() {
     let first = claim.id;
     assert!(jobs.claim_delivery(&admin).unwrap().is_none());
     let stored = jobs.delivery_event(&claim, &admin).unwrap().unwrap();
-    assert_eq!(stored.payload["secretEvidence"], "redact this");
+    assert_eq!(stored.payload.get(), r#"{"secretEvidence":"redact this"}"#);
     assert!(
         !serde_json::to_string(&stored.delivery)
             .unwrap()
@@ -2177,4 +2177,239 @@ fn outbox_and_schedule_reopen_across_the_commit_boundary() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn outbox_reads_exact_payload_bytes_and_reclaims_terminal_payloads() {
+    use sparkles_core::jobs::digest_hex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let jobs = ds.jobs();
+    let mut settings = delivery_settings();
+    settings.max_control_bytes = 1 << 20;
+    jobs.configure(&settings).unwrap();
+    let w = worker("alice");
+    let admin = admin();
+    let mut input = event("sink");
+    input.payload = serde_json::json!({
+        "large": "a".repeat(60 << 10),
+        "small": 1.151091206325409e-292_f64,
+    });
+    let canonical = canonical_json(&input.payload);
+    let mut bytes = 0;
+    for i in 0..20 {
+        submit(&ds, &format!("payload-{i}"));
+        let run = claim(&ds, &w);
+        let mut p = Publication::new(Uuid::new_v4());
+        p.deliveries.push(input.clone());
+        jobs.publish(run.run, &run.token, &p, &w).unwrap();
+        let lease = jobs.claim_delivery(&admin).unwrap().unwrap();
+        let live = jobs.delivery_event(&lease, &admin).unwrap().unwrap();
+        assert_eq!(live.payload.get().as_bytes(), canonical);
+        assert_eq!(live.delivery.payload_digest, digest_hex(&canonical));
+        bytes += canonical.len() as u64;
+        if i % 2 == 0 {
+            jobs.finish_delivery(&lease, &admin, DeliveryOutcome::Delivered)
+                .unwrap();
+        } else {
+            jobs.finish_delivery(&lease, &admin, DeliveryOutcome::PermanentFailure)
+                .unwrap();
+            assert!(
+                ds.store()
+                    .control_state()
+                    .unwrap()
+                    .prefix(b"jobs/delivery-payload/")
+                    .next()
+                    .is_some()
+            );
+            jobs.resolve_delivery(lease.id, true, &admin).unwrap();
+        }
+        assert!(
+            ds.store()
+                .control_state()
+                .unwrap()
+                .prefix(b"jobs/delivery-payload/")
+                .next()
+                .is_none()
+        );
+    }
+    assert!(bytes > settings.max_control_bytes);
+    assert_eq!(jobs.deliveries(None, 0, &admin).unwrap().len(), 1);
+    drop((jobs, ds));
+    let reopened = Dataset::open(dir.path()).unwrap().jobs();
+    reopened.recover().unwrap();
+    assert_eq!(reopened.deliveries(None, 256, &admin).unwrap().len(), 20);
+}
+
+#[test]
+fn outbox_pauses_a_changed_destination_after_claim_and_continues_other_work() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    let mut settings = delivery_settings();
+    settings
+        .destinations
+        .insert("other".into(), settings.destinations["sink"].clone());
+    jobs.configure(&settings).unwrap();
+    submit(&ds, "revocation");
+    let w = worker("alice");
+    let run = claim(&ds, &w);
+    let mut p = Publication::new(Uuid::new_v4());
+    p.deliveries = vec![event("sink"), event("sink"), event("other")];
+    jobs.publish(run.run, &run.token, &p, &w).unwrap();
+
+    let admin = admin();
+    let first = jobs.claim_delivery(&admin).unwrap().unwrap();
+    settings.destinations.get_mut("sink").unwrap().recipient = "urn:changed".into();
+    jobs.configure(&settings).unwrap();
+    assert!(jobs.delivery_event(&first, &admin).unwrap().is_none());
+    assert_eq!(
+        code(jobs.finish_delivery(&first, &admin, DeliveryOutcome::Delivered)),
+        "lease-lost"
+    );
+    let next = jobs.claim_delivery(&admin).unwrap().unwrap();
+    assert_eq!(
+        jobs.delivery_event(&next, &admin)
+            .unwrap()
+            .unwrap()
+            .delivery
+            .destination,
+        "other"
+    );
+    assert!(
+        jobs.deliveries(None, 256, &admin)
+            .unwrap()
+            .into_iter()
+            .any(|row| row.id == first.id && row.state == DeliveryState::Paused)
+    );
+}
+
+#[test]
+fn outbox_releases_before_send_without_spending_retries_and_accepts_late_ack() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    jobs.configure(&delivery_settings()).unwrap();
+    submit(&ds, "release");
+    let w = worker("alice");
+    let run = claim(&ds, &w);
+    let mut p = Publication::new(Uuid::new_v4());
+    p.deliveries.push(event("sink"));
+    jobs.publish(run.run, &run.token, &p, &w).unwrap();
+    let admin = admin();
+    let mut lease = jobs.claim_delivery(&admin).unwrap().unwrap();
+    for _ in 0..7 {
+        let row = jobs
+            .finish_delivery(&lease, &admin, DeliveryOutcome::Retry { after_ms: None })
+            .unwrap();
+        lease = jobs
+            .claim_delivery_at(&admin, row.next_eligible_ms)
+            .unwrap()
+            .unwrap();
+    }
+    for _ in 0..3 {
+        let row = jobs
+            .finish_delivery(&lease, &admin, DeliveryOutcome::Release)
+            .unwrap();
+        assert_eq!(row.state, DeliveryState::Pending);
+        let previous = lease;
+        lease = jobs
+            .claim_delivery_at(&admin, row.next_eligible_ms)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.id, previous.id);
+        assert_eq!(
+            code(jobs.finish_delivery(&previous, &admin, DeliveryOutcome::Delivered)),
+            "lease-lost"
+        );
+    }
+    expire(&ds, lease.id);
+    assert_eq!(code(jobs.delivery_event(&lease, &admin)), "lease-lost");
+    let row = jobs
+        .finish_delivery(&lease, &admin, DeliveryOutcome::Delivered)
+        .unwrap();
+    assert_eq!(row.state, DeliveryState::Delivered);
+    assert!(row.possible_duplicate);
+}
+
+#[test]
+fn scheduler_skips_overlapping_catch_up_and_continues_after_a_bad_schedule() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    configured(&ds);
+    let operator = Caller::admin(principal("operator"));
+    let bad = jobs
+        .put_recurring("a-bad", &interval(Overlap::Allow, 1), &operator)
+        .unwrap();
+    let healthy = jobs
+        .put_recurring("b-healthy", &interval(Overlap::Skip, 3), &operator)
+        .unwrap();
+    assert_eq!(
+        healthy.updated_by.as_deref(),
+        Some(operator.principal.as_str())
+    );
+    let store = ds.store();
+    let mut txn = store.write();
+    txn.set_control(
+        store
+            .control_writer(crate::store::ControlOwner::Jobs)
+            .unwrap(),
+    )
+    .unwrap();
+    txn.control_put(b"jobs/schedule/a-bad", Arc::from([0u8]))
+        .unwrap();
+    txn.commit().unwrap();
+
+    let due = bad.next_ms.max(healthy.next_ms) + 2_000;
+    let runs = jobs.schedule_at(due, |_| Some(admin())).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        jobs.get(runs[0], &admin()).unwrap().unwrap().principal,
+        admin().principal.as_str()
+    );
+    assert!(jobs.schedule_at(due, |_| Some(admin())).unwrap().is_empty());
+
+    jobs.delete_recurring("a-bad", &operator).unwrap();
+    let row = &jobs.recurring(&operator).unwrap()[0];
+    assert!(row.skipped >= 2);
+    let editor = Caller::admin(principal("editor"));
+    let row = jobs.pause_recurring("b-healthy", true, &editor).unwrap();
+    assert_eq!(row.updated_by.as_deref(), Some(editor.principal.as_str()));
+}
+
+#[test]
+fn disabled_outbox_and_schedules_are_idle_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let jobs = ds.jobs();
+    let mut settings = delivery_settings();
+    jobs.configure(&settings).unwrap();
+    let slot = jobs
+        .put_recurring("scheduler", &interval(Overlap::Skip, 1), &admin())
+        .unwrap()
+        .next_ms;
+    submit(&ds, "pending");
+    let w = worker("alice");
+    let run = claim(&ds, &w);
+    let mut p = Publication::new(Uuid::new_v4());
+    p.deliveries.push(event("sink"));
+    jobs.publish(run.run, &run.token, &p, &w).unwrap();
+    settings.enabled = false;
+    jobs.configure(&settings).unwrap();
+    drop((jobs, ds));
+
+    let jobs = Dataset::open(dir.path()).unwrap().jobs();
+    assert!(jobs.claim_delivery(&admin()).unwrap().is_none());
+    assert!(
+        jobs.schedule_at(slot, |_| panic!("disabled schedule resolved its principal"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        jobs.deliveries(None, 1, &admin()).unwrap()[0].state,
+        DeliveryState::Pending
+    );
+    settings.enabled = true;
+    jobs.configure(&settings).unwrap();
+    assert!(jobs.claim_delivery(&admin()).unwrap().is_some());
+    assert_eq!(jobs.schedule_at(slot, |_| Some(admin())).unwrap().len(), 1);
 }

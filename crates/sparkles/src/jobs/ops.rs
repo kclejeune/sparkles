@@ -443,6 +443,11 @@ pub(super) struct Begun<'s> {
     pub(super) base: Arc<ControlState>,
 }
 
+/// A background tick may become idle when jobs are disabled or unconfigured.
+pub(super) fn jobs_disabled(error: &Error) -> bool {
+    matches!(error, Error::Managed(error) if error.kind == ManagedErrorKind::UnsupportedProfile)
+}
+
 /// What a submission checked before it took the writer.
 pub(super) struct Staging<'a> {
     pub(super) s: &'a Submission,
@@ -900,6 +905,18 @@ impl Jobs {
         self.recover().map(|_| ())
     }
 
+    /// A disabled dataset can retain scheduled or pending work across a restart.
+    pub(super) fn ensure_background_epoch(&self) -> Result<bool> {
+        if self.runtime().installed() {
+            return Ok(true);
+        }
+        match self.enabled_settings().and_then(|_| self.ensure_epoch()) {
+            Ok(()) => Ok(true),
+            Err(error) if jobs_disabled(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Stage a run's state change: state, version, next eligible time and reason.
     fn transition(
         &self,
@@ -1237,6 +1254,7 @@ impl Jobs {
                 submitted_ms: stamp.time_ms,
                 submitted_commit: stamp.head,
                 submitted_seq: stamp.seq,
+                delivery_authority: settings.profile == sparkles_core::jobs::DELIVERY_PROFILE,
                 state,
                 version: 1,
                 attempts: 0,
@@ -1655,6 +1673,23 @@ impl Jobs {
         caller: &Caller,
         read: &super::DeliveryReadAccess,
     ) -> Result<Published> {
+        self.publish_with_delivery_fence(run_id, token, p, caller, read, |_| Ok(()))
+    }
+
+    /// Recheck the request's authority before answering a replay or, under the
+    /// writer, before committing. The returned guard is held through commit.
+    /// For a new outbox publication, the fence also receives the recorded
+    /// submitter and the graph footprint to authorize. The check must resolve
+    /// grants in process and must not take the dataset writer or perform I/O.
+    pub fn publish_with_delivery_fence<G>(
+        &self,
+        run_id: Uuid,
+        token: &str,
+        p: &Publication,
+        caller: &Caller,
+        read: &super::DeliveryReadAccess,
+        authorize: impl Fn(Option<(&NamedNode, &[String])>) -> Result<G>,
+    ) -> Result<Published> {
         let ds = self.main()?;
         self.ensure_epoch()?;
         let digest = p.digest();
@@ -1662,6 +1697,7 @@ impl Jobs {
             let state = self.published()?;
             let mut l = Ledger::new(&state);
             if let Some(found) = l.publication(p.operation)? {
+                let _authority = authorize(None)?;
                 return Self::replay_publication(&mut l, &found, run_id, token, caller, &digest);
             }
         }
@@ -1672,20 +1708,22 @@ impl Jobs {
         } = self.begin(p.operation, caller.write.clone(), p.message.clone())?;
         let mut l = Ledger::new(&base);
         if let Some(found) = l.publication(p.operation)? {
+            let _authority = authorize(None)?;
             return Self::replay_publication(&mut l, &found, run_id, token, caller, &digest);
         }
         self.refuse_while_recovering(&mut l, "a publication")?;
         let (run, attempt, def) = self.check_lease(&mut l, &settings, run_id, token, caller)?;
         Self::expect_version(&run, p.expected_version)?;
         if !p.deliveries.is_empty()
-            && (!read.allows(&def.graphs)
+            && (!run.delivery_authority
+                || !read.allows(&def.graphs)
                 || caller
                     .write
                     .as_ref()
                     .is_some_and(|view| def.graphs.iter().any(|graph| !view.writable_iri(graph))))
         {
             return Err(Error::NotPermitted(
-                "the publisher cannot authorize the delivery footprint".into(),
+                "the submission or publisher cannot authorize the delivery footprint".into(),
             ));
         }
         let count = (p.insert.len() + p.delete.len()) as u64;
@@ -1773,7 +1811,11 @@ impl Jobs {
             &p.deliveries,
         )?;
         ds.store().failpoint("jobs-before-publish-commit");
+        let footprint =
+            (!p.deliveries.is_empty()).then_some((&run.principal, def.graphs.as_slice()));
+        let authority = authorize(footprint)?;
         let receipt = t.commit()?;
+        drop(authority);
         ds.store().failpoint("jobs-published");
         self.runtime().revoke_through(run.id, run.version + 1);
         if !run.inputs.is_empty() {

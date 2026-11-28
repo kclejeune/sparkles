@@ -64,6 +64,28 @@ pub(crate) fn capture_reader(settings: Option<&[u8]>, state: &crate::control::Co
     }
 }
 
+/// Phase 2 state is readable only when the dataset records the reader gate
+/// that was required before writing it.
+pub(crate) fn check_control_reader(
+    root: &std::path::Path,
+    state: &crate::control::ControlState,
+) -> Result<()> {
+    let settings = match crate::formats::read_bounded(&root.join(FILE), MAX_SETTINGS_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if capture_reader(settings.as_deref(), state) == DELIVERY_READER
+        && !crate::commit::dataset_reader_requirements(root)?
+            .is_some_and(|readers| readers.minimum >= DELIVERY_READER)
+    {
+        return Err(Error::Corrupt(format!(
+            "the jobs settings or control records require minimumReader {DELIVERY_READER} in dataset.json"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether this build accepts the given jobs settings profile.
 pub fn supports_profile(profile: u32) -> bool {
     matches!(profile, PROFILE | DELIVERY_PROFILE)
@@ -345,7 +367,7 @@ impl Settings {
             None => {}
             Some(p) => {
                 return Err(Error::Unsupported(format!(
-                    "{FILE} has profile {p}; Sparkles {} enforces profile {PROFILE}",
+                    "{FILE} has profile {p}; Sparkles {} enforces profiles {PROFILE} and {DELIVERY_PROFILE}",
                     crate::formats::SPARKLES_VERSION
                 )));
             }
@@ -360,7 +382,7 @@ impl Settings {
     pub fn validate(&self) -> Result<()> {
         if self.format != FORMAT || !supports_profile(self.profile) {
             return Err(Error::Unsupported(format!(
-                "{FILE} has format {} and profile {}; Sparkles {} writes format {FORMAT} and profile {PROFILE}",
+                "{FILE} has format {} and profile {}; Sparkles {} writes format {FORMAT} and profiles {PROFILE} and {DELIVERY_PROFILE}",
                 self.format,
                 self.profile,
                 crate::formats::SPARKLES_VERSION
