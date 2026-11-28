@@ -408,6 +408,70 @@ threads, which are items 1227 and 1228. `SPARKLES_ROOTED_SELECT_GROUND=0`,
 for measurement, and reproducing the original uncut selection-off control after item 1250
 also sets `SPARKLES_ROOTED_GROUND_BODY_CUT=0`.
 
+#### Recovered bounds after repaired selection
+
+Item 1227 specializes the object-key reduction when the key's class is contained in
+an explicit enumeration of named individuals. The key expression can contain the
+enumeration as a positive intersection conjunct. A subclass or equivalence axiom
+can also give the bound for a structurally matching key expression. The reduction
+takes one entire enumeration. Two enumerations with disjoint spellings can describe
+the same individuals through equality. Intersecting their IRI lists could remove
+eligible pairs.
+
+In any model of the bound, two distinct eligible key subjects are denoted by two
+members of the enumeration. These denotations have the subjects' class membership
+and the same role edges. The rule pair that names them detects every shared named
+value and concludes their equality. The generated rules retain the key class
+membership test for each subject, and the shared-value test still ranges over the
+entire original named signature. Consequently every model of the rewritten axioms
+satisfies the key. A model of the original axioms extends to the fresh predicates
+as in item 805's reduction, with predicates needed only for the selected subject
+pairs. This argument also covers names identified by other axioms or by earlier
+rooted merging. A bound containing an anonymous individual gives no restriction
+unless a separate named enumeration supplies one.
+
+For `s` canonical subjects, `n` canonical named values and `m` properties, the
+reduction emits `m·max(s−1,0) + choose(s,2)·(m·n+1)` key rules. The planner
+bounds this count before emission and admits the bound index and its temporary
+subject list before allocation. The axiom that supplies the bound keeps its own
+origin. Reports mark the key as partially used if that axiom was left out or used
+in part. A changed input gets a fresh reduction.
+
+The same reduction maps `ObjectHasValue(owl:topObjectProperty i)` to `owl:Thing`.
+The universal role relates every domain element to the denotation of `i`, so the
+two expressions have the same extension even when nested or used in a key. The
+original signature still supplies the named individuals. This expression requires
+no universal-role hub. A separate use that needs the hub supplies the hub's origin.
+
+Item 1228 omits a would-be root conclusion when a live clause of the root already
+subsumes the fact a hypothetical successor promotes. A promotion carries the
+normalized empty-body clause with a nonempty head whose literals contain neither
+`x` nor `y`. The root can compare the borrowed clause against its store before it
+constructs the conclusion. The usual insertion would reject that clause against
+the same live premise. The root processes live queued premises normally, including
+one that arrives before or after a promotion. Retirement leaves a stronger
+clause available or removes the witness from this check. The check runs on promotions
+from successors. Root deliveries to other contexts still upgrade root-unit
+provenance. The scan and admitted head copy
+poll the run, and a refused check leaves the context interrupted. Each conclusion
+that reaches derivation still charges the original work unit.
+
+At `a599af6a`, eager runs of s2-g2-011 needed 789,533 conclusions with the
+repaired selection and 786,388 with the selection off. The four-thread repaired
+arm emitted 1,273 more conjunctions, 1,001 more universals over `x` and 488 more
+Join conclusions. Both arms exceeded 524,288.
+The key has four named value candidates and two roles. Its explicit bound
+reduces the subject pairs from six to one. With both reductions, s2-g2-011
+finishes on one and four eager threads after 43,228 conclusions with the repaired
+selection and 42,114 with it off. The four-thread premerged shoi-022 trace had 36,317 root
+promotion conclusions, of which 35,803 repeated a root clause. Turning off
+the repaired partners with the selection still on removed 337 conjunction
+conclusions and six other Hyper conclusions. With the promotion check, the
+eager runs finish after 512,956 conclusions on one and
+four threads against 549,214 before the check. All six bounded runs agree with
+HermiT. The [work census](../../benchmarks/el-classification/RESULTS.md#recovered-bounds-after-repaired-selection)
+describes the controls.
+
 Item 1229 records a loss of runs that count and of rooted runs. Pred takes each clause
 that a successor sends with the restrictions that reach the successor when it arrives, and
 drops the clause when the successor sends it again over a later link. A unit existential

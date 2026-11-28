@@ -60,9 +60,9 @@ use super::dl_clause::{
 use super::dl_rules::{
     Bill, DlIx, DlSt, Found, MREPAIR_CF, MREPAIR_HOLDER, MREPAIR_NO_REPLAY, MREPAIR_NO_RETURN,
     MREPAIR_ON, MREPAIR_UNITS, MREPAIR_WIDE, Meter, PRUNE_SCRATCH_ELEM, RECORD_SLACK, RootDerive,
-    Side, WORK_READS, dix, dl, drain, drain_admitted, drain_with, drain_with_admitted, ds,
-    ds_admit, for_each_all, ground_restrict, mark_interrupted, merge_parts, no_xy, pred_id,
-    restricted, side, side_exact_bytes, side_parts_bytes, unit,
+    Side, WORK_READS, dix, dl, drain, drain_admitted, drain_with_admitted, ds, ds_admit,
+    for_each_all, ground_restrict, mark_interrupted, merge_parts, no_xy, pred_id, restricted, side,
+    side_exact_bytes, side_parts_bytes, unit,
 };
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
 use super::saturate::{Concl, CreditGuard, DlGuard, Guard, Sink, State};
@@ -3278,13 +3278,59 @@ pub fn rfact<S: Sink>(ix: &Index, st: &mut State, cid: u32, out: &mut S) -> bool
     if st.bottom {
         return false;
     }
+    if out.stopped() {
+        mark_interrupted(st);
+        return true;
+    }
     let c = out.dl().table.get(cid);
     debug_assert!(c.body().is_empty(), "a promoted fact has no body");
+    // The sender normalized the clause before promotion. The root already holds it
+    // if a live root clause subsumes it, so there is no conclusion to construct.
+    let meter = Meter::checks();
+    if let Some(x) = dl(st) {
+        let mut sig = 0;
+        let scanned = meter.scan(c.head(), out, |l| {
+            sig |= l.sig_bit();
+            true
+        });
+        let redundant = scanned.and_then(|_| {
+            x.store
+                .subsumed_with(c.body(), c.head(), sig, &mut |n| meter.read(n, out))
+        });
+        match redundant {
+            Some(true) => return true,
+            Some(false) => {}
+            None => {
+                mark_interrupted(st);
+                return true;
+            }
+        }
+    }
+
+    let Some(bytes) = side_exact_bytes(0, c.head().len()) else {
+        out.speculative_overflow();
+        mark_interrupted(st);
+        return true;
+    };
+    let mut guard = Guard::new(out);
     let mut found = Found::default();
     found.root = true;
     found.rule = "rfact";
-    found.push((Vec::new(), c.head().to_vec()));
-    drain_with(ix, st, found, out, &RootDerive);
+    if !found.try_push_admitted(
+        bytes,
+        |guard| {
+            let src = guard.dl().table.get(cid).head();
+            let mut head = Vec::with_capacity(src.len());
+            meter
+                .extend(&mut head, src, guard)
+                .then_some((Vec::new(), head))
+        },
+        &mut guard,
+    ) {
+        mark_interrupted(st);
+        return true;
+    }
+    drain_with_admitted(ix, st, found, &mut guard, &RootDerive);
     true
 }
 
@@ -13062,6 +13108,102 @@ pub(super) mod tests {
         s.sub(ff, BOTTOM);
         let d = saturate_root(s);
         assert!(d.bottom());
+    }
+
+    #[test]
+    fn a_live_root_clause_omits_a_duplicate_or_weaker_promotion_before_admission() {
+        let mut sig = Sig::new();
+        let [a, b, c] = ["A", "B", "C"].map(|name| sig.class(name));
+        let u = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let [a, b, c] = [a, b, c].map(|a| glit(&run, &ix, a, u));
+        let ids = [
+            vec![a, b],
+            vec![a, b],
+            vec![a, b, c],
+            vec![a, c],
+            vec![a],
+            vec![a, b],
+        ]
+        .map(|head| run.table.push(Clause::new(Vec::new(), head)));
+        let mut st = State::default();
+        let mut out = Stops::new(&run);
+        for (id, emitted) in ids.into_iter().zip([true, false, false, true, true, false]) {
+            let work = run.work();
+            let asked = out.asked;
+            let count = dl(&st).map_or(0, |d| d.store.clauses.len());
+            assert!(rfact(&ix, &mut st, id, &mut out));
+            assert_eq!(run.work() - work, usize::from(emitted));
+            assert_eq!(out.asked > asked, emitted);
+            assert_eq!(
+                dl(&st).unwrap().store.clauses.len() - count,
+                usize::from(emitted)
+            );
+        }
+        assert_eq!(out.held, 0);
+        assert!(!st.interrupted);
+    }
+
+    #[test]
+    fn a_conditional_or_retired_root_clause_does_not_omit_a_promotion() {
+        let mut sig = Sig::new();
+        let [a, b, gate] = ["A", "B", "Gate"].map(|name| sig.class(name));
+        let u = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let [a, b, gate] = [a, b, gate].map(|a| glit(&run, &ix, a, u));
+        let cid = run.table.push(Clause::new(Vec::new(), vec![a, b]));
+        for retired in [false, true] {
+            let mut st = State::default();
+            let body = if retired { Vec::new() } else { vec![gate] };
+            let store = &mut ds(&mut st).store;
+            assert!(store.add(Clause::new(body, vec![a])).is_some());
+            store.clauses[0].dead = retired;
+            let mut out = Stops::new(&run);
+            let work = run.work();
+            assert!(rfact(&ix, &mut st, cid, &mut out));
+            assert_eq!(run.work() - work, 1);
+            assert_eq!(dl(&st).unwrap().store.clauses.len(), 2);
+            assert!(!st.interrupted);
+        }
+    }
+
+    #[test]
+    fn wide_promotions_poll_the_signature_and_the_admitted_head_copy() {
+        let mut sig = Sig::new();
+        let classes: Vec<_> = (0..=METER_CHECK)
+            .map(|i| sig.class(&format!("C{i}")))
+            .collect();
+        let u = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let head = classes.into_iter().map(|a| glit(&run, &ix, a, u)).collect();
+        let cid = run.table.push(Clause::new(Vec::new(), head));
+        for existing_store in [false, true] {
+            let mut st = State::default();
+            if existing_store {
+                ds(&mut st);
+            }
+            let mut out = Stops::new(&run);
+            out.grant = true;
+            out.refuse = true;
+            assert!(rfact(&ix, &mut st, cid, &mut out));
+            assert_eq!(out.polls.get(), 1);
+            assert_eq!(out.asked == 0, existing_store);
+            assert_eq!(out.held, 0);
+            assert_eq!(run.work(), 0);
+            assert!(st.interrupted);
+        }
+
+        let mut st = State::default();
+        let mut out = Stops::new(&run);
+        out.budget = Some(0);
+        assert!(rfact(&ix, &mut st, cid, &mut out));
+        assert!(out.asked > 0);
+        assert_eq!(out.held, 0);
+        assert_eq!(run.work(), 0);
+        assert!(st.interrupted);
     }
 
     #[test]

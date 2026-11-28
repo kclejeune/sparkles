@@ -4433,6 +4433,7 @@ pub(super) fn drain_admitted<S: Sink>(
 
 /// [`drain`], with `deriver` adding each conclusion, which the root of a rooted run gives
 /// its own.
+#[cfg(test)]
 #[inline(always)]
 pub(super) fn drain_with<S: Sink, D: Deriver>(
     ix: &Index,
@@ -4444,7 +4445,7 @@ pub(super) fn drain_with<S: Sink, D: Deriver>(
     drain_with_covered(ix, st, found, out, deriver, 0);
 }
 
-/// [`drain_with`], when `guard` already holds `guard.bytes()` of `found`'s `held_bytes()`.
+/// Derives with `deriver` when `guard` already holds `guard.bytes()` of `found`'s `held_bytes()`.
 #[inline(always)]
 pub(super) fn drain_with_admitted<S: Sink, D: Deriver>(
     ix: &Index,

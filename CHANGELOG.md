@@ -37,6 +37,14 @@ the 44 files with a HermiT reference and Konclude's on the other three. `ore_ont
 `ore_ont_16744`, which took 34 and 43 s on four threads when item 692 landed, take 1.5 and
 1.8 s. No file needed a follow-up item.
 
+### Rooted classification work bounds
+
+Object keys bounded by an enumeration of named individuals generate rules only
+for pairs of those subjects. Value restrictions on the universal object property
+simplify to `owl:Thing`, and the root omits promotions subsumed by live root clauses.
+s2-g2-011 and the premerged shoi-022 fixture finish within 524,288 conclusions on
+one and four eager threads with HermiT's taxonomies.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in
