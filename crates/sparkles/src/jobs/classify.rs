@@ -220,6 +220,13 @@ impl Jobs {
         let classified = std::thread::scope(|scope| {
             scope.spawn(|| self.watch_lease(claimed, caller, &watch, renew_every));
             let r = self.ds.ontology().classify(&payload.request, &c, &opts);
+            // a stop during the test's pause stops the run as it would stop the classifier
+            #[cfg(test)]
+            let r = if self.test_pause(&watch) {
+                Err(Error::Cancelled)
+            } else {
+                r
+            };
             *watch.done.lock() = true;
             watch.wake.notify_all();
             r
@@ -249,6 +256,22 @@ impl Jobs {
                 return self.end(claimed, caller, transient, e.to_string());
             }
         };
+        // An import can resolve to the definition's graph, which the publication replaces.
+        if let Some(g) = def.graphs.first()
+            && classified
+                .opened
+                .graphs
+                .contains(&GraphRef::Named(g.clone()))
+        {
+            return self.end(
+                claimed,
+                caller,
+                false,
+                format!(
+                    "the classification read the definition's graph <{g}>, which its publication would replace; name another graph"
+                ),
+            );
+        }
         let t = &classified.classification.taxonomy;
         let commit = classified.opened.snapshot.commit;
         let checkpoint = Checkpoint {
@@ -295,6 +318,22 @@ impl Jobs {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Wait for the test's pause, or until the run's stop is set.
+    #[cfg(test)]
+    fn test_pause(&self, w: &Watch<'_>) -> bool {
+        let Some(pause) = *self.runtime().classify_pause.lock() else {
+            return false;
+        };
+        let until = Instant::now() + pause;
+        while Instant::now() < until {
+            if w.cancel.load(Ordering::Acquire) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
     }
 
     /// Record the failure of `claimed`, unless its lease is no longer this attempt's.

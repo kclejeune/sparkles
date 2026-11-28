@@ -155,12 +155,25 @@ fn last_checkpoint(ds: &Dataset, definition: &str) -> sparkles::Result<Option<Cl
 
 /// `GET /$/ontology/{ds}/auto`: the automatic classification and the commit the latest
 /// successful run classified.
-pub(crate) async fn get_auto(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
+/// A caller who reads only some graphs sees the setting's timing and definition, but not
+/// the payload's graphs or the counts of the whole ontology.
+pub(crate) async fn get_auto(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<J>> {
     let ds = main_dataset(&st, &name)?;
+    let whole =
+        p.can_at(&name, Endpoint::Query, Level::Read) && p.view(&name, Endpoint::Query).is_none();
     blocking(move || {
         let s = read_setting(&st, &ds)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-        Ok(Json(setting_json(&st, &ds, s.as_ref())))
+        let mut v = setting_json(&st, &ds, s.as_ref());
+        if !whole && let Some(o) = v.as_object_mut() {
+            o.remove("payload");
+            o.remove("classified");
+        }
+        Ok(Json(v))
     })
     .await
 }
@@ -460,8 +473,9 @@ fn auto_dataset(
                 p.done = Some(classified);
             }
             // a failed run is not repeated until the head changes
-            Some(RunState::Failed) => p.done = Some(at),
-            // cancelled, or no longer listed: the stale period goes on
+            // a failed or cancelled run is not repeated until the head changes
+            Some(RunState::Failed | RunState::Cancelled) => p.done = Some(at),
+            // no longer listed: the stale period goes on
             _ => {}
         }
         p.run = None;
@@ -494,7 +508,14 @@ fn auto_dataset(
         return;
     }
     let digest = sparkles::jobs::digest_hex(&sparkles::jobs::canonical_json(&s.payload));
-    let key = format!("auto:{head}:{}", &digest[digest.len().saturating_sub(16)..]);
+    // The key names this process's epoch, so the first run after a restart classifies
+    // again and restores the kept classification that the restart lost, and a key that
+    // this process already used replays its run, whose state the next tick reads.
+    let key = format!(
+        "auto:{}:{head}:{}",
+        jobs.epoch().simple(),
+        &digest[digest.len().saturating_sub(16)..]
+    );
     let submission = Submission {
         message: Some(format!(
             "jobs: automatic classification after commit {head}"
@@ -503,7 +524,7 @@ fn auto_dataset(
     };
     match jobs.submit(&submission, &worker) {
         Ok(submitted) => {
-            tracing::info!(dataset = %ds.name, run = %submitted.run, head, "automatic classification submitted");
+            tracing::info!(dataset = %ds.name, run = %submitted.run, head, replayed = submitted.replayed, "automatic classification submitted");
             p.run = Some((submitted.run, head));
             p.since = now;
         }

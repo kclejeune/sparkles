@@ -2087,9 +2087,13 @@ also have a durable identity, whose grants the worker checks again when it claim
 `Jobs::run_classify` classifies the head it reads when the run starts, with no deadline. A
 side thread renews the lease at a third of its length and reads the run's state every
 200 ms, and it stops the classifier when the run is cancelled, its lease is taken or the
-worker stops. A worker that stops records a transient failure without delay, so the next
-start classifies again at once, and a lease that a restart interrupts follows the retry
-policy. The publication replaces the definition's graph with the taxonomy, a header that
+worker stops. A worker that stops records a transient failure, and a lease that a
+restart interrupts expires, and either way the run spends an attempt and waits for the
+retry policy's backoff. A renewal that waits behind a writer past the rest of the lease
+ends the attempt the same way. A classification that read the definition's graph, such
+as through an import, fails without writing, since its publication would replace that
+graph. The publication counts against the definition's `maxOutputQuads`, so a large
+taxonomy needs a raised bound. The publication replaces the definition's graph with the taxonomy, a header that
 carries `prov:wasGeneratedBy` the run, `prov:generatedAtTime`, `prov:wasDerivedFrom` the
 graphs read and the classified commit, all in the commit that completes the run. Its
 checkpoint records the classified commit, the mode, completeness, consistency and the
@@ -2104,20 +2108,27 @@ no run of the definition is queued, leased or waiting. A run classifies the head
 starts, so the commits that arrive while it waits are coalesced. A successful run marks its
 checkpoint's commit as classified, and also the commit of its own publication when no other
 commit came between, so the worker does not classify its taxonomy's commit. A failed run is
-not repeated until the head changes. The classification reads a snapshot and the
+not repeated until the head changes, and neither is a cancelled one. The idempotency key
+also names the process's boot epoch, so the first automatic run after a restart
+classifies the head again and restores the kept classification. Each run stays in the
+ledger as a terminal record, and item 934 covers the retention of terminal records. A caller who does not
+read every graph reads the setting without its payload and without the latest checkpoint.
+The classification reads a snapshot and the
 publication takes the writer for one commit, so writers never wait for a run.
 
 A run of several hours holds the dataset's classification flight, so an interactive
 classification of the same mode waits for it under its own deadline and times out, while
 reads of the kept classification of an earlier commit go on. The kept classification
-lives in memory and a restart loses it, so the first automatic run after a restart
-classifies again. Item 1495 keeps it across a restart. The run uses the server's per-query
+lives in memory and a restart loses it. Item 1495 keeps it across a restart. The run uses the server's per-query
 memory budget, and item 1496 gives durable runs a budget of their own.
 Library tests in `jobs/tests.rs` cover definition checks, payload and submitter checks, the
-claim fence, publication and replacement of the taxonomy with the kept classification of
-its commit, a run without a graph, cancellation, a stopped run and a run that a restart
-interrupted. Server tests cover submission over HTTP, the built-in worker and the
-automatic classification's debounce, coalescing, maximum delay and settings routes.
+claim fence, publication and replacement of the taxonomy, the kept classification of a
+run without a graph, a run that imports the definition's graph, a taxonomy past the
+output bound, a run that outlives its lease length, a cancellation and a stop while the
+run works, and a run that a restart interrupted. Server tests cover submission over HTTP,
+the submitter checks of the route and of the worker's claim, the redacted setting, the
+built-in worker and the automatic classification's debounce, coalescing, maximum delay
+and settings routes.
 
 ### The Horn rules
 

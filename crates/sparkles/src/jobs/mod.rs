@@ -77,6 +77,10 @@ pub struct Runtime {
     /// outcome reaches the runtime, so a test can order other operations there.
     #[cfg(test)]
     pub(crate) after_commit: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// How long a `classify` run waits after its classification, its lease still
+    /// watched, so a test can renew, cancel or stop a run that works for a while.
+    #[cfg(test)]
+    pub(crate) classify_pause: parking_lot::Mutex<Option<std::time::Duration>>,
 }
 
 /// One recorded deadline: the version of the run whose commit grants or extends the
@@ -99,6 +103,8 @@ impl Default for Runtime {
             grants: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             after_commit: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            classify_pause: parking_lot::Mutex::new(None),
         }
     }
 }
@@ -465,6 +471,11 @@ impl Jobs {
 
     pub(crate) fn runtime(&self) -> &Runtime {
         &self.ds.state().jobs
+    }
+
+    /// The boot epoch of this process for the dataset, which changes at every open.
+    pub fn epoch(&self) -> uuid::Uuid {
+        self.runtime().epoch()
     }
 }
 

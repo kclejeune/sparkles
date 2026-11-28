@@ -218,3 +218,122 @@ async fn automatic_classification_debounces_and_coalesces_commits() {
     .await
     .unwrap();
 }
+
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn a_classify_run_needs_a_submitter_who_reads_every_graph() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("auth.toml");
+    let hash = crate::auth::hash_password_with("pw", 8, 1, 1).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "version = 1\n\
+             [[users]]\nname = \"full\"\npassword = \"{hash}\"\n\
+             [[users.grants]]\ndataset = \"d\"\nlevel = \"write\"\n\
+             [[users]]\nname = \"narrow\"\npassword = \"{hash}\"\n\
+             [[users.grants]]\ndataset = \"d\"\nlevel = \"write\"\ngraphs = [\"urn:open\"]\n"
+        ),
+    )
+    .unwrap();
+    let mut state =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    state.auth = Some(Arc::new(
+        crate::auth::Auth::open(&cfg, dir.path()).unwrap().0,
+    ));
+    state.attach("d", DbType::Persistent, None).unwrap();
+    let st = Arc::new(state);
+    let app = router(st.clone());
+    let ds = st.get("d").unwrap();
+    let mut settings = Settings {
+        enabled: true,
+        ..Settings::default()
+    };
+    settings.definitions.insert(
+        "classify".into(),
+        sparkles::jobs::Definition::classify(Some(TAXONOMY.into())),
+    );
+    ds.dataset.jobs().configure(&settings).unwrap();
+    ontology(&ds, "");
+    let as_user = |user: &str, method: &str, uri: &str, body: Option<J>| {
+        let credential = base64::engine::general_purpose::STANDARD.encode(format!("{user}:pw"));
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Basic {credential}"));
+        let body = match body {
+            Some(b) => {
+                req = req.header("content-type", "application/json");
+                Body::from(b.to_string())
+            }
+            None => Body::empty(),
+        };
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(req.body(body).unwrap()).await.unwrap();
+            let status = res.status();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<J>(&bytes).unwrap_or(J::Null),
+            )
+        }
+    };
+    let submission = |key: &str| json!({"definition": "classify", "idempotencyKey": key});
+    let (s, j) = as_user("narrow", "POST", "/$/jobs/d", Some(submission("n"))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+    let (s, j) = as_user("full", "POST", "/$/jobs/d", Some(submission("f"))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+    // a submitter whose grants no longer resolve is refused when the worker claims the run
+    let ghost = Caller::admin(oxrdf::NamedNode::new_unchecked(
+        "urn:x-sparkles:principal:user:ghost",
+    ));
+    let ghost_run = ds
+        .dataset
+        .jobs()
+        .submit(&Submission::new("classify", J::Null, "g"), &ghost)
+        .unwrap()
+        .run;
+    let (st2, ds2) = (st.clone(), ds.clone());
+    tokio::task::spawn_blocking(move || {
+        run_once(&st2, &ds2, &AtomicBool::new(false));
+        run_once(&st2, &ds2, &AtomicBool::new(false));
+    })
+    .await
+    .unwrap();
+    let all = runs(&ds);
+    let ghost_view = all.iter().find(|r| r.id == ghost_run).unwrap();
+    assert_eq!(ghost_view.state, RunState::Failed, "{ghost_view:?}");
+    assert!(
+        ghost_view
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("submitter"),
+        "{ghost_view:?}"
+    );
+    let full = all.iter().find(|r| r.id != ghost_run).unwrap();
+    assert_eq!(full.state, RunState::Succeeded, "{full:?}");
+    // a reader of some graphs sees the setting without the payload or the counts
+    let setting = AutoSetting {
+        definition: "classify".into(),
+        payload: json!({"graph": ["urn:private"]}),
+        debounce_seconds: None,
+        max_delay_seconds: None,
+    };
+    crate::assist::write_file(&st, &ds, FILE, &serde_json::to_value(&setting).unwrap()).unwrap();
+    let (s, j) = as_user("narrow", "GET", "/$/ontology/d/auto", None).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["enabled"], true);
+    assert!(
+        j.get("payload").is_none() && j.get("classified").is_none(),
+        "{j}"
+    );
+    let (s, j) = as_user("full", "GET", "/$/ontology/d/auto", None).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["payload"]["graph"][0], "urn:private");
+    assert!(j["classified"]["commit"].is_u64(), "{j}");
+}

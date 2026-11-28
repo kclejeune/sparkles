@@ -2626,7 +2626,7 @@ export interface paths {
         };
         /**
          * The automatic classification
-         * @description The dataset's automatic classification and the checkpoint of the latest successful run of its definition.
+         * @description The dataset's automatic classification and the checkpoint of the latest successful run of its definition. A caller who does not read every graph sees neither the payload nor the checkpoint.
          */
         get: operations["getAutoClassification"];
         /**

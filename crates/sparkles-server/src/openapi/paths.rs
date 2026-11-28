@@ -1621,7 +1621,7 @@ fn ontology(p: &mut Paths) {
     );
     p.add(
         read(op(GET, "/$/ontology/{ds}/auto", "getAutoClassification", "Ontology", "The automatic classification"))
-            .doc("The dataset's automatic classification and the checkpoint of the latest successful run of its definition.")
+            .doc("The dataset's automatic classification and the checkpoint of the latest successful run of its definition. A caller who does not read every graph sees neither the payload nor the checkpoint.")
             .see("automatic-classification")
             .json("200", "The setting.", "AutoClassifyStatus")
             .errors(&[404]),

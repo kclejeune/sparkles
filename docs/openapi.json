@@ -46911,7 +46911,7 @@
         "x-sparkles-permission": "admin"
       },
       "get": {
-        "description": "The dataset's automatic classification and the checkpoint of the latest successful run of its definition.",
+        "description": "The dataset's automatic classification and the checkpoint of the latest successful run of its definition. A caller who does not read every graph sees neither the payload nor the checkpoint.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
         },
