@@ -9,6 +9,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 const SMALL_TABLE: usize = 4;
+/// The fewest rows of a rooted counting table that the rooted rules read through an
+/// index. A rooted run whose tables are all shorter builds no dispatch tables and
+/// keeps every scan. The rooted rules still charge each skipped row, so an index pays
+/// only when it skips many row tests. Item 1535's padded sweep found no consistent
+/// gain at 49 rows and a gain in every round from 129 to 513 rows.
+pub(in crate::classify) const ROOTED_DISPATCH_ROWS: usize = 128;
 const MERGE_BUCKETS: usize = 8;
 const SUPERROLE_PROBES: usize = 32;
 
@@ -142,10 +148,26 @@ impl CountingRules {
 
 impl DlIx {
     pub(in crate::classify) fn needs_counting_rules(&self) -> bool {
+        let least = if self.root.is_some() {
+            ROOTED_DISPATCH_ROWS
+        } else {
+            SMALL_TABLE + 1
+        };
         self.counting
             && [self.atmosts.len(), self.lazy.len(), self.quals.len()]
                 .into_iter()
-                .any(|len| len > SMALL_TABLE)
+                .any(|len| len >= least)
+    }
+
+    /// Whether the rooted rules read a table of `len` rows through its index: in a
+    /// rooted run whose dispatch tables were admitted, for a table of at least
+    /// [`ROOTED_DISPATCH_ROWS`] rows.
+    pub(in crate::classify) fn rooted_dispatch(&self, len: usize) -> bool {
+        #[cfg(test)]
+        if scan_only::get() {
+            return false;
+        }
+        self.root.is_some() && len >= ROOTED_DISPATCH_ROWS && self.counting_rules.is_some()
     }
 
     /// Build after the required index and report are live, with both included in
@@ -161,9 +183,11 @@ impl DlIx {
         let nq = self.quals.len();
         let ordinary_roles = roles.sup.len();
         let all_roles = ordinary_roles.saturating_add(nq);
-        // A rooted run also reads qualifiers by their own role and maxima by holder.
-        let rooted = self.root.is_some();
-        let (rq, rg) = if rooted { (nq, nm) } else { (0, 0) };
+        // A rooted run also reads long qualifier tables by their own role and long
+        // maximum tables by holder.
+        let rooted = |len| self.root.is_some() && len >= ROOTED_DISPATCH_ROWS;
+        let rq = if rooted(nq) { nq } else { 0 };
+        let rg = if rooted(nm) { nm } else { 0 };
         let bound = [
             (nm, all_roles),
             (nl, all_roles),
@@ -247,7 +271,7 @@ impl DlIx {
         Ok(())
     }
 
-    pub(in crate::classify) fn maxima_for_role(&self, ix: &Index, role: Role) -> RuleRows<'_> {
+    pub(super) fn maxima_for_role(&self, ix: &Index, role: Role) -> RuleRows<'_> {
         self.role_rows(
             ix,
             self.counting_rules.as_ref().map(|rules| &rules.maxima),
@@ -266,16 +290,19 @@ impl DlIx {
     }
 
     /// The rooted qualifier rows whose role `r` can satisfy `S ⊑ r` for `role = S`.
+    /// A rooted qualifier table shorter than [`ROOTED_DISPATCH_ROWS`] is scanned.
     pub(in crate::classify) fn rooted_qualifiers_for_role(
         &self,
         ix: &Index,
         role: Role,
     ) -> RuleRows<'_> {
+        if !self.rooted_dispatch(self.quals.len()) {
+            return RuleRows::Scan;
+        }
         self.role_rows(
             ix,
             self.counting_rules
                 .as_ref()
-                .filter(|_| self.root.is_some())
                 .map(|rules| &rules.rooted_qualifiers),
             self.quals.len(),
             role,
@@ -284,16 +311,24 @@ impl DlIx {
 
     /// The rooted maximum rows whose holder is `guard`.
     pub(in crate::classify) fn maxima_for_guard(&self, guard: Ex) -> RuleRows<'_> {
-        #[cfg(test)]
-        if scan_only::get() {
-            return RuleRows::Scan;
-        }
         match self.counting_rules.as_ref() {
-            Some(rules) if self.root.is_some() && self.atmosts.len() > SMALL_TABLE => {
+            Some(rules) if self.rooted_dispatch(self.atmosts.len()) => {
                 RuleRows::Posting(rules.guards.get(guard).iter())
             }
             _ => RuleRows::Scan,
         }
+    }
+
+    /// The rooted maximum rows whose role can be met by a premise with role `role`.
+    pub(in crate::classify) fn rooted_maxima_for_role(
+        &self,
+        ix: &Index,
+        role: Role,
+    ) -> RuleRows<'_> {
+        if !self.rooted_dispatch(self.atmosts.len()) {
+            return RuleRows::Scan;
+        }
+        self.maxima_for_role(ix, role)
     }
 
     pub(super) fn lazy_for_role(&self, ix: &Index, role: Role) -> RuleRows<'_> {
@@ -594,11 +629,12 @@ mod tests {
         for seed in 0..16 {
             let budget = numeric::Budget::new(&Limits::default(), 0, None);
             let ix = hierarchy(seed);
-            let mut dx = counting(seed, 96);
+            let mut dx = counting(seed, ROOTED_DISPATCH_ROWS as u32 + 32);
             dx.root = Some(314);
             assert!(dx.needs_counting_rules());
             dx.build_counting_rules(&ix.roles, &budget).unwrap();
             assert!(dx.rooted_qualifiers_for_role(&ix, 0).indexed());
+            assert!(dx.rooted_maxima_for_role(&ix, 6).indexed());
             assert!(dx.maxima_for_guard(3).indexed());
             // Each lookup holds every accepted row. An indexed one holds no other row,
             // and a scan holds all of them.
@@ -619,7 +655,9 @@ mod tests {
                     &|row| dx.sub(&ix, s, dx.quals[row].0),
                 );
                 for t in [0, 1, 6, 9, 28, 29, REAL + 3, s ^ 1] {
-                    let rows = dx.maxima_for_role(&ix, s).union(dx.maxima_for_role(&ix, t));
+                    let rows = dx
+                        .rooted_maxima_for_role(&ix, s)
+                        .union(dx.rooted_maxima_for_role(&ix, t));
                     check(rows, dx.atmosts.len(), &|row| {
                         let q = dx.atmosts[row].2;
                         dx.sub(&ix, s, q) || dx.sub(&ix, t, q)
@@ -635,13 +673,55 @@ mod tests {
     }
 
     #[test]
+    fn rooted_tables_below_the_threshold_keep_the_scan_and_build_nothing() {
+        let ix = hierarchy(0);
+        let budget = numeric::Budget::new(&Limits::default(), 0, None);
+        let below = ROOTED_DISPATCH_ROWS as u32 - 1;
+        let mut short = counting(0, below);
+        short.root = Some(314);
+        // An unrooted run of the same size builds the ordinary tables.
+        let mut unrooted = counting(0, below);
+        assert!(unrooted.needs_counting_rules());
+        unrooted.build_counting_rules(&ix.roles, &budget).unwrap();
+        assert!(unrooted.maxima_for_role(&ix, 6).indexed());
+        // The rooted run wants no tables, so the build site leaves them unbuilt, and
+        // every rooted lookup scans.
+        assert!(!short.needs_counting_rules());
+        assert!(short.counting_rules.is_none());
+        assert!(!short.rooted_dispatch(short.atmosts.len()));
+        assert!(!short.rooted_qualifiers_for_role(&ix, 0).indexed());
+        assert!(!short.rooted_maxima_for_role(&ix, 6).indexed());
+        assert!(!short.maxima_for_guard(3).indexed());
+        // At the threshold the same tables are built and read through the index.
+        let mut long = counting(0, ROOTED_DISPATCH_ROWS as u32);
+        long.root = Some(314);
+        assert!(long.needs_counting_rules());
+        long.build_counting_rules(&ix.roles, &budget).unwrap();
+        assert!(long.rooted_dispatch(long.atmosts.len()));
+        assert!(long.rooted_qualifiers_for_role(&ix, 0).indexed());
+        assert!(long.rooted_maxima_for_role(&ix, 6).indexed());
+        assert!(long.maxima_for_guard(3).indexed());
+        // A long maximum table beside a short qualifier table indexes only the
+        // maxima, and keeps no rooted qualifier postings.
+        let mut mixed = counting(0, ROOTED_DISPATCH_ROWS as u32);
+        mixed.quals.truncate(below as usize);
+        mixed.root = Some(314);
+        mixed.build_counting_rules(&ix.roles, &budget).unwrap();
+        assert!(mixed.maxima_for_guard(3).indexed());
+        assert!(!mixed.rooted_qualifiers_for_role(&ix, 0).indexed());
+        let rules = mixed.counting_rules.as_ref().unwrap();
+        assert_eq!(rules.rooted_qualifiers.logical_bytes(), 0);
+        assert!(rules.guards.logical_bytes() > 0);
+    }
+
+    #[test]
     fn small_dense_and_unadmitted_counting_tables_use_the_scan() {
         let ix = hierarchy(0);
         let budget = numeric::Budget::new(&Limits::default(), 0, None);
         let small = counting(0, SMALL_TABLE as u32);
         assert!(!small.needs_counting_rules());
         assert!(!small.maxima_for_role(&ix, 0).indexed());
-        let mut rooted = counting(0, 96);
+        let mut rooted = counting(0, ROOTED_DISPATCH_ROWS as u32 + 32);
         rooted.root = Some(314);
         assert!(rooted.needs_counting_rules());
         assert!(!rooted.maxima_for_guard(0).indexed());
@@ -650,7 +730,7 @@ mod tests {
         small.build_counting_rules(&ix.roles, &budget).unwrap();
         assert!(!small.maxima_for_guard(0).indexed());
         assert!(!small.rooted_qualifiers_for_role(&ix, 0).indexed());
-        let mut unrooted = counting(0, 96);
+        let mut unrooted = counting(0, ROOTED_DISPATCH_ROWS as u32 + 32);
         unrooted.build_counting_rules(&ix.roles, &budget).unwrap();
         assert!(!unrooted.maxima_for_guard(0).indexed());
         assert!(!unrooted.rooted_qualifiers_for_role(&ix, 0).indexed());

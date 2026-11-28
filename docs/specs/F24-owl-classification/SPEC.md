@@ -1974,8 +1974,66 @@ applies its existing eligibility tests to each candidate. The tables take space
 linear in the rule count and the populated buckets. Construction pre-admits
 their allocations and polls for cancellation. Small tables, dense matches and
 memory refusals use the original scan. Filler, guard and first-predecessor joins
-use the tables they already read. Item 1535 follows role and guard lookup on the
-rooted path, where each visited row contributes to the work bound.
+use the tables they already read. [Item 1535](#item-1535-rooted-counting-rule-dispatch)
+extends the lookup to rooted tables of at least 128 rows.
+
+### Item 1535 rooted counting rule dispatch
+
+Rooted qualifier rows are posted under their own role, since the rooted rule tests
+whether the premise's role lies below the qualifier's role. Rooted maximum rows are
+read through the role postings of item 1520 and through postings by holder. A role
+premise visits the rows below either of its directions in ascending order, once
+each, and a ground atom premise visits the rows of its holder. Each candidate keeps
+the original tests. The rooted loops charge one read for every row of a table, so
+the dispatch charges the rows it skips in blocks of reads before the next candidate
+and after the last one. The work count and the checks of the bounds fall where the
+full scan puts them, and a bounded run stops at the same point.
+
+The rooted rules read a table through its index only when the table has at least 128
+rows. A rooted run whose qualifier, maximum and lazy tables are all shorter builds
+no dispatch tables, so it allocates nothing and keeps every scan, including the
+ordinary lookups of item 1520. The postings of a longer table take space linear in
+its rows, are admitted against the memory budget before they are built, and leave
+the scan in place when the budget refuses them. Because skipped rows are still
+charged, an index saves only the row tests that it skips, and short tables cannot
+repay the lookup.
+
+A probe of the counting index found no rooted table of more than one row in the
+measured unpadded inputs. These were the 1,352 fixture inputs of the classifier's
+tests and 19 ORE 2015 DL development files, in both expansions. Row counts at the
+rooted loops found the same for the 5,623 of the 6,000 generated at-most and
+qualified inputs of item 1229 that parse, on one and four threads in both
+expansions. The development files with long counting tables run without the root, so
+the threshold leaves every measured unpadded input on the scan. Rejected row visits
+divided by 16 come to an estimated 0.42% of the reported DL work on the generated
+at-most set and 0.9% on the qualified set. The estimate compares scale and does not
+measure where the time goes.
+
+Release builds of the ungated dispatch in `bd0d69b6` and of the base agreed on 177
+inputs, 158 fixtures and the 19 development files, with one and four workers in both
+expansions. They matched in the answer, the completeness flags, DL work, stored
+clauses and rooted spend. Nine four-worker runs of incomplete development files
+differed in total conclusions, with equal taxonomies and no DL work on either arm.
+Total conclusions of four-worker fallbacks also vary between repetitions of one
+binary, as item 1520 found on `ore_ont_14817`, so the comparison shows equal DL work
+but not equal total work for those runs. Of the 24,000 generated configurations,
+22,492 gave answers that also matched in conclusions, and the other 1,508 failed to
+parse on both arms. The release build with the threshold matched the base on the
+same 158 fixtures with one and four workers in both expansions and on the 24,000
+generated configurations, including total conclusions. A unit test compares the
+dispatch with the same build forced to scan, on one thread, on completed runs and
+under a sweep of work bounds that stops runs inside skipped rows. A second test
+checks the charge for skipped rows against the scan's read by read.
+
+Generated inputs padded with unrelated qualified at-most restrictions measured where
+the index pays, in three alternating rounds of 50 inputs on a Boat worker. Without
+the threshold, the dispatch took 0.83 to 1.11 of the base time at 49 rows, with no
+consistent difference, and less time in every round from 129 to 513 rows, at 0.80 to
+0.99 of the base time. At 1,025 rows the rounds were mixed, at 0.90, 1.04 and 0.94,
+as the work outside the counting loops grew. With the threshold, one row and 49 rows
+took 0.96 to 1.10 of the base time with no consistent difference, and 129 and 257
+rows took 0.80 to 0.86 in every round. These timings are approximate. The unit test
+checks that padded inputs at the threshold use the index and those below it do not.
 
 ### The OWL 2 EL classifier
 

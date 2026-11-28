@@ -396,13 +396,18 @@ pub(super) fn on_max<S: Sink>(
         }
     }
     // An atom premise meets only the rows of its holder and a role premise only the
-    // rows below one of its directions. Each candidate keeps both original tests.
-    let rows = match v {
-        XLit::Atom(a, t) if ground(t) => dx.maxima_for_guard(a),
-        _ => directions(v, inv)
-            .map(|(_, s, _)| dx.maxima_for_role(ix, s))
-            .reduce(RuleRows::union)
-            .unwrap_or(RuleRows::Posting([].iter())),
+    // rows below one of its directions. Each candidate keeps both original tests. A
+    // table shorter than the dispatch threshold is scanned.
+    let rows = if !dx.rooted_dispatch(dx.atmosts.len()) {
+        RuleRows::Scan
+    } else {
+        match v {
+            XLit::Atom(a, t) if ground(t) => dx.maxima_for_guard(a),
+            _ => directions(v, inv)
+                .map(|(_, s, _)| dx.rooted_maxima_for_role(ix, s))
+                .reduce(RuleRows::union)
+                .unwrap_or(RuleRows::Posting([].iter())),
+        }
     };
     let given = Given { side: prem, gbody };
     billed_rows(
