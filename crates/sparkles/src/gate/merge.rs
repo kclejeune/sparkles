@@ -22,7 +22,8 @@ use sparkles_core::store::{Chunk, RequiredSuite, Snapshot, Store};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// The most triples read from one suite or shapes graph for a gate.
 pub const MAX_GRAPH_TRIPLES: usize = 200_000;
@@ -33,18 +34,40 @@ const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const DCT_CREATED: &str = "http://purl.org/dc/terms/created";
 
+/// The longest a merge gate runs, from its start, when the merge brings no earlier
+/// deadline. A merge task has no request deadline, and the gate runs under the
+/// target's writer lock, so this bounds how long a gated merge holds it.
+pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The longest one gate check runs when the merge sets no per-check bound.
+pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The merge gate that runs gate suites with this crate's runner.
 pub struct SuiteGate {
     /// the dataset directory, for its stored queries
     root: Option<PathBuf>,
+    /// the bound on the whole gate when the merge brings no earlier deadline
+    gate_timeout: Duration,
+    /// the bound on each check when the merge sets none
+    check_timeout: Duration,
 }
 
 impl SuiteGate {
-    /// A gate that reads stored queries from the dataset at `root`.
+    /// A gate that reads stored queries from the dataset at `root`, with the default
+    /// bounds [`DEFAULT_GATE_TIMEOUT`] and [`DEFAULT_CHECK_TIMEOUT`].
     pub fn new(root: Option<&Path>) -> SuiteGate {
         SuiteGate {
             root: root.map(Path::to_path_buf),
+            gate_timeout: DEFAULT_GATE_TIMEOUT,
+            check_timeout: DEFAULT_CHECK_TIMEOUT,
         }
+    }
+
+    /// The same gate with other default bounds on the whole gate and on each check.
+    pub fn with_timeouts(mut self, gate: Duration, check: Duration) -> SuiteGate {
+        self.gate_timeout = gate;
+        self.check_timeout = check;
+        self
     }
 }
 
@@ -59,27 +82,54 @@ fn expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|d| Instant::now() >= d)
 }
 
+/// When a gate's reads stop: a deadline and a cancel flag.
+#[derive(Clone, Copy, Default)]
+struct Stop<'a> {
+    deadline: Option<Instant>,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl Stop<'_> {
+    fn check(&self) -> sparkles_core::Result<()> {
+        if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(sparkles_core::Error::Cancelled);
+        }
+        if expired(self.deadline) {
+            return Err(sparkles_core::Error::Timeout);
+        }
+        Ok(())
+    }
+}
+
 /// The triples of graph `iri` in `snap` (`Ok(None)`: the graph holds nothing).
 pub fn read_graph(
     snap: &Snapshot,
     iri: &str,
     deadline: Option<Instant>,
 ) -> Result<Option<Vec<Triple>>, String> {
+    read_graph_until(
+        snap,
+        iri,
+        Stop {
+            deadline,
+            cancel: None,
+        },
+    )
+}
+
+fn read_graph_until(
+    snap: &Snapshot,
+    iri: &str,
+    stop: Stop<'_>,
+) -> Result<Option<Vec<Triple>>, String> {
     let Some(g) = sparkles_core::validation::graph_id(snap, iri) else {
         return Ok(None);
     };
     let mut out = Vec::new();
-    let timed_out = || sparkles_core::Error::Timeout;
     let r = snap.scan_checked(
         Perm::Gspo,
         &[g.0],
-        || {
-            if expired(deadline) {
-                Err(timed_out())
-            } else {
-                Ok(())
-            }
-        },
+        || stop.check(),
         |c| {
             let mut add = |k: Key| -> sparkles_core::Result<()> {
                 if out.len() >= MAX_GRAPH_TRIPLES {
@@ -97,8 +147,8 @@ pub fn read_graph(
             match c {
                 Chunk::Block(b, s, e) => {
                     for i in s..e {
-                        if i % 256 == 0 && expired(deadline) {
-                            return Err(timed_out());
+                        if i % 256 == 0 {
+                            stop.check()?;
                         }
                         add(b.key(i))?;
                     }
@@ -119,7 +169,18 @@ pub fn graph_digest(
     iri: &str,
     deadline: Option<Instant>,
 ) -> Result<String, String> {
-    let mut lines: Vec<String> = read_graph(snap, iri, deadline)?
+    graph_digest_until(
+        snap,
+        iri,
+        Stop {
+            deadline,
+            cancel: None,
+        },
+    )
+}
+
+fn graph_digest_until(snap: &Snapshot, iri: &str, stop: Stop<'_>) -> Result<String, String> {
+    let mut lines: Vec<String> = read_graph_until(snap, iri, stop)?
         .unwrap_or_default()
         .iter()
         .map(|t| format!("{t} .\n"))
@@ -140,7 +201,18 @@ pub fn read_suite(
     iri: &str,
     deadline: Option<Instant>,
 ) -> Result<Suite, Unjudged> {
-    let triples = read_graph(snap, iri, deadline).map_err(|e| ("suite-invalid", e))?;
+    read_suite_until(
+        snap,
+        iri,
+        Stop {
+            deadline,
+            cancel: None,
+        },
+    )
+}
+
+fn read_suite_until(snap: &Snapshot, iri: &str, stop: Stop<'_>) -> Result<Suite, Unjudged> {
+    let triples = read_graph_until(snap, iri, stop).map_err(|e| ("suite-invalid", e))?;
     let Some(triples) = triples else {
         return Err((
             "suite-missing",
@@ -182,11 +254,11 @@ fn input_graphs(suite: &Suite) -> Vec<String> {
 fn input_digests(
     suite: &Suite,
     snap: &Snapshot,
-    deadline: Option<Instant>,
+    stop: Stop<'_>,
 ) -> Result<BTreeMap<String, String>, String> {
     input_graphs(suite)
         .into_iter()
-        .map(|g| graph_digest(snap, &g, deadline).map(|d| (g, d)))
+        .map(|g| graph_digest_until(snap, &g, stop).map(|d| (g, d)))
         .collect()
 }
 
@@ -210,25 +282,30 @@ impl MergeGate for SuiteGate {
         opts: &GateOptions,
     ) -> sparkles_core::Result<GateVerdict> {
         let stored = sparkles_core::stored::Catalog::open_or_broken(self.root.as_deref());
+        // The gate runs under the target's writer lock, so it always has a deadline: the
+        // merge's, or its own default when the merge has none (a merge task).
+        let own = Instant::now()
+            .checked_add(self.gate_timeout)
+            .ok_or_else(|| sparkles_core::Error::invalid("the merge gate's bound is too large"))?;
+        let deadline = Some(opts.deadline.map_or(own, |d| d.min(own)));
+        let stop = Stop {
+            deadline,
+            cancel: opts.cancel.as_deref(),
+        };
         let controls = GateControls {
-            deadline: opts.deadline,
+            deadline,
+            cancel: opts.cancel.clone(),
             ..Default::default()
         };
+        let timeout = Some(opts.timeout_per_check.unwrap_or(self.check_timeout));
         let mut suites = Vec::with_capacity(required.len());
         for r in required {
-            if opts
-                .cancel
-                .as_ref()
-                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-            {
-                return Err(sparkles_core::Error::Cancelled);
-            }
-            if expired(opts.deadline) {
-                return Err(sparkles_core::Error::Timeout);
-            }
-            let suite = match read_suite(base, &r.iri, opts.deadline) {
+            stop.check()?;
+            let suite = match read_suite_until(base, &r.iri, stop) {
                 Ok(s) => s,
                 Err(e) => {
+                    // a read cut short by a cancel or the deadline is no verdict
+                    stop.check()?;
                     suites.push(unjudged(r, e));
                     continue;
                 }
@@ -248,9 +325,10 @@ impl MergeGate for SuiteGate {
                 ));
                 continue;
             }
-            let inputs = match input_digests(&suite, base, opts.deadline) {
+            let inputs = match input_digests(&suite, base, stop) {
                 Ok(i) => i,
                 Err(e) => {
+                    stop.check()?;
                     suites.push(unjudged(r, ("suite-invalid", e)));
                     continue;
                 }
@@ -261,12 +339,20 @@ impl MergeGate for SuiteGate {
                     before: base,
                     after: candidate,
                     stored: Some(&stored),
-                    timeout: opts.timeout_per_check,
+                    timeout,
                 },
                 &controls,
             );
+            // a suite the cancel or the gate's deadline cut short is no verdict
+            stop.check()?;
             let mut json = report.to_json();
             json["inputs"] = serde_json::json!(inputs);
+            // A blocking check that could not run (it timed out, or this build cannot
+            // run it) leaves the suite unjudged, and an override never covers it.
+            let error = report
+                .failed()
+                .find(|c| c.status == super::Status::Error)
+                .map(|c| c.code.unwrap_or("check-error").to_string());
             suites.push(SuiteVerdict {
                 suite_iri: r.iri.clone(),
                 revision: r.revision.clone(),
@@ -275,7 +361,7 @@ impl MergeGate for SuiteGate {
                     .failed()
                     .map(|c| c.check.as_str().to_string())
                     .collect(),
-                error: None,
+                error,
                 report_json: json,
             });
         }

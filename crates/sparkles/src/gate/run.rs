@@ -4,7 +4,7 @@
 use super::{Check, CheckKind, DataGraph, Query, Severity, Shapes, Suite};
 use crate::store::Snapshot;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The most messages one result keeps.
@@ -142,6 +142,9 @@ pub struct GateControls {
     pub budgets: crate::Budgets,
     /// An enclosing operation's deadline. Each check uses the earliest bound.
     pub deadline: Option<Instant>,
+    /// An enclosing operation's cancel flag. A check that sees it set stops with
+    /// `check-cancelled`, and the checks after it do not start.
+    pub cancel: Option<Arc<AtomicBool>>,
     /// Retained validation results in one check, including SHACL result details.
     /// ShEx counts its expanded associations. Diagnostics count findings across
     /// the selected diagnostics and may report a proven violation if the cap is hit.
@@ -186,6 +189,9 @@ struct Bound<'a> {
 
 impl Bound<'_> {
     fn check(&self) -> Result<(), (&'static str, String)> {
+        if cancelled(self.controls) {
+            return Err(cancelled_error());
+        }
         if expired_at(self.deadline, Instant::now()) {
             return Err(timed_out());
         }
@@ -195,6 +201,7 @@ impl Bound<'_> {
     fn query_options(&self) -> crate::sparql::QueryOptions {
         let mut opts = crate::sparql::QueryOptions {
             deadline: self.deadline,
+            cancel: self.controls.cancel.clone(),
             no_cache: true,
             forbid_service: true,
             work: self.work.clone(),
@@ -217,6 +224,20 @@ fn timed_out() -> (&'static str, String) {
     )
 }
 
+fn cancelled(controls: &GateControls) -> bool {
+    controls
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn cancelled_error() -> (&'static str, String) {
+    (
+        "check-cancelled",
+        "the operation the check ran for was cancelled".to_string(),
+    )
+}
+
 fn expired_at(deadline: Option<Instant>, now: Instant) -> bool {
     deadline.is_some_and(|deadline| now >= deadline)
 }
@@ -227,6 +248,9 @@ fn run_check(c: &Check, inputs: &Inputs<'_>, controls: &GateControls) -> CheckRe
     if matches!(c.kind, CheckKind::UnsatisfiableClasses { .. }) {
         let deferred = Err(("check-unavailable", UNSATISFIABLE_DEFERRED.to_string()));
         return result(c, deferred, t0);
+    }
+    if cancelled(controls) {
+        return result(c, Err(cancelled_error()), t0);
     }
     let outcome = (|| {
         let mut deadline = controls.deadline;
@@ -250,7 +274,12 @@ fn run_check(c: &Check, inputs: &Inputs<'_>, controls: &GateControls) -> CheckRe
                 .max_rows_produced
                 .map(|_| Arc::new(AtomicU64::new(0))),
         };
-        within_deadline(deadline, Instant::now, || dispatch(c, inputs, &bound))
+        let outcome = within_deadline(deadline, Instant::now, || dispatch(c, inputs, &bound));
+        // a cancel that came while the check ran outweighs what the checker answered
+        if cancelled(controls) {
+            return Err(cancelled_error());
+        }
+        outcome
     })();
     result(c, outcome, t0)
 }
@@ -415,6 +444,7 @@ fn shacl(
         extra_graphs: graphs.extra_graphs,
         exclude_graphs: graphs.exclude_graphs,
         deadline: bound.deadline,
+        cancel: bound.controls.cancel.clone(),
         max_results: bound.controls.max_results,
         ..Default::default()
     };
@@ -498,6 +528,7 @@ fn shex(schema: &str, map: &str, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outc
     bound.check()?;
     let opts = sparkles_shex::ValidateOptions {
         deadline: bound.deadline,
+        cancel: bound.controls.cancel.clone(),
         max_results: bound.controls.max_results,
         selector_query: Some(bound.query_options()),
         ..Default::default()

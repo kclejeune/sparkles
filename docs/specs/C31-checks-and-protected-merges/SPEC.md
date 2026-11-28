@@ -92,7 +92,14 @@ under the target's writer lock, so the verdict describes the commit that lands. 
 write guard's `bypass_validation` does not reach the gate. A suite that is missing,
 invalid or no longer at its pinned revision fails and cannot be overridden. An
 administrator's override is bound to both expected heads and must name every blocking
-check, and the HTTP route records the caller's authenticated name. A replay into a gated
+check, and the HTTP route records the caller's authenticated name. A check that timed out
+or could not run leaves its suite unjudged, so no override covers it. Accepted overrides
+are audited as `gate_override` on the request and the task path alike, and refused ones
+as `gate_override_refused` with the refusal's code. The gate always runs with a deadline,
+since it holds the target's writer lock. A request brings its own, and a merge task gets
+the gate's default of 5 minutes, with 60 seconds for each check. The checks poll the
+task's cancel flag as their queries and validators run, so cancelling a merge task stops
+the running check. A replay into a gated
 branch is refused, since the gate judges one merge commit, and
 [item 1377](../../ROADMAP.md) covers gated replays.
 

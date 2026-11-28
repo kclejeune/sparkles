@@ -1118,3 +1118,157 @@ datasets = {{ br = "write" }}
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert_eq!(r.json()["code"], "gate-suites-required");
 }
+
+/// The `sparkles::audit` records written while the guard is held, as JSON.
+fn gate_audit(buf: &Buf) -> Vec<J> {
+    String::from_utf8(buf.0.lock().clone())
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<J>(l).ok())
+        .filter(|j| j["target"] == "sparkles::audit")
+        .map(|j| j["fields"].clone())
+        .filter(|f| f["event"] == "gate_override" || f["event"] == "gate_override_refused")
+        .collect()
+}
+
+/// The head of branch `name` of `br`.
+async fn gate_head(app: &Router, name: &str) -> u64 {
+    get_as(app, &format!("/$/branches/br/{name}"), Some(&b("owner")))
+        .await
+        .json()["head"]
+        .as_u64()
+        .unwrap()
+}
+
+/// A merge body from `dev` bound to the heads now, with a gate override of `checks`.
+async fn override_body(app: &Router, checks: &str) -> String {
+    let (src, tgt) = (gate_head(app, "dev").await, gate_head(app, "main").await);
+    format!(
+        r#"{{"source":"dev","expect":{{"source":{src},"target":{tgt}}},"gateOverride":{{"reason":"known exception","checks":{checks}}}}}"#
+    )
+}
+
+/// Merge `body` into `br` as the owner's task, and wait for the task to end.
+async fn merge_task(app: &Router, st: &AppState, body: &str) -> crate::state::Task {
+    let h = json_call("owner");
+    let mut h: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    h.push(("prefer", "respond-async"));
+    let r = call(app, "POST", "/$/merge/br", &h, body).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    wait_task(st, r.json()["id"].as_str().unwrap()).await
+}
+
+/// C31 (item 1136): an accepted gate override writes one `gate_override` audit event
+/// whether the merge answers at once or runs as a task, and an override that does not
+/// merge writes `gate_override_refused` with the refusal's code: a caller without
+/// `admin`, an override that does not cover the verdict, on both paths.
+#[tokio::test]
+async fn gate_overrides_are_audited_on_both_merge_paths_and_when_refused() {
+    const SUITE: &str = "urn:example:release";
+    const CHECK: &str = "urn:example:release#no-bad";
+    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
+    let extra = format!(
+        r#"{}
+[[users]]
+name = "writer"
+password = "{}"
+datasets = {{ br = "write" }}
+"#,
+        users(),
+        h("writer-pw"),
+    );
+    let s = build(Fixture {
+        extra,
+        ..Default::default()
+    });
+    s.state.attach("br", DbType::Persistent, None).unwrap();
+    let app = &s.app;
+    let owner = b("owner");
+    let r = update_as(
+        app,
+        "br",
+        &owner,
+        &format!(
+            "PREFIX chk: <urn:x-sparkles:checks#>
+             INSERT DATA {{ <urn:a> <urn:p> <urn:o> .
+               GRAPH <{SUITE}> {{
+                 <{SUITE}> a chk:Suite ; chk:check <{CHECK}> .
+                 <{CHECK}> a chk:QueryCheck ; chk:query \"SELECT ?s WHERE {{ ?s a <urn:Bad> }}\" .
+               }} }}"
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = patch_json(app, "owner", "/$/branches/br/main", r#"{"protected":true}"#).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = put_json(
+        app,
+        "owner",
+        "/$/gate/br/main",
+        &format!(r#"{{"suites":["{SUITE}"]}}"#),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = post_json(app, "owner", "/$/branches/br", r#"{"name":"dev"}"#).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let all = r#"["urn:example:release#no-bad"]"#;
+    let wrong = r#"["urn:example:other"]"#;
+    let st = &s.state;
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(buf.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+
+    let r = update_as(app, "br@dev", &owner, "INSERT DATA { <urn:x> a <urn:Bad> }").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // a caller without admin on the target
+    let r = post_json(app, "writer", "/$/merge/br", &override_body(app, all).await).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let events = gate_audit(&buf);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["event"], "gate_override_refused");
+    assert_eq!(events[0]["principal"], "user:writer");
+    assert_eq!(events[0]["code"], "forbidden");
+    assert_eq!(events[0]["target_branch"], "main");
+    // an override that does not cover the verdict, answered at once and as a task
+    let r = post_json(
+        app,
+        "owner",
+        "/$/merge/br",
+        &override_body(app, wrong).await,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    let task = merge_task(app, st, &override_body(app, wrong).await).await;
+    assert_eq!(task.state, "failed", "{task:?}");
+    let events = gate_audit(&buf);
+    assert_eq!(events.len(), 3, "{events:?}");
+    for e in &events[1..] {
+        assert_eq!(e["event"], "gate_override_refused");
+        assert_eq!(e["principal"], "user:owner");
+        assert_eq!(e["code"], "gate-failed");
+    }
+    // an accepted override as a task, then at once: one event each
+    let before = gate_head(app, "main").await;
+    let task = merge_task(app, st, &override_body(app, all).await).await;
+    assert_ne!(task.state, "failed", "{task:?}");
+    assert!(gate_head(app, "main").await > before);
+    let events = gate_audit(&buf);
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events[3]["event"], "gate_override");
+    assert_eq!(events[3]["principal"], "user:owner");
+    assert_eq!(events[3]["reason"], "known exception");
+    let r = update_as(app, "br@dev", &owner, "INSERT DATA { <urn:y> a <urn:Bad> }").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = post_json(app, "owner", "/$/merge/br", &override_body(app, all).await).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["gate"]["overridden"]["principal"], "user:owner");
+    let events = gate_audit(&buf);
+    assert_eq!(events.len(), 5, "{events:?}");
+    assert_eq!(events[4]["event"], "gate_override");
+    assert_eq!(events[4]["principal"], "user:owner");
+}

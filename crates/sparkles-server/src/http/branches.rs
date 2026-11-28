@@ -1897,9 +1897,12 @@ async fn execute(
     // A gate override is an administrator's decision about this target, recorded under
     // the name the caller authenticated with (spec C31).
     if let Some(g) = &mut o.gate_override {
-        check(p, name, op.target(), Level::Admin, None)?;
         // without authentication, the server's operator
         g.principal = p.log_name().unwrap_or_else(|| "local".into());
+        if let Err(e) = check(p, name, op.target(), Level::Admin, None) {
+            audit_override_refused(name, op.target(), g, "forbidden");
+            return Err(e);
+        }
     }
     let params = analysis_parameters(v)?;
     let requested = params.get("entailments").is_some();
@@ -1958,6 +1961,9 @@ async fn execute(
         Ok(o) => o,
         Err(e) => {
             count_merge(st, name, "refused", None, secs);
+            if let Some(g) = o.gate_override.as_ref().filter(|_| !dry_run) {
+                audit_override_refused(name, op.target(), g, api_code(&e));
+            }
             return Err(e);
         }
     };
@@ -1997,10 +2003,15 @@ async fn execute(
                 preview_head,
             ))
         }
-        Ok(MergeOutcome::Conflicts(c)) => Err(ApiError(
-            StatusCode::CONFLICT,
-            serde_json::to_value(c.as_ref()).unwrap_or_default(),
-        )),
+        Ok(MergeOutcome::Conflicts(c)) => {
+            if let Some(g) = o.gate_override.as_ref().filter(|_| !dry_run) {
+                audit_override_refused(name, op.target(), g, "conflict");
+            }
+            Err(ApiError(
+                StatusCode::CONFLICT,
+                serde_json::to_value(c.as_ref()).unwrap_or_default(),
+            ))
+        }
         Ok(MergeOutcome::UpToDate(r)) => {
             let mut doc = op.json(&r, None);
             if requested {
@@ -2024,18 +2035,6 @@ async fn execute(
             ))
         }
         Ok(MergeOutcome::Merged(r)) => {
-            if let Some(ov) = r.gate.as_ref().and_then(|g| g.overridden.as_ref()) {
-                tracing::info!(
-                    target: "sparkles::audit",
-                    event = "gate_override",
-                    principal = %ov.principal,
-                    dataset = %name,
-                    target_branch = ?r.target.branch,
-                    reason = %ov.reason,
-                    checks = ?ov.checks,
-                    "a failing merge gate was overridden"
-                );
-            }
             // a merged review branch leaves the memory review inbox
             #[cfg(feature = "mcp")]
             crate::mcp::memory::pending::touch(st, name);
@@ -2069,6 +2068,8 @@ fn start_task(
     o: MergeOptions,
 ) -> ApiResult {
     task_start_check(st, None, name)?;
+    // the task's audit events go where the request's go
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let kind = match &op {
         Op::Merge { .. } => "merge",
         Op::Revert { .. } => "revert",
@@ -2076,49 +2077,59 @@ fn start_task(
     };
     let (st2, n) = (st.clone(), name.to_string());
     let task = st.start_task_opts(st.next_task_id(), kind, name, None, true, move |h| {
-        let ctl = h.control();
-        // a task has no request deadline: it runs until it ends or is cancelled
-        let mut o = o.with_control(&ctl);
-        o.deadline = None;
-        o.write.deadline = None;
-        let t0 = std::time::Instant::now();
-        let out = op.run(&ds.store, &o);
-        let secs = t0.elapsed().as_secs_f64();
-        match out {
-            Err(e) => {
-                count_merge(&st2, &n, "refused", None, secs);
-                if let Error::GateFailed(v) = &e {
-                    h.set_detail(json!({ "code": "gate-failed", "gate": v.to_json() }));
+        tracing::dispatcher::with_default(&dispatch, || {
+            let ctl = h.control();
+            // A task has no request deadline. It keeps its own, and the merge gate applies
+            // its default bound, since it runs under the target's writer lock.
+            let mut o = o;
+            o.deadline = None;
+            o.write.deadline = None;
+            let o = o.with_control(&ctl);
+            let t0 = std::time::Instant::now();
+            let out = op.run(&ds.store, &o);
+            let secs = t0.elapsed().as_secs_f64();
+            match out {
+                Err(e) => {
+                    count_merge(&st2, &n, "refused", None, secs);
+                    if let Some(g) = &o.gate_override {
+                        audit_override_refused(&n, op.target(), g, e.code());
+                    }
+                    if let Error::GateFailed(v) = &e {
+                        h.set_detail(json!({ "code": "gate-failed", "gate": v.to_json() }));
+                    }
+                    Err(e.into())
                 }
-                Err(e.into())
-            }
-            Ok(out) => {
-                count_outcome(&st2, &n, &out, secs);
-                match out {
-                    MergeOutcome::Conflicts(c) => {
-                        h.set_detail(serde_json::to_value(c.as_ref()).unwrap_or_default());
-                        Err(anyhow::anyhow!("{}", c.error))
-                    }
-                    MergeOutcome::UpToDate(r) => {
-                        h.set_detail(op.json(&r, None));
-                        Ok("up to date: nothing to change".into())
-                    }
-                    MergeOutcome::Merged(r) => {
-                        h.set_detail(op.json(&r, None));
-                        Ok(match r.commit.as_ref() {
-                            Some(c) => format!(
-                                "commit {} on {}: +{} -{}",
-                                c.commit.seq,
-                                op.target(),
-                                r.inserted,
-                                r.deleted
-                            ),
-                            None => format!("+{} -{}", r.inserted, r.deleted),
-                        })
+                Ok(out) => {
+                    count_outcome(&st2, &n, &out, secs);
+                    match out {
+                        MergeOutcome::Conflicts(c) => {
+                            if let Some(g) = &o.gate_override {
+                                audit_override_refused(&n, op.target(), g, "conflict");
+                            }
+                            h.set_detail(serde_json::to_value(c.as_ref()).unwrap_or_default());
+                            Err(anyhow::anyhow!("{}", c.error))
+                        }
+                        MergeOutcome::UpToDate(r) => {
+                            h.set_detail(op.json(&r, None));
+                            Ok("up to date: nothing to change".into())
+                        }
+                        MergeOutcome::Merged(r) => {
+                            h.set_detail(op.json(&r, None));
+                            Ok(match r.commit.as_ref() {
+                                Some(c) => format!(
+                                    "commit {} on {}: +{} -{}",
+                                    c.commit.seq,
+                                    op.target(),
+                                    r.inserted,
+                                    r.deleted
+                                ),
+                                None => format!("+{} -{}", r.inserted, r.deleted),
+                            })
+                        }
                     }
                 }
             }
-        }
+        })
     });
     let loc = format!("/$/tasks/{}", task.id);
     Ok((
@@ -2135,8 +2146,76 @@ fn start_task(
         .into_response())
 }
 
-/// Count a merge's outcome in the merge metrics.
+/// The longest override reason and the most checks an audit event repeats. The core
+/// limits apply only once the caller is authorized, and a refused caller's text is
+/// logged too.
+const AUDIT_REASON_CHARS: usize = 512;
+const AUDIT_CHECKS: usize = 32;
+
+fn audit_reason(g: &sparkles::guard::GateOverride) -> String {
+    g.reason.chars().take(AUDIT_REASON_CHARS).collect()
+}
+
+fn audit_checks(g: &sparkles::guard::GateOverride) -> Vec<&str> {
+    g.checks
+        .iter()
+        .take(AUDIT_CHECKS)
+        .map(|c| match c.char_indices().nth(AUDIT_REASON_CHARS) {
+            Some((i, _)) => &c[..i],
+            None => c.as_str(),
+        })
+        .collect()
+}
+
+/// The `code` of an API error's body.
+fn api_code(e: &ApiError) -> &str {
+    e.1.get("code").and_then(J::as_str).unwrap_or("error")
+}
+
+/// Write the `gate_override` audit event of a merge that an override let through. The
+/// merge metrics count every merge outcome, on the request and the task path alike, so
+/// they write it.
+fn audit_gate_override(name: &str, r: &MergeReport) {
+    if let Some(ov) = r.gate.as_ref().and_then(|g| g.overridden.as_ref()) {
+        tracing::info!(
+            target: "sparkles::audit",
+            event = "gate_override",
+            principal = %ov.principal,
+            dataset = %name,
+            target_branch = ?r.target.branch,
+            reason = %audit_reason(ov),
+            checks = ?audit_checks(ov),
+            "a failing merge gate was overridden"
+        );
+    }
+}
+
+/// Write the `gate_override_refused` audit event of a merge that asked for a gate
+/// override and did not merge: the caller lacks `admin` on the target, the override
+/// does not cover the verdict, the merge failed otherwise, or it conflicts. `code` is
+/// the refusal's error code. A dry run that fails after the authorization check
+/// writes none, since it would not have merged in any case.
+fn audit_override_refused(name: &str, target: &str, g: &sparkles::guard::GateOverride, code: &str) {
+    tracing::warn!(
+        target: "sparkles::audit",
+        event = "gate_override_refused",
+        principal = %g.principal,
+        dataset = %name,
+        target_branch = %target,
+        code = %code,
+        reason = %audit_reason(g),
+        checks = ?audit_checks(g),
+        checks_named = g.checks.len(),
+        "a merge gate override was refused"
+    );
+}
+
+/// Count a merge's outcome in the merge metrics, and write the audit event of a merge
+/// that a gate override let through.
 pub(crate) fn count_outcome(st: &AppState, name: &str, out: &MergeOutcome, secs: f64) {
+    if let MergeOutcome::Merged(r) = out {
+        audit_gate_override(name, r);
+    }
     match out {
         MergeOutcome::Conflicts(c) => {
             let mut m = MERGES.lock();

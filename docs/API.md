@@ -5291,10 +5291,24 @@ An administrator of the target overrides a failing gate with
 must name every blocking check and comes with `expect` naming both heads, so it applies
 to the one merge the administrator saw. Without both heads the merge answers
 `400 invalid-merge`, and a caller without `admin` on the target gets `403`. A suite that
-could not be judged cannot be overridden. The override records the caller's
+could not be judged cannot be overridden, and neither can a check that timed out or
+could not run, since its suite was not judged either. The override records the caller's
 authenticated name and the reason. Changes to the required suites and accepted overrides
 are also written to the `sparkles::audit` log as `gate_requirement` and `gate_override`
-events.
+events, whether the merge answers at once or runs as a task with
+`Prefer: respond-async`. An override that does not merge writes a
+`gate_override_refused` event with the caller, the reason, the checks it names and the
+refusal's `code`. That covers a caller without `admin`, an override that does not cover
+the verdict, a merge that fails for another reason and a merge that conflicts. A dry
+run writes the event only for the authorization refusal, since it would not merge in any
+case. The event repeats at most 512 characters of the reason and the first 32 checks.
+
+The gate runs under the target's writer lock, so it always has a deadline. A request
+brings its own, and a merge task, which has no request deadline, gets the gate's
+default of 5 minutes. Each check also stops after 60 seconds by default. A check that
+reaches its bound ends with `check-timeout`, and a gate that reaches its deadline
+refuses the merge with `timeout`. Cancelling a merge task stops the check that is
+running, and the merge then writes nothing.
 
 Each gated merge writes one run record per required suite into the graph
 `urn:x-sparkles:checks:runs` in the merge commit itself. A record names the suite and its

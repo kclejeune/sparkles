@@ -12,14 +12,19 @@ bound to both expected heads, names every blocking check. Each gated merge write
 record into `urn:x-sparkles:checks:runs` in the merge commit, merges never carry that
 graph between branches, and `GET /$/gate/{ds}/{branch}/runs` marks a record stale when the
 suite or a shapes graph it read has changed. A replay into a gated branch answers
-`409 cannot-replay`, and a branch that requires suites keeps its protection. This
-completes roadmap item 1136.
+`409 cannot-replay`, and a branch that requires suites keeps its protection. The gate
+always has a deadline, 5 minutes for a merge task and 60 seconds for each check by
+default, and cancelling a merge task stops the running check. A check that timed out
+cannot be overridden. Accepted overrides are audited as `gate_override` on both the
+request and the task path, and refused ones as `gate_override_refused`. This completes
+roadmap item 1136.
 
 - **Format.** `branches.json` is stamped format 4 while a branch requires gate suites.
   Older builds refuse such a dataset.
 - **Rust compatibility.** `MergeOptions` has a new public field `gate_override`, and
   `MergeReport` has `gate`. `Error` has the variants `GateFailed` and `GateMissing`.
-  `sparkles::write_guard::install` also installs the merge gate.
+  `sparkles::write_guard::install` also installs the merge gate. `GateControls` has a
+  new public field `cancel`.
 
 ### View access by grant containment
 
