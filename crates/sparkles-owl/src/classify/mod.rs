@@ -2138,6 +2138,9 @@ pub struct Saturation {
     /// whether the last answer came from a data attempt
     #[cfg_attr(not(test), allow(dead_code))]
     dl_data_last: bool,
+    /// whether the last answer came from the pass after a declined data attempt, so that
+    /// an edit that cannot change the tier keeps that pass and its contexts
+    dl_data_declined: bool,
     /// in tests, the data attempt reads every atom as a body atom
     #[cfg(test)]
     dl_data_all_body: bool,
@@ -4343,6 +4346,7 @@ impl Saturation {
             dl_data_why: None,
             dl_data_atoms: None,
             dl_data_last: false,
+            dl_data_declined: false,
             #[cfg(test)]
             dl_data_all_body: false,
             #[cfg(test)]
@@ -9521,6 +9525,15 @@ impl Saturation {
         // at most four passes, and the last cannot ask for another.
         let mut discarded_peak = 0usize;
         self.dl_data_last = false;
+        // an edit after a declined attempt that cannot change the tier would decline again,
+        // so it runs as the pass without the attempt and keeps that pass's contexts
+        if std::mem::take(&mut self.dl_data_declined)
+            && changes
+                .as_ref()
+                .is_some_and(|c| c.added.iter().chain(c.removed).all(|k| tier_neutral(k)))
+        {
+            self.dl_data = DataMode::Off;
+        }
         loop {
             let pass_limits = Limits {
                 charge: Self::charge_drawing_on(limits, admitted),
@@ -9555,6 +9568,7 @@ impl Saturation {
                         self.kept = None;
                         self.dl_data_last = true;
                     }
+                    self.dl_data_declined = self.dl_data == DataMode::Off;
                     self.dl_data = DataMode::Probe;
                     r.2.peak_memory = r.2.peak_memory.max(discarded_peak);
                     return Ok(r);

@@ -182,13 +182,15 @@ built, it adds for each component the valid clauses `⊓S ⊑ ⊔Q` that no othe
 clause subsumes, where `S` ranges over every atom of the component and `Q` over the atoms
 that occur in negative positions. A clause with at most one disjunct becomes an inclusion,
 and Tier D's saturation needs no theory rule. The enumeration visits `S` by size and then
-`Q` by size, and it stops at 65,536 visited sets and checks per component. The pass
+`Q` by size, and it stops at 65,536 visited sets and checks per component, so a component
+with sixteen or more atoms declines before its first check. The pass
 declines as a whole, and the run builds as before data attempts, when the EL
 normalization uses an axiom in part, when Tier D leaves out any axiom outside OWL 2 EL,
 when an enumeration passes its cap or a checker bound, or when it meets a value space the
 checker does not count. A deadline, cancellation or memory stop during the enumeration
 stops the run as it would stop any other Tier D run. A data attempt keeps no contexts for
-the next run, so the next edit classifies from nothing. Item 1387 follows that cost
+the next run, so the next edit classifies from nothing. After a declined attempt, an edit
+that cannot change the tier runs as the pass without the attempt and keeps its contexts. Item 1387 follows that cost
 together with the probe pass. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0` turns
 off, compares the two paths.
 Universal, maximum and exact data restrictions on the left, `DisjointDataProperties`,

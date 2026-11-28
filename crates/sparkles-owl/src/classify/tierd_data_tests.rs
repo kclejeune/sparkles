@@ -568,3 +568,133 @@ fn a_data_attempt_takes_the_data_and_the_next_edit_runs_from_nothing() {
     assert!(!out.stats.incremental);
     assert!(sat.excluded().is_empty(), "{:?}", sat.excluded());
 }
+
+#[test]
+fn a_component_past_the_cap_declines_before_any_check() {
+    // 80 atoms of one property: 2^80 sets of heads, which decline at once
+    let mut body = String::new();
+    for i in 0..80 {
+        body.push_str(&format!(
+            "SubClassOf(:A{i} DataSomeValuesFrom(:d DataOneOf(\"{i:0>120}\"^^xsd:string \"x{i:0>120}\"^^xsd:string)))\n"
+        ));
+    }
+    let (sat, a, stats) = run(&body, Opts::default());
+    assert!(!sat.dl_data_last);
+    assert!(
+        sat.dl_data_why
+            .as_deref()
+            .is_some_and(|w| w.contains("Cap")),
+        "{:?}",
+        sat.dl_data_why
+    );
+    let (_, b, base) = run(
+        &body,
+        Opts {
+            no_probe: true,
+            ..Opts::default()
+        },
+    );
+    assert_eq!(a, b);
+    // the discarded passes cost about what the run without them costs
+    assert!(
+        stats.peak_memory <= base.peak_memory.saturating_mul(2).saturating_add(1 << 20),
+        "{} against {}",
+        stats.peak_memory,
+        base.peak_memory
+    );
+}
+
+#[test]
+fn an_edit_that_cannot_change_the_tier_after_a_decline_stays_incremental() {
+    let body = format!(
+        "SubClassOf(DataAllValuesFrom(:d xsd:boolean) :C)\n\
+         SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n{UNION}"
+    );
+    let add = axioms("SubClassOf(:W :V)");
+    let add_refs: Vec<&AxiomKind> = add.iter().collect();
+    let mut incremental = Vec::new();
+    for no_probe in [false, true] {
+        let o = Opts {
+            no_probe,
+            ..Opts::default()
+        };
+        let mut held = axioms(&body);
+        let mut sat = fresh(o);
+        let all: Vec<&AxiomKind> = held.iter().collect();
+        sat.saturate(&all, None, &limits(o)).unwrap();
+        assert!(!sat.dl_data_last);
+        held.extend(add.iter().cloned());
+        let all: Vec<&AxiomKind> = held.iter().collect();
+        let out = sat
+            .saturate(
+                &all,
+                Some(Changes {
+                    added: &add_refs,
+                    removed: &[],
+                }),
+                &limits(o),
+            )
+            .unwrap();
+        incremental.push(out.stats.incremental);
+    }
+    assert_eq!(incremental[0], incremental[1], "{incremental:?}");
+}
+
+#[test]
+fn property_disjointness_and_datatype_definitions_answer_as_the_run_without_the_attempt() {
+    for extra in [
+        "DisjointDataProperties(:d :e)\nSubClassOf(:B DataHasValue(:e \"1\"^^xsd:integer))",
+        "DatatypeDefinition(:small DatatypeRestriction(xsd:integer xsd:maxInclusive \"3\"^^xsd:integer))\nSubClassOf(:B DataSomeValuesFrom(:d :small))",
+    ] {
+        let body = format!(
+            "{extra}\n\
+             SubClassOf(:A DataHasValue(:d \"1\"^^xsd:integer))\n{UNION}"
+        );
+        let (sat, a, _) = run(&body, Opts::default());
+        assert!(!sat.dl_data_last, "{body}");
+        assert_eq!(a, baseline(&body), "{body}");
+    }
+}
+
+#[test]
+fn a_cancellation_during_the_attempt_stops_the_run() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let body = format!(
+        "FunctionalDataProperty(:d)\n\
+         SubClassOf(:A ObjectUnionOf(:B DataHasValue(:d \"1\"^^xsd:integer)))\n\
+         SubClassOf(:A ObjectUnionOf(:C DataHasValue(:d \"2\"^^xsd:integer)))\n\
+         SubClassOf(:B :E)\n\
+         SubClassOf(:C :E)\n{UNION}"
+    );
+    let (_, full, _) = run(&body, Opts::default());
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let mut stopped = 0;
+    for k in 0..400 {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let l = Limits {
+            threads: 1,
+            // once it answers true it stays true, as a caller's flag does
+            cancelled: Some(Arc::new(move || c.fetch_add(1, Ordering::Relaxed) >= k)),
+            ..Limits::default()
+        };
+        let mut sat = fresh(Opts::default());
+        match sat.saturate(&all, None, &l) {
+            Err(Error::Cancelled) => stopped += 1,
+            Ok(out) => {
+                // a run that the cancellation missed answers in full, never as the
+                // run without the attempt
+                assert!(sat.dl_data_last, "k = {k}");
+                assert_eq!(
+                    answer(&sat, out.consistent, &classes(&body)),
+                    full,
+                    "k = {k}"
+                );
+            }
+            Err(e) => panic!("k = {k}: {e:?}"),
+        }
+    }
+    assert!(stopped > 0);
+}

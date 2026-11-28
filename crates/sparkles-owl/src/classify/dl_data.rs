@@ -336,6 +336,14 @@ pub fn clauses(r: &mut Ranges, c: &Component<'_>, l: &Limits<'_>) -> Outcome {
     else {
         return Outcome::Declined(Declined::Negation);
     };
+    // every set of heads is visited, so 2^heads visits past the cap decline before any check
+    if u32::try_from(c.heads.len())
+        .ok()
+        .and_then(|n| 1usize.checked_shl(n))
+        .is_none_or(|sets| sets > l.cap)
+    {
+        return Outcome::Declined(Declined::Cap);
+    }
     let mut run = Run {
         c,
         l,
