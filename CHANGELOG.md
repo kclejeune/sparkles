@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Faster failed counting attempts in OWL classification
+
+A classification with counting requested, whose counting run passes its bound, now costs
+little more than the classification without counting. The run that starts again without
+counting takes the attempt policy of a run without counting, with the bound of
+`Limits::dl_attempt_work`, the limit on the width of a product on one thread and the
+driver without steps, where it had a bound of 4 million conclusions of its own. A run that
+counts also charges the candidate entries that its Pred rule reads to its bound, one
+conclusion for every 16, and checks its bounds during those scans, so that an attempt that
+reads millions of restrictions without deriving anything gives up. On one thread
+ore_ont_541 of the ORE 2015 DL sample with counting requested takes 1.08 times its run
+without counting, where it took 3.39 to 3.51 times, and ore_ont_14817 takes 1.23 to 1.49
+times, where it took 3.35 to 3.74 times. The 206 development files that give a
+taxonomy give the same taxonomies with counting as before. On four threads the run after
+a failed attempt no longer ends at 4 million conclusions, so ore_ont_14817 and
+ore_ont_9663 with counting requested cost about what their runs without counting cost.
+`Stats::dl_work` counts the charged entries with the conclusions. Counting stays off by
+default.
+
 ### Combined SHACL and ShEx write-time validation
 
 A dataset can enforce both languages with independent modes, data graphs and baseline

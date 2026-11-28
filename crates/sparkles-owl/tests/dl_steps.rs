@@ -172,10 +172,13 @@ fn steps(threads: usize) -> Limits {
     }
 }
 
-/// Every counting case derives the same conclusions and gives the same answer on one,
-/// two, four and eight threads by default, whether it stays within the default bound
-/// or passes it. A run that stays within it and takes the case whole has HermiT's
-/// answer, and every other answer is among HermiT's subsumptions.
+/// Every counting case keeps or passes the default bound in the same way on one, two,
+/// four and eight threads by default, and a case that keeps it derives the same
+/// conclusions and gives the same answer on each. A case that passes it goes on with the
+/// attempt of a run without counting (item 1395), whose outcome on several threads can
+/// depend on the schedule, as that of any such attempt can. A run that stays within the
+/// bound and takes the case whole has HermiT's answer, and every other answer is among
+/// HermiT's subsumptions.
 #[test]
 fn a_run_in_steps_derives_the_same_on_every_number_of_threads() {
     let mut failures = Vec::new();
@@ -183,8 +186,16 @@ fn a_run_in_steps_derives_the_same_on_every_number_of_threads() {
     for case in &cases() {
         let first = outcome(case, &steps(1));
         for threads in [2, 4, 8] {
-            if outcome(case, &steps(threads)) != first {
+            let other = outcome(case, &steps(threads));
+            if other.2[1] != first.2[1] {
+                failures.push(format!(
+                    "{}: {threads} threads pass the bound differently from one",
+                    case.stem
+                ));
+            } else if !first.2[1] && other != first {
                 failures.push(format!("{}: {threads} threads differ from one", case.stem));
+            } else if !other.0.0.is_subset(&case.want) {
+                failures.push(format!("{}: not entailed on {threads} threads", case.stem));
             }
         }
         let ((got, whole), _, [over, counting_over, _]) = first;
