@@ -107,7 +107,14 @@ used in part. General composition through the top object property, canonical XML
 ill-typed literal semantics and datatypes outside the supported map remain in item 663.
 Item 692 runs the Horn
 rules on ontologies with individuals, functional data properties and top properties, as
-[The Horn rules with individuals](#the-horn-rules-with-individuals) describes.
+[The Horn rules with individuals](#the-horn-rules-with-individuals) describes. Item 885
+timed the 47 files of item 692's comparison against Konclude 0.7.0-1138 on `atlas` on one
+and four threads at commit a599af6a. The classifier gave HermiT's taxonomy on the 44 files
+with a HermiT reference and Konclude's on the other three, and it was faster than Konclude
+on every file in every round, at 0.087 of Konclude's classification time in geometric mean
+on one thread and 0.084 on four, as the
+[measurements](../../benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude)
+record.
 
 Item 694 exposes EL-only (ELK) classification across the Rust API, HTTP routes, CLI and
 Python, Node.js and JVM bindings and keys the dataset's kept classification cache by

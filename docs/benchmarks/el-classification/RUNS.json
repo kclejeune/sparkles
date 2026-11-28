@@ -1710,6 +1710,67 @@
     }
    },
    "metadata_note": "Manual generated-corpus agreement and accounting record for items 1231 and 1247 on boat:bx_azx7qhs7."
+  },
+  {
+   "run_id": "sha256-fb985e8c37ab23502b6aadf6b820071703681bb1f57e7307f00a175f862836ea",
+   "path": "runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json",
+   "sha256": "fb985e8c37ab23502b6aadf6b820071703681bb1f57e7307f00a175f862836ea",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "the 47 Horn files with individuals, functional data properties or top properties of the ORE 2015 DL development set (affected-files.txt), the files of roadmap item 692's comparison",
+    "manifest": {
+     "commit": "a599af6a",
+     "binary": "crates/sparkles-owl/examples/el_classify.rs",
+     "binary_sha256": {
+      "bin/sparkles": "95a543b33be7f38d758a8d4d60eeb05268b226ebd7e2d8ac6aaa27f2e2a1047b"
+     },
+     "build": "mbx build --release -p sparkles-owl --example el_classify (mbx 1.31.0) on wally in a clean detached worktree at a599af6a00f6170474149fa7d4692c7404fa706c, copied to atlas through stanley with matching sha256.",
+     "konclude": {
+      "version": "0.7.0-1138",
+      "store_path": "/nix/store/wdpc7cr8as4kscxmaxlf7wh9rhayd0r6-konclude-0.7.0-1138",
+      "package": "nix/reasoners konclude, copied from stanley to atlas with nix copy",
+      "driver": "scripts/elk-compare/konclude.py sha256 42eb3da4d10c2627b43bd7c13fdef4bbe9f14ce2959e6c63d38f39e5188f7d83"
+     },
+     "hermit": {
+      "version": "1.4.5.519",
+      "references": "the HermiT references of roadmap item 692 (runs/2026-11-10-horn-individuals-atlas-0f944b5c, hermit-references.log.txt), 44 of the 47 files, hashes in hermit-references.sha256"
+     },
+     "judges": {
+      "scripts/elk-compare/ours-compare.py": "29df36691636275a88d7121916cd6727dbbd8dcde9788ac6c93cd867746051d9",
+      "scripts/el-oracle.py": "3de919bd5fc88b11a7f2915f4b49e3677c2992c2fc633bb6e96b547b5b67e06a"
+     },
+     "data": "the ORE 2015 sample from Zenodo record 18578, the 47 development files of item 692's affected-files.txt as item 692 extracted them, sha256 in files.sha256. No file of the held-out set was read."
+    },
+    "settings": {
+     "rounds": 3,
+     "threads": [
+      1,
+      4
+     ],
+     "sparkles_repeat": 3,
+     "sparkles_repeat_large": {
+      "ore_ont_8737": 1,
+      "ore_ont_16744": 1
+     },
+     "konclude_processes_per_round": 1,
+     "memory_max": "13G",
+     "memory_swap_max": "0",
+     "timeout_s": 900
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "atlas",
+      "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+      "cpus": 20,
+      "ram_mib": 15614,
+      "kernel": "7.3.3"
+     },
+     "method": "timing885.sh.txt runs as the systemd user unit wc885-timing on atlas under flock ~/lanes/.bench.lock and ~/lanes/.heavy.lock, with nothing else running on the host. Three rounds over affected-files.txt, each file on one and then four threads, Sparkles and Konclude in turn with the order alternating by round, every process in a 13G scope without swap and a 900 s limit. Sparkles' round value is its process's median classification (classifyMedianMs), which excludes reading the file. Konclude's round value is one process's classifyMs from scripts/elk-compare/konclude.py, Konclude's logged total processing time minus its parse, which covers the classification and the written hierarchy. The table takes the median over the rounds. The process columns set Sparkles' read plus first classification against Konclude's whole process wall time. Round 1 wrote both taxonomies, and judge885.sh.txt judged them on stanley against HermiT 1.4.5.519, or against Konclude where HermiT has no reference, with ours-compare.py for Sparkles and el-oracle.py for Konclude. analyze885.py.txt builds rows.jsonl and table.md.",
+     "kind": "measurement"
+    }
+   }
   }
  ]
 }
