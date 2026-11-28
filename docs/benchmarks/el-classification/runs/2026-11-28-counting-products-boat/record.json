@@ -10,10 +10,14 @@
     "tip_sources_sha256": {
       "crates/sparkles-owl/src/classify/dl_rules.rs": "612c7aa8eef3dda8f35eeca3a5fa4ab5931e8b599a07ce9df800b103cfa86e82",
       "crates/sparkles-owl/src/classify/saturate.rs": "3790e92e7944df3d94a543efd97c29c5d9d8916cddd231f8af7f96fdd1dcfd65"
+    },
+    "candidate": {
+      "patch": "candidate/c1.patch on a599af6a, which also pruned in contexts that promote to the root and is not the committed rule",
+      "binary_sha256": "1654153b5fccb4e29f97c9dcc4c5f46c2c2b1b4dcc38a052d6a93aa1cf4494b8"
     }
   },
-  "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify for the base and the tip on the same worker. hunt.py from the item 1229 agreement record ran each input with default bounds, cautious and eager expansion on one and four threads, with a 120 second limit, and HermiT 1.4.5.519 checked consistency, unsatisfiable named classes and the named subsumption closure of every complete answer. The generated sets ran with --rooted --counting. The gate corpora ran with --rooted --counting, --rooted and --counting. The residual runs repeated the tip on the configurations that item 1229's baseline completed correctly and the tip did not, with SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 or SPARKLES_ROOTED_EQ_KNOWN=1. The f1 runs raised the bound to 8,388,608 conclusions to record each file's need. with-term-gate.txt counts the qualified rule's scans through with_term on one thread with a diagnostic build. No timings were compared.",
-  "raw_sha256": "0eecba7f48288cbf5f82026c28160047190ed1e5691dff0137cbedad787f93e5",
+  "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify for the base and the tip on the same worker. hunt.py from the item 1229 agreement record ran each input with default bounds, cautious and eager expansion on one and four threads, with a 120 second limit, and HermiT 1.4.5.519 checked consistency, unsatisfiable named classes and the named subsumption closure of every complete answer. The generated sets ran with --rooted --counting. The gate corpora ran with --rooted --counting, --rooted and --counting. The residual runs repeated the tip on the configurations that item 1229's baseline completed correctly and the tip did not, with SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 or SPARKLES_ROOTED_EQ_KNOWN=1. The f1 runs raised the bound to 8,388,608 conclusions to record each file's need. with-term-gate.txt counts the qualified rule's scans through with_term on one thread with a diagnostic build. No timings were compared. Both builds rejected the same 2,844 gate runs at parse time on every route. The candidate's rows on the generated sets are kept under candidate/.",
+  "raw_sha256": "130eb4b303523e682be45c236e4c08e143058c2308a46dd06a46b7e273c4a18e",
   "results": {
     "at": {
       "base": {
@@ -91,6 +95,23 @@
     "with_term_scans": {
       "inputs": 23329,
       "inputs_with_scans": 1
+    },
+    "gate_parse_rejections": {
+      "base": 2844,
+      "tip": 2844
+    },
+    "promoting_contexts": {
+      "counting_bound": 262144,
+      "a1002392": {
+        "base": 276226,
+        "tip": 266240,
+        "candidate": 261882
+      },
+      "q2002589": {
+        "base": 384826,
+        "tip": 298584,
+        "candidate": 251350
+      }
     }
   }
 }

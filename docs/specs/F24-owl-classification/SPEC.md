@@ -6446,22 +6446,24 @@ from HermiT's, and the conclusions of the configurations that both versions comp
 fell by 0.46% and 0.41%. The rooted counting runs of the generated and fixture gate
 corpora, 90,472 in all, gain the answers of f1-chain c2766 and c3138 on one and four
 threads. They lose none, give no answer that differs from HermiT's and derive 0.36%
-fewer conclusions.
+fewer conclusions. Both builds reject the same 2,844 gate runs at parse time.
 
 Against the baseline `05e2278e` of item 1229, 130 formerly correct configurations of
 the at-most set and 218 of the qualified set still pass the bound. Every one of them
 finishes when the at-most rule at individuals is off, so the cost is that rule's. Most of
 their conclusions are equality steps on the disjunctive equality clauses that Pred
-brings from the root, and in a trace of a1000015 they make 1.49 million of its 1.70
+brings from the root, and in a trace of a1000015 they make 1.49 million of its 1.68
 million conclusions. Shared root facts finish 4 of the at-most configurations and 62 of the
 qualified ones, and constant merging or the equality rewrites to known query atoms each
 finish 8 of the qualified ones, all with HermiT's answers. Item 1465 follows them.
 
-A hypothetical successor with an empty core derives every choice, as above. If it took
-only the least choices, a1002392 of the at-most set and q2002589 of the qualified set
-would finish on one and four threads with HermiT's answers, where the counting rules now
-stop after 471 and 5,628 conclusions. Item 1467 follows the proof that such a context
-can leave a choice out.
+A hypothetical successor with an empty core derives every choice, as above. The rule
+takes a1002392 of the at-most set from 276,226 conclusions to 266,240 and q2002589 of
+the qualified set from 384,826 to 298,584, against the counting bound of 262,144, so both
+still fall back. A candidate that also took only the least choices in such a context
+finished them after 261,882 and 251,350 conclusions on one and four threads with
+HermiT's answers. Item 1467 follows the proof that such a context can leave a choice
+out.
 
 The qualified rule at a term other than a constant reads every clause indexed at that
 term through `with_term(d, t)` and tests each clause's maximal literals. On one thread

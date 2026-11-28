@@ -51,7 +51,8 @@ hold every row.
 | Gate corpora, rooted | 90,472 | 17,922 | 17,926 | 0 | 0 | -0.33% |
 | Gate corpora, counting | 90,472 | 5,992 | 5,992 | 0 | 0 | 0.00% |
 
-The conclusions column compares the configurations that both builds complete. The
+The conclusions column compares the configurations that both builds complete. Both
+builds reject the same 2,844 gate runs at parse time, and the run counts include them. The
 gate corpora gain f1-chain c2766 and c3138 on one and four threads with cautious
 expansion. With the bound raised, c2766 needs 482,968 conclusions instead of 532,319
 against the rooted bound of 524,288. Against the baseline `05e2278e` of the previous
