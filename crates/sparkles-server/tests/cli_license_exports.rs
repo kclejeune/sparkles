@@ -586,4 +586,53 @@ graphs = ["{PUBLIC}"]
         assert!(!settled.headers().contains_key("Sparkles-License-Warning"));
         drop(server);
     }
+
+    #[test]
+    fn branch_ff_replay_checks_later_source_loads_in_main_sequence_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = fixture(root);
+        let auth = auth(root, &["replay"]);
+        {
+            let main = Store::open(&db, Default::default()).unwrap();
+            main.create_branch("replay", &Default::default()).unwrap();
+        }
+        let (server, url, client) = start(root, &db, &auth);
+        let _load_commit = load(&client, &url, "restricted", "CC-BY-NC-4.0");
+        let replayed = client
+            .post(format!("{url}/$/merge/wiki"))
+            .basic_auth("operator", Some(PASSWORD))
+            .header("content-type", "application/json")
+            .body(r#"{"source":"main","target":"replay","ff":"replay"}"#)
+            .send()
+            .unwrap();
+        assert_eq!(replayed.status(), 200, "{}", replayed.text().unwrap());
+        assert_blocked(&client, &url, "wiki@replay");
+        for enforce in [false, true] {
+            let public = read(&client, &url, "wiki@replay", "reader", PUBLIC, enforce);
+            assert_eq!(public.status(), 200, "{}", public.text().unwrap());
+            assert!(!public.headers().contains_key("Sparkles-License-Warning"));
+        }
+        let hidden = read(&client, &url, "wiki@replay", "reader", GRAPH, true);
+        assert_eq!(hidden.status(), 404);
+        drop(server);
+
+        let out = root.join("git");
+        let result = run(
+            &db,
+            &["git", "export"],
+            &[
+                "--branch",
+                "replay",
+                "--out",
+                out.to_str().unwrap(),
+                "--mode",
+                "squash",
+                "--license-policy",
+                "enforce",
+            ],
+        );
+        expect(&result, false, Some("license-policy-refused"));
+        assert!(!out.exists());
+    }
 }

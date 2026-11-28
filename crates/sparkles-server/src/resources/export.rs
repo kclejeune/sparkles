@@ -446,6 +446,11 @@ impl DatasetCut<'_> {
                 control.check(&resources.stop)?;
                 let next = seq.checked_sub(1);
                 let Ok(manifest) = load::read_manifest_for_export(resources, self.main, seq) else {
+                    if !history && self.main.root().is_none() && self.main.commit(seq).is_none() {
+                        // In-memory commit ring eviction drops older manifests; the
+                        // pruned-prefix break already covers commits below the ring.
+                        return Ok(false);
+                    }
                     tracing::warn!(
                         target: "sparkles::resources",
                         dataset = self.name,

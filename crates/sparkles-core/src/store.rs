@@ -5588,7 +5588,12 @@ impl Store {
     /// The most recent merge, replay or gap in retained commit provenance in
     /// `(after, through]`. A pruned prefix ends immediately before the first record.
     pub fn latest_provenance_break(&self, after: u64, through: u64) -> Option<u64> {
-        self.catalog.lock().latest_provenance_break(after, through)
+        let catalog_break = self.catalog.lock().latest_provenance_break(after, through);
+        let merge_break = self.branching.merges.lock().latest_in(after, through);
+        match (catalog_break, merge_break) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// A page of the commit catalog.

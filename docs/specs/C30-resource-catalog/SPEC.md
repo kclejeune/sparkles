@@ -370,10 +370,10 @@ The header read runs through `CallerContext::read_options`, so it meets the serv
 query timeout and budgets. The install writes through the prefixes settings kind. The
 administrative routes read the file under one lock and parse at most 16 MiB per
 request. Export checks on Unix reuse one parsed catalog while the file's identity
-and timestamps match, so they also pick up operator edits. Commit catalogs index
-the sequence numbers of retained merges and replays in memory. The index adds
-one sequence number per break and lets source checks find a break without paging
-through ordinary commits.
+and timestamps match, so they also pick up operator edits. Commit catalogs and merge
+logs index the sequence numbers of retained merges, cherry-picks, reverts and replays
+in memory. The index adds one sequence number per break and lets source checks find a
+break without paging through ordinary commits.
 
 A version of a dataset resource can record its graphs and their sources by hand.
 Phase 2 can also load that record as a recipe and record its provenance automatically.

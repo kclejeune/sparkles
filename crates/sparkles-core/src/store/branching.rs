@@ -499,6 +499,15 @@ impl MergeLog {
             .ok()
             .map(|i| self.recs[i])
     }
+
+    pub fn latest_in(&self, after: u64, through: u64) -> Option<u64> {
+        if after >= through {
+            return None;
+        }
+        let pos = self.recs.partition_point(|r| r.seq <= through);
+        let seq = pos.checked_sub(1).map(|i| self.recs[i].seq)?;
+        (seq > after).then_some(seq)
+    }
 }
 
 // ----------------------------------------------------------- store identity ------
