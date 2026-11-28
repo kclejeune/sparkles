@@ -32,6 +32,18 @@ verdict under `merge.gate`. `GET /$/gate/{ds}/{branch}/runs` is paged with `limi
 visible only to readers of both branches, request merges stop when the client
 disconnects, and replays never carry the runs graph.
 
+A merge task names the incarnations of both branches and is bound to them, so a branch
+listed again under a name neither sees the task nor receives its merge. A cherry-pick
+checks a pinned source identity, and the HTTP pick routes refuse `expect.sourceId`. Each
+check's result is charged against the gate's 64 MiB report budget as it is retained, a
+message keeps at most 4 KiB, and once the budget is spent the later suites are not read.
+A history page selects a bounded set of records, decodes at most 16 MiB past its first
+merge and passes over a merge past 80 MiB. Setting required suites refuses when the
+branch was replaced meanwhile. A graph-restricted MCP merge into a gated branch is also
+refused under the target's writer. The gate and the history read stored queries from
+the dataset's open catalog. `gate_requirement` is written by the worker that saves the
+suites.
+
 - **Format.** `branches.json` is stamped format 4 while a branch requires gate suites.
   Older builds refuse such a dataset.
 - **Rust compatibility.** `MergeOptions` has a new public field `gate_override`, and
@@ -39,7 +51,10 @@ disconnects, and replays never carry the runs graph.
   `sparkles::write_guard::install` also installs the merge gate. `GateControls` has
   new public fields `cancel` and `pool`. `MergeOptions` also has `expect_source_id` and
   `gate_limits`, `GateOptions` has `limits`, `GateVerdict` has `source` and `target`,
-  `RequiredSuite` has `inputs`, and `Preview` has `gate`.
+  `RequiredSuite` has `inputs`, and `Preview` has `gate`. `MergeOptions` has
+  `whole_access_required`, `GateBudgets` has `gate_report_bytes`, and
+  `DatasetState::queries` is an `Arc<stored::Catalog>`. `sparkles::gate::merge::install`
+  keeps a gate that is already installed.
 
 ### View access by grant containment
 

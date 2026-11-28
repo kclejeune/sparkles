@@ -457,10 +457,10 @@ fn a_run_is_stale_once_its_stored_query_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let ds = Dataset::open(dir.path().join("ds")).unwrap();
     let text = "SELECT ?s WHERE { ?s a <urn:Bad> }";
-    let catalog = crate::stored::Catalog::open(ds.store().root()).unwrap();
     let def: crate::stored::Definition =
         serde_json::from_value(serde_json::json!({ "query": text })).unwrap();
-    catalog.put("bad", def, Default::default()).unwrap();
+    // through the dataset, whose open catalog its merge gate reads
+    ds.queries().put("bad", def, Default::default()).unwrap();
     let digest = sparkles_core::managed::settings_digest(text.as_bytes());
     ds.update(&format!(
         "PREFIX chk: <urn:x-sparkles:checks#>
@@ -488,4 +488,235 @@ fn a_run_is_stale_once_its_stored_query_is_gone() {
     let gone = crate::stored::Catalog::open(ds.store().root()).unwrap();
     let mut stale = super::merge::Staleness::new(&snap, Some(&gone), None, None);
     assert_eq!(stale.of(&records[0]).unwrap(), vec![CHECK.to_string()]);
+}
+
+/// A budget stop of a blocking check leaves its suite unjudged, so even an override
+/// that names every blocking check does not cover it, while an advisory check past a
+/// budget is reported and does not change the verdict (C31).
+#[test]
+fn a_budget_stop_is_never_overridden_and_an_advisory_one_never_blocks() {
+    let (_dir, ds) = gated_by("SELECT ?s WHERE { ?s ?p ?o . ?t ?q ?u }");
+    let dev = ds.branch("dev").unwrap();
+    let values: String = (0..50)
+        .map(|i| format!("<urn:s{i}> <urn:n> {i} . "))
+        .collect();
+    dev.update(&format!("INSERT DATA {{ {values} }}")).unwrap();
+    let limits = sparkles_core::guard::GateLimits {
+        max_rows_produced: Some(100),
+        ..Default::default()
+    };
+    let o = MergeOptions {
+        expect_source: Some(dev.store().head_commit().seq),
+        expect_target: Some(ds.store().head_commit().seq),
+        expect_source_id: Some(dev.store().branch_id()),
+        expect_target_id: Some(ds.store().branch_id()),
+        gate_override: Some(GateOverride {
+            principal: "user:admin".into(),
+            reason: "every blocking check".into(),
+            checks: vec![CHECK.into()],
+        }),
+        gate_limits: limits.clone(),
+        ..Default::default()
+    };
+    let e = ds.merge("dev", MAIN, &o).unwrap_err();
+    let Error::GateFailed(v) = &e else {
+        panic!("not refused by the gate: {e}");
+    };
+    assert_eq!(v.suites[0].error.as_deref(), Some("budget-exceeded"));
+    assert!(v.overridden.is_none());
+    // the same check as an advisory one: reported, and the suite passes
+    let advisory = "urn:example:advisory";
+    let check = "urn:example:advisory#big";
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("ds")).unwrap();
+    ds.update(&format!(
+        "PREFIX chk: <urn:x-sparkles:checks#>
+         INSERT DATA {{ GRAPH <{advisory}> {{
+           <{advisory}> a chk:Suite ; chk:check <{check}> .
+           <{check}> a chk:QueryCheck ;
+             chk:severity <http://www.w3.org/ns/shacl#Warning> ;
+             chk:query \"SELECT ?s WHERE {{ ?s ?p ?o . ?t ?q ?u }}\" .
+         }} }}"
+    ))
+    .unwrap();
+    ds.set_branch_protected(MAIN, true).unwrap();
+    require(ds.store(), MAIN, &[advisory.to_string()]).unwrap();
+    ds.create_branch("dev", &BranchOptions::default()).unwrap();
+    ds.branch("dev")
+        .unwrap()
+        .update(&format!("INSERT DATA {{ {values} }}"))
+        .unwrap();
+    let o = MergeOptions {
+        gate_limits: limits,
+        ..Default::default()
+    };
+    let r = match ds.merge("dev", MAIN, &o).unwrap() {
+        MergeOutcome::Merged(r) => r,
+        o => panic!("{o:?}"),
+    };
+    let g = r.gate.unwrap();
+    assert!(g.passed, "{g:?}");
+    assert_eq!(g.suites[0].error, None);
+    assert_eq!(
+        g.suites[0].report_json["results"][0]["code"],
+        "budget-exceeded"
+    );
+}
+
+/// A gate charges each check's result against its report budget as it is retained: the
+/// suite whose results pass it is unjudged with `gate-report-too-large`, and every later
+/// suite is marked the same way without being read (C31).
+#[test]
+fn a_gate_past_its_report_budget_reads_no_later_suite() {
+    let (_dir, ds) = gated();
+    let pinned = ds.store().required_suites(MAIN).unwrap();
+    let mut required = pinned.clone();
+    // a suite the branch does not hold: read, it would be `suite-missing`
+    required.push(sparkles_core::store::RequiredSuite {
+        iri: "urn:example:later".into(),
+        revision: format!("sha256:{}", "b".repeat(64)),
+        inputs: Default::default(),
+    });
+    ds.store().set_required_suites(MAIN, &required).unwrap();
+    ds.store().set_merge_gate(Some(std::sync::Arc::new(
+        super::merge::SuiteGate::new(ds.store().root()).with_budgets(super::merge::GateBudgets {
+            gate_report_bytes: 300,
+            ..Default::default()
+        }),
+    )));
+    ds.branch("dev")
+        .unwrap()
+        .update("INSERT DATA { <urn:x> a <urn:Bad> }")
+        .unwrap();
+    let e = ds.merge("dev", MAIN, &Default::default()).unwrap_err();
+    let Error::GateFailed(v) = &e else {
+        panic!("not refused by the gate: {e}");
+    };
+    let codes: Vec<Option<&str>> = v.suites.iter().map(|s| s.error.as_deref()).collect();
+    assert_eq!(
+        codes,
+        vec![Some("gate-report-too-large"), Some("gate-report-too-large")],
+        "{v:?}"
+    );
+}
+
+/// A page of run history holds whole merges within its decode budgets and passes over
+/// subjects a gate cannot have written: an index past the most required suites, a name
+/// that is not the one a gate writes, and the records of a merge past its budget,
+/// after which the cursor still moves on (C31).
+#[test]
+fn a_page_of_run_history_holds_whole_merges_within_its_bounds() {
+    use super::merge::{RunsBudget, runs_page_within};
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("ds")).unwrap();
+    let id = ds.store().branch_id().to_string();
+    let prefix = format!("urn:x-sparkles:checks:run:{id}:");
+    let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
+        sparkles_core::guard::RUNS_GRAPH,
+    ));
+    let chk = |l: &str| oxrdf::NamedNode::new_unchecked(format!("{}{l}", super::NS));
+    let mut txn = ds.store().write();
+    let mut labels = std::collections::HashMap::new();
+    let mut add = |subject: String, parent: u64, report: usize| {
+        let s = oxrdf::NamedNode::new_unchecked(subject);
+        let lit = |v: String| oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(v));
+        for (p, o) in [
+            (
+                oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+                oxrdf::Term::NamedNode(chk("Run")),
+            ),
+            (chk("targetBranch"), lit(id.clone())),
+            (chk("parentCommit"), lit(parent.to_string())),
+            (chk("report"), lit(format!("\"{}\"", "r".repeat(report)))),
+        ] {
+            let q = oxrdf::Quad::new(s.clone(), p, o, g.clone());
+            let ids = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(ids).unwrap();
+        }
+    };
+    for parent in 1..=5 {
+        add(format!("{prefix}{parent}:0"), parent, 10);
+    }
+    // the second record of merge 2 brings it past the merge budget
+    add(format!("{prefix}2:1"), 2, 10_000);
+    add(format!("{prefix}3:1"), 3, 10);
+    // not names a gate writes
+    add(format!("{prefix}40:40"), 40, 10);
+    add(format!("{prefix}05:0"), 5, 10);
+    add(format!("{prefix}6:+0"), 6, 10);
+    txn.commit().unwrap();
+    let snap = ds.store().snapshot();
+    let budget = RunsBudget {
+        page_bytes: usize::MAX,
+        merge_bytes: 5_000,
+    };
+    let parents = |p: &super::merge::RunsPage| -> Vec<u64> {
+        p.runs.iter().map(|r| r.parent_commit).collect()
+    };
+    let page = |after, limit, budget| {
+        runs_page_within(&snap, &id, after, limit, budget, None, None).unwrap()
+    };
+    let first = page(None, 2, budget);
+    assert_eq!(parents(&first), vec![1], "merge 2 is passed over whole");
+    assert_eq!(first.next, Some(2));
+    let second = page(first.next, 2, budget);
+    assert_eq!(parents(&second), vec![3, 3], "a whole merge");
+    assert_eq!(second.next, Some(3));
+    let third = page(second.next, 2, budget);
+    assert_eq!(parents(&third), vec![4, 5]);
+    assert_eq!(third.next, None, "nothing past merge 5 is a gate's record");
+    // a page past its byte budget ends after its first merge
+    let small = RunsBudget {
+        page_bytes: 1,
+        merge_bytes: 5_000,
+    };
+    let one = page(None, 10, small);
+    assert_eq!(parents(&one), vec![1]);
+    assert_eq!(one.next, Some(1));
+}
+
+/// A run history with more merges than a page's selection holds is paged to its end, each
+/// merge once and in order, as the selection passes over the larger ones (C31).
+#[test]
+fn a_long_run_history_is_paged_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("ds")).unwrap();
+    let id = ds.store().branch_id().to_string();
+    let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
+        sparkles_core::guard::RUNS_GRAPH,
+    ));
+    let chk = |l: &str| oxrdf::NamedNode::new_unchecked(format!("{}{l}", super::NS));
+    let mut txn = ds.store().write();
+    let mut labels = std::collections::HashMap::new();
+    // written newest first, so the scan meets the larger names first
+    for parent in (1..=40u64).rev() {
+        let s =
+            oxrdf::NamedNode::new_unchecked(format!("urn:x-sparkles:checks:run:{id}:{parent}:0"));
+        let lit = |v: String| oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(v));
+        for (p, o) in [
+            (
+                oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+                oxrdf::Term::NamedNode(chk("Run")),
+            ),
+            (chk("targetBranch"), lit(id.clone())),
+            (chk("parentCommit"), lit(parent.to_string())),
+        ] {
+            let q = oxrdf::Quad::new(s.clone(), p, o, g.clone());
+            let ids = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(ids).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    let snap = ds.store().snapshot();
+    let mut seen = Vec::new();
+    let mut after = None;
+    for _ in 0..50 {
+        let page = super::merge::runs_page(&snap, &id, after, 1, None, None).unwrap();
+        seen.extend(page.runs.iter().map(|r| r.parent_commit));
+        match page.next {
+            Some(n) => after = Some(n),
+            None => break,
+        }
+    }
+    assert_eq!(seen, (1..=40).collect::<Vec<u64>>());
 }

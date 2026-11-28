@@ -185,8 +185,8 @@ pub struct DatasetState {
     /// the process-local state of the durable jobs (`jobs.json`): the boot epoch and
     /// the leases this process granted
     pub(crate) jobs: crate::jobs::Runtime,
-    /// the stored queries (`queries.json`)
-    pub queries: crate::stored::Catalog,
+    /// the stored queries (`queries.json`), which the merge gate reads too
+    pub queries: Arc<crate::stored::Catalog>,
     /// the stored mappings (`mappings.json`)
     pub mappings: crate::stored_mappings::Catalog,
     /// the named projections of graph algorithms (`algo.json`)
@@ -640,12 +640,16 @@ impl Dataset {
         };
         let rdfs = crate::reasoning::rdfs::load(&store);
         let query_reasoning = crate::reasoning::setting::load(&store);
-        let queries = crate::stored::Catalog::open_or_broken(store.root());
+        let queries = Arc::new(crate::stored::Catalog::open_or_broken(store.root()));
         if let Some(e) = queries.broken() {
             tracing::error!(
                 "stored queries of {}: {e}; they cannot be changed until it is fixed",
                 shown()
             );
+        }
+        // the dataset's merge gate reads its stored queries from this open catalog
+        if let StoreHandle::Own(s) = &store {
+            crate::gate::merge::install_with_catalog(s, queries.clone());
         }
         let mappings = crate::stored_mappings::Catalog::open_or_broken(store.root());
         if let Some(e) = mappings.broken() {

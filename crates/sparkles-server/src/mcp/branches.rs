@@ -581,6 +581,9 @@ impl Tools<'_> {
         if restricted {
             // A gate judges the whole candidate and writes its run record to a graph
             // the caller cannot see, so gated merges need whole-branch access (C31).
+            // Core checks the requirement again under the target's writer, so a suite
+            // required after this check still refuses before the gate runs.
+            o.whole_access_required = true;
             let gated = !ds
                 .store
                 .required_suites(&target)

@@ -131,7 +131,7 @@ pub(crate) use branching::BRANCH_FILE as BRANCH_FILE_NAME;
 pub(crate) use branching::write_initial_table;
 pub use branching::{
     BRANCHES_DIR, BRANCHES_FILE, BranchCommit, BranchSet, BranchStore, ListedBranches,
-    RequiredSuite, read_branch_table,
+    MAX_REQUIRED_SUITES, RequiredSuite, read_branch_table,
 };
 pub use changelog::{
     CHANGE_LOG_FILE, CHANGES_DIR, ChangeCommit, ChangeLog, ChangeLogSettings, ChangeLogStatus,
@@ -5394,7 +5394,11 @@ impl Store {
                 break w;
             }
         };
-        self.drain_group(&mut w, None).ok();
+        // a pending group commit is waited for under the same controls, and a head the
+        // wait was stopped before is not answered
+        if self.drain_group(&mut w, Some(o)).is_err() {
+            o.check()?;
+        }
         Ok(w.head)
     }
 

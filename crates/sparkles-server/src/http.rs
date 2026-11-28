@@ -5946,9 +5946,20 @@ fn task_visible(st: &AppState, p: &Principal, t: &crate::state::Task) -> bool {
     // a task acts on a whole dataset: hidden from callers who see only some of its graphs
     let sees = |ds: &str| p.can(ds, Level::Read) && !p.restricted(ds);
     // A task whose detail shows branches, such as a merge's gate verdict and conflicts,
-    // is visible only to callers who may read each of those branches whole.
+    // is visible only to callers who may read each of those branches whole. A grant on
+    // a name follows the branch listed under it now, so once the dataset or a branch
+    // was replaced or renamed, only server admins see the task.
     if !t.branches.is_empty() {
-        return t.branches.iter().all(|b| {
+        let same = st.get(&t.dataset).is_some_and(|ds| {
+            Some(ds.store.owner_dataset_id()) == t.dataset_id
+                && t.branches
+                    .iter()
+                    .all(|(b, id)| ds.store.branch_id_of(b).is_ok_and(|now| now == *id))
+        });
+        if !same {
+            return p.has(crate::auth::ServerPerm::ServerAdmin);
+        }
+        return t.branches.iter().all(|(b, _)| {
             let q = crate::auth::on_branch(&t.dataset, b);
             p.level(&q).is_some_and(|l| l >= Level::Read) && !p.restricted(&q)
         });

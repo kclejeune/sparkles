@@ -627,3 +627,133 @@ fn a_dry_run_returns_the_gate_verdict() {
     assert_eq!(g.target.as_ref().map(|t| t.branch_id), Some(s.dataset_id));
     assert_eq!(dump(&s), before, "nothing was merged");
 }
+
+/// A merge for a caller limited to some graphs reads the requirement under the target's
+/// writer, so a suite required after the merge started still refuses it with
+/// `forbidden`, before the candidate is built or the gate runs (C31).
+#[test]
+fn a_merge_that_needs_whole_access_refuses_once_suites_are_required() {
+    let (_dir, s) = setup();
+    s.set_branch_protected(MAIN, true).unwrap();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    apply(&s.branch("dev").unwrap(), "+<urn:c> <urn:p> <urn:x> .");
+    let gate = Arc::new(Fake::default());
+    s.set_merge_gate(Some(gate.clone()));
+    let before = dump(&s);
+    let acquisitions = Arc::new(AtomicUsize::new(0));
+    let seen = acquisitions.clone();
+    s.set_failpoint(
+        "writer-acquiring",
+        Some(Arc::new(move |st: &Store| {
+            // the merge's own acquisition, once: the setter's acquisition passes
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                st.set_required_suites(
+                    MAIN,
+                    &[RequiredSuite {
+                        iri: SUITE.into(),
+                        revision: revision(),
+                        inputs: Default::default(),
+                    }],
+                )
+                .unwrap();
+            }
+        })),
+    );
+    let o = MergeOptions {
+        whole_access_required: true,
+        ..Default::default()
+    };
+    let r = s.merge("dev", MAIN, &o);
+    s.set_failpoint("writer-acquiring", None);
+    let e = r.map(|_| ()).unwrap_err();
+    assert_eq!(e.code(), "forbidden", "{e}");
+    assert_eq!(gate.calls.load(Ordering::Relaxed), 0, "the gate never ran");
+    assert_eq!(dump(&s), before, "nothing was merged");
+}
+
+/// Setting a branch's gate suites changes the incarnation whose writer it holds: a
+/// branch deleted and listed again under the name meanwhile keeps its own requirement,
+/// whether the setter pins suites or clears them (C31).
+#[test]
+fn a_gate_setting_never_reaches_a_replacement_branch() {
+    const OTHER: &str = "urn:example:other";
+    for clear in [false, true] {
+        let (_dir, s) = setup();
+        s.create_branch("rel", &BranchOptions::default()).unwrap();
+        s.set_branch_protected("rel", true).unwrap();
+        let replacement = vec![RequiredSuite {
+            iri: OTHER.into(),
+            revision: revision(),
+            inputs: Default::default(),
+        }];
+        let r = s.set_required_suites_with("rel", &Default::default(), |_| {
+            // under the old incarnation's writer, another thread replaces the branch
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let (s, replacement) = (&s, &replacement);
+                let worker = scope.spawn(move || {
+                    let force = crate::branch::DeleteOptions {
+                        force: true,
+                        ..Default::default()
+                    };
+                    s.delete_branch_with("rel", &force).unwrap();
+                    s.create_branch("rel", &BranchOptions::default()).unwrap();
+                    s.set_branch_protected("rel", true).unwrap();
+                    s.set_required_suites("rel", replacement).unwrap();
+                    done_tx.send(()).unwrap();
+                });
+                done_rx
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .expect("the replacement finished");
+                worker.join().unwrap();
+            });
+            Ok(if clear {
+                Vec::new()
+            } else {
+                vec![RequiredSuite {
+                    iri: SUITE.into(),
+                    revision: revision(),
+                    inputs: Default::default(),
+                }]
+            })
+        });
+        let e = r.unwrap_err();
+        assert!(matches!(e, Error::PreconditionFailed(_)), "{clear}: {e}");
+        assert_eq!(
+            s.required_suites("rel").unwrap(),
+            replacement,
+            "clear {clear}: the replacement keeps its requirement"
+        );
+    }
+}
+
+/// A cherry-pick and a revert check the source identity a caller pinned, so a queued
+/// pick never applies a commit of a branch listed again under the name (C31).
+#[test]
+fn a_pick_checks_its_pinned_source_identity() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    apply(&dev, "+<urn:c> <urn:p> <urn:x> .");
+    let seq = dev.head_commit().seq;
+    let id = dev.dataset_id;
+    drop(dev);
+    let before = dump(&s);
+    let other = MergeOptions {
+        expect_source_id: Some(uuid::Uuid::new_v4()),
+        ..Default::default()
+    };
+    let e = s
+        .cherry_pick("dev", seq, MAIN, &other)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(e, Error::PreconditionFailed(_)), "{e}");
+    let e = s.revert("dev", seq, &other).map(|_| ()).unwrap_err();
+    assert!(matches!(e, Error::PreconditionFailed(_)), "{e}");
+    assert_eq!(dump(&s), before, "nothing was picked");
+    let same = MergeOptions {
+        expect_source_id: Some(id),
+        ..Default::default()
+    };
+    s.cherry_pick("dev", seq, MAIN, &same).unwrap();
+}

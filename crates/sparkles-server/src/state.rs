@@ -236,9 +236,12 @@ pub struct Task {
     /// set by a cancel request; the work checks it
     pub cancel: Arc<AtomicBool>,
     /// The branches of `dataset` whose contents the task's detail can show, such as both
-    /// sides of a merge. Only callers who may read each of them whole see the task.
-    /// Not serialized.
-    pub branches: Vec<String>,
+    /// sides of a merge, each with the id of the incarnation the task runs on. Only
+    /// callers who may read each of them whole see the task, and once a name lists
+    /// another incarnation, only server admins do. Not serialized.
+    pub branches: Vec<(String, uuid::Uuid)>,
+    /// The id of the dataset `branches` belong to. Not serialized.
+    pub dataset_id: Option<uuid::Uuid>,
 }
 
 impl Serialize for Task {
@@ -1884,19 +1887,22 @@ impl AppState {
             detail: None,
             cancel: Arc::new(AtomicBool::new(false)),
             branches: Vec::new(),
+            dataset_id: None,
         };
         self.start_listed_task(task, work)
     }
 
-    /// [`start_task_opts`](Self::start_task_opts) for a cancellable task on `dataset`
-    /// whose detail can show the contents of `branches`, which only callers who may read
-    /// each of them whole see.
+    /// [`start_task_opts`](Self::start_task_opts) for a cancellable task on `dataset`,
+    /// whose id is `dataset_id`, and whose detail can show the contents of `branches`,
+    /// each named with its incarnation's id. Only callers who may read each of them
+    /// whole see it, while each name still lists that incarnation.
     pub fn start_task_branches(
         self: &Arc<Self>,
         id: String,
         kind: &str,
         dataset: &str,
-        branches: Vec<String>,
+        dataset_id: uuid::Uuid,
+        branches: Vec<(String, uuid::Uuid)>,
         work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
     ) -> Task {
         let task = Task {
@@ -1913,6 +1919,7 @@ impl AppState {
             detail: None,
             cancel: Arc::new(AtomicBool::new(false)),
             branches,
+            dataset_id: Some(dataset_id),
         };
         self.start_listed_task(task, work)
     }

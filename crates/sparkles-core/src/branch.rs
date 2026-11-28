@@ -292,6 +292,11 @@ pub struct MergeOptions {
     pub gate_override: Option<crate::guard::GateOverride>,
     /// The caller's resource limits on the target's merge gate (spec C31).
     pub gate_limits: crate::guard::GateLimits,
+    /// Refuse with `forbidden` when the target requires gate suites, read under the
+    /// target's writer before the candidate is built. A caller whose access is limited
+    /// to some graphs sets it, since a gate judges the whole candidate and writes a
+    /// record that caller cannot see.
+    pub whole_access_required: bool,
 }
 
 impl MergeOptions {

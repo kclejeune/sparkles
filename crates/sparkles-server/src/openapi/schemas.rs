@@ -935,7 +935,7 @@ pub(super) fn schemas() -> Map<String, J> {
             "type": "object",
             "additionalProperties": false,
             "required": ["reason", "checks"],
-            "description": "An override of a failing merge gate. It needs admin on the target and `expect` with both heads and both branch ids, and it must name every blocking check. A suite that was not judged cannot be overridden: a missing, invalid or changed suite, changed shapes, a check that timed out, could not run or exceeded a budget, and a gate past its report budget. The run record keeps the caller's name and the reason.",
+            "description": "An override of a failing merge gate. It needs admin on the target and `expect` with both heads and both branch ids, and it must name every blocking check. A suite that was not judged cannot be overridden: a missing, invalid or changed suite, changed shapes, a blocking check that timed out, could not run or exceeded a budget before it proved a violation, and a gate past its report budget. An advisory check's error is reported and does not change the verdict, and a blocking check that proved a violation before it stopped is a judged failure. The run record keeps the caller's name and the reason.",
             "properties": {
                 "reason": { "type": "string", "maxLength": 4096 },
                 "checks": { "type": "array", "items": { "type": "string" }, "description": "The IRIs of the blocking checks the override accepts." },
@@ -1051,7 +1051,7 @@ pub(super) fn schemas() -> Map<String, J> {
                 "expect": {
                     "type": "object",
                     "properties": { "target": { "type": "integer", "minimum": 0, "maximum": u64::MAX }, "targetId": { "type": "string", "format": "uuid" } },
-                    "description": "The head of the branch written to that the caller saw: `409 head-moved` when it moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed.",
+                    "description": "The head of the branch written to that the caller saw: `409 head-moved` when it moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid, and source and sourceId return 400 invalid-merge, since the query names the commit. Omitted fields and an empty object are allowed.",
                 },
                 "inferences": string_enum(&["exclude", "include"]),
                 "limit": { "type": "integer" },

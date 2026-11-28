@@ -758,6 +758,14 @@ impl Store {
             }
             return Ok(Step::Moved);
         }
+        // A caller limited to some graphs never reaches a gate. The requirement is read
+        // under the target's writer, so a suite required after an earlier check still
+        // refuses here, before the candidate is built.
+        if o.whole_access_required && !set.required_suites_by_id(tgt.dataset_id).is_empty() {
+            return Err(gate_needs_whole_access(
+                report.target.branch.as_deref().unwrap_or("the target"),
+            ));
+        }
         txn.force = w.force;
         txn.merge = w.record.map(|r| MergeRec {
             resolved: plan.resolved,
@@ -938,10 +946,24 @@ impl Store {
         } else {
             None
         };
-        let (_, owner) = match &captured_target {
-            Some(target) => self.resolve_following(target, &At::Commit(seq))?,
-            None => self.branch_resolve(source, &At::Commit(seq))?,
+        // The source identity a caller pinned is the store its name resolves to here,
+        // or for a revert the captured target, whose commit is its own.
+        let picked;
+        let source_store: &Store = match &captured_target {
+            Some(target) => target,
+            None => {
+                picked = self.branch(source)?;
+                &picked
+            }
         };
+        if o.expect_source_id
+            .is_some_and(|expected| expected != source_store.dataset_id)
+        {
+            return Err(Error::PreconditionFailed(
+                "the source branch identity changed since it was read".into(),
+            ));
+        }
+        let (_, owner) = self.resolve_following(source_store, &At::Commit(seq))?;
         let c = set.normalize(CommitRef {
             branch_id: owner,
             seq,
@@ -1035,6 +1057,18 @@ fn head_waits(o: &MergeOptions) -> crate::guard::WriteOptions {
         deadline: o.deadline.or(o.write.deadline),
         ..Default::default()
     }
+}
+
+/// The refusal of a merge by a caller limited to some graphs into a gated target.
+pub(crate) fn gate_needs_whole_access(target: &str) -> Error {
+    BranchError::error(
+        BranchErrorKind::Forbidden,
+        "forbidden",
+        format!(
+            "branch {target} requires gate suites, and your access is limited to some \
+             graphs or triples: gated merges need access to whole branches"
+        ),
+    )
 }
 
 /// The options every kind of merge checks before it starts.

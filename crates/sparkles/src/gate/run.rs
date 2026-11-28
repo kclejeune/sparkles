@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 /// The most messages one result keeps.
 pub const MAX_MESSAGES: usize = 20;
 
+/// The most bytes of one message a result keeps. A longer message is cut at a character
+/// boundary and ends with `…`, so a result retains at most about 80 KiB of messages and a
+/// suite of [`super::MAX_CHECKS`] checks about 21 MiB.
+pub const MAX_MESSAGE_BYTES: usize = 4096;
+
 /// What a check found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -97,25 +102,50 @@ impl SuiteReport {
             "suite": self.suite.as_str(),
             "revision": self.revision,
             "passed": self.passed(),
-            "results": self.results.iter().map(|r| serde_json::json!({
-                "check": r.check.as_str(),
-                "type": r.kind,
-                "severity": r.severity.name(),
-                "status": r.status.name(),
-                "blocks": r.blocks(),
-                "findings": r.findings,
-                "code": r.code,
-                "messages": r.messages,
-                "notes": r.notes.iter().map(|n| serde_json::json!({
-                    "severity": n.severity.name(),
-                    "code": n.code,
-                    "count": n.count,
-                    "message": n.message,
-                })).collect::<Vec<_>>(),
-                "millis": r.millis,
-            })).collect::<Vec<_>>(),
+            "results": self.results.iter().map(CheckResult::to_json).collect::<Vec<_>>(),
         })
     }
+}
+
+impl CheckResult {
+    /// The result as JSON, as a suite report lists it.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "check": self.check.as_str(),
+            "type": self.kind,
+            "severity": self.severity.name(),
+            "status": self.status.name(),
+            "blocks": self.blocks(),
+            "findings": self.findings,
+            "code": self.code,
+            "messages": self.messages,
+            "notes": self.notes.iter().map(|n| serde_json::json!({
+                "severity": n.severity.name(),
+                "code": n.code,
+                "count": n.count,
+                "message": n.message,
+            })).collect::<Vec<_>>(),
+            "millis": self.millis,
+        })
+    }
+}
+
+/// The bytes of `v` serialized as compact JSON, counted without building the text.
+pub fn json_len(v: &serde_json::Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(b.len());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    // writing to a counter cannot fail
+    serde_json::to_writer(&mut c, v).ok();
+    c.0
 }
 
 /// What a suite runs against.
@@ -167,15 +197,39 @@ pub fn run(suite: &Suite, inputs: &Inputs<'_>) -> SuiteReport {
 /// cooperative and include reading and compiling pinned inputs. A late check
 /// keeps an already-proven violation. An incomplete check returns an error.
 pub fn run_controlled(suite: &Suite, inputs: &Inputs<'_>, controls: &GateControls) -> SuiteReport {
-    SuiteReport {
+    let mut unbounded = usize::MAX;
+    match run_charged(suite, inputs, controls, &mut unbounded) {
+        Ok(r) => r,
+        Err(_) => unreachable!("an unbounded report budget is never exhausted"),
+    }
+}
+
+/// [`run_controlled`] within a report budget shared with other suites: each result is
+/// charged the bytes of its JSON as it is retained, and `budget` keeps what is left.
+/// When the next result would pass it, no further check runs, and `Err` holds the number
+/// of checks that ran.
+pub fn run_charged(
+    suite: &Suite,
+    inputs: &Inputs<'_>,
+    controls: &GateControls,
+    budget: &mut usize,
+) -> Result<SuiteReport, usize> {
+    let mut results = Vec::with_capacity(suite.checks().len());
+    for (ran, c) in suite.checks().iter().enumerate() {
+        let r = run_check(c, inputs, controls);
+        // the result's JSON and the comma that separates it from the next
+        let cost = json_len(&r.to_json()).saturating_add(1);
+        match budget.checked_sub(cost) {
+            Some(left) => *budget = left,
+            None => return Err(ran + 1),
+        }
+        results.push(r);
+    }
+    Ok(SuiteReport {
         suite: suite.iri().clone(),
         revision: suite.revision(),
-        results: suite
-            .checks()
-            .iter()
-            .map(|c| run_check(c, inputs, controls))
-            .collect(),
-    }
+        results,
+    })
 }
 
 /// What a checker answers: the findings, their messages and its notes, or why it could
@@ -287,6 +341,19 @@ fn run_check(c: &Check, inputs: &Inputs<'_>, controls: &GateControls) -> CheckRe
     result(c, outcome, t0)
 }
 
+/// Cut `m` to at most [`MAX_MESSAGE_BYTES`] at a character boundary, ending it with `…`.
+fn cut_message(m: &mut String) {
+    if m.len() <= MAX_MESSAGE_BYTES {
+        return;
+    }
+    let mut end = MAX_MESSAGE_BYTES - '…'.len_utf8();
+    while !m.is_char_boundary(end) {
+        end -= 1;
+    }
+    m.truncate(end);
+    m.push('…');
+}
+
 fn within_deadline(
     deadline: Option<Instant>,
     now: impl Fn() -> Instant,
@@ -337,6 +404,9 @@ fn result(c: &Check, outcome: Outcome, t0: Instant) -> CheckResult {
         Err((code, m)) => (Status::Error, 0, Some(code), vec![m], Vec::new()),
     };
     messages.truncate(MAX_MESSAGES);
+    for m in &mut messages {
+        cut_message(m);
+    }
     CheckResult {
         check: c.iri.clone(),
         kind: c.kind.type_name(),
@@ -751,6 +821,30 @@ fn holds_data(snap: &Arc<Snapshot>, iri: &str) -> sparkles_core::Result<bool> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// A message past MAX_MESSAGE_BYTES is cut at a character boundary.
+    #[test]
+    fn a_long_message_is_cut_at_a_character_boundary() {
+        let check = Check {
+            iri: oxrdf::NamedNode::new_unchecked("urn:check"),
+            severity: Severity::Violation,
+            label: None,
+            kind: CheckKind::Query(Query::Inline("ASK {}".into())),
+        };
+        let long = "é".repeat(MAX_MESSAGE_BYTES);
+        let r = result(
+            &check,
+            Ok((1, vec![long, "short".into()], Vec::new())),
+            Instant::now(),
+        );
+        assert!(
+            r.messages[0].len() <= MAX_MESSAGE_BYTES,
+            "{}",
+            r.messages[0].len()
+        );
+        assert!(r.messages[0].ends_with('…'));
+        assert_eq!(r.messages[1], "short");
+    }
 
     #[test]
     fn gate_deadline_is_checked_after_dispatch() {

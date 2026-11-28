@@ -1889,3 +1889,39 @@ fn a_note_is_reported_with_its_severity_and_never_blocks() {
     let j = report(check(Status::Failed, Severity::Info)).to_json();
     assert_eq!(j["passed"], true, "{j}");
 }
+
+/// A suite charges each result against a shared report budget as it is retained, and
+/// runs no further check once the next result would pass it (C31).
+#[test]
+fn the_report_budget_stops_a_suite_before_it_retains_more() {
+    let ds = Dataset::memory();
+    let (before, after) = states(&ds, "", "INSERT DATA { <urn:x> a <urn:Orphan> }");
+    let checks: String = (0..5)
+        .map(|i| {
+            format!(
+                "<urn:s#c{i}> a chk:QueryCheck ; chk:query \"SELECT ?s {{ ?s a <urn:Orphan> }}\" .\n"
+            )
+        })
+        .collect();
+    let list: Vec<String> = (0..5).map(|i| format!("<urn:s#c{i}>")).collect();
+    let s = suite(&format!(
+        "<urn:s> a chk:Suite ; chk:check {} .\n{checks}",
+        list.join(", ")
+    ))
+    .unwrap();
+    let inputs = Inputs {
+        before: &before,
+        after: &after,
+        stored: None,
+        timeout: None,
+    };
+    let mut unbounded = usize::MAX;
+    let full = run_charged(&s, &inputs, &GateControls::default(), &mut unbounded).unwrap();
+    assert_eq!(full.results.len(), 5);
+    let one = json_len(&full.results[0].to_json()) + 1;
+    // room for two results: the third is not retained, and the last two do not run
+    let mut budget = 2 * one + one / 2;
+    let ran = run_charged(&s, &inputs, &GateControls::default(), &mut budget).unwrap_err();
+    assert_eq!(ran, 3);
+    assert!(budget < one, "{budget}");
+}

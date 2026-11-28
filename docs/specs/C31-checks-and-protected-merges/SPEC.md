@@ -113,16 +113,28 @@ requires the suite again, so an ordinary merge cannot change the rules that late
 meet. An override must name the source and target branch identities as well as their
 heads, so a branch deleted and made again under its name cannot reuse one. The gate's
 checks run under finite budgets, the server's query limits and memory pool lowered to
-the gate's own defaults, and a check past a budget leaves its suite unjudged. The gate
+the gate's own defaults, and a blocking check past a budget leaves its suite unjudged.
+An advisory check's error is reported without changing the verdict, and a check that
+proved a violation before it stopped is a judged failure. Each check's result is charged
+against the gate's 64 MiB report budget as it is retained, with at most 20 messages of
+4 KiB, and once the budget is spent the later suites are marked unjudged without being
+read. The gate reads stored queries from the dataset's open catalog. The gate
 reads a suite up to its 1 MiB limit and digests a shapes graph up to 64 MiB of N-Triples
 without holding a joined copy. The gate's clock starts before it opens the stored-query
 catalog, the reading of SHACL shapes stops at a cancel as well as at the deadline, and a
 merge's wait for each branch's writer when it reads the heads stops at its cancel and
 deadline. ShEx polls between its stages only, and [item 1455](../../ROADMAP.md) makes
 the bounds configurable. A request merge stops when its client disconnects. A merge's
-dry run returns the verdict it would merge under. The task of a merge is visible only to
-callers who may read both branches whole. MCP callers limited to some graphs cannot
-merge into a gated branch ([item 1457](../../ROADMAP.md)), and the UI has no gate view
+dry run returns the verdict it would merge under, and its merge fields describe the same
+source head. The task of a merge is visible only to callers who may read both branches
+whole, and it is bound to the incarnations of both, so a branch listed again under a
+name neither inherits the task's visibility nor receives its queued merge. Setting the
+required suites checks that the branch table still lists the incarnation whose writer it
+holds. A page of run history is bounded in the records it selects and the bytes it
+decodes. It still scans the subjects of the whole runs graph, and
+[item 1378](../../ROADMAP.md) covers an index. MCP callers limited to some graphs cannot
+merge into a gated branch, a refusal that core makes again under the target's writer
+([item 1457](../../ROADMAP.md)), and the UI has no gate view
 ([item 1456](../../ROADMAP.md)).
 
 The record design writes each run into `urn:x-sparkles:checks:runs` in the merge commit

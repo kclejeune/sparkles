@@ -2296,7 +2296,16 @@ impl Store {
         let held = tgt.lock_writer(o)?;
         let suites = f(&tgt.snapshot())?;
         check_required_suites(&suites)?;
+        let id = tgt.dataset_id;
         self.update_entry_in(set, name, |m, e| {
+            // The entry is the one whose writer is held: a branch deleted or renamed and
+            // another listed under the name meanwhile keeps its own requirement.
+            if e.as_ref().is_some_and(|e| e.id != id) {
+                return Err(Error::PreconditionFailed(format!(
+                    "branch {name} was replaced while its gate suites were set; read it \
+                     and retry"
+                )));
+            }
             let (protected, list) = match e {
                 Some(e) => (e.protected, &mut e.required_suites),
                 None => (m.protected, &mut m.required_suites),
@@ -2314,7 +2323,7 @@ impl Store {
             Ok(())
         })?;
         drop(held);
-        self.required_suites(name)
+        Ok(suites)
     }
 
     /// The predicates whose cells never conflict in this dataset's merges: both sides'

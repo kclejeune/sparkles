@@ -1393,6 +1393,95 @@ branches = ["main"]
     assert_eq!(seen.status, StatusCode::OK, "{}", seen.text());
 }
 
+/// C31 (item 1136): a merge task names the incarnations of its branches, so once a
+/// branch is deleted and listed again under its name, a grant on that name no longer
+/// shows the old task's verdict and conflicts.
+#[tokio::test]
+async fn merge_task_detail_does_not_follow_a_reused_branch_name() {
+    let h = |pw: &str| hash_password_with(pw, 8, 1, 1).unwrap();
+    let extra = format!(
+        r#"{}
+[[users]]
+name = "devreader"
+password = "{}"
+[[users.grants]]
+dataset = "br"
+level = "read"
+branches = ["dev", "devtarget"]
+"#,
+        users(),
+        h("devreader-pw"),
+    );
+    let s = build(Fixture {
+        extra,
+        ..Default::default()
+    });
+    s.state.attach("br", DbType::Persistent, None).unwrap();
+    let app = &s.app;
+    let owner = b("owner");
+    let r = update_as(app, "br", &owner, "INSERT DATA { <urn:a> <urn:p> <urn:o> }").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    for name in ["dev", "devtarget"] {
+        let r = post_json(
+            app,
+            "owner",
+            "/$/branches/br",
+            &format!(r#"{{"name":"{name}"}}"#),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+    let r = update_as(
+        app,
+        "br@dev",
+        &owner,
+        "INSERT DATA { <urn:secret> <urn:p> <urn:o> }",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let hs = json_call("owner");
+    let mut hs: Vec<(&str, &str)> = hs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    hs.push(("prefer", "respond-async"));
+    let r = call(
+        app,
+        "POST",
+        "/$/merge/br",
+        &hs,
+        r#"{"source":"dev","target":"devtarget"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let task = wait_task(&s.state, &id).await;
+    assert_ne!(task.state, "failed", "{task:?}");
+    let uri = format!("/$/tasks/{id}");
+    let reader = b("devreader");
+    let seen = get_as(app, &uri, Some(&reader)).await;
+    assert_eq!(seen.status, StatusCode::OK, "{}", seen.text());
+    // dev is deleted and listed again under its name
+    let ds = s.state.datasets().get("br").cloned().unwrap();
+    ds.store
+        .delete_branch_with(
+            "dev",
+            &sparkles::branch::DeleteOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    ds.store
+        .create_branch("dev", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    let hidden = get_as(app, &uri, Some(&reader)).await;
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{}", hidden.text());
+    let listed = get_as(app, "/$/tasks", Some(&reader)).await;
+    assert!(
+        !listed.text().contains(&id),
+        "the merge task is listed: {}",
+        listed.text()
+    );
+}
+
 /// C31 (item 1136): a merge's dry run answers with the verdict it would merge under,
 /// for a passing gate and for a failing one that an override covers, and merges
 /// nothing.
