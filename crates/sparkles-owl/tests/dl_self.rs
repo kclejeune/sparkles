@@ -568,3 +568,128 @@ fn a_functional_reflexive_role_and_a_qualified_control() {
         assert!(sat(&out, "C"));
     }
 }
+
+/// Classifies `body`, which names its own individuals, with the rooted counted rules.
+fn rooted_counted(body: &str) -> Classification {
+    disjunctive(body, true, true)
+}
+
+#[test]
+fn a_named_individual_counts_itself_under_a_maximum() {
+    let out = rooted_counted(
+        "ClassAssertion(:H :a)
+         ClassAssertion(ObjectHasSelf(:s) :a)
+         SubClassOf(:H ObjectMaxCardinality(1 :s))
+         ClassAssertion(ObjectSomeValuesFrom(:s :B) :a)
+         ObjectPropertyAssertion(:t :c :a)
+         SubClassOf(ObjectSomeValuesFrom(:t :B) :W)
+         SubClassOf(:Probe ObjectOneOf(:a))
+         SubClassOf(:Other ObjectOneOf(:c))",
+    );
+    assert!(sub(&out, "Probe", "B"));
+    assert!(sat(&out, "Probe"));
+    // c's query reads B(a) from the maximum at the constant a
+    assert!(sub(&out, "Other", "W"));
+    assert!(sat(&out, "Other"));
+}
+
+#[test]
+fn a_named_individual_counts_itself_under_a_qualified_maximum() {
+    let base = "ClassAssertion(:H :a)
+         ClassAssertion(ObjectHasSelf(:s) :a)
+         SubClassOf(:H ObjectMaxCardinality(1 :s :B))
+         ClassAssertion(ObjectSomeValuesFrom(:s ObjectIntersectionOf(:B :K)) :a)
+         ObjectPropertyAssertion(:t :c :a)
+         SubClassOf(ObjectSomeValuesFrom(:t :K) :W)
+         SubClassOf(:Probe ObjectOneOf(:a))
+         SubClassOf(:Other ObjectOneOf(:c))";
+    let out = rooted_counted(&format!("{base}\nClassAssertion(:B :a)"));
+    assert!(sub(&out, "Probe", "K"));
+    assert!(sub(&out, "Other", "W"));
+    assert!(sat(&out, "Probe") && sat(&out, "Other"));
+    // outside B, the individual is not a B-neighbour of itself
+    let out = rooted_counted(base);
+    assert!(!sub(&out, "Probe", "K"));
+    assert!(!sub(&out, "Other", "W"));
+    assert!(sat(&out, "Probe") && sat(&out, "Other"));
+}
+
+#[test]
+fn a_successor_of_an_individual_counts_itself_and_meets_a_constant() {
+    // H's element f(a) is its own B-neighbour by s and has the s-neighbour b in B, so
+    // f(a) = b. The class Q is its own B-neighbour too, but has no instance, so its
+    // equality with b stays in its query.
+    let out = rooted_counted(
+        "ClassAssertion(ObjectSomeValuesFrom(:e :H) :a)
+         SubClassOf(:H ObjectHasSelf(:s))
+         SubClassOf(:H :B)
+         SubClassOf(:H ObjectMaxCardinality(1 :s :B))
+         SubClassOf(:H ObjectSomeValuesFrom(:s ObjectOneOf(:b)))
+         SubClassOf(:H :M)
+         ClassAssertion(:B :b)
+         SubClassOf(:Q ObjectHasSelf(:s))
+         SubClassOf(:Q :B)
+         SubClassOf(:Q ObjectMaxCardinality(1 :s :B))
+         SubClassOf(:Q ObjectSomeValuesFrom(:s ObjectOneOf(:b)))
+         SubClassOf(:Q :Z)
+         SubClassOf(:Probe ObjectOneOf(:b))
+         ObjectPropertyAssertion(:t :c :b)
+         SubClassOf(ObjectSomeValuesFrom(:t :M) :W)
+         SubClassOf(:Other ObjectOneOf(:c))",
+    );
+    assert!(sub(&out, "Probe", "M"));
+    // c's query reads M(b) from the equality of f(a) and b
+    assert!(sub(&out, "Other", "W"));
+    assert!(sub(&out, "Probe", "H"));
+    // Q is b whenever it has an instance, but Probe may be empty
+    assert!(!sub(&out, "Q", "Probe"));
+    assert!(!sub(&out, "Probe", "Z"));
+    assert!(!sub(&out, "Probe", "Q"));
+    assert!(sat(&out, "Probe") && sat(&out, "H") && sat(&out, "Q"));
+}
+
+#[test]
+fn rooted_minimums_beside_a_loop() {
+    let out = rooted_counted(
+        "ClassAssertion(:B :b)
+         SubClassOf(:A ObjectHasSelf(:s))
+         SubClassOf(:A ObjectMinCardinality(2 :s ObjectOneOf(:b)))
+         SubClassOf(:C ObjectHasSelf(:s))
+         SubClassOf(:C ObjectMinCardinality(2 :s))
+         SubClassOf(:D ObjectHasSelf(:s))
+         SubClassOf(:D ObjectMaxCardinality(2 :s))
+         SubClassOf(:D ObjectSomeValuesFrom(:s
+             ObjectIntersectionOf(:P ObjectComplementOf(ObjectHasSelf(:s)))))
+         SubClassOf(:D ObjectSomeValuesFrom(:s
+             ObjectIntersectionOf(ObjectComplementOf(:P) ObjectComplementOf(ObjectHasSelf(:s)))))
+         SubClassOf(:E ObjectIntersectionOf(:C ObjectMaxCardinality(2 :s)))
+         SubClassOf(:E ObjectSomeValuesFrom(:s ObjectComplementOf(ObjectHasSelf(:s))))
+         SubClassOf(:E ObjectSomeValuesFrom(:s :G))",
+    );
+    // two different s-neighbours cannot both be b
+    assert!(!sat(&out, "A"));
+    assert!(sat(&out, "C"));
+    // the loop and two different successors without loops are three neighbours
+    assert!(!sat(&out, "D"));
+    assert!(sat(&out, "E"));
+    assert!(!sub(&out, "E", "G"));
+}
+
+#[test]
+fn a_query_conditional_holder_counts_its_constant_neighbour_itself() {
+    // Only Q's query puts the individual a in H, so the maximum at a holds in that query
+    // and not at the root.
+    let out = rooted_counted(
+        "ClassAssertion(ObjectHasSelf(:s) :a)
+         ClassAssertion(ObjectSomeValuesFrom(:s :B) :a)
+         SubClassOf(:H ObjectMaxCardinality(1 :s))
+         SubClassOf(:Q ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:a) :H)))
+         SubClassOf(ObjectSomeValuesFrom(:t :B) :W)
+         SubClassOf(:Probe ObjectOneOf(:a))",
+    );
+    assert!(sub(&out, "Q", "W"));
+    assert!(sat(&out, "Q"));
+    // without Q's instance, a need not be in H or B
+    assert!(!sub(&out, "Probe", "B"));
+    assert!(!sub(&out, "Probe", "H"));
+}

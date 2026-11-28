@@ -12396,6 +12396,200 @@ pub(super) mod tests {
         }
     }
 
+    /// Item 1450: a signature with the counted role s, its diagonal and the qualified
+    /// diagonal `S(x, x) ∧ B(x)` for `H ⊑ ≤1 s.B`, and an existential restriction of g
+    /// whose successor terms `f(u)` hold the maximum.
+    struct SelfSig {
+        s: Sig,
+        u: Ex,
+        v: Ex,
+        h: Ex,
+        b: Ex,
+        p: Ex,
+        role: Role,
+        diagonal: Ex,
+        qualified: Ex,
+        e: Ex,
+    }
+
+    fn self_sig() -> SelfSig {
+        let mut s = Sig::new();
+        let [u, v] = ["u", "v"].map(|n| s.ind(n));
+        let [h, b, p] = ["H", "B", "P"].map(|n| s.class(n));
+        let role = s.role("s");
+        let g = s.role("g");
+        let e = s.some_h(g, TOP);
+        let diagonal = s.it.node(Node::SelfLoop(role));
+        let qualified = s.it.node(Node::Conj(diagonal.min(b), diagonal.max(b)));
+        s.sub(diagonal, diagonal);
+        s.sub(qualified, qualified);
+        s.dl.atmost.push((h, 1, role, b));
+        s.dl.self_counts.push((role, b, qualified));
+        s.dl.counting = true;
+        SelfSig {
+            s,
+            u,
+            v,
+            h,
+            b,
+            p,
+            role,
+            diagonal,
+            qualified,
+            e,
+        }
+    }
+
+    /// The premises of the maximum over the ground holder t, with the diagonal premise
+    /// conditioned on P(x), less the one at `last`, which arrives after the others are
+    /// processed. Returns the holder and its neighbour.
+    fn ground_self_count(at_successor: bool, last: usize) -> (Done, RTerm, RTerm, Ex, Ex) {
+        let SelfSig {
+            s,
+            u,
+            v,
+            h,
+            b,
+            p,
+            role,
+            diagonal,
+            qualified,
+            e,
+        } = self_sig();
+        let mut held = None;
+        let done = saturate_seeded(s, None, |ix, _| {
+            let u = c(u, ix);
+            let t = if at_successor { RTerm::Fc(e, k(u)) } else { u };
+            let n = c(v, ix);
+            let premises = [
+                (vec![], vec![XLit::Atom(h, t)]),
+                (vec![XLit::Atom(p, RTerm::X)], vec![XLit::Atom(diagonal, t)]),
+                (vec![], vec![XLit::Atom(b, t)]),
+                (vec![], vec![XLit::Role(role, t, n)]),
+                (vec![], vec![XLit::Atom(b, n)]),
+            ];
+            held = Some((t, n, premises[last].clone()));
+            premises
+                .into_iter()
+                .enumerate()
+                .filter(|&(i, _)| i != last)
+                .map(|(_, c)| c)
+                .collect()
+        });
+        let (t, n, (body, head)) = held.unwrap();
+        done.add_last(&body, &head);
+        (done, t, n, p, qualified)
+    }
+
+    #[test]
+    fn a_ground_holder_counts_itself_in_every_arrival_order() {
+        for at_successor in [false, true] {
+            for last in 0..5 {
+                let (done, t, n, p, qualified) = ground_self_count(at_successor, last);
+                let inv = inv_of(&done.ix, dix(&done.ix));
+                let merge = XLit::Eq(t, n).canon(inv);
+                let condition = vec![XLit::Atom(p, RTerm::X)];
+                let clauses = done.clauses();
+                let has = |head: &[XLit]| {
+                    clauses
+                        .iter()
+                        .any(|(b, h)| b == &condition && h.as_slice() == head)
+                };
+                assert!(
+                    has(&[XLit::Atom(qualified, t)]),
+                    "{at_successor} {last}: the qualified diagonal"
+                );
+                assert!(
+                    has(&[merge]),
+                    "{at_successor} {last}: the holder and its neighbour merge: {clauses:?}"
+                );
+                assert!(!done.has(&[merge]), "the condition travels");
+                assert!(!done.bottom());
+            }
+        }
+    }
+
+    #[test]
+    fn a_registered_qualified_diagonal_crosses_a_mixed_equality() {
+        use super::super::dl_eq::Eqs;
+
+        for registered in [true, false] {
+            let SelfSig {
+                mut s,
+                u: nominal,
+                p,
+                qualified,
+                ..
+            } = self_sig();
+            let [q, a, z] = ["Q", "A", "Z"].map(|n| s.class(n));
+            if !registered {
+                s.dl.self_counts.clear();
+            }
+            let (ix, _) = probe_ix(s);
+            let dx = dix(&ix);
+            let inv = inv_of(&ix, dx);
+            let u = c(nominal, &ix);
+            let run = DlRun::new(false, Default::default());
+            let make = |v| match run.lits.lit(v, inv) {
+                Made::Lit(l) => l,
+                _ => panic!("a context literal"),
+            };
+            let eqs = Eqs {
+                ix: &ix,
+                dx,
+                root: false,
+                query: None,
+            };
+            let order = Rooted {
+                ix: &ix,
+                lits: &run.lits,
+                inv: &inv,
+                ground_total: true,
+            };
+            let eq = make(XLit::Eq(RTerm::X, u));
+            let atom = make(XLit::Atom(qualified, RTerm::X));
+            let equality = Clause::new(vec![Lit::x(p)], vec![eq, Lit::y(a)]);
+            let loop_atom = Clause::new(vec![Lit::x(q)], vec![atom, Lit::y(z)]);
+            for (old, old_max, given, given_max) in [
+                (&equality, eq, &loop_atom, atom),
+                (&loop_atom, atom, &equality, eq),
+            ] {
+                let mut st = State::default();
+                let store = &mut ds(&mut st).store;
+                assert!(store.add(old.clone()).is_some());
+                let mut maxima = Vec::new();
+                assert!(store.next(&ix, Some(&order), &mut maxima).is_some());
+                assert!(maxima.contains(&old_max));
+                let mut out = Stops::new(&run);
+                let mut guard = Guard::new(&mut out);
+                let mut found = Found::default();
+                assert!(eqs.on_max(
+                    &st,
+                    given_max,
+                    &side(given, given_max),
+                    &mut found,
+                    &mut guard,
+                    false,
+                    false,
+                ));
+                let mut body = vec![Lit::x(p), Lit::x(q)];
+                body.sort_unstable();
+                let mut head = vec![Lit::y(a), Lit::y(z), make(XLit::Atom(qualified, u))];
+                head.sort_unstable();
+                let mut sides = found.one_sides();
+                for (b, h) in &mut sides {
+                    b.sort_unstable();
+                    h.sort_unstable();
+                }
+                if registered || !super::super::dl_eq::eq_block() {
+                    assert_eq!(sides, vec![(body, head)], "{registered}");
+                } else {
+                    assert!(sides.is_empty(), "an unregistered conjunction stays over x");
+                }
+            }
+        }
+    }
+
     #[test]
     fn known_query_equality_scans_poll_without_admitting_products() {
         use super::super::dl_eq::Eqs;

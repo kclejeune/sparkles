@@ -1961,6 +1961,31 @@ axioms, which item 1451 follows. The data gate on `ore_ont_4827` leaves 12 axiom
 its taxonomy misses seven HermiT edges. Every reported subsumption of that file is
 entailed.
 
+Item 1450 counts the current element as its own neighbour, as
+[the disjunctive rules](#the-disjunctive-rules) describe. Counted runs with loops no
+longer retry without their self and reflexive axioms, except a run without the root whose
+minimum of two or more gets disjoint witness classes. That encoding assumes no holder is
+its own neighbour, and a centre with two looped leaves under `≥2 r` and `≤2 r` is a
+countermodel to it, so such a run keeps the fallback and item 1555 follows it. The
+at-most rule keeps every pair equality among the current element and its other
+neighbours, so a loop and two different witnesses under `≤2` leave both merges open.
+
+On the 44 fixtures of item 1285's census, the classifier gives HermiT's taxonomy on 31
+with counting and on 32 with counting and the rooted option, as before. The fixtures
+`sriq-006` and `sriq-014` now take every axiom in both counting modes, so the axioms
+left out fall from 101 to 98 with counting and from 106 to 103 with both options. All
+176 fixture runs keep the earlier subsumptions and return only entailed ones. Every run
+that reports a complete answer gives HermiT's taxonomy on one thread, on four threads
+and with the rooted equality blocking turned off. The ORE inputs are unchanged.
+`ore_ont_12107` leaves out 14 axioms with stock limits and gives HermiT's taxonomy with
+counting and a work limit of 8,388,608 after 1,434,960 conclusions, and `ore_ont_4827`
+leaves out 12 axioms and misses seven HermiT edges. The diagonal tests of `dl_self`
+agree with HermiT in both counting modes. Their cases at named individuals and at
+successor terms of individuals also pass through the nominal and successor contexts, so
+unit tests of the rooted rules cover the maximum at a ground holder in each arrival
+order, the qualified diagonal at a successor term of a constant and its crossing of a
+mixed equality.
+
 ### The OWL 2 EL classifier
 
 **The calculus.** `sparkles_owl::classify` follows the consequence-based calculus of
@@ -3477,16 +3502,47 @@ Asymmetry and disjoint roles use the ordinary role-clash conditions with the end
 identified. A successor stored in the same context as its predecessor remains a
 separate term. Only a diagonal atom establishes that the endpoints coincide.
 
-The ordinary counted rules take a diagonal ontology when its diagonal sources cannot
-reach a simple counted role in either direction. A chain cannot produce a loop on a
-simple role. Rooted equality can create loops from assertions, so a rooted run also
-checks for the interaction before it takes both counting and diagonals. If the
-interaction is possible, Tier D retries without the self or reflexive axioms outside
-OWL 2 EL. A diagonal already taken by OWL 2 EL sends the run to the Horn rules. Both
-paths report any excluded axioms. The uncounted run uses the same fallback when its
-new eligibility would leave out a counting axiom that the Horn rules take.
-A counted restriction in which the current element is a neighbour needs equalities
-to that element. Item 1450 follows these cases.
+The counted rules count the current element as its own neighbour. A run without the
+root does so when its diagonal sources can reach a simple counted role in either
+direction, and a chain cannot produce a loop on a simple role. A rooted run does so
+whenever it has diagonals, since equality can turn any edge into a loop. For each
+counted role S and filler B of an at-most or lazy clause, normalization then adds the
+unary atom of `S(x, x) ∧ B(x)`. It is the diagonal of S when B is ⊤, and otherwise the
+conjunction of that diagonal with B, which the same atom represents for the qualified
+role and its inverse. Every counted pair gets the atom, because an equality can give a
+second role a loop that no role inclusion predicts.
+
+The at-most rule takes x as a candidate beside the predecessor and the successor terms,
+with the clauses of that atom as its premises, and a new premise of the atom fires the
+rule with x fixed. The head keeps every pair equality, such as `x ≈ f(x)` and `x ≈ y`,
+together with the premises' bodies and other head literals, since the current element
+can equal either of two witnesses that differ from each other. A run without the root
+packs `f(x) ≈ x` with the other equalities of a successor term, ordered above the atoms
+over x. The Eq rule with it rewrites `B(f(x))` to `B(x)`, an edge `s(x, f(x))` to the
+diagonal of s and `f(x) ≈ y` to `x ≈ y`, and Factor can give `x ≉ y`. These two literals
+of x and y take the run's general form. A clause whose head holds `x ≈ y` beside
+literals over the predecessor goes to the predecessor through Pred, where `x ≈ y` becomes
+`f(x) ≈ x`. A clause with `x ≉ y` in its head stays in its context, since that literal is
+not a trigger of Pred and dropping it would strengthen the clause.
+
+A rooted run keeps these equalities in the general form, and the rules at the constants
+count a ground holder the same way. The maximum over a constant or a successor term of
+one takes the holder itself from its qualified diagonal, and a new premise of that
+diagonal fires the rule with the holder fixed. The Horn rules of the root combine two
+atoms only at a constant, so a separate rule derives the qualified diagonal at a
+successor term of a constant from its two premises. The qualified diagonal crosses a
+mixed `x ≈ u` as the diagonal of a role does, and the blocking of other rewrites by
+`x ≈ u` is unchanged.
+
+A run without the root gives a minimum of two or more globally disjoint witness
+classes, which assumes that no holder is its own neighbour. A holder with a loop can
+make that encoding unsatisfiable when the ontology is not, so such a run keeps the
+earlier fallback, and item 1555 follows per-holder witness inequalities for it. The
+fallback also covers non-simple counted roles and the cases of the Nom rule. It retries
+without the self or reflexive axioms outside OWL 2 EL, and a diagonal already taken by
+OWL 2 EL sends the run to the Horn rules. Both paths report any excluded axioms. The
+uncounted run uses the same fallback when its new eligibility would leave out a counting
+axiom that the Horn rules take.
 
 The axioms with two or more disjuncts become clauses, and the others stay told subsumers
 of the EL index, so the EL rules still derive every unit. Each context keeps its clauses in
@@ -4564,7 +4620,11 @@ side and Factor has no premise. No clause of the ontology holds an inequality, F
 the only rule that makes one from equalities and the Eq rule makes one only from another,
 so no clause holds an inequality and Ineq has no premise. The Pred rule's trigger `x ≈ y`
 never fires, since no clause of these runs holds an equality of `x` and their Pred rule
-sends only clauses whose heads are atoms and role atoms over the predecessor.
+sends only clauses whose heads are atoms and role atoms over the predecessor. The
+argument assumes a run that does not count the current element as its own neighbour. A
+run that counts it makes `f(x) ≈ x` and `x ≈ y` in the at-most rule's head and relies on
+the Eq, Factor and Pred rules that
+[the disjunctive rules](#the-disjunctive-rules) describe for them.
 
 The merge is built behind a switch of the lane and measured on the three files at both
 bounds, with the tallies by rule and context above, on the generated fixtures and the
@@ -6156,6 +6216,9 @@ reflexive properties uses the same diagonal atoms as a run without a root. Equal
 that collapses an edge yields the diagonal at its common endpoint. A mixed `x ≈ u`
 and `r(x, u)` can yield the diagonal at either endpoint, with both premises' bodies and
 head alternatives preserved. The atom travels through Succ and Pred as a unary marker.
+With counting, the at-most rule counts an element, a constant or a successor term of a
+constant as its own neighbour through the same diagonals, as
+[the disjunctive rules](#the-disjunctive-rules) describe.
 The run checks simple irreflexive properties when diagonal rules are active. Item 1326
 follows irreflexive properties in other rooted runs, and item 1385 follows data
 properties. Without counting, the run leaves out the functional, inverse-functional,

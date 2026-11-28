@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Counted loops in Tier D
+
+The disjunctive and rooted rules count the current element as its own neighbour when a
+self restriction, a reflexive property or an equality gives it a loop on a counted role.
+A maximum then merges the element with a successor, its predecessor or a named
+individual, and the rooted rules count a named individual and its successor terms the
+same way. Such runs keep their self and reflexive axioms instead of falling back. A run
+without the rooted option whose minimum of two or more can meet a loop keeps the earlier
+fallback, which item 1555 follows.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body

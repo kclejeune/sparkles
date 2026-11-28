@@ -163,7 +163,11 @@ impl Eqs<'_> {
                     return true;
                 }
                 XLit::Atom(d, t)
-                    if t == s1 && matches!(self.ix.head(d).node, Node::SelfLoop(_)) =>
+                    if t == s1
+                        && (matches!(self.ix.head(d).node, Node::SelfLoop(_))
+                            || self.ix.dl.as_deref().is_some_and(|dx| {
+                                dx.self_quals.iter().any(|&(_, _, a)| a == d)
+                            })) =>
                 {
                     return true;
                 }

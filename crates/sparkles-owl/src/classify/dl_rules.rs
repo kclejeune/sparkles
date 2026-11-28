@@ -128,6 +128,9 @@ pub struct DlIx {
     /// item 1450: for each counted role, and the inverse of a qualified one, the unary atom
     /// of the current element as its own neighbour, as [`super::dl_norm::DlAx::self_counts`]
     pub(super) self_of: FxHashMap<Role, Ex>,
+    /// item 1450: the counted roles S with a filler B other than ⊤ and the atom of
+    /// `S(x, x) ∧ B(x)`, which a ground term gets from its two premises
+    pub(super) self_quals: Vec<(Role, Ex, Ex)>,
 }
 
 impl DlIx {
@@ -274,6 +277,12 @@ impl DlIx {
             d.lazy
                 .push((*guard, *k, q, head.clone().into_boxed_slice()));
         }
+        d.self_quals = dl
+            .self_counts
+            .iter()
+            .filter(|&&(_, b, _)| b != TOP)
+            .copied()
+            .collect();
         d.order = dl.order;
         d.blockers = dl
             .blockers
@@ -473,6 +482,7 @@ impl DlIx {
                 .sum::<usize>()
             + table_bytes(self.lazy_by_guard.capacity(), 32)
             + table_bytes(self.self_of.capacity(), 8)
+            + self.self_quals.capacity() * 12
             + self
                 .lazy_by_guard
                 .values()
@@ -557,6 +567,7 @@ impl DlIx {
                 .sum::<usize>()
             + table_bytes(self.lazy_by_guard.len(), 32)
             + table_bytes(self.self_of.len(), 8)
+            + self.self_quals.len() * 12
             + self
                 .lazy_by_guard
                 .values()
