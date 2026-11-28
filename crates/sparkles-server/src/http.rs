@@ -3750,6 +3750,7 @@ async fn gsp_on(
                 return Err(missing(&target));
             }
             let policy = export::requested_policy(st.license_policy, &headers);
+            let (cancel, _cancel_guard) = cancel_on_drop();
             let (snap, what, resolved, view, warning) = blocking({
                 let st = st.clone();
                 let ds = ds.clone();
@@ -3803,9 +3804,23 @@ async fn gsp_on(
                         Export::Union => export::GraphSelection::Named,
                         Export::Dataset => export::GraphSelection::All,
                     };
+                    let target_graphs =
+                        export::selection_graph_count(&snap, view.as_deref(), selected)?;
+                    let control = export::CheckControl {
+                        cancel: Some(&cancel),
+                        deadline: opts
+                            .deadline
+                            .or_else(|| opts.timeout.map(|t| std::time::Instant::now() + t)),
+                    };
                     let mut includes = export::snapshot_coverage(&snap, view.as_deref(), selected);
                     let catalog = export::read(&st.resources);
-                    let blocked = cut.blocked(&st.resources, catalog.as_deref(), &mut includes)?;
+                    let blocked = cut.blocked_with(
+                        &st.resources,
+                        catalog.as_deref(),
+                        &mut includes,
+                        target_graphs,
+                        control,
+                    )?;
                     let warning = export::http(policy, blocked, "graph-store")?;
                     drop(includes);
                     Ok((snap, what, resolved, view, warning))
@@ -5323,12 +5338,13 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
     };
     let level = backup_level(codec, params.get("level"))?.map(Level);
     let at = history::at_param(&params)?;
+    let (cancel, _cancel_guard) = cancel_on_drop();
     let (snap, historical, warning) = blocking({
         let st = st.clone();
         let ds = ds.clone();
         move || {
-            let (snap, resolved) =
-                history::snapshot_for(&ds, at.as_ref(), &query_options(&st, &ds, &params))?;
+            let opts = query_options(&st, &ds, &params);
+            let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
             let main = ds.main();
             let cut = DatasetCut {
                 name: &ds.name,
@@ -5341,11 +5357,19 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
                     Versions::Current
                 },
             };
+            let control = export::CheckControl {
+                cancel: Some(&cancel),
+                deadline: opts
+                    .deadline
+                    .or_else(|| opts.timeout.map(|t| std::time::Instant::now() + t)),
+            };
             let catalog = export::read(&st.resources);
-            let blocked = cut.blocked(
+            let blocked = cut.blocked_with(
                 &st.resources,
                 catalog.as_deref(),
                 &mut export::snapshot_coverage(&snap, None, export::GraphSelection::All),
+                None,
+                control,
             )?;
             Ok((
                 snap,

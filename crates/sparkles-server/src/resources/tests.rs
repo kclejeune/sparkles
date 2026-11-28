@@ -2278,3 +2278,103 @@ fn qleverfile_harvest_requires_nonempty_file_patterns() {
         assert!(super::harvest::preview(request).is_err());
     }
 }
+
+#[tokio::test]
+async fn export_manifest_check_honors_cancellation_and_deadline() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = b"<urn:s> <urn:p> <urn:o> .\n";
+    let served = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.write_all(body).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    st.outbound.allow_private = true;
+    let ds = st.attach("ds", DbType::Persistent, None).unwrap();
+    let st = Arc::new(st);
+    let app = crate::http::router(st.clone());
+    assert_eq!(
+        send(
+            &app,
+            req(
+                "POST",
+                "/$/resources",
+                Some(json!({
+                    "id": "open", "kind": "source", "title": "Open", "license": "CC0-1.0",
+                    "versions": [{"version": "1", "distributions": [{
+                        "url": format!("http://{addr}/open.nt"), "sha256": recipe::hash(body)
+                    }]}]
+                })),
+            ),
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        send(
+            &app,
+            req(
+                "POST",
+                "/$/sources/ds/load",
+                Some(json!({
+                    "format": 1, "kind": "recipe",
+                    "inputs": [{"source": {"resource": "open", "version": "1"}, "graph": "urn:g"}]
+                })),
+            ),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    served.await.unwrap();
+
+    let catalog = st.resources.read().unwrap();
+    let snap = ds.store.snapshot();
+    let cut = export::DatasetCut {
+        name: "ds",
+        main: &ds.store,
+        selected: &ds.store,
+        commit: snap.commit,
+        versions: export::Versions::Current,
+    };
+    let cancel = AtomicBool::new(true);
+    let mut includes = export::snapshot_coverage(&snap, None, export::GraphSelection::All);
+    let cancelled = cut.blocked_with(
+        &st.resources,
+        Some(&catalog),
+        &mut includes,
+        None,
+        export::CheckControl {
+            cancel: Some(&cancel),
+            deadline: None,
+        },
+    );
+    assert!(matches!(cancelled, Err(sparkles::Error::Cancelled)));
+
+    let timed_out = cut.blocked_with(
+        &st.resources,
+        Some(&catalog),
+        &mut includes,
+        None,
+        export::CheckControl {
+            cancel: None,
+            deadline: Some(std::time::Instant::now() - Duration::from_secs(1)),
+        },
+    );
+    assert!(matches!(timed_out, Err(sparkles::Error::Timeout)));
+}

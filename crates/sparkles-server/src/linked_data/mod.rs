@@ -1443,11 +1443,15 @@ fn describe_blocked(
             .triples()
             .is_empty())
     };
+    let control = export::CheckControl {
+        cancel: opts.cancel.as_deref(),
+        deadline: deadline.left()?.map(|d| std::time::Instant::now() + d),
+    };
     let mut includes = |graphs: Graphs<'_>| match graphs {
         Graphs::Any => Ok(true), // a successful DESCRIBE already established visibility
         Graphs::Named(graph) => probe(graph),
     };
-    cut.blocked(&st.resources, Some(catalog), &mut includes)
+    cut.blocked_with(&st.resources, Some(catalog), &mut includes, None, control)
 }
 
 /// Resolve and run a bounded, authorized linked-data lookup for `target`.

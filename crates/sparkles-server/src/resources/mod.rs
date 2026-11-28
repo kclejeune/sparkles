@@ -829,6 +829,7 @@ fn same_catalog_file(a: &Metadata, b: &Metadata) -> bool {
 /// The catalog of a server: its file, or memory for a server without a data directory.
 pub struct Resources {
     loads: load::MemoryManifests,
+    manifest_cache: Mutex<load::ExportManifestCache>,
     pub(crate) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     path: Option<PathBuf>,
     /// the catalog in memory without a file; with one, the lock of read-modify-write
@@ -851,6 +852,7 @@ impl Resources {
     pub(crate) fn at_dir(dir: &Path) -> Resources {
         Resources {
             loads: Default::default(),
+            manifest_cache: Mutex::new(load::ExportManifestCache::default()),
             stop: Default::default(),
             path: (!dir.as_os_str().is_empty()).then(|| dir.join(FILE)),
             mem: Mutex::new(CatalogFile::default()),

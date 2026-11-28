@@ -425,7 +425,11 @@ impl<'a> Read<'a> {
                 }
                 Ok(false)
             };
-            if cut.blocked(&self.st.resources, catalog, &mut includes)? {
+            let control = export::CheckControl {
+                cancel: Some(&self.cancel),
+                deadline: self.control.deadline,
+            };
+            if cut.blocked_with(&self.st.resources, catalog, &mut includes, None, control)? {
                 return export::http(self.st.license_policy, true, "ontology-documentation");
             }
         }

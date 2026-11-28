@@ -199,9 +199,15 @@ fn open_local(
     } else {
         export::GraphSelection::Only(&[Id::DEFAULT_GRAPH])
     };
+    let target_graphs = export::selection_graph_count(&snap, None, selected)?;
     let mut includes = export::snapshot_coverage(&snap, None, selected);
-    a.license
-        .check(cut.blocked(&resources, catalog.as_deref(), &mut includes)?)?;
+    a.license.check(cut.blocked_with(
+        &resources,
+        catalog.as_deref(),
+        &mut includes,
+        target_graphs,
+        export::CheckControl::default(),
+    )?)?;
     drop(includes);
     Ok((store, snap))
 }

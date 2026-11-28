@@ -172,7 +172,7 @@ pub fn run(cmd: GitCmd, opts: StoreOptions) -> Result<()> {
                 &export_opts,
                 |main, selected, commits| {
                     let head = *commits.end();
-                    if !export::applies(catalog.as_deref(), &name, main, head) {
+                    if !export::applies(catalog.as_deref(), &name, main, selected, head) {
                         return Ok(());
                     }
                     let historical = *commits.start() != head || to_commit.is_some();

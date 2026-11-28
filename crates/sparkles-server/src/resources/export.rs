@@ -14,6 +14,8 @@ use sparkles::store::{Snapshot, Store};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 pub(crate) const WARNING_HEADER: &str = "sparkles-license-warning";
 pub(crate) const POLICY_HEADER: &str = "sparkles-license-policy";
@@ -140,14 +142,17 @@ pub(crate) fn applies(
     catalog: Option<&CatalogFile>,
     name: &str,
     main: &Store,
+    selected: &Store,
     through: u64,
 ) -> bool {
+    let (cut, branch_unresolved) = main_cut_for(main, selected, through);
+    let walk_through = main_walk_through(main, cut, branch_unresolved);
     catalog.is_none_or(|catalog| {
         catalog.resources.iter().any(|r| {
             r.input.dataset.as_deref() == Some(name)
                 || r.input.graphs.iter().any(|loc| loc.dataset == name)
         })
-    }) || main.has_source_manifest(through)
+    }) || main.has_source_manifest(walk_through)
 }
 
 /// A catalog version explicitly selected by a publication or a historical export.
@@ -285,6 +290,52 @@ pub(crate) fn snapshot_coverage<'a>(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CheckControl<'a> {
+    pub cancel: Option<&'a AtomicBool>,
+    pub deadline: Option<Instant>,
+}
+
+impl CheckControl<'_> {
+    fn check(&self, stop: &AtomicBool) -> sparkles::Result<()> {
+        if stop.load(Ordering::Relaxed)
+            || self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(sparkles::Error::Cancelled);
+        }
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(sparkles::Error::Timeout);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn selection_graph_count(
+    snapshot: &Snapshot,
+    view: Option<&GraphAccess>,
+    selected: GraphSelection<'_>,
+) -> sparkles::Result<Option<usize>> {
+    let GraphSelection::Only(ids) = selected else {
+        return Ok(None);
+    };
+    let visible = |id: Id| view.is_none_or(|v| v.readable_id(snapshot, id));
+    if let &[id] = ids {
+        let represented = visible(id) && snapshot.count(Perm::Gspo, &[id.0])? > 0;
+        return Ok(Some(usize::from(represented)));
+    }
+    let mut seen = BTreeSet::new();
+    let mut count = 0usize;
+    for &id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        if visible(id) && snapshot.count(Perm::Gspo, &[id.0])? > 0 {
+            count += 1;
+        }
+    }
+    Ok(Some(count))
+}
+
 pub(crate) struct DatasetCut<'a> {
     pub name: &'a str,
     pub main: &'a Store,
@@ -300,11 +351,22 @@ impl DatasetCut<'_> {
         catalog: Option<&CatalogFile>,
         includes: &mut Coverage<'_>,
     ) -> sparkles::Result<bool> {
+        self.blocked_with(resources, catalog, includes, None, CheckControl::default())
+    }
+
+    pub(crate) fn blocked_with(
+        &self,
+        resources: &Resources,
+        catalog: Option<&CatalogFile>,
+        includes: &mut Coverage<'_>,
+        target_graphs: Option<usize>,
+        control: CheckControl<'_>,
+    ) -> sparkles::Result<bool> {
         let Some(catalog) = catalog else {
             return includes(Graphs::Any);
         };
         Ok(declarations(catalog, self.name, self.versions, includes)?
-            || self.manifests(resources, catalog, includes, false)?)
+            || self.manifests(resources, catalog, includes, false, target_graphs, control)?)
     }
 
     /// A repository backup can expose older states, including source manifests that
@@ -333,7 +395,14 @@ impl DatasetCut<'_> {
         let mut all = |_: Graphs<'_>| Ok(true);
         Ok(
             declarations(catalog, self.name, Versions::Historical, &mut all)?
-                || self.manifests(resources, catalog, &mut all, true)?,
+                || self.manifests(
+                    resources,
+                    catalog,
+                    &mut all,
+                    true,
+                    None,
+                    CheckControl::default(),
+                )?,
         )
     }
 
@@ -343,63 +412,56 @@ impl DatasetCut<'_> {
         catalog: &CatalogFile,
         includes: &mut Coverage<'_>,
         history: bool,
+        target_graphs: Option<usize>,
+        control: CheckControl<'_>,
     ) -> sparkles::Result<bool> {
-        // The annotation index is cut-aware. A later load, an empty sidecar
-        // directory or a sticky bit left after pruning cannot enable a read gate.
-        if !history && !self.main.has_source_manifest(self.commit) {
-            return Ok(false);
-        }
         let (cut, branch_unresolved) = self.main_cut();
-        let mut through = cut;
+        let walk_through = main_walk_through(self.main, cut, branch_unresolved);
         if history {
             match load::has_manifests(self.main) {
                 Ok(false) => return Ok(false),
                 Ok(true) => {}
                 Err(_) => return includes(Graphs::Any),
             }
-        } else if cut != self.commit && !self.main.has_source_manifest(cut) {
+        } else if target_graphs == Some(0) || !self.main.has_source_manifest(walk_through) {
+            // The annotation index is cut-aware in main's sequence space. A later
+            // load beyond the cut, an empty sidecar directory or a sticky bit left
+            // after pruning cannot enable a read gate.
             return Ok(false);
         }
-        let latest_break = self.main.latest_provenance_break(0, cut);
+        let latest_break = self.main.latest_provenance_break(0, walk_through);
         if history && (branch_unresolved || latest_break.is_some()) {
             return includes(Graphs::Any);
         }
+        let mut through = walk_through;
         let mut resolved_graphs = BTreeSet::new();
         let mut tracked_bytes = 0usize;
         loop {
+            control.check(&resources.stop)?;
             let commits = self.main.source_manifest_commits(through, 128);
             if commits.is_empty() {
                 return Ok(false);
             }
             for seq in commits {
+                control.check(&resources.stop)?;
                 let next = seq.checked_sub(1);
-                let Ok(mut manifest) = load::read_manifest(resources, self.main, seq) else {
-                    if history {
-                        return includes(Graphs::Any);
-                    }
-                    // An unreadable sidecar supplies no verified graph scope.
-                    // It must not change the verdict for other graphs.
-                    let Some(next) = next else {
-                        return Ok(false);
-                    };
-                    through = next;
-                    continue;
+                let Ok(manifest) = load::read_manifest_for_export(resources, self.main, seq) else {
+                    tracing::warn!(
+                        target: "sparkles::resources",
+                        dataset = self.name,
+                        seq,
+                        "source manifest unreadable during export check"
+                    );
+                    return includes(Graphs::Any);
                 };
-                // Group all files in the same replacement, including manifests
-                // written in a different order. Plans normally arrive sorted.
-                let files = &mut manifest.plan.files;
-                if !files.is_sorted_by(|a, b| a.graph <= b.graph) {
-                    files.sort_unstable_by(|a, b| a.graph.cmp(&b.graph));
-                }
-                for files in files.chunk_by(|a, b| a.graph == b.graph) {
-                    let graph = &files[0].graph;
+                for (graph, pins) in &manifest.graphs {
                     if resolved_graphs.contains(graph) || !includes(Graphs::Named(graph))? {
                         continue;
                     }
                     if branch_unresolved
                         || latest_break.is_some_and(|boundary| seq <= boundary)
-                        || files.iter().any(|file| {
-                            report::pinned(catalog, &file.source)
+                        || pins.iter().any(|pin| {
+                            report::pinned(catalog, pin)
                                 .is_none_or(|(r, v)| report::blocks(catalog, r, Some(v), &[]))
                         })
                     {
@@ -411,6 +473,9 @@ impl DatasetCut<'_> {
                             return Ok(true);
                         }
                         resolved_graphs.insert(graph.clone());
+                        if target_graphs.is_some_and(|target| resolved_graphs.len() >= target) {
+                            return Ok(false);
+                        }
                     }
                 }
                 let Some(next) = next else {
@@ -422,26 +487,35 @@ impl DatasetCut<'_> {
     }
 
     fn main_cut(&self) -> (u64, bool) {
-        let mut cut = self.commit;
-        let mut unresolved = false;
-        if let Some(from) = self.selected.branch_from() {
-            unresolved = self
-                .selected
-                .latest_provenance_break(from.seq, cut)
-                .is_some();
+        main_cut_for(self.main, self.selected, self.commit)
+    }
+}
+
+fn main_walk_through(main: &Store, cut: u64, branch_unresolved: bool) -> u64 {
+    if branch_unresolved {
+        cut.max(main.head_commit().seq)
+    } else {
+        cut
+    }
+}
+
+fn main_cut_for(main: &Store, selected: &Store, commit: u64) -> (u64, bool) {
+    let mut cut = commit;
+    let mut unresolved = false;
+    if let Some(from) = selected.branch_from() {
+        unresolved = selected.latest_provenance_break(from.seq, cut).is_some();
+        cut = cut.min(from.seq);
+        let Ok(mut parent) = main.upstream_store(from.branch_id) else {
+            return (cut, true);
+        };
+        while let Some(from) = parent.branch_from() {
+            unresolved |= parent.latest_provenance_break(from.seq, cut).is_some();
             cut = cut.min(from.seq);
-            let Ok(mut parent) = self.main.upstream_store(from.branch_id) else {
+            let Ok(upstream) = main.upstream_store(from.branch_id) else {
                 return (cut, true);
             };
-            while let Some(from) = parent.branch_from() {
-                unresolved |= parent.latest_provenance_break(from.seq, cut).is_some();
-                cut = cut.min(from.seq);
-                let Ok(upstream) = self.main.upstream_store(from.branch_id) else {
-                    return (cut, true);
-                };
-                parent = upstream;
-            }
+            parent = upstream;
         }
-        (cut, unresolved)
     }
+    (cut, unresolved)
 }

@@ -152,12 +152,15 @@ Backup policy runs apply the verdict to each dataset they capture.
 Read routes apply permissions before checking the data they can send. They combine
 matching catalog declarations with pins from the latest verified whole-graph source
 replacement at the selected snapshot. A later load of another graph leaves those pins
-in force. A fork uses its ancestor cut from main. At a merge or replay, any graph
-with a retained source manifest at or before the break has unknown provenance until a
-new verified replacement settles it. Read routes need a verified manifest to
-attribute source terms to a graph. If pruning or sidecar damage removes that
-evidence, the gate can still apply catalog declarations. Item 1391 tracks retaining
-source provenance past pruning. Per-commit Git exports check the selected range.
+in force. A fork uses its ancestor cut from main, and a branch that merges or replays
+after its fork checks retained main manifests through main's head. At a merge or replay,
+any graph with a retained source manifest at or before the break has unknown provenance
+until a new verified replacement settles it. Read routes need a verified manifest to
+attribute source terms to a graph. If pruning removes the commit annotation, the gate can
+still apply catalog declarations, and item 1391 tracks retaining source provenance past
+pruning. If a retained manifest sidecar is unreadable before the selected graphs are
+settled, the server logs a warning and fails closed on unresolved visible data instead of
+falling back to an older manifest. Per-commit Git exports check the selected range.
 Repository backup creation also checks older source manifests because a backup can
 carry earlier data and source records.
 
