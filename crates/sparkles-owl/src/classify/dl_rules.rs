@@ -4099,6 +4099,14 @@ const FOLD_PRUNE: usize = 4096;
 /// reservation [`Guard`] wrappers pass through without locking the closure to one sink type.
 pub(super) trait Deriver {
     fn derive<S: Sink>(&self, ix: &Index, st: &mut State, s: Side, out: &mut S);
+    /// Whether what the deriver derived ends the inference, as the empty clause of the root
+    /// of a rooted run does, which waits on the root's list and leaves nothing that the
+    /// inference derives after it to matter (roadmap item 1260). The drain and its products
+    /// then end without marking the context interrupted.
+    #[inline]
+    fn ended<S: Sink>(&self, _out: &S) -> bool {
+        false
+    }
 }
 
 struct ContextDerive;
@@ -4114,6 +4122,12 @@ impl Deriver for RootDerive {
     #[inline]
     fn derive<S: Sink>(&self, ix: &Index, st: &mut State, s: Side, out: &mut S) {
         super::dl_root::derive(ix, st, s, out);
+    }
+    #[inline]
+    fn ended<S: Sink>(&self, out: &S) -> bool {
+        out.dl()
+            .root_empty
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -4292,6 +4306,9 @@ fn fold<S: Sink, D: Deriver>(
                             mark_interrupted(st);
                             return false;
                         }
+                        if deriver.ended(&guard) {
+                            return true;
+                        }
                     } else if next.len() >= FOLD_PRUNE {
                         // Switch to streaming before doubling `next` past FOLD_PRUNE: keep
                         // `drained` charged until every buffered union and `s` have been
@@ -4306,6 +4323,9 @@ fn fold<S: Sink, D: Deriver>(
                                 mark_interrupted(st);
                                 return false;
                             }
+                            if deriver.ended(&guard) {
+                                return true;
+                            }
                             st.dl_choices += 1;
                             if st.dl_choices as usize >= PRODUCT_POLL {
                                 st.dl_choices = 0;
@@ -4319,6 +4339,9 @@ fn fold<S: Sink, D: Deriver>(
                         if guard.stopped() {
                             mark_interrupted(st);
                             return false;
+                        }
+                        if deriver.ended(&guard) {
+                            return true;
                         }
                         let live_after = (acc.capacity() * SIDE + acc_lits)
                             + (hash_table_bytes(seen.capacity(), SIDE) + seen_lits);
@@ -4372,6 +4395,9 @@ fn fold<S: Sink, D: Deriver>(
         if guard.stopped() {
             mark_interrupted(st);
             return false;
+        }
+        if deriver.ended(&guard) {
+            return true;
         }
         st.dl_choices += 1;
         if st.dl_choices as usize >= PRODUCT_POLL {
@@ -4506,6 +4532,9 @@ fn drain_with_covered<S: Sink, D: Deriver>(
             mark_interrupted(st);
             return;
         }
+        if deriver.ended(&held_guard) {
+            return;
+        }
         st.dl_choices += 1;
         if st.dl_choices as usize >= PRODUCT_POLL {
             st.dl_choices = 0;
@@ -4518,6 +4547,10 @@ fn drain_with_covered<S: Sink, D: Deriver>(
     let dx = ix.dl.as_deref();
     let inv = |r: Role| dx.and_then(|d| d.inv(ix, r));
     for (lists, base, ground, rule) in prods {
+        // the empty clause of the root ends the inference before its next product (item 1260)
+        if deriver.ended(&held_guard) {
+            return;
+        }
         // a product past the run's limit on choices ends the run as its bound does, before
         // the product spends its work (roadmap item 1011)
         if held_guard.dl().too_wide(&lists) {
@@ -4667,6 +4700,10 @@ fn drain_with_covered<S: Sink, D: Deriver>(
                 deriver.derive(ix, st, s, &mut guard);
                 if guard.stopped() {
                     mark_interrupted(st);
+                    return;
+                }
+                // `seen` and `at` drop before `guard`, as at the product's end
+                if deriver.ended(&guard) {
                     return;
                 }
             }

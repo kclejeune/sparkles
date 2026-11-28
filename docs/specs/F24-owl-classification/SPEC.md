@@ -1150,18 +1150,29 @@ clause to the registered contexts or takes the next one. It also ends when the r
 derived the empty clause, which waits on the root's own list until the activation applies
 it and sends it to every registered context. The run marks that pending empty clause, the
 root derives nothing more while the mark is set, and the root's next flush and the next
-run clear it. In a run in steps, an activation that derived its share or passed the bound
-by its own count answers the checks of the bounds false without a stop of the run. The
-root's flush then gives way after the clause it offered, as the flush of another context
-does, where it went on to the next clauses of its share. The activation itself still
-applies the rest of its batch before it gives way in that case, and item 1510 follows it.
+run clear it. The empty clause also ends the inference that derived it. The single
+conclusions and products that follow it in the inference, the remaining choices of a ground
+product and the remaining unions of a product's steps are left undone, so they admit no
+scratch and cannot stop the activation before it applies the empty clause. The context is
+not marked interrupted for that, since the empty clause makes it unsatisfiable, and the
+root's start ends at the empty clause in the same way. The root's flush also gives way
+after the clause it offered when the activation's `pause` answers true, as the flush of
+another context does. A rooted run never takes the stepped driver, because the classifier
+runs in steps only without a root, so no rooted run reaches that exit, and an unstepped
+rooted run publishes its stop at the check of the bounds that the activation's break sees.
+An activation of a run without a root or named-domain rules still checks for a stop after
+every 4,096 conclusions, and item 1510 follows it.
 
 The copies of the marker pass read each context's clauses, maximal literals, ground
-triggers, registrations, units and successors through the diagnostic's meter, and each
-copy checks the deadline and cancellation as it starts, after every 1,024 reads and at its
-end. The pair count reads the contexts, successors, registrations and literals and the
-contexts and edges of its searches in the same way, and checks after every 1,024 reads and
-at its end. Its searches read the successor and predecessor lists in place instead of
+triggers, registrations, units and successors through the diagnostic's meter, one entry at
+a time where they visit or copy it, and each copy checks the deadline and cancellation as
+it starts, after every 1,024 reads and at its end. A copy's successors read each edge,
+successor of the root and subsumer they scan, and charge their sort before it runs. That
+sort and the pair count's sort of a literal's registrations stay library calls that no
+check splits, and item 1323 lists them. The pair count reads the contexts,
+successors, registrations, units, constants and literals and the contexts and edges of its
+searches in the same way, so that no more than 1,024 entries are visited between two
+checks however long one list is, and checks at its end as well. Its searches read the successor and predecessor lists in place instead of
 copying them. A stop ends the pass with the stop's error, not as a refusal of memory, and
 it does so for a run that answers in part as well, as the stages after the pass fail such
 a run once its saturation finished. The last step of a wide product that turns to deriving its unions as it makes them has

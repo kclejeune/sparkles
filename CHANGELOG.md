@@ -9,16 +9,18 @@ Before, it applied and stored up to 4,096 more conclusions before its next check
 bounds. The root's flush ends when a stop interrupts the rules on a clause, before it offers
 that clause to the registered contexts. It also ends when the root derives the empty
 clause, and the root derives nothing more until its activation applies that clause. Before,
-the flush offered the clause and went on to the next ones. In a run in steps the root's
-flush gives way once the activation passed the bound by its own count, as the flush of
-another context does. The marker pass that `Limits::rooted_decline` and
+the flush offered the clause and went on to the next ones. The empty clause also ends the
+inference that derived it, so its later conclusions and products admit no scratch and
+cannot stop the run before the activation applies it. The marker pass that `Limits::rooted_decline` and
 `SPARKLES_ROOTED_MARKER_DIAG` run after a rooted run saturates now checks the deadline and
-cancellation as it copies the contexts and counts the pairs, and a stop ends the run with
+cancellation as it copies the contexts and counts the pairs, reading each list entry by
+entry so that no more than 1,024 entries pass between two checks, and a stop ends the run with
 `Error::Cancelled` or `Error::Timeout`, as the later stages of a run with `Limits::partial`
 already did for a stop after its saturation finished. The last step of a wide product has checked the bounds
-between its unions since item 1291, and a new test covers it. Item 1510 follows an
-activation of a run in steps that passed the bound by its own count, which still applies
-the rest of its batch. Answers of runs that finish are unchanged, and rooted runs stay off
+between its unions since item 1291, and a new test covers it. Rooted runs never run in
+steps, so the root's give-way after an offer in a stepped run, which matches the flush of
+another context, is not reached by any driver. Item 1510 follows the activations of runs
+without a root, which still check for a stop after every 4,096 conclusions. Answers of runs that finish are unchanged, and rooted runs stay off
 by default.
 
 ### Verified source loads and vocabulary policies

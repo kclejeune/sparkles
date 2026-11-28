@@ -587,8 +587,17 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
         }
         true
     };
+    // the empty clause the root derived waits on its list, and the rest of the start derives
+    // nothing that matters after it (item 1260)
+    let ended = |st: &State, out: &S| {
+        st.bottom
+            || out
+                .dl()
+                .root_empty
+                .load(std::sync::atomic::Ordering::Relaxed)
+    };
     let emit = |st: &mut State, head: Vec<Lit>, rule: &'static str, out: &mut S| -> bool {
-        if st.bottom {
+        if ended(st, out) {
             return false;
         }
         if out.stopped() {
@@ -600,7 +609,7 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
             eprintln!("TR R {rule} [] -> {}", super::dl_rules::tr(ix, lits, &head));
         }
         derive(ix, st, (Vec::new(), head), out);
-        if st.bottom {
+        if ended(st, out) {
             return false;
         }
         if out.stopped() {
@@ -610,7 +619,7 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
         poll_init(st, out)
     };
     for &(u, n) in &dx.consts {
-        if st.bottom {
+        if ended(st, out) {
             break;
         }
         if out.stopped() {
@@ -723,7 +732,7 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
                     let _ = head_guard.take();
                 }
                 drop(head_guard);
-                if st.bottom {
+                if ended(st, out) {
                     return;
                 }
                 if out.stopped() {
@@ -744,7 +753,8 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
 /// empty clause the root derives, which waits on the root's own list until the activation
 /// applies it and sends it to every context registered with the root. An activation of a
 /// run in steps gives way after the clause it offered once it derived its share or passed
-/// the bound by its own count (item 1260).
+/// the bound by its own count, as [`super::dl_rules::flush`] does, although no rooted run
+/// takes the stepped driver today (item 1260).
 pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) -> usize {
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
@@ -3512,6 +3522,53 @@ fn successors(ix: &Index, st: &State) -> Vec<Ex> {
     v
 }
 
+/// [`successors`], for the copy of the marker pass, reading each edge, successor of the
+/// root's and subsumer it scans through `rd` and charging the sort of what it found before
+/// the sort, `None` once a check of the bounds stopped the copy (roadmap item 1260). The
+/// sort is one library call, which no check splits.
+fn successors_read(ix: &Index, st: &State, rd: &mut Reads) -> Option<Vec<Ex>> {
+    let mut v: Vec<Ex> = Vec::new();
+    if let Some(x) = dl(st) {
+        for &(_, w) in x.edges() {
+            if !rd.read(1) {
+                return None;
+            }
+            #[cfg(test)]
+            super::dl_rules::meter_probe::visit(1);
+            v.push(w);
+        }
+        if let Some(r) = x.root.as_deref() {
+            for &w in r.by_succ.keys() {
+                if !rd.read(1) {
+                    return None;
+                }
+                #[cfg(test)]
+                super::dl_rules::meter_probe::visit(1);
+                v.push(w);
+            }
+        }
+    }
+    for &d in &st.subs {
+        if !rd.read(1) {
+            return None;
+        }
+        #[cfg(test)]
+        super::dl_rules::meter_probe::visit(1);
+        let h = ix.head(d);
+        if let Node::Exist(..) = h.node
+            && super::dl_rules::into_nominal(ix, d).is_none()
+        {
+            v.push(h.succ);
+        }
+    }
+    if !rd.read(v.len()) {
+        return None;
+    }
+    v.sort_unstable();
+    v.dedup();
+    Some(v)
+}
+
 /// Succ's ground triggers: a new maximal ground atom or equality of constants of the
 /// context goes to each of its successors as a marker.
 fn ground_out<S: Sink>(ix: &Index, st: &mut State, l: Lit, out: &mut S) {
@@ -5677,10 +5734,16 @@ pub(super) fn marker_ctx(
     {
         // every maximal literal of a processed clause other than a marker, dead or not,
         // since a clause can have several and Stored::max holds the first
-        if !rd.read(r.ground.len()) {
-            return Err(());
+        let mut ground: FxHashSet<Lit> =
+            FxHashSet::with_capacity_and_hasher(r.ground.len(), Default::default());
+        for &l in &r.ground {
+            if !rd.read(1) {
+                return Err(());
+            }
+            #[cfg(test)]
+            super::dl_rules::meter_probe::visit(1);
+            ground.insert(l);
         }
-        let ground: FxHashSet<Lit> = r.ground.iter().copied().collect();
         let mut own: FxHashSet<Lit> = FxHashSet::default();
         for i in 0..x.store.clauses.len() as u32 {
             // a read for the clause and one for each of its maximal literals
@@ -5714,10 +5777,22 @@ pub(super) fn marker_ctx(
         if let Some(r) = x.root.as_deref() {
             edges.reserve_exact(r.edges.len());
             for (&u, v) in &r.edges {
-                if !rd.read(1 + v.len()) {
+                if !rd.read(1) {
                     return Err(());
                 }
-                edges.push((u, v.clone()));
+                #[cfg(test)]
+                super::dl_rules::meter_probe::visit(1);
+                // the registrations copied one by one, so that a long list meets the checks
+                let mut w = Vec::with_capacity(v.len());
+                for &e in v {
+                    if !rd.read(1) {
+                        return Err(());
+                    }
+                    #[cfg(test)]
+                    super::dl_rules::meter_probe::visit(1);
+                    w.push(e);
+                }
+                edges.push((u, w));
             }
         }
         for s in &x.store.clauses {
@@ -5730,8 +5805,10 @@ pub(super) fn marker_ctx(
         }
     }
     admit(-scratch);
-    let succ = successors(ix, st);
-    if !rd.read(succ.len()) || !rd.end() {
+    let Some(succ) = successors_read(ix, st, &mut rd) else {
+        return Err(());
+    };
+    if !rd.end() {
         return Err(());
     }
     Ok(Some(MarkerCtx {
@@ -6137,28 +6214,65 @@ pub(super) fn marker_trips(
     };
     let detail = marker_detail();
     let stop = stop.filter(|_| !detail);
-    if !rd.read(cs[ri].units.len() + cs[ri].edges.len()) {
-        return None;
+    // each entry of the sets and lists below is read before it is visited, so that a long
+    // list meets the checks of the bounds (item 1260)
+    let mut units: FxHashSet<Lit> =
+        FxHashSet::with_capacity_and_hasher(cs[ri].units.len(), Default::default());
+    for &l in &cs[ri].units {
+        if !rd.read(1) {
+            return None;
+        }
+        #[cfg(test)]
+        super::dl_rules::meter_probe::visit(1);
+        units.insert(l);
     }
-    let units: FxHashSet<Lit> = cs[ri].units.iter().copied().collect();
-    let edges: FxHashMap<u32, &[Ex]> = cs[ri].edges.iter().map(|(u, v)| (*u, &v[..])).collect();
+    let mut edges: FxHashMap<u32, &[Ex]> =
+        FxHashMap::with_capacity_and_hasher(cs[ri].edges.len(), Default::default());
+    for (u, v) in &cs[ri].edges {
+        if !rd.read(1) {
+            return None;
+        }
+        #[cfg(test)]
+        super::dl_rules::meter_probe::visit(1);
+        edges.insert(*u, &v[..]);
+    }
     let mut preds: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
     for c in cs {
-        if !rd.read(1 + c.succ.len()) {
+        if !rd.read(1) {
             return None;
         }
         for &w in &c.succ {
+            if !rd.read(1) {
+                return None;
+            }
+            #[cfg(test)]
+            super::dl_rules::meter_probe::visit(1);
             preds.entry(w).or_default().push(c.me);
         }
     }
     let succ_of = |e: Ex| by.get(&e).map_or(&[][..], |&i| &cs[i].succ[..]);
     let pred_of = |e: Ex| preds.get(&e).map_or(&[][..], |v| &v[..]);
     let from_root = marker_reach(root, &succ_of, &mut rd)?;
-    if !rd.read(cs[ri].succ.len() + dx.consts.len()) {
-        return None;
+    let mut root_succ: FxHashSet<Ex> =
+        FxHashSet::with_capacity_and_hasher(cs[ri].succ.len(), Default::default());
+    for &w in &cs[ri].succ {
+        if !rd.read(1) {
+            return None;
+        }
+        #[cfg(test)]
+        super::dl_rules::meter_probe::visit(1);
+        root_succ.insert(w);
     }
-    let root_succ: FxHashSet<Ex> = cs[ri].succ.iter().copied().collect();
-    let singleton: FxHashMap<u32, Ex> = dx.consts.iter().copied().collect();
+    let mut singleton: FxHashMap<u32, Ex> =
+        FxHashMap::with_capacity_and_hasher(dx.consts.len(), Default::default());
+    for &(u, n) in &dx.consts {
+        if !rd.read(1) {
+            return None;
+        }
+        #[cfg(test)]
+        super::dl_rules::meter_probe::visit(1);
+        singleton.insert(u, n);
+    }
     let mut trig: [FxHashSet<Lit>; MARKER_TIERS] = Default::default();
     let mut kons: [FxHashSet<u32>; MARKER_TIERS] = Default::default();
     for c in cs {
@@ -6185,10 +6299,15 @@ pub(super) fn marker_trips(
             let mut regs: Vec<(u32, Ex)> = Vec::new();
             for &u in &us {
                 let ds = edges.get(&u).copied().unwrap_or(&[]);
-                if !rd.read(1 + ds.len()) {
+                if !rd.read(1) {
                     return None;
                 }
                 for &d in ds {
+                    if !rd.read(1) {
+                        return None;
+                    }
+                    #[cfg(test)]
+                    super::dl_rules::meter_probe::visit(1);
                     regs.push((u, d));
                 }
             }
@@ -6281,11 +6400,17 @@ fn marker_reach<'a>(
     let mut todo = vec![from];
     seen.insert(from);
     while let Some(e) = todo.pop() {
-        let ws = next(e);
-        if !rd.read(1 + ws.len()) {
+        if !rd.read(1) {
             return None;
         }
-        for &w in ws {
+        #[cfg(test)]
+        super::dl_rules::meter_probe::visit(1);
+        for &w in next(e) {
+            if !rd.read(1) {
+                return None;
+            }
+            #[cfg(test)]
+            super::dl_rules::meter_probe::visit(1);
             if seen.insert(w) {
                 todo.push(w);
             }
@@ -12775,6 +12900,279 @@ pub(super) mod tests {
             assert!(got.is_none(), "a refusal at check {refuse} of {polls}");
             assert_eq!(calls, refuse + 1, "checks after a refusal at {refuse}");
         }
+    }
+
+    /// The pair count of the marker pass reads one list of 10,000 successors of a holder
+    /// and one list of 4,096 registrations of the root entry by entry, so that no more
+    /// than [`METER_CHECK`] entries are visited between two checks of the bounds, and a
+    /// refusal of a check inside a list ends the count there (roadmap item 1260).
+    #[test]
+    fn the_marker_count_checks_between_the_entries_of_one_list() {
+        use super::super::dl_rules::meter_probe;
+        const W: Ex = 10_000;
+        const D: usize = 4096;
+        let mut sig = Sig::new();
+        let k = sig.class("K");
+        let a = sig.class("S");
+        let dests: Vec<Ex> = (0..D).map(|i| sig.class(&format!("D{i}"))).collect();
+        let u = sig.ind("u");
+        let (ix, root) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let RTerm::C(cu) = c(u, &ix) else { panic!() };
+        let ctx = |me: Ex| MarkerCtx {
+            me,
+            held: vec![],
+            succ: vec![],
+            edges: vec![],
+            units: vec![],
+        };
+        let mut cs = vec![MarkerCtx {
+            succ: dests.clone(),
+            edges: vec![(cu, dests.clone())],
+            ..ctx(root)
+        }];
+        cs.extend(dests.iter().map(|&d| ctx(d)));
+        cs.push(MarkerCtx {
+            held: vec![glit(&run, &ix, a, u)],
+            succ: (500_000..500_000 + W).collect(),
+            ..ctx(k)
+        });
+        let _ = meter_probe::take_gap();
+        let mut polls = 0;
+        let got = marker_trips(&ix, &cs, &run.lits, None, &mut |_| {
+            polls += 1;
+            true
+        });
+        let made = meter_probe::take_gap();
+        let (trips, _) = got.expect("a count that goes on");
+        assert_eq!(trips[0][2], D);
+        assert!(
+            made <= METER_CHECK,
+            "{made} entries visited between two checks"
+        );
+        assert!(polls > 2 * W as usize / METER_CHECK, "{polls} checks");
+        for refuse in [polls / 3, polls / 2, polls - 1] {
+            let _ = meter_probe::take_gap();
+            let mut calls = 0;
+            let got = marker_trips(&ix, &cs, &run.lits, None, &mut |_| {
+                calls += 1;
+                calls <= refuse
+            });
+            let made = meter_probe::take_gap();
+            assert!(got.is_none(), "a refusal at check {refuse} of {polls}");
+            assert_eq!(calls, refuse + 1, "checks after a refusal at {refuse}");
+            assert!(
+                made <= METER_CHECK,
+                "{made} entries visited, refusal at {refuse}"
+            );
+        }
+    }
+
+    /// The copy of the marker pass reads the root's one list of 10,000 registrations and its
+    /// 5,000 subsumers entry by entry, so that no more than [`METER_CHECK`] entries are
+    /// visited between two checks of the bounds (roadmap item 1260).
+    #[test]
+    fn the_marker_copy_checks_between_the_entries_of_one_list() {
+        use super::super::dl_rules::meter_probe;
+        let mut sig = Sig::new();
+        let u = sig.ind("u");
+        let subs: Vec<Ex> = (0..5000).map(|i| sig.class(&format!("A{i}"))).collect();
+        let (ix, root) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let RTerm::C(cu) = c(u, &ix) else { panic!() };
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        let mut out = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        for v in 0..10_000 {
+            assert!(redge(&mut st, 500_000 + v, cu, &mut out));
+        }
+        for &a in &subs {
+            st.subs.insert(a);
+        }
+        let _ = meter_probe::take_gap();
+        let m = marker_ctx(&ix, root, &st, &run.lits, &mut |_| true, &mut |_| true)
+            .expect("a copy that goes on")
+            .expect("the root's copy");
+        let made = meter_probe::take_gap();
+        assert_eq!(m.edges.iter().map(|(_, v)| v.len()).sum::<usize>(), 10_000);
+        assert!(
+            made <= METER_CHECK,
+            "{made} entries visited between two checks"
+        );
+    }
+
+    /// A sink that counts the admissions asked of it after the root derived the empty
+    /// clause, which waits on the root's own list.
+    struct AfterBottom<'a> {
+        run: &'a DlRun,
+        bottom: bool,
+        after: usize,
+    }
+
+    impl Sink for AfterBottom<'_> {
+        fn send(&mut self, _: Ex, _: Concl) {}
+        fn me(&mut self, c: Concl) {
+            if c == Concl::Sub(BOTTOM) {
+                self.bottom = true;
+            }
+        }
+        fn dl(&self) -> &DlRun {
+            self.run
+        }
+        fn reserve_data(&mut self, _: usize) -> bool {
+            self.after += self.bottom as usize;
+            true
+        }
+        fn admit_data(&mut self, _: usize) -> bool {
+            self.after += self.bottom as usize;
+            true
+        }
+        fn admit_dl(&mut self, _: usize) -> bool {
+            self.after += self.bottom as usize;
+            true
+        }
+    }
+
+    /// The root's inferences over the constant a: the literal maker and a fact `⊤ → A(a)`.
+    fn root_sides(ix: &Index, run: &DlRun, na: Ex) -> impl Fn(Ex) -> Side {
+        let inv = inv_of(ix, dix(ix));
+        let u = c(na, ix);
+        let lits = &run.lits;
+        let l = move |a: Ex| match lits.lit(XLit::Atom(a, u), inv) {
+            Made::Lit(l) => l,
+            _ => panic!("a literal"),
+        };
+        move |a: Ex| (Vec::new(), vec![l(a)])
+    }
+
+    /// The empty clause that the root derives from an inference's first conclusion ends the
+    /// delivery of the inference's other conclusions and products, which admit no scratch
+    /// after it, and leaves the empty clause waiting on the root's list with the context
+    /// not interrupted (roadmap item 1260).
+    #[test]
+    fn an_empty_clause_ends_the_drain_before_its_products() {
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let [p, q, r] = ["P", "Q", "R"].map(|n| s.class(n));
+        let (ix, _) = probe_ix(s);
+        let run = DlRun::new(false, Default::default());
+        let side = root_sides(&ix, &run, na);
+        let mut found = Found::default();
+        found.root = true;
+        // ⊤ → ⊥(a), which the root derives as the empty clause
+        found.push(side(BOTTOM));
+        found.push(side(p));
+        let lists = || vec![vec![side(p), side(q)], vec![side(r)]];
+        found.ground_products(lists(), (Vec::new(), Vec::new()));
+        found.products(lists(), (Vec::new(), Vec::new()));
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        ds(&mut st);
+        let mut out = AfterBottom {
+            run: &run,
+            bottom: false,
+            after: 0,
+        };
+        super::super::dl_rules::drain_with(&ix, &mut st, found, &mut out, &RootDerive);
+        assert!(out.bottom, "the empty clause waits on the root's list");
+        assert_eq!(out.after, 0, "admissions after the empty clause");
+        assert!(!st.interrupted);
+    }
+
+    /// The empty clause that the root derives from the first choice of a ground product ends
+    /// the product before its next choice, which admits nothing after it, and leaves the
+    /// context not interrupted (roadmap item 1260).
+    #[test]
+    fn an_empty_clause_ends_a_ground_product_before_its_next_choice() {
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let [p, q, r] = ["P", "Q", "R"].map(|n| s.class(n));
+        let (ix, _) = probe_ix(s);
+        let run = DlRun::new(false, Default::default());
+        let side = root_sides(&ix, &run, na);
+        let mut found = Found::default();
+        found.root = true;
+        found.ground_products(
+            vec![vec![side(BOTTOM), side(p), side(q), side(r)]],
+            (Vec::new(), Vec::new()),
+        );
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        ds(&mut st);
+        let mut out = AfterBottom {
+            run: &run,
+            bottom: false,
+            after: 0,
+        };
+        super::super::dl_rules::drain_with(&ix, &mut st, found, &mut out, &RootDerive);
+        assert!(out.bottom, "the empty clause waits on the root's list");
+        assert_eq!(out.after, 0, "admissions after the empty clause");
+        assert!(!st.interrupted);
+    }
+
+    /// The root's flush that derives the empty clause from a Join on its clause admits
+    /// nothing after it, as it ends the inference and the flush (roadmap item 1260).
+    #[test]
+    fn the_root_s_flush_admits_nothing_after_its_empty_clause() {
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let [a, z] = ["A", "Z"].map(|n| s.class(n));
+        let run = DlRun::new(false, Default::default());
+        let (ix, mut st) = stop_store(s, z, na, (vec![a], vec![]), (vec![], vec![a]), &run);
+        let mut out = AfterBottom {
+            run: &run,
+            bottom: false,
+            after: 0,
+        };
+        let n = flush(&ix, &mut st, &mut out, 100);
+        assert!(out.bottom, "the empty clause waits on the root's list");
+        assert_eq!(
+            (n, out.after),
+            (2, 0),
+            "clauses and admissions at the empty clause"
+        );
+    }
+
+    /// The empty clause that the root derives from the first union of a product's last step
+    /// of more than 4,096 unions, which the step derives as it makes them, ends the step,
+    /// which admits nothing after it (roadmap item 1260).
+    #[test]
+    fn an_empty_clause_ends_a_streamed_product() {
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let bs: Vec<Ex> = (0..6000).map(|i| s.class(&format!("B{i}"))).collect();
+        let (ix, _) = probe_ix(s);
+        let run = DlRun::new(false, Default::default());
+        let side = root_sides(&ix, &run, na);
+        let mut list = vec![side(BOTTOM)];
+        list.extend(bs.iter().map(|&b| side(b)));
+        let mut found = Found::default();
+        found.root = true;
+        found.products(vec![list], (Vec::new(), Vec::new()));
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        ds(&mut st);
+        let mut out = AfterBottom {
+            run: &run,
+            bottom: false,
+            after: 0,
+        };
+        super::super::dl_rules::drain_with(&ix, &mut st, found, &mut out, &RootDerive);
+        assert!(out.bottom, "the empty clause waits on the root's list");
+        assert_eq!(out.after, 0, "admissions after the empty clause");
+        assert!(!st.interrupted);
     }
 
     #[test]
