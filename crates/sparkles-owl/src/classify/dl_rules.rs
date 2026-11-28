@@ -1117,6 +1117,12 @@ pub struct DlRun {
     /// the repair's counts, for measurements: the notices of held triggers the root took,
     /// the markers it sent and the clauses it returned
     pub mcount: [AtomicUsize; 3],
+    /// in a rooted run, whether the root derived the empty clause, which waits on the
+    /// root's own list until its activation applies it. The root's flush clears it as it
+    /// starts and ends at it, and the root derives nothing more while it is set, since the
+    /// empty clause makes the root unsatisfiable and its other clauses moot (item 1260).
+    /// Only the root's activation, which holds the root's lock, reads or writes it.
+    pub(super) root_empty: std::sync::atomic::AtomicBool,
     /// Option 2 (`rawQ`) adaptive stopping / observe-only diagnostic state (`None` when off).
     adaptive: Option<Box<AdaptiveState>>,
 }
@@ -1369,6 +1375,7 @@ impl DlRun {
         *self.work_limit.get_mut() = 0;
         *self.width_limit.get_mut() = 0;
         *self.exhausted.get_mut() = false;
+        *self.root_empty.get_mut() = false;
         *self.merge.get_mut() = false;
         self.merge_skip = None;
         *self.merged.get_mut() = None;
@@ -8752,6 +8759,68 @@ mod tests {
         assert!(out.reserved < 16 << 20, "{}", out.reserved);
     }
 
+    /// A last step of more than [`FOLD_PRUNE`] unions that turns to deriving them as it
+    /// makes them checks the bounds after every [`PRODUCT_POLL`] unions it derives, the
+    /// 4,096 it held when it turned among them, so that a stop of the run ends the step
+    /// within a check's unions (roadmap items 1260 and 1291).
+    #[test]
+    fn a_streamed_last_step_checks_the_bounds_between_its_unions() {
+        use std::cell::Cell;
+        struct Gap<'a> {
+            since: &'a Cell<usize>,
+            most: &'a Cell<usize>,
+            checks: &'a Cell<usize>,
+        }
+        impl Sink for Gap<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn commit_dl(&mut self, _: usize, _: usize) {}
+            fn worked(&mut self, _: usize) {}
+            fn go_on(&self) -> bool {
+                self.most.set(self.most.get().max(self.since.get()));
+                self.since.set(0);
+                self.checks.set(self.checks.get() + 1);
+                true
+            }
+        }
+        struct Count<'a>(&'a Cell<usize>, &'a Cell<usize>);
+        impl Deriver for Count<'_> {
+            fn derive<S: Sink>(&self, _: &Index, _: &mut State, _: Side, _: &mut S) {
+                self.0.set(self.0.get() + 1);
+                self.1.set(self.1.get() + 1);
+            }
+        }
+        let ix = index();
+        let mut st = State::default();
+        let (since, most, checks, derived) =
+            (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0));
+        let mut out = Gap {
+            since: &since,
+            most: &most,
+            checks: &checks,
+        };
+        const N: Ex = 6000;
+        let lists = vec![(1..=N).map(|a| side(&[a])).collect::<Vec<_>>()];
+        assert!(fold(
+            &ix,
+            &mut st,
+            &lists,
+            side(&[]),
+            "test",
+            false,
+            false,
+            &mut out,
+            &Count(&since, &derived)
+        ));
+        assert_eq!(derived.get(), N as usize);
+        let most = most.get().max(since.get());
+        assert!(
+            most <= PRODUCT_POLL + 1,
+            "{most} unions derived between two checks, {} checks",
+            checks.get()
+        );
+    }
+
     /// A last step that turns to deriving its unions as it makes them releases the
     /// charge of the list it drains, so that the charge follows the unions that live.
     #[test]
@@ -9743,6 +9812,10 @@ pub(super) fn pred_audit(ix: &Index, me: Ex, st: &State, iso: &DlRun) -> PredAud
             if !refused {
                 if root {
                     drain_with_admitted(ix, &mut copy, found, &mut guard, &RootDerive);
+                    // the census's copy applies none of the root's own conclusions, so the
+                    // mark of an empty clause that the replay derived ends no later replay
+                    // (item 1260)
+                    iso.root_empty.store(false, Ordering::Relaxed);
                 } else {
                     drain_admitted(ix, &mut copy, found, &mut guard);
                 }

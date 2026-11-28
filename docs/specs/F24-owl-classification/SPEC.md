@@ -1137,10 +1137,51 @@ materialization of the head atoms of a multi-head ontology clause in Hyper, the 
 offer's list of constants and the sort, deduplication and delivery of its destinations, the
 library sorts named above, the diagnostic's lookup of an assembled clause's whole head among
 the root's promoted facts, and the copy of a returned clause that M-return takes before it
-admits its lists. Outside the diagnostic's
-counts and redundancy test, which check the deadline and cancellation, the marker pass that
-the decline check and the diagnostic run after a rooted run saturates checks no bound, and
-item 1260 follows it.
+admits its lists. The diagnostic's counts and redundancy test check the deadline and
+cancellation, and so does the marker pass that the decline check and the diagnostic run
+after a rooted run saturates, as the next paragraph describes.
+
+Item 1260 shortens the time from a stop of a rooted run to the end of its work. An
+activation of a rooted run checks for a stop after each conclusion it applies and ends at
+the first conclusion after one, as an activation of a run with named-domain rules does. It
+used to apply and store up to 4,096 conclusions before its next check of the bounds. The
+root's flush ends as soon as a stop interrupts the rules on a clause, before it offers that
+clause to the registered contexts or takes the next one. It also ends when the root has
+derived the empty clause, which waits on the root's own list until the activation applies
+it and sends it to every registered context. The run marks that pending empty clause, the
+root derives nothing more while the mark is set, and the root's next flush and the next
+run clear it. In a run in steps, an activation that derived its share or passed the bound
+by its own count answers the checks of the bounds false without a stop of the run. The
+root's flush then gives way after the clause it offered, as the flush of another context
+does, where it went on to the next clauses of its share. The activation itself still
+applies the rest of its batch before it gives way in that case, and item 1510 follows it.
+
+The copies of the marker pass read each context's clauses, maximal literals, ground
+triggers, registrations, units and successors through the diagnostic's meter, and each
+copy checks the deadline and cancellation as it starts, after every 1,024 reads and at its
+end. The pair count reads the contexts, successors, registrations and literals and the
+contexts and edges of its searches in the same way, and checks after every 1,024 reads and
+at its end. Its searches read the successor and predecessor lists in place instead of
+copying them. A stop ends the pass with the stop's error, not as a refusal of memory, and
+it does so for a run that answers in part as well, as the stages after the pass fail such
+a run once its saturation finished. The last step of a wide product that turns to deriving its unions as it makes them has
+checked the bounds after every 256 unions since item 1291, the 4,096 unions it held when
+it turned among them.
+
+Unit tests count the conclusions that a rooted activation applies and stores after a stop,
+which are all 4,100 of its batch without the stop. They find that the root's flush
+processes 2 clauses of a store of 34 and offers none when the second derives the empty
+clause, that it lists no clause for later registrations after a stop, and that it
+processes one clause past the bound of a run in steps. They count the copies that the marker pass admits after a cancellation that comes
+as the pass starts, with and without partial answers, where the same run without the
+cancellation copies more than 64 contexts. A unit test refuses each check of the pair
+count in turn and finds it ends with no answer and no further check, and another counts
+the unions that the last step of a wide product derives between two checks. A rooted run,
+which is off by default, gains a load of the run's stop for each conclusion an activation
+applies and a load of the root's mark for each clause the root's flush processes and each
+conclusion the root derives. A run that is not rooted tests the same flag for each
+conclusion that it tested before. The marker pass, which runs only with the decline or the
+diagnostic, gains its reads and checks. These costs were not timed.
 
 Item 728 delivers the clauses of [counting over definitions](#item-728s-clauses-for-counting-over-definitions)
 and their record. With counting, an exact or minimum cardinality in a negative position

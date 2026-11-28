@@ -739,11 +739,22 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
 }
 
 /// Runs the root's rules on up to `budget` clauses of its store, as
-/// [`super::dl_rules::flush`] does for the other contexts.
+/// [`super::dl_rules::flush`] does for the other contexts. A stop of the run while the
+/// rules process a clause ends the flush before the clause is offered, and so does the
+/// empty clause the root derives, which waits on the root's own list until the activation
+/// applies it and sends it to every context registered with the root. An activation of a
+/// run in steps gives way after the clause it offered once it derived its share or passed
+/// the bound by its own count (item 1260).
 pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) -> usize {
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
     let mut n = 0;
+    // the activation applied the root's own conclusions before its flush, the empty clause
+    // of an earlier derivation among them
+    let empty = &out.dl().root_empty;
+    if empty.load(std::sync::atomic::Ordering::Relaxed) {
+        empty.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut max_guard = Guard::new(out);
     let mut max: Vec<Lit> = Vec::new();
     while n < budget {
@@ -883,11 +894,24 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
         n += 1;
         let c = x.store.clauses[id as usize].c.clone();
         process(ix, st, &c, &max, &mut max_guard);
+        if max_guard.stopped() {
+            mark_interrupted(st);
+            break;
+        }
+        if max_guard
+            .dl()
+            .root_empty
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            break;
+        }
         offer(ix, st, id, &c, &mut max_guard);
         m_offer(ix, st, id, &c, &mut max_guard);
         drop(c);
         max_guard.release_to(max.capacity() * std::mem::size_of::<Lit>());
-        if max_guard.stopped() {
+        // an activation of a run in steps that derived its share, or passed the bound by
+        // its own count, gives way after the clause it offered, as the other contexts do
+        if max_guard.stopped() || max_guard.pause() {
             break;
         }
     }
@@ -2863,7 +2887,14 @@ fn derive_covered<S: Sink>(
     covered_payload: usize,
     out: &mut S,
 ) -> bool {
-    if st.bottom {
+    // the empty clause the root derived waits on its list and makes it unsatisfiable, so
+    // that nothing the root derives after it matters (item 1260)
+    if st.bottom
+        || out
+            .dl()
+            .root_empty
+            .load(std::sync::atomic::Ordering::Relaxed)
+    {
         return false;
     }
     out.dl().count_root(1);
@@ -2892,6 +2923,9 @@ fn derive_covered<S: Sink>(
         return false;
     }
     if body.is_empty() && head.is_empty() {
+        out.dl()
+            .root_empty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         out.me(Concl::Sub(BOTTOM));
         return false;
     }
@@ -5598,14 +5632,23 @@ pub(super) fn marker_search_bytes(cs: &[MarkerCtx]) -> usize {
 /// What [`marker_trips`] needs of the context `me` with the state `st`.
 /// `admit` takes the bytes the copy will hold, and with a negative count gives back
 /// those of its scratch sets, before anything is allocated. A refusal ends the copy with
-/// `Err`, and the run stops as past its memory budget.
+/// `Err`, and the run stops as past its memory budget. The copy checks `poll` as it starts
+/// and charges it with the clauses, literals, registrations and units it reads, after every
+/// [`METER_CHECK`](super::dl_rules::METER_CHECK) of them, as [`Reads`] does, and is `Err`
+/// once poll answers false, so that the run's deadline and cancellation bound it (item
+/// 1260).
 pub(super) fn marker_ctx(
     ix: &Index,
     me: Ex,
     st: &State,
     lits: &super::dl_clause::Lits,
     admit: &mut dyn FnMut(isize) -> bool,
+    poll: &mut dyn FnMut(usize) -> bool,
 ) -> Result<Option<MarkerCtx>, ()> {
+    let mut rd = Reads::new(poll);
+    if !rd.check(0) {
+        return Err(());
+    }
     let Some(x) = dl(st) else { return Ok(None) };
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
@@ -5634,15 +5677,32 @@ pub(super) fn marker_ctx(
     {
         // every maximal literal of a processed clause other than a marker, dead or not,
         // since a clause can have several and Stored::max holds the first
+        if !rd.read(r.ground.len()) {
+            return Err(());
+        }
         let ground: FxHashSet<Lit> = r.ground.iter().copied().collect();
         let mut own: FxHashSet<Lit> = FxHashSet::default();
         for i in 0..x.store.clauses.len() as u32 {
+            // a read for the clause and one for each of its maximal literals
+            if !rd.read(1) {
+                return Err(());
+            }
             if is_marker(&x.store.clauses[i as usize].c) {
                 continue;
             }
-            own.extend(x.store.maxes(i).filter(|m| ground.contains(m)));
+            for m in x.store.maxes(i) {
+                if !rd.read(1) {
+                    return Err(());
+                }
+                if ground.contains(&m) {
+                    own.insert(m);
+                }
+            }
         }
         for &l in &r.ground {
+            if !rd.read(1) {
+                return Err(());
+            }
             if own.contains(&l) && ground_trigger(lits.view(l, inv)) {
                 held.push(l);
             }
@@ -5652,18 +5712,31 @@ pub(super) fn marker_ctx(
     let mut units = Vec::new();
     if is_root {
         if let Some(r) = x.root.as_deref() {
-            edges = r.edges.iter().map(|(&u, v)| (u, v.clone())).collect();
+            edges.reserve_exact(r.edges.len());
+            for (&u, v) in &r.edges {
+                if !rd.read(1 + v.len()) {
+                    return Err(());
+                }
+                edges.push((u, v.clone()));
+            }
         }
         for s in &x.store.clauses {
+            if !rd.read(1) {
+                return Err(());
+            }
             if !s.dead && s.c.body().is_empty() && s.c.head().len() == 1 {
                 units.push(s.c.head()[0]);
             }
         }
     }
     admit(-scratch);
+    let succ = successors(ix, st);
+    if !rd.read(succ.len()) || !rd.end() {
+        return Err(());
+    }
     Ok(Some(MarkerCtx {
         me,
-        succ: successors(ix, st),
+        succ,
         held,
         edges,
         units,
@@ -5830,8 +5903,8 @@ pub(super) fn marker_def_cf(mode: u8) -> bool {
 /// poll a conclusion for each [`WORK_READS`] reads and checks the bounds through it after
 /// every [`METER_CHECK`](super::dl_rules::METER_CHECK) reads, and stops once poll answers
 /// false. The redundancy test of
-/// each product in [`products_held`] reads through it too, and [`marker_trips`] counts
-/// nothing (roadmap item 1260).
+/// each product in [`products_held`] reads through it too, and so do the copies of
+/// [`marker_ctx`] and the count of [`marker_trips`] (roadmap item 1260).
 struct Reads<'a> {
     meter: Meter,
     poll: &'a mut dyn FnMut(usize) -> bool,
@@ -6030,63 +6103,78 @@ fn products_held(
 /// tier 0 keeps whose context the root reaches, as triples of holder, trigger and context
 /// and as sends, the distinct pairs of context and trigger. Those two counts are complete
 /// only without `stop`, and the run builds the sets of distinct triggers, constants and
-/// sends only then, for the diagnostic, outside the run's memory budget.
+/// sends only then, for the diagnostic, outside the run's memory budget. The count charges
+/// `poll` with the contexts, successors, literals and registrations it reads and the
+/// contexts and edges its searches visit, checks it after every
+/// [`METER_CHECK`](super::dl_rules::METER_CHECK) of them and at its end, and is `None` once
+/// poll answers false, so that the run's deadline and cancellation bound the pass that the
+/// decline and the diagnostic run after a rooted run saturates (item 1260).
 pub(super) fn marker_trips(
     ix: &Index,
     cs: &[MarkerCtx],
     lits: &super::dl_clause::Lits,
     stop: Option<usize>,
-) -> ([[usize; 3]; MARKER_TIERS], [usize; 2]) {
+    poll: &mut dyn FnMut(usize) -> bool,
+) -> Option<([[usize; 3]; MARKER_TIERS], [usize; 2])> {
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
     let mut out = [[0usize; 3]; MARKER_TIERS];
     let mut pr = [0usize; 2];
     let mut sends: FxHashSet<(Ex, Lit)> = FxHashSet::default();
     let Some(root) = dx.root else {
-        return (out, pr);
+        return Some((out, pr));
     };
-    let by: FxHashMap<Ex, usize> = cs.iter().enumerate().map(|(i, c)| (c.me, i)).collect();
+    let mut rd = Reads::new(poll);
+    let mut by: FxHashMap<Ex, usize> = FxHashMap::default();
+    for (i, c) in cs.iter().enumerate() {
+        if !rd.read(1) {
+            return None;
+        }
+        by.insert(c.me, i);
+    }
     let Some(&ri) = by.get(&root) else {
-        return (out, pr);
+        return rd.end().then_some((out, pr));
     };
     let detail = marker_detail();
     let stop = stop.filter(|_| !detail);
+    if !rd.read(cs[ri].units.len() + cs[ri].edges.len()) {
+        return None;
+    }
     let units: FxHashSet<Lit> = cs[ri].units.iter().copied().collect();
     let edges: FxHashMap<u32, &[Ex]> = cs[ri].edges.iter().map(|(u, v)| (*u, &v[..])).collect();
     let mut preds: FxHashMap<Ex, Vec<Ex>> = FxHashMap::default();
     for c in cs {
+        if !rd.read(1 + c.succ.len()) {
+            return None;
+        }
         for &w in &c.succ {
             preds.entry(w).or_default().push(c.me);
         }
     }
-    let reach = |from: Ex, next: &dyn Fn(Ex) -> Vec<Ex>| {
-        let mut seen: FxHashSet<Ex> = FxHashSet::default();
-        let mut todo = vec![from];
-        seen.insert(from);
-        while let Some(e) = todo.pop() {
-            for w in next(e) {
-                if seen.insert(w) {
-                    todo.push(w);
-                }
-            }
-        }
-        seen
-    };
-    let succ_of = |e: Ex| by.get(&e).map_or(Vec::new(), |&i| cs[i].succ.clone());
-    let pred_of = |e: Ex| preds.get(&e).cloned().unwrap_or_default();
-    let from_root = reach(root, &succ_of);
+    let succ_of = |e: Ex| by.get(&e).map_or(&[][..], |&i| &cs[i].succ[..]);
+    let pred_of = |e: Ex| preds.get(&e).map_or(&[][..], |v| &v[..]);
+    let from_root = marker_reach(root, &succ_of, &mut rd)?;
+    if !rd.read(cs[ri].succ.len() + dx.consts.len()) {
+        return None;
+    }
     let root_succ: FxHashSet<Ex> = cs[ri].succ.iter().copied().collect();
     let singleton: FxHashMap<u32, Ex> = dx.consts.iter().copied().collect();
     let mut trig: [FxHashSet<Lit>; MARKER_TIERS] = Default::default();
     let mut kons: [FxHashSet<u32>; MARKER_TIERS] = Default::default();
     for c in cs {
+        if !rd.read(1) {
+            return None;
+        }
         if c.me == root || c.held.is_empty() {
             continue;
         }
         // the holder's successors and predecessors, found only when a pair needs them
-        let down: std::cell::OnceCell<FxHashSet<Ex>> = std::cell::OnceCell::new();
-        let up: std::cell::OnceCell<FxHashSet<Ex>> = std::cell::OnceCell::new();
+        let mut down: Option<FxHashSet<Ex>> = None;
+        let mut up: Option<FxHashSet<Ex>> = None;
         for &l in &c.held {
+            if !rd.read(1) {
+                return None;
+            }
             if units.contains(&l) {
                 continue;
             }
@@ -6096,13 +6184,20 @@ pub(super) fn marker_trips(
             us.dedup();
             let mut regs: Vec<(u32, Ex)> = Vec::new();
             for &u in &us {
-                for &d in edges.get(&u).copied().unwrap_or(&[]) {
+                let ds = edges.get(&u).copied().unwrap_or(&[]);
+                if !rd.read(1 + ds.len()) {
+                    return None;
+                }
+                for &d in ds {
                     regs.push((u, d));
                 }
             }
             regs.sort_unstable_by_key(|&(_, d)| d);
             regs.dedup_by_key(|p| p.1);
             for (_, d) in regs {
+                if !rd.read(1 + us.len()) {
+                    return None;
+                }
                 if d == root {
                     continue;
                 }
@@ -6120,16 +6215,22 @@ pub(super) fn marker_trips(
                 {
                     continue;
                 }
-                if down.get_or_init(|| reach(c.me, &succ_of)).contains(&d) {
+                if down.is_none() {
+                    down = Some(marker_reach(c.me, &succ_of, &mut rd)?);
+                }
+                if down.as_ref().is_some_and(|s| s.contains(&d)) {
                     continue;
                 }
                 if reached && stop.is_none() {
                     pr[0] += 1;
                     sends.insert((d, l));
                 }
+                if up.is_none() {
+                    up = Some(marker_reach(c.me, &pred_of, &mut rd)?);
+                }
                 let keep = [
                     true,
-                    !up.get_or_init(|| reach(c.me, &pred_of)).contains(&d),
+                    !up.as_ref().is_some_and(|s| s.contains(&d)),
                     single,
                     reached,
                     direct,
@@ -6155,7 +6256,7 @@ pub(super) fn marker_trips(
                 }
                 if stop.is_some_and(|t| out[t][2] > 0) {
                     pr[1] = sends.len();
-                    return (out, pr);
+                    return rd.end().then_some((out, pr));
                 }
             }
         }
@@ -6165,7 +6266,32 @@ pub(super) fn marker_trips(
         out[t][1] = kons[t].len();
     }
     pr[1] = sends.len();
-    (out, pr)
+    rd.end().then_some((out, pr))
+}
+
+/// The contexts that [`marker_trips`] reaches from `from` by `next`, `from` among them,
+/// reading each context it visits and each edge it follows through `rd`, `None` once a
+/// check of the bounds stopped the count.
+fn marker_reach<'a>(
+    from: Ex,
+    next: &dyn Fn(Ex) -> &'a [Ex],
+    rd: &mut Reads,
+) -> Option<FxHashSet<Ex>> {
+    let mut seen: FxHashSet<Ex> = FxHashSet::default();
+    let mut todo = vec![from];
+    seen.insert(from);
+    while let Some(e) = todo.pop() {
+        let ws = next(e);
+        if !rd.read(1 + ws.len()) {
+            return None;
+        }
+        for &w in ws {
+            if seen.insert(w) {
+                todo.push(w);
+            }
+        }
+    }
+    Some(seen)
 }
 
 /// The two deficits of the marker repair (PLAN v3.1, D4), found at quiescence from the
@@ -12379,6 +12505,276 @@ pub(super) mod tests {
             .filter(|c| !c.dead)
             .map(|c| (v(c.c.body()), v(c.c.head())))
             .collect()
+    }
+
+    /// A root store for the tests of item 1260: Z registered with the root for the constant
+    /// a, then `first` and `then` in that order, and 32 facts `⊤ → B_i(a)`. Clauses of one
+    /// literal are processed in that order, before those of more, and the root offers each
+    /// fact it processes to Z. The answer holds the index and the root's state.
+    fn stop_store(
+        s: Sig,
+        z: Ex,
+        na: Ex,
+        first: (Vec<Ex>, Vec<Ex>),
+        then: (Vec<Ex>, Vec<Ex>),
+        run: &DlRun,
+    ) -> (Index, State) {
+        let mut s = s;
+        let bs: Vec<Ex> = (0..32).map(|i| s.class(&format!("B{i}"))).collect();
+        let (ix, _) = probe_ix(s);
+        let inv = inv_of(&ix, dix(&ix));
+        let u = c(na, &ix);
+        let RTerm::C(cu) = u else {
+            panic!("a constant")
+        };
+        let l = |a: Ex| match run.lits.lit(XLit::Atom(a, u), inv) {
+            Made::Lit(l) => l,
+            _ => panic!("a literal"),
+        };
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        let mut prep = Probe {
+            run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        assert!(redge(&mut st, z, cu, &mut prep));
+        assert!(prep.sent.is_empty());
+        let x = ds(&mut st);
+        for (b, h) in [first, then]
+            .into_iter()
+            .chain(bs.iter().map(|&b| (vec![], vec![b])))
+        {
+            x.store.add(Clause::new(
+                b.into_iter().map(l).collect(),
+                h.into_iter().map(l).collect(),
+            ));
+        }
+        (ix, st)
+    }
+
+    /// The root's flush ends at the empty clause the root derives, which waits on the
+    /// root's own list, before it offers the clause whose Join derived it or processes the
+    /// next one, where it went on to offer that clause and to process and offer the 32
+    /// facts after it (roadmap item 1260).
+    #[test]
+    fn the_root_s_flush_ends_at_a_pending_empty_clause() {
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let [a, z] = ["A", "Z"].map(|n| s.class(n));
+        let run = DlRun::new(false, Default::default());
+        // A(a) → ⊥, then ⊤ → A(a), whose Join with it is the empty clause
+        let (ix, mut st) = stop_store(s, z, na, (vec![a], vec![]), (vec![], vec![a]), &run);
+        let mut out = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        let n = flush(&ix, &mut st, &mut out, 100);
+        assert!(out.mine.contains(&Concl::Sub(BOTTOM)), "{:?}", out.mine);
+        let offered = out
+            .sent
+            .iter()
+            .filter(|(w, c)| *w == z && matches!(c, Concl::RPred(_)))
+            .count();
+        assert_eq!(
+            (n, offered),
+            (2, 0),
+            "clauses processed and offered at the empty clause"
+        );
+    }
+
+    /// The root's flush clears the mark of an empty clause that an earlier derivation left
+    /// on the root's list, which the activation applies before the flush, so that the mark
+    /// ends no later flush and stops no later derivation (roadmap item 1260).
+    #[test]
+    fn the_root_s_flush_starts_without_a_spent_empty_clause() {
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let [a, cc, z] = ["A", "C", "Z"].map(|n| s.class(n));
+        let run = DlRun::new(false, Default::default());
+        let (ix, mut st) = stop_store(s, z, na, (vec![a], vec![cc]), (vec![], vec![a]), &run);
+        run.root_empty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut out = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        let n = flush(&ix, &mut st, &mut out, 100);
+        assert!(n >= 34, "{n} clauses processed");
+        assert!(!run.root_empty.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(out.mine.is_empty(), "{:?}", out.mine);
+    }
+
+    /// A sink that stops the run at the first conclusion the rules derive, and whose
+    /// admissions do not check the stop, so that what the root's flush does after a stop
+    /// shows in what it sends. A stepped one answers its checks false and gives way from
+    /// there, as an activation of a run in steps does that passed the bound by its own
+    /// count, without a stop of the run.
+    struct StopAtWork<'a> {
+        run: &'a DlRun,
+        sent: Vec<(Ex, Concl)>,
+        stopped: bool,
+        at_stop: Option<usize>,
+        stepped: bool,
+    }
+
+    impl Sink for StopAtWork<'_> {
+        fn send(&mut self, to: Ex, c: Concl) {
+            self.sent.push((to, c));
+        }
+        fn me(&mut self, _: Concl) {}
+        fn dl(&self) -> &DlRun {
+            self.run
+        }
+        fn admit_dl(&mut self, _: usize) -> bool {
+            true
+        }
+        fn worked(&mut self, n: usize) {
+            self.run.count(n);
+            if !self.stopped {
+                self.stopped = true;
+                self.at_stop = Some(self.sent.len());
+            }
+        }
+        fn go_on(&self) -> bool {
+            !self.stopped
+        }
+        fn stopped(&self) -> bool {
+            self.stopped && !self.stepped
+        }
+        fn pause(&self) -> bool {
+            self.stopped && self.stepped
+        }
+    }
+
+    /// A stop of the run while the root's rules process a clause ends the root's flush
+    /// before it offers the clause, where it went on to list the clause for the contexts
+    /// that register later and to offer it to the registered ones (roadmap item 1260). The
+    /// saturation's admissions refuse once the run stopped, and the sink's do not, so that
+    /// the listing shows what the flush itself does after the stop.
+    #[test]
+    fn the_root_s_flush_offers_nothing_after_a_stop() {
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let [a, cc, dd, e, z] = ["A", "C", "D", "E", "Z"].map(|n| s.class(n));
+        s.dl.clauses.push((vec![a], vec![cc, dd]));
+        let run = DlRun::new(false, Default::default());
+        // ⊤ → A(a) first, whose Hyper with A ⊑ C ⊔ D derives ⊤ → C(a) ∨ D(a) and stops the
+        // run, then ⊤ → E(a)
+        let (ix, mut st) = stop_store(s, z, na, (vec![], vec![a]), (vec![], vec![e]), &run);
+        let mut out = StopAtWork {
+            run: &run,
+            sent: Vec::new(),
+            stopped: false,
+            at_stop: None,
+            stepped: false,
+        };
+        let n = flush(&ix, &mut st, &mut out, 100);
+        let at = out.at_stop.expect("Hyper stops the run");
+        assert_eq!(n, 1, "the first clause stops the run");
+        assert_eq!(
+            out.sent.len(),
+            at,
+            "sent after the stop: {:?}",
+            &out.sent[at..]
+        );
+        let r = dl(&st)
+            .and_then(|x| x.root.as_deref())
+            .expect("the root's state");
+        assert!(
+            r.ready.values().all(|v| v.is_empty()),
+            "listed after the stop: {:?}",
+            r.ready
+        );
+        assert!(st.interrupted);
+    }
+
+    /// An activation of a run in steps whose own count passed the bound, which answers
+    /// the checks of the bounds false without a stop of the run, ends the root's flush
+    /// after the clause it offered, as it ends the flush of another context, where the
+    /// root's flush went on to the 33 clauses after it (roadmap item 1260).
+    #[test]
+    fn the_root_s_flush_gives_way_past_a_stepped_bound() {
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let [a, cc, dd, e, z] = ["A", "C", "D", "E", "Z"].map(|n| s.class(n));
+        s.dl.clauses.push((vec![a], vec![cc, dd]));
+        let run = DlRun::new(false, Default::default());
+        let (ix, mut st) = stop_store(s, z, na, (vec![], vec![a]), (vec![], vec![e]), &run);
+        let mut out = StopAtWork {
+            run: &run,
+            sent: Vec::new(),
+            stopped: false,
+            at_stop: None,
+            stepped: true,
+        };
+        let n = flush(&ix, &mut st, &mut out, 100);
+        assert!(out.at_stop.is_some(), "Hyper passes the bound");
+        assert_eq!(n, 1, "clauses processed past the bound");
+        // the clause it processed is offered, since a give-way keeps the rest queued
+        let r = dl(&st)
+            .and_then(|x| x.root.as_deref())
+            .expect("the root's state");
+        assert!(r.ready.values().any(|v| !v.is_empty()), "{:?}", r.ready);
+    }
+
+    /// The pair count of the marker pass charges its reads and checks the bounds after
+    /// every [`METER_CHECK`] of them and at its end, and a refusal at any check ends it
+    /// with no answer and no further check (roadmap item 1260).
+    #[test]
+    fn the_marker_count_ends_at_a_refused_check() {
+        // one holder of 64 ground literals over a constant that 32 contexts the root
+        // reaches registered for, none of them a successor of the holder
+        const L: usize = 64;
+        const D: usize = 32;
+        let mut sig = Sig::new();
+        let k = sig.class("K");
+        let ss: Vec<Ex> = (0..L).map(|i| sig.class(&format!("S{i}"))).collect();
+        let dests: Vec<Ex> = (0..D).map(|i| sig.class(&format!("D{i}"))).collect();
+        let u = sig.ind("u");
+        let (ix, root) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let RTerm::C(cu) = c(u, &ix) else { panic!() };
+        let ctx = |me: Ex| MarkerCtx {
+            me,
+            held: vec![],
+            succ: vec![],
+            edges: vec![],
+            units: vec![],
+        };
+        let mut cs = vec![MarkerCtx {
+            succ: dests.iter().copied().chain([k]).collect(),
+            edges: vec![(cu, dests.clone())],
+            ..ctx(root)
+        }];
+        cs.extend(dests.iter().map(|&d| ctx(d)));
+        cs.push(MarkerCtx {
+            held: ss.iter().map(|&s| glit(&run, &ix, s, u)).collect(),
+            ..ctx(k)
+        });
+        let mut polls = 0;
+        let (trips, _) = marker_trips(&ix, &cs, &run.lits, None, &mut |_| {
+            polls += 1;
+            true
+        })
+        .expect("a count that goes on");
+        let pairs = L * D;
+        assert_eq!(trips[0][2], pairs);
+        assert_eq!(trips[0][0], L);
+        assert!(polls > pairs / METER_CHECK, "{polls} checks");
+        for refuse in 0..polls {
+            let mut calls = 0;
+            let got = marker_trips(&ix, &cs, &run.lits, None, &mut |_| {
+                calls += 1;
+                calls <= refuse
+            });
+            assert!(got.is_none(), "a refusal at check {refuse} of {polls}");
+            assert_eq!(calls, refuse + 1, "checks after a refusal at {refuse}");
+        }
     }
 
     #[test]

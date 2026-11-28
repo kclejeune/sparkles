@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### A rooted run ends its work sooner after a stop (item 1260)
+
+An activation of a rooted run now ends at the first conclusion after a stop of the run.
+Before, it applied and stored up to 4,096 more conclusions before its next check of the
+bounds. The root's flush ends when a stop interrupts the rules on a clause, before it offers
+that clause to the registered contexts. It also ends when the root derives the empty
+clause, and the root derives nothing more until its activation applies that clause. Before,
+the flush offered the clause and went on to the next ones. In a run in steps the root's
+flush gives way once the activation passed the bound by its own count, as the flush of
+another context does. The marker pass that `Limits::rooted_decline` and
+`SPARKLES_ROOTED_MARKER_DIAG` run after a rooted run saturates now checks the deadline and
+cancellation as it copies the contexts and counts the pairs, and a stop ends the run with
+`Error::Cancelled` or `Error::Timeout`, as the later stages of a run with `Limits::partial`
+already did for a stop after its saturation finished. The last step of a wide product has checked the bounds
+between its unions since item 1291, and a new test covers it. Item 1510 follows an
+activation of a run in steps that passed the bound by its own count, which still applies
+the rest of its batch. Answers of runs that finish are unchanged, and rooted runs stay off
+by default.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in
