@@ -246,12 +246,14 @@ from the axiom's kind and the length of its top-level list. An axiom that may fa
 normalization, such as one nested past the depth limit, then interns its signature, and its
 bound also counts the temporary set of that signature. A kept run also normalizes the
 premises of its changed axioms, which its invalidation reads, before it builds the index.
-They normalize under the build's budget with the same bound before each axiom and stay
-reserved on it until the invalidation. The interner's growth for the edit's new names and
+They normalize under the build's budget with the same bound before each axiom, stay
+reserved on it through the build, and count in the invalidation's own scratch after it. The interner's growth for the edit's new names and
 expressions is counted after each axiom, as in a normalization of every axiom, and item 1365
 bounds it first. The checks that decide whether a run keeps its contexts and whether an edit
 patches build a temporary signature of each changed axiom before the budget is installed,
-which item 1365 also bounds. The growth stays
+which item 1365 also bounds. A kept run that its budget refuses starts again as a fresh run, whose
+normalization of every axiom counts each axiom's operand vectors only after it collects
+them, and item 1365 admits them first. The growth stays
 counted until the run stores the state, since the build's floor counts the state at its
 size before the edit. Retention and the patch count the classes that each axiom names with
 one stamp per class, whose size the estimate and the patch's bound hold before the walk
