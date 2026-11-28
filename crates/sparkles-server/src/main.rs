@@ -1881,6 +1881,8 @@ enum Cmd {
         out: PathBuf,
         #[command(flatten)]
         compress: CompressArgs,
+        #[command(flatten)]
+        license: resources::export::LocalArgs,
         #[cfg(feature = "backup")]
         #[command(subcommand)]
         cmd: Option<backup::cli::BackupCmd>,
@@ -4525,11 +4527,30 @@ fn run() -> Result<()> {
         #[cfg(feature = "backup")]
         Cmd::Backup { cmd: Some(cmd), .. } => backup::cli::run_backup(cmd, opts),
         Cmd::Backup {
-            loc, out, compress, ..
+            loc,
+            out,
+            compress,
+            license,
+            ..
         } => {
             // clap requires --loc without a subcommand
             let loc = loc.context("--loc is required")?;
             let store = Store::open(&loc, opts)?;
+            let (resources, catalog_name) = license.catalog(&loc)?;
+            let catalog = resources::export::read(&resources);
+            let snap = store.snapshot();
+            let cut = resources::export::DatasetCut {
+                name: &catalog_name,
+                main: &store,
+                selected: &store,
+                commit: snap.commit,
+                versions: resources::export::Versions::Current,
+            };
+            license.check(cut.blocked(
+                &resources,
+                catalog.as_ref(),
+                &mut resources::export::snapshot_coverage(&snap, None, |_| true),
+            )?)?;
             let name = loc
                 .file_name()
                 .map(|f| f.to_string_lossy().into_owned())

@@ -253,6 +253,26 @@ fn write_ok(o: Op, status: &str) -> Op {
     o.resp_ref(status, "WriteDone")
 }
 
+fn license_warning() -> J {
+    json!({
+        "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+        "schema": str_enum(&["license-policy-warning"]),
+    })
+}
+
+fn license_task(o: Op) -> Op {
+    o.resp_h(
+        "202",
+        "The task was started. Follow it at `/$/tasks/{id}`.",
+        Some(json!({ "application/json": { "schema": sref("Task") } })),
+        json!({
+            "Location": { "description": "Where to follow the result.", "schema": s() },
+            "Sparkles-License-Warning": license_warning(),
+        }),
+    )
+    .errors(&[403])
+}
+
 /// The shared responses of `components.responses`.
 pub(super) fn shared_responses() -> Map<String, J> {
     let mut m = Map::new();
@@ -271,6 +291,7 @@ pub(super) fn shared_responses() -> Map<String, J> {
             "headers": {
                 "ETag": { "description": "A weak tag naming the commit and the serialization.", "schema": { "type": "string" } },
                 "Sparkles-Commit": { "description": "The commit read.", "schema": { "type": "integer" } },
+                "Sparkles-License-Warning": license_warning(),
             },
             "content": rdf(),
         }),
@@ -383,7 +404,7 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
     };
     let read = |m: Method, suffix: &str, summary: &str| {
         let o = op(m, route, &format!("{prefix}{suffix}"), "Graph Store", summary)
-            .doc("Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.")
+            .doc("Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.")
             .see("per-dataset-sparql-protocol-fuseki-compatible");
         selector(o)
             .params(&[
@@ -394,9 +415,17 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
                 "ifNoneMatch",
                 "acceptDatetime",
             ])
+            .param("licensePolicy")
             .resp_ref("200", "GraphRead")
-            .resp("304", "Not modified (`If-None-Match`).", None)
-            .errors(&[400, 410, 412, 507])
+            .resp_h(
+                "304",
+                "Not modified (`If-None-Match`).",
+                None,
+                json!({
+                    "Sparkles-License-Warning": license_warning(),
+                }),
+            )
+            .errors(&[400, 403, 410, 412, 507])
     };
     for m in methods {
         let o = match *m {
@@ -778,10 +807,12 @@ fn resources(p: &mut Paths) {
         "Sparkles-Head": { "description": "Current head commit sequence of the resolved dataset when reading a historical state.", "schema": s() },
         "Memento-Datetime": { "description": "HTTP-date timestamp of the resolved historical commit (RFC 7089).", "schema": s() },
         "Content-Security-Policy": { "description": "Script-free Content Security Policy sent on `text/html` responses.", "schema": s() },
+        "Sparkles-License-Warning": license_warning(),
     });
     let ld_redirect_headers = json!({
         "Location": { "description": "The document URL for the negotiated representation.", "schema": s() },
         "Vary": { "description": "`Accept`.", "schema": s() },
+        "Sparkles-License-Warning": license_warning(),
     });
     let ld_format = str_enum(&["html", "turtle", "jsonld", "rdfxml", "ntriples"]);
     let ld_not_acceptable = json!({ "application/json": { "schema": sref("Error") } });
@@ -800,7 +831,7 @@ fn resources(p: &mut Paths) {
             .param("describeMaxDepth")
             .resp_h("200", "The negotiated HTML or bounded DESCRIBE RDF representation.", Some(ld_content()), ld_headers.clone())
             .resp_h("406", "No supported representation matches `Accept`.", Some(ld_not_acceptable.clone()), ld_vary_header.clone())
-            .errors(&[400, 404, 408, 410, 503, 507])
+            .errors(&[400, 403, 404, 408, 410, 503, 507])
     };
     p.add(
         ld_common(
@@ -858,6 +889,7 @@ fn publication(p: &mut Paths) {
     doc_headers["Content-Security-Policy"] = json!({
         "description": "Script-free Content Security Policy.", "schema": s(),
     });
+    doc_headers["Sparkles-License-Warning"] = license_warning();
     for (route, id, title) in [
         (
             "/$/ontology/{ds}/doc",
@@ -872,7 +904,7 @@ fn publication(p: &mut Paths) {
     ] {
         p.add(
             begin(route, id, title)
-                .doc("Generates self-contained HTML from the asserted RDF the caller can query.")
+                .doc("Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.")
                 .query(
                     "iri",
                     s(),
@@ -884,7 +916,8 @@ fn publication(p: &mut Paths) {
                     "The generated documentation.",
                     Some(json!({"text/html": text()})),
                     doc_headers.clone(),
-                ),
+                )
+                .errors(&[403]),
         );
     }
     let search_schema = json!({
@@ -2671,22 +2704,21 @@ fn admin(p: &mut Paths) {
         .errors(&[409]),
     );
     p.add(
-        op(
+        license_task(op(
             POST,
             "/$/backup/{ds}",
             "backupNquads",
             "Backups",
             "Write an N-Quads backup file",
         )
-        .doc("Writes a compressed N-Quads dump to `<data>/backups`.")
+        .doc("Writes a compressed N-Quads dump to `<data>/backups`. The licence policy can refuse the dump with `403 license-policy-refused`.")
         .see("datasets-admin")
         .query(
             "compression",
             json!({ "type": "string", "enum": ["gzip", "xz", "bzip2", "zstd", "brotli", "lz4", "none"] }),
             "The codec.",
         )
-        .query("level", int(), "The codec's level.")
-        .task(),
+        .query("level", int(), "The codec's level.")),
     );
     p.add(
         op(GET, "/$/reason/{ds}", "getReasoning", "Reasoning", "Reasoning status")
@@ -5576,13 +5608,12 @@ fn backups(p: &mut Paths) {
         .json("200", "The backups.", "BackupList"),
     );
     p.add(
-        op(POST, "/$/backups/{ds}", "createBackup", tag, "Back up a dataset")
-            .doc("A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias.")
+        license_task(op(POST, "/$/backups/{ds}", "createBackup", tag, "Back up a dataset")
+            .doc("A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias. The licence policy can refuse the backup with `403 license-policy-refused`.")
             .param("branch")
             .see("backup-routes")
             .body(false, "", json!({ "application/json": { "schema": sref("BackupRequest") } }))
-            .task()
-            .errors(&[400, 409]),
+            .errors(&[400, 409])),
     );
     p.add(
         op(
@@ -5983,9 +6014,9 @@ fn protocol(p: &mut Paths) {
     // the dataset URL: query, update or Graph Store, by the request
     p.add(
         query_get("/{ds}", "datasetGet")
-            .doc("A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`).")
-            .params(&["gspGraph", "gspDefault"])
-            .errors(&[405]),
+            .doc("A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`). The Graph Store response can carry `Sparkles-License-Warning` or refuse under the licence policy.")
+            .params(&["gspGraph", "gspDefault", "licensePolicy"])
+            .errors(&[403, 405]),
     );
     p.add(
         op(
@@ -5996,9 +6027,26 @@ fn protocol(p: &mut Paths) {
             "Read the dataset's headers",
         )
         .see("per-dataset-sparql-protocol-fuseki-compatible")
-        .params(&["gspGraph", "gspDefault", "at", "ifNoneMatch"])
-        .resp("200", "The headers of the read.", None)
-        .resp("304", "Not modified.", None),
+        .params(&[
+            "gspGraph",
+            "gspDefault",
+            "at",
+            "ifNoneMatch",
+            "licensePolicy",
+        ])
+        .resp_h(
+            "200",
+            "The headers of the read.",
+            None,
+            json!({"Sparkles-License-Warning": license_warning()}),
+        )
+        .resp_h(
+            "304",
+            "Not modified.",
+            None,
+            json!({"Sparkles-License-Warning": license_warning()}),
+        )
+        .errors(&[403]),
     );
     let mut post_body = Map::new();
     post_body.insert("application/sparql-query".into(), text());

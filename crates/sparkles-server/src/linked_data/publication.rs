@@ -6,6 +6,7 @@ use super::{Deadline, MemoryCharge, not_found};
 use crate::auth::{Endpoint, Level, Principal};
 use crate::http::caller::CallerContext;
 use crate::http::{ApiResult, err_code};
+use crate::resources::export::{self, DatasetCut, Graphs, Versions, Warning};
 use crate::resources::{CatalogFile, Kind, Resource};
 use crate::state::{AppState, Dataset};
 use axum::http::StatusCode;
@@ -223,7 +224,7 @@ pub(super) struct Read<'a> {
     principal: Principal,
     pub(super) control: Control,
     cancel: Arc<AtomicBool>,
-    snapshots: BTreeMap<String, Arc<Snapshot>>,
+    snapshots: BTreeMap<uuid::Uuid, (Arc<Dataset>, Arc<Snapshot>)>,
     work: Arc<AtomicU64>,
     rows: usize,
     pub(super) charge: MemoryCharge,
@@ -325,9 +326,123 @@ impl<'a> Read<'a> {
         Ok(terms)
     }
 
+    pub(super) fn documentation_license(
+        &self,
+        catalog: Option<&CatalogFile>,
+        resource: Option<&Resource>,
+        focus: Option<&str>,
+        terms: &Terms,
+    ) -> ApiResult<Warning> {
+        for (ds, snapshot) in self.snapshots.values() {
+            let name = &ds.name;
+            let named = resource
+                .filter(|r| r.input.kind == Kind::Vocabulary)
+                .map(|r| {
+                    r.input
+                        .graphs
+                        .iter()
+                        .filter(|loc| {
+                            self.dataset(&loc.dataset).is_some_and(|dataset| {
+                                dataset.store.dataset_id() == snapshot.dataset_id
+                            })
+                        })
+                        .map(|loc| loc.graph.clone())
+                        .collect::<Vec<_>>()
+                });
+            let mut opts = CallerContext::for_caller(self.st, ds, &self.principal).read_options();
+            opts.grant = self.grant.clone();
+            opts.deadline = self.control.deadline;
+            opts.cancel = Some(self.cancel.clone());
+            opts.work = Some(self.work.clone());
+            opts.max_memory_bytes = self.charge.engine_budget()?;
+            opts.no_cache = true;
+            opts.union_default_graph = Some(false);
+            opts.default_graph_extra.clear();
+            opts.rdfs = None;
+            opts.reasoning = None;
+            if let Some(named) = &named {
+                opts.named_graph_uris.clone_from(named);
+            }
+            let cut = DatasetCut {
+                name,
+                main: &ds.store,
+                selected: &ds.store,
+                commit: snapshot.commit,
+                versions: Versions::Current,
+            };
+            let mut includes = |graphs: Graphs<'_>| {
+                use sparkles::sparql::ctx::DEFAULT_GRAPH_IRI;
+                use std::fmt::Write as _;
+                let mut opts = opts.clone();
+                let mut query = "SELECT ?g WHERE { ".to_owned();
+                match graphs {
+                    Graphs::Named(DEFAULT_GRAPH_IRI) if named.is_some() => return Ok(false),
+                    Graphs::Named(DEFAULT_GRAPH_IRI) => query.push_str("?s ?p ?o . "),
+                    Graphs::Named(graph) => {
+                        if named
+                            .as_ref()
+                            .is_some_and(|names| !names.iter().any(|n| n == graph))
+                        {
+                            return Ok(false);
+                        }
+                        write!(query, "GRAPH <{graph}> {{ ?s ?p ?o }} ").expect("write to String");
+                    }
+                    _ if named.is_some() => query.push_str("GRAPH ?g { ?s ?p ?o } "),
+                    _ => query.push_str("{ ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } "),
+                }
+                if let Some(iri) = focus {
+                    let binding = |iri: &str| {
+                        oxrdf::NamedNode::new(iri)
+                            .map(oxrdf::Term::from)
+                            .map_err(|e| sparkles::Error::invalid(e.to_string()))
+                    };
+                    opts.initial_bindings.push(("focus".into(), binding(iri)?));
+                    query.push_str("FILTER(isIRI(?s) && (?s = ?focus");
+                    if let Some(ontology) = terms.ontology_iri.as_deref() {
+                        opts.initial_bindings
+                            .push(("ontology".into(), binding(ontology)?));
+                        query.push_str(" || ?s = ?ontology");
+                    }
+                    query.push_str(" || (?o = ?focus && ?p IN (<http://www.w3.org/2000/01/rdf-schema#subClassOf>, <http://www.w3.org/2004/02/skos/core#broader>)))) ");
+                    query.push_str("VALUES ?p {");
+                    for (predicate, _) in PREDICATES {
+                        write!(query, " <{predicate}>").expect("write to String");
+                    }
+                    query.push_str(" } ");
+                }
+                query.push('}');
+                if !matches!(graphs, Graphs::Unresolved(_)) {
+                    query.push_str(" LIMIT 1");
+                }
+                let mut cursor = sparkles::sparql::select_cursor(
+                    snapshot.clone(),
+                    &query,
+                    &opts,
+                    &Default::default(),
+                )?;
+                while let Some(batch) = cursor.next_batch()? {
+                    for row in 0..batch.len() {
+                        if let Graphs::Unresolved(known) = graphs
+                            && let Some(TermRef::NamedNode(graph)) = batch.row(row)?.get(0)?
+                            && known.contains(graph.as_str())
+                        {
+                            continue;
+                        }
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            if cut.blocked(&self.st.resources, catalog, &mut includes)? {
+                return export::http(self.st.license_policy, true, "ontology-documentation");
+            }
+        }
+        Ok(Warning::default())
+    }
+
     fn scan(
         &mut self,
-        ds: &Dataset,
+        ds: &Arc<Dataset>,
         graphs: Option<BTreeSet<&str>>,
         terms: &mut Terms,
     ) -> sparkles::Result<()> {
@@ -354,12 +469,14 @@ impl<'a> Read<'a> {
         } else {
             "{ ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } }"
         };
-        let snapshot = if let Some(snapshot) = self.snapshots.get(&ds.name) {
+        let dataset_id = ds.store.dataset_id();
+        let snapshot = if let Some((_, snapshot)) = self.snapshots.get(&dataset_id) {
             snapshot.clone()
         } else {
             self.charge.charge(128 + ds.name.len() as u64)?;
             let snapshot = ds.store.snapshot();
-            self.snapshots.insert(ds.name.clone(), snapshot.clone());
+            self.snapshots
+                .insert(dataset_id, (ds.clone(), snapshot.clone()));
             snapshot
         };
         let cursor_options = sparkles::sparql::CursorOptions::default();

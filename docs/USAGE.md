@@ -913,9 +913,21 @@ default graph. `--graph IRI`, which can be repeated, limits the dump to some gra
 `--graph default` names the default graph. In a triple syntax the graphs it names are
 written as one graph. `--at` dumps a past state. With `--server URL --dataset NAME` the
 dump comes from the server's Graph Store endpoint in the syntax asked for. When the
-endpoint cannot give that subset in that syntax, such as two graphs or `--merge`, the
-dump is read as N-Quads and converted locally. The `--out` file is written to a temporary
+endpoint cannot give that subset in that syntax, the command reads selected graphs
+from one commit as N-Triples or reads the entire dataset as N-Quads, and converts locally.
+The `--out` file is written to a temporary
 file in its directory and replaces an existing file only when the dump completes.
+
+Dumps, backup creation, `sparkles git export` and `sparkles git write-tree` accept
+`--license-policy warn|enforce`. Warn is the default and writes a warning to standard
+error for data whose catalog licence blocks redistribution. Enforce refuses the
+export. These commands find `resources.json` in the server data directory for
+databases under `DATA/databases/NAME`. For an attached database, give
+`--license-catalog DATA` and, if its name differs from the directory name,
+`--license-dataset NAME`. Offline `sparkles backup policy run` reads the catalog
+from its `--data` directory and applies the policy to each backup it creates.
+A remote dump uses the server's policy and can request
+enforcement from a Sparkles version that supports the licence policy header.
 
 `sparkles infer` updates the materialization that `reasoning.json` records when its
 rules are the same and monotonic and the commit diff still reaches its commit. It reads

@@ -120,6 +120,14 @@ pub(crate) fn read(st: &AppState, ds: &Dataset, seq: u64) -> ApiResult<Manifest>
     if seq > store.head_commit().seq {
         return Err(missing(seq));
     }
+    read_manifest(&st.resources, store, seq)
+}
+
+pub(super) fn read_manifest(
+    resources: &super::Resources,
+    store: &Store,
+    seq: u64,
+) -> ApiResult<Manifest> {
     let annotation = store.annotation(seq).ok_or_else(|| missing(seq))?;
     let digest = annotation
         .message
@@ -134,7 +142,7 @@ pub(crate) fn read(st: &AppState, ds: &Dataset, seq: u64) -> ApiResult<Manifest>
             .map_err(unreadable)?;
         bytes
     } else {
-        st.resources
+        resources
             .loads
             .records
             .lock()
@@ -150,6 +158,15 @@ pub(crate) fn read(st: &AppState, ds: &Dataset, seq: u64) -> ApiResult<Manifest>
         return Err(missing(seq));
     }
     Ok(manifest)
+}
+
+pub(super) fn has_manifests(store: &Store) -> std::io::Result<bool> {
+    if store.saw_source_manifest() {
+        return Ok(true);
+    }
+    store
+        .root()
+        .map_or(Ok(false), |root| root.join(DIRECTORY).try_exists())
 }
 
 fn forbidden(message: &str) -> crate::http::ApiError {

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Licence gates on export and publication
+
+Graph Store downloads, dumps, repository backup creation, Git exports and
+linked-data documents warn when the catalog cannot clear the exported data for
+redistribution. `--license-policy enforce` refuses these exports. Warned HTTP
+responses carry `Sparkles-License-Warning`, and offline commands print one warning
+to standard error. The administrator's NOTICE records the attribution and licence
+obligations.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in

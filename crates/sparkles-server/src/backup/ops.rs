@@ -80,6 +80,7 @@ pub struct CreateArgs {
     pub note: Option<String>,
     /// `(policy, run id)` of a policy run
     pub policy: Option<(String, String)>,
+    pub license_warned: bool,
 }
 
 /// `409 repository-read-only` for a write to a read-only repository.
@@ -155,12 +156,29 @@ pub fn create_for_policy(
         },
     )?;
     let _slot = b.slots.acquire_quietly(&o.ctl.cancel)?;
+    let license_warned = check_license(st, ds.as_ref(), ds.store.snapshot().commit)?;
     let a = CreateArgs {
         name: o.name,
         note: o.note,
         policy: o.policy,
+        license_warned,
     };
     create_now(st, &b, &ds, repo, a, o.ctl)
+}
+
+fn check_license(st: &AppState, ds: &Dataset, commit: u64) -> Result<bool, BackupError> {
+    use crate::resources::{export, license::Policy};
+    let blocked = backup_blocked(st, ds, commit).map_err(library_error)?;
+    if blocked && st.license_policy == Policy::Enforce {
+        return Err(BackupError::new(
+            Code::LicensePolicyRefused,
+            export::MESSAGE,
+        ));
+    }
+    if blocked {
+        let _ = export::http(Policy::Warn, true, "backup-repository");
+    }
+    Ok(blocked)
 }
 
 /// Back up now (the slot is held), counted and logged.
@@ -176,7 +194,7 @@ fn create_now(
     let what = format!("backup {} of /{} into {repo}", a.name, ds.name);
     tracing::info!(target: "sparkles::backup", "{what}: started");
     let tmp = st.data_dir.join("tmp");
-    let r = create_in(b, ds, repo, a, st.limits.min_free_disk_bytes, &tmp, ctl);
+    let r = create_in(st, b, ds, repo, a, &tmp, ctl);
     count(st, b, repo, Operation::Create, &r, t0);
     log_end(&what, &r, t0);
     if r.is_ok() {
@@ -188,11 +206,11 @@ fn create_now(
 }
 
 fn create_in(
+    st: &AppState,
     b: &BackupState,
     ds: &Arc<Dataset>,
     repo_name: &str,
     a: CreateArgs,
-    reserve: Option<u64>,
     tmp: &std::path::Path,
     ctl: Ctl,
 ) -> Result<(BackupSummary, Outcome), BackupError> {
@@ -203,14 +221,18 @@ fn create_in(
         policy: a.policy,
         dataset_name: ds.name.clone(),
         extra: Vec::new(),
-        min_free_disk_bytes: reserve,
+        min_free_disk_bytes: st.limits.min_free_disk_bytes,
         ctl: ctl.clone(),
     };
     let create = || {
         ds.dataset
             .backups(&repo)
-            .create_observed_with(&o, &ctl.control(), tmp, |cap| {
-                b.metrics.capture_lock(cap.lock_hold)
+            .create_checked_with(&o, &ctl.control(), tmp, |cap| {
+                b.metrics.capture_lock(cap.lock_hold);
+                if !a.license_warned {
+                    check_license(st, ds, cap.commit.seq).map_err(sparkles::backup::error)?;
+                }
+                Ok(())
             })
     };
     // Tokio's blocking pool still enters its runtime. The library's blocking API
@@ -242,6 +264,20 @@ fn create_in(
         ..Default::default()
     };
     Ok((s, out))
+}
+
+pub(super) fn backup_blocked(st: &AppState, ds: &Dataset, commit: u64) -> sparkles::Result<bool> {
+    use crate::resources::export::{self, DatasetCut, Versions};
+    let main = ds.main();
+    let cut = DatasetCut {
+        name: &ds.name,
+        main: &main.as_deref().unwrap_or(ds).store,
+        selected: &ds.store,
+        commit,
+        versions: Versions::Historical,
+    };
+    let catalog = export::read(&st.resources);
+    cut.backup(&st.resources, catalog.as_ref())
 }
 
 // ---------------------------------------------------------------- restore ------

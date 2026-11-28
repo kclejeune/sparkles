@@ -33,6 +33,7 @@ pub fn cors_layer(st: &AppState, expose: Vec<HeaderName>) -> CorsLayer {
             fixed.iter().any(|a| a.eq_ignore_ascii_case(o))
         }))
         .allow_headers([
+            HeaderName::from_static(crate::resources::export::POLICY_HEADER),
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::ACCEPT,

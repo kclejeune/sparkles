@@ -21,7 +21,7 @@ fn temporary(name: &str) -> bool {
     })
 }
 
-pub(super) fn has_reference(a: &crate::annotations::Annotation) -> bool {
+pub(crate) fn has_reference(a: &crate::annotations::Annotation) -> bool {
     a.message
         .as_deref()
         .is_some_and(|m| m.starts_with(ANNOTATION))

@@ -28,6 +28,7 @@ mod tests;
 use crate::auth::{Endpoint, Level, Principal};
 use crate::http::caller::CallerContext;
 use crate::http::{ApiError, ApiResult, Params, err_code};
+use crate::resources::export::{self, DatasetCut, Graphs, Versions, Warning};
 use crate::resources::{CatalogFile, Kind, Namespace, Resource, Version};
 use crate::state::{AppState, Dataset};
 use axum::http::StatusCode;
@@ -1040,12 +1041,16 @@ pub struct Description {
     /// Bytes inside `memory_charge.held` that belong to the live historical `Snapshot`
     /// retained by `TriplesSource::Single(QueryResult)` until `triples` is dropped.
     pub(crate) retained_snapshot_bytes: u64,
+    pub(crate) license_warning: Warning,
 }
 
 /// Outcome of resolving and authorizing a linked-data lookup.
 pub enum LookupOutcome {
     /// Slash IRI with at least one readable triple: answer `303 See Other`.
-    Redirect { iri: String },
+    Redirect {
+        iri: String,
+        license_warning: Warning,
+    },
     /// Direct `200 OK` representation (hash IRI, hash namespace document, or `/$/ld/doc`).
     Document(Box<Description>),
 }
@@ -1157,7 +1162,7 @@ struct DatasetPlan {
 }
 
 enum ProbeResult {
-    Readable,
+    Readable(Warning),
     Empty,
     HistoryGone,
     ReplayFailed(sparkles::Error),
@@ -1173,6 +1178,7 @@ fn probe_one_dataset(
     grant: &Option<Arc<PoolGrant>>,
     charge: &mut MemoryCharge,
     deadline: &Deadline,
+    publication: Option<(&CatalogFile, &ResolvedTarget<'_>)>,
     #[cfg(test)] hooks: TestHooks,
 ) -> ApiResult<ProbeResult> {
     let mut opts = CallerContext::for_caller(st, &plan.ds, principal).read_options();
@@ -1254,17 +1260,27 @@ fn probe_one_dataset(
             return Err(ApiError::from(e));
         }
     };
-    match sparkles::sparql::query(snap, sparql, &opts) {
+    match sparkles::sparql::query(snap.clone(), sparql, &opts) {
         Ok(res) => {
             let empty = res.triples().is_empty();
             // Drop `QueryResult` (whose context retains `Arc<Snapshot>`) before releasing
             // the snapshot's replay charge.
             drop(res);
+            let warning = if let (false, Some((catalog, target))) = (empty, publication) {
+                describe_blocked(
+                    st, catalog, target, plan, &snap, sparql, opts, charge, deadline,
+                )
+                .map_err(ApiError::from)
+                .and_then(|blocked| export::http(st.license_policy, blocked, "linked-data"))
+            } else {
+                Ok(Warning::default())
+            };
+            drop(snap);
             charge.release(snap_charge);
             if empty {
                 Ok(ProbeResult::Empty)
             } else {
-                Ok(ProbeResult::Readable)
+                warning.map(ProbeResult::Readable)
             }
         }
         Err(e) => {
@@ -1301,10 +1317,11 @@ fn live_is_readable(
             grant,
             charge,
             deadline,
+            None,
             #[cfg(test)]
             TestHooks::default(),
         ),
-        Ok(ProbeResult::Readable)
+        Ok(ProbeResult::Readable(_))
     )
 }
 
@@ -1319,9 +1336,11 @@ fn probe_any_readable(
     charge: &mut MemoryCharge,
     deadline: &Deadline,
     hide_replay_errors: bool,
+    publication: Option<(&CatalogFile, &ResolvedTarget<'_>)>,
     #[cfg(test)] hooks: TestHooks,
 ) -> ApiResult<ProbeResult> {
     let mut saw_gone = false;
+    let mut readable = false;
     for plan in plans {
         match probe_one_dataset(
             st,
@@ -1332,10 +1351,16 @@ fn probe_any_readable(
             grant,
             charge,
             deadline,
+            publication,
             #[cfg(test)]
             hooks,
         )? {
-            ProbeResult::Readable => return Ok(ProbeResult::Readable),
+            ProbeResult::Readable(warning) => {
+                if publication.is_none() || warning.warned() {
+                    return Ok(ProbeResult::Readable(warning));
+                }
+                readable = true;
+            }
             ProbeResult::Empty => {}
             ProbeResult::HistoryGone => {
                 // Only report 410 if the caller can read at least one triple on the live
@@ -1357,11 +1382,83 @@ fn probe_any_readable(
             }
         }
     }
-    if saw_gone {
+    if readable {
+        Ok(ProbeResult::Readable(Warning::default()))
+    } else if saw_gone {
         Ok(ProbeResult::HistoryGone)
     } else {
         Ok(ProbeResult::Empty)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn describe_blocked(
+    st: &AppState,
+    catalog: &CatalogFile,
+    target: &ResolvedTarget<'_>,
+    plan: &DatasetPlan,
+    snap: &Arc<sparkles::store::Snapshot>,
+    sparql: &str,
+    opts: sparkles::sparql::QueryOptions,
+    charge: &MemoryCharge,
+    deadline: &Deadline,
+) -> sparkles::Result<bool> {
+    let ds = &plan.ds;
+    let main = ds.main();
+    let cut = DatasetCut {
+        name: &ds.name,
+        main: &main.as_deref().unwrap_or(ds).store,
+        selected: &ds.store,
+        commit: snap.commit,
+        versions: Versions::Published(&target.resource.id, target.version),
+    };
+    let probe = |graph: &str| {
+        use sparkles::sparql::ctx::DEFAULT_GRAPH_IRI;
+        let default = graph == DEFAULT_GRAPH_IRI;
+        let explicitly_selected = opts.default_graph_uris.iter().any(|g| g == graph);
+        if if opts.default_graph_uris.is_empty() {
+            !default
+                && opts.union_default_graph != Some(true)
+                && !opts.default_graph_extra.iter().any(|g| g == graph)
+        } else {
+            !explicitly_selected
+        } {
+            return Ok(false);
+        }
+        if explicitly_selected && opts.default_graph_uris.len() == 1 {
+            return Ok(true);
+        }
+        let mut opts = opts.clone();
+        opts.default_graph_uris = if default {
+            Vec::new()
+        } else {
+            vec![graph.to_owned()]
+        };
+        opts.default_graph_extra.clear();
+        opts.union_default_graph = Some(false);
+        opts.describe.max_triples = Some(1);
+        opts.timeout = deadline.left()?;
+        opts.max_memory_bytes = charge.engine_budget()?;
+        Ok(!sparkles::sparql::query(snap.clone(), sparql, &opts)?
+            .triples()
+            .is_empty())
+    };
+    let mut includes = |graphs: Graphs<'_>| match graphs {
+        Graphs::Any => Ok(true), // a successful DESCRIBE already established visibility
+        Graphs::Named(graph) => probe(graph),
+        Graphs::Unresolved(known) => {
+            if opts.default_graph_uris.is_empty() {
+                return Ok(true);
+            }
+            for graph in &opts.default_graph_uris {
+                if !known.contains(graph) && probe(graph)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    };
+    cut.blocked(&st.resources, Some(catalog), &mut includes)
 }
 
 /// Resolve and run a bounded, authorized linked-data lookup for `target`.
@@ -1514,10 +1611,11 @@ fn resolve_and_describe_inner(
             &mut charge,
             &deadline,
             true,
+            None,
             #[cfg(test)]
             hooks,
         )? {
-            ProbeResult::Readable => {
+            ProbeResult::Readable(_) => {
                 return Err(err_code(
                     StatusCode::BAD_REQUEST,
                     "version-conflict",
@@ -1550,10 +1648,11 @@ fn resolve_and_describe_inner(
                     &mut charge,
                     &deadline,
                     true,
+                    None,
                     #[cfg(test)]
                     hooks,
                 )? {
-                    ProbeResult::Readable => {
+                    ProbeResult::Readable(_) => {
                         return Err(err_code(
                             StatusCode::BAD_REQUEST,
                             "snapshot-conflict",
@@ -1590,10 +1689,14 @@ fn resolve_and_describe_inner(
             &mut charge,
             &deadline,
             false,
+            Some((catalog, &resolved_target)),
             #[cfg(test)]
             hooks,
         )? {
-            ProbeResult::Readable => Ok(LookupOutcome::Redirect { iri }),
+            ProbeResult::Readable(license_warning) => Ok(LookupOutcome::Redirect {
+                iri,
+                license_warning,
+            }),
             ProbeResult::HistoryGone => Err(history_gone()),
             ProbeResult::Empty | ProbeResult::ReplayFailed(_) => Err(not_found()),
         };
@@ -1609,6 +1712,7 @@ fn resolve_and_describe_inner(
     let mut truncated = false;
     let mut prefixes: BTreeMap<String, String> = BTreeMap::new();
     let mut contributing_datasets: usize = 0;
+    let mut license_blocked = false;
     let mut single_history: Option<Resolved> = None;
     let mut saw_history_gone = false;
     let mut deferred_error: Option<ApiError> = None;
@@ -1878,6 +1982,21 @@ fn resolve_and_describe_inner(
                 }
             }
         }
+        if !license_blocked && !res.triples().is_empty() {
+            charge.set_external(res.triples().iter().map(triple_bytes).sum());
+            license_blocked = describe_blocked(
+                st,
+                catalog,
+                &resolved_target,
+                plan,
+                &snap,
+                &sparql,
+                opts,
+                &charge,
+                &deadline,
+            )?;
+            charge.clear_external();
+        }
         // Drop our local `Arc<Snapshot>`; `res` still owns a clone via its query context,
         // so `snap_charge` stays live until `res` itself is dropped.
         drop(snap);
@@ -2022,6 +2141,7 @@ fn resolve_and_describe_inner(
         memory_charge: charge,
         retained_triples_bytes: merged_bytes,
         retained_snapshot_bytes,
+        license_warning: export::http(st.license_policy, license_blocked, "linked-data")?,
     })))
 }
 

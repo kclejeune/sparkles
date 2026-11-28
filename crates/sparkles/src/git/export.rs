@@ -477,6 +477,17 @@ pub fn export_branch_to_git(
     repo_dir: &Path,
     options: &GitExportOptions,
 ) -> GitResult<GitExportReport> {
+    export_branch_to_git_checked(dataset, repo_dir, options, |_, _, _| Ok(()))
+}
+
+/// Check the pinned export range before creating or modifying the Git repository.
+#[doc(hidden)]
+pub fn export_branch_to_git_checked(
+    dataset: &Dataset,
+    repo_dir: &Path,
+    options: &GitExportOptions,
+    check: impl FnOnce(&Store, &Store, std::ops::RangeInclusive<u64>) -> crate::Result<()>,
+) -> GitResult<GitExportReport> {
     validate_extra_trailers(&options.extra_trailers)?;
 
     // Resolve the owning store and pin the exact branch store & UUID so branch deletion,
@@ -554,6 +565,12 @@ pub fn export_branch_to_git(
             "no commits matched export range on branch {target_branch:?}"
         )));
     }
+    let last = commits.last().expect("non-empty export").commit.seq;
+    let first = match options.mode {
+        GitExportMode::Commits => commits[0].commit.seq,
+        GitExportMode::Squash => last,
+    };
+    check(store, pinned_store.as_store(), first..=last)?;
 
     // Ensure `repo_dir` is a safe standalone non-bare Git repository root (never hijacking
     // an enclosing ancestor repo, linked worktree, bare repo, or symlink).

@@ -545,7 +545,7 @@ export interface paths {
         put?: never;
         /**
          * Write an N-Quads backup file
-         * @description Writes a compressed N-Quads dump to `<data>/backups`.
+         * @description Writes a compressed N-Quads dump to `<data>/backups`. The licence policy can refuse the dump with `403 license-policy-refused`.
          */
         post: operations["backupNquads"];
         delete?: never;
@@ -593,7 +593,7 @@ export interface paths {
         put?: never;
         /**
          * Back up a dataset
-         * @description A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias.
+         * @description A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias. The licence policy can refuse the backup with `403 license-policy-refused`.
          */
         post: operations["createBackup"];
         delete?: never;
@@ -2029,7 +2029,7 @@ export interface paths {
         };
         /**
          * Get catalog resource documentation
-         * @description Generates self-contained HTML from the asserted RDF the caller can query.
+         * @description Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.
          */
         get: operations["getCatalogDocumentation"];
         put?: never;
@@ -2662,7 +2662,7 @@ export interface paths {
         };
         /**
          * Get dataset ontology documentation
-         * @description Generates self-contained HTML from the asserted RDF the caller can query.
+         * @description Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.
          */
         get: operations["getOntologyDocumentation"];
         put?: never;
@@ -5038,7 +5038,7 @@ export interface paths {
         };
         /**
          * Run a SPARQL query (GET)
-         * @description A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`).
+         * @description A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`). The Graph Store response can carry `Sparkles-License-Warning` or refuse under the licence policy.
          */
         get: operations["datasetGet"];
         /**
@@ -5251,7 +5251,7 @@ export interface paths {
         };
         /**
          * Read a graph
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         get: operations["gspGet"];
         /** Replace a graph */
@@ -5266,7 +5266,7 @@ export interface paths {
         options?: never;
         /**
          * Read a graph's headers
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         head: operations["gspHead"];
         patch?: never;
@@ -5365,7 +5365,7 @@ export interface paths {
         };
         /**
          * Read a graph
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         get: operations["gspReadGet"];
         put?: never;
@@ -5374,7 +5374,7 @@ export interface paths {
         options?: never;
         /**
          * Read a graph's headers
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         head: operations["gspReadHead"];
         patch?: never;
@@ -5843,7 +5843,7 @@ export interface paths {
         };
         /**
          * Read a graph
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         get: operations["directGraphGet"];
         /** Replace a graph */
@@ -5858,7 +5858,7 @@ export interface paths {
         options?: never;
         /**
          * Read a graph's headers
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         head: operations["directGraphHead"];
         patch?: never;
@@ -15310,6 +15310,8 @@ export interface components {
                 ETag?: string;
                 /** @description The commit read. */
                 "Sparkles-Commit"?: number;
+                /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                "Sparkles-License-Warning"?: "license-policy-warning";
                 [name: string]: unknown;
             };
             content: {
@@ -15569,6 +15571,8 @@ export interface components {
         iri: string;
         /** @description The dataset or server-wide settings kind. */
         kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "paths" | "forms" | "evidence" | "index" | "models" | "notifications" | "connections";
+        /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+        licensePolicy: "enforce";
         /** @description The page size. */
         limit: number;
         /** @description The local path appended to the hosted namespace IRI. */
@@ -16808,7 +16812,19 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            202: components["responses"]["TaskStarted"];
+            /** @description The task was started. Follow it at `/$/tasks/{id}`. */
+            202: {
+                headers: {
+                    /** @description Where to follow the result. */
+                    Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Task"];
+                };
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
@@ -16912,7 +16928,19 @@ export interface operations {
             };
         };
         responses: {
-            202: components["responses"]["TaskStarted"];
+            /** @description The task was started. Follow it at `/$/tasks/{id}`. */
+            202: {
+                headers: {
+                    /** @description Where to follow the result. */
+                    Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Task"];
+                };
+            };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
@@ -20229,6 +20257,8 @@ export interface operations {
                     "Sparkles-Describe-Truncated"?: string;
                     /** @description Current head commit sequence of the resolved dataset when reading a historical state. */
                     "Sparkles-Head"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     /** @description `Accept`. */
                     Vary?: string;
                     [name: string]: unknown;
@@ -20246,6 +20276,8 @@ export interface operations {
                 headers: {
                     /** @description The document URL for the negotiated representation. */
                     Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     /** @description `Accept`. */
                     Vary?: string;
                     [name: string]: unknown;
@@ -20317,6 +20349,8 @@ export interface operations {
                     "Sparkles-Describe-Truncated"?: string;
                     /** @description Current head commit sequence of the resolved dataset when reading a historical state. */
                     "Sparkles-Head"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     /** @description `Accept`. */
                     Vary?: string;
                     [name: string]: unknown;
@@ -20395,6 +20429,8 @@ export interface operations {
                     "Sparkles-Describe-Truncated"?: string;
                     /** @description Current head commit sequence of the resolved dataset when reading a historical state. */
                     "Sparkles-Head"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     /** @description `Accept`. */
                     Vary?: string;
                     [name: string]: unknown;
@@ -20412,6 +20448,8 @@ export interface operations {
                 headers: {
                     /** @description The document URL for the negotiated representation. */
                     Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     /** @description `Accept`. */
                     Vary?: string;
                     [name: string]: unknown;
@@ -20484,6 +20522,8 @@ export interface operations {
                     "Sparkles-Describe-Truncated"?: string;
                     /** @description Current head commit sequence of the resolved dataset when reading a historical state. */
                     "Sparkles-Head"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     /** @description `Accept`. */
                     Vary?: string;
                     [name: string]: unknown;
@@ -20501,6 +20541,8 @@ export interface operations {
                 headers: {
                     /** @description The document URL for the negotiated representation. */
                     Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     /** @description `Accept`. */
                     Vary?: string;
                     [name: string]: unknown;
@@ -20575,6 +20617,8 @@ export interface operations {
                     "Sparkles-Describe-Truncated"?: string;
                     /** @description Current head commit sequence of the resolved dataset when reading a historical state. */
                     "Sparkles-Head"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     /** @description `Accept`. */
                     Vary?: string;
                     [name: string]: unknown;
@@ -20592,6 +20636,8 @@ export interface operations {
                 headers: {
                     /** @description The document URL for the negotiated representation. */
                     Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     /** @description `Accept`. */
                     Vary?: string;
                     [name: string]: unknown;
@@ -20646,6 +20692,8 @@ export interface operations {
                     "Content-Disposition"?: string;
                     /** @description Script-free Content Security Policy. */
                     "Content-Security-Policy"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -22292,6 +22340,8 @@ export interface operations {
                     "Content-Disposition"?: string;
                     /** @description Script-free Content Security Policy. */
                     "Content-Security-Policy"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -29070,7 +29120,10 @@ export interface operations {
                 /** @description Name the default graph (`?default`, no value needed). */
                 default?: components["parameters"]["gspDefault"];
             };
-            header?: never;
+            header?: {
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -29465,6 +29518,8 @@ export interface operations {
             header?: {
                 /** @description Entity tags, or `*`. */
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -29477,6 +29532,8 @@ export interface operations {
             /** @description The headers of the read. */
             200: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -29484,6 +29541,8 @@ export interface operations {
             /** @description Not modified. */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -29852,6 +29911,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -29865,6 +29926,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -30188,6 +30251,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -30201,6 +30266,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -30443,6 +30510,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -30456,6 +30525,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -30491,6 +30562,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -30504,6 +30577,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -32458,6 +32533,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -32473,6 +32550,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -32786,6 +32865,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -32801,6 +32882,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;

@@ -47,6 +47,10 @@ impl From<Store> for Db {
 }
 
 impl Db {
+    pub(crate) fn main_store(&self) -> &Store {
+        &self.main
+    }
+
     /// The library's dataset of the chosen branch, with the state its directory
     /// configures, and the database's main store, which a branch's dataset needs open
     /// while it is used.

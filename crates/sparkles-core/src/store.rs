@@ -5412,6 +5412,20 @@ impl Store {
         self.annotations.lock().get(seq).cloned()
     }
 
+    /// Commit numbers with source manifests, newest first, through the given commit.
+    #[doc(hidden)]
+    pub fn source_manifest_commits(&self, through: u64, limit: usize) -> Vec<u64> {
+        self.annotations
+            .lock()
+            .source_manifest_commits(through, limit)
+    }
+
+    /// Whether the writer has seen a source manifest, including before in-process pruning.
+    #[doc(hidden)]
+    pub fn saw_source_manifest(&self) -> bool {
+        self.annotations.lock().saw_source_manifest()
+    }
+
     /// This store computes a change digest for every WAL commit
     /// ([`StoreOptions::commit_digests`]).
     pub fn commit_digests(&self) -> bool {
@@ -10254,7 +10268,8 @@ pub fn valid_prefix_name(p: &str) -> bool {
 }
 
 /// Write the quads of `snap` as N-Quads.
-fn dump_snapshot(snap: &Snapshot, w: impl Write) -> Result<u64> {
+#[doc(hidden)]
+pub fn dump_snapshot(snap: &Snapshot, w: impl Write) -> Result<u64> {
     let mut ser = oxttl::NQuadsSerializer::new().for_writer(w);
     let mut n = 0;
     snap.for_each_quad(|q| {

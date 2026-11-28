@@ -69,6 +69,129 @@ fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
+#[tokio::test]
+async fn licence_policy_covers_negotiation_rdf_html_and_static_documentation() {
+    use crate::resources::export::{REFUSED_CODE, WARNING_CODE, WARNING_HEADER};
+    use crate::resources::license::Policy;
+    for policy in [Policy::Warn, Policy::Enforce] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st =
+            AppState::new(tmp.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        st.license_policy = policy;
+        let ds = st.attach("vocab", DbType::Mem, None).unwrap();
+        sparkles::sparql::update::update(&ds.store, r#"
+            INSERT DATA {
+                GRAPH <urn:restricted> { <https://example.org/closed/Term> a <http://www.w3.org/2002/07/owl#Class> }
+                GRAPH <urn:open> { <https://example.org/open/Term> a <http://www.w3.org/2002/07/owl#Class> }
+            }"#, &Default::default()).unwrap();
+        let secondary = st.attach("z-secondary", DbType::Mem, None).unwrap();
+        for store in [&ds.store, &secondary.store] {
+            sparkles::sparql::update::update(
+                store,
+                "INSERT DATA { GRAPH <urn:mixed> { <https://example.org/mixed/Term> <urn:p> <urn:o> } }",
+                &Default::default(),
+            ).unwrap();
+        }
+        let app = crate::http::router(Arc::new(st));
+        for (id, graph, terms) in [
+            ("closed", "urn:restricted", "CC-BY-NC-4.0"),
+            // Attribution is optional in the catalog and remains in its NOTICE.
+            ("open", "urn:open", "CC-BY-4.0"),
+        ] {
+            let response = send(
+                &app,
+                post_json(
+                    "/$/resources",
+                    json!({
+                        "id": id, "kind": "vocabulary", "title": id, "license": terms,
+                        "namespaces": [{"prefix": id, "iri": format!("https://example.org/{id}/")}],
+                        "graphs": [{"dataset": "vocab", "graph": graph}],
+                    }),
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+        }
+        for resource in [
+            json!({
+                "id": "mixed", "kind": "vocabulary", "title": "Mixed", "license": "CC0-1.0",
+                "namespaces": [{"prefix": "mixed", "iri": "https://example.org/mixed/"}],
+                "graphs": [{"dataset": "vocab", "graph": "urn:mixed"}, {"dataset": "z-secondary", "graph": "urn:mixed"}]
+            }),
+            json!({
+                "id": "secondary-data", "kind": "dataset", "title": "Secondary",
+                "dataset": "z-secondary", "license": "CC-BY-NC-4.0"
+            }),
+        ] {
+            let response = send(&app, post_json("/$/resources", resource, None)).await;
+            assert_eq!(response.status, StatusCode::CREATED, "{}", response.text());
+        }
+        let term = enc("https://example.org/closed/Term");
+        for (uri, media, success) in [
+            (
+                "/$/ld/ns/closed/Term".into(),
+                "text/html",
+                StatusCode::SEE_OTHER,
+            ),
+            (
+                "/$/ld/ns/mixed/Term".into(),
+                "text/html",
+                StatusCode::SEE_OTHER,
+            ),
+            (
+                format!("/$/ld/doc?iri={term}"),
+                "text/turtle",
+                StatusCode::OK,
+            ),
+            (format!("/$/ld/doc?iri={term}"), "text/html", StatusCode::OK),
+            (
+                format!("/$/ld/resources/closed/doc?download=true&iri={term}"),
+                "text/html",
+                StatusCode::OK,
+            ),
+            (
+                "/$/ontology/vocab/doc?download=true".into(),
+                "text/html",
+                StatusCode::OK,
+            ),
+        ] {
+            let response = send(&app, get_req(&uri, Some(media), None)).await;
+            if policy == Policy::Warn {
+                assert_eq!(response.status, success, "{uri}: {}", response.text());
+                assert_eq!(response.header(WARNING_HEADER), Some(WARNING_CODE));
+            } else {
+                assert_eq!(
+                    response.status,
+                    StatusCode::FORBIDDEN,
+                    "{uri}: {}",
+                    response.text()
+                );
+                assert_eq!(response.json()["code"], REFUSED_CODE);
+                assert!(!response.text().contains("urn:restricted"));
+            }
+        }
+        for uri in [
+            "/$/ld/ns/open/Term".to_owned(),
+            format!(
+                "/$/ontology/vocab/doc?iri={}",
+                enc("https://example.org/open/Term")
+            ),
+        ] {
+            let response = send(&app, get_req(&uri, None, None)).await;
+            assert!(
+                response.status.is_success() || response.status == StatusCode::SEE_OTHER,
+                "{uri}: {}",
+                response.text()
+            );
+            assert_eq!(response.header(WARNING_HEADER), None);
+        }
+        let missing = send(&app, get_req("/$/ld/ns/closed/Missing", None, None)).await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        assert_eq!(missing.header(WARNING_HEADER), None);
+    }
+}
+
 #[test]
 fn content_negotiation_follows_rfc_9110() {
     assert_eq!(negotiate_format(None), Some(Format::Turtle));
@@ -4514,6 +4637,11 @@ v:Default a owl:Class ; rdfs:label "Cardiac default graph" .
             ),
         ] {
             let mut json = json!({ "id": id, "kind": kind, "title": title });
+            json["license"] = json!(if id == "secret" {
+                "CC-BY-NC-4.0"
+            } else {
+                "CC0-1.0"
+            });
             if let Some(dataset) = dataset {
                 json["dataset"] = json!(dataset);
             } else {
@@ -4795,6 +4923,24 @@ endpoints = ["gsp-r"]
         let reader = basic("reader");
         let gsp = basic("gsp");
         register(&app, Some(&admin)).await;
+        let enforced_graph_request = |auth| {
+            let mut request = get_req("/vocabulary/data", None, Some(auth));
+            request
+                .headers_mut()
+                .insert(export::POLICY_HEADER, "enforce".parse().unwrap());
+            request
+        };
+        let restricted_gsp = send(&app, enforced_graph_request(&gsp)).await;
+        assert_eq!(
+            restricted_gsp.status,
+            StatusCode::OK,
+            "{}",
+            restricted_gsp.text()
+        );
+        assert_eq!(restricted_gsp.header(export::WARNING_HEADER), None);
+        let admin_gsp = send(&app, enforced_graph_request(&admin)).await;
+        assert_eq!(admin_gsp.status, StatusCode::FORBIDDEN);
+        assert_eq!(admin_gsp.json()["code"], export::REFUSED_CODE);
 
         // Prime each surface as an administrator before sending the same request as
         // a reader. Neither a private graph nor protected triples may affect the
@@ -4810,6 +4956,13 @@ endpoints = ["gsp-r"]
             assert_eq!(privileged.status, StatusCode::OK, "{}", privileged.text());
             let restricted = get(&app, uri, Some(&reader)).await;
             assert_eq!(restricted.status, StatusCode::OK, "{}", restricted.text());
+            assert_eq!(restricted.header(export::WARNING_HEADER), None);
+            if uri == "/$/ontology/vocabulary/doc?download=true" {
+                assert_eq!(
+                    privileged.header(export::WARNING_HEADER),
+                    Some(export::WARNING_CODE)
+                );
+            }
             assert_eq!(
                 restricted.header("cache-control"),
                 Some("private, no-store")

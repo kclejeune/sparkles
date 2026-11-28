@@ -288,6 +288,17 @@
           "type": "string"
         }
       },
+      "licensePolicy": {
+        "description": "Request enforcement on a Graph Store read. The header cannot relax the server's policy.",
+        "in": "header",
+        "name": "Sparkles-License-Policy",
+        "schema": {
+          "enum": [
+            "enforce"
+          ],
+          "type": "string"
+        }
+      },
       "limit": {
         "description": "The page size.",
         "in": "query",
@@ -786,6 +797,15 @@
             "description": "The commit read.",
             "schema": {
               "type": "integer"
+            }
+          },
+          "Sparkles-License-Warning": {
+            "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+            "schema": {
+              "enum": [
+                "license-policy-warning"
+              ],
+              "type": "string"
             }
           }
         }
@@ -34724,7 +34744,7 @@
     },
     "/$/backup/{ds}": {
       "post": {
-        "description": "Writes a compressed N-Quads dump to `<data>/backups`.",
+        "description": "Writes a compressed N-Quads dump to `<data>/backups`. The licence policy can refuse the dump with `403 license-policy-refused`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
         },
@@ -34761,7 +34781,31 @@
         ],
         "responses": {
           "202": {
-            "$ref": "#/components/responses/TaskStarted"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "The task was started. Follow it at `/$/tasks/{id}`.",
+            "headers": {
+              "Location": {
+                "description": "Where to follow the result.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -34960,7 +35004,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias.",
+        "description": "A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias. The licence policy can refuse the backup with `403 license-policy-refused`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
         },
@@ -34986,7 +35030,31 @@
         },
         "responses": {
           "202": {
-            "$ref": "#/components/responses/TaskStarted"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "The task was started. Follow it at `/$/tasks/{id}`.",
+            "headers": {
+              "Location": {
+                "description": "Where to follow the result.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -42553,6 +42621,15 @@
                   "type": "string"
                 }
               },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              },
               "Vary": {
                 "description": "`Accept`.",
                 "schema": {
@@ -42567,6 +42644,15 @@
               "Location": {
                 "description": "The document URL for the negotiated representation.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               },
@@ -42775,6 +42861,15 @@
                   "type": "string"
                 }
               },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              },
               "Vary": {
                 "description": "`Accept`.",
                 "schema": {
@@ -42974,6 +43069,15 @@
                   "type": "string"
                 }
               },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              },
               "Vary": {
                 "description": "`Accept`.",
                 "schema": {
@@ -42988,6 +43092,15 @@
               "Location": {
                 "description": "The document URL for the negotiated representation.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               },
@@ -43190,6 +43303,15 @@
                   "type": "string"
                 }
               },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              },
               "Vary": {
                 "description": "`Accept`.",
                 "schema": {
@@ -43204,6 +43326,15 @@
               "Location": {
                 "description": "The document URL for the negotiated representation.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               },
@@ -43409,6 +43540,15 @@
                   "type": "string"
                 }
               },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              },
               "Vary": {
                 "description": "`Accept`.",
                 "schema": {
@@ -43423,6 +43563,15 @@
               "Location": {
                 "description": "The document URL for the negotiated representation.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               },
@@ -43507,7 +43656,7 @@
     },
     "/$/ld/resources/{id}/doc": {
       "get": {
-        "description": "Generates self-contained HTML from the asserted RDF the caller can query.",
+        "description": "Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#linked-data-publishing"
         },
@@ -43559,6 +43708,15 @@
               "Content-Security-Policy": {
                 "description": "Script-free Content Security Policy.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               }
@@ -47454,7 +47612,7 @@
     },
     "/$/ontology/{ds}/doc": {
       "get": {
-        "description": "Generates self-contained HTML from the asserted RDF the caller can query.",
+        "description": "Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#linked-data-publishing"
         },
@@ -47506,6 +47664,15 @@
               "Content-Security-Policy": {
                 "description": "Script-free Content Security Policy.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               }
@@ -63637,7 +63804,7 @@
         "x-sparkles-permission": "read or write, by operation"
       },
       "get": {
-        "description": "A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`).",
+        "description": "A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`). The Graph Store response can carry `Sparkles-License-Warning` or refuse under the licence policy.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#per-dataset-sparql-protocol-fuseki-compatible"
         },
@@ -63739,6 +63906,9 @@
           },
           {
             "$ref": "#/components/parameters/gspDefault"
+          },
+          {
+            "$ref": "#/components/parameters/licensePolicy"
           }
         ],
         "responses": {
@@ -63808,14 +63978,39 @@
           },
           {
             "$ref": "#/components/parameters/ifNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/licensePolicy"
           }
         ],
         "responses": {
           "200": {
-            "description": "The headers of the read."
+            "description": "The headers of the read.",
+            "headers": {
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "304": {
-            "description": "Not modified."
+            "description": "Not modified.",
+            "headers": {
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -65674,7 +65869,7 @@
         "x-sparkles-permission": "write"
       },
       "get": {
-        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.",
+        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#per-dataset-sparql-protocol-fuseki-compatible"
         },
@@ -65706,6 +65901,9 @@
           },
           {
             "$ref": "#/components/parameters/acceptDatetime"
+          },
+          {
+            "$ref": "#/components/parameters/licensePolicy"
           }
         ],
         "responses": {
@@ -65713,7 +65911,18 @@
             "$ref": "#/components/responses/GraphRead"
           },
           "304": {
-            "description": "Not modified (`If-None-Match`)."
+            "description": "Not modified (`If-None-Match`).",
+            "headers": {
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -65747,7 +65956,7 @@
         "x-sparkles-permission": "read"
       },
       "head": {
-        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.",
+        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#per-dataset-sparql-protocol-fuseki-compatible"
         },
@@ -65779,6 +65988,9 @@
           },
           {
             "$ref": "#/components/parameters/acceptDatetime"
+          },
+          {
+            "$ref": "#/components/parameters/licensePolicy"
           }
         ],
         "responses": {
@@ -65786,7 +65998,18 @@
             "$ref": "#/components/responses/GraphRead"
           },
           "304": {
-            "description": "Not modified (`If-None-Match`)."
+            "description": "Not modified (`If-None-Match`).",
+            "headers": {
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -66806,7 +67029,7 @@
     },
     "/{ds}/get": {
       "get": {
-        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.",
+        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#per-dataset-sparql-protocol-fuseki-compatible"
         },
@@ -66838,6 +67061,9 @@
           },
           {
             "$ref": "#/components/parameters/acceptDatetime"
+          },
+          {
+            "$ref": "#/components/parameters/licensePolicy"
           }
         ],
         "responses": {
@@ -66845,7 +67071,18 @@
             "$ref": "#/components/responses/GraphRead"
           },
           "304": {
-            "description": "Not modified (`If-None-Match`)."
+            "description": "Not modified (`If-None-Match`).",
+            "headers": {
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -66879,7 +67116,7 @@
         "x-sparkles-permission": "read"
       },
       "head": {
-        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.",
+        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#per-dataset-sparql-protocol-fuseki-compatible"
         },
@@ -66911,6 +67148,9 @@
           },
           {
             "$ref": "#/components/parameters/acceptDatetime"
+          },
+          {
+            "$ref": "#/components/parameters/licensePolicy"
           }
         ],
         "responses": {
@@ -66918,7 +67158,18 @@
             "$ref": "#/components/responses/GraphRead"
           },
           "304": {
-            "description": "Not modified (`If-None-Match`)."
+            "description": "Not modified (`If-None-Match`).",
+            "headers": {
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -72118,7 +72369,7 @@
         "x-sparkles-permission": "write"
       },
       "get": {
-        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.",
+        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#per-dataset-sparql-protocol-fuseki-compatible"
         },
@@ -72147,6 +72398,9 @@
           },
           {
             "$ref": "#/components/parameters/acceptDatetime"
+          },
+          {
+            "$ref": "#/components/parameters/licensePolicy"
           }
         ],
         "responses": {
@@ -72154,7 +72408,18 @@
             "$ref": "#/components/responses/GraphRead"
           },
           "304": {
-            "description": "Not modified (`If-None-Match`)."
+            "description": "Not modified (`If-None-Match`).",
+            "headers": {
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -72188,7 +72453,7 @@
         "x-sparkles-permission": "read"
       },
       "head": {
-        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.",
+        "description": "Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#per-dataset-sparql-protocol-fuseki-compatible"
         },
@@ -72217,6 +72482,9 @@
           },
           {
             "$ref": "#/components/parameters/acceptDatetime"
+          },
+          {
+            "$ref": "#/components/parameters/licensePolicy"
           }
         ],
         "responses": {
@@ -72224,7 +72492,18 @@
             "$ref": "#/components/responses/GraphRead"
           },
           "304": {
-            "description": "Not modified (`If-None-Match`)."
+            "description": "Not modified (`If-None-Match`).",
+            "headers": {
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"

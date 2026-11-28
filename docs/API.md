@@ -6259,9 +6259,16 @@ of its imports and of its graphs' sources. Each graph of a dataset version has i
 class, which is the most restrictive of its obligations. The report gives
 `redistributable`, the `policy` and the `verdict` of the licence gate. The verdict is
 `warn` for data that may not be redistributed under `serve --license-policy warn`, the
-default, and `refuse` only under `--license-policy enforce`. The export and publication
-routes do not consult the verdict in this release. `GET /$/resources/{id}/notice`
+default, and `refuse` under `--license-policy enforce`. `GET /$/resources/{id}/notice`
 writes the NOTICE with each licence, its attribution, its page and the graphs it covers.
+
+Graph Store reads, Fuseki dumps, repository backup creation, hosted IRI negotiation,
+and ontology and resource HTML apply the verdict. A warned response includes
+`Sparkles-License-Warning: license-policy-warning`. Enforce mode answers `403`
+with code `license-policy-refused`. Graph Store GET and HEAD requests can request
+the same enforcement with `Sparkles-License-Policy: enforce`. The server applies its
+own policy or the stricter policy requested by the client. Both outcomes respect the
+caller’s graph and triple permissions and give no catalog identifiers.
 
 A resource with restricted terms needs an administrator's acceptance, which
 `POST /$/resources/{id}/acceptance` records with the caller and the time. The
@@ -6269,6 +6276,8 @@ acceptance names the licences it accepted, so a later version under other terms 
 it stale, and the report lists the resource in `unaccepted`. A change of the resource's
 licences through `PUT` withdraws it. A resource without restricted terms answers
 `409 not-restricted`.
+Recorded acceptance authorizes the source load. Redistribution still follows the
+resource's licence class.
 
 ### Vocabulary resources
 

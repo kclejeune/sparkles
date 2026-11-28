@@ -134,9 +134,32 @@ text, with each licence, its attribution, its URL and the graphs it covers.
 The gate is `serve --license-policy`, which is `warn` by default. Under `warn`, a version
 that is not redistributable gets the verdict `warn`. Only `enforce`, which the operator
 sets explicitly, gives the verdict `refuse`. A restricted resource without acceptance is
-always reported. The export and publication surfaces apply this verdict in item 525,
-since the dump, Graph Store downloads, shared backups, git export in item 460 and
-linked-data publication in item 461 each need their own refusal.
+always reported. Acceptance permits a restricted source to be loaded. Its
+redistribution verdict remains restricted. Open, attribution and share-alike records
+allow redistribution with their recorded obligations. Attribution text is optional
+in the catalog and, when supplied, appears in the administrator's NOTICE.
+
+The gate covers Graph Store downloads, N-Quads dumps, repository backup creation,
+Git export and canonical tree writes, hosted IRI negotiation, and ontology and resource
+HTML documentation and static export. HTTP responses in warn mode carry
+`Sparkles-License-Warning: license-policy-warning`. Enforce mode answers
+`403` with code `license-policy-refused`. The response gives no catalog identifiers.
+Offline commands accept the same two policies and write one warning to standard error.
+A Graph Store client can request enforcement with `Sparkles-License-Policy: enforce`.
+Backup policy runs apply the verdict to each dataset they capture.
+
+Read routes apply permissions before checking the data they can send. They combine
+matching catalog declarations with pins from the latest verified whole-graph source
+replacement at the selected snapshot. A later load of another graph leaves those pins
+in force. A fork uses its ancestor cut from main. Missing provenance after a merge,
+replay or pruning is unknown when it can affect the export. Item 1391 tracks retaining
+source provenance past pruning. Per-commit Git exports check the selected range.
+Repository backup creation also checks older source manifests because a backup can
+carry earlier data and source records.
+
+Catalog search and the OLS4 JSON discovery routes follow item 1470. Offline
+repository-to-repository copies follow item 1471. Those copies currently check neither
+catalog declarations nor Phase 2 manifests retained inside a backup.
 
 ### Description in DCAT 3, PROV-O, SPDX, VANN and VoID
 
@@ -209,9 +232,11 @@ format test writes a file of format 2 and checks that every route refuses it and
 the file is unchanged. The OpenAPI description, the generated client types and
 `api-compat.py --check-manifest` cover the new routes.
 
-The phase meets the third acceptance gate for the verdict. Licence verdicts warn by
-default and refuse only under `--license-policy enforce`, and the surfaces that act on
-the verdict are item 525. The first two gates need the source store and stay open.
+The phase meets the third acceptance gate for the verdict. Item 525 adds router and
+CLI coverage for warning, refusal and permissive data. The tests also check that a
+graph outside the authorized response cannot affect the verdict, and that an earlier
+source remains relevant on a fork and in an exported history. The first two gates
+need the source store and stay open.
 
 ## Phase 2: verified source loads and vocabulary policies
 
@@ -341,8 +366,9 @@ operator edits the file and costs one parse of at most 16 MiB per request. That 
 small for an administrative catalog of at most 4,096 resources.
 
 A version of a dataset resource can record its graphs and their sources by hand.
-Phase 2 can also load that record as a recipe and record its provenance automatically. The licence gate reports its
-verdict, and the export and publication routes apply it under item 525. The Croissant
+Phase 2 can also load that record as a recipe and record its provenance automatically.
+Item 525 applies the licence verdict to dumps, downloads, repository backup creation,
+Git export and linked-data documents. The Croissant
 export is item 526. Only server administrators read the catalog, and a filtered read
 for dataset administrators belongs to the dataset manager phase.
 

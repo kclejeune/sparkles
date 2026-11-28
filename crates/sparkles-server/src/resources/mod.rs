@@ -14,6 +14,7 @@
 
 #[cfg(feature = "auth")]
 pub(crate) mod cli;
+pub(crate) mod export;
 pub(crate) mod harvest;
 pub mod http;
 pub mod license;
@@ -819,6 +820,11 @@ impl Resources {
         {
             tracing::warn!(target: "sparkles::resources", error = %e, "cannot clean source load staging");
         }
+        Self::at_dir(dir)
+    }
+
+    /// A read-only catalog lookup does not own the server's staging area.
+    pub(crate) fn at_dir(dir: &Path) -> Resources {
         Resources {
             loads: Default::default(),
             stop: Default::default(),

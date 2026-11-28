@@ -1293,6 +1293,34 @@ fn operations() -> Vec<(String, String, String)> {
 }
 
 #[test]
+fn graph_store_licence_policy_is_part_of_the_http_contract() {
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+    let parameter = &doc["components"]["parameters"]["licensePolicy"];
+    assert_eq!(parameter["name"], "Sparkles-License-Policy");
+    assert_eq!(parameter["schema"]["enum"], serde_json::json!(["enforce"]));
+    for route in ["/{ds}/data", "/{ds}/get", "/{ds}/{graph}"] {
+        for method in ["get", "head"] {
+            let operation = &doc["paths"][route][method];
+            assert!(
+                operation["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|param| { param["$ref"] == "#/components/parameters/licensePolicy" }),
+                "{method} {route}"
+            );
+            assert!(!operation["responses"]["403"].is_null(), "{method} {route}");
+        }
+    }
+    assert_eq!(
+        doc["components"]["responses"]["GraphRead"]["headers"]["Sparkles-License-Warning"]["schema"]
+            ["enum"],
+        serde_json::json!(["license-policy-warning"]),
+    );
+}
+
+#[test]
 fn every_operation_maps_to_a_library_call_or_a_reason() {
     let entries = entries();
     let mut problems = Vec::new();

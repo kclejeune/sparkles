@@ -7,6 +7,7 @@
 //! default graph with `--merge`.
 
 use crate::CompressArgs;
+use crate::resources::export::{self, DatasetCut, LocalArgs, Versions};
 use crate::tools::convert::{Output, Syntax};
 use anyhow::{Context, Result, bail};
 use oxrdfio::RdfFormat;
@@ -49,6 +50,8 @@ pub struct DumpArgs {
     /// Allow plain http to a --server other than localhost
     #[arg(long)]
     insecure_http: bool,
+    #[command(flatten)]
+    license: LocalArgs,
 }
 
 /// A graph that `--graph` names.
@@ -108,6 +111,11 @@ impl Plan {
 
 pub fn run(a: DumpArgs, opts: StoreOptions) -> Result<()> {
     let plan = Plan::new(&a)?;
+    let local = a
+        .loc
+        .as_deref()
+        .map(|loc| open_local(loc, &a, &plan, opts))
+        .transpose()?;
     let codec = a.compress.codec(
         a.out
             .as_deref()
@@ -131,8 +139,8 @@ pub fn run(a: DumpArgs, opts: StoreOptions) -> Result<()> {
         a.compress.level(),
         a.compress.threads(),
     )?;
-    match &a.loc {
-        Some(loc) => local(loc, &a, &plan, w, opts),
+    match local {
+        Some((store, snap)) => write_local(&store, &snap, &plan, w),
         None => remote(&a, &plan, w),
     }?;
     match staged {
@@ -141,32 +149,20 @@ pub fn run(a: DumpArgs, opts: StoreOptions) -> Result<()> {
     }
 }
 
-fn local(
+fn open_local(
     loc: &std::path::Path,
     a: &DumpArgs,
     plan: &Plan,
-    mut w: Box<dyn FinishWrite>,
     opts: StoreOptions,
-) -> Result<()> {
+) -> Result<(
+    crate::branch_cmd::Db,
+    std::sync::Arc<sparkles::store::Snapshot>,
+)> {
     let store = crate::branch_cmd::open_db(loc, opts)?;
     let at =
         a.at.as_deref()
             .map(str::parse::<sparkles::history::At>)
             .transpose()?;
-    if plan.plain_nquads() {
-        match &at {
-            Some(at) => {
-                let r = store.resolve(at)?;
-                eprintln!("at commit {} ({})", r.commit.seq, r.commit.timestamp());
-                store.dump_nquads_at(at, &mut w)?;
-            }
-            None => {
-                store.dump_nquads(&mut w)?;
-            }
-        }
-        w.finish()?;
-        return Ok(());
-    }
     let snap = match &at {
         Some(at) => {
             let (snap, r) = store.snapshot_at(at, &Default::default())?;
@@ -175,8 +171,47 @@ fn local(
         }
         None => store.snapshot(),
     };
+    let (resources, name) = a.license.catalog(loc)?;
+    let catalog = export::read(&resources);
+    let cut = DatasetCut {
+        name: &name,
+        main: store.main_store(),
+        selected: &store,
+        commit: snap.commit,
+        versions: if at.is_some() {
+            Versions::Historical
+        } else {
+            Versions::Current
+        },
+    };
+    let mut includes = export::snapshot_coverage(&snap, None, |id| {
+        if plan.graphs.is_empty() {
+            return plan.syntax.quads() || plan.merge || id == Id::DEFAULT_GRAPH;
+        }
+        plan.graphs.iter().any(|graph| match graph {
+            GraphSel::Default => id == Id::DEFAULT_GRAPH,
+            GraphSel::Named(iri) => snap.lookup_iri(iri) == Some(id),
+        })
+    });
+    a.license
+        .check(cut.blocked(&resources, catalog.as_ref(), &mut includes)?)?;
+    drop(includes);
+    Ok((store, snap))
+}
+
+fn write_local(
+    store: &sparkles::store::Store,
+    snap: &sparkles::store::Snapshot,
+    plan: &Plan,
+    mut w: Box<dyn FinishWrite>,
+) -> Result<()> {
     // a dump reads every block once: keep the blocks queries use cached
     let snap = snap.without_cache_fill();
+    if plan.plain_nquads() {
+        sparkles::store::dump_snapshot(&snap, &mut w)?;
+        w.finish()?;
+        return Ok(());
+    }
     let mut out = Output::new(plan.syntax, w, plan.merge);
     out.start(store.prefixes());
     let mut failed: Option<anyhow::Error> = None;
@@ -224,15 +259,36 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
     let Some(ds) = a.dataset.as_deref() else {
         bail!("--dataset NAME is required with --server");
     };
+    if a.license.local_only() {
+        bail!("--license-catalog and --license-dataset require --loc");
+    }
     let r = Remote::open(a.server.as_deref(), a.insecure_http)?;
     let path = format!("/{ds}/data");
+    let request = |method, query: &[(&str, String)], media: &str| {
+        let mut request = r
+            .req(method, &with_query(&path, query))
+            .header("accept", media);
+        if a.license.license_policy == crate::resources::license::Policy::Enforce {
+            request = request.header(export::POLICY_HEADER, "enforce");
+        }
+        request.send()
+    };
+    let get = |query: &[(&str, String)], media: &str| {
+        r.check(request(reqwest::Method::GET, query, media), Some(ds))
+    };
+    let warned = |response: &reqwest::blocking::Response| {
+        response
+            .headers()
+            .get(export::WARNING_HEADER)
+            .is_some_and(|v| v == export::WARNING_CODE)
+    };
     let mut query: Vec<(&str, String)> = Vec::new();
     if let Some(at) = &a.at {
         query.push(("at", at.clone()));
     }
     // The export endpoint writes the whole dataset in a quad syntax, and one graph (the
-    // default graph without --graph) in a triple syntax. Anything else is read as
-    // N-Quads and written here.
+    // default graph without --graph) in a triple syntax. Other combinations need
+    // local conversion.
     let direct = if plan.syntax.quads() {
         plan.graphs.is_empty() && !plan.merge
     } else {
@@ -256,12 +312,8 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
     // N3 has no media type the server offers
     let media = media.split(';').next().unwrap_or(media).trim();
     if direct && media != "text/plain" {
-        let mut resp = r.check(
-            r.req(reqwest::Method::GET, &with_query(&path, &query))
-                .header("accept", media)
-                .send(),
-            Some(ds),
-        )?;
+        let mut resp = get(&query, media)?;
+        a.license.check(warned(&resp))?;
         let got = resp
             .headers()
             .get("content-type")
@@ -292,28 +344,84 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
                 .collect()
         })
         .unwrap_or_default();
-    let resp = r.check(
-        r.req(reqwest::Method::GET, &with_query(&path, &query))
-            .header("accept", "application/n-quads")
-            .send(),
-        Some(ds),
-    )?;
     let mut out = Output::new(plan.syntax, w, plan.merge);
-    out.start(prefixes);
-    let wanted = |g: &oxrdf::GraphName| {
-        plan.graphs.is_empty()
-            || plan.graphs.iter().any(|s| match (s, g) {
-                (GraphSel::Default, oxrdf::GraphName::DefaultGraph) => true,
-                (GraphSel::Named(iri), oxrdf::GraphName::NamedNode(n)) => n.as_str() == iri,
-                _ => false,
-            })
+    let selected = if plan.graphs.is_empty() && !plan.syntax.quads() && !plan.merge {
+        &[GraphSel::Default][..]
+    } else {
+        &plan.graphs
     };
+    if !selected.is_empty() {
+        // Request each selected graph from the same commit. Preflight every graph
+        // before writing anything, including when stdout is the destination.
+        let mut graphs = Vec::new();
+        let mut blocked = false;
+        let mut pinned = None;
+        for graph in selected {
+            let mut target = query.clone();
+            target.retain(|(key, _)| !matches!(*key, "default" | "graph"));
+            let name = match graph {
+                GraphSel::Default => {
+                    target.push(("default", String::new()));
+                    oxrdf::GraphName::DefaultGraph
+                }
+                GraphSel::Named(iri) => {
+                    target.push(("graph", iri.clone()));
+                    oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new(iri)?)
+                }
+            };
+            let response = request(reqwest::Method::HEAD, &target, "application/n-triples")?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            if response.status() == reqwest::StatusCode::FORBIDDEN {
+                // HEAD carries no error body. Obtain the server's refusal without
+                // copying any RDF to the destination.
+                get(&target, "application/n-triples")?;
+                bail!("the server refused to read the selected graph");
+            }
+            let response = r.check(Ok(response), Some(ds))?;
+            blocked |= warned(&response);
+            let commit = response
+                .headers()
+                .get("sparkles-commit")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .context("the server did not name the graph's commit")?;
+            if let Some(pinned) = pinned {
+                anyhow::ensure!(commit == pinned, "the server changed the graph's commit");
+            } else {
+                pinned = Some(commit);
+                query.retain(|(key, _)| *key != "at");
+                query.push(("at", format!("commit:{commit}")));
+            }
+            target.retain(|(key, _)| *key != "at");
+            target.push(("at", format!("commit:{commit}")));
+            graphs.push((target, name));
+        }
+        a.license.check(blocked)?;
+        out.start(prefixes);
+        let mut logged = blocked;
+        for (target, graph) in graphs {
+            let response = get(&target, "application/n-triples")?;
+            if warned(&response) && !logged {
+                a.license.check(true)?;
+                logged = true;
+            }
+            let reader = std::io::BufReader::with_capacity(1 << 16, response);
+            for quad in oxrdfio::RdfParser::from_format(RdfFormat::NTriples).for_reader(reader) {
+                let mut quad = quad.context("reading the server's N-Triples")?;
+                quad.graph_name = graph.clone();
+                out.write(quad)?;
+            }
+        }
+        return out.finish();
+    }
+    let resp = get(&query, "application/n-quads")?;
+    a.license.check(warned(&resp))?;
+    out.start(prefixes);
     let reader = std::io::BufReader::with_capacity(1 << 16, resp);
     for q in oxrdfio::RdfParser::from_format(RdfFormat::NQuads).for_reader(reader) {
-        let q = q.context("reading the server's N-Quads")?;
-        if wanted(&q.graph_name) {
-            out.write(q)?;
-        }
+        out.write(q.context("reading the server's N-Quads")?)?;
     }
     out.finish()
 }

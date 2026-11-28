@@ -71,6 +71,13 @@ impl Source {
     /// it stays open, and locked, until the source is dropped. A directory without
     /// `CURRENT` is not a database: `invalid-request`.
     pub fn from_closed_dir(dir: &Path) -> Result<Source> {
+        Self::from_closed_dir_checked(dir, |_, _, _| Ok(()))
+    }
+
+    fn from_closed_dir_checked(
+        dir: &Path,
+        check: impl FnOnce(&Store, &Store, u64) -> Result<()>,
+    ) -> Result<Source> {
         if !dir.join("CURRENT").is_file() {
             return Err(BackupError::new(
                 crate::Code::InvalidRequest,
@@ -86,6 +93,7 @@ impl Source {
             ..StoreOptions::default()
         };
         let store = Store::open(dir, opts)?;
+        check(&store, &store, store.head_commit().seq)?;
         Ok(Source::from(store.into_backup_capture("offline")?))
     }
 
@@ -96,8 +104,19 @@ impl Source {
         branch: &str,
         options: &sparkles_core::store::MemoryCaptureOptions,
     ) -> Result<Source> {
+        Self::from_closed_branch_checked(dir, branch, options, |_, _, _| Ok(()))
+    }
+
+    /// Preflight redistribution against the captured commit, before repository IO.
+    #[doc(hidden)]
+    pub fn from_closed_branch_checked(
+        dir: &Path,
+        branch: &str,
+        options: &sparkles_core::store::MemoryCaptureOptions,
+        check: impl FnOnce(&Store, &Store, u64) -> Result<()>,
+    ) -> Result<Source> {
         if branch == "main" {
-            return Self::from_closed_dir(dir);
+            return Self::from_closed_dir_checked(dir, check);
         }
         if !dir.join("CURRENT").is_file() {
             return Err(BackupError::new(
@@ -126,6 +145,7 @@ impl Source {
                 },
             )?
         };
+        check(&store, &selected, cap.commit.seq)?;
         drop(selected);
         cap.lease.hold_owner(Box::new(move || drop(store)));
         Ok(cap.into())
