@@ -15194,6 +15194,107 @@
         ],
         "type": "object"
       },
+      "JobDeliveries": {
+        "items": {
+          "$ref": "#/components/schemas/JobDelivery"
+        },
+        "type": "array"
+      },
+      "JobDelivery": {
+        "additionalProperties": false,
+        "properties": {
+          "attempts": {
+            "type": "integer"
+          },
+          "commit": {
+            "type": "integer"
+          },
+          "createdMs": {
+            "type": "integer"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "eventType": {
+            "type": "string"
+          },
+          "id": {
+            "description": "The stable event id.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "nextEligibleMs": {
+            "type": "integer"
+          },
+          "payloadDigest": {
+            "type": "string"
+          },
+          "possibleDuplicate": {
+            "type": "boolean"
+          },
+          "run": {
+            "description": "The publishing run.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "schemaVersion": {
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "pending",
+              "leased",
+              "retry-wait",
+              "paused",
+              "delivered",
+              "dead-letter",
+              "discarded"
+            ],
+            "type": "string"
+          },
+          "stream": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "run",
+          "destination",
+          "eventType",
+          "schemaVersion",
+          "payloadDigest",
+          "state",
+          "attempts",
+          "possibleDuplicate",
+          "nextEligibleMs",
+          "createdMs",
+          "stream",
+          "commit"
+        ],
+        "type": "object"
+      },
+      "JobDeliveryDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "discard": {
+            "type": "boolean"
+          },
+          "format": {
+            "const": 1
+          }
+        },
+        "required": [
+          "discard"
+        ],
+        "type": "object"
+      },
       "JobFailure": {
         "additionalProperties": false,
         "description": "A typed failure of an attempt.",
@@ -15293,6 +15394,42 @@
             "items": {
               "type": "string"
             },
+            "type": "array"
+          },
+          "deliveries": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "destination": {
+                  "type": "string"
+                },
+                "eventType": {
+                  "type": "string"
+                },
+                "payload": {},
+                "schemaVersion": {
+                  "type": "integer"
+                },
+                "stream": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "destination",
+                "eventType",
+                "schemaVersion",
+                "payload"
+              ],
+              "type": "object"
+            },
+            "maxItems": 16,
             "type": "array"
           },
           "expectedVersion": {
@@ -15900,6 +16037,33 @@
             "maxProperties": 256,
             "type": "object"
           },
+          "destinations": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "channel": {
+                  "type": "string"
+                },
+                "definitions": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "recipient": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "channel",
+                "recipient",
+                "definitions"
+              ],
+              "type": "object"
+            },
+            "description": "Application delivery destinations. Requires profile 2.",
+            "type": "object"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -15915,7 +16079,11 @@
             "type": "integer"
           },
           "profile": {
-            "const": 1
+            "enum": [
+              1,
+              2
+            ],
+            "type": "integer"
           }
         },
         "required": [
@@ -24500,6 +24668,160 @@
           "content"
         ],
         "type": "object"
+      },
+      "RecurringJob": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/RecurringJobDefinition"
+          },
+          "name": {
+            "type": "string"
+          },
+          "nextMs": {
+            "type": "integer"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "revision": {
+            "description": "The schedule revision.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "skipped": {
+            "type": "integer"
+          },
+          "skippedIsLowerBound": {
+            "type": "boolean"
+          },
+          "updatedBy": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "revision",
+          "definition",
+          "paused",
+          "nextMs",
+          "skipped",
+          "skippedIsLowerBound",
+          "updatedBy"
+        ],
+        "type": "object"
+      },
+      "RecurringJobDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "const": 1
+          },
+          "paused": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "paused"
+        ],
+        "type": "object"
+      },
+      "RecurringJobDefinition": {
+        "additionalProperties": false,
+        "properties": {
+          "catchUp": {
+            "default": 1,
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "definition": {
+            "type": "string"
+          },
+          "overlap": {
+            "enum": [
+              "skip",
+              "allow"
+            ],
+            "type": "string"
+          },
+          "payload": {},
+          "principal": {
+            "type": "string"
+          },
+          "schedule": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "everyMs": {
+                    "maximum": 2678400000,
+                    "minimum": 1000,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "interval"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "everyMs"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "expression": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "cron"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "expression"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "definition",
+          "principal",
+          "schedule"
+        ],
+        "type": "object"
+      },
+      "RecurringJobRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/RecurringJobDefinition"
+          },
+          "format": {
+            "const": 1
+          }
+        },
+        "required": [
+          "definition"
+        ],
+        "type": "object"
+      },
+      "RecurringJobs": {
+        "items": {
+          "$ref": "#/components/schemas/RecurringJob"
+        },
+        "type": "array"
       },
       "RegisterSourceRequest": {
         "additionalProperties": false,
@@ -41719,6 +42041,160 @@
         "x-sparkles-permission": "write"
       }
     },
+    "/$/jobs/{ds}/deliveries": {
+      "get": {
+        "description": "Needs dataset admin. Returns up to 256 entries in UUID order. Event payloads and lease credentials are excluded.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#durable-jobs"
+        },
+        "operationId": "listJobDeliveries",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The last event UUID from the previous page.",
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The page size. Defaults to 100.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobDeliveries"
+                }
+              }
+            },
+            "description": "Delivery state and metadata."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List redacted outbox deliveries",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/jobs/{ds}/deliveries/{id}": {
+      "post": {
+        "description": "Needs dataset admin. Set discard to true to release the stream or to false to resume with the same event ID after checking authorization and uncertain prior sends.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#durable-jobs"
+        },
+        "operationId": "resolveJobDelivery",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobDeliveryDecision"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobDelivery"
+                }
+              }
+            },
+            "description": "The delivery state."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Resolve a paused or dead-lettered delivery",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
     "/$/jobs/{ds}/recover": {
       "post": {
         "description": "Needs `admin` on the dataset. A restored dataset's jobs recovery pauses every run its backup held before any claim, and those runs wait for this route. It resumes the paused runs listed in `resume`, each of which must belong to the restored set, and the recovery ends once none of them is left paused. An operator resumes work only after mapping principals and secret references and deciding whether uncertain external effects may happen again. With an empty `resume` it reports the recovery. `409 jobs-recovering` while the recovery is still pausing, and `409` for a run that the recovery did not pause.",
@@ -41794,6 +42270,282 @@
           }
         ],
         "summary": "Resume restored work",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/jobs/{ds}/recurring": {
+      "get": {
+        "description": "Needs dataset admin. A schedule restored from a backup reports as paused.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#durable-jobs"
+        },
+        "operationId": "listRecurringJobs",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecurringJobs"
+                }
+              }
+            },
+            "description": "Recurring jobs and their cursors."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List recurring jobs",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/jobs/{ds}/recurring/{name}": {
+      "delete": {
+        "description": "Needs dataset admin. Stops future occurrences. Runs already admitted retain their own lifecycle.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#durable-jobs"
+        },
+        "operationId": "deleteRecurringJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/name"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The recurring job was deleted."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Delete a recurring job",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
+      },
+      "post": {
+        "description": "Needs dataset admin. Resuming starts at the next future slot. This route also resumes restored schedules.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#durable-jobs"
+        },
+        "operationId": "pauseRecurringJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/name"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecurringJobDecision"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecurringJob"
+                }
+              }
+            },
+            "description": "The recurring job."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Pause or resume a recurring job",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
+      },
+      "put": {
+        "description": "Needs dataset admin. Records an interval or UTC cron schedule and its principal for a registered job definition. Editing starts the revised schedule at the next future slot.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#durable-jobs"
+        },
+        "operationId": "putRecurringJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/name"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecurringJobRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecurringJob"
+                }
+              }
+            },
+            "description": "The recurring job."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Create or update a recurring job",
         "tags": [
           "Datasets"
         ],
@@ -42142,7 +42894,7 @@
     },
     "/$/jobs/{ds}/{id}/publish": {
       "post": {
-        "description": "Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads and checkpoint answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed` and `401 lease-missing`.",
+        "description": "Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint, the outbox entries and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads, checkpoint and deliveries answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed`, `401 lease-missing`, and `503 authority-changed` if the caller's credential or access policy changes before publication or replay.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#durable-jobs"
         },
@@ -42203,6 +42955,9 @@
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"

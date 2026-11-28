@@ -33,15 +33,22 @@
 
 mod ledger;
 mod ops;
+mod outbox;
+mod schedule;
 
 pub use ledger::{AttemptView, PublicationView, RecoveryPhase, RunView, State};
 pub use ops::{
     Claimed, Failure, ListFilter, Publication, Published, Recovered, RecoveryStatus, RecoveryView,
     Renewed, Submission, Submitted,
 };
+pub use outbox::{
+    Delivery, DeliveryClaim, DeliveryEvent, DeliveryInput, DeliveryOutcome, DeliveryReadAccess,
+    DeliveryState,
+};
+pub use schedule::{Overlap, RecurringDefinition, RecurringJob, Schedule};
 pub use sparkles_core::jobs::{
-    Definition, KIND_QUADS, MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE, PROFILE, READER, Settings,
-    canonical_json, operation_id,
+    DELIVERY_PROFILE, Definition, Destination, KIND_QUADS, MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE,
+    PROFILE, READER, Settings, canonical_json, operation_id,
 };
 
 use crate::managed::{ManagedError, ManagedErrorKind, OwnerEntry, OwnerKind};
@@ -149,11 +156,17 @@ impl Runtime {
     /// whose commit did not publish is never honoured (spec C26 §7.1). A lease this
     /// process never granted is expired: its attempt belongs to another epoch.
     fn lease_expired(&self, run: uuid::Uuid, version: u64) -> bool {
-        self.leases.lock().get(&run).is_none_or(|v| {
-            v.iter()
-                .find(|l| l.version == version)
-                .is_none_or(|l| l.deadline <= Instant::now())
-        })
+        self.lease_deadline(run, version)
+            .is_none_or(|deadline| deadline <= Instant::now())
+    }
+
+    fn lease_deadline(&self, run: uuid::Uuid, version: u64) -> Option<Instant> {
+        self.leases
+            .lock()
+            .get(&run)?
+            .iter()
+            .find(|l| l.version == version)
+            .map(|l| l.deadline)
     }
 
     /// Record a deadline `ms` from now for `run` under `version`, the version the commit
@@ -402,7 +415,10 @@ impl Jobs {
             // file and the registry are written in `enable_managed_at` (spec C26 §7).
             store.enable_control()?;
         }
-        let entry = OwnerEntry::for_settings(PROFILE, Vec::new(), &canonical);
+        if settings.profile == DELIVERY_PROFILE {
+            store.require_dataset_reader(sparkles_core::jobs::DELIVERY_READER)?;
+        }
+        let entry = OwnerEntry::for_settings(settings.profile, Vec::new(), &canonical);
         let graphs = store.enable_managed_at(OwnerKind::Jobs, entry, &canonical, revision)?;
         status_from(Some(&graphs), Some(&canonical), store.control_enabled())
     }

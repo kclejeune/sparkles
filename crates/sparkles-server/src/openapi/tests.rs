@@ -548,3 +548,32 @@ fn rename_response_uses_a_media_type_and_preserves_its_wire_members() {
     assert_eq!(schema["properties"]["name"]["type"], "string");
     assert_eq!(schema["properties"]["renamedFrom"]["type"], "string");
 }
+
+#[test]
+fn durable_work_openapi_describes_authorization_and_event_payloads() {
+    let doc = doc();
+    let paths = &doc["paths"];
+    for (route, method) in [
+        ("/$/jobs/{ds}/deliveries", "get"),
+        ("/$/jobs/{ds}/deliveries/{id}", "post"),
+        ("/$/jobs/{ds}/recurring", "get"),
+        ("/$/jobs/{ds}/recurring/{name}", "put"),
+        ("/$/jobs/{ds}/recurring/{name}", "post"),
+        ("/$/jobs/{ds}/recurring/{name}", "delete"),
+    ] {
+        assert_eq!(
+            paths[route][method]["x-sparkles-permission"], "admin",
+            "{route} {method}"
+        );
+    }
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(
+        schemas["JobPublish"]["properties"]["deliveries"]["maxItems"],
+        16
+    );
+    assert!(
+        schemas["JobDelivery"]["properties"]
+            .get("payload")
+            .is_none()
+    );
+}

@@ -29,16 +29,128 @@ pub(super) fn jobs(put: &mut dyn FnMut(&str, J)) {
         "cancelled",
     ]);
     put(
+        "JobDelivery",
+        closed(
+            &[
+                "id",
+                "run",
+                "destination",
+                "eventType",
+                "schemaVersion",
+                "payloadDigest",
+                "state",
+                "attempts",
+                "possibleDuplicate",
+                "nextEligibleMs",
+                "createdMs",
+                "stream",
+                "commit",
+            ],
+            json!({
+                "id": uuid("The stable event id."),
+                "run": uuid("The publishing run."),
+                "destination": string(), "eventType": string(),
+                "schemaVersion": int(), "payloadDigest": string(),
+                "state": string_enum(&["pending", "leased", "retry-wait", "paused", "delivered", "dead-letter", "discarded"]),
+                "attempts": int(), "possibleDuplicate": boolean(), "nextEligibleMs": int(), "createdMs": int(),
+                "stream": or_null(string()), "commit": int(),
+            }),
+        ),
+    );
+    put(
+        "JobDeliveries",
+        json!({ "type": "array", "items": sref("JobDelivery") }),
+    );
+    put(
+        "JobDeliveryDecision",
+        closed(
+            &["discard"],
+            json!({
+                "format": { "const": 1 }, "discard": boolean(),
+            }),
+        ),
+    );
+    put(
+        "RecurringJobDefinition",
+        closed(
+            &["definition", "principal", "schedule"],
+            json!({
+                "definition": string(), "principal": string(), "payload": {},
+                "schedule": { "oneOf": [
+                    closed(&["kind", "everyMs"], json!({
+                        "kind": { "const": "interval" }, "everyMs": { "type": "integer", "minimum": 1000, "maximum": 2678400000u64 },
+                    })),
+                    closed(&["kind", "expression"], json!({
+                        "kind": { "const": "cron" }, "expression": string(),
+                    })),
+                ] },
+                "catchUp": { "type": "integer", "minimum": 1, "maximum": 32, "default": 1 },
+                "overlap": string_enum(&["skip", "allow"]),
+            }),
+        ),
+    );
+    put(
+        "RecurringJob",
+        closed(
+            &[
+                "name",
+                "revision",
+                "definition",
+                "paused",
+                "nextMs",
+                "skipped",
+                "skippedIsLowerBound",
+                "updatedBy",
+            ],
+            json!({
+                "name": string(), "revision": uuid("The schedule revision."),
+                "definition": sref("RecurringJobDefinition"), "paused": boolean(), "nextMs": int(),
+                "skipped": int(), "skippedIsLowerBound": boolean(), "updatedBy": or_null(string()),
+            }),
+        ),
+    );
+    put(
+        "RecurringJobs",
+        json!({ "type": "array", "items": sref("RecurringJob") }),
+    );
+    put(
+        "RecurringJobRequest",
+        closed(
+            &["definition"],
+            json!({
+                "format": { "const": 1 }, "definition": sref("RecurringJobDefinition"),
+            }),
+        ),
+    );
+    put(
+        "RecurringJobDecision",
+        closed(
+            &["paused"],
+            json!({
+                "format": { "const": 1 }, "paused": boolean(),
+            }),
+        ),
+    );
+    put(
         "JobsSettings",
         doc(
             closed(
                 &["format", "profile", "enabled"],
                 json!({
                     "format": { "const": 1 },
-                    "profile": { "const": 1 },
+                    "profile": { "type": "integer", "enum": [1, 2] },
                     "enabled": boolean(),
                     "maxQueued": with_desc(int(), "The most runs waiting in `queued` or `retry-wait` at once. Default 1024."),
                     "maxControlBytes": with_desc(int(), "The size of the dataset's control state past which a submission is refused with `jobs-overloaded`. It bounds admission only. Default 256 MiB."),
+                    "destinations": {
+                        "type": "object",
+                        "description": "Application delivery destinations. Requires profile 2.",
+                        "additionalProperties": closed(&["channel", "recipient", "definitions"], json!({
+                            "channel": string(),
+                            "recipient": string(),
+                            "definitions": strings(),
+                        })),
+                    },
                     "definitions": {
                         "type": "object",
                         "maxProperties": 256,
@@ -330,6 +442,16 @@ pub(super) fn jobs(put: &mut dyn FnMut(&str, J)) {
                     "insert": with_desc(strings(), "N-Quads lines, one quad each, in the definition's graphs."),
                     "delete": with_desc(strings(), "N-Quads lines, one quad each, in the definition's graphs."),
                     "checkpoint": with_desc(string(), "The source checkpoint that becomes visible with the quads."),
+                    "deliveries": {
+                        "type": "array", "maxItems": 16,
+                        "items": closed(&["destination", "eventType", "schemaVersion", "payload"], json!({
+                            "destination": string(),
+                            "eventType": string(),
+                            "schemaVersion": int(),
+                            "payload": {},
+                            "stream": or_null(string()),
+                        })),
+                    },
                     "message": with_desc(string(), "The commit message."),
                 }),
             ),

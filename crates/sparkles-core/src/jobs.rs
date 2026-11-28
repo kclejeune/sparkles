@@ -36,6 +36,61 @@ pub const FORMAT: u32 = 1;
 /// control graph.
 pub const PROFILE: u32 = 1;
 
+/// Profile 2 adds application delivery destinations to the jobs settings.
+pub const DELIVERY_PROFILE: u32 = 2;
+
+/// Dataset reader required before writing the new settings or control record kinds.
+pub const DELIVERY_READER: u32 = 12;
+
+/// The first version of the outbox and recurring job records.
+pub const DELIVERY_RECORD_PREFIX: &[u8] = b"jobs/delivery/";
+pub const SCHEDULE_RECORD_PREFIX: &[u8] = b"jobs/schedule/";
+
+pub(crate) fn settings_need_delivery_reader(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|value| value.get("profile").and_then(serde_json::Value::as_u64))
+        .is_some_and(|profile| profile >= u64::from(DELIVERY_PROFILE))
+}
+
+pub(crate) fn capture_reader(settings: Option<&[u8]>, state: &crate::control::ControlState) -> u32 {
+    if state.prefix(DELIVERY_RECORD_PREFIX).next().is_some()
+        || state.prefix(SCHEDULE_RECORD_PREFIX).next().is_some()
+        || settings.is_some_and(settings_need_delivery_reader)
+    {
+        DELIVERY_READER
+    } else {
+        READER
+    }
+}
+
+/// Phase 2 state is readable only when the dataset records the reader gate
+/// that was required before writing it.
+pub(crate) fn check_control_reader(
+    root: &std::path::Path,
+    state: &crate::control::ControlState,
+) -> Result<()> {
+    let settings = match crate::formats::read_bounded(&root.join(FILE), MAX_SETTINGS_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if capture_reader(settings.as_deref(), state) == DELIVERY_READER
+        && !crate::commit::dataset_reader_requirements(root)?
+            .is_some_and(|readers| readers.minimum >= DELIVERY_READER)
+    {
+        return Err(Error::Corrupt(format!(
+            "the jobs settings or control records require minimumReader {DELIVERY_READER} in dataset.json"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether this build accepts the given jobs settings profile.
+pub fn supports_profile(profile: u32) -> bool {
+    matches!(profile, PROFILE | DELIVERY_PROFILE)
+}
+
 /// The dataset reader capability that knows the job ledger (`minimumReader` of
 /// `dataset.json`).
 pub const READER: u32 = 9;
@@ -99,6 +154,21 @@ pub struct Settings {
     /// The registered definitions by name.
     #[serde(default)]
     pub definitions: BTreeMap<String, Definition>,
+    /// Application webhooks by destination name. Available in settings profile 2.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub destinations: BTreeMap<String, Destination>,
+}
+
+/// Designates one administrator-configured C21 webhook and its authorized scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Destination {
+    /// The C21 webhook channel name.
+    pub channel: String,
+    /// The account that is permitted to receive the event.
+    pub recipient: String,
+    /// The registered definitions allowed to publish to this destination.
+    pub definitions: Vec<String>,
 }
 
 fn default_max_queued() -> u32 {
@@ -124,6 +194,7 @@ impl Default for Settings {
             max_queued: default_max_queued(),
             max_control_bytes: default_max_control_bytes(),
             definitions: BTreeMap::new(),
+            destinations: BTreeMap::new(),
         }
     }
 }
@@ -165,6 +236,15 @@ pub struct Definition {
     /// The most runs of this definition leased at once.
     #[serde(default = "one")]
     pub concurrency: u32,
+}
+
+/// Whether a name can be used as a jobs settings or control key component.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn one() -> u32 {
@@ -283,10 +363,11 @@ impl Settings {
         }
         crate::formats::check_settings(FILE, &value)?;
         match value.get("profile").and_then(serde_json::Value::as_u64) {
-            None | Some(1) => {}
+            Some(p) if u32::try_from(p).is_ok_and(supports_profile) => {}
+            None => {}
             Some(p) => {
                 return Err(Error::Unsupported(format!(
-                    "{FILE} has profile {p}; Sparkles {} enforces profile {PROFILE}",
+                    "{FILE} has profile {p}; Sparkles {} enforces profiles {PROFILE} and {DELIVERY_PROFILE}",
                     crate::formats::SPARKLES_VERSION
                 )));
             }
@@ -299,9 +380,9 @@ impl Settings {
 
     /// Check the settings' bounds and every definition.
     pub fn validate(&self) -> Result<()> {
-        if self.format != FORMAT || self.profile != PROFILE {
+        if self.format != FORMAT || !supports_profile(self.profile) {
             return Err(Error::Unsupported(format!(
-                "{FILE} has format {} and profile {}; Sparkles {} writes format {FORMAT} and profile {PROFILE}",
+                "{FILE} has format {} and profile {}; Sparkles {} writes format {FORMAT} and profiles {PROFILE} and {DELIVERY_PROFILE}",
                 self.format,
                 self.profile,
                 crate::formats::SPARKLES_VERSION
@@ -321,6 +402,30 @@ impl Settings {
             return Err(Error::invalid(format!(
                 "{FILE}: maxControlBytes is less than 1 MiB or more than {MAX_CONTROL_BYTES}"
             )));
+        }
+        if (!self.destinations.is_empty() && self.profile != DELIVERY_PROFILE)
+            || self.destinations.len() > MAX_DEFINITIONS
+        {
+            return Err(Error::invalid(format!(
+                "{FILE}: destinations require profile {DELIVERY_PROFILE} and at most {MAX_DEFINITIONS} entries"
+            )));
+        }
+        for (name, destination) in &self.destinations {
+            if !valid_name(name)
+                || !valid_name(&destination.channel)
+                || destination.recipient.len() > 512
+                || oxrdf::NamedNode::new(&destination.recipient).is_err()
+                || destination.definitions.is_empty()
+                || destination.definitions.len() > MAX_DEFINITIONS
+                || destination
+                    .definitions
+                    .iter()
+                    .any(|d| !self.definitions.contains_key(d))
+            {
+                return Err(Error::invalid(format!(
+                    "{FILE}: invalid destination {name:?}"
+                )));
+            }
         }
         let mut leases: u64 = 0;
         for (name, d) in &self.definitions {
@@ -348,12 +453,14 @@ impl Settings {
 /// Why this build cannot read the settings `bytes` at `profile`, if it cannot, for the
 /// managed-graph registry.
 pub(crate) fn check_settings(bytes: &[u8], profile: u32) -> Option<String> {
-    if profile != PROFILE {
-        return Some(format!(
-            "{FILE}: the managed profile {profile} is not the profile {PROFILE} this build enforces"
-        ));
+    match Settings::from_slice(bytes) {
+        Ok(settings) if settings.profile == profile => None,
+        Ok(settings) => Some(format!(
+            "{FILE}: profile {} does not match managed profile {profile}",
+            settings.profile
+        )),
+        Err(error) => Some(error.to_string()),
     }
-    Settings::from_slice(bytes).err().map(|e| e.to_string())
 }
 
 /// `value` with every object's members sorted by key, so that member order and
@@ -529,7 +636,7 @@ mod tests {
             Settings::from_slice(newer),
             Err(Error::Unsupported(_))
         ));
-        let profile = br#"{"format":1,"profile":2,"enabled":false}"#;
+        let profile = br#"{"format":1,"profile":3,"enabled":false}"#;
         assert!(matches!(
             Settings::from_slice(profile),
             Err(Error::Unsupported(_))
@@ -617,5 +724,39 @@ mod tests {
     fn canonical_json_sorts_members() {
         let v: serde_json::Value = serde_json::from_str(r#"{"b":[{"y":1,"x":2}],"a":1}"#).unwrap();
         assert_eq!(canonical_json(&v), br#"{"a":1,"b":[{"x":2,"y":1}]}"#);
+    }
+    #[test]
+    fn jobs_delivery_settings_keep_phase_one_revisions_and_fence_old_readers() {
+        let original = enabled();
+        let baseline = original.definitions["collect"].revision();
+        let mut settings = original.clone();
+        settings.destinations.insert(
+            "sink".into(),
+            Destination {
+                channel: "signed".into(),
+                recipient: "urn:recipient".into(),
+                definitions: vec!["collect".into()],
+            },
+        );
+        assert!(settings.validate().is_err());
+        settings.profile = DELIVERY_PROFILE;
+        let read = Settings::from_slice(&settings.canonical()).unwrap();
+        assert_eq!(read.definitions["collect"].revision(), baseline);
+        assert_eq!(
+            capture_reader(Some(&original.canonical()), &Default::default()),
+            READER
+        );
+        assert_eq!(
+            capture_reader(Some(&settings.canonical()), &Default::default()),
+            DELIVERY_READER
+        );
+        settings.profile += 1;
+        assert!(matches!(
+            Settings::from_slice(&settings.canonical()),
+            Err(Error::Unsupported(_))
+        ));
+        let manifest = serde_json::json!({"format": 2, "minimumReader": DELIVERY_READER});
+        assert!(crate::commit::check_dataset_value_as(&manifest, DELIVERY_READER - 1).is_err());
+        crate::commit::check_dataset_value_as(&manifest, DELIVERY_READER).unwrap();
     }
 }

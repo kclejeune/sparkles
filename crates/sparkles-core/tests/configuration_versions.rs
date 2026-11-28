@@ -342,10 +342,7 @@ fn cloning_an_activated_store_establishes_destination_root_and_provenance() {
     std::fs::create_dir(&empty).unwrap();
     for destination in [&absent, &empty] {
         let report = store.clone_to(destination, &Default::default()).unwrap();
-        assert_eq!(
-            reader(destination),
-            u64::from(sparkles_core::commit::DATASET_READER)
-        );
+        assert_eq!(reader(destination), 11);
         assert!(destination.join("evidence-history/origin.json").is_file());
         let origin = json(&destination.join("evidence-history/origin.json"));
         assert_eq!(origin["format"].as_u64(), Some(2));

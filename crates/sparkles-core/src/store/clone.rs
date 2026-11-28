@@ -371,6 +371,14 @@ impl Store {
         // the managed graphs stay protected: the registry needs its reader first
         if !cap.managed.is_empty() {
             commit::require_reader(dir, crate::managed::READER)?;
+            if let Some((_, bytes)) = cap
+                .managed
+                .iter()
+                .find(|(name, _)| *name == crate::jobs::FILE)
+                && crate::jobs::settings_need_delivery_reader(bytes)
+            {
+                commit::require_reader(dir, crate::jobs::DELIVERY_READER)?;
+            }
             for (name, bytes) in &cap.managed {
                 write_atomic(&dir.join(name), bytes)?;
             }

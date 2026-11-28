@@ -1930,6 +1930,14 @@ before it admits a claim and answers `jobs-recovering` while it does, and `POST
 /$/jobs/{ds}/recover` resumes selected paused runs. A clone starts with an empty ledger.
 The `hidden` visibility of the managed-graph registry stays reserved and refused.
 
+C26 Phase 2 adds the transactional application outbox and recurring jobs. Job
+publications can record signed webhook events atomically with their quads and
+checkpoint. The server rechecks destination and graph grants before each attempt
+and retains the event ID through retries and dead letters. Rust and HTTP expose
+recurring definitions with interval or UTC cron schedules, missed-slot policies
+and pause and resume. Restores hold pending deliveries and schedules for explicit
+operator recovery. Outbox settings and recurring records require dataset reader 12.
+
 `reasoning=auto` chooses per pattern between the materialized inferences and derivation
 on demand (item 19, spec F17 Phase 2). A fresh materialization with the query-time
 profile, rules and inputs is read, a stale or absent one is derived around, a pattern

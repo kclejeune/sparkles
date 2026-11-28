@@ -566,6 +566,36 @@ python = "planned: job handles in the bindings under roadmap item 901"
 jvm = "planned: job handles in the bindings under roadmap item 901"
 node = "planned: job handles in the bindings under roadmap item 901"
 
+["jobs.deliveries"]
+python = "planned: job handles in the bindings under roadmap item 901"
+jvm = "planned: job handles in the bindings under roadmap item 901"
+node = "planned: job handles in the bindings under roadmap item 901"
+
+["jobs.resolve_delivery"]
+python = "planned: job handles in the bindings under roadmap item 901"
+jvm = "planned: job handles in the bindings under roadmap item 901"
+node = "planned: job handles in the bindings under roadmap item 901"
+
+["jobs.recurring"]
+python = "planned: job handles in the bindings under roadmap item 901"
+jvm = "planned: job handles in the bindings under roadmap item 901"
+node = "planned: job handles in the bindings under roadmap item 901"
+
+["jobs.put_recurring"]
+python = "planned: job handles in the bindings under roadmap item 901"
+jvm = "planned: job handles in the bindings under roadmap item 901"
+node = "planned: job handles in the bindings under roadmap item 901"
+
+["jobs.pause_recurring"]
+python = "planned: job handles in the bindings under roadmap item 901"
+jvm = "planned: job handles in the bindings under roadmap item 901"
+node = "planned: job handles in the bindings under roadmap item 901"
+
+["jobs.delete_recurring"]
+python = "planned: job handles in the bindings under roadmap item 901"
+jvm = "planned: job handles in the bindings under roadmap item 901"
+node = "planned: job handles in the bindings under roadmap item 901"
+
 ["evidence.withdraw"]
 python = "Dataset.evidence.withdraw"
 jvm = "DatasetGraphSparkles.evidence().withdraw"

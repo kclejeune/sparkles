@@ -547,3 +547,112 @@ fn enabling_jobs_on_new_identity_restore_preserves_imported_wal_proof() {
     assert_eq!(report2.errors, 0, "{report2:?}");
     let _reopened2 = Dataset::open(&copy2_root).unwrap();
 }
+
+#[test]
+fn phase_two_restore_holds_outbox_and_schedules_and_clones_start_empty() {
+    use sparkles::jobs::{
+        DELIVERY_PROFILE, DeliveryInput, DeliveryState, Destination, Overlap, Publication,
+        RecurringDefinition, Schedule,
+    };
+
+    let (dir, cat, _, _, _, _) = restored();
+    let src = cat.create("phase2", &Default::default()).unwrap();
+    enable(&src);
+    let jobs = src.jobs();
+    let mut settings = jobs.settings().unwrap().settings;
+    settings.profile = DELIVERY_PROFILE;
+    settings.destinations.insert(
+        "sink".into(),
+        Destination {
+            channel: "webhook".into(),
+            recipient: admin().principal.as_str().to_owned(),
+            definitions: vec!["collect".into()],
+        },
+    );
+    jobs.configure(&settings).unwrap();
+    let id = submit(&src, "delivery");
+    let claim = jobs.claim(&[], &worker()).unwrap().unwrap();
+    let mut publication = Publication::new(uuid::Uuid::new_v4());
+    publication.deliveries.push(DeliveryInput {
+        destination: "sink".into(),
+        event_type: "collection.done".into(),
+        schema_version: 1,
+        payload: serde_json::json!({}),
+        stream: None,
+    });
+    jobs.publish(id, &claim.token, &publication, &worker())
+        .unwrap();
+    let leased = jobs.claim_delivery(&admin()).unwrap().unwrap();
+    jobs.put_recurring(
+        "daily",
+        &RecurringDefinition {
+            definition: "collect".into(),
+            principal: admin().principal,
+            schedule: Schedule::Cron {
+                expression: "0 2 * * *".into(),
+            },
+            payload: serde_json::Value::Null,
+            catch_up: 1,
+            overlap: Overlap::Skip,
+        },
+        &admin(),
+    )
+    .unwrap();
+
+    let repo = cat.repositories().unwrap().open("local").unwrap();
+    src.backups(&repo)
+        .create_with(
+            &CreateOptions {
+                name: "b-phase2".into(),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    let same_id_catalog =
+        Catalog::open(dir.path().join("same-id-catalog"), Default::default()).unwrap();
+    let copy = same_id_catalog
+        .restore(
+            &repo,
+            "b-phase2",
+            &RestoreRequest {
+                target: Some("phase2copy".into()),
+                identity: sparkles::backup::Identity::Keep,
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(copy.dataset_id(), src.dataset_id());
+    let restored = copy.jobs();
+    assert!(restored.claim_delivery(&admin()).unwrap().is_none());
+    let rows = restored.deliveries(None, 100, &admin()).unwrap();
+    assert_eq!(
+        (rows[0].id, rows[0].state),
+        (leased.id, DeliveryState::Paused)
+    );
+    assert_eq!(
+        code(restored.delivery_event(&leased, &admin())),
+        "lease-lost"
+    );
+    assert!(restored.recurring(&admin()).unwrap()[0].paused);
+    restored
+        .resolve_delivery(leased.id, false, &admin())
+        .unwrap();
+    let retry = restored.claim_delivery(&admin()).unwrap().unwrap();
+    assert_eq!(retry.id, leased.id);
+    assert_ne!(retry.token, leased.token);
+    assert!(
+        !restored
+            .pause_recurring("daily", false, &admin())
+            .unwrap()
+            .paused
+    );
+
+    let path = dir.path().join("phase2-clone");
+    src.store().clone_to(&path, &Default::default()).unwrap();
+    let clone = Dataset::open(&path).unwrap().jobs();
+    assert_eq!(clone.settings().unwrap().settings.profile, DELIVERY_PROFILE);
+    assert!(clone.deliveries(None, 100, &admin()).unwrap().is_empty());
+    assert!(clone.recurring(&admin()).unwrap().is_empty());
+}

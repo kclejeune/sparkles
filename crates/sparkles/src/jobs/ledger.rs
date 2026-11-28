@@ -84,7 +84,7 @@ pub(super) fn now_ms() -> i64 {
 }
 
 /// IRIs as their string in a record.
-mod iri {
+pub(super) mod iri {
     use oxrdf::NamedNode;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -191,6 +191,9 @@ pub(super) struct Run {
     /// The control sequence number of the submission's frame, which orders submissions
     /// and decides a restored run's membership in a recovery (spec C26 §7.3).
     pub submitted_seq: u64,
+    /// The run was submitted under the delivery profile by a durable credential.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_authority: bool,
     pub state: State,
     pub version: u64,
     pub attempts: u32,
@@ -455,7 +458,7 @@ pub(super) fn encode<T: Serialize>(record: &T) -> Arc<[u8]> {
     out.into()
 }
 
-fn decode<T: DeserializeOwned>(key: &[u8], value: &[u8]) -> Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(key: &[u8], value: &[u8]) -> Result<T> {
     match value.split_first() {
         Some((&RECORD_VERSION, json)) => {
             serde_json::from_slice(json).map_err(|e| corrupt(key, &e.to_string()))

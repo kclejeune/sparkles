@@ -14614,14 +14614,15 @@ is in [C26](specs/C26-durable-jobs-and-delivery.md), and its ordering argument a
 the log and the commit tail in
 [C26 §7.1](specs/C26-durable-jobs-and-delivery.md#71-ordering-against-the-write-ahead-log-and-the-commit-tail).
 
-The settings are kept in `<db>/jobs.json` as format 1 and profile 1. They register the
+The settings are kept in `<db>/jobs.json` as format 1. Profiles 1 and 2 register the
 definitions, each with a kind, the graphs its publications may change, the principals
 that may submit and claim it, and its retry and lease policy. The only kind in this build
 is `quads`, whose typed result is bounded insert and delete quads in the definition's
 graphs with an opaque source checkpoint. The first configuration raises the dataset reader
 to 9 durably, enables the control keyspace and upgrades the write-ahead log to version 3,
 so a release that does not know the ledger refuses to open the dataset. The settings
-status reports `control: true` once the keyspace is enabled.
+status reports `control: true` once the keyspace is enabled. Profile 2 settings and
+recurring job records require dataset reader 12.
 
 ```json
 {
@@ -14687,11 +14688,14 @@ worker of one of the run's attempts gets the `404` of an unknown run instead. A 
 definition's largest extension. A
 publication names its `operation`, a UUID the worker keeps across retries, and its
 `insert` and `delete` quads as N-Quads lines in the definition's graphs, with an optional
-`checkpoint`. The same operation with the same quads and checkpoint answers the original
+`checkpoint`. The same operation with the same quads, checkpoint and deliveries answers the original
 receipt with `replayed: true`, even after the lease ended, and another result under the
 same operation is `409 publication-conflict`, so a retry after a lost response can never
 duplicate its effects. A publication whose quads make no net change creates no commit,
-and its receipt has `committed: false` and names the head it follows as its commit. A failure is `transient`, which enters `retry-wait` with
+and its receipt has `committed: false` and names the head it follows as its commit.
+Publication returns `503 authority-changed` if the caller's credential or the access
+policy changes before the server can commit or replay the result.
+A failure is `transient`, which enters `retry-wait` with
 exponential backoff and jitter and honors `retryAfterMs` within the definition's attempts
 and horizon, or permanent, which ends the run. A `retryAfterMs` that does not fit in the
 remaining horizon ends the run too.
@@ -14723,9 +14727,79 @@ request that arrives before every restored run is paused is `409 jobs-recovering
 the server finishes the pausing before it answers, so the operator decides on a complete
 paused set with the next request. The recovery stays after its last paused run is
 resumed or cancelled, and a retry of a restored run creates its new run paused in the
-same set. A clone starts with an empty ledger and the
-source's definitions. Delivery through an outbox and recurring definitions are
-[roadmap](ROADMAP.md) work.
+same set. A clone starts with an empty ledger and the source's registered job
+definitions.
+
+#### Application outbox
+
+To enable delivery, set jobs settings profile `2` and add named `destinations`. Each
+destination names a C21 webhook `channel` with a signing secret, a `recipient` principal
+IRI, and the registered `definitions` permitted to publish to it. The worker supplies
+the destination name in each `deliveries` entry of a publication, together with
+`eventType`, `schemaVersion`, `payload` and an optional `stream`. Up to 16 entries of
+at most 64 KiB of canonical payload each commit with the publication. The definition's
+named graphs are the delivery footprint. Include only data within that footprint.
+The publishing worker needs current query and update grants for the footprint. Before
+every send the server rechecks the publishing worker and submitting principal's
+grants, the definition and destination, and the recipient's query grants for the
+footprint. Outbox publication requires a run submitted under profile 2 with a durable
+submitter and a durable publishing worker. Configured local users, static tokens and
+the anonymous policy principal can be resolved outside a request. Minted tokens,
+token-backed sessions, OIDC and proxy credentials can publish quads without deliveries.
+Minted tokens and their sessions use the token owner's identity for run routes,
+including worker allowlists and submission replay.
+When authentication is off, the durable principal is `urn:x-sparkles:principal:local`.
+
+The signed event UUID is the receiver's deduplication key. Retries have a 24-hour
+horizon and at most eight attempts per retry cycle with jitter and a bounded
+`Retry-After`. A permanent failure ends in `dead-letter`. Loss of authorization,
+a changed destination or an unreadable webhook secret pauses the entry. Shutdown
+or a policy reload that stops a send before transmission releases the claim
+without spending the retry budget. A timeout before transmission uses the regular
+retry policy. Earlier unresolved entries block the same
+destination and stream. Failure to admit new entries returns `429 jobs-overloaded`
+and leaves the lease and publication available to retry. A delivered or discarded
+event retains its header and digest while releasing its payload. Retained headers
+and unresolved payloads count toward `maxControlBytes`. The outbox uses the C21
+webhook transport and outbound policy.
+
+| Method and path | Effect |
+|---|---|
+| `GET /$/jobs/{ds}/deliveries` | Lists redacted entries in UUID order. The page starts after `after`, the previous page's last UUID. The server clamps `limit` to 1–256 and defaults it to 100. |
+| `POST /$/jobs/{ds}/deliveries/{id}` | Accepts `{"discard": false}` to resume a paused or dead-lettered event under the same UUID. Set `discard` to `true` to release any blocked stream without sending the event. |
+
+Both routes require dataset admin. A restore pauses pending, retrying and leased
+deliveries until an administrator decides whether to resume or discard them. A send
+that reached the receiver before the prior process recorded its result may be repeated.
+The `possibleDuplicate` field flags an event with more than one claim as a precaution
+for receivers that could have acted on a prior attempt.
+
+#### Recurring jobs
+
+A recurring job invokes a registered definition under a configured effective principal.
+The `definition` member of the request contains the registered `definition` name,
+`principal` IRI, `schedule` and optional `payload`, `catchUp` and `overlap`. Use
+`{"kind": "interval", "everyMs": 60000}` for an interval from one second to 31 days
+or `{"kind": "cron", "expression": "0 2 * * *"}` for UTC cron with five fields or a
+leading seconds field. A schedule records its run and cursor in one transaction and
+rechecks the effective principal on each occurrence.
+
+`catchUp` retains the latest missed slots, from 1 to 32. It defaults to 1.
+`overlap` defaults to `skip`, which skips new slots while a run of the schedule
+is still active. When multiple retained slots are due together, the first admitted
+run causes the rest to be skipped. The `allow` policy admits up to 32 concurrent active
+runs of the schedule. The cursor counts skipped slots. For large cron backlogs, `skippedIsLowerBound`
+indicates that the count exceeds the bounded scan.
+
+| Method and path | Effect |
+|---|---|
+| `GET /$/jobs/{ds}/recurring` | Lists definitions and their next slot, skipped count, pause status and last administrator in `updatedBy`. |
+| `PUT /$/jobs/{ds}/recurring/{name}` | Creates or updates the definition. Changes take effect at the next future slot. |
+| `POST /$/jobs/{ds}/recurring/{name}` | Accepts `{"paused": true}` to pause or `{"paused": false}` to resume at its next future slot. |
+| `DELETE /$/jobs/{ds}/recurring/{name}` | Deletes the schedule. Previously admitted runs keep their lifecycle. |
+
+These routes require dataset admin. Restored schedules report paused until resumed.
+A clone starts without schedules.
 
 ### Suggested examples
 

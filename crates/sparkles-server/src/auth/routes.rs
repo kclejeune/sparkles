@@ -130,6 +130,10 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/jobs/{ds}", &["GET", "POST"]),
     ("/$/jobs/{ds}/claim", &["POST"]),
     ("/$/jobs/{ds}/recover", &["POST"]),
+    ("/$/jobs/{ds}/deliveries", &["GET"]),
+    ("/$/jobs/{ds}/deliveries/{id}", &["POST"]),
+    ("/$/jobs/{ds}/recurring", &["GET"]),
+    ("/$/jobs/{ds}/recurring/{name}", &["PUT", "POST", "DELETE"]),
     ("/$/jobs/{ds}/{id}", &["GET"]),
     ("/$/jobs/{ds}/{id}/renew", &["POST"]),
     ("/$/jobs/{ds}/{id}/publish", &["POST"]),
@@ -700,6 +704,10 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/jobs/{ds}/settings"
         // resuming restored work decides which uncertain effects may happen again
         | "/$/jobs/{ds}/recover"
+        | "/$/jobs/{ds}/deliveries"
+        | "/$/jobs/{ds}/deliveries/{id}"
+        | "/$/jobs/{ds}/recurring"
+        | "/$/jobs/{ds}/recurring/{name}"
         // the settings name the protected graphs and review policies
         | "/$/evidence/{ds}/settings"
         | "/$/evidence/{ds}/detach"

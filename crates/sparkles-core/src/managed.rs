@@ -177,7 +177,7 @@ impl OwnerKind {
     pub fn supports_profile(self, profile: u32) -> bool {
         match self {
             OwnerKind::Evidence => profile == 1,
-            OwnerKind::Jobs => profile == crate::jobs::PROFILE,
+            OwnerKind::Jobs => crate::jobs::supports_profile(profile),
             #[cfg(test)]
             OwnerKind::Test => profile == 1,
         }

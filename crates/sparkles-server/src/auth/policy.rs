@@ -1019,6 +1019,22 @@ impl Auth {
         )
     }
 
+    /// A configured token by its public identifier for authorization of durable
+    /// effects performed on its behalf. This does not authenticate a request.
+    pub fn configured_token_principal(&self, id: &str) -> Option<Principal> {
+        let policy = self.policy.load();
+        let token = policy.static_tokens.values().find(|token| token.id == id)?;
+        if token.expires.is_some_and(|expires| expires <= self.now()) {
+            return None;
+        }
+        Some(Principal::new(
+            Kind::Token,
+            id,
+            Scheme::None,
+            Access::of(token.grants.clone()),
+        ))
+    }
+
     /// The anonymous principal of the current policy.
     pub fn anonymous_principal(&self) -> Principal {
         self.anonymous(&self.policy.load())

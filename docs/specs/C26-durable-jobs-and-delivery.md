@@ -1,6 +1,6 @@
 # C26: Durable jobs and delivery
 
-> **Status:** implemented in part (Phase 1 shipped for the `quads` kind)
+> **Status:** implemented in part (Phases 1 and 2 shipped for the `quads` kind)
 >
 > **Phases:** Phase 1 adds durable jobs, fenced worker leases, atomic publication and
 > checkpoints through the library and HTTP. Phase 2 adds the delivery outbox, recurring
@@ -93,7 +93,8 @@ across a network call, a model request or execution of an external worker.
 | `job:Delivery` | A stable event UUID, destination reference, payload digest, evidence visibility footprint, delivery state, attempt count and next eligible time. |
 | `job:Recovery` | The source dataset identity, capture reference, paused state and recorded operator decision for resuming work or delivery. |
 
-Definitions stay in the `jobs.json` settings file. Every other record is a control record
+Registered execution definitions stay in the `jobs.json` settings file. A recurring
+invocation keeps its own schedule and cursor in the control keyspace. Each ledger record is a control record
 under a key that starts with `jobs/` and names its kind and identifier, such as
 `jobs/run/<uuid>` or `jobs/publication/<uuid>`. The value is a record version byte
 followed by the record's canonical JSON. A reader refuses a record whose version or
@@ -324,7 +325,8 @@ put the delivery in `paused` or replace it with a newly authorized redacted even
 a new event UUID. A signature authenticates the transmitted event, not its factual truth.
 
 The network send occurs without the dataset writer. After an accepted response, a
-separate transaction marks it delivered. A crash after the receiver accepts but before
+separate transaction marks it delivered and removes the payload record. Discarding
+an event also removes its payload. The header and digest stay available for inspection. A crash after the receiver accepts but before
 that transaction can cause a duplicate send. Consumers receive the stable event UUID
 as their deduplication key. Ordered delivery requires an explicit stream key and sequence,
 allows only one active delivery per stream and blocks later events on an unresolved
@@ -356,8 +358,13 @@ discard durable state without a recorded transition.
 | `POST /$/jobs/{ds}/{id}/fail` | Record a typed failure under the current lease. |
 | `POST /$/jobs/{ds}/{id}/cancel` | Durably fence the run and request cancellation. |
 | `POST /$/jobs/{ds}/{id}/retry` | Create an explicitly authorized new run from a terminal one. |
-| `GET /$/jobs/{ds}/deliveries` | Inspect deliveries visible to the caller with payloads redacted. |
-| `POST /$/jobs/{ds}/recover` | Validate restored identities and explicitly resume selected paused work. |
+| `GET /$/jobs/{ds}/deliveries` | Let dataset administrators inspect deliveries with payloads redacted. |
+| `POST /$/jobs/{ds}/deliveries/{id}` | Resume or discard a paused or dead-lettered delivery. |
+| `GET /$/jobs/{ds}/recurring` | Inspect recurring jobs and their cursors. |
+| `PUT /$/jobs/{ds}/recurring/{name}` | Create or update a recurring invocation. |
+| `POST /$/jobs/{ds}/recurring/{name}` | Pause or resume a recurring job. |
+| `DELETE /$/jobs/{ds}/recurring/{name}` | Remove a recurring job. |
+| `POST /$/jobs/{ds}/recover` | Validate restored identities and explicitly resume selected paused runs. |
 
 Static route segments are reserved and cannot be interpreted as job UUIDs. Requests
 use bounded JSON with a schema version. The `Authorization` header authenticates the
@@ -368,8 +375,9 @@ invisible runs share the same not-found response.
 `Dataset::jobs()` exposes a library handle following P06. Trusted callers supply
 the same authorization context and typed transition checks the server uses. The
 transactional publication method is owned by this handle and wraps one `WriteTxn`.
-It does not accept an arbitrary callback that can perform network effects under the
-writer. Bindings use the same typed requests and receipts, and parity tests cover them.
+The publication authority check resolves in-process grants and can hold a revocation
+guard through commit. The writer admits only the typed effects in the publication
+request. Bindings use the same typed requests and receipts, and parity tests cover them.
 
 Dataset settings contain registered definitions, concurrency and retention bounds,
 allowed worker kinds and destination references through C19. Definitions have immutable
@@ -393,8 +401,8 @@ first-release cutoff.
 | control frame | inside both logs | 1 | A version byte, the frame's length, its control sequence number, the business commit it follows, a timestamp and its puts and deletes. |
 | `wal` | `gen-*/wal.log` | 3 | Version 2 with control records. A control record carries 32 bytes of a frame, and a commit record whose transaction has any sets a control flag that its checksum covers. |
 | control record value | inside a frame | 1 per record kind | A version byte and the record's canonical JSON, as §2.2 describes. |
-| `dataset` reader | `dataset.json` | 9 | The control keyspace and the job ledger. |
-| `jobs` settings | `jobs.json` | format 1, profile 1 | The definitions. Profile 1 names the record shapes and keys of §2.2. |
+| `dataset` reader | `dataset.json` | 9, 12 | Reader 9 opens the control keyspace and the Phase 1 job ledger. Reader 12 adds outbox and recurring job records. |
+| `jobs` settings | `jobs.json` | format 1, profiles 1 and 2 | Both profiles register execution definitions. Profile 2 adds outbox destinations. |
 | backup feature | backup manifest | `control/1` | A backup that holds `control.bin` or `jobs.json` requires the feature, so a restore that does not know it refuses the backup. |
 
 The write-ahead log keeps one record size. Within a transaction its control records
@@ -685,10 +693,11 @@ dispatched as usual, and the paused ones wait. This holds whether the restore ke
 dataset's UUID or minted a new one, including a retry of an older same-UUID backup. Old
 lease tokens fail the epoch check of the new process. An operator must map principals and
 secret references, confirm source continuity and choose whether previously uncertain
-external effects may be retried before resuming selected paused work through the recovery
-route of §6. That route refuses while the record is `pausing`, and it checks under the
-writer that each run or delivery it resumes is paused and belongs to the restored set. A
-paused run can be cancelled meanwhile.
+external effects may be retried. The recovery route in §6 resumes selected paused runs.
+It refuses while the record is `pausing` and checks under the writer that each resumed
+run is paused and belongs to the restored set. A paused run can be cancelled meanwhile.
+Restored deliveries and schedules stay held until an administrator releases them through
+their respective decision routes.
 
 Membership in the restored set is decided from the record itself. The recovery record
 keeps the checkpoint's sequence number, and every run records the sequence number of the
@@ -938,22 +947,57 @@ which the control state is published after the snapshot.
 
 Several parts of the design wait for later items. The dispatcher scans the committed ledger
 by state within the bound of 4096 runs per state instead of keeping a ready-time index,
-inspection has no cursor, quotas are per dataset, a server shutdown does not fence claims,
-and the authority fence between a publication's preparation and its commit is the next
-request's recheck, all under item 902. A submission is refused when the submitter's own
+inspection has no cursor, quotas are per dataset and a server shutdown does not fence
+run claims. Item 902 covers these limitations. The HTTP publication authority fence orders revocation and policy
+reload against the commit. A submission is refused when the submitter's own
 view cannot write a definition graph, but the submitter's effective grants are not
 recorded and intersected with the worker's at claim and publication, which item 903 adds.
 Terminal records are retained without a bound in time, which item 934 covers, and the
 overhead of the control log and its checkpoints is measured under item 935. Current task
-records and the C21 delivery queue remain process-local. The outbox, recurring definitions
-and the `deliveries` route remain in Phase 2 of item 339, the analysis and batch kinds are
-items 899 and 900, and the bindings, MCP and UI are item 901.
+records and the C21 operator notification queue remain process-local. The analysis and
+batch kinds are items 899 and 900, and the bindings, MCP and UI are item 901.
 
 The shared managed-write boundary of §2.3 and §7 is available from C25 Phase 2. Dataset
 reader 6 marks `managed.json`, a registry of owners whose graphs ordinary writes cannot
 change, and a `ManagedWrite` capability admits an owner's typed transaction. Jobs register
 as a second owner kind with its own settings file in the same registry. No commit kind
 code is allocated by that boundary.
+
+Phase 2 adds application deliveries to the publication frame. Event UUIDs derive from
+dataset, branch, publication operation and event ordinal. Each event's immutable
+payload has a digest and a separate record, so scans for work read the compact delivery
+headers. The operation digest includes the deliveries when present and preserves its
+Phase 1 encoding when absent. The outbox admits up to 16 events per publication and
+4096 active or unresolved ordered entries per dataset. Admission overload leaves the
+run's lease and its publication eligible for retry. A stream orders events by control
+sequence and ordinal, and a dead letter holds that stream until an administrator retries
+or discards it. Control-only frames record the lease, retries and acknowledgement.
+Delivered and discarded events keep their header and digest and release their payload.
+The dispatcher runs bounded batches per dataset outside the scheduler. It sends through
+the C21 signed webhook transport under the current grants of the recorded principals.
+A pre-send interruption releases the claim without consuming the retry budget. An
+authorization refusal under the current policy pauses the event.
+
+A delivery copied from a capture remains fenced by its control sequence and the current
+recovery ID until explicit release. This also applies to a subsequent restore of that
+dataset. The recovery pass persists the paused states in bounded frames before dispatch.
+An interrupted lease consumes an attempt and a retry uses the original event UUID.
+
+The registered execution definitions stay in `jobs.json`. A recurring invocation and its
+cursor share a version 1 control record. A future slot, run and operation index are
+written in one frame, so a replay or restart cannot enqueue the slot again. UTC cron
+and interval schedules support coalescing, bounded catch-up and skip or allow overlap.
+The scheduler checks the effective principal at dispatch, starts edits at future slots
+and holds restored schedules until an administrator resumes them. The record identifies
+the administrator who last changed the schedule.
+
+Profile 2 adds destination references to the existing settings format. Profile 1 remains
+readable with its original definition digests. Reader 12 gates profile 2 settings and
+new records and is declared by captures that contain them. Reader 12 stores the
+configuration history requirement separately in `dataset.json`, so raising the
+reader preserves the proofs an activated or imported dataset requires. A clone with profile 2
+keeps the destination settings and starts with an empty outbox and schedule ledger.
+Item 339 covers Phase 2. Items 899, 900 and 901 track Phase 3.
 
 ### Roadmap follow-ups
 

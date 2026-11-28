@@ -183,10 +183,10 @@ pub const WAL_VERSION: u32 = 2;
 pub const DATASET: FileKind = FileKind {
     id: "dataset",
     files: "dataset.json",
-    marker: "`format` 2, `minimumReader` (the reader capability the database needs) and `writtenBy`",
+    marker: "`format` 2, `minimumReader`, `writtenBy`, and `configurationRequirement` from reader 12",
     class: Class::Primary,
     writes: crate::commit::DATASET_READER,
-    reads: &[5, 6, 7, 8, 9, 10, 11],
+    reads: &[5, 6, 7, 8, 9, 10, 11, crate::jobs::DELIVERY_READER],
 };
 
 /// A generation's index: `gen-*/meta.json` and the permutation and vocabulary files.
@@ -1013,7 +1013,7 @@ pub fn dataset_dir_refusals(dir: &std::path::Path) -> Vec<Error> {
                                         pin.get("configuration").is_some_and(|v| !v.is_null())
                                     })
                                 }))));
-            if configuration_history && let Some(reader) = recorded_reader(dir) {
+            if configuration_history && let Some(reader) = recorded_configuration_reader(dir) {
                 admit_configuration_version(reader, s.name, found)?;
             }
             Ok(found)
@@ -1209,11 +1209,11 @@ pub(crate) fn admit_control_version(recorded_reader: u32, what: &str, version: u
 }
 
 /// The reader that the dataset in `dir` records, when it has a `dataset.json`.
-fn recorded_reader(dir: &std::path::Path) -> Option<u32> {
-    crate::commit::read_dataset_versions(dir)
+fn recorded_configuration_reader(dir: &std::path::Path) -> Option<u32> {
+    crate::commit::dataset_reader_requirements(dir)
         .ok()
         .flatten()
-        .map(|versions| versions.minimum_reader)
+        .map(|readers| readers.configuration)
 }
 
 /// Refuse the generations of the store in `dir` that hold a log or `commit.json`
@@ -1223,11 +1223,12 @@ fn recorded_reader(dir: &std::path::Path) -> Option<u32> {
 /// record and a generation's small `commit.json`, as open reads them.
 pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> {
     use std::io::Read;
-    let reader = recorded_reader(dir);
-    check_origin_version(dir, reader)?;
-    let Some(reader) = reader else {
+    let readers = crate::commit::dataset_reader_requirements(dir)?;
+    check_origin_version(dir, readers.as_ref().map(|readers| readers.configuration))?;
+    let Some(readers) = readers else {
         return Ok(());
     };
+    let reader = readers.configuration;
     if reader >= crate::store::managed_history::READER {
         return Ok(());
     }
@@ -1269,7 +1270,11 @@ pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> 
                 if read == header.len() && header[..8] == crate::store::wal::MAGIC {
                     let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
                     if version == WAL_CONTROL_VERSION {
-                        admit_control_version(reader, &wal.display().to_string(), version)?;
+                        admit_control_version(
+                            readers.minimum,
+                            &wal.display().to_string(),
+                            version,
+                        )?;
                     } else if version > crate::store::wal::PLAIN_VERSION {
                         admit_configuration_version(reader, &wal.display().to_string(), version)?;
                     }

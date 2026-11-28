@@ -16,21 +16,24 @@
 //! definition's graphs only. Request bodies are JSON with an optional `format` member,
 //! which is 1.
 
-use crate::auth::{Endpoint, Level, Principal};
+use crate::auth::{Endpoint, Kind, Level, Principal};
 use crate::http::{AdminBody, ApiResult, blocking, err, err_code, main_dataset};
 use crate::state::AppState;
 use axum::Extension;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value as J, json};
 use sparkles::jobs::{
-    Caller, Failure, ListFilter, Publication, Settings, State as RunState, Submission,
+    Caller, DeliveryReadAccess, Failure, ListFilter, Publication, Settings, State as RunState,
+    Submission,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 type St = State<Arc<AppState>>;
@@ -47,6 +50,15 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/$/jobs/{ds}", get(list).post(submit))
         .route("/$/jobs/{ds}/claim", post(claim))
         .route("/$/jobs/{ds}/recover", post(recover))
+        .route("/$/jobs/{ds}/deliveries", get(deliveries))
+        .route("/$/jobs/{ds}/deliveries/{id}", post(resolve_delivery))
+        .route("/$/jobs/{ds}/recurring", get(recurring))
+        .route(
+            "/$/jobs/{ds}/recurring/{name}",
+            put(put_recurring)
+                .post(pause_recurring)
+                .delete(delete_recurring),
+        )
         .route("/$/jobs/{ds}/{id}", get(get_run))
         .route("/$/jobs/{ds}/{id}/renew", post(renew))
         .route("/$/jobs/{ds}/{id}/publish", post(publish))
@@ -62,6 +74,12 @@ fn caller(st: &AppState, name: &str, p: &Principal) -> Caller {
         admin: p.can(name, Level::Admin),
         write: p.view(name, Endpoint::Update),
     }
+}
+
+fn has_durable_identity(p: &Principal) -> bool {
+    p.info.static_token
+        || (p.info.token_id.is_none()
+            && matches!(p.kind, Kind::Local | Kind::Anonymous | Kind::User))
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(bytes: &[u8], what: &str) -> ApiResult<T> {
@@ -207,7 +225,14 @@ async fn submit(
         message: r.message,
         retry_of: None,
     };
-    let s = blocking(move || Ok(ds.dataset.jobs().submit(&submission, &c)?)).await?;
+    let s = blocking(move || {
+        Ok(ds.dataset.jobs().submit_with_delivery_authority(
+            &submission,
+            &c,
+            has_durable_identity(&p),
+        )?)
+    })
+    .await?;
     let location = format!("/$/jobs/{name}/{}", s.run);
     let status = if s.replayed {
         StatusCode::OK
@@ -342,6 +367,8 @@ struct PublishRequest {
     checkpoint: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    deliveries: Vec<sparkles::jobs::DeliveryInput>,
 }
 
 fn parse_quads(field: &str, lines: &[String]) -> ApiResult<Vec<oxrdf::Quad>> {
@@ -397,12 +424,62 @@ async fn publish(
         delete: parse_quads("delete", &r.delete)?,
         checkpoint: r.checkpoint,
         message: r.message,
+        deliveries: r.deliveries,
     };
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
-    let published =
-        blocking(move || Ok(ds.dataset.jobs().publish(id, &token, &publication, &c)?)).await?;
+    let read = delivery_read_access(&p, &name);
+    let with_deliveries = !publication.deliveries.is_empty();
+    let published = blocking(move || {
+        Ok(ds.dataset.jobs().publish_with_delivery_fence(
+            id,
+            &token,
+            &publication,
+            &c,
+            &read,
+            |submitter| publication_authority(&st, &name, &p, with_deliveries, submitter),
+        )?)
+    })
+    .await?;
     Ok(Json(json!(published)))
+}
+
+/// Order revocation and policy reload against the commit, without holding the
+/// registry while waiting for the dataset writer.
+fn publication_authority(
+    st: &AppState,
+    name: &str,
+    p: &Principal,
+    with_deliveries: bool,
+    submitter: Option<(&oxrdf::NamedNode, &[String])>,
+) -> sparkles::Result<Option<sparkles::access::authority::AuthorityHold>> {
+    #[cfg(feature = "auth")]
+    let hold = st
+        .auth
+        .as_ref()
+        .map(|auth| auth.authority_registry().begin_hold());
+    #[cfg(not(feature = "auth"))]
+    let hold = None;
+    if !st.access_current(p) {
+        return Err(sparkles::managed::ManagedError::error(
+            sparkles::managed::ManagedErrorKind::AuthorityChanged,
+            "authorization changed before the job published",
+        ));
+    }
+    if with_deliveries
+        && (!has_durable_identity(p)
+            || durable_principal(st, crate::evidence::principal_iri(p).as_str()).is_none()
+            || submitter.is_some_and(|(id, graphs)| {
+                durable_principal(st, id.as_str())
+                    .is_none_or(|principal| !delivery_write_access(&principal, name, graphs))
+            }))
+    {
+        return Err(sparkles::Error::NotPermitted(
+            "outbox publication requires a durable publisher and submitter with current grants"
+                .into(),
+        ));
+    }
+    Ok(hold)
 }
 
 #[derive(Deserialize)]
@@ -480,7 +557,15 @@ async fn retry(
     let r: RetryRequest = parse(&bytes, "retry")?;
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
-    let s = blocking(move || Ok(ds.dataset.jobs().retry(id, &r.idempotency_key, &c)?)).await?;
+    let s = blocking(move || {
+        Ok(ds.dataset.jobs().retry_with_delivery_authority(
+            id,
+            &r.idempotency_key,
+            &c,
+            has_durable_identity(&p),
+        )?)
+    })
+    .await?;
     let location = format!("/$/jobs/{name}/{}", s.run);
     Ok((
         StatusCode::ACCEPTED,
@@ -512,6 +597,359 @@ async fn recover(
     let c = caller(&st, &name, &p);
     let status = blocking(move || Ok(ds.dataset.jobs().resume(&r.resume, &c)?)).await?;
     Ok(Json(json!(status)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeliveryQuery {
+    after: Option<Uuid>,
+    #[serde(default = "default_delivery_limit")]
+    limit: usize,
+}
+
+fn default_delivery_limit() -> usize {
+    100
+}
+
+async fn deliveries(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+    Query(query): Query<DeliveryQuery>,
+) -> ApiResult<Json<J>> {
+    let ds = main_dataset(&st, &name)?;
+    let c = caller(&st, &name, &p);
+    let rows =
+        blocking(move || Ok(ds.dataset.jobs().deliveries(query.after, query.limit, &c)?)).await?;
+    Ok(Json(json!(rows)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeliveryDecision {
+    #[serde(default, rename = "format")]
+    _format: Option<u32>,
+    discard: bool,
+}
+
+async fn resolve_delivery(
+    State(st): St,
+    Path((name, id)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+    AdminBody(bytes): AdminBody,
+) -> ApiResult<Json<J>> {
+    writable(&st)?;
+    let id = Uuid::parse_str(&id).map_err(|_| {
+        err_code(
+            StatusCode::BAD_REQUEST,
+            "invalid-request",
+            "invalid delivery UUID",
+        )
+    })?;
+    let decision: DeliveryDecision = parse(&bytes, "delivery decision")?;
+    let ds = main_dataset(&st, &name)?;
+    let c = caller(&st, &name, &p);
+    let row = blocking(move || {
+        Ok(ds
+            .dataset
+            .jobs()
+            .resolve_delivery(id, decision.discard, &c)?)
+    })
+    .await?;
+    Ok(Json(json!(row)))
+}
+
+async fn recurring(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<J>> {
+    let ds = main_dataset(&st, &name)?;
+    let c = caller(&st, &name, &p);
+    let jobs = blocking(move || Ok(ds.dataset.jobs().recurring(&c)?)).await?;
+    Ok(Json(json!(jobs)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecurringRequest {
+    #[serde(default, rename = "format")]
+    _format: Option<u32>,
+    definition: sparkles::jobs::RecurringDefinition,
+}
+
+async fn put_recurring(
+    State(st): St,
+    Path((name, schedule)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+    AdminBody(bytes): AdminBody,
+) -> ApiResult<Json<J>> {
+    writable(&st)?;
+    let request: RecurringRequest = parse(&bytes, "recurring job")?;
+    let ds = main_dataset(&st, &name)?;
+    let c = caller(&st, &name, &p);
+    let job = blocking(move || {
+        Ok(ds
+            .dataset
+            .jobs()
+            .put_recurring(&schedule, &request.definition, &c)?)
+    })
+    .await?;
+    Ok(Json(json!(job)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecurringDecision {
+    #[serde(default, rename = "format")]
+    _format: Option<u32>,
+    paused: bool,
+}
+
+async fn pause_recurring(
+    State(st): St,
+    Path((name, schedule)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+    AdminBody(bytes): AdminBody,
+) -> ApiResult<Json<J>> {
+    writable(&st)?;
+    let decision: RecurringDecision = parse(&bytes, "recurring job decision")?;
+    let ds = main_dataset(&st, &name)?;
+    let c = caller(&st, &name, &p);
+    let job = blocking(move || {
+        Ok(ds
+            .dataset
+            .jobs()
+            .pause_recurring(&schedule, decision.paused, &c)?)
+    })
+    .await?;
+    Ok(Json(json!(job)))
+}
+
+async fn delete_recurring(
+    State(st): St,
+    Path((name, schedule)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<StatusCode> {
+    writable(&st)?;
+    let ds = main_dataset(&st, &name)?;
+    let c = caller(&st, &name, &p);
+    blocking(move || Ok(ds.dataset.jobs().delete_recurring(&schedule, &c)?)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Only identities whose grants can be resolved without a submitted credential
+/// may authorize work when the submitting request is gone.
+fn durable_principal(st: &AppState, id: &str) -> Option<Principal> {
+    #[cfg(feature = "auth")]
+    if let Some(auth) = &st.auth {
+        let name = id.strip_prefix("urn:x-sparkles:principal:")?;
+        let name = percent_encoding::percent_decode_str(name)
+            .decode_utf8()
+            .ok()?;
+        let p = if let Some(user) = name.strip_prefix("user:") {
+            auth.user_principal(user)?
+        } else if let Some(token) = name.strip_prefix("token:") {
+            auth.configured_token_principal(token)?
+        } else if name == "anonymous" {
+            auth.anonymous_principal()
+        } else {
+            return None;
+        };
+        return (crate::evidence::principal_iri(&p).as_str() == id).then_some(p);
+    }
+    let _ = st;
+    (id == "urn:x-sparkles:principal:local").then(Principal::local)
+}
+
+fn delivery_read_access(p: &Principal, name: &str) -> DeliveryReadAccess {
+    if !p.can_at(name, Endpoint::Query, Level::Read) {
+        return DeliveryReadAccess::Denied;
+    }
+    // Unbound snapshot-dependent guards deny the footprint until an authorized fetch.
+    p.view(name, Endpoint::Query)
+        .map_or(DeliveryReadAccess::All, DeliveryReadAccess::Graphs)
+}
+
+fn delivery_write_access(p: &Principal, name: &str, graphs: &[String]) -> bool {
+    p.can_at(name, Endpoint::Update, Level::Write)
+        && p.view(name, Endpoint::Update)
+            .is_none_or(|view| !view.hides_triples() && graphs.iter().all(|g| view.writable_iri(g)))
+}
+
+pub(super) fn delivery_outcome(
+    st: &Arc<AppState>,
+    name: &str,
+    event: &sparkles::jobs::DeliveryEvent,
+    epoch: u64,
+) -> sparkles::jobs::DeliveryOutcome {
+    use sparkles::jobs::DeliveryOutcome;
+    let interrupted = || {
+        epoch & 1 != 0 || epoch != st.access_epoch() || st.phase() == crate::obs::Phase::Draining
+    };
+    if interrupted() {
+        return DeliveryOutcome::Release;
+    }
+    let can_write = |p: &Principal| delivery_write_access(p, name, &event.graphs);
+    let authorized = durable_principal(st, event.sender.as_str())
+        .is_some_and(|p| can_write(&p) && delivery_read_access(&p, name).allows(&event.graphs))
+        && durable_principal(st, event.submitter.as_str()).is_some_and(|p| can_write(&p))
+        && durable_principal(st, &event.destination.recipient)
+            .is_some_and(|p| delivery_read_access(&p, name).allows(&event.graphs));
+    if interrupted() {
+        DeliveryOutcome::Release
+    } else if authorized {
+        crate::notify::durable_webhook(st, name, event, epoch)
+    } else {
+        DeliveryOutcome::Pause
+    }
+}
+
+pub(super) fn dispatch_delivery(
+    st: &Arc<AppState>,
+    name: &str,
+    jobs: &sparkles::jobs::Jobs,
+) -> sparkles::Result<bool> {
+    let dispatcher = Caller::admin(oxrdf::NamedNode::new_unchecked(
+        "urn:x-sparkles:jobs:dispatcher",
+    ));
+    let Some(claim) = jobs.claim_delivery(&dispatcher)? else {
+        return Ok(false);
+    };
+    let Some(event) = jobs.delivery_event(&claim, &dispatcher)? else {
+        return Ok(true);
+    };
+    let outcome = delivery_outcome(st, name, &event, st.access_epoch());
+    jobs.finish_delivery(&claim, &dispatcher, outcome)?;
+    // A fresh tick will recheck grants after a pre-send interruption.
+    Ok(!matches!(outcome, sparkles::jobs::DeliveryOutcome::Release))
+}
+
+fn ticker() -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker
+}
+
+fn ready(st: &AppState) -> bool {
+    st.phase() == crate::obs::Phase::Ready
+}
+
+fn tick_schedules(st: &AppState) {
+    for (name, ds) in st.datasets() {
+        if !ready(st) {
+            break;
+        }
+        let epoch = st.access_epoch();
+        let result = ds.dataset.jobs().schedule_due_with_fence(
+            |id| {
+                let p = durable_principal(st, id.as_str())?;
+                p.can_at(&name, Endpoint::Update, Level::Write)
+                    .then(|| caller(st, &name, &p))
+            },
+            || epoch & 1 == 0 && epoch == st.access_epoch() && ready(st),
+        );
+        if let Err(e) = result {
+            tracing::warn!(dataset = %name, error = %e, "recurring jobs tick failed");
+        }
+    }
+}
+
+const DISPATCH_CONCURRENCY: usize = 8;
+const DISPATCH_BATCH: usize = 16;
+
+fn dispatch_batch(st: &Arc<AppState>, name: &str, jobs: &sparkles::jobs::Jobs) {
+    for _ in 0..DISPATCH_BATCH {
+        if !ready(st) {
+            break;
+        }
+        match dispatch_delivery(st, name, jobs) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                tracing::warn!(dataset = %name, %error, "durable delivery tick failed");
+                break;
+            }
+        }
+    }
+}
+
+pub fn spawn(st: &Arc<AppState>) {
+    if st.read_only {
+        return;
+    }
+    let weak = Arc::downgrade(st);
+    let scheduler = weak.clone();
+    tokio::spawn(async move {
+        let mut ticker = ticker();
+        loop {
+            ticker.tick().await;
+            let Some(st) = scheduler.upgrade() else { break };
+            if st.phase() == crate::obs::Phase::Draining {
+                break;
+            }
+            if ready(&st)
+                && let Err(error) = tokio::task::spawn_blocking(move || tick_schedules(&st)).await
+            {
+                tracing::warn!(%error, "recurring jobs task failed");
+            }
+        }
+    });
+    tokio::spawn(async move {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut ticker = ticker();
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut names = HashMap::new();
+        let mut cursor = String::new();
+        loop {
+            ticker.tick().await;
+            while let Some(result) = tasks.try_join_next_with_id() {
+                let id = match result {
+                    Ok((id, ())) => id,
+                    Err(error) => {
+                        tracing::warn!(%error, "durable delivery task failed");
+                        error.id()
+                    }
+                };
+                names.remove(&id);
+            }
+            let Some(st) = weak.upgrade() else { break };
+            if st.phase() == crate::obs::Phase::Draining {
+                break;
+            }
+            if !ready(&st) || tasks.len() >= DISPATCH_CONCURRENCY {
+                continue;
+            }
+            let datasets = st.datasets();
+            // Resume after the last admitted dataset, so a continuously busy
+            // prefix of the dataset list cannot starve the rest of the catalog.
+            let start = cursor.clone();
+            let rotated = datasets
+                .range::<String, _>((Excluded(&start), Unbounded))
+                .chain(datasets.range::<String, _>(..=&start));
+            for (name, ds) in rotated {
+                if tasks.len() >= DISPATCH_CONCURRENCY {
+                    break;
+                }
+                let jobs = ds.dataset.jobs();
+                if !names.values().any(|active| active == name)
+                    && jobs.has_active_deliveries().unwrap_or(true)
+                {
+                    cursor.clone_from(name);
+                    let (st, name) = (st.clone(), name.clone());
+                    let active_name = name.clone();
+                    let task = tasks.spawn_blocking(move || dispatch_batch(&st, &name, &jobs));
+                    names.insert(task.id(), active_name);
+                }
+            }
+        }
+        // Allow a claimed event to finish or release on a graceful drain.
+        while let Some(result) = tasks.join_next().await {
+            if let Err(error) = result {
+                tracing::warn!(%error, "durable delivery task failed");
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -1756,6 +1756,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/jobs/{ds}/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List redacted outbox deliveries
+         * @description Needs dataset admin. Returns up to 256 entries in UUID order. Event payloads and lease credentials are excluded.
+         */
+        get: operations["listJobDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/jobs/{ds}/deliveries/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve a paused or dead-lettered delivery
+         * @description Needs dataset admin. Set discard to true to release the stream or to false to resume with the same event ID after checking authorization and uncertain prior sends.
+         */
+        post: operations["resolveJobDelivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/jobs/{ds}/recover": {
         parameters: {
             query?: never;
@@ -1771,6 +1811,54 @@ export interface paths {
          */
         post: operations["recoverJobs"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/jobs/{ds}/recurring": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List recurring jobs
+         * @description Needs dataset admin. A schedule restored from a backup reports as paused.
+         */
+        get: operations["listRecurringJobs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/jobs/{ds}/recurring/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Create or update a recurring job
+         * @description Needs dataset admin. Records an interval or UTC cron schedule and its principal for a registered job definition. Editing starts the revised schedule at the next future slot.
+         */
+        put: operations["putRecurringJob"];
+        /**
+         * Pause or resume a recurring job
+         * @description Needs dataset admin. Resuming starts at the next future slot. This route also resumes restored schedules.
+         */
+        post: operations["pauseRecurringJob"];
+        /**
+         * Delete a recurring job
+         * @description Needs dataset admin. Stops future occurrences. Runs already admitted retain their own lifecycle.
+         */
+        delete: operations["deleteRecurringJob"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1871,7 +1959,7 @@ export interface paths {
         put?: never;
         /**
          * Publish a run's result
-         * @description Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads and checkpoint answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed` and `401 lease-missing`.
+         * @description Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint, the outbox entries and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads, checkpoint and deliveries answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed`, `401 lease-missing`, and `503 authority-changed` if the caller's credential or access policy changes before publication or replay.
          */
         post: operations["publishJob"];
         delete?: never;
@@ -9974,6 +10062,36 @@ export interface components {
             token: string;
             version: number;
         };
+        JobDeliveries: components["schemas"]["JobDelivery"][];
+        JobDelivery: {
+            attempts: number;
+            commit: number;
+            createdMs: number;
+            destination: string;
+            eventType: string;
+            /**
+             * Format: uuid
+             * @description The stable event id.
+             */
+            id: string;
+            nextEligibleMs: number;
+            payloadDigest: string;
+            possibleDuplicate: boolean;
+            /**
+             * Format: uuid
+             * @description The publishing run.
+             */
+            run: string;
+            schemaVersion: number;
+            /** @enum {string} */
+            state: "pending" | "leased" | "retry-wait" | "paused" | "delivered" | "dead-letter" | "discarded";
+            stream: string | null;
+        };
+        JobDeliveryDecision: {
+            discard: boolean;
+            /** @constant */
+            format?: 1;
+        };
         /** @description A typed failure of an attempt. */
         JobFailure: {
             expectedVersion?: number;
@@ -10016,6 +10134,13 @@ export interface components {
             checkpoint?: string;
             /** @description N-Quads lines, one quad each, in the definition's graphs. */
             delete?: string[];
+            deliveries?: {
+                destination: string;
+                eventType: string;
+                payload: unknown;
+                schemaVersion: number;
+                stream?: string | null;
+            }[];
             expectedVersion?: number;
             /** @constant */
             format?: 1;
@@ -10250,6 +10375,14 @@ export interface components {
                     workers?: string[];
                 };
             };
+            /** @description Application delivery destinations. Requires profile 2. */
+            destinations?: {
+                [key: string]: {
+                    channel: string;
+                    definitions: string[];
+                    recipient: string;
+                };
+            };
             enabled: boolean;
             /** @constant */
             format: 1;
@@ -10257,8 +10390,8 @@ export interface components {
             maxControlBytes?: number;
             /** @description The most runs waiting in `queued` or `retry-wait` at once. Default 1024. */
             maxQueued?: number;
-            /** @constant */
-            profile: 1;
+            /** @enum {integer} */
+            profile: 1 | 2;
         };
         /** @description The settings and the state of the ledger's control keyspace. */
         JobsSettingsStatus: {
@@ -12977,6 +13110,49 @@ export interface components {
                 versionIri: string;
             }[];
         };
+        RecurringJob: {
+            definition: components["schemas"]["RecurringJobDefinition"];
+            name: string;
+            nextMs: number;
+            paused: boolean;
+            /**
+             * Format: uuid
+             * @description The schedule revision.
+             */
+            revision: string;
+            skipped: number;
+            skippedIsLowerBound: boolean;
+            updatedBy: string | null;
+        };
+        RecurringJobDecision: {
+            /** @constant */
+            format?: 1;
+            paused: boolean;
+        };
+        RecurringJobDefinition: {
+            /** @default 1 */
+            catchUp: number;
+            definition: string;
+            /** @enum {string} */
+            overlap?: "skip" | "allow";
+            payload?: unknown;
+            principal: string;
+            schedule: {
+                everyMs: number;
+                /** @constant */
+                kind: "interval";
+            } | {
+                expression: string;
+                /** @constant */
+                kind: "cron";
+            };
+        };
+        RecurringJobRequest: {
+            definition: components["schemas"]["RecurringJobDefinition"];
+            /** @constant */
+            format?: 1;
+        };
+        RecurringJobs: components["schemas"]["RecurringJob"][];
         /** @description The arguments of `register_source` without `dataset`. */
         RegisterSourceRequest: {
             dryRun?: boolean;
@@ -19870,6 +20046,77 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listJobDeliveries: {
+        parameters: {
+            query?: {
+                /** @description The last event UUID from the previous page. */
+                after?: string;
+                /** @description The page size. Defaults to 100. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Delivery state and metadata. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobDeliveries"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    resolveJobDelivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["JobDeliveryDecision"];
+            };
+        };
+        responses: {
+            /** @description The delivery state. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobDelivery"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     recoverJobs: {
         parameters: {
             query?: never;
@@ -19896,6 +20143,136 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listRecurringJobs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recurring jobs and their cursors. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringJobs"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putRecurringJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecurringJobRequest"];
+            };
+        };
+        responses: {
+            /** @description The recurring job. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringJob"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    pauseRecurringJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecurringJobDecision"];
+            };
+        };
+        responses: {
+            /** @description The recurring job. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringJob"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteRecurringJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The recurring job was deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
@@ -20103,6 +20480,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
+            429: components["responses"]["TooManyRequests"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
