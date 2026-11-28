@@ -405,13 +405,43 @@ query that filters by two parameters and returns 100 rows took a minimum of 7.7 
 HTTP, against 6.8 ms for the same query with constants sent to `/{ds}/sparql`. Both
 results bypassed the result cache. The medians were too noisy on that machine to compare.
 
-**Not built.** Stored updates, parameters that bind several values, per-user queries and
-a `--server` mode for `sparkles queries` were not built.
+**Not built.** A `--server` mode for `sparkles queries` was not built. Stored updates,
+list parameters and private queries shipped with item 39 (see below).
 
 **Later additions (2026-10-03).** MCP clients learn that a stored query was saved or
 deleted through `notifications/tools/list_changed`, each stored query offered as a tool
 is also a resource with its definition, and the `run_stored_query` prompt explains its
 parameters ([C11](C11-mcp-server.md#outcome)).
+
+### Item 39: stored updates, list parameters and private queries
+
+**Delivered** as part of Wave D2.
+
+- **Stored updates.** A definition with `kind: "update"` stores one SPARQL Update request.
+  Parameters bind through `initial_bindings`, which the update's WHERE clauses and
+  templates both read. A parameter in `INSERT DATA` or `DELETE DATA` is refused, since
+  data blocks take no variables. A run is a `POST` to `/{ds}/queries/{name}`, charged to
+  the `update` endpoint and rate-limit class, and goes through the full write path with
+  the guard, `dryRun`, branch selection, the commit message and author, and the receipt.
+  Creating an update definition needs `admin`; running it needs the caller's `update`
+  grant. MCP offers stored updates as tools only when the server's update tool is enabled,
+  with the same preview-first flow as `sparql_update`.
+- **List parameters.** `Parameter` gains `list: true` with `minItems` and `maxItems`
+  (default at most 1,000). Each value is checked as a single value. The parameter's
+  variable is joined with a `VALUES` block at the top of the WHERE clause, which the
+  planner treats as any `VALUES` leaf. The HTTP form repeats the parameter
+  (`?city=a&city=b`), JSON takes an array, and the MCP tool's input schema declares an
+  array with bounds.
+- **Private queries.** A definition with `visibility: "private"` and an `owner` (set
+  from the authenticated principal, never from the body) is listed and run only for its
+  owner and for admins, never offered as an MCP tool to anyone else, and never leaks
+  existence or metadata. The per-owner cap is 200. The admin HTTP handlers (`list`,
+  `get`, `versions`, `run`, `put`, `delete`) all enforce visibility filtering.
+- **Format 2.** `queries.json` gains the `kind`, `owner`, `visibility`, `list`,
+  `minItems` and `maxItems` fields. Format 1 files are read as format 2 (the new fields
+  default to `query`, absent and `dataset`), and the first write stamps format 2.
+- **Not built.** A `--server` mode for `sparkles queries` and the UI's private query
+  list ([ROADMAP](../ROADMAP.md) item 1355).
 
 ### Scope changes
 

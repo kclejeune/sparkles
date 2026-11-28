@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Stored updates, multi-value parameters and private stored queries (item 39)
+
+Stored queries gain three features that extend the C16 catalog. A definition with
+`kind: "update"` stores one SPARQL Update request whose parameters bind through initial
+bindings. A run goes through the full write path with the guard, dry-run preview, branch
+selection, the commit message and author, and the receipt. MCP offers stored updates as
+tools with the same preview-first flow as `sparql_update`. A parameter with `list: true`
+accepts repeated query-string values or JSON arrays, with `minItems` and `maxItems`
+bounds, and joins its values as a `VALUES` block at the top of the WHERE clause. A
+definition with `visibility: "private"` is visible only to its owner and to admins and
+never leaks existence or metadata to other callers. The `queries.json` format bumps to 2.
+
 ### Online, transactional and historical full-text search
 
 Live datasets can enable or reconfigure full-text indexing while writes continue.

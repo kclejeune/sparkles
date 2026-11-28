@@ -3909,10 +3909,10 @@ growing the write-ahead log.
 
 The design and its rationale are in [C16 Stored queries](specs/C16-stored-queries.md).
 
-A dataset can keep named SPARQL queries with typed parameters. Clients run them by name,
-and the MCP server offers each one as a tool. The definitions are kept in the database
-directory as `queries.json`, which backups and clones include. An in-memory dataset keeps
-them in memory.
+A dataset can keep named SPARQL queries and updates with typed parameters. Clients run
+them by name, and the MCP server offers each one as a tool. The definitions are kept in
+the database directory as `queries.json` (format 2), which backups and clones include. An
+in-memory dataset keeps them in memory.
 
 ```json
 {
@@ -3925,15 +3925,20 @@ them in memory.
 
 | Field | Meaning |
 |---|---|
-| `query` | One `SELECT`, `ASK`, `CONSTRUCT` or `DESCRIBE` query. It declares its own prefixes. Updates are refused. |
+| `query` | One SPARQL query (`SELECT`, `ASK`, `CONSTRUCT` or `DESCRIBE`) or, with `kind: "update"`, one SPARQL Update request. |
+| `kind` | `"query"` (default) or `"update"`. |
 | `description` | Shown in listings, in the UI and as the MCP tool's description. |
 | `parameters` | The parameters by variable name, without `?`. |
-| `results` | The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. |
-| `mcp` | `false` keeps the query out of the MCP tools. The default is `true`. |
+| `results` | The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. |
+| `mcp` | `false` keeps the definition out of the MCP tools. The default is `true`. |
 | `questions` | Up to 20 example questions the query answers, each at most 500 characters. The MCP tool `similar_queries` ranks stored queries by them. |
+| `visibility` | `"dataset"` (default, visible to all readers) or `"private"` (visible only to the owner and to admins). |
 
 A parameter has a `type`, and optionally a `description`, a `default`, `required`
-(which defaults to `true` without a default), and `enum`, the values a run may give.
+(which defaults to `true` without a default), and `enum`, the values a run may give. A
+parameter with `list: true` accepts several values: the HTTP form repeats the name
+(`?city=a&city=b`), JSON takes an array, and the MCP tool's input schema declares an
+array. `minItems` and `maxItems` (default 1,000, ceiling 10,000) bound the count.
 
 | `type` | Value | Bound as |
 |---|---|---|
@@ -3969,9 +3974,9 @@ kept. A `--read-only` server refuses changes with `403`. If `queries.json` canno
 read when the dataset opens, the server logs the error, lists no queries and refuses
 changes with `409` until the file is fixed or removed.
 
-**Running.** `GET /{ds}/queries/{name}?minAge=40` runs the query with `?minAge` bound to
-`40`. Values come from the query string, from a form body, or from a JSON object body
-(`Content-Type: application/json`), where numbers and booleans may be JSON values.
+**Running a query.** `GET /{ds}/queries/{name}?minAge=40` runs the query with `?minAge`
+bound to `40`. Values come from the query string, from a form body, or from a JSON object
+body (`Content-Type: application/json`), where numbers and booleans may be JSON values.
 `$minAge=40` is the same as `minAge=40`. The run has the request parameters of
 `/{ds}/sparql`: `format`, `timeout`, `reasoning`, `nocache`, `at`, `send` and the budget
 overrides, plus `version` to run an older version. These names, and `query`, `update`,
@@ -3980,9 +3985,20 @@ and cannot name a parameter. The query runs as one sent to `/{ds}/sparql` would,
 same content negotiation, budgets, timeouts, rate-limit class, metrics, commit and
 history headers, and the caller's graph view. When the request names no format and its
 `Accept` is missing or `*/*`, the definition's `results` decides. The response carries
-`Sparkles-Query-Version`. A value that does not fit its type, a missing required value,
-an unknown parameter and a parameter given twice are `400`, and the message names the
-parameter. An unknown query is `404`.
+`Sparkles-Query-Version`. A value that does not fit its type, a missing required value
+and an unknown parameter are `400`. An unknown query is `404`.
+
+**Running a stored update.** A stored update can only be run with `POST`. The caller
+needs `update` access on the dataset. The run goes through the write path with the same
+guards, `dryRun` preview, branch selection, commit message, author and receipt as a
+direct `/{ds}/update`. The reserved parameter names include `dryRun`, `message`,
+`ifHead`, `branch`, `validate`, `validationLimit` and `receipt` in addition to those of
+queries. A `GET` of a stored update answers `405`.
+
+**Private definitions.** A definition with `visibility: "private"` is visible only to its
+owner and to admins. The admin API filters listings, returns `404` for definitions the
+caller cannot see and enforces ownership on `PUT` and `DELETE`. The owner is set by the
+server from the authenticated principal and cannot be set from the body.
 
 `sparkles queries --loc DB list|get|versions|put|delete|run` manages and runs the
 stored queries of a database directory (see [Usage](USAGE.md#stored-queries)). The Rust
