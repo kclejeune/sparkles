@@ -735,7 +735,8 @@ default run answered. A refused run counts as one that did not try Tier D, so
 a memory refusal of its Horn build is the Horn rules' own and does not set
 `Stats::dl_over_budget`, and it sets neither `Stats::dl_rooted_over` nor
 `Stats::dl_rooted_declined`. A run asked to count that passes its bound starts again without
-counting and leaves those axioms out, as before counting was built, which the classification reports. Items 1326 and 768 follow the remaining irreflexive properties and data axioms
+counting and leaves those axioms out, as before counting was built, which item 1327
+follows. Items 1326 and 768 follow the remaining irreflexive properties and data axioms
 that the rooted rules leave out.
 
 At b47b582b, `mixed-031`, `sroiq-017`, `sroiq-030` and `sroiq-032` left out 1, 1, 1 and 4
@@ -1299,13 +1300,16 @@ also derives each discarded union and asserts that it produces no stored or
 sent conclusion.
 
 With the switch on, the 24 part022 p01 runs with either selection setting, each
-of marker modes 0, 129 and 1, both classifier entry points and one or four
-eager threads take 276,317 to 515,974 conclusions. Each of the 24 C4 runs also
-finishes within the bound. Both files give the exact HermiT 1.4.5 taxonomy
-in every cell. The [classification results](../../benchmarks/el-classification/RESULTS.md#rooted-work-on-part022-p01-and-c4)
-give the configuration and work ranges. With shared facts and merging enabled, the
-weighted queue exceeds the bound on some shoi-022 runs that the ordinary queue
-completes. Item 1540 follows these configurations.
+of marker modes 0, 129 and 1, both classifier entry points, one cautious thread
+and four eager threads take 276,317 to 515,974 conclusions. Each of the 24 C4
+runs also finishes within the bound. Both files give the exact HermiT 1.4.5
+taxonomy in every cell. The [classification results](../../benchmarks/el-classification/RESULTS.md#rooted-work-on-part022-p01-and-c4)
+give the configuration and work ranges. The weighted queue exceeds the bound on
+some `dl603/shoi-022.ofn` runs with shared facts and merging enabled and on
+`dl_repair_bounds/shoi-022-merged.ofn` under the ordinary profile with sharing,
+merging and splitting disabled, where the ordinary queue completes. Item 1540
+follows these configurations, and item 1541 follows default-mode recovery for
+part022 p01.
 
 The repair keeps the resource contract of the rest of Tier D, and the contract is
 cooperative. A run charges each conclusion that it derives to the work bound, and several

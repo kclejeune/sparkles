@@ -3391,6 +3391,59 @@ mod tests {
     }
 
     #[test]
+    fn universal_bound_keeps_equal_size_and_counts_distinct_and_anonymous_inequalities() {
+        use ClassExpression as C;
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+             Ontology(
+               SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty ObjectComplementOf(:A))
+                   ObjectOneOf(:a :b))
+             )",
+        )
+        .unwrap();
+        let base: Vec<_> = doc.axioms.iter().map(|axiom| &axiom.kind).collect();
+        let all_are_a =
+            AxiomKind::SubClassOf(C::Class(Class::thing()), C::Class(Class::new("urn:test:A")));
+
+        // Nominal size 2 equals 2 distinct individuals: strict `<` must keep the axiom and hub.
+        let two = AxiomKind::DifferentIndividuals(
+            ["c", "d"]
+                .map(|i| Individual::named(format!("urn:test:{i}")))
+                .into(),
+        );
+        let mut eq_size = base.clone();
+        eq_size.push(&two);
+        let kept = plan(&eq_size, None, None).unwrap();
+        assert!(kept.hub.is_some());
+        assert!(!kept.axioms.contains(&all_are_a));
+
+        // Repeated member in DifferentIndividuals(:c :c :d) yields only 2 distinct members.
+        let repeated = AxiomKind::DifferentIndividuals(
+            ["c", "c", "d"]
+                .map(|i| Individual::named(format!("urn:test:{i}")))
+                .into(),
+        );
+        let mut with_repeat = base.clone();
+        with_repeat.push(&repeated);
+        let kept_repeat = plan(&with_repeat, None, None).unwrap();
+        assert!(kept_repeat.hub.is_some());
+        assert!(!kept_repeat.axioms.contains(&all_are_a));
+
+        // Three distinct anonymous individuals force min_domain >= 3 > 2 and rewrite the axiom.
+        let anon_three = AxiomKind::DifferentIndividuals(
+            ["b1", "b2", "b3"]
+                .map(|i| Individual::Anonymous(AnonymousIndividual::new(i)))
+                .into(),
+        );
+        let mut with_anon = base;
+        with_anon.push(&anon_three);
+        let rewritten_anon = plan(&with_anon, None, None).unwrap();
+        assert!(rewritten_anon.hub.is_none());
+        assert!(rewritten_anon.axioms.contains(&all_are_a));
+        assert!(rewritten_anon.all(&with_anon).contains(&&anon_three));
+    }
+
+    #[test]
     fn polled_hash_and_eq_match_structural_eq_and_stop_on_poll_error() {
         let a = ClassExpression::Class(Class::new("urn:t:A"));
         let b = ClassExpression::Class(Class::new("urn:t:B"));

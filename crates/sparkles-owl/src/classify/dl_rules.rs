@@ -1499,6 +1499,10 @@ impl DlRun {
     /// Counts `n` attempted root derivations in `dl_root::derive_covered`.
     #[inline]
     pub(super) fn count_root(&self, n: usize) {
+        #[cfg(test)]
+        if IN_TAUTOLOGY_SHADOW.with(std::cell::Cell::get) {
+            return;
+        }
         if let Some(a) = self.adaptive.as_deref() {
             a.root_work.fetch_add(n, Ordering::Relaxed);
         }
@@ -4201,6 +4205,17 @@ fn tautological_rooted_union(ix: &Index, side: &Side, lits: &Lits) -> bool {
 }
 
 #[cfg(test)]
+thread_local! {
+    static IN_TAUTOLOGY_SHADOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TAUTOLOGY_CUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_tautology_cuts() -> usize {
+    TAUTOLOGY_CUTS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
 fn shadow_tautological_union<D: Deriver>(
     ix: &Index,
     st: &mut State,
@@ -4224,9 +4239,20 @@ fn shadow_tautological_union<D: Deriver>(
             self.0
         }
     }
+    struct ShadowGuard(bool);
+    impl Drop for ShadowGuard {
+        fn drop(&mut self) {
+            IN_TAUTOLOGY_SHADOW.with(|f| f.set(self.0));
+        }
+    }
+    TAUTOLOGY_CUTS.with(|c| c.set(c.get().saturating_add(1)));
     let clauses = dl(st).map(|state| state.store.clauses.len());
+    let root_work = run.root_work();
+    let prev = IN_TAUTOLOGY_SHADOW.with(|f| f.replace(true));
+    let _guard = ShadowGuard(prev);
     deriver.derive(ix, st, side.clone(), &mut Shadow(run));
     assert_eq!(dl(st).map(|state| state.store.clauses.len()), clauses);
+    assert_eq!(run.root_work(), root_work);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4255,8 +4281,20 @@ fn fold<S: Sink, D: Deriver>(
         ix.dl.as_deref().is_some_and(|dx| dx.root.is_some()) && out.dl().weight_clause_heads;
     if prune_tautologies && lists.is_empty() && tautological_rooted_union(ix, &base, &out.dl().lits)
     {
+        if out.stopped() {
+            mark_interrupted(st);
+            return false;
+        }
         #[cfg(test)]
         shadow_tautological_union(ix, st, &base, out.dl(), deriver);
+        st.dl_choices += 1;
+        if st.dl_choices as usize >= PRODUCT_POLL {
+            st.dl_choices = 0;
+            if !out.go_on() {
+                mark_interrupted(st);
+                return false;
+            }
+        }
         return true;
     }
     // Guard is declared before `acc` (and before every step's `seen`/`next`/`drained`) so
@@ -9019,6 +9057,183 @@ mod tests {
         // the unions it built and charged are those it derived, not the 16.7 million of
         // the whole step
         assert!(out.reserved < 16 << 20, "{}", out.reserved);
+    }
+
+    #[test]
+    fn zero_list_tautology_checks_stop_and_polls_choices() {
+        struct RunSink<'a> {
+            run: &'a DlRun,
+            work: usize,
+            is_stopped: bool,
+            allow_go_on: bool,
+        }
+        impl Sink for RunSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+            }
+            fn stopped(&self) -> bool {
+                self.is_stopped
+            }
+            fn go_on(&self) -> bool {
+                self.allow_go_on
+            }
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+        }
+        let mut it = super::super::index::Interner::new();
+        let a = it.class(&crate::model::Class::new("urn:test:A"));
+        let root = it.fresh_class();
+        let ax = super::super::index::Axioms {
+            dl: Some(Box::new(super::super::dl_norm::DlAx {
+                root: Some(root),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let mut run = DlRun::new(false, Default::default());
+        run.weight_clause_heads = true;
+        let dx = dix(&ix);
+        let lit = match run
+            .lits
+            .lit(XLit::Atom(a, super::super::dl_clause::RTerm::C(0)), |r| {
+                dx.inv(&ix, r)
+            }) {
+            Made::Lit(l) => l,
+            _ => panic!("expected an interned literal"),
+        };
+        let base = (vec![lit], vec![lit]);
+
+        // Polling at PRODUCT_POLL - 1 refuses go_on() and interrupts the store with zero work.
+        let mut st = State::default();
+        let _ = ds(&mut st);
+        st.dl_choices = (PRODUCT_POLL - 1) as u16;
+        let mut out = RunSink {
+            run: &run,
+            work: 0,
+            is_stopped: false,
+            allow_go_on: false,
+        };
+        assert!(!fold(
+            &ix,
+            &mut st,
+            &[],
+            base.clone(),
+            "test",
+            true,
+            false,
+            &mut out,
+            &RootDerive
+        ));
+        assert_eq!(st.dl_choices, 0);
+        assert!(st.interrupted);
+        assert!(dl(&st).is_some_and(|s| s.store.interrupted));
+        assert_eq!(out.work, 0);
+
+        // An already-stopped sink interrupts immediately without advancing work.
+        let mut st2 = State::default();
+        let _ = ds(&mut st2);
+        let mut out2 = RunSink {
+            run: &run,
+            work: 0,
+            is_stopped: true,
+            allow_go_on: true,
+        };
+        assert!(!fold(
+            &ix,
+            &mut st2,
+            &[],
+            base,
+            "test",
+            true,
+            false,
+            &mut out2,
+            &RootDerive
+        ));
+        assert!(st2.interrupted);
+        assert!(dl(&st2).is_some_and(|s| s.store.interrupted));
+        assert_eq!(out2.work, 0);
+    }
+
+    #[test]
+    fn tautology_shadow_leaves_adaptive_root_work_unchanged() {
+        struct AdaptiveSink<'a> {
+            run: &'a DlRun,
+            work: usize,
+        }
+        impl Sink for AdaptiveSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+                self.run.count(n);
+            }
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+        }
+        let mut it = super::super::index::Interner::new();
+        let a = it.class(&crate::model::Class::new("urn:test:A"));
+        let root = it.fresh_class();
+        let ax = super::super::index::Axioms {
+            dl: Some(Box::new(super::super::dl_norm::DlAx {
+                root: Some(root),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let mut run = DlRun::new(false, Default::default());
+        run.weight_clause_heads = true;
+        run.enable_adaptive(
+            AdaptivePolicy::PROVISIONAL,
+            true,
+            false,
+            AdaptiveMeta::default(),
+        );
+        let dx = dix(&ix);
+        let lit = match run
+            .lits
+            .lit(XLit::Atom(a, super::super::dl_clause::RTerm::C(0)), |r| {
+                dx.inv(&ix, r)
+            }) {
+            Made::Lit(l) => l,
+            _ => panic!("expected an interned literal"),
+        };
+
+        let _ = take_tautology_cuts();
+        let mut st = State::default();
+        let mut out = AdaptiveSink { run: &run, work: 0 };
+        // Zero-list tautology path.
+        assert!(fold(
+            &ix,
+            &mut st,
+            &[],
+            (vec![lit], vec![lit]),
+            "test",
+            true,
+            false,
+            &mut out,
+            &RootDerive
+        ));
+        // Non-empty premise-list tautology path.
+        assert!(fold(
+            &ix,
+            &mut st,
+            &[vec![(vec![], vec![lit])]],
+            (vec![lit], vec![]),
+            "test",
+            true,
+            false,
+            &mut out,
+            &RootDerive
+        ));
+        assert_eq!(take_tautology_cuts(), 2);
+        assert_eq!(run.root_work(), 0);
+        assert_eq!(out.work, 0);
     }
 
     /// A last step that turns to deriving its unions as it makes them releases the

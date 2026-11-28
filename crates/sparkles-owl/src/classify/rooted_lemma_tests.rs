@@ -186,6 +186,7 @@ fn weighted_rooted_products_finish_the_two_ground_body_cut_reductions() {
         assert_eq!(unweighted.stats.dl_rooted_over, unweighted_over);
         assert_eq!(unweighted.complete, !unweighted_over);
         dl_rules::with_weighted_clause_heads(true, || {
+            let _ = dl_rules::take_tautology_cuts();
             for repair in [false, true] {
                 let limits = Limits {
                     rooted_marker_repair: repair,
@@ -215,6 +216,10 @@ fn weighted_rooted_products_finish_the_two_ground_body_cut_reductions() {
                     }
                 }
             }
+            assert!(
+                dl_rules::take_tautology_cuts() > 0,
+                "weighted rooted run must exercise the tautological union cut"
+            );
         });
     }
 }

@@ -6,22 +6,26 @@ each result.
 
 ## Rooted work on part022 p01 and C4
 
-The release classifier on Boat worker `bx_z8s55a5v` ran both generated
-ontologies with the ground-body cut enabled and a fixed default bound
-of 524,288. Each queue order ran with selection on and off, marker modes
-0, 129 and 1, borrowed and owned classification, one thread and four threads
-with eager expansion. The measurements below count derived conclusions.
-Each complete answer agreed with the named taxonomy from HermiT 1.4.5.
+The release classifier built from commit `248f4bc9` on Boat worker `bx_z8s55a5v`
+ran both generated ontologies with the ground-body cut enabled and a fixed
+default bound of 524,288. Each queue order ran with selection on and off,
+marker modes 0, 129 and 1, borrowed and owned classification, one cautious
+thread and four threads with eager expansion. The measurements below count
+derived conclusions from the retained paired runs `signed-targets-run-1.jsonl`
+and `signed-targets-run-2.jsonl`. Each complete answer agreed with the named
+taxonomy from HermiT 1.4.5.
 
 | Ontology | Ordinary queue | Weighted rooted queue |
 |---|---:|---:|
-| part022 p01 | 515,846 with selection and repair off on one borrowed thread. Other selection-off cells fall back. | 276,317–515,974 across all 24 cells. |
+| part022 p01 | Completes 7 of 24 cells (515,846 with selection and repair off on one borrowed thread, and 461,454–509,883 across the 6 borrowed selection-on cells); all 12 owned cells (including all 6 with selection on) and the remaining 5 borrowed selection-off cells fall back. | 276,317–515,974 across all 24 cells. |
 | C4 | 311,854–384,946 across all 24 cells after the universal-existential rewrite. | 148,862–196,160 across all 24 cells. |
 
-On part022 p01 with selection off, borrowed runs take 360,352, 413,846 and
-493,620 conclusions in marker modes 0, 129 and 1 on one thread. Four eager
+With the weighted rooted queue enabled on part022 p01 and selection off
+(`signed-targets-run-1.jsonl`), borrowed runs take 360,352, 413,846 and 493,620
+conclusions in marker modes 0, 129 and 1 on one cautious thread. Four eager
 threads take 378,317, 432,853 and 515,974. Owned runs take 276,317, 301,189 and
-321,268 on one thread and 289,076, 314,641 and 335,450 on four eager threads.
+321,268 on one cautious thread and 289,076, 314,641 and 335,450 on four eager
+threads.
 
 ## Rooted at-most agreement
 
