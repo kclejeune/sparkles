@@ -9894,7 +9894,7 @@ fn split_round4_split_handoff_keeps_exclusions_live() {
         "Prefix(:=<http://example.org/exsplit#>)\n\
          Ontology(<http://example.org/exsplit>\n\
            ClassAssertion(ObjectOneOf(:b :c) :a)\n\
-           ReflexiveObjectProperty(ObjectInverseOf(:unsupported_{pad512k}))\n\
+           SubClassOf(:A ObjectMaxCardinality(2 :unsupported_{pad512k}))\n\
            ClassAssertion(:P :b)\n\
            ClassAssertion(:P :c)\n\
            SubClassOf(:A ObjectOneOf(:a))\n\
@@ -9958,7 +9958,7 @@ fn split_round4_public_split_abort_leaves_empty_interner() {
 
     let input = axioms(
         "ClassAssertion(ObjectOneOf(:b :c) :a)
-         ReflexiveObjectProperty(ObjectInverseOf(:unsupported))
+         SubClassOf(:A ObjectMaxCardinality(2 :unsupported))
          ClassAssertion(:P :b)
          ClassAssertion(:P :c)
          SubClassOf(:A ObjectOneOf(:a))",
@@ -10018,7 +10018,7 @@ fn split_round4_merge_handoff_keeps_exclusions_live() {
            SubClassOf(:D ObjectUnionOf(:E :F))\n\
            SubClassOf(:X ObjectOneOf(:b))\n\
            ClassAssertion(:X :a)\n\
-           ReflexiveObjectProperty(ObjectInverseOf(:unsupported_{pad512k}))\n\
+           SubClassOf(:D ObjectMaxCardinality(2 :unsupported_{pad512k}))\n\
            ClassAssertion(:P :b)\n\
            SubClassOf(:A ObjectOneOf(:a))\n\
            Declaration(NamedIndividual(:c))\n\
@@ -10138,7 +10138,7 @@ fn split_round6_reduced_merge_does_not_copy_unchanged_exclusions() {
          SubClassOf(:X ObjectOneOf(:b))
          ClassAssertion(:X :a)
          HasKey(:K (:r) ())
-         SubClassOf(:D ObjectHasSelf(ObjectInverseOf(:unsupported_{})))",
+         SubClassOf(:D ObjectMaxCardinality(2 :unsupported_{}))",
         "m".repeat(IRI_BYTES)
     ));
     let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
@@ -10147,7 +10147,7 @@ fn split_round6_reduced_merge_does_not_copy_unchanged_exclusions() {
         .find(|k| {
             matches!(
                 k,
-                AxiomKind::SubClassOf(_, ClassExpression::ObjectHasSelf(_))
+                AxiomKind::SubClassOf(_, ClassExpression::ObjectMaxCardinality(2, _, None))
             )
         })
         .unwrap();
@@ -10421,7 +10421,7 @@ fn split_round5_retained_exclusions_reduce_taxonomy_headroom() {
         "SubClassOf(:D ObjectUnionOf(:E :F))
          SubClassOf(:X ObjectOneOf(:b))
          ClassAssertion(:X :a)
-         SubClassOf(ObjectHasSelf(ObjectInverseOf(:unsupported_{})) :D)
+         SubClassOf(:D ObjectMaxCardinality(2 :unsupported_{}))
          ClassAssertion(:P :b)
          SubClassOf(:A ObjectOneOf(:a))",
         "m".repeat(512 * 1024)

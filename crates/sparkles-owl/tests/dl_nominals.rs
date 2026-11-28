@@ -5773,8 +5773,13 @@ fn split_lifecycle_strict_error_invalidation_incremental_reuse_and_inclusive_bou
         ..Limits::default()
     };
 
-    let unsupported = Axiom::new(AxiomKind::ReflexiveObjectProperty(
-        ObjectPropertyExpression::InverseOf(ObjectProperty::new("http://example.org/d#unused")),
+    let unsupported = Axiom::new(AxiomKind::SubClassOf(
+        ClassExpression::Class(c0.clone()),
+        ClassExpression::ObjectMaxCardinality(
+            2,
+            ObjectProperty::new("http://example.org/d#unused").into(),
+            None,
+        ),
     ));
 
     // 1. Strict `Error::Incomplete` invalidation on BOTH `Classifier::classify` AND
@@ -5786,7 +5791,7 @@ fn split_lifecycle_strict_error_invalidation_incremental_reuse_and_inclusive_bou
         assert!(ok.complete && ok.stats.dl_rooted_splits >= 1);
         assert!(k.describe(&c0).is_some());
 
-        // The excluded inverse reflexivity axiom makes strict classification fail
+        // The excluded maximum-cardinality axiom makes strict classification fail
         // and invalidates the previous split answer.
         k.add([&unsupported]);
         let err = k

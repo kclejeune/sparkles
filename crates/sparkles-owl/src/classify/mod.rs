@@ -28746,7 +28746,7 @@ mod tests {
         //    (b) remaining == 0 -> reaches `SplitExcludedAbort { remaining: 0 }` and sets
         //        `dl_rooted_over` without granting a fresh budget.
         {
-            let ofn = "Prefix(:=<http://example.org/ex#>)\nOntology(<http://example.org/ex>\n  ClassAssertion(ObjectOneOf(:b :c) :a)\n  ReflexiveObjectProperty(ObjectInverseOf(:unsupported))\n  ClassAssertion(:P :b)\n  ClassAssertion(:P :c)\n  SubClassOf(:A ObjectOneOf(:a))\n)";
+            let ofn = "Prefix(:=<http://example.org/ex#>)\nOntology(<http://example.org/ex>\n  ClassAssertion(ObjectOneOf(:b :c) :a)\n  SubClassOf(:A ObjectMaxCardinality(2 :unsupported))\n  ClassAssertion(:P :b)\n  ClassAssertion(:P :c)\n  SubClassOf(:A ObjectOneOf(:a))\n)";
             let doc = crate::ofn_read::parse(ofn).unwrap();
             let mut k_rem = Classifier::of(&doc.axioms);
             let rem_events = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
