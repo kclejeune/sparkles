@@ -3538,7 +3538,8 @@ A run without the root gives a minimum of two or more globally disjoint witness
 classes, which assumes that no holder is its own neighbour. A holder with a loop can
 make that encoding unsatisfiable when the ontology is not, so such a run keeps the
 earlier fallback, and item 1555 follows per-holder witness inequalities for it. The
-fallback also covers non-simple counted roles and the cases of the Nom rule. It retries
+fallback also covers a role that is not simple in a number restriction, a disjointness,
+an irreflexivity or a self restriction, and the cases of the Nom rule. It retries
 without the self or reflexive axioms outside OWL 2 EL, and a diagonal already taken by
 OWL 2 EL sends the run to the Horn rules. Both paths report any excluded axioms. The
 uncounted run uses the same fallback when its new eligibility would leave out a counting

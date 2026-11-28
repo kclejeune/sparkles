@@ -131,6 +131,9 @@ pub struct DlIx {
     /// item 1450: the counted roles S with a filler B other than ⊤ and the atom of
     /// `S(x, x) ∧ B(x)`, which a ground term gets from its two premises
     pub(super) self_quals: Vec<(Role, Ex, Ex)>,
+    /// item 1450: the atoms of [`DlIx::self_of`], sorted, so that a rule tests an atom
+    /// with a binary search
+    pub(super) self_atoms: Vec<Ex>,
 }
 
 impl DlIx {
@@ -283,6 +286,9 @@ impl DlIx {
             .filter(|&&(_, b, _)| b != TOP)
             .copied()
             .collect();
+        d.self_atoms = d.self_of.values().copied().collect();
+        d.self_atoms.sort_unstable();
+        d.self_atoms.dedup();
         d.order = dl.order;
         d.blockers = dl
             .blockers
@@ -483,6 +489,7 @@ impl DlIx {
             + table_bytes(self.lazy_by_guard.capacity(), 32)
             + table_bytes(self.self_of.capacity(), 8)
             + self.self_quals.capacity() * 12
+            + self.self_atoms.capacity() * 4
             + self
                 .lazy_by_guard
                 .values()
@@ -568,6 +575,7 @@ impl DlIx {
             + table_bytes(self.lazy_by_guard.len(), 32)
             + table_bytes(self.self_of.len(), 8)
             + self.self_quals.len() * 12
+            + self.self_atoms.len() * 4
             + self
                 .lazy_by_guard
                 .values()
@@ -2646,7 +2654,7 @@ fn at_most_self<S: Sink>(
     guard: &mut Guard<'_, S>,
 ) -> bool {
     let dx = dix(ix);
-    if dx.self_of.is_empty() {
+    if dx.self_atoms.binary_search(&a).is_err() {
         return true;
     }
     for (holder, n, q, head) in self_rows(dx, a) {
