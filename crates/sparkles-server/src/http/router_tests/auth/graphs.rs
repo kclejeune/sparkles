@@ -823,8 +823,7 @@ async fn stored_queries_run_on_the_view() {
             "foxes",
             def.clone(),
             sparkles::stored::Change::default(),
-            None,
-            true,
+            sparkles::stored::Viewer::TRUSTED,
         )
         .unwrap();
     let get = |u: &'static str, user: &'static str| {

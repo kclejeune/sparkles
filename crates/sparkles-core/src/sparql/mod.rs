@@ -1917,12 +1917,8 @@ fn prepare_query_input_policy(
         .collect();
     let saved_pattern = pattern;
     // list bindings: each becomes a VALUES block joined with the WHERE pattern
-    let list_applied = inject_list_values(pattern.clone(), &opts.list_bindings);
-    let pattern_ref = if opts.list_bindings.is_empty() {
-        pattern
-    } else {
-        &list_applied
-    };
+    let list_applied = inject_list_values(pattern, &opts.list_bindings, ListTarget::Query)?;
+    let pattern_ref = list_applied.as_ref().unwrap_or(pattern);
     let (kind, pattern) = match parsed {
         Query::Select { .. } => (QueryKind::Select, pattern_ref.clone()),
         Query::Ask { .. } => (
@@ -1939,6 +1935,12 @@ fn prepare_query_input_policy(
     planner.view_patterns = inherited.and_then(|view| view.patterns.as_deref());
     let input = if planner.view_patterns.is_some() {
         debug_assert!(matches!(kind, QueryKind::Select | QueryKind::Construct));
+        // a view rebuild plans its saved pattern, which has no list values joined
+        if list_applied.is_some() {
+            return Err(Error::invalid(
+                "list parameters do not apply to a view rebuild",
+            ));
+        }
         saved_pattern
     } else {
         &pattern
@@ -2305,7 +2307,8 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
             planner.bind_initial(name, term);
         }
         // list bindings: each becomes a VALUES block joined with the WHERE pattern
-        let pattern = inject_list_values(pattern.clone(), &opts.list_bindings);
+        let pattern = inject_list_values(pattern, &opts.list_bindings, ListTarget::Query)?
+            .unwrap_or_else(|| pattern.clone());
         // the shape that execution plans: ASK as a slice of one solution
         let kind = match parsed {
             Query::Select { .. } => QueryKind::Select,
@@ -2340,79 +2343,134 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
     })
 }
 
-/// Inject `VALUES` blocks for list parameters: each list becomes a `Values` node
-/// joined inside the innermost group of the pattern, so that FILTER, LIMIT and
-/// aggregates see the bound variables.
-pub fn inject_list_values(pattern: GraphPattern, lists: &[(String, Vec<Term>)]) -> GraphPattern {
+/// Where list parameters of a stored definition are joined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListTarget {
+    /// The pattern of a query of any form, which spargebra wraps in its solution
+    /// modifiers and a projection.
+    Query,
+    /// The WHERE pattern of an update, which has no solution modifiers of its own.
+    Update,
+}
+
+/// Inject `VALUES` blocks for list parameters, or `None` when there are none (so the
+/// ordinary path does not copy the pattern). Each list becomes a `Values` node joined at
+/// the top of the WHERE group, inside its FILTER, so that the group's filters, LIMIT and
+/// aggregates see the bound variable. This is the same as writing `VALUES ?v { ... }`
+/// first in the WHERE group: a nested group or subquery that uses the variable on its
+/// own does not see it. The parser cannot tell a WHERE clause made of one nested group from
+/// that group, or a VALUES clause after the WHERE clause from a VALUES block that ends it,
+/// so in those forms the filters of the nested group see the variable too. An empty list is an empty `VALUES` block, which has no
+/// solutions. A value that is not an IRI or a literal is an error.
+pub fn inject_list_values(
+    pattern: &GraphPattern,
+    lists: &[(String, Vec<Term>)],
+    target: ListTarget,
+) -> Result<Option<GraphPattern>> {
     if lists.is_empty() {
-        return pattern;
+        return Ok(None);
     }
-    let mut values_nodes = Vec::new();
+    let mut values_nodes = Vec::with_capacity(lists.len());
     for (name, terms) in lists {
-        if terms.is_empty() {
-            continue;
-        }
         let var = spargebra::term::Variable::new_unchecked(name);
-        let bindings: Vec<Vec<Option<spargebra::term::GroundTerm>>> = terms
-            .iter()
-            .map(|t| {
-                vec![Some(match t {
-                    Term::NamedNode(n) => spargebra::term::GroundTerm::NamedNode(n.clone()),
-                    Term::Literal(l) => spargebra::term::GroundTerm::Literal(l.clone()),
-                    _ => return vec![None],
-                })]
-            })
-            .collect();
+        let mut bindings: Vec<Vec<Option<spargebra::term::GroundTerm>>> =
+            Vec::with_capacity(terms.len());
+        for t in terms {
+            let g = match t {
+                Term::NamedNode(n) => spargebra::term::GroundTerm::NamedNode(n.clone()),
+                Term::Literal(l) => spargebra::term::GroundTerm::Literal(l.clone()),
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "list parameter '{name}': {t} is not an IRI or a literal"
+                    )));
+                }
+            };
+            bindings.push(vec![Some(g)]);
+        }
         values_nodes.push(GraphPattern::Values {
             variables: vec![var],
             bindings,
         });
     }
-    if values_nodes.is_empty() {
-        return pattern;
-    }
-    inject_values_inner(pattern, &values_nodes)
+    let level = match target {
+        ListTarget::Query => Level::Slice,
+        ListTarget::Update => Level::Where,
+    };
+    Ok(Some(inject_values_inner(
+        pattern.clone(),
+        &values_nodes,
+        level,
+    )))
 }
 
-/// Descend through Project, Distinct, Reduced, Slice, OrderBy, Group and Filter to
-/// find the innermost evaluation group, then join the VALUES blocks there. The VALUES
-/// must be inside Filter so that the filter condition can see the bound variables.
-fn inject_values_inner(p: GraphPattern, values: &[GraphPattern]) -> GraphPattern {
+/// How far the descent of [`inject_values_inner`] has come. spargebra nests a query's
+/// solution modifiers in this order, outermost first, above its WHERE pattern, and every
+/// query form has the projection. A node met out of this order belongs to a subquery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    Slice,
+    Distinct,
+    Project,
+    OrderBy,
+    /// Select expressions, a VALUES clause after the WHERE clause, HAVING and the
+    /// binding of aggregates.
+    Expressions,
+    /// The WHERE group, whose own FILTER and BIND sit above the rest of it.
+    Where,
+    /// The left-deep chain of the WHERE group's elements. A FILTER here belongs to a
+    /// nested group.
+    Chain,
+}
+
+/// Descend through the query's own solution modifiers, the FILTER of its WHERE group and
+/// the left operands of the group's chain of joins, OPTIONALs, MINUSes and BINDs, then
+/// join the VALUES blocks with the first element of the group. This is where spargebra
+/// puts a `VALUES` block written first in the group, so the group's filters and every
+/// later element see the bound variables. The descent stops at a subquery, a UNION, a
+/// GRAPH, a SERVICE and a nested group's FILTER, which see the variable only when it is
+/// joined from outside.
+fn inject_values_inner(p: GraphPattern, values: &[GraphPattern], level: Level) -> GraphPattern {
+    let down =
+        |inner: Box<GraphPattern>, next: Level| Box::new(inject_values_inner(*inner, values, next));
     match p {
-        GraphPattern::Project { inner, variables } => GraphPattern::Project {
-            inner: Box::new(inject_values_inner(*inner, values)),
-            variables,
-        },
-        GraphPattern::Distinct { inner } => GraphPattern::Distinct {
-            inner: Box::new(inject_values_inner(*inner, values)),
-        },
-        GraphPattern::Reduced { inner } => GraphPattern::Reduced {
-            inner: Box::new(inject_values_inner(*inner, values)),
-        },
         GraphPattern::Slice {
             inner,
             start,
             length,
-        } => GraphPattern::Slice {
-            inner: Box::new(inject_values_inner(*inner, values)),
+        } if level == Level::Slice => GraphPattern::Slice {
+            inner: down(inner, Level::Distinct),
             start,
             length,
         },
-        GraphPattern::OrderBy { inner, expression } => GraphPattern::OrderBy {
-            inner: Box::new(inject_values_inner(*inner, values)),
-            expression,
+        GraphPattern::Distinct { inner } if level <= Level::Distinct => GraphPattern::Distinct {
+            inner: down(inner, Level::Project),
         },
+        GraphPattern::Reduced { inner } if level <= Level::Distinct => GraphPattern::Reduced {
+            inner: down(inner, Level::Project),
+        },
+        GraphPattern::Project { inner, variables } if level <= Level::Project => {
+            GraphPattern::Project {
+                inner: down(inner, Level::OrderBy),
+                variables,
+            }
+        }
+        GraphPattern::OrderBy { inner, expression } if level <= Level::OrderBy => {
+            GraphPattern::OrderBy {
+                inner: down(inner, Level::Expressions),
+                expression,
+            }
+        }
         GraphPattern::Group {
             inner,
             variables,
             aggregates,
-        } => GraphPattern::Group {
-            inner: Box::new(inject_values_inner(*inner, values)),
+        } if level <= Level::Expressions => GraphPattern::Group {
+            inner: down(inner, Level::Where),
             variables,
             aggregates,
         },
-        GraphPattern::Filter { inner, expr } => GraphPattern::Filter {
-            inner: Box::new(inject_values_inner(*inner, values)),
+        GraphPattern::Filter { inner, expr } if level <= Level::Where => GraphPattern::Filter {
+            inner: down(inner, level.max(Level::Expressions)),
             expr,
         },
         GraphPattern::Extend {
@@ -2420,9 +2478,41 @@ fn inject_values_inner(p: GraphPattern, values: &[GraphPattern]) -> GraphPattern
             variable,
             expression,
         } => GraphPattern::Extend {
-            inner: Box::new(inject_values_inner(*inner, values)),
+            inner: down(inner, level.max(Level::Expressions)),
             variable,
             expression,
+        },
+        // a VALUES clause after the WHERE clause, above HAVING and GROUP BY
+        GraphPattern::Join { left, right }
+            if level <= Level::Expressions && matches!(*right, GraphPattern::Values { .. }) =>
+        {
+            GraphPattern::Join {
+                left: down(left, Level::Expressions),
+                right,
+            }
+        }
+        // the elements of the WHERE group, which spargebra joins left to right, met below
+        // the projection or deeper
+        GraphPattern::Join { left, right } if level > Level::Project => GraphPattern::Join {
+            left: down(left, Level::Chain),
+            right,
+        },
+        GraphPattern::LeftJoin {
+            left,
+            right,
+            expression,
+        } if level > Level::Project => GraphPattern::LeftJoin {
+            left: down(left, Level::Chain),
+            right,
+            expression,
+        },
+        GraphPattern::Minus { left, right } if level > Level::Project => GraphPattern::Minus {
+            left: down(left, Level::Chain),
+            right,
+        },
+        GraphPattern::Lateral { left, right } if level > Level::Project => GraphPattern::Lateral {
+            left: down(left, Level::Chain),
+            right,
         },
         other => {
             let mut result = other;

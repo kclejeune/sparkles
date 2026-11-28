@@ -176,6 +176,9 @@ mod lint;
 #[path = "phase3_tests.rs"]
 mod phase3;
 
+#[path = "stored_update_tests.rs"]
+mod stored_update;
+
 #[path = "memory_tests.rs"]
 mod memory_tools;
 
@@ -940,7 +943,12 @@ async fn stored_queries_are_tools() {
     let put = |name: &str, def: Value| {
         let d: sparkles::stored::Definition = serde_json::from_value(def).unwrap();
         ds.queries
-            .put(name, d, sparkles::stored::Change::default(), None, true)
+            .put(
+                name,
+                d,
+                sparkles::stored::Change::default(),
+                sparkles::stored::Viewer::TRUSTED,
+            )
             .unwrap();
     };
     put(

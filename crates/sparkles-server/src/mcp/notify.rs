@@ -98,11 +98,13 @@ impl McpServer {
             }
             x => {
                 let query = x.strip_prefix(Kind::Query.path())?.strip_prefix('/')?;
-                let version = ds
-                    .dataset
-                    .queries()
-                    .get(query, None)
-                    .map(|s| s.version.version);
+                // the definition the caller may read as this resource, as `read_resource`
+                // finds it: a query it cannot see changes nothing it is told
+                let version = self
+                    .stored_tools(p)
+                    .into_iter()
+                    .find(|t| t.dataset.name == ds.name && t.query == query)
+                    .map(|t| t.stored.version.version);
                 Some(hash(&(instance, version)))
             }
         }

@@ -319,9 +319,24 @@ impl FfiDataset {
                 .ds
                 .queries()
                 .bind(&name, version, &decode(&parameters)?)?;
+        // a bound query carries one value per variable: a list parameter's values, which
+        // the engine joins as a VALUES block, have no place in it
+        if let Some((list, _)) = bindings.lists.first() {
+            return Err(sparkles::Error::invalid(format!(
+                "parameter '{list}' is a list parameter, which this binding does not bind"
+            ))
+            .into());
+        }
+        if stored.definition.kind == sparkles::stored::DefKind::Update {
+            return Err(sparkles::Error::invalid(format!(
+                "'{name}' is a stored update, which this binding does not run"
+            ))
+            .into());
+        }
         Ok(BoundQuery {
             query: stored.definition.query,
             bindings: bindings
+                .initial
                 .into_iter()
                 .map(|(name, term)| (name, term.to_string()))
                 .collect(),

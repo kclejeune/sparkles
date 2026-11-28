@@ -80,9 +80,13 @@ pub const RESERVED: &[&str] = &[
     "max-result-mb",
     "max-rows",
     "max-rows-produced",
+    "spill-mb",
+    "aggregate-errors",
 ];
 
-/// Additional reserved names for stored updates (write-path parameters).
+/// The further request parameters of a stored update's run, over HTTP and MCP, which
+/// no parameter of an update may be named. Query definitions keep [`RESERVED`] only, so
+/// that a definition stored before these existed still checks.
 pub const RESERVED_UPDATE: &[&str] = &[
     "dryRun",
     "message",
@@ -90,8 +94,17 @@ pub const RESERVED_UPDATE: &[&str] = &[
     "branch",
     "validate",
     "validationLimit",
-    "receipt",
+    "timeoutSeconds",
+    "changes",
+    "entailments",
+    "maxMemory",
+    "using-graph-uri",
+    "using-named-graph-uri",
 ];
+
+/// The most list parameters one definition may declare. Each adds one `VALUES` join, so
+/// this bounds the depth the rewrite adds to the parsed pattern.
+pub const MAX_LIST_PARAMS: usize = 16;
 
 /// Result formats a definition may name as its default: solutions formats for SELECT
 /// and ASK, RDF syntaxes for CONSTRUCT and DESCRIBE.
@@ -565,6 +578,8 @@ impl Definition {
                             "parameter '{name}': default of a list must be an array"
                         ))
                     })?;
+                    list_len(p, arr.len())
+                        .map_err(|e| invalid(format!("parameter '{name}': default: {e}")))?;
                     for v in arr {
                         term(name, p, v, &none)
                             .map_err(|e| invalid(format!("parameter '{name}': default: {e}")))?;
@@ -578,6 +593,12 @@ impl Definition {
                 term(name, p, v, &none)
                     .map_err(|e| invalid(format!("parameter '{name}': enum: {e}")))?;
             }
+        }
+        let lists = self.parameters.values().filter(|p| p.list).count();
+        if lists > MAX_LIST_PARAMS {
+            return Err(invalid(format!(
+                "parameters: at most {MAX_LIST_PARAMS} list parameters, not {lists}"
+            )));
         }
         if let Some(r) = &self.results {
             match kind {
@@ -646,14 +667,16 @@ impl Definition {
         }
         let mut initial = Vec::new();
         let mut lists = Vec::new();
+        // every list value of the run, against the ceiling of one list
+        let mut total = 0usize;
         for (name, p) in &self.parameters {
             if p.list {
-                let values = match given.get(name) {
-                    Some(Value::Array(arr)) => arr.clone(),
-                    Some(v) if !v.is_null() => vec![v.clone()],
+                let values: &[Value] = match given.get(name) {
+                    Some(Value::Array(arr)) => arr,
+                    Some(v) if !v.is_null() => std::slice::from_ref(v),
                     _ => match p.default.as_ref() {
-                        Some(Value::Array(arr)) => arr.clone(),
-                        Some(v) => vec![v.clone()],
+                        Some(Value::Array(arr)) => arr,
+                        Some(v) => std::slice::from_ref(v),
                         None if p.is_required() => {
                             return Err(invalid(format!(
                                 "missing parameter '{name}' (list of {})",
@@ -663,23 +686,16 @@ impl Definition {
                         None => continue,
                     },
                 };
-                let max = p.max_items.unwrap_or(DEFAULT_MAX_LIST_ITEMS);
-                if values.len() > max {
+                list_len(p, values.len())
+                    .map_err(|e| invalid(format!("parameter '{name}': {e}")))?;
+                total = total.saturating_add(values.len());
+                if total > MAX_LIST_ITEMS {
                     return Err(invalid(format!(
-                        "parameter '{name}': {n} values exceeds the maximum of {max}",
-                        n = values.len()
-                    )));
-                }
-                if let Some(min) = p.min_items
-                    && values.len() < min
-                {
-                    return Err(invalid(format!(
-                        "parameter '{name}': {n} values is below the minimum of {min}",
-                        n = values.len()
+                        "the list parameters have more than {MAX_LIST_ITEMS} values in all"
                     )));
                 }
                 let mut terms = Vec::with_capacity(values.len());
-                for v in &values {
+                for v in values {
                     let t = term(name, p, v, prefixes)
                         .map_err(|e| invalid(format!("parameter '{name}': {e}")))?;
                     terms.push(t);
@@ -839,6 +855,20 @@ fn term(
     }
 }
 
+/// Whether `n` values fit list parameter `p`'s `minItems` and `maxItems`.
+fn list_len(p: &Parameter, n: usize) -> std::result::Result<(), String> {
+    let max = p.max_items.unwrap_or(DEFAULT_MAX_LIST_ITEMS);
+    if n > max {
+        return Err(format!("{n} values exceeds the maximum of {max}"));
+    }
+    if let Some(min) = p.min_items
+        && n < min
+    {
+        return Err(format!("{n} values is below the minimum of {min}"));
+    }
+    Ok(())
+}
+
 /// The result of [`Definition::bind`]: single-value and list bindings.
 #[derive(Clone, Debug, Default)]
 pub struct Bindings {
@@ -895,7 +925,98 @@ struct Entry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct FileDoc {
     format: u32,
+    /// the dataset-visible queries, by name
     queries: BTreeMap<String, Entry>,
+    /// the private queries, by owner and then by name (format 2): names are scoped by
+    /// owner, so one owner's name never reveals another's
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    private: BTreeMap<String, BTreeMap<String, Entry>>,
+}
+
+impl FileDoc {
+    /// Remove and return the entry `name` of `slot`.
+    fn take(&mut self, name: &str, slot: &Slot) -> Option<Entry> {
+        match slot {
+            Slot::Dataset => self.queries.remove(name),
+            Slot::Private(o) => {
+                let m = self.private.get_mut(o)?;
+                let e = m.remove(name);
+                if m.is_empty() {
+                    self.private.remove(o);
+                }
+                e
+            }
+        }
+    }
+
+    /// Move every entry of `queries` whose current version is private under its owner,
+    /// so a file that keeps one there never shows it to other callers.
+    fn place_private(&mut self) {
+        let misplaced: Vec<(String, String)> = self
+            .queries
+            .iter()
+            .filter_map(|(n, e)| {
+                let d = &e.versions.last()?.definition;
+                (d.visibility == Visibility::Private)
+                    .then(|| Some((n.clone(), d.owner.clone()?)))
+                    .flatten()
+            })
+            .collect();
+        for (name, owner) in misplaced {
+            let mine = self.private.entry(owner).or_default();
+            if mine.contains_key(&name) {
+                continue;
+            }
+            if let Some(e) = self.queries.remove(&name) {
+                mine.insert(name, e);
+            }
+        }
+    }
+}
+
+/// Where an entry lives: among the dataset-visible queries or an owner's private ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Slot {
+    Dataset,
+    Private(String),
+}
+
+/// Who asks the catalog: its identity (`None` for the anonymous and the local caller,
+/// which cannot own private queries), whether it administers the dataset, and the owner
+/// whose private queries it names (only its own, unless it is an admin).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Viewer<'a> {
+    pub name: Option<&'a str>,
+    pub admin: bool,
+    pub owner: Option<&'a str>,
+}
+
+impl<'a> Viewer<'a> {
+    /// The trusted caller of the library API, the CLI and the bindings: an admin
+    /// without an identity, which resolves dataset-visible names.
+    pub const TRUSTED: Viewer<'static> = Viewer {
+        name: None,
+        admin: true,
+        owner: None,
+    };
+
+    /// A caller that is not an admin.
+    pub fn user(name: &'a str) -> Viewer<'a> {
+        Viewer {
+            name: Some(name),
+            admin: false,
+            owner: None,
+        }
+    }
+
+    /// The same caller, naming the private queries of `owner`.
+    pub fn with_owner(self, owner: Option<&'a str>) -> Viewer<'a> {
+        Viewer { owner, ..self }
+    }
+
+    fn may_name_owner(&self, owner: &str) -> bool {
+        self.admin || self.name == Some(owner)
+    }
 }
 
 /// Who saves a version, and the version a client expects to replace.
@@ -946,7 +1067,10 @@ impl Catalog {
                         serde_json::from_slice(&b).map_err(|e| invalid(format!("{FILE}: {e}")))?;
                     // a newer format is Unsupported, a malformed file is not
                     crate::formats::check_settings(FILE, &v)?;
-                    serde_json::from_value(v).map_err(|e| invalid(format!("{FILE}: {e}")))?
+                    let mut doc: FileDoc =
+                        serde_json::from_value(v).map_err(|e| invalid(format!("{FILE}: {e}")))?;
+                    doc.place_private();
+                    doc
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileDoc {
                     format: FORMAT,
@@ -993,31 +1117,32 @@ impl Catalog {
         }
     }
 
-    /// The current version of every query, by name.
+    /// Every query at its latest version: the dataset-visible ones by name, then each
+    /// owner's private ones. This is the trusted listing; [`Catalog::list_visible`]
+    /// filters for a caller.
     pub fn list(&self) -> Vec<(String, Stored)> {
-        self.doc
-            .read()
+        let doc = self.doc.read();
+        let shared = doc
             .queries
             .iter()
-            .filter_map(|(n, e)| Some((n.clone(), e.versions.last()?.clone())))
-            .collect()
+            .filter_map(|(n, e)| Some((n.clone(), e.versions.last()?.clone())));
+        let private = doc
+            .private
+            .values()
+            .flat_map(|m| m.iter())
+            .filter_map(|(n, e)| Some((n.clone(), e.versions.last()?.clone())));
+        shared.chain(private).collect()
     }
 
-    /// The current version of a query, or the given version while it is kept.
+    /// The dataset-visible query `name` at `version`, or its latest version (the trusted
+    /// lookup; [`Catalog::get_visible`] resolves private queries for a caller).
     pub fn get(&self, name: &str, version: Option<u64>) -> Option<Stored> {
-        let doc = self.doc.read();
-        let e = doc.queries.get(name)?;
-        match version {
-            None => e.versions.last().cloned(),
-            Some(v) => e.versions.iter().find(|s| s.version.version == v).cloned(),
-        }
+        self.get_visible(name, version, Viewer::TRUSTED)
     }
 
-    /// The kept versions of a query, newest first.
+    /// The kept versions of the dataset-visible query `name`, newest first.
     pub fn versions(&self, name: &str) -> Option<Vec<Version>> {
-        let doc = self.doc.read();
-        let e = doc.queries.get(name)?;
-        Some(e.versions.iter().rev().map(|s| s.version.clone()).collect())
+        self.versions_visible(name, Viewer::TRUSTED)
     }
 
     fn save(&self, doc: &FileDoc) -> Result<()> {
@@ -1025,7 +1150,7 @@ impl Catalog {
             return Ok(());
         };
         let path = root.join(FILE);
-        if doc.queries.is_empty() {
+        if doc.queries.is_empty() && doc.private.values().all(BTreeMap::is_empty) {
             return match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
                 _ => Ok(()),
@@ -1036,77 +1161,146 @@ impl Catalog {
         Ok(())
     }
 
-    /// Whether the caller may see this definition: dataset-visible ones are always
-    /// visible, private ones are visible to their owner and to `is_admin`.
-    fn visible(stored: &Stored, viewer: Option<&str>, is_admin: bool) -> bool {
+    /// Whether `v` may see this version: a dataset-visible version is seen by every
+    /// caller, a private one by its owner and by admins.
+    fn version_visible(stored: &Stored, v: Viewer<'_>) -> bool {
         match stored.definition.visibility {
             Visibility::Dataset => true,
             Visibility::Private => {
-                is_admin
-                    || stored
-                        .definition
-                        .owner
-                        .as_deref()
-                        .is_some_and(|o| Some(o) == viewer)
+                v.admin || (v.name.is_some() && stored.definition.owner.as_deref() == v.name)
             }
         }
     }
 
-    /// The current version of every query visible to `viewer`.
-    pub fn list_visible(&self, viewer: Option<&str>, is_admin: bool) -> Vec<(String, Stored)> {
-        self.doc
-            .read()
+    /// The entry `name` resolves to for `v`: the private entry of the owner `v` names
+    /// (its own, or any for an admin), else `v`'s own private entry, else the
+    /// dataset-visible entry. Another owner's private entry never resolves for a
+    /// non-admin, so a hidden name answers as an unused one.
+    fn resolve(doc: &FileDoc, name: &str, v: Viewer<'_>) -> Option<Slot> {
+        if let Some(o) = v.owner {
+            if !v.may_name_owner(o) {
+                return None;
+            }
+            return doc
+                .private
+                .get(o)
+                .is_some_and(|m| m.contains_key(name))
+                .then(|| Slot::Private(o.to_string()));
+        }
+        if let Some(n) = v.name
+            && doc.private.get(n).is_some_and(|m| m.contains_key(name))
+        {
+            return Some(Slot::Private(n.to_string()));
+        }
+        doc.queries.contains_key(name).then_some(Slot::Dataset)
+    }
+
+    fn entry<'d>(doc: &'d FileDoc, name: &str, slot: &Slot) -> Option<&'d Entry> {
+        match slot {
+            Slot::Dataset => doc.queries.get(name),
+            Slot::Private(o) => doc.private.get(o)?.get(name),
+        }
+    }
+
+    /// The current version of every query `v` may see: the dataset-visible ones, `v`'s
+    /// own private ones, and for an admin every owner's private ones.
+    pub fn list_visible(&self, v: Viewer<'_>) -> Vec<(String, Stored)> {
+        let doc = self.doc.read();
+        let mut out: Vec<(String, Stored)> = doc
             .queries
             .iter()
-            .filter_map(|(n, e)| {
-                let s = e.versions.last()?;
-                Self::visible(s, viewer, is_admin).then(|| (n.clone(), s.clone()))
-            })
-            .collect()
+            .filter_map(|(n, e)| Some((n.clone(), e.versions.last()?.clone())))
+            .collect();
+        for (owner, m) in &doc.private {
+            if !(v.admin || v.name == Some(owner.as_str())) {
+                continue;
+            }
+            out.extend(
+                m.iter()
+                    .filter_map(|(n, e)| Some((n.clone(), e.versions.last()?.clone()))),
+            );
+        }
+        out
     }
 
-    /// The current version of a query if visible, or the given version while kept.
-    pub fn get_visible(
-        &self,
-        name: &str,
-        version: Option<u64>,
-        viewer: Option<&str>,
-        is_admin: bool,
-    ) -> Option<Stored> {
+    /// The current version of every query in `name`'s own view: the dataset-visible
+    /// ones and its own private ones, one entry per name. MCP offers this view, whatever
+    /// the caller's role, so that another owner's private query is never a tool.
+    pub fn list_own(&self, name: Option<&str>) -> Vec<(String, Stored)> {
         let doc = self.doc.read();
-        let e = doc.queries.get(name)?;
+        let mut out: BTreeMap<String, Stored> = doc
+            .queries
+            .iter()
+            .filter_map(|(n, e)| Some((n.clone(), e.versions.last()?.clone())))
+            .collect();
+        if let Some(m) = name.and_then(|n| doc.private.get(n)) {
+            for (n, e) in m {
+                if let Some(s) = e.versions.last() {
+                    out.insert(n.clone(), s.clone());
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Query `name` as `v` resolves it, at `version` or its latest version, when `v` may
+    /// see that version. The lookup holds one read lock.
+    pub fn get_visible(&self, name: &str, version: Option<u64>, v: Viewer<'_>) -> Option<Stored> {
+        let doc = self.doc.read();
+        let slot = Self::resolve(&doc, name, v)?;
+        let e = Self::entry(&doc, name, &slot)?;
         let s = match version {
             None => e.versions.last()?,
-            Some(v) => e.versions.iter().find(|s| s.version.version == v)?,
+            Some(n) => e.versions.iter().find(|s| s.version.version == n)?,
         };
-        Self::visible(s, viewer, is_admin).then(|| s.clone())
+        Self::version_visible(s, v).then(|| s.clone())
     }
 
-    /// Count of queries owned by `owner`.
+    /// The kept versions of query `name` as `v` resolves it that `v` may see, newest
+    /// first.
+    pub fn versions_visible(&self, name: &str, v: Viewer<'_>) -> Option<Vec<Version>> {
+        let doc = self.doc.read();
+        let slot = Self::resolve(&doc, name, v)?;
+        let e = Self::entry(&doc, name, &slot)?;
+        if !e
+            .versions
+            .last()
+            .is_some_and(|s| Self::version_visible(s, v))
+        {
+            return None;
+        }
+        Some(
+            e.versions
+                .iter()
+                .rev()
+                .filter(|s| Self::version_visible(s, v))
+                .map(|s| s.version.clone())
+                .collect(),
+        )
+    }
+
+    /// The number of private queries `owner` has.
     pub fn count_owned(&self, owner: &str) -> usize {
-        self.doc
-            .read()
-            .queries
-            .values()
-            .filter(|e| {
-                e.versions
-                    .last()
-                    .and_then(|s| s.definition.owner.as_deref())
-                    == Some(owner)
-            })
-            .count()
+        self.doc.read().private.get(owner).map_or(0, BTreeMap::len)
     }
 
-    /// Store a checked definition as the query's next version. An unchanged definition
-    /// adds no version. `viewer` and `is_admin` control visibility: a non-admin can only
-    /// overwrite their own private query or create a new one.
+    /// Store a checked definition as the query's next version, as `v`. An unchanged
+    /// definition adds no version.
+    ///
+    /// Only an admin creates or changes a dataset-visible definition or an update. Any
+    /// caller with an identity keeps private queries under its own name: the catalog
+    /// sets `owner`, and an admin's edit of a private query keeps its owner. A private
+    /// name that a dataset-visible query has is refused, and so is a dataset-visible name
+    /// that another owner's private query has. A put with `visibility: "dataset"` on a
+    /// private query publishes it with its history, and one with `"private"` on a
+    /// dataset-visible query (by an admin) moves it under the admin's name. Every move
+    /// into an owner's set counts against [`MAX_PER_OWNER`].
     pub fn put(
         &self,
         name: &str,
-        def: Definition,
+        mut def: Definition,
         change: Change,
-        viewer: Option<&str>,
-        is_admin: bool,
+        v: Viewer<'_>,
     ) -> Result<Saved> {
         if !valid_name(name) {
             return Err(invalid(format!(
@@ -1114,9 +1308,7 @@ impl Catalog {
             )));
         }
         self.writable()?;
-        def.check()?;
-        // non-admin can only create/modify private queries they own
-        if !is_admin {
+        if !v.admin {
             if def.visibility == Visibility::Dataset {
                 return Err(Error::NotPermitted(
                     "admin access is required to create or modify dataset-visible definitions"
@@ -1129,54 +1321,82 @@ impl Catalog {
                 ));
             }
         }
+        if let Some(o) = v.owner
+            && !v.may_name_owner(o)
+        {
+            return Err(Error::NotPermitted(
+                "admin access is required to name another owner".into(),
+            ));
+        }
         let mut doc = self.doc.write();
-        let current = doc
-            .queries
-            .get(name)
-            .and_then(|e| e.versions.last())
-            .cloned();
-        // visibility: a non-admin must not overwrite someone else's private query,
-        // and must not discover a name they cannot see
-        if let Some(c) = &current {
-            if !Self::visible(c, viewer, is_admin) {
-                // the query exists but the caller cannot see it: treat as nonexistent
-                // for a create-only request, or as not-found otherwise, to avoid leaking
-                if change.if_version == Some(0) {
-                    return Err(Error::PreconditionFailed(format!(
-                        "query '{name}' already exists"
+        let from = Self::resolve(&doc, name, v);
+        // whether an owner other than `except` has a private query `name`
+        fn other_private(doc: &FileDoc, name: &str, except: Option<&str>) -> bool {
+            doc.private
+                .iter()
+                .any(|(o, m)| Some(o.as_str()) != except && m.contains_key(name))
+        }
+        let target = match (&from, def.visibility) {
+            (Some(Slot::Private(o)), Visibility::Private) => Slot::Private(o.clone()),
+            (Some(Slot::Private(o)), Visibility::Dataset) => {
+                if doc.queries.contains_key(name) || other_private(&doc, name, Some(o.as_str())) {
+                    return Err(Error::Conflict(format!(
+                        "another stored query is named '{name}'; rename one before publishing"
                     )));
                 }
-                return Err(Error::NotFound(format!("no stored query '{name}'")));
+                Slot::Dataset
             }
-            if !is_admin {
-                let theirs = c.definition.owner.as_deref();
-                if theirs != viewer || c.definition.visibility != Visibility::Private {
-                    return Err(Error::NotPermitted(
-                        "admin access is required to modify this definition".into(),
-                    ));
+            (Some(Slot::Dataset), Visibility::Dataset) => Slot::Dataset,
+            (Some(Slot::Dataset), Visibility::Private) => {
+                if !v.admin {
+                    return Err(Error::Conflict(format!(
+                        "a dataset query is named '{name}'; choose another name"
+                    )));
                 }
+                Slot::Private(v.name.map(str::to_string).ok_or_else(|| {
+                    invalid("a private definition requires an authenticated principal")
+                })?)
             }
-        }
-        if current.is_none()
-            && def.visibility == Visibility::Private
-            && let Some(owner) = &def.owner
+            (None, Visibility::Dataset) => {
+                if other_private(&doc, name, None) {
+                    return Err(Error::Conflict(format!(
+                        "a private query is named '{name}'; rename it or publish it with its owner"
+                    )));
+                }
+                Slot::Dataset
+            }
+            (None, Visibility::Private) => {
+                let owner = v.owner.or(v.name).map(str::to_string).ok_or_else(|| {
+                    invalid("a private definition requires an authenticated principal")
+                })?;
+                if doc.queries.contains_key(name) {
+                    return Err(Error::Conflict(format!(
+                        "a dataset query is named '{name}'; choose another name"
+                    )));
+                }
+                Slot::Private(owner)
+            }
+        };
+        def.owner = match &target {
+            Slot::Private(o) => Some(o.clone()),
+            Slot::Dataset => None,
+        };
+        def.check()?;
+        if let Slot::Private(o) = &target
+            && from.as_ref() != Some(&target)
         {
-            let count = doc
-                .queries
-                .values()
-                .filter(|e| {
-                    e.versions
-                        .last()
-                        .and_then(|s| s.definition.owner.as_deref())
-                        == Some(owner.as_str())
-                })
-                .count();
+            let count = doc.private.get(o).map_or(0, BTreeMap::len);
             if count >= MAX_PER_OWNER {
                 return Err(invalid(format!(
-                    "owner '{owner}' has {count} stored queries, the maximum is {MAX_PER_OWNER}"
+                    "owner '{o}' has {count} stored queries, the maximum is {MAX_PER_OWNER}"
                 )));
             }
         }
+        let current = from
+            .as_ref()
+            .and_then(|s| Self::entry(&doc, name, s))
+            .and_then(|e| e.versions.last())
+            .cloned();
         let have = current.as_ref().map_or(0, |c| c.version.version);
         if let Some(want) = change.if_version
             && want != have
@@ -1208,11 +1428,26 @@ impl Catalog {
             definition: def,
         };
         let mut next = doc.clone();
-        let entry = next.queries.entry(name.to_string()).or_default();
-        entry.versions.push(stored.clone());
-        if entry.versions.len() > MAX_VERSIONS {
-            let drop = entry.versions.len() - MAX_VERSIONS;
-            entry.versions.drain(..drop);
+        // a move between the shared and a private set takes the history along
+        let mut entry = match &from {
+            Some(s) if *s != target => next.take(name, s),
+            _ => None,
+        }
+        .unwrap_or_default();
+        let slot_entry = match &target {
+            Slot::Dataset => next.queries.entry(name.to_string()).or_default(),
+            Slot::Private(o) => next
+                .private
+                .entry(o.clone())
+                .or_default()
+                .entry(name.to_string())
+                .or_default(),
+        };
+        slot_entry.versions.append(&mut entry.versions);
+        slot_entry.versions.push(stored.clone());
+        if slot_entry.versions.len() > MAX_VERSIONS {
+            let drop = slot_entry.versions.len() - MAX_VERSIONS;
+            slot_entry.versions.drain(..drop);
         }
         self.save(&next)?;
         *doc = next;
@@ -1223,37 +1458,23 @@ impl Catalog {
         })
     }
 
-    /// Remove a query and its versions; `false` when there was none. Respects
-    /// visibility: a non-admin cannot delete someone else's private query and cannot
-    /// discover that it exists.
-    pub fn delete(
-        &self,
-        name: &str,
-        if_version: Option<u64>,
-        viewer: Option<&str>,
-        is_admin: bool,
-    ) -> Result<bool> {
+    /// Remove query `name` as `v` resolves it, with its versions; `false` when there is
+    /// none. A dataset-visible query needs an admin. Another owner's private query
+    /// answers as one that does not exist.
+    pub fn delete(&self, name: &str, if_version: Option<u64>, v: Viewer<'_>) -> Result<bool> {
         self.writable()?;
         let mut doc = self.doc.write();
-        let current = doc
-            .queries
-            .get(name)
-            .and_then(|e| e.versions.last())
-            .cloned();
-        if let Some(c) = &current {
-            if !Self::visible(c, viewer, is_admin) {
-                return Ok(false);
-            }
-            if !is_admin {
-                let theirs = c.definition.owner.as_deref();
-                if theirs != viewer || c.definition.visibility != Visibility::Private {
-                    return Err(Error::NotPermitted(
-                        "admin access is required to delete this definition".into(),
-                    ));
-                }
-            }
+        let Some(slot) = Self::resolve(&doc, name, v) else {
+            return Ok(false);
+        };
+        if slot == Slot::Dataset && !v.admin {
+            return Err(Error::NotPermitted(
+                "admin access is required to delete this definition".into(),
+            ));
         }
-        let have = current.as_ref().map_or(0, |c| c.version.version);
+        let have = Self::entry(&doc, name, &slot)
+            .and_then(|e| e.versions.last())
+            .map_or(0, |c| c.version.version);
         if let Some(want) = if_version
             && want != have
         {
@@ -1265,7 +1486,7 @@ impl Catalog {
             return Ok(false);
         }
         let mut next = doc.clone();
-        next.queries.remove(name);
+        next.take(name, &slot);
         self.save(&next)?;
         *doc = next;
         Ok(true)

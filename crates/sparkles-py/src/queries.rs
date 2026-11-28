@@ -59,9 +59,7 @@ impl PyStoredQueries {
             if_version,
             dataset_commit: Some(ds.head_commit().seq),
         };
-        let r = py
-            .detach(|| ds.queries().put(name, def, change))
-            .py(py)?;
+        let r = py.detach(|| ds.queries().put(name, def, change)).py(py)?;
         admin::to_py(
             py,
             &serde_json::json!({"stored":r.stored,"created":r.created,"changed":r.changed}),
@@ -70,8 +68,7 @@ impl PyStoredQueries {
     #[pyo3(signature=(name,*,if_version=None))]
     fn delete(&self, py: Python<'_>, name: &str, if_version: Option<u64>) -> PyResult<bool> {
         let ds = self.write(py)?;
-        py.detach(|| ds.queries().delete(name, if_version))
-            .py(py)
+        py.detach(|| ds.queries().delete(name, if_version)).py(py)
     }
     #[pyo3(signature=(name,params=None,*,version=None,progress=None,**query_kwargs))]
     fn run<'py>(
@@ -91,6 +88,11 @@ impl PyStoredQueries {
         let (stored, bindings) = py
             .detach(|| ds.queries().bind(name, version, &params))
             .py(py)?;
+        if stored.definition.kind == sparkles::stored::DefKind::Update {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "'{name}' is a stored update: run it through the server's HTTP API or MCP"
+            )));
+        }
         let kwargs = match query_kwargs {
             Some(d) => d.copy()?,
             None => PyDict::new(py),
@@ -99,8 +101,16 @@ impl PyStoredQueries {
             Some(d) if !d.is_none() => d.cast::<PyDict>()?.copy()?,
             _ => PyDict::new(py),
         };
-        for (name, value) in bindings {
-            values.set_item(name, crate::terms::term_to_py(py, &value)?)?;
+        for (name, value) in &bindings.initial {
+            values.set_item(name, crate::terms::term_to_py(py, value)?)?;
+        }
+        // a list parameter binds a list, which the query joins as one VALUES block
+        for (name, terms) in &bindings.lists {
+            let items = terms
+                .iter()
+                .map(|t| crate::terms::term_to_py(py, t))
+                .collect::<PyResult<Vec<_>>>()?;
+            values.set_item(name, pyo3::types::PyList::new(py, items)?)?;
         }
         kwargs.set_item("bindings", values)?;
         let token = kwargs.get_item("cancel")?;

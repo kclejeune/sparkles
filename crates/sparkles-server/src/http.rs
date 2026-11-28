@@ -108,7 +108,7 @@ mod ontology {
     }
 }
 mod patch;
-mod queries;
+pub(crate) mod queries;
 mod views;
 pub(crate) use views::start as start_views;
 pub(crate) mod schema;
@@ -2973,6 +2973,23 @@ async fn update_endpoint(
     if update.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "missing 'update' parameter"));
     }
+    execute_update(st, ds, p, params, headers, update, |_| Ok(())).await
+}
+
+/// Run SPARQL Update `update` on `ds` for `p` as `/{ds}/update` does: the server's
+/// outbound and file-load policy, the protocol's USING graphs, the update timeout and
+/// budgets, the caller's graph view, in-process SERVICE, the write options of `params`
+/// and `headers`, dry runs and the receipt. `adjust` changes the options last, as a stored
+/// update binds its parameters.
+pub(crate) async fn execute_update(
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    p: Principal,
+    params: Params,
+    headers: HeaderMap,
+    update: String,
+    adjust: impl FnOnce(&mut QueryOptions) -> ApiResult<()>,
+) -> ApiResult {
     crate::obs::log_query_text(&update);
     let mut opts = QueryOptions {
         allow_service: st.allow_service,
@@ -3000,6 +3017,7 @@ async fn update_endpoint(
     opts.write = validation::write_options(&st, &params, &headers, opts.timeout)?;
     opts.write.graphs = opts.graphs.clone();
     opts.write.author = author(&p);
+    adjust(&mut opts)?;
     // a client that disconnects drops this future: the update stops at its next check
     // (or while it waits for the writer lock) and commits nothing
     let (cancel, _cancel_on_drop) = cancel_on_drop();

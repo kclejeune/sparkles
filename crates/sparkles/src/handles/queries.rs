@@ -4,7 +4,7 @@
 use crate::Dataset;
 use crate::error::{Error, Result};
 use crate::sparql::{QueryOptions, QueryResult};
-use crate::stored::{Bindings, Change, Definition, Saved, Stored, Version};
+use crate::stored::{Bindings, Change, DefKind, Definition, Saved, Stored, Version, Viewer};
 use std::collections::BTreeMap;
 
 /// The dataset's stored queries (from [`Dataset::queries`]).
@@ -19,56 +19,55 @@ impl StoredQueries {
         self.ds.state().queries.list()
     }
 
-    /// Every stored query visible to `viewer`, at its latest version.
-    pub fn list_visible(&self, viewer: Option<&str>, is_admin: bool) -> Vec<(String, Stored)> {
-        self.ds.state().queries.list_visible(viewer, is_admin)
+    /// Every stored query `v` may see, at its latest version (see
+    /// [`Catalog::list_visible`](crate::stored::Catalog::list_visible)).
+    pub fn list_visible(&self, v: Viewer<'_>) -> Vec<(String, Stored)> {
+        self.ds.state().queries.list_visible(v)
     }
 
-    /// Query `name` at `version`, or its latest version.
+    /// The dataset-visible queries and `name`'s own private ones, one per name.
+    pub fn list_own(&self, name: Option<&str>) -> Vec<(String, Stored)> {
+        self.ds.state().queries.list_own(name)
+    }
+
+    /// The dataset-visible query `name` at `version`, or its latest version.
     pub fn get(&self, name: &str, version: Option<u64>) -> Option<Stored> {
         self.ds.state().queries.get(name, version)
     }
 
-    /// Query `name` at `version` if visible to `viewer`, or its latest version.
-    pub fn get_visible(
-        &self,
-        name: &str,
-        version: Option<u64>,
-        viewer: Option<&str>,
-        is_admin: bool,
-    ) -> Option<Stored> {
-        self.ds
-            .state()
-            .queries
-            .get_visible(name, version, viewer, is_admin)
+    /// Query `name` as `v` resolves it, at `version` or its latest version, when `v`
+    /// may see that version.
+    pub fn get_visible(&self, name: &str, version: Option<u64>, v: Viewer<'_>) -> Option<Stored> {
+        self.ds.state().queries.get_visible(name, version, v)
     }
 
-    /// The versions of query `name`, oldest first.
+    /// The versions of the dataset-visible query `name`, newest first.
     pub fn versions(&self, name: &str) -> Option<Vec<Version>> {
         self.ds.state().queries.versions(name)
     }
 
-    /// Create or replace query `name` as a new version. This is the trusted path: it
-    /// runs with full admin visibility and no per-owner visibility checks. Use
-    /// [`put_as`](Self::put_as) for requests on behalf of a principal with visibility
-    /// filtering.
-    pub fn put(&self, name: &str, def: Definition, change: Change) -> Result<Saved> {
-        self.ds.state().queries.put(name, def, change, None, true)
+    /// The versions of query `name` as `v` resolves it that `v` may see, newest first.
+    pub fn versions_visible(&self, name: &str, v: Viewer<'_>) -> Option<Vec<Version>> {
+        self.ds.state().queries.versions_visible(name, v)
     }
 
-    /// Create or replace query `name` as `viewer` with `is_admin` visibility.
+    /// Create or replace query `name` as a new version. This is the trusted path of an
+    /// admin: a private definition is kept under its `owner`.
+    pub fn put(&self, name: &str, def: Definition, change: Change) -> Result<Saved> {
+        let owner = def.owner.clone();
+        let v = Viewer::TRUSTED.with_owner(owner.as_deref());
+        self.ds.state().queries.put(name, def, change, v)
+    }
+
+    /// Create or replace query `name` as `v`.
     pub fn put_as(
         &self,
         name: &str,
         def: Definition,
         change: Change,
-        viewer: Option<&str>,
-        is_admin: bool,
+        v: Viewer<'_>,
     ) -> Result<Saved> {
-        self.ds
-            .state()
-            .queries
-            .put(name, def, change, viewer, is_admin)
+        self.ds.state().queries.put(name, def, change, v)
     }
 
     /// Why `queries.json` could not be read, if it could not. The catalog is then empty
@@ -77,24 +76,15 @@ impl StoredQueries {
         self.ds.state().queries.broken().map(str::to_string)
     }
 
-    /// Remove query `name` (if its latest version is `if_version`, when given); whether
-    /// it existed. This is the trusted path with full visibility.
+    /// Remove the dataset-visible query `name` (if its latest version is `if_version`,
+    /// when given), or the private one of `owner`; whether it existed.
     pub fn delete(&self, name: &str, if_version: Option<u64>) -> Result<bool> {
-        self.ds.state().queries.delete(name, if_version, None, true)
+        self.delete_as(name, if_version, Viewer::TRUSTED)
     }
 
-    /// Remove query `name` as `viewer` with `is_admin` visibility.
-    pub fn delete_as(
-        &self,
-        name: &str,
-        if_version: Option<u64>,
-        viewer: Option<&str>,
-        is_admin: bool,
-    ) -> Result<bool> {
-        self.ds
-            .state()
-            .queries
-            .delete(name, if_version, viewer, is_admin)
+    /// Remove query `name` as `v` resolves it.
+    pub fn delete_as(&self, name: &str, if_version: Option<u64>, v: Viewer<'_>) -> Result<bool> {
+        self.ds.state().queries.delete(name, if_version, v)
     }
 
     /// Run query `name` at its latest version with parameter values `params`: each is
@@ -121,10 +111,49 @@ impl StoredQueries {
         opts: &QueryOptions,
     ) -> Result<QueryResult> {
         let (stored, bindings) = self.bind(name, version, params)?;
+        if stored.definition.kind == DefKind::Update {
+            return Err(Error::invalid(format!(
+                "'{name}' is a stored update: run it with update_version"
+            )));
+        }
         let mut opts = opts.clone();
         opts.initial_bindings.extend(bindings.initial);
         opts.list_bindings.extend(bindings.lists);
         self.ds.query_with(&stored.definition.query, &opts)
+    }
+
+    /// Run the stored update `name` at `version` (or its latest version) with parameter
+    /// values `params`, through [`Dataset::update_with`] with `opts`. A stored query is
+    /// [`Error::Invalid`].
+    pub fn update_version(
+        &self,
+        name: &str,
+        version: Option<u64>,
+        params: &BTreeMap<String, serde_json::Value>,
+        opts: &QueryOptions,
+    ) -> Result<crate::sparql::update::UpdateStats> {
+        let (stored, bindings) = self.bind(name, version, params)?;
+        if stored.definition.kind != DefKind::Update {
+            return Err(Error::invalid(format!(
+                "'{name}' is a stored query: run it with run_version"
+            )));
+        }
+        let mut opts = opts.clone();
+        opts.initial_bindings.extend(bindings.initial);
+        opts.list_bindings.extend(bindings.lists);
+        self.ds.update_with(&stored.definition.query, &opts)
+    }
+
+    /// The bindings of parameter values `params` for the version `stored` that the
+    /// caller resolved, checked and completed as [`run`](Self::run) does.
+    pub fn bind_stored(
+        &self,
+        stored: &Stored,
+        params: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<Bindings> {
+        let mut prefixes = crate::io::standard_prefixes();
+        prefixes.extend(self.ds.store().prefixes());
+        stored.definition.bind(params, &prefixes)
     }
 
     /// Query `name` at `version` (or its latest version) and the bindings of parameter
@@ -140,9 +169,7 @@ impl StoredQueries {
         let stored = self
             .get(name, version)
             .ok_or_else(|| Error::NotFound(format!("no stored query '{name}'")))?;
-        let mut prefixes = crate::io::standard_prefixes();
-        prefixes.extend(self.ds.store().prefixes());
-        let bindings = stored.definition.bind(params, &prefixes)?;
+        let bindings = self.bind_stored(&stored, params)?;
         Ok((stored, bindings))
     }
 }

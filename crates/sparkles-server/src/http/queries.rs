@@ -9,7 +9,7 @@
 use super::{
     AdminBody, ApiError, ApiResult, Params, QueryBody, St, blocking, content_type, dataset, err,
 };
-use crate::auth::{Level, Principal};
+use crate::auth::{Endpoint, Level, Principal};
 use crate::state::Dataset;
 use axum::Extension;
 use axum::Json;
@@ -17,11 +17,15 @@ use axum::extract::Path;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as J, json};
-use sparkles::stored::{Change, Definition, RESERVED, RESERVED_UPDATE, Stored};
+use sparkles::stored::{Change, DefKind, Definition, RESERVED, RESERVED_UPDATE, Stored};
 use std::collections::BTreeMap;
 
 /// The version of the stored query a run used.
 pub const SPARKLES_QUERY_VERSION: &str = "sparkles-query-version";
+
+/// The owner whose private query a run names. Only an admin names another owner, and
+/// the management routes take `?owner=` instead.
+pub const SPARKLES_QUERY_OWNER: &str = "sparkles-query-owner";
 
 fn not_found(ds: &str, name: &str) -> ApiError {
     err(
@@ -34,11 +38,13 @@ fn etag(v: u64) -> HeaderValue {
     HeaderValue::from_str(&format!("\"v{v}\"")).unwrap_or(HeaderValue::from_static("\"v0\""))
 }
 
-/// The caller's viewer name and admin status for visibility filtering.
-fn viewer_info(p: &Principal, ds_name: &str) -> (Option<String>, bool) {
-    let viewer = (!p.name.is_empty()).then(|| p.name.to_string());
-    let is_admin = p.can(ds_name, Level::Admin);
-    (viewer, is_admin)
+/// The owner a management request names with `?owner=`.
+fn owner_param(params: &Params) -> Option<String> {
+    params
+        .get("owner")
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .map(str::to_string)
 }
 
 /// A stored version as JSON: the definition's fields, its name, kind and version.
@@ -66,11 +72,10 @@ pub(super) async fn list(
     Extension(p): Extension<Principal>,
 ) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &ds_name)?;
-    let (viewer, is_admin) = viewer_info(&p, &ds.name);
     let queries: Vec<J> = ds
         .dataset
         .queries()
-        .list_visible(viewer.as_deref(), is_admin)
+        .list_visible(p.viewer(&ds.name, None))
         .into_iter()
         .map(|(name, s)| {
             let mut j = stored_json(&ds, &name, &s);
@@ -107,22 +112,15 @@ pub(super) async fn get_query(
     uri: Uri,
 ) -> ApiResult {
     let ds = dataset(&st, &ds_name)?;
-    let (viewer, is_admin) = viewer_info(&p, &ds.name);
-    let version = version_param(&Params::from_query(&uri))?;
-    // gate on current visibility, then select the requested version
-    let current = ds
+    let params = Params::from_query(&uri);
+    let version = version_param(&params)?;
+    let owner = owner_param(&params);
+    // one lookup resolves the name for the caller and checks the version's visibility
+    let s = ds
         .dataset
         .queries()
-        .get_visible(&name, None, viewer.as_deref(), is_admin)
+        .get_visible(&name, version, p.viewer(&ds.name, owner.as_deref()))
         .ok_or_else(|| not_found(&ds.name, &name))?;
-    let s = match version {
-        Some(_) => ds
-            .dataset
-            .queries()
-            .get(&name, version)
-            .ok_or_else(|| not_found(&ds.name, &name))?,
-        None => current,
-    };
     let mut r = Json(stored_json(&ds, &name, &s)).into_response();
     r.headers_mut()
         .insert(header::ETAG, etag(s.version.version));
@@ -134,18 +132,16 @@ pub(super) async fn versions(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
     Extension(p): Extension<Principal>,
+    uri: Uri,
 ) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &ds_name)?;
-    let (viewer, is_admin) = viewer_info(&p, &ds.name);
-    // gate on current visibility
-    ds.dataset
-        .queries()
-        .get_visible(&name, None, viewer.as_deref(), is_admin)
-        .ok_or_else(|| not_found(&ds.name, &name))?;
+    let owner = owner_param(&Params::from_query(&uri));
+    // only the versions the caller may see: a published query keeps its private past
+    // from other readers
     let v = ds
         .dataset
         .queries()
-        .versions(&name)
+        .versions_visible(&name, p.viewer(&ds.name, owner.as_deref()))
         .ok_or_else(|| not_found(&ds.name, &name))?;
     Ok(Json(
         json!({ "dataset": ds.name, "name": name, "versions": v }),
@@ -197,6 +193,7 @@ pub(super) async fn put_query(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
     Extension(p): Extension<Principal>,
+    uri: Uri,
     headers: HeaderMap,
     AdminBody(body): AdminBody,
 ) -> ApiResult {
@@ -218,34 +215,32 @@ pub(super) async fn put_query(
         Some(_) => return Err(err(StatusCode::BAD_REQUEST, "message must be a string")),
     };
     // Strip fields a GET answer carries that are not part of the definition, so a GET
-    // answer can be sent back as a PUT. `kind` in the GET answer is the SPARQL form
-    // ("SELECT", "UPDATE"), while in the definition it is `DefKind` ("query", "update").
-    // Normalize before stripping: "query"/"update" (the definition form) are kept,
-    // but the SPARQL-form names and unrecognized values are removed so deserialization
-    // succeeds.
+    // answer can be sent back as a PUT. The answer's `kind` is the SPARQL form
+    // ("SELECT" or "UPDATE"), which maps to the definition's ("query" or "update").
     for k in ["name", "dataset", "version"] {
         o.remove(k);
     }
-    if let Some(kind_val) = o.get("kind")
-        && !matches!(kind_val.as_str(), Some("query" | "update"))
-    {
-        o.remove("kind");
-    }
-    // owner is always set by the server, never taken from the body
-    o.remove("owner");
-    let mut def: Definition = serde_json::from_value(j)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid definition: {e}")))?;
-    // set the owner from the authenticated principal
-    if def.visibility == sparkles::stored::Visibility::Private {
-        let owner_name = if !p.name.is_empty() {
-            p.name.to_string()
-        } else {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                "a private definition requires an authenticated principal",
-            ));
+    if let Some(kind) = o.get_mut("kind") {
+        *kind = match kind.as_str() {
+            Some("query" | "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE") => "query".into(),
+            Some("update" | "UPDATE") => "update".into(),
+            _ => {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "kind must be \"query\" or \"update\"",
+                ));
+            }
         };
-        def.owner = Some(owner_name);
+    }
+    // the catalog sets the owner from the caller, never from the body
+    o.remove("owner");
+    let def: Definition = serde_json::from_value(j)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid definition: {e}")))?;
+    if def.visibility == sparkles::stored::Visibility::Private && p.identity().is_none() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "a private definition requires an authenticated principal",
+        ));
     }
     if let Some(m) =
         super::commit_message_header(&headers).map_err(|e| err(StatusCode::BAD_REQUEST, e))?
@@ -261,12 +256,12 @@ pub(super) async fn put_query(
             "message must be at most 1024 bytes without control characters",
         ));
     }
-    let (viewer, is_admin) = viewer_info(&p, &ds.name);
+    let owner = owner_param(&Params::from_query(&uri));
     let if_version = precondition(
         &headers,
         ds.dataset
             .queries()
-            .get_visible(&name, None, viewer.as_deref(), is_admin)
+            .get_visible(&name, None, p.viewer(&ds.name, owner.as_deref()))
             .is_some(),
     )?;
     let author = (!p.name.is_empty()).then(|| p.name.to_string());
@@ -279,11 +274,12 @@ pub(super) async fn put_query(
             dataset_commit: Some(ds.store.snapshot().commit),
             if_version,
         };
-        let viewer_ref = viewer.as_deref();
-        let saved = ds
-            .dataset
-            .queries()
-            .put_as(&name, def, change, viewer_ref, is_admin)?;
+        let saved = ds.dataset.queries().put_as(
+            &name,
+            def,
+            change,
+            p.viewer(&ds.name, owner.as_deref()),
+        )?;
         let status = if saved.created {
             StatusCode::CREATED
         } else {
@@ -304,26 +300,26 @@ pub(super) async fn delete_query(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
     Extension(p): Extension<Principal>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
     if st.read_only {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &ds_name)?;
-    let (viewer, is_admin) = viewer_info(&p, &ds.name);
+    let owner = owner_param(&Params::from_query(&uri));
     let exists = ds
         .dataset
         .queries()
-        .get_visible(&name, None, viewer.as_deref(), is_admin)
+        .get_visible(&name, None, p.viewer(&ds.name, owner.as_deref()))
         .is_some();
     let if_version = precondition(&headers, exists)?.filter(|v| *v > 0);
     blocking(move || {
-        let viewer_ref = viewer.as_deref();
-        if ds
-            .dataset
-            .queries()
-            .delete_as(&name, if_version, viewer_ref, is_admin)?
-        {
+        if ds.dataset.queries().delete_as(
+            &name,
+            if_version,
+            p.viewer(&ds.name, owner.as_deref()),
+        )? {
             Ok(StatusCode::NO_CONTENT.into_response())
         } else {
             Err(not_found(&ds.name, &name))
@@ -332,60 +328,41 @@ pub(super) async fn delete_query(
     .await
 }
 
-/// Names reserved by the request path itself, which no parameter may shadow. This is
-/// `RESERVED` for queries, plus the write-path names (`dryRun`, `message`, `ifHead`,
-/// `branch`, `validate`, `validationLimit`) for updates.
-fn all_reserved(is_update: bool) -> &'static [&'static str] {
-    if is_update {
-        // a static slice that includes both RESERVED and the update-specific names
-        static UPDATE_RESERVED: std::sync::LazyLock<Vec<&'static str>> =
-            std::sync::LazyLock::new(|| {
-                let mut v: Vec<&str> = RESERVED.to_vec();
-                v.extend_from_slice(RESERVED_UPDATE);
-                v.extend_from_slice(&["validate", "validationLimit"]);
-                v
-            });
-        &UPDATE_RESERVED
-    } else {
-        RESERVED
-    }
+/// Whether `name` is a request parameter of a run rather than a parameter value:
+/// [`RESERVED`] for a query, and [`RESERVED_UPDATE`] as well for an update.
+fn reserved(name: &str, is_update: bool) -> bool {
+    RESERVED.contains(&name) || (is_update && RESERVED_UPDATE.contains(&name))
 }
 
 /// The parameter values of a run: the query string, a form body or a JSON object body,
-/// without the reserved request parameters. `$name` is the same as `name`. Repeated
-/// query-string names are collected into JSON arrays (for list parameters), while a
-/// duplicate between query-string and JSON body is an error.
+/// without the request parameters. `$name` is the same as `name`. Repeated query-string
+/// or form names are collected into JSON arrays (for list parameters). A name given in
+/// both the query string and the JSON body is an error, and so is a request parameter in
+/// the JSON body, which would otherwise be dropped without effect.
 fn values(
     params: &Params,
     json_body: Option<J>,
     is_update: bool,
 ) -> ApiResult<BTreeMap<String, J>> {
-    let reserved = all_reserved(is_update);
     let mut out: BTreeMap<String, J> = BTreeMap::new();
-    // collect from the query string / form, aggregating repeated keys into arrays
     for (k, v) in &params.0 {
         let k = k.strip_prefix('$').unwrap_or(k.as_str());
-        if reserved.contains(&k) {
+        if reserved(k, is_update) {
             continue;
         }
-        let entry = out.entry(k.to_string());
-        match entry {
+        match out.entry(k.to_string()) {
             std::collections::btree_map::Entry::Vacant(e) => {
                 e.insert(J::String(v.clone()));
             }
-            std::collections::btree_map::Entry::Occupied(mut e) => {
-                let existing = e.get_mut();
-                match existing {
-                    J::Array(arr) => arr.push(J::String(v.clone())),
-                    _ => {
-                        let prev = existing.clone();
-                        *existing = J::Array(vec![prev, J::String(v.clone())]);
-                    }
+            std::collections::btree_map::Entry::Occupied(mut e) => match e.get_mut() {
+                J::Array(arr) => arr.push(J::String(v.clone())),
+                existing => {
+                    let prev = existing.take();
+                    *existing = J::Array(vec![prev, J::String(v.clone())]);
                 }
-            }
+            },
         }
     }
-    // merge from JSON body; a name from both query-string and JSON body is an error
     if let Some(body) = json_body {
         let J::Object(o) = body else {
             return Err(err(
@@ -394,22 +371,58 @@ fn values(
             ));
         };
         for (k, v) in o {
-            let k_stripped = k.strip_prefix('$').unwrap_or(&k);
-            if reserved.contains(&k_stripped) {
-                continue;
-            }
-            if out.contains_key(k_stripped) {
+            let k = k.strip_prefix('$').unwrap_or(&k).to_string();
+            if reserved(&k, is_update) {
                 return Err(err(
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "parameter '{k_stripped}' is given in both the query string and the JSON body"
+                        "'{k}' is a request parameter: give it in the query string, not in the JSON body"
                     ),
                 ));
             }
-            out.insert(k_stripped.to_string(), v);
+            if out.contains_key(&k) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!("parameter '{k}' is given in both the query string and the JSON body"),
+                ));
+            }
+            out.insert(k, v);
         }
     }
     Ok(out)
+}
+
+/// The `ifHead` and `message` request parameters of a stored update's run.
+fn update_controls(params: &Params) -> ApiResult<(Option<u64>, Option<std::sync::Arc<str>>)> {
+    let if_head = params
+        .get("ifHead")
+        .map(|v| {
+            v.trim()
+                .parse::<u64>()
+                .map_err(|_| err(StatusCode::BAD_REQUEST, "ifHead must be a commit number"))
+        })
+        .transpose()?;
+    let message = match params.get("message") {
+        Some(m) => sparkles::annotations::validate_message(m)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("message: {e}")))?,
+        None => None,
+    };
+    Ok((if_head, message))
+}
+
+/// `ifHead`: the write goes ahead only while commit `expected` is the dataset's head,
+/// checked with the writer lock held.
+fn head_precondition(expected: u64) -> sparkles::guard::Precondition {
+    sparkles::guard::Precondition::new(move |head: &sparkles::store::Snapshot| {
+        if head.commit == expected {
+            Ok(())
+        } else {
+            Err(sparkles::Error::PreconditionFailed(format!(
+                "ifHead: the head of the dataset is commit {}, not {expected}",
+                head.commit
+            )))
+        }
+    })
 }
 
 /// `GET` or `POST /{ds}/queries/{name}`: run a stored query or update.
@@ -422,9 +435,7 @@ pub(super) async fn run(
     headers: HeaderMap,
     QueryBody(body): QueryBody,
 ) -> ApiResult {
-    use sparkles::stored::DefKind;
     let ds = dataset(&st, &ds_name)?;
-    let (viewer, is_admin) = viewer_info(&p, &ds.name);
     let mut params = Params::from_query(&uri);
     let mut json_body = None;
     if method == Method::POST && !body.is_empty() {
@@ -446,19 +457,18 @@ pub(super) async fn run(
         }
     }
     let version = version_param(&params)?;
+    let owner = headers
+        .get(SPARKLES_QUERY_OWNER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .map(str::to_string);
     let queries = ds.dataset.queries();
-    // visibility gate: use the current version's visibility, then select the requested
-    // version. A private query that becomes dataset-visible at version N still allows
-    // ?version=N-1, since the owner can see all versions of their own query.
-    let stored_current = queries
-        .get_visible(&name, None, viewer.as_deref(), is_admin)
+    // one lookup resolves the name for the caller and checks the requested version's own
+    // visibility, and the run binds exactly that version
+    let stored = queries
+        .get_visible(&name, version, p.viewer(&ds.name, owner.as_deref()))
         .ok_or_else(|| not_found(&ds.name, &name))?;
-    let _ = stored_current;
-    let is_update = queries
-        .get(&name, version)
-        .is_some_and(|s| s.definition.kind == DefKind::Update);
-    let given = values(&params, json_body, is_update)?;
-    let (stored, bindings) = queries.bind(&name, version, &given)?;
     let v = stored.version.version;
 
     if stored.definition.kind == DefKind::Update {
@@ -468,57 +478,42 @@ pub(super) async fn run(
                 "a stored update can only be run with POST",
             ));
         }
+        // write through the update endpoint, as `/{ds}/update` needs
+        if !p.can(&ds.name, Level::Write) || !p.can_at(&ds.name, Endpoint::Update, Level::Write) {
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "write access to the update endpoint of /{} required",
+                    ds.name
+                ),
+            ));
+        }
         if st.read_only {
             return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
         }
-        // the caller needs update-level access
-        if !p.can_at(&ds.name, crate::auth::Endpoint::Update, Level::Read) {
-            return Err(err(
-                StatusCode::FORBIDDEN,
-                "the caller does not have update access on this dataset",
-            ));
-        }
-        crate::obs::log_query_text(&stored.definition.query);
-        let mut opts = super::CallerContext::for_caller(&st, &ds, &p)
-            .options(&params, crate::auth::Endpoint::Update);
-        opts.initial_bindings = bindings.initial;
-        opts.list_bindings = bindings.lists;
-        let mut wopts = super::validation::write_options(&st, &params, &headers, opts.timeout)?;
-        wopts.graphs = opts.graphs.clone();
-        wopts.author = super::author(&p);
-        let (cancel, _cancel_on_drop) = super::cancel_on_drop();
-        opts.cancel = Some(cancel.clone());
-        wopts.cancel = Some(cancel);
-        opts.write = wopts;
-        let query_text = stored.definition.query.clone();
-        let wanted = super::receipt_wanted(&params, &headers);
-        let restricted = opts.graphs.is_some();
-        let dry = opts
-            .write
-            .dry_run
-            .as_ref()
-            .map(|d| {
-                super::dry_run::Request::for_write(
-                    &st,
-                    &headers,
-                    &params,
-                    d,
-                    restricted,
-                    Some(&p),
-                    &ds,
-                    &opts.write,
-                )
-            })
-            .transpose()?;
-        let r = super::blocking(move || {
-            let stats = ds.dataset.update_with(&query_text, &opts);
-            match (stats, dry) {
-                (Err(sparkles::Error::DryRun(preview)), Some(d)) => Ok(d.respond(&ds, &preview)),
-                (r, _) => r
-                    .map_err(|e| super::write_error(e, restricted))
-                    .map(|stats| super::update_response(&ds, stats, wanted, restricted)),
-            }
-        })
+        super::history::reject_at(&params)?;
+        let given = values(&params, json_body, true)?;
+        let bindings = queries.bind_stored(&stored, &given)?;
+        let (if_head, message) = update_controls(&params)?;
+        let r = super::execute_update(
+            st.0.clone(),
+            ds,
+            p,
+            params,
+            headers,
+            stored.definition.query,
+            move |opts| {
+                opts.initial_bindings = bindings.initial;
+                opts.list_bindings = bindings.lists;
+                if let Some(h) = if_head {
+                    opts.write.precondition = Some(head_precondition(h));
+                }
+                if message.is_some() {
+                    opts.write.message = message;
+                }
+                Ok(())
+            },
+        )
         .await?;
         let mut r = r;
         if let Ok(h) = HeaderValue::from_str(&v.to_string()) {
@@ -527,6 +522,15 @@ pub(super) async fn run(
         return Ok(r);
     }
 
+    // the route admits any reader of the dataset: a query needs the query endpoint
+    if !p.can_at(&ds.name, Endpoint::Query, Level::Read) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!("read access to the query endpoint of /{} required", ds.name),
+        ));
+    }
+    let given = values(&params, json_body, false)?;
+    let bindings = queries.bind_stored(&stored, &given)?;
     // the definition's result format, unless the request names one
     let accept = headers
         .get(header::ACCEPT)

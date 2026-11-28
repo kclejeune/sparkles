@@ -276,27 +276,17 @@ impl Tools<'_> {
                 }
             }
         };
-        let mut out = json!({
-            "dataset": ds.name,
-            "committed": receipt.committed,
-            "commit": receipt.commit.seq,
-            "inserted": inserted,
-            "deleted": deleted,
-            "elapsedMs": elapsed(),
-        });
+        let mut out = write_outcome(
+            &ds.name,
+            &receipt,
+            inserted,
+            deleted,
+            message.as_deref(),
+            restricted,
+            elapsed(),
+        );
         if let Some(counts) = patch {
             out["patch"] = counts;
-        }
-        if let Some(m) = &message {
-            out["message"] = json!(m.as_ref());
-        }
-        if let Some(v) = receipt
-            .validation
-            .as_deref()
-            .filter(|_| !restricted)
-            .and_then(|v| serde_json::to_value(v).ok())
-        {
-            out["validation"] = v;
         }
         Ok(Outcome::Structured(out))
     }
@@ -313,6 +303,41 @@ impl Tools<'_> {
             },
         }
     }
+}
+
+/// The result of a committed write of `sparql_update` and of a stored update's tool: the
+/// commit's number, the changed counts and the commit message. The guard's validation
+/// summary covers every graph, so a caller limited to some graphs (`restricted`) gets
+/// none.
+pub(super) fn write_outcome(
+    dataset: &str,
+    receipt: &sparkles::commit::Receipt,
+    inserted: impl serde::Serialize,
+    deleted: impl serde::Serialize,
+    message: Option<&str>,
+    restricted: bool,
+    elapsed_ms: f64,
+) -> Value {
+    let mut out = json!({
+        "dataset": dataset,
+        "committed": receipt.committed,
+        "commit": receipt.commit.seq,
+        "inserted": inserted,
+        "deleted": deleted,
+        "elapsedMs": elapsed_ms,
+    });
+    if let Some(m) = message {
+        out["message"] = json!(m);
+    }
+    if let Some(v) = receipt
+        .validation
+        .as_deref()
+        .filter(|_| !restricted)
+        .and_then(|v| serde_json::to_value(v).ok())
+    {
+        out["validation"] = v;
+    }
+    out
 }
 
 /// The result of a dry run: what the commit would be, its counts by graph, the first

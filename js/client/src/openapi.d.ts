@@ -2992,11 +2992,14 @@ export interface paths {
         get: operations["getStoredQuery"];
         /**
          * Store a query
-         * @description Stores the definition as the next version. `If-Match: "v<N>"` stores only over version N, and `If-None-Match: *` only when the query does not exist.
+         * @description Stores the definition as the next version. `If-Match: "v<N>"` stores only over version N, and `If-None-Match: *` only when the query does not exist. Any reader of the dataset keeps private queries of its own, and a dataset-visible definition or an update needs `admin`. A private name is the caller's own, so another owner's query of the same name is neither shown nor changed. A private name that a dataset query has, and a dataset name that another owner's private query has, answer `409`.
          */
         put: operations["putStoredQuery"];
         post?: never;
-        /** Delete a stored query */
+        /**
+         * Delete a stored query
+         * @description Deletes the caller's private query of this name, or else the dataset query, which needs `admin`.
+         */
         delete: operations["deleteStoredQuery"];
         options?: never;
         head?: never;
@@ -5152,13 +5155,13 @@ export interface paths {
         };
         /**
          * Run a stored query
-         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`). The run takes the parameters of `/{ds}/sparql`, and `version`.
+         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only.
          */
         get: operations["runStoredQuery"];
         put?: never;
         /**
-         * Run a stored query (POST)
-         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`). The run takes the parameters of `/{ds}/sparql`, and `version`.
+         * Run a stored query or update (POST)
+         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only.
          */
         post: operations["runStoredQueryPost"];
         delete?: never;
@@ -13743,18 +13746,23 @@ export interface components {
                 version: number;
             }[];
         };
-        /** @description A stored query definition. A PUT sends `query` and the optional members, and reads add `name`, `dataset`, `kind` and `version`. */
+        /** @description A stored query or update definition, as reads and PUT responses give it, with `name`, `dataset`, `kind`, `owner` and `version`. */
         StoredQuery: {
             /** @description On a PUT: whether a new version was stored. */
             changed?: boolean;
             dataset?: string;
             description?: string;
-            /** @enum {string} */
-            kind?: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE";
+            /**
+             * @description The SPARQL form of the definition.
+             * @enum {string}
+             */
+            kind?: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE" | "UPDATE";
             /** @description Whether the MCP server offers it as a tool. */
             mcp?: boolean;
             name?: string;
-            /** @description The parameters by name, with their types and defaults. */
+            /** @description The owner of a private definition, set by the server from the caller. A PUT ignores it. */
+            owner?: string;
+            /** @description The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default). */
             parameters?: {
                 [key: string]: unknown;
             };
@@ -13772,6 +13780,51 @@ export interface components {
                 digest: string;
                 version: number;
             };
+            /**
+             * @description `dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.
+             * @enum {string}
+             */
+            visibility?: "dataset" | "private";
+        };
+        /** @description A stored query or update definition as a PUT sends it, with `query` and the optional members. The server sets `name`, `dataset`, `owner` and `version`, and ignores them in the body. */
+        StoredQueryInput: {
+            /** @description On a PUT: whether a new version was stored. */
+            changed?: boolean;
+            dataset?: string;
+            description?: string;
+            /**
+             * @description `query` (the default) or `update`. The SPARQL forms that reads give are accepted too, so a definition read back can be stored again.
+             * @enum {string}
+             */
+            kind?: "query" | "update" | "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE" | "UPDATE";
+            /** @description Whether the MCP server offers it as a tool. */
+            mcp?: boolean;
+            name?: string;
+            /** @description The owner of a private definition, set by the server from the caller. A PUT ignores it. */
+            owner?: string;
+            /** @description The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default). */
+            parameters?: {
+                [key: string]: unknown;
+            };
+            query: string;
+            /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
+            questions?: string[];
+            results?: {
+                [key: string]: unknown;
+            };
+            version?: {
+                author?: string;
+                created: string;
+                datasetCommit?: number;
+                /** @description SHA-256 of the definition. */
+                digest: string;
+                version: number;
+            };
+            /**
+             * @description `dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.
+             * @enum {string}
+             */
+            visibility?: "dataset" | "private";
         };
         /** @description A dataset's stored queries, without their text. */
         StoredQueryList: {
@@ -13781,12 +13834,17 @@ export interface components {
                 changed?: boolean;
                 dataset?: string;
                 description?: string;
-                /** @enum {string} */
-                kind: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE";
+                /**
+                 * @description The SPARQL form of the definition.
+                 * @enum {string}
+                 */
+                kind: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE" | "UPDATE";
                 /** @description Whether the MCP server offers it as a tool. */
                 mcp?: boolean;
                 name: string;
-                /** @description The parameters by name, with their types and defaults. */
+                /** @description The owner of a private definition, set by the server from the caller. A PUT ignores it. */
+                owner?: string;
+                /** @description The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default). */
                 parameters?: {
                     [key: string]: unknown;
                 };
@@ -13803,6 +13861,11 @@ export interface components {
                     digest: string;
                     version: number;
                 };
+                /**
+                 * @description `dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.
+                 * @enum {string}
+                 */
+                visibility?: "dataset" | "private";
             }[];
         };
         /** @description The kept versions of a stored query, newest first. */
@@ -23315,8 +23378,10 @@ export interface operations {
     getStoredQuery: {
         parameters: {
             query?: {
-                /** @description An older version, while it is kept. */
+                /** @description An older version, while it is kept and the caller may see it. */
                 version?: number;
+                /** @description The owner of the private query to reach. Only an admin names another owner. */
+                owner?: string;
             };
             header?: never;
             path: {
@@ -23348,7 +23413,10 @@ export interface operations {
     };
     putStoredQuery: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The owner of the private query to reach. Only an admin names another owner. */
+                owner?: string;
+            };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
                 "If-Match"?: components["parameters"]["ifMatch"];
@@ -23367,7 +23435,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["StoredQuery"];
+                "application/json": components["schemas"]["StoredQueryInput"];
             };
         };
         responses: {
@@ -23400,7 +23468,10 @@ export interface operations {
     };
     deleteStoredQuery: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The owner of the private query to reach. Only an admin names another owner. */
+                owner?: string;
+            };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
                 "If-Match"?: components["parameters"]["ifMatch"];
@@ -23431,7 +23502,10 @@ export interface operations {
     };
     listStoredQueryVersions: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The owner of the private query to reach. Only an admin names another owner. */
+                owner?: string;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -23443,7 +23517,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The kept versions, newest first. */
+            /** @description The kept versions the caller may see, newest first. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -29787,7 +29861,10 @@ export interface operations {
                 /** @description Run an older version. */
                 version?: number;
             };
-            header?: never;
+            header?: {
+                /** @description The owner of the private query to run. Only an admin names another owner. */
+                "Sparkles-Query-Owner"?: string;
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -29827,7 +29904,10 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            405: components["responses"]["MethodNotAllowed"];
             408: components["responses"]["Timeout"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
@@ -29851,8 +29931,17 @@ export interface operations {
                 execution?: components["parameters"]["execution"];
                 /** @description Run an older version. */
                 version?: number;
+                /** @description A stored update: preview the write instead of committing it. */
+                dryRun?: boolean;
+                /** @description A stored update: write only while this commit is the head. */
+                ifHead?: number;
+                /** @description A stored update: the commit message. */
+                message?: string;
             };
-            header?: never;
+            header?: {
+                /** @description The owner of the private query to run. Only an admin names another owner. */
+                "Sparkles-Query-Owner"?: string;
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -29902,7 +29991,10 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            405: components["responses"]["MethodNotAllowed"];
             408: components["responses"]["Timeout"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };

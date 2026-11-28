@@ -420,26 +420,55 @@ parameters ([C11](C11-mcp-server.md#outcome)).
 - **Stored updates.** A definition with `kind: "update"` stores one SPARQL Update request.
   Parameters bind through `initial_bindings`, which the update's WHERE clauses and
   templates both read. A parameter in `INSERT DATA` or `DELETE DATA` is refused, since
-  data blocks take no variables. A run is a `POST` to `/{ds}/queries/{name}`, charged to
-  the `update` endpoint and rate-limit class, and goes through the full write path with
-  the guard, `dryRun`, branch selection, the commit message and author, and the receipt.
-  Creating an update definition needs `admin`; running it needs the caller's `update`
-  grant. MCP offers stored updates as tools only when the server's update tool is enabled,
-  with the same preview-first flow as `sparql_update`.
+  data blocks take no variables. A run is a `POST` to `/{ds}/queries/{name}`, and a `GET`
+  answers `405`. It needs write through the `update` endpoint, is charged to the
+  `update` rate-limit class and memory admission, and runs through the same write path
+  as `/{ds}/update` (`execute_update` in `http.rs`), with the file-load and outbound
+  policy, USING graphs, the update timeout, the guard, `dryRun`, branch selection, the
+  commit message and author, and the receipt. HTTP adds `ifHead` and `message`
+  parameters, and refuses request parameters in a JSON body. Creating an update
+  definition needs `admin`. MCP offers stored updates as tools only when the server's
+  update tool is enabled, to callers that write the dataset on some branch, with the
+  arguments, preview-first flow, write annotations and result of `sparql_update`, on the
+  branch the call names.
 - **List parameters.** `Parameter` gains `list: true` with `minItems` and `maxItems`
-  (default at most 1,000). Each value is checked as a single value. The parameter's
-  variable is joined with a `VALUES` block at the top of the WHERE clause, which the
-  planner treats as any `VALUES` leaf. The HTTP form repeats the parameter
-  (`?city=a&city=b`), JSON takes an array, and the MCP tool's input schema declares an
-  array with bounds.
-- **Private queries.** A definition with `visibility: "private"` and an `owner` (set
-  from the authenticated principal, never from the body) is listed and run only for its
-  owner and for admins, never offered as an MCP tool to anyone else, and never leaks
-  existence or metadata. The per-owner cap is 200. The admin HTTP handlers (`list`,
-  `get`, `versions`, `run`, `put`, `delete`) all enforce visibility filtering.
+  (default at most 1,000), which bound a `default` too. Each value is checked as a single
+  value. The parameter's variable is joined with a `VALUES` block at the top of the
+  WHERE group, inside its FILTER, which the planner treats as any `VALUES` leaf. This is
+  the scope of an explicit `VALUES` there, so a nested group or subquery that uses the
+  variable on its own does not see it. The rewrite passes only the query's own solution
+  modifiers, a `VALUES` clause after the WHERE clause, the FILTER and BIND of the WHERE
+  group and the left operands of its joins, OPTIONALs and MINUSes. The values therefore
+  join with the first element of the group, where the parser puts a leading `VALUES`, and
+  the rewrite never enters a subquery. The parser cannot tell a WHERE clause of one
+  nested group from that group, or a trailing `VALUES` clause from a `VALUES` block that
+  ends the WHERE group, so in those forms the filters of the nested group see the values
+  too. An empty list is an empty `VALUES` block with no solutions. A definition has at most 16 list parameters and a run at most 10,000 list
+  values in all, which bounds the joins the rewrite adds. The HTTP form repeats the
+  parameter (`?city=a&city=b`), JSON takes an array, and the MCP tool's input schema
+  declares an array with bounds.
+- **Private queries.** Private definitions are scoped by owner. The catalog sets
+  `owner` from the caller's identity, which the anonymous and local callers lack, and a
+  caller resolves a name to its own private query first and then to the dataset query.
+  Another owner's query of the same name therefore answers as an unused name. A private
+  name that a dataset query has, and a dataset name that another owner's private query
+  has, are refused with `409`, so every caller sees one definition per name. Any reader
+  through the `query` endpoint keeps private queries, at most 200 per owner, counted on
+  every move into the owner's set. Admins name another owner with `?owner=` or the
+  `Sparkles-Query-Owner` header, keep the owner when they edit, and publish a private
+  query with its history. Each version is filtered by its own visibility, so readers of a
+  published query see none of its private versions. MCP tools, `similar_queries` and
+  resource subscriptions use the caller's own view, so another owner's query is never a
+  tool, a ranked example or a change notification, even for an admin.
 - **Format 2.** `queries.json` gains the `kind`, `owner`, `visibility`, `list`,
-  `minItems` and `maxItems` fields. Format 1 files are read as format 2 (the new fields
-  default to `query`, absent and `dataset`), and the first write stamps format 2.
+  `minItems` and `maxItems` fields, and a `private` map of owner to name to entry beside
+  `queries`. Format 1 files are read as format 2 (the new fields default to `query`,
+  absent and `dataset`), and the first write stamps format 2. An entry in `queries`
+  whose current version is private moves under its owner when the file is read.
+- **Local CLI and bindings.** `sparkles queries` keeps `kind` on a JSON put, collects a
+  repeated `--set` into a list and runs a stored update through the update engine. The
+  Python binding binds list parameters as list values of `bindings`, and refuses to run
+  a stored update. Both work on dataset-visible queries.
 - **Not built.** A `--server` mode for `sparkles queries` and the UI's private query
   list ([ROADMAP](../ROADMAP.md) item 1355).
 

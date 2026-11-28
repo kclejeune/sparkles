@@ -609,12 +609,14 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/{ds}/graphql/schema"
         | "/$/graphql/{ds}/versions"
         | "/$/graphql/{ds}/draft" => Dataset(Read),
+        // any reader keeps private stored queries of its own: the catalog requires admin
+        // for dataset-visible definitions, updates and other owners' queries
+        "/$/queries/{ds}/{name}" => Dataset(Read),
         "/$/reason/{ds}"
         | "/$/reason/{ds}/query"
         | "/$/text/{ds}"
         | "/$/geo/{ds}"
         | "/$/vector/{ds}/{name}"
-        | "/$/queries/{ds}/{name}"
         | "/$/mappings/{ds}/{name}"
         | "/$/snapshots/{ds}"
         | "/$/snapshots/{ds}/{name}"
@@ -667,7 +669,6 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/snapshots/{ds}/{name}"
         | "/$/snapshots/{ds}/{name}/text"
         | "/$/history/{ds}"
-        | "/$/queries/{ds}/{name}"
         // a stored mapping names connections, and can read any table they reach
         | "/$/mappings/{ds}/{name}"
         | "/$/validation/{ds}"
@@ -747,6 +748,12 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
 pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Endpoint> {
     let get = matches!(*method, Method::GET | Method::HEAD);
     Some(match route {
+        // a run of a stored query or update: the handler checks the query endpoint for
+        // a query, and write through the update endpoint for an update, once it knows
+        // which the definition is
+        "/{ds}/queries/{name}" if *method == Method::POST => return None,
+        // keeping a private query needs the query endpoint, as C16 says
+        "/$/queries/{ds}/{name}" if !get => Endpoint::Query,
         "/{ds}/sparql"
         | "/{ds}/query"
         | "/{ds}/explain"
@@ -1345,8 +1352,51 @@ pub async fn middleware(State(st): State<Arc<AppState>>, mut req: Request, next:
         crate::http::add_request_id(&mut r, id);
         return r;
     }
-    req.extensions_mut().insert(Principal::local());
+    let local = Principal::local();
+    mark_stored_update(&st, &local, &mut req);
+    req.extensions_mut().insert(local);
     next.run(req).await
+}
+
+/// Mark a `POST /{ds}/queries/{name}` whose definition, as `p` resolves it, is a stored
+/// update, so that the rate limiter and the memory admission behind this layer charge
+/// it as an update ([`crate::ratelimit::StoredUpdate`]).
+fn mark_stored_update(st: &AppState, p: &Principal, req: &mut Request) {
+    if req.method() != Method::POST {
+        return;
+    }
+    let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
+    if route != Some("/{ds}/queries/{name}") {
+        return;
+    }
+    let path = req.uri().path();
+    let mut segs = path.rsplitn(3, '/');
+    let (Some(name), Some(_), Some(ds)) = (segs.next(), segs.next(), segs.next()) else {
+        return;
+    };
+    let decode = |s: &str| {
+        percent_encoding::percent_decode_str(s)
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    let (ds, name) = (decode(ds.trim_start_matches('/')), decode(name));
+    let ds = super::split_branch(&ds).0.to_string();
+    let Some(open) = st.get(&ds) else {
+        return;
+    };
+    let owner = req
+        .headers()
+        .get(crate::http::queries::SPARKLES_QUERY_OWNER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let writes = open
+        .dataset
+        .queries()
+        .get_visible(&name, None, p.viewer(&ds, owner.as_deref()))
+        .is_some_and(|s| s.definition.kind == sparkles::stored::DefKind::Update);
+    if writes {
+        req.extensions_mut().insert(crate::ratelimit::StoredUpdate);
+    }
 }
 
 #[cfg(feature = "auth")]
@@ -1741,6 +1791,7 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
 
     // pass
     let report = report_of(&p, None);
+    mark_stored_update(st, &p, &mut req);
     req.extensions_mut().insert(p);
     let mut resp = next.run(req).await;
     if route.starts_with("/$/") && !resp.headers().contains_key(header::CACHE_CONTROL) {

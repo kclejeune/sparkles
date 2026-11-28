@@ -18,6 +18,9 @@ use std::sync::Arc;
 /// The longest tool name most clients accept.
 const MAX_TOOL_NAME: usize = 64;
 
+/// The most changed quads a stored update's dry run lists, as for `sparql_update`.
+const MAX_CHANGES: usize = 100;
+
 /// One stored query offered as a tool.
 pub struct StoredTool {
     pub name: String,
@@ -167,6 +170,10 @@ impl StoredTool {
                     json!({"type":"boolean","default":false,"description":"Preview the update without writing."}),
                 ),
                 (
+                    "changes",
+                    json!({"type":"integer","minimum":0,"maximum":MAX_CHANGES,"default":0,"description":"With dryRun, the number of changed quads to list."}),
+                ),
+                (
                     "ifHead",
                     json!({"type":"integer","minimum":0,"description":"The write proceeds only while this is the dataset's head commit."}),
                 ),
@@ -218,15 +225,16 @@ impl McpServer {
         if !self.shared.cfg.stored_queries {
             return Vec::new();
         }
-        let may_update = self.may_update(p);
+        // the server offers sparql_update (never on a read-only server)
+        let may_update = self.offers("sparql_update");
         let mut out: Vec<StoredTool> = Vec::new();
         for ds in self.visible(p) {
             if !p.can_at(&ds.name, Endpoint::Query, Level::Read) {
                 continue;
             }
-            let viewer = (!p.name.is_empty()).then(|| p.name.as_ref());
-            let is_admin = p.can(&ds.name, Level::Admin);
-            for (name, stored) in ds.dataset.queries().list_visible(viewer, is_admin) {
+            // the caller's own view, whatever its role: another owner's private query is
+            // never a tool, and one name has one entry
+            for (name, stored) in ds.dataset.queries().list_own(p.identity()) {
                 if !stored.definition.mcp {
                     continue;
                 }
@@ -234,9 +242,13 @@ impl McpServer {
                     continue;
                 };
                 // stored updates only when the server's update tool is enabled and the
-                // caller has write access
+                // caller writes the dataset on some branch; a call checks write through
+                // the update endpoint on the branch it names
                 if kind == Kind::Update
-                    && (!may_update || !p.can_at(&ds.name, Endpoint::Update, Level::Write))
+                    && (!may_update
+                        || !p
+                            .level_any_branch(&ds.name)
+                            .is_some_and(|l| l >= Level::Write))
                 {
                     continue;
                 }
@@ -333,40 +345,32 @@ impl Tools<'_> {
         self.run_sparql(a, bindings)
     }
 
-    /// Run a stored update tool with the preview-first flow of `sparql_update`.
+    /// Run a stored update tool with the preview-first flow of `sparql_update`, on the
+    /// branch the call names. The write arguments are reserved names of an update's
+    /// parameters, and each is parsed strictly, so a mistyped `dryRun` is an error and
+    /// never a write.
     fn stored_update(
         &self,
         tool: StoredTool,
         mut args: Map<String, Value>,
     ) -> Result<super::Outcome, ToolError> {
-        let params = &tool.stored.definition.parameters;
-        let mut take = |k: &str| -> Option<Value> {
-            if params.contains_key(k) {
-                None
-            } else {
-                args.remove(k)
-            }
-        };
-        let message_val = take("message");
-        let dry_run_val = take("dryRun");
-        let if_head_val = take("ifHead");
-        let timeout_val = take("timeoutSeconds");
-
-        let given: BTreeMap<String, Value> = args.into_iter().collect();
-        let prefixes_map = super::tools::dataset_prefixes(&tool.dataset);
-        let bindings = tool
-            .stored
-            .definition
-            .bind(&given, &prefixes_map)
-            .map_err(|e| ToolError::bad_argument(e.to_string()))?;
-
-        let timeout_secs = timeout_val.and_then(|v| v.as_f64());
+        let message: Option<String> = control(&mut args, "message")?;
+        let dry_run: bool = control(&mut args, "dryRun")?.unwrap_or(false);
+        let changes: usize = control(&mut args, "changes")?.unwrap_or(0);
+        let if_head: Option<u64> = control(&mut args, "ifHead")?;
+        let timeout_secs: Option<f64> = control(&mut args, "timeoutSeconds")?;
+        if changes > MAX_CHANGES {
+            return Err(ToolError::bad_argument(format!(
+                "changes must be at most {MAX_CHANGES}"
+            )));
+        }
+        if changes > 0 && !dry_run {
+            return Err(ToolError::bad_argument("changes needs dryRun"));
+        }
         let timeout = self.timeout(timeout_secs)?;
-        let dry_run = dry_run_val.and_then(|v| v.as_bool()).unwrap_or(false);
-        let if_head = if_head_val.and_then(|v| v.as_u64());
-
+        // the dataset on the branch the call names, not the main the tool was listed from
+        let ds = self.dataset(Some(&tool.dataset.name))?;
         let p = &self.call.principal;
-        let ds = &tool.dataset;
         if !p.can(&ds.name, Level::Write) || !p.can_at(&ds.name, Endpoint::Update, Level::Write) {
             return Err(ToolError::new(
                 "forbidden",
@@ -378,8 +382,14 @@ impl Tools<'_> {
             )
             .hint("this caller may only read the dataset"));
         }
-
-        let message = self.commit_message(message_val.as_ref().and_then(|v| v.as_str()))?;
+        let given: BTreeMap<String, Value> = args.into_iter().collect();
+        let prefixes_map = super::tools::dataset_prefixes(&ds);
+        let bindings = tool
+            .stored
+            .definition
+            .bind(&given, &prefixes_map)
+            .map_err(|e| ToolError::bad_argument(e.to_string()))?;
+        let message = self.commit_message(message.as_deref())?;
 
         let prefixes = super::render::Prefixes::new(&prefixes_map);
         let names = prefixes.names();
@@ -398,7 +408,7 @@ impl Tools<'_> {
             cancel: Some(self.call.cancel.clone()),
             cancellation: None,
             report_limit: None,
-            message,
+            message: message.clone(),
             author: crate::http::author(&self.call.principal),
             precondition: if_head.map(super::update::if_head),
             no_wait: false,
@@ -406,7 +416,7 @@ impl Tools<'_> {
             before_publish: None,
             graphs: opts.graphs.clone(),
             dry_run: dry_run.then_some(sparkles::preview::DryRun {
-                changes: 0,
+                changes,
                 all_changes: false,
                 max_changes: 0,
                 retain_states: false,
@@ -414,13 +424,12 @@ impl Tools<'_> {
             }),
         };
         let restricted = opts.graphs.is_some();
-        let query_text = tool.stored.definition.query.clone();
         let t0 = std::time::Instant::now();
         let elapsed = || (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
 
         match sparkles::sparql::update::update_as(
             &ds.store,
-            &query_text,
+            &tool.stored.definition.query,
             &opts,
             sparkles::commit::CommitKind::Update,
         ) {
@@ -430,35 +439,44 @@ impl Tools<'_> {
                     &preview,
                     &prefixes,
                     restricted,
-                    0,
+                    changes,
                     elapsed(),
                 )))
             }
-            Err(e) => {
-                if matches!(e, sparkles::Error::Rejected(_)) && restricted {
-                    Err(ToolError::new(
-                        "validation-failed",
-                        422,
-                        "the update does not conform to the dataset's validation guard; nothing was written",
-                    ))
-                } else {
-                    Err(ctx.engine(e))
-                }
-            }
+            Err(sparkles::Error::Rejected(_)) if restricted => Err(ToolError::new(
+                "validation-failed",
+                422,
+                "the update does not conform to the dataset's validation guard; nothing was written",
+            )),
+            Err(e) => Err(ctx.engine(e)),
             Ok(stats) => {
-                let receipt = stats.commit.as_ref().expect("update receipts");
-                let mut body = json!({
-                    "dataset": ds.name,
-                    "commit": receipt.commit,
-                    "inserted": stats.inserted,
-                    "deleted": stats.deleted,
-                    "elapsed_ms": elapsed(),
-                });
-                if let Some(m) = &receipt.annotation.message {
-                    body["message"] = json!(m);
-                }
-                Ok(super::Outcome::Structured(body))
+                let Some(receipt) = stats.commit else {
+                    return Err(ToolError::internal(&self.call.request_id));
+                };
+                Ok(super::Outcome::Structured(super::update::write_outcome(
+                    &ds.name,
+                    &receipt,
+                    stats.inserted,
+                    stats.deleted,
+                    message.as_deref(),
+                    restricted,
+                    elapsed(),
+                )))
             }
         }
+    }
+}
+
+/// The write argument `k` of a stored update's tool, or `None` when absent or null; a
+/// value of another type is a bad argument.
+fn control<T: serde::de::DeserializeOwned>(
+    args: &mut Map<String, Value>,
+    k: &str,
+) -> Result<Option<T>, ToolError> {
+    match args.remove(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v)
+            .map(Some)
+            .map_err(|e| ToolError::bad_argument(format!("{k}: {e}"))),
     }
 }

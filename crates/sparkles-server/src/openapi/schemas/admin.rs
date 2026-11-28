@@ -254,8 +254,10 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         "dataset": string(),
         "query": string(),
         "description": string(),
-        "kind": string_enum(&["SELECT", "ASK", "CONSTRUCT", "DESCRIBE"]),
-        "parameters": { "type": "object", "additionalProperties": true, "description": "The parameters by name, with their types and defaults." },
+        "kind": { "type": "string", "enum": ["SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "UPDATE"], "description": "The SPARQL form of the definition." },
+        "visibility": { "type": "string", "enum": ["dataset", "private"], "description": "`dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins." },
+        "owner": { "type": "string", "description": "The owner of a private definition, set by the server from the caller. A PUT ignores it." },
+        "parameters": { "type": "object", "additionalProperties": true, "description": "The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default)." },
         "results": { "type": "object", "additionalProperties": true },
         "mcp": { "type": "boolean", "description": "Whether the MCP server offers it as a tool." },
         "questions": { "type": "array", "items": string(), "maxItems": 20, "description": "Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them." },
@@ -266,7 +268,17 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         "StoredQuery",
         doc(
             obj(&["query"], members.clone()),
-            "A stored query definition. A PUT sends `query` and the optional members, and reads add `name`, `dataset`, `kind` and `version`.",
+            "A stored query or update definition, as reads and PUT responses give it, with `name`, `dataset`, `kind`, `owner` and `version`.",
+            "stored-queries",
+        ),
+    );
+    let mut input = members.clone();
+    input.as_object_mut().expect("an object")["kind"] = json!({ "type": "string", "enum": ["query", "update", "SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "UPDATE"], "description": "`query` (the default) or `update`. The SPARQL forms that reads give are accepted too, so a definition read back can be stored again." });
+    put(
+        "StoredQueryInput",
+        doc(
+            obj(&["query"], input),
+            "A stored query or update definition as a PUT sends it, with `query` and the optional members. The server sets `name`, `dataset`, `owner` and `version`, and ignores them in the body.",
             "stored-queries",
         ),
     );

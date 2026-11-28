@@ -101,6 +101,21 @@ impl Class {
     }
 }
 
+/// Put in a request's extensions by the auth layer when a `POST /{ds}/queries/{name}`
+/// runs a stored update, which [`classify_request`] charges as an update.
+#[derive(Clone, Copy, Debug)]
+pub struct StoredUpdate;
+
+/// [`classify`] for a request, with a stored update's run as [`Class::Update`].
+pub fn classify_request(route: Option<&str>, req: &Request) -> Option<Class> {
+    let class = classify(route, req.method(), req.uri(), req.headers());
+    if class == Some(Class::Query) && req.extensions().get::<StoredUpdate>().is_some() {
+        Some(Class::Update)
+    } else {
+        class
+    }
+}
+
 /// The class of a request (`None`: never limited), from its matched route template.
 pub fn classify(
     route: Option<&str>,
@@ -1890,7 +1905,7 @@ pub async fn admit(
 /// and counted): the class limits.
 pub async fn limit(State(rl): State<Arc<RateLimiter>>, req: Request, next: Next) -> Response {
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
-    let Some(class) = classify(route, req.method(), req.uri(), req.headers()) else {
+    let Some(class) = classify_request(route, &req) else {
         return next.run(req).await;
     };
     let dataset = dataset_of(route, req.uri());

@@ -283,8 +283,7 @@ async fn subscriptions_stream_over_http() {
                     "anything",
                     d,
                     sparkles::stored::Change::default(),
-                    None,
-                    true,
+                    sparkles::stored::Viewer::TRUSTED,
                 )
                 .unwrap();
             added = true;
@@ -1417,7 +1416,12 @@ mod auth {
         .unwrap();
         s.state.datasets()["my.data"]
             .queries
-            .put("q", def, sparkles::stored::Change::default(), None, true)
+            .put(
+                "q",
+                def,
+                sparkles::stored::Change::default(),
+                sparkles::stored::Viewer::TRUSTED,
+            )
             .unwrap();
         let alice = b("alice");
         let h = [("authorization", alice.as_str())];
@@ -1947,8 +1951,7 @@ mod auth {
                 "foxes",
                 def,
                 sparkles::stored::Change::default(),
-                None,
-                true,
+                sparkles::stored::Viewer::TRUSTED,
             )
             .unwrap();
         let call = |user: &'static str, name: &'static str, args: J| {

@@ -520,7 +520,14 @@ fn run_op(
             }
             let pattern = super::rdfs::apply(&ctx, pattern);
             // list bindings: inject VALUES blocks into the WHERE clause
-            let pattern = super::inject_list_values(pattern.into_owned(), &req.opts.list_bindings);
+            let pattern = match super::inject_list_values(
+                &pattern,
+                &req.opts.list_bindings,
+                super::ListTarget::Update,
+            )? {
+                Some(p) => std::borrow::Cow::Owned(p),
+                None => pattern,
+            };
             let mut planner = Planner::new(&ctx);
             // initial bindings: substitute variables in the WHERE clause
             for (name, term) in &req.opts.initial_bindings {

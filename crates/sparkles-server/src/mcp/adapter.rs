@@ -548,7 +548,13 @@ impl ServerHandler for Adapter {
             tool.title = Some(format!("{} ({})", st.query, st.dataset.name));
             tool.description = Some(Cow::Owned(st.description()));
             tool.input_schema = object(&st.input_schema(cfg.max_rows, timeout.clone()));
-            tool.annotations = Some(ToolAnnotations::new().read_only(true).open_world(false));
+            // a stored update writes, as sparql_update does
+            let writes = st.kind == sparkles::stored::Kind::Update;
+            let mut a = ToolAnnotations::new().read_only(!writes).open_world(false);
+            if writes {
+                a = a.destructive(true).idempotent(false);
+            }
+            tool.annotations = Some(a);
             tool.name = Cow::Owned(st.name);
             tools.push(tool);
         }

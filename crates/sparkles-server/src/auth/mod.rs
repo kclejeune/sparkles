@@ -877,6 +877,24 @@ impl Principal {
         self.kind == Kind::Anonymous
     }
 
+    /// The name that identifies this caller as the owner of private stored queries:
+    /// `None` for the anonymous and the local caller, which have no identity of their
+    /// own.
+    pub fn identity(&self) -> Option<&str> {
+        (!self.is_anonymous() && !self.is_local() && !self.name.is_empty())
+            .then_some(self.name.as_ref())
+    }
+
+    /// This caller as the stored-query catalog sees it on dataset `ds`, naming the
+    /// private queries of `owner` when given.
+    pub fn viewer<'a>(&'a self, ds: &str, owner: Option<&'a str>) -> sparkles::stored::Viewer<'a> {
+        sparkles::stored::Viewer {
+            name: self.identity(),
+            admin: self.can(ds, Level::Admin),
+            owner,
+        }
+    }
+
     /// Session and proxy principals: the browser attaches their credential by itself.
     pub fn is_ambient(&self) -> bool {
         matches!(self.scheme, Scheme::Session | Scheme::Proxy)

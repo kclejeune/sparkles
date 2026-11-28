@@ -257,15 +257,18 @@ fn versions_and_persistence() {
                 dataset_commit: Some(4),
                 if_version: Some(0),
             },
-            Some("ann"),
-            true,
+            Viewer {
+                name: Some("ann"),
+                admin: true,
+                owner: None,
+            },
         )
         .unwrap();
     assert!(s1.changed && s1.created);
     assert_eq!(s1.stored.version.version, 1);
     assert_eq!(s1.stored.version.parent, None);
     let again = c
-        .put("adults", d1.clone(), Change::default(), None, true)
+        .put("adults", d1.clone(), Change::default(), Viewer::TRUSTED)
         .unwrap();
     assert!(!again.changed);
     assert_eq!(again.stored.version.version, 1);
@@ -279,19 +282,18 @@ fn versions_and_persistence() {
                 if_version: Some(0),
                 ..Default::default()
             },
-            None,
-            true,
+            Viewer::TRUSTED,
         )
         .unwrap_err();
     assert!(matches!(e, Error::PreconditionFailed(_)), "{e}");
     let s2 = c
-        .put("adults", d2.clone(), Change::default(), None, true)
+        .put("adults", d2.clone(), Change::default(), Viewer::TRUSTED)
         .unwrap();
     assert_eq!(s2.stored.version.version, 2);
     assert_eq!(s2.stored.version.parent, Some(1));
     assert_ne!(s2.stored.version.digest, s1.stored.version.digest);
     assert!(
-        c.put("bad name", d1.clone(), Change::default(), None, true)
+        c.put("bad name", d1.clone(), Change::default(), Viewer::TRUSTED)
             .is_err()
     );
     let c2 = Catalog::open(Some(dir.path())).unwrap();
@@ -308,9 +310,9 @@ fn versions_and_persistence() {
         c2.get("adults", Some(1)).unwrap().version.author.as_deref(),
         Some("ann")
     );
-    assert!(c2.delete("adults", Some(1), None, true).is_err());
-    assert!(c2.delete("adults", None, None, true).unwrap());
-    assert!(!c2.delete("adults", None, None, true).unwrap());
+    assert!(c2.delete("adults", Some(1), Viewer::TRUSTED).is_err());
+    assert!(c2.delete("adults", None, Viewer::TRUSTED).unwrap());
+    assert!(!c2.delete("adults", None, Viewer::TRUSTED).unwrap());
     assert!(!dir.path().join(FILE).exists());
 }
 
@@ -323,7 +325,7 @@ fn old_versions_are_dropped() {
             json!({ "min": { "type": "integer", "default": 18 } }),
         );
         d.description = Some(format!("v{i}"));
-        c.put("q", d, Change::default(), None, true).unwrap();
+        c.put("q", d, Change::default(), Viewer::TRUSTED).unwrap();
     }
     let v = c.versions("q").unwrap();
     assert_eq!(v.len(), MAX_VERSIONS);
@@ -429,45 +431,537 @@ fn list_parameters() {
 #[test]
 fn private_queries() {
     let c = Catalog::open(None).unwrap();
+    let alice = Viewer::user("alice");
+    let bob = Viewer::user("bob");
+    let admin = Viewer {
+        name: Some("root"),
+        admin: true,
+        owner: None,
+    };
     let mut priv_def = def(
         PEOPLE,
         json!({ "min": { "type": "integer", "default": 18 } }),
     );
     priv_def.visibility = Visibility::Private;
-    priv_def.owner = Some("alice".into());
-    c.put(
-        "my-query",
-        priv_def.clone(),
-        Change::default(),
-        Some("alice"),
-        false,
-    )
-    .unwrap();
-    assert_eq!(c.list_visible(Some("alice"), false).len(), 1);
-    assert_eq!(c.list_visible(Some("bob"), false).len(), 0);
-    assert_eq!(c.list_visible(None, true).len(), 1);
+    // the catalog sets the owner, whatever the definition says
+    priv_def.owner = Some("mallory".into());
+    let saved = c
+        .put("my-query", priv_def.clone(), Change::default(), alice)
+        .unwrap();
+    assert_eq!(saved.stored.definition.owner.as_deref(), Some("alice"));
+    assert_eq!(c.list_visible(alice).len(), 1);
+    assert_eq!(c.list_visible(bob).len(), 0);
+    assert_eq!(c.list_visible(admin).len(), 1);
+    assert!(c.list_own(Some("root")).is_empty());
+    assert!(c.get_visible("my-query", None, alice).is_some());
+    assert!(c.get_visible("my-query", None, bob).is_none());
+    assert!(c.versions_visible("my-query", bob).is_none());
+    // an admin reaches another owner's query only by naming it
+    assert!(c.get_visible("my-query", None, admin).is_none());
     assert!(
-        c.get_visible("my-query", None, Some("alice"), false)
+        c.get_visible("my-query", None, admin.with_owner(Some("alice")))
             .is_some()
     );
+    // bob cannot name alice
     assert!(
-        c.get_visible("my-query", None, Some("bob"), false)
+        c.get_visible("my-query", None, bob.with_owner(Some("alice")))
             .is_none()
     );
-    assert!(c.get_visible("my-query", None, None, true).is_some());
 
-    let e = c.delete("my-query", None, Some("bob"), false).unwrap();
-    assert!(!e);
+    // bob's create of the same name succeeds, so it reveals nothing of alice's, also
+    // with If-None-Match
+    let mut bobs = priv_def.clone();
+    bobs.query = "SELECT ?name WHERE { ?p <http://ex.org/name> ?name ; <http://ex.org/age> ?age FILTER(?age > ?min) }".into();
+    let created = c
+        .put(
+            "my-query",
+            bobs,
+            Change {
+                if_version: Some(0),
+                ..Default::default()
+            },
+            bob,
+        )
+        .unwrap();
+    assert!(created.created);
+    assert_eq!(c.count_owned("alice"), 1);
+    assert_eq!(c.count_owned("bob"), 1);
+    assert_ne!(
+        c.get_visible("my-query", None, alice)
+            .unwrap()
+            .definition
+            .query,
+        c.get_visible("my-query", None, bob)
+            .unwrap()
+            .definition
+            .query
+    );
+    // a delete by version tag of a hidden query answers as an unused name
+    assert!(!c.delete("other", Some(1), bob).unwrap());
 
-    assert!(c.delete("my-query", None, Some("alice"), false).unwrap());
-
+    // a dataset-visible definition needs an admin
     let mut shared = def(PEOPLE, json!({}));
     shared.visibility = Visibility::Dataset;
     let e = c
-        .put("shared", shared, Change::default(), Some("alice"), false)
+        .put("shared", shared.clone(), Change::default(), alice)
         .unwrap_err()
         .to_string();
     assert!(e.contains("admin"), "{e}");
+    // an admin's dataset query may not take a name that a private query has
+    let e = c
+        .put("my-query", shared.clone(), Change::default(), admin)
+        .unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e}");
+    c.put("shared", shared.clone(), Change::default(), admin)
+        .unwrap();
+    // and a private query may not take a dataset query's name, which every reader sees
+    let e = c
+        .put("shared", priv_def.clone(), Change::default(), alice)
+        .unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e}");
+    assert!(matches!(
+        c.delete("shared", None, alice),
+        Err(Error::NotPermitted(_))
+    ));
+
+    // an admin's edit keeps the owner
+    let mut edit = priv_def.clone();
+    edit.description = Some("edited".into());
+    let saved = c
+        .put(
+            "my-query",
+            edit,
+            Change::default(),
+            admin.with_owner(Some("alice")),
+        )
+        .unwrap();
+    assert_eq!(saved.stored.definition.owner.as_deref(), Some("alice"));
+    assert_eq!(saved.stored.version.version, 2);
+
+    // bob's delete never reaches alice's query
+    assert!(c.delete("my-query", None, bob).unwrap());
+    assert!(c.get_visible("my-query", None, alice).is_some());
+    assert!(!c.delete("my-query", None, bob).unwrap());
+    assert!(c.delete("my-query", None, alice).unwrap());
+    assert_eq!(c.count_owned("alice"), 0);
+}
+
+#[test]
+fn published_queries_keep_their_private_past() {
+    let c = Catalog::open(None).unwrap();
+    let alice = Viewer::user("alice");
+    let bob = Viewer::user("bob");
+    let admin = Viewer {
+        name: Some("root"),
+        admin: true,
+        owner: None,
+    };
+    let mut d = def(PEOPLE, json!({ "min": { "type": "integer" } }));
+    d.visibility = Visibility::Private;
+    c.put("q", d.clone(), Change::default(), alice).unwrap();
+    let mut published = d.clone();
+    published.visibility = Visibility::Dataset;
+    published.description = Some("shared now".into());
+    let saved = c
+        .put(
+            "q",
+            published,
+            Change::default(),
+            admin.with_owner(Some("alice")),
+        )
+        .unwrap();
+    assert_eq!(saved.stored.version.version, 2);
+    assert_eq!(saved.stored.definition.owner, None);
+    assert_eq!(c.count_owned("alice"), 0);
+    // bob sees the published version and not the private one before it
+    assert!(c.get_visible("q", None, bob).is_some());
+    assert!(c.get_visible("q", Some(1), bob).is_none());
+    let versions: Vec<u64> = c
+        .versions_visible("q", bob)
+        .unwrap()
+        .iter()
+        .map(|v| v.version)
+        .collect();
+    assert_eq!(versions, [2]);
+    // the owner still sees its own past
+    assert!(c.get_visible("q", Some(1), alice).is_some());
+    assert_eq!(c.versions_visible("q", alice).unwrap().len(), 2);
+}
+
+#[test]
+fn per_owner_cap_counts_every_move() {
+    let c = Catalog::open(None).unwrap();
+    let alice = Viewer::user("alice");
+    let mut d = def(PEOPLE, json!({ "min": { "type": "integer" } }));
+    d.visibility = Visibility::Private;
+    for i in 0..MAX_PER_OWNER {
+        c.put(&format!("q{i}"), d.clone(), Change::default(), alice)
+            .unwrap();
+    }
+    let e = c
+        .put("one-more", d.clone(), Change::default(), alice)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("maximum"), "{e}");
+    // an edit of an existing one is not a move
+    let mut edit = d.clone();
+    edit.description = Some("x".into());
+    c.put("q0", edit, Change::default(), alice).unwrap();
+    // an admin's move of a dataset query under its own full set is refused too
+    let admin = Viewer {
+        name: Some("alice"),
+        admin: true,
+        owner: None,
+    };
+    let mut shared = d.clone();
+    shared.visibility = Visibility::Dataset;
+    c.put("shared", shared, Change::default(), Viewer::TRUSTED)
+        .unwrap();
+    let e = c
+        .put("shared", d.clone(), Change::default(), admin)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("maximum"), "{e}");
+}
+
+#[test]
+fn private_queries_persist_under_their_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Catalog::open(Some(dir.path())).unwrap();
+    let mut d = def(PEOPLE, json!({ "min": { "type": "integer" } }));
+    d.visibility = Visibility::Private;
+    c.put("q", d, Change::default(), Viewer::user("alice"))
+        .unwrap();
+    let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+    let j: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["format"], 2);
+    assert!(j["queries"].as_object().unwrap().is_empty());
+    assert!(j["private"]["alice"]["q"].is_object());
+    let c2 = Catalog::open(Some(dir.path())).unwrap();
+    assert!(c2.get_visible("q", None, Viewer::user("alice")).is_some());
+    assert!(c2.get_visible("q", None, Viewer::user("bob")).is_none());
+    // a private entry found among the dataset queries is moved under its owner
+    let misplaced = r#"{"format":2,"queries":{"m":{"versions":[{"version":1,"created":"2026-01-01T00:00:00Z","digest":"abc","definition":{"query":"SELECT * WHERE { ?s ?p ?o }","visibility":"private","owner":"carol"}}]}}}"#;
+    std::fs::write(dir.path().join(FILE), misplaced).unwrap();
+    let c3 = Catalog::open(Some(dir.path())).unwrap();
+    assert!(c3.get_visible("m", None, Viewer::user("bob")).is_none());
+    assert!(c3.get_visible("m", None, Viewer::user("carol")).is_some());
+}
+
+#[test]
+fn empty_lists_bind_no_rows() {
+    let s = store();
+    let select = def(
+        "SELECT ?name WHERE { ?p <http://ex.org/name> ?name }",
+        json!({ "p": { "type": "iri", "list": true, "required": false } }),
+    );
+    let rows = |b: Bindings| {
+        let opts = QueryOptions {
+            list_bindings: b.lists,
+            ..Default::default()
+        };
+        query(s.snapshot(), &select.query, &opts)
+            .unwrap()
+            .test_application_rows()
+            .len()
+    };
+    // an explicit empty list: an empty VALUES block, no rows
+    let b = select
+        .bind(&given(json!({ "p": [] })), &prefixes())
+        .unwrap();
+    assert_eq!(b.lists.len(), 1);
+    assert_eq!(rows(b), 0);
+    // an empty default: no rows
+    let mut with_default = select.clone();
+    with_default.parameters.get_mut("p").unwrap().default = Some(json!([]));
+    with_default.check().unwrap();
+    assert_eq!(
+        rows(with_default.bind(&given(json!({})), &prefixes()).unwrap()),
+        0
+    );
+    // an optional list left out stays unbound, as an optional parameter does
+    let b = select.bind(&given(json!({})), &prefixes()).unwrap();
+    assert!(b.lists.is_empty());
+    assert!(rows(b) > 0);
+
+    // an update with an empty list deletes nothing
+    let upd: Definition = serde_json::from_value(json!({
+        "kind": "update",
+        "query": "DELETE { ?p <http://ex.org/name> ?n } WHERE { ?p <http://ex.org/name> ?n }",
+        "parameters": { "p": { "type": "iri", "list": true } }
+    }))
+    .unwrap();
+    upd.check().unwrap();
+    let b = upd.bind(&given(json!({ "p": [] })), &prefixes()).unwrap();
+    let count = || {
+        query(
+            s.snapshot(),
+            "SELECT * WHERE { ?s ?p ?o }",
+            &QueryOptions::default(),
+        )
+        .unwrap()
+        .test_application_rows()
+        .len()
+    };
+    let before = count();
+    let opts = QueryOptions {
+        list_bindings: b.lists,
+        ..Default::default()
+    };
+    crate::sparql::update::update(&s, &upd.query, &opts).unwrap();
+    assert_eq!(count(), before);
+    // a list of one deletes that one
+    let b = upd
+        .bind(&given(json!({ "p": ["<http://ex.org/a>"] })), &prefixes())
+        .unwrap();
+    let opts = QueryOptions {
+        list_bindings: b.lists,
+        ..Default::default()
+    };
+    crate::sparql::update::update(&s, &upd.query, &opts).unwrap();
+    assert_eq!(count(), before - 1);
+}
+
+#[test]
+fn list_bindings_match_explicit_values() {
+    let s = store();
+    let run = |q: &str, lists: Vec<(String, Vec<Term>)>| {
+        let opts = QueryOptions {
+            list_bindings: lists,
+            ..Default::default()
+        };
+        let mut rows: Vec<String> = query(s.snapshot(), q, &opts)
+            .unwrap()
+            .test_application_rows()
+            .into_iter()
+            .map(|r| format!("{r:?}"))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let a = Term::NamedNode(NamedNode::new("http://ex.org/a").unwrap());
+    let c = Term::NamedNode(NamedNode::new("http://ex.org/c").unwrap());
+    let list = vec![("who".to_string(), vec![a, c])];
+    let values = "VALUES ?who { <http://ex.org/a> <http://ex.org/c> }";
+    // an outer FILTER on the list variable
+    let q = "SELECT ?name WHERE { ?p <http://ex.org/name> ?name FILTER(?p = ?who) }";
+    let explicit = format!(
+        "SELECT ?name WHERE {{ {values} ?p <http://ex.org/name> ?name FILTER(?p = ?who) }}"
+    );
+    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
+    assert_eq!(run(q, list.clone()).len(), 2);
+    // a WHERE group that is one subquery with LIMIT and a projection
+    let q = "SELECT ?name WHERE { { SELECT ?p ?name WHERE { ?p <http://ex.org/name> ?name } ORDER BY ?name LIMIT 10 } FILTER(?p = ?who) }";
+    let explicit = format!(
+        "SELECT ?name WHERE {{ {values} {{ SELECT ?p ?name WHERE {{ ?p <http://ex.org/name> ?name }} ORDER BY ?name LIMIT 10 }} FILTER(?p = ?who) }}"
+    );
+    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
+    assert_eq!(run(q, list.clone()).len(), 2);
+    // a subquery with its own LIMIT that is the whole WHERE group
+    let q = "SELECT ?name WHERE { { SELECT ?name WHERE { ?p <http://ex.org/name> ?name FILTER(?p = ?who) } LIMIT 10 } }";
+    let explicit = format!(
+        "SELECT ?name WHERE {{ {values} {{ SELECT ?name WHERE {{ ?p <http://ex.org/name> ?name FILTER(?p = ?who) }} LIMIT 10 }} }}"
+    );
+    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
+    assert!(run(q, list.clone()).is_empty());
+    // a filter in a nested group sees the variable unbound, as with explicit VALUES
+    let q = "SELECT ?name WHERE { ?x <http://ex.org/age> ?age { ?p <http://ex.org/name> ?name FILTER(?p = ?who) } }";
+    let explicit = format!(
+        "SELECT ?name WHERE {{ {values} ?x <http://ex.org/age> ?age {{ ?p <http://ex.org/name> ?name FILTER(?p = ?who) }} }}"
+    );
+    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
+    assert!(run(q, list.clone()).is_empty());
+    // a WHERE clause of one nested group parses as that group, so its filter sees the list
+    let q = "SELECT ?name WHERE { { ?p <http://ex.org/name> ?name FILTER(?p = ?who) } }";
+    assert_eq!(run(q, list.clone()).len(), 2);
+    // aggregates and HAVING see the list
+    let q = "SELECT (COUNT(?p) AS ?n) WHERE { ?p <http://ex.org/name> ?name FILTER(?p = ?who) } HAVING(COUNT(?p) > 0)";
+    let explicit = format!(
+        "SELECT (COUNT(?p) AS ?n) WHERE {{ {values} ?p <http://ex.org/name> ?name FILTER(?p = ?who) }} HAVING(COUNT(?p) > 0)"
+    );
+    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
+    assert_eq!(run(q, list.clone()).len(), 1);
+    // a VALUES clause after the WHERE clause leaves the filters of the WHERE group in reach
+    let q = "SELECT ?name WHERE { ?p <http://ex.org/name> ?name FILTER(?p = ?who) } VALUES ?name { \"Ann\" \"Bob\" }";
+    let explicit = format!(
+        "SELECT ?name WHERE {{ {values} ?p <http://ex.org/name> ?name FILTER(?p = ?who) }} VALUES ?name {{ \"Ann\" \"Bob\" }}"
+    );
+    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
+    assert_eq!(run(q, list.clone()).len(), 1);
+    // OPTIONAL and MINUS see the list, as later elements of the group see a leading VALUES
+    for (q, n) in [
+        (
+            "SELECT ?p ?n WHERE { ?p <http://ex.org/age> ?age OPTIONAL { ?p <http://ex.org/name> ?n FILTER(?p = ?who) } }",
+            6,
+        ),
+        (
+            "SELECT ?x ?n WHERE { ?x <http://ex.org/name> ?n OPTIONAL { ?x <http://ex.org/knows> ?who } }",
+            6,
+        ),
+        (
+            "SELECT ?x WHERE { ?x <http://ex.org/name> ?n MINUS { ?x <http://ex.org/knows> ?who } }",
+            5,
+        ),
+    ] {
+        let explicit = q.replacen("WHERE { ", &format!("WHERE {{ {values} "), 1);
+        assert_eq!(run(q, list.clone()), run(&explicit, vec![]), "{q}");
+        assert_eq!(run(q, list.clone()).len(), n, "{q}");
+    }
+    // CONSTRUCT, whose WHERE group is a subquery with an outer filter
+    let triples = |q: &str, lists: Vec<(String, Vec<Term>)>| {
+        let opts = QueryOptions {
+            list_bindings: lists,
+            ..Default::default()
+        };
+        query(s.snapshot(), q, &opts).unwrap().triples().len()
+    };
+    let q = "CONSTRUCT { ?p <http://ex.org/picked> true } WHERE { { SELECT ?p WHERE { ?p <http://ex.org/name> ?name } } FILTER(?p = ?who) }";
+    let explicit = format!(
+        "CONSTRUCT {{ ?p <http://ex.org/picked> true }} WHERE {{ {values} {{ SELECT ?p WHERE {{ ?p <http://ex.org/name> ?name }} }} FILTER(?p = ?who) }}"
+    );
+    assert_eq!(triples(q, list.clone()), triples(&explicit, vec![]));
+    assert_eq!(triples(q, list.clone()), 2);
+
+    // ASK, whose WHERE group is a subquery and an outer filter
+    let ask = |q: &str, lists: Vec<(String, Vec<Term>)>| {
+        let opts = QueryOptions {
+            list_bindings: lists,
+            ..Default::default()
+        };
+        query(s.snapshot(), q, &opts).unwrap().boolean
+    };
+    let q = "ASK { { SELECT ?p WHERE { ?p <http://ex.org/name> ?name } } FILTER(?p = ?who) }";
+    let explicit = format!(
+        "ASK {{ {values} {{ SELECT ?p WHERE {{ ?p <http://ex.org/name> ?name }} }} FILTER(?p = ?who) }}"
+    );
+    assert_eq!(ask(q, list.clone()), ask(&explicit, vec![]));
+    assert!(ask(q, list.clone()));
+    let none = vec![(
+        "who".to_string(),
+        vec![Term::NamedNode(NamedNode::new("http://ex.org/z").unwrap())],
+    )];
+    assert!(!ask(q, none));
+
+    // an update whose WHERE group is a subquery and an outer filter deletes what the list names
+    let a = Term::NamedNode(NamedNode::new("http://ex.org/a").unwrap());
+    let count = || {
+        query(
+            s.snapshot(),
+            "SELECT * WHERE { ?s ?p ?o }",
+            &QueryOptions::default(),
+        )
+        .unwrap()
+        .test_application_rows()
+        .len()
+    };
+    let before = count();
+    let opts = QueryOptions {
+        list_bindings: vec![("who".to_string(), vec![a])],
+        ..Default::default()
+    };
+    crate::sparql::update::update(
+        &s,
+        "DELETE { ?s ?p ?o } WHERE { { SELECT ?s ?p ?o WHERE { ?s ?p ?o } } FILTER(?s = ?who) }",
+        &opts,
+    )
+    .unwrap();
+    // ex:a has a name and an age
+    assert_eq!(count(), before - 2);
+
+    // an update with MINUS deletes what a leading VALUES would
+    let s = store();
+    let names = || {
+        query(
+            s.snapshot(),
+            "SELECT * WHERE { ?s <http://ex.org/name> ?o }",
+            &QueryOptions::default(),
+        )
+        .unwrap()
+        .test_application_rows()
+        .len()
+    };
+    let b = Term::NamedNode(NamedNode::new("http://ex.org/b").unwrap());
+    let opts = QueryOptions {
+        list_bindings: vec![("who".to_string(), vec![b])],
+        ..Default::default()
+    };
+    crate::sparql::update::update(
+        &s,
+        "DELETE { ?x <http://ex.org/name> ?n } WHERE { ?x <http://ex.org/name> ?n MINUS { ?x <http://ex.org/knows> ?who } }",
+        &opts,
+    )
+    .unwrap();
+    // ex:c knows ex:a, not ex:b, so MINUS keeps it and every name goes
+    assert_eq!(names(), 0);
+}
+
+#[test]
+fn list_bounds_are_checked() {
+    let mut d = def(
+        "SELECT ?p WHERE { ?p ?q ?o }",
+        json!({ "p": { "type": "iri", "list": true, "minItems": 2, "maxItems": 3 } }),
+    );
+    d.check().unwrap();
+    // a default must fit the bounds too
+    d.parameters.get_mut("p").unwrap().default = Some(json!(["<http://ex.org/a>"]));
+    let e = d.check().unwrap_err().to_string();
+    assert!(e.contains("minimum"), "{e}");
+    d.parameters.get_mut("p").unwrap().default = Some(json!([
+        "<http://ex.org/a>",
+        "<http://ex.org/b>",
+        "<http://ex.org/c>",
+        "<http://ex.org/d>"
+    ]));
+    let e = d.check().unwrap_err().to_string();
+    assert!(e.contains("maximum"), "{e}");
+    // too many list parameters
+    let mut params = serde_json::Map::new();
+    let mut text = String::from("SELECT * WHERE { ");
+    for i in 0..=MAX_LIST_PARAMS {
+        params.insert(format!("v{i}"), json!({ "type": "iri", "list": true }));
+        text.push_str(&format!("?s ?p ?v{i} . "));
+    }
+    text.push('}');
+    let many = def(&text, Value::Object(params));
+    let e = many.check().unwrap_err().to_string();
+    assert!(e.contains("list parameters"), "{e}");
+    // the values of all lists of one run together stay under the ceiling of one list
+    let two = def(
+        "SELECT * WHERE { ?a ?p ?b }",
+        json!({
+            "a": { "type": "iri", "list": true, "maxItems": MAX_LIST_ITEMS },
+            "b": { "type": "iri", "list": true, "maxItems": MAX_LIST_ITEMS }
+        }),
+    );
+    two.check().unwrap();
+    let many: Vec<String> = (0..MAX_LIST_ITEMS / 2 + 1)
+        .map(|i| format!("<http://ex.org/{i}>"))
+        .collect();
+    let e = two
+        .bind(&given(json!({ "a": many, "b": many })), &prefixes())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("in all"), "{e}");
+}
+
+#[test]
+fn update_reserved_names() {
+    for name in ["timeoutSeconds", "changes", "dryRun", "ifHead"] {
+        let u: Definition = serde_json::from_value(json!({
+            "kind": "update",
+            "query": format!("DELETE {{ ?s ?p ?o }} WHERE {{ ?s ?p ?o FILTER(?s = ?{name}) }}"),
+            "parameters": { name: { "type": "iri" } }
+        }))
+        .unwrap();
+        let e = u.check().unwrap_err().to_string();
+        assert!(e.contains("reserved"), "{name}: {e}");
+    }
+    // a query may still use those names, as definitions stored before them do
+    let q = def(
+        "SELECT * WHERE { ?s ?p ?changes }",
+        json!({ "changes": { "type": "iri" } }),
+    );
+    q.check().unwrap();
 }
 
 #[test]

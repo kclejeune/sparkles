@@ -149,7 +149,19 @@ pub fn query_options(args: &QueryArgs<'_>) -> PyResult<(QueryOptions, Option<At>
             } else {
                 return Err(PyTypeError::new_err("binding names are str or Variable"));
             };
-            opts.initial_bindings.push((name, term_from_py(&v)?));
+            // a list or tuple of terms binds the variable to each of them, as one
+            // VALUES block joined at the top of the WHERE clause
+            if v.is_instance_of::<pyo3::types::PyList>()
+                || v.is_instance_of::<pyo3::types::PyTuple>()
+            {
+                let terms = v
+                    .try_iter()?
+                    .map(|t| term_from_py(&t?))
+                    .collect::<PyResult<Vec<_>>>()?;
+                opts.list_bindings.push((name, terms));
+            } else {
+                opts.initial_bindings.push((name, term_from_py(&v)?));
+            }
         }
     }
     let iris = |ob: &Option<Bound<'_, PyAny>>| -> PyResult<Vec<String>> {

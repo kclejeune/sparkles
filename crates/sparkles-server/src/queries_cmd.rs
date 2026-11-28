@@ -74,7 +74,7 @@ pub enum QueriesCmd {
         loc: PathBuf,
         name: String,
     },
-    /// Run a stored query
+    /// Run a stored query or update (a repeated --set gives a list parameter its values)
     Run {
         #[arg(long)]
         loc: PathBuf,
@@ -245,8 +245,19 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
                     )
                     .with_context(|| format!("{}: not JSON", f.display()))?;
                     if let Some(o) = j.as_object_mut() {
-                        for k in ["name", "dataset", "kind", "version", "message"] {
+                        for k in ["name", "dataset", "version", "message"] {
                             o.remove(k);
+                        }
+                        // a GET answer's `kind` is the SPARQL form, as the server's PUT
+                        // takes it
+                        if let Some(kind) = o.get_mut("kind") {
+                            *kind = match kind.as_str() {
+                                Some("query" | "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE") => {
+                                    "query".into()
+                                }
+                                Some("update" | "UPDATE") => "update".into(),
+                                _ => bail!("{}: kind must be \"query\" or \"update\"", f.display()),
+                            };
                         }
                     }
                     serde_json::from_value(j).context("invalid definition")?
@@ -315,15 +326,26 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
                 .queries()
                 .get(&name, version)
                 .with_context(|| format!("no stored query '{name}'"))?;
-            let mut given = BTreeMap::new();
+            // a repeated --set gives a list parameter its values, as a repeated HTTP
+            // parameter does
+            let mut given: BTreeMap<String, Value> = BTreeMap::new();
             for kv in &set {
                 let (k, v) = kv
                     .split_once('=')
                     .with_context(|| format!("--set {kv}: expected NAME=VALUE"))?;
-                given.insert(
-                    k.trim_start_matches(['?', '$']).to_string(),
-                    Value::String(v.to_string()),
-                );
+                let v = Value::String(v.to_string());
+                match given.entry(k.trim_start_matches(['?', '$']).to_string()) {
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(v);
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut e) => match e.get_mut() {
+                        Value::Array(a) => a.push(v),
+                        prev => {
+                            let first = prev.take();
+                            *prev = Value::Array(vec![first, v]);
+                        }
+                    },
+                }
             }
             // the run fills in the dataset's query defaults (RDFS on read, the inferred
             // overlay and DESCRIBE), as on the server
@@ -331,6 +353,24 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
                 timeout: timeout.map(Duration::from_secs_f64),
                 ..Default::default()
             };
+            if s.definition.kind == sparkles::stored::DefKind::Update {
+                let stats =
+                    ds.queries()
+                        .update_version(&name, Some(s.version.version), &given, &qopts)?;
+                writeln!(
+                    out,
+                    "inserted {}, deleted {}{}",
+                    stats.inserted,
+                    stats.deleted,
+                    stats
+                        .commit
+                        .as_ref()
+                        .map(|c| format!(", commit {}", c.commit.seq))
+                        .unwrap_or_default()
+                )?;
+                out.flush()?;
+                return Ok(());
+            }
             let r = ds
                 .queries()
                 .run_version(&name, Some(s.version.version), &given, &qopts)?;

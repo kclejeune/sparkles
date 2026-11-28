@@ -11,8 +11,10 @@ selection, the commit message and author, and the receipt. MCP offers stored upd
 tools with the same preview-first flow as `sparql_update`. A parameter with `list: true`
 accepts repeated query-string values or JSON arrays, with `minItems` and `maxItems`
 bounds, and joins its values as a `VALUES` block at the top of the WHERE clause. A
-definition with `visibility: "private"` is visible only to its owner and to admins and
-never leaks existence or metadata to other callers. The `queries.json` format bumps to 2.
+definition with `visibility: "private"` belongs to the caller that stores it, which any
+reader through the query endpoint may do. Private names are scoped by owner, so another
+caller learns nothing of them, and admins reach them by naming the owner. The
+`queries.json` format bumps to 2 and keeps private entries by owner.
 
 ### Online, transactional and historical full-text search
 
@@ -1605,6 +1607,12 @@ item 318). `scripts/eval-ask --profile-stages` records the Ask stage diagnostics
 each evaluation child.
 
 ### Compatibility
+
+- A stored query definition's `kind` can be `UPDATE` in reads. A PUT sends the new
+  `StoredQueryInput` schema, whose `kind` accepts `query` and `update` as well as the
+  SPARQL forms. `PUT` and `DELETE` on
+  `/$/queries/{ds}/{name}` are open to every reader of the dataset for private
+  definitions, while a dataset definition still needs a dataset admin.
 
 - The enabled full-text index status can include an optional `pendingConfig`
   field during online configuration. Existing status fields and the disabled

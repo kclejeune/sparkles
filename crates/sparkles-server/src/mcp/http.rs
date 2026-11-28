@@ -457,9 +457,13 @@ impl Endpoint {
         if let Some(name) = message.pointer("/params/name").and_then(Value::as_str)
             && charge.class.is_some()
             && message.get("method").and_then(Value::as_str) == Some("tools/call")
-            && let Some(ds) = self.stored_dataset(&p, name)
+            && let Some((ds, writes)) = self.stored_target(&p, name)
         {
             charge.dataset = Some(ds);
+            // a stored update writes, as sparql_update does
+            if writes {
+                charge.class = Some(Class::Update);
+            }
         }
         // a call without `dataset` reads the caller's only dataset
         if charge.class.is_some() && charge.dataset.is_none() {
@@ -509,7 +513,10 @@ impl Endpoint {
             .then(|| message.pointer("/params/name").and_then(Value::as_str))
             .flatten();
         let args = message.pointer("/params/arguments");
-        let need = if tool.is_some_and(|t| super::branches::call_writes(t, args)) {
+        let need = if tool.is_some_and(|t| {
+            super::branches::call_writes(t, args)
+                || self.stored_target(p, t).is_some_and(|(_, writes)| writes)
+        }) {
             Level::Write
         } else {
             Level::Read
@@ -554,6 +561,12 @@ impl Endpoint {
     /// within the stored tools one principal sees, so the two lookups can differ only
     /// in that case.
     fn stored_dataset(&self, p: &Principal, name: &str) -> Option<String> {
+        self.stored_target(p, name).map(|(ds, _)| ds)
+    }
+
+    /// The dataset of the stored tool `name` and whether it is a stored update, which
+    /// writes.
+    fn stored_target(&self, p: &Principal, name: &str) -> Option<(String, bool)> {
         if self.server.offers(name) || !name.contains("__") {
             return None;
         }
@@ -562,7 +575,10 @@ impl Endpoint {
             None if p.oauth_scoped() => self.server.stored_tool(&p.without_oauth_scopes(), name)?,
             None => return None,
         };
-        Some(t.dataset.name.clone())
+        Some((
+            t.dataset.name.clone(),
+            t.kind == sparkles::stored::Kind::Update,
+        ))
     }
 
     /// The dataset a message acts on, for its scope check. A stored query's tool is
