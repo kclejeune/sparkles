@@ -455,8 +455,8 @@ Join conclusions. Both arms exceeded 524,288.
 The key has four named value candidates and two roles. Its explicit bound
 reduces the subject pairs from six to one. With both reductions, s2-g2-011
 finishes on one and four eager threads after 43,228 conclusions with the repaired
-selection and 42,114 with it off. The premerged shoi-022 trace had 36,341 root
-promotion conclusions, of which 35,827 repeated a root clause. Turning off
+selection and 42,114 with it off. The four-thread premerged shoi-022 trace had 36,317 root
+promotion conclusions, of which 35,803 repeated a root clause. Turning off
 the repaired partners with the selection still on removed 337 conjunction
 conclusions and six other Hyper conclusions. With the promotion check, the
 eager runs finish after 512,956 conclusions on one and
