@@ -1695,6 +1695,47 @@ fn eager_conjunction_and_shared_successor_incremental_parity() {
 }
 
 #[test]
+fn adding_and_removing_a_matching_counting_rule_rebuilds_dispatch() {
+    let mut body = format!(
+        "{UNIONS}
+         SubObjectPropertyOf(:sub :r)
+         SubClassOf(:X :Guard)
+         SubClassOf(:X ObjectSomeValuesFrom(:sub :F1))
+         SubClassOf(:X ObjectSomeValuesFrom(:sub :F2))
+         SubClassOf(:F1 :Filler)
+         SubClassOf(:F2 :Filler)
+         DisjointClasses(:F1 :F2)"
+    );
+    for i in 0..8 {
+        body.push_str(&format!(
+            "\nSubClassOf(:Guard{i} ObjectMaxCardinality(1 :unused{i} :Filler))"
+        ));
+    }
+    let rule = "SubClassOf(:Guard ObjectMaxCardinality(1 :r :Filler))";
+    let mut held = axioms(&body);
+    let mut k = Classifier::of(&held);
+    let limits = Limits {
+        threads: 1,
+        counting: true,
+        ..Limits::default()
+    };
+    let check = |k: &mut Classifier, held: &[Axiom], change, unsatisfiable| {
+        let out = same_as_fresh_with(k, held, &limits, change);
+        assert!(out.complete && !out.stats.incremental, "{change}");
+        assert_eq!(
+            out.taxonomy.is_unsatisfiable(&c("X")),
+            unsatisfiable,
+            "{change}"
+        );
+    };
+    check(&mut k, &held, "before the rule", false);
+    add(&mut k, &mut held, rule);
+    check(&mut k, &held, "after adding it", true);
+    remove(&mut k, &mut held, rule);
+    check(&mut k, &held, "after removing it", false);
+}
+
+#[test]
 fn eager_switch_rooted_and_counting_stay_on_full_rebuild() {
     // Switching between Cautious and Eager on the same Classifier must restart fresh.
     let (mut k, mut held) = started_eager(UNIONS, 1);

@@ -9830,19 +9830,19 @@ impl Saturation {
         let chain_bytes = chain_entries.saturating_mul(std::mem::size_of::<usize>());
 
         // The old report is in the build floor until the replacement is ready.
-        let report_base = || {
+        let report_base = |ax_bytes, ix_bytes| {
             self.interner
                 .bytes()
                 .saturating_add(self.merge_extra_bytes())
-                .saturating_add(ax.bytes())
-                .saturating_add(ix.bytes())
+                .saturating_add(ax_bytes)
+                .saturating_add(ix_bytes)
                 .saturating_add(chain_bytes)
                 .saturating_add(profile_bytes)
         };
         let budget = self.interner.ranges.budget.as_ref().expect("build budget");
         if entries != 0 || chain_entries != 0 {
             // Admit every entry before cloning, including duplicates removed below.
-            budget.baseline(report_base().saturating_add(report_bytes))?;
+            budget.baseline(report_base(ax.bytes(), ix.bytes()).saturating_add(report_bytes))?;
         }
         let mut chain_ranged = Vec::with_capacity(chain_entries);
         chain_ranged.extend(chain_origins.into_iter().flatten());
@@ -9879,13 +9879,38 @@ impl Saturation {
         let rewritten_excluded = if let Some((red, original)) = reduction {
             // Reductions exclude datatype axioms, so the checker cannot add a gap later.
             debug_assert!(ix.dt.is_none());
-            let base = report_base().saturating_add(excluded_copy_bytes(&excluded));
+            let base =
+                report_base(ax.bytes(), ix.bytes()).saturating_add(excluded_copy_bytes(&excluded));
             red.restore(original, &mut excluded, &mut |extra| {
                 budget.baseline(base.saturating_add(extra))
             })?
         } else {
             false
         };
+        if ix.dl.as_ref().is_some_and(|dx| dx.needs_counting_rules()) {
+            // The optional dispatch tables overlap the required index,
+            // report and axiom buffers.
+            let mut work = 0;
+            let mut tick = |rows: usize| {
+                work += rows;
+                if work >= index::POLL_CHANGED {
+                    work = 0;
+                    budget.poll()?;
+                }
+                Ok(())
+            };
+            let base = report_base(ax.bytes_poll(&mut tick)?, ix.bytes_poll(&mut tick)?)
+                .saturating_add(excluded_copy_bytes(&excluded));
+            match budget.baseline(base) {
+                Ok(()) => ix
+                    .dl
+                    .as_mut()
+                    .expect("counting index")
+                    .build_counting_rules(&ix.roles, budget)?,
+                Err(Error::Memory { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
         self.chain_ranged = chain_ranged;
         self.excluded = excluded;
         self.report_replaced = true;

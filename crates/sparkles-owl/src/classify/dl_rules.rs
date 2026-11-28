@@ -48,6 +48,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
+mod counting_rules;
+use counting_rules::CountingRules;
+
 /// A clause of the axioms with two or more disjuncts: its body, where an empty one is
 /// `owl:Thing`, and its head.
 pub type AxClause = (Box<[Ex]>, Box<[Ex]>);
@@ -97,6 +100,7 @@ pub struct DlIx {
     pub(super) lazy: Vec<LazyIx>,
     /// guarded lazy clause ids indexed by their guard expression over x
     lazy_by_guard: FxHashMap<Ex, Vec<u32>>,
+    counting_rules: Option<Box<CountingRules>>,
     /// for each expression, whether it is an at-least conjunction that the order of a run
     /// without the root ranks below every class, item 728
     low: Vec<bool>,
@@ -332,6 +336,7 @@ impl DlIx {
             && self.atmosts.is_empty()
             && self.lazy.is_empty()
             && self.lazy_by_guard.is_empty()
+            && self.counting_rules.is_none()
             && self.rdis.is_empty()
             && self.ne_of.is_empty()
             && self.blockers.is_empty()
@@ -473,6 +478,10 @@ impl DlIx {
                 .values()
                 .map(|v| v.capacity() * 4)
                 .sum::<usize>()
+            + self
+                .counting_rules
+                .as_deref()
+                .map_or(0, CountingRules::bytes)
             + self.rdis.capacity() * 8
             + self.carry.capacity()
             + self.consts.capacity() * 8
@@ -556,6 +565,10 @@ impl DlIx {
                 .values()
                 .map(|v| v.len() * 4)
                 .sum::<usize>()
+            + self
+                .counting_rules
+                .as_deref()
+                .map_or(0, CountingRules::logical_bytes)
             + self.rdis.len() * 8
             + self.carry.len()
             + self.consts.len() * 8
@@ -6440,21 +6453,23 @@ fn on_rl<S: Sink>(
         return false;
     }
     found.rule = "qual";
-    for (k, &(r, b)) in dx.quals.iter().enumerate() {
-        let q = dx.base + 2 * k as Role;
-        if let Some(i) = dx.inv(ix, r)
-            && dx.sub(ix, s, i)
-            && !for_each_partner_x(st, b, |pb, ph, without| {
-                let add = Some(Lit::rl(f, q ^ 1));
-                let Some(bytes) = side_parts_bytes(prem, pb, ph, without, add) else {
-                    guard.speculative_overflow();
-                    return false;
-                };
-                found.push_admitted(bytes, || merge_parts(prem, pb, ph, without, add), guard)
-            })
-        {
-            return false;
-        }
+    if !dx
+        .qualifiers_for_role(ix, s)
+        .all_rows(&dx.quals, |row, &(r, b)| {
+            let q = dx.base + 2 * row as Role;
+            let Some(i) = dx.inv(ix, r) else { return true };
+            !dx.sub(ix, s, i)
+                || for_each_partner_x(st, b, |pb, ph, without| {
+                    let add = Some(Lit::rl(f, q ^ 1));
+                    let Some(bytes) = side_parts_bytes(prem, pb, ph, without, add) else {
+                        guard.speculative_overflow();
+                        return false;
+                    };
+                    found.push_admitted(bytes, || merge_parts(prem, pb, ph, without, add), guard)
+                })
+        })
+    {
+        return false;
     }
     found.rule = "rdis";
     for &(a, b) in &dx.rdis {
@@ -6484,46 +6499,45 @@ fn at_most_edge<S: Sink>(
     guard: &mut Guard<'_, S>,
 ) -> bool {
     let dx = dix(ix);
-    for &(m, n, q) in &dx.atmosts {
-        if dx.sub(ix, s, q)
-            && !at_most(
-                ix,
-                st,
-                n,
-                q,
-                Holder::Class(m),
-                Some(AtMostFixed::Edge(term, prem)),
-                &[],
-                found,
-                guard,
-            )
-        {
-            return false;
-        }
+    if !dx
+        .maxima_for_role(ix, s)
+        .all_rows(&dx.atmosts, |_, &(m, n, q)| {
+            !dx.sub(ix, s, q)
+                || at_most(
+                    ix,
+                    st,
+                    n,
+                    q,
+                    Holder::Class(m),
+                    Some(AtMostFixed::Edge(term, prem)),
+                    &[],
+                    found,
+                    guard,
+                )
+        })
+    {
+        return false;
     }
     // item 728 / item 896 (R4) lazy clauses, with the new premise fixed in the product
-    for (lguard, n, q, head) in &dx.lazy {
-        let holder = match *lguard {
-            Some(g) => Holder::Class(g),
-            None => Holder::Unit,
-        };
-        if dx.sub(ix, s, *q)
-            && !at_most(
-                ix,
-                st,
-                *n,
-                *q,
-                holder,
-                Some(AtMostFixed::Edge(term, prem)),
-                head,
-                found,
-                guard,
-            )
-        {
-            return false;
-        }
-    }
-    true
+    dx.lazy_for_role(ix, s)
+        .all_rows(&dx.lazy, |_, (lguard, n, q, head)| {
+            let holder = match *lguard {
+                Some(g) => Holder::Class(g),
+                None => Holder::Unit,
+            };
+            !dx.sub(ix, s, *q)
+                || at_most(
+                    ix,
+                    st,
+                    *n,
+                    *q,
+                    holder,
+                    Some(AtMostFixed::Edge(term, prem)),
+                    head,
+                    found,
+                    guard,
+                )
+        })
 }
 
 /// The rules of a new premise `prem` of `b(x)` for the qualified roles `S_B` with B = b:
