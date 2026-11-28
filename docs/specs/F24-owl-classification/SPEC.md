@@ -6395,11 +6395,14 @@ replay of a new unit over its EL successor and the replay of a new edge are unch
 A restriction gets its edge only when the context processes a literal over its
 successor term, it keeps that edge, and the replay of the new edge runs before a later
 clause arrives. The argument relies on that replay and on the replay of later premises,
-which are item 1229's repair, so it is no more proved than the repair. The replay reads
-each clause it visits on the meter's cadence and charges nothing for it, so a replay that
-leaves every clause out still polls the run's bounds, and a stop leaves the context open.
+which are item 1229's repair, so it is no more proved than the repair. The replay counts
+each clause it visits and each literal that its tests of shared constants and of the
+unit's needs visit, in spans that end at the meter's checks, and charges nothing for
+them. No more than 1,024 such reads pass between two checks of the run's bounds, even
+inside one wide clause, and a stop leaves the context open.
 `SPARKLES_COUNTING_LATE_EDGED=0` replays every clause, `=2` replays none as a control
-that is not sound, and any other value keeps the filter.
+that is not sound, and any other value keeps the filter. Only those two spellings, with
+surrounding white space allowed, select them, so `02` or `+2` keeps the filter.
 
 On f1-chain c2766 the replay of new units over earlier edges made 53,634 conclusions,
 of which 9 were new. With the rule the cautious rooted run derives 482,968 Tier D
@@ -6442,19 +6445,33 @@ made when the product starts, and nothing derives before the waiting choices do.
 waiting choices, the order of the comparison and its flags are charged to the memory
 budget before they are built. The comparison's scratch and the choices it leaves out are
 given back when it ends, each derived choice when it is derived, and the buffer when the
-waiting choices are done. The signatures and the comparisons poll the run's bounds, and a
-stop leaves the context open. A product with more than 4,096 such choices derives the
+waiting choices are done. The signatures count each literal as they visit it, and with the
+comparisons they check the run's bounds every 1,024 reads, so one wide choice meets the
+checks inside it, and a stop leaves the context open. A product with more than 4,096 such choices derives the
 least of the first 4,096 and then each later choice as it makes it. The comparisons count
 toward no bound, as the pruning of a non-ground product's steps does not.
 `SPARKLES_ROOTED_GROUND_PRUNE=0` derives every choice.
 
-The buffer of waiting choices is kept for the DL work it saves against the bound, not for
-speed. On Boat with one binary at `ae227098`, the 5,263 configurations of the generated
+The buffer of waiting choices saves DL work against the bound and costs comparisons that
+no bound counts. On Boat with one binary at `ae227098`, the 5,263 configurations of the generated
 sets that complete on one thread with cautious expansion took 39.35 s with pruning and
 39.31 s without in sum, a difference of 0.1% within the 0.7% spread of repeated runs,
-and the 233 of them whose DL work fell, by 1.8%, took 6.70 s and 6.71 s. Their maximum
-resident memory differs by 0.02% in sum. These timings are approximate and need an Intel
-host to size an effect of this order.
+and the 233 of them whose DL work fell, by 1.8%, took 6.70 s and 6.71 s. The sum of each
+run's maximum resident memory differs by 0.02% over the 5,263 and by 0.07% over the 233.
+These timings are approximate and need an Intel host to size an effect of this order.
+
+A constructed worst case shows the other side of the tradeoff. One ground product whose
+4,096 waiting choices contain none of each other took a median of 7.05 ms with pruning and
+0.40 ms without on Boat when each choice has one literal, and 844 ms against 1.74 ms when
+each holds a shared prefix of 64 to 127 literals and a literal of its own, since every
+subset test then scans the shorter prefix. With the context's own derivation the second
+shape took 770 ms against 7.35 ms. Its peak admitted memory was 10.5 MB against 6.9 MB.
+Only the deadline and cancellation limit that cost, since the comparisons count toward no
+work bound. The four configurations of the qualified set that the rules gained, q2001157
+and q2002027 on one and four threads with eager expansion, finish with HermiT's answers
+only with the pruning, and the gains of f1-chain c2766 come from the replay rule, since
+its DL work is the same with and without the pruning. Item 1576 follows the cost of the
+comparison.
 
 The generated at-most and qualified at-most sets of item 1229 ran with rooted counting
 on one and four threads with both strategies, at `a599af6a` and with both rules, against

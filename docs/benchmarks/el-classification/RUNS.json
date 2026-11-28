@@ -1691,6 +1691,34 @@
    "metadata_note": "Generated rooted-counting residual switch runs, archive checks and an approximate same-binary ground-prune timing on Boat."
   },
   {
+   "run_id": "sha256-6b3bd0abfa4b5131be0c2f835a6959ca8b262bd5e5cfa31dbca7bd6a3835e375",
+   "path": "runs/2026-11-28-counting-products-r2-boat/record.json",
+   "sha256": "6b3bd0abfa4b5131be0c2f835a6959ca8b262bd5e5cfa31dbca7bd6a3835e375",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "rooted-atmost-agreement",
+    "scale": "one synthetic ground product of 4,096 waiting choices in two shapes, and the 4 qualified at-most configurations that item 1232 gained",
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "Boat bx_7ghn4kdv",
+     "source": {
+      "parent_commit": "b925032c6a04734a2afd9f1b79124d9af6c414d2",
+      "crates_tree": "795a8c37b72fbfae4e8356be96ac249e9d65b286",
+      "crates_tree_note": "The measured tree is the parent commit with the follow-up commit's crates tree, which the exact-tree verification of that commit confirms.",
+      "sources_sha256": {
+       "crates/sparkles-owl/src/classify/dl_rules.rs": "ce2db254f7d94617e46a92561dfd787850ba5abd9a986c1bc8e08ac671d61727",
+       "crates/sparkles-owl/src/classify/dl_root.rs": "908097759c550d831c8570116787e2d25e49fe8dc92ad1ffd980ebfa9370b158"
+      },
+      "el_classify_sha256": "f99a71d603d6552822d27d2b2be9b043aa67826976daa24aa3168b447cbee87c"
+     },
+     "method": "Rust 1.99.1, Mr. Boxington 1.29.1, on a worker running no other work. The synthetic timing is the ignored unit test time_a_full_wait_of_incomparable_choices in classify/dl_rules.rs, run with mbx test --release -p sparkles-owl --lib -- --ignored --nocapture --test-threads 1. It drains one ground product whose single list holds 4,096 sides, with SPARKLES_ROOTED_GROUND_PRUNE's test override on (A) and off (B) in the order A, B, B, A for five rounds, and records wall milliseconds, the sink's peak admitted bytes and the choices derived. The singles shape has 4,096 one-literal sides, which the comparison tells apart by length. The nested shape has sides of a shared prefix of 64 + i % 64 literals and a literal of their own above it, so none contains another and each subset test scans the shorter prefix. The collect deriver records each choice and costs nothing. The derive deriver is the context's own derivation on a rooted index. It stores the nested choices and sends the singles, which are units, to the sink as conclusions, so its count of the singles is 0. The gained runs are the four qualified at-most configurations that 9d7d4a85 completed and a599af6a did not, run with harness keyhunt.py from the earlier record and the el_classify release example of this tree, with SPARKLES_ROOTED_GROUND_PRUNE unset and =0. Boat timings are approximate and are not compared with any other host."
+    }
+   },
+   "metadata_note": "Synthetic full-wait timing of ground choice pruning and the pruning dependence of the gained qualified answers on Boat."
+  },
+  {
    "run_id": "sha256-2a3f2f009173fb1e09c0963b29dd75e8e9c28acb2aab87c029c2b622b7c46b43",
    "path": "runs/2026-11-28-dl-marker-default-boat-4d50167b/record.json",
    "sha256": "2a3f2f009173fb1e09c0963b29dd75e8e9c28acb2aab87c029c2b622b7c46b43",

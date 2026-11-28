@@ -10,9 +10,10 @@ already made those products with the same premises. A ground product of Hyper or
 at-most rule at a constant holds its first 4,096 fresh choices and derives only those
 that contain no other choice. A context that promotes conclusions to the root derives
 every choice as the product makes it. The held choices and their comparison are charged
-to the memory budget before they are built and given back once they are done, and the
-replay filter and the comparison poll the run's bounds. `SPARKLES_COUNTING_LATE_EDGED=0`
-and `SPARKLES_ROOTED_GROUND_PRUNE=0` restore the earlier behaviour, and
+to the memory budget before they are built and given back once they are done. The replay
+filter and the comparison's signatures and pairs check the run's bounds at least every
+1,024 reads, even inside one wide clause or choice. `SPARKLES_COUNTING_LATE_EDGED=0` and
+`SPARKLES_ROOTED_GROUND_PRUNE=0` restore the earlier behaviour, and exactly
 `SPARKLES_COUNTING_LATE_EDGED=2` selects the unsound control that replays none of those
 clauses.
 
@@ -21,8 +22,9 @@ cautious expansion, and the generated qualified at-most set gains 4 complete ans
 No configuration of the generated sets or the gate corpora lost an answer, no complete
 answer that HermiT checked disagreed with it, and their DL work fell by 0.33% to 0.46% on
 the rooted routes.
-Roadmap items 1465, 1466 and 1467 follow the remaining at-most cost, a fixture for the
-kept replay and pruning in contexts that promote to the root.
+Roadmap items 1465, 1466, 1467 and 1576 follow the remaining at-most cost, a fixture for
+the kept replay, pruning in contexts that promote to the root and the unbounded cost of
+comparing waiting choices, which a constructed product raises from 1.74 ms to 844 ms.
 
 ### Verified source loads and vocabulary policies
 

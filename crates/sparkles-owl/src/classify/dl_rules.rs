@@ -3306,25 +3306,42 @@ pub(super) fn late<S: Sink>(
             }
             if let Some(cids) = dl(st).and_then(|x| x.pred_in.get(&v)) {
                 // a clause that the replay leaves out runs no Pred, whose reads poll, so the
-                // scan reads each clause it visits and checks the run's bounds on their
-                // cadence, charging nothing (item 1232)
+                // scan reads each clause it visits and each literal its tests visit, in spans
+                // that end at the meter's checks, charging nothing (item 1232)
                 let meter = Meter::checks();
                 for &cid in cids {
-                    let body = out.dl().table.get(cid).body().len();
-                    if !meter.read(body.saturating_add(1), &*out) {
+                    if !meter.read(1, &*out) {
                         mark_interrupted(st);
                         return false;
                     }
-                    if share && constants_only(ix, dx, &out.dl().lits, out.dl().table.get(cid)) {
+                    let c = out.dl().table.get(cid);
+                    let skip = if share {
+                        let Some(ground) =
+                            constants_only_read(ix, dx, &out.dl().lits, c, &meter, &*out)
+                        else {
+                            mark_interrupted(st);
+                            return false;
+                        };
+                        ground
+                    } else {
+                        false
+                    };
+                    if skip {
                         continue;
                     }
-                    if edged
+                    let left_out = edged
                         && match late_edged_mode() {
                             0 => false,
                             2 => true,
-                            _ => !unit_need(ix, dx, st, e, out.dl().table.get(cid)),
-                        }
-                    {
+                            _ => {
+                                let Some(need) = unit_need(ix, dx, st, e, c, &meter, &*out) else {
+                                    mark_interrupted(st);
+                                    return false;
+                                };
+                                !need
+                            }
+                        };
+                    if left_out {
                         #[cfg(test)]
                         EDGED_SKIPS.with(|c| c.set(c.get() + 1));
                         continue;
@@ -3361,12 +3378,15 @@ pub fn late_edged_mode() -> u8 {
 }
 
 /// The mode of [`late_edged_mode`] that a value of `SPARKLES_COUNTING_LATE_EDGED` names:
-/// `0` and `2` name themselves, and any other value or none names the filtered replay, `1`,
-/// so that a mistyped value cannot select the control that is not sound.
+/// exactly `0` and `2`, but for surrounding white space, name themselves, and any other
+/// value or none names the filtered replay, `1`, so that a mistyped or differently spelled
+/// value cannot select the control that is not sound.
 fn late_edged_mode_of(v: Option<&str>) -> u8 {
-    v.and_then(|v| v.parse::<u8>().ok())
-        .filter(|m| matches!(m, 0 | 2))
-        .unwrap_or(1)
+    match v.map(str::trim) {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
+    }
 }
 
 #[cfg(test)]
@@ -3412,17 +3432,28 @@ pub(super) fn with_late_edged_mode_override<R>(mode: u8, f: impl FnOnce() -> R) 
 /// as a premise in place: a body atom `A(x)` whose `A` is in the core of a unit e, or a
 /// body role atom over y whose role is above e's, or with counting off any such role atom,
 /// whose single need is e's own role. Its premise list is then the unit alone, item 1232.
-fn unit_need(ix: &Index, dx: &DlIx, st: &State, e: Ex, c: &Clause) -> bool {
+/// `meter` reads each body literal it visits, and `None` says that a check of the run's
+/// bounds stopped it.
+fn unit_need<S: Sink + ?Sized>(
+    ix: &Index,
+    dx: &DlIx,
+    st: &State,
+    e: Ex,
+    c: &Clause,
+    meter: &Meter,
+    out: &S,
+) -> Option<bool> {
     if !st.subs.contains(&e) {
-        return false;
+        return Some(false);
     }
     let r = role_of(ix, e);
-    c.body().iter().any(|&l| match l.kind() {
+    let none = meter.scan(c.body(), out, |&l| !match l.kind() {
         X => dx.in_core(e, l.atom()),
         RY if dx.counting => r.is_some_and(|r| dx.sub(ix, r, l.atom())),
         RY => true,
         _ => false,
-    })
+    })?;
+    Some(!none)
 }
 
 /// Whether a context other than the root selects the ground literals in its bodies, item
@@ -5066,17 +5097,10 @@ fn derive_least<S: Sink, D: Deriver>(
             mark_interrupted(st);
             return false;
         }
-        let mut reads = 0usize;
-        let kept = least(held, &mut |k| {
-            reads = reads.saturating_add(k);
-            if reads >= PRODUCT_POLL * WORK_READS {
-                reads = 0;
-                if !guard.go_on() {
-                    return false;
-                }
-            }
-            !guard.stopped()
-        });
+        // the comparison's reads check the run's bounds on the meter's cadence, which the
+        // activation's sink keeps across products when it has one, and charge nothing
+        let meter = Meter::checks();
+        let kept = least(held, &mut |k| meter.read(k, &*guard) && !guard.stopped());
         if !kept {
             mark_interrupted(st);
             return false;
@@ -5144,19 +5168,30 @@ fn side_cap_checked(s: &Side) -> Option<usize> {
 }
 
 /// Keeps in `l` the sides that contain no side with fewer literals, item 1232, in their
-/// order. Every side is sorted without repeats. `read` hears of the literals of each side
-/// before its signature is made, of the sides before they are sorted, of each comparison
-/// and of each literal a comparison steps over, and false from it leaves `l` unchanged
-/// and answers false.
+/// order. Every side is sorted without repeats. `read` hears of each literal of each side
+/// as its signature visits it, of the sides before they are sorted, of each comparison and
+/// of each literal a comparison steps over, and false from it leaves `l` unchanged and
+/// answers false.
 pub(super) fn least<F: FnMut(usize) -> bool>(l: &mut Vec<Side>, read: &mut F) -> bool {
-    let sig = |x: &[Lit]| x.iter().fold(0u64, |s, l| s | l.sig_bit());
-    // the signatures read every literal of every side, and the sort reads the order
+    // the signatures read each literal of each side as they visit it, so that a side wider
+    // than the reads between two checks meets the checks inside it, and the sort reads the
+    // order
+    let mut sig = |x: &[Lit]| {
+        let mut b = 0u64;
+        for l in x {
+            if !read(1) {
+                return None;
+            }
+            b |= l.sig_bit();
+        }
+        Some(b)
+    };
     let mut order: Vec<(usize, u64, u64)> = Vec::with_capacity(l.len());
     for (i, s) in l.iter().enumerate() {
-        if !read(s.0.len().saturating_add(s.1.len()).saturating_add(1)) {
+        let (Some(bs), Some(hs)) = (sig(&s.0), sig(&s.1)) else {
             return false;
-        }
-        order.push((i, sig(&s.0), sig(&s.1)));
+        };
+        order.push((i, bs, hs));
     }
     if !read(order.len()) {
         return false;
@@ -7570,6 +7605,21 @@ pub(super) fn constants_only(ix: &Index, dx: &DlIx, lits: &Lits, c: &Clause) -> 
     c.body().iter().all(ok) && c.head().iter().all(ok)
 }
 
+/// [`constants_only`] with `meter` reading each literal it visits, `None` once a check of
+/// the run's bounds stopped it, for a scan that makes no other reads (item 1232).
+fn constants_only_read<S: Sink + ?Sized>(
+    ix: &Index,
+    dx: &DlIx,
+    lits: &Lits,
+    c: &Clause,
+    meter: &Meter,
+    out: &S,
+) -> Option<bool> {
+    let inv = |r: Role| dx.inv(ix, r);
+    let ok = |&l: &Lit| l.kind() == XL && is_ground(lits.view(l, inv));
+    Some(meter.scan(c.body(), out, ok)? && meter.scan(c.head(), out, ok)?)
+}
+
 /// Whether a clause of a rooted run goes to the predecessors: its body holds atoms over x,
 /// role atoms `s(y, x)` and ground literals, and every head literal is a predecessor
 /// trigger of the journal's Definition 4: an atom over y or a constant, a role atom between
@@ -9215,6 +9265,9 @@ mod tests {
         cap: usize,
         live: usize,
         go: bool,
+        /// the polls answered true before every later one is refused, none for no bound
+        allow: Option<usize>,
+        polls: std::cell::Cell<usize>,
         peak: usize,
         samples: Vec<usize>,
     }
@@ -9247,7 +9300,9 @@ mod tests {
             self.samples.push(self.live);
         }
         fn go_on(&self) -> bool {
-            self.go
+            let n = self.polls.get() + 1;
+            self.polls.set(n);
+            self.go && self.allow.is_none_or(|a| n <= a)
         }
     }
 
@@ -9258,6 +9313,8 @@ mod tests {
                 cap: usize::MAX,
                 live: 0,
                 go: true,
+                allow: None,
+                polls: Default::default(),
                 peak: 0,
                 samples: Vec::new(),
             }
@@ -9428,7 +9485,8 @@ mod tests {
     }
 
     /// `SPARKLES_COUNTING_LATE_EDGED` takes `0` for the full replay and `2` for the control
-    /// that replays nothing, and any other value or none for the filtered replay (item 1232).
+    /// that replays nothing, spelled exactly so but for surrounding white space, and any
+    /// other value or none for the filtered replay (item 1232).
     #[test]
     fn the_edged_replay_mode_takes_only_two_as_the_control() {
         for (v, mode) in [
@@ -9439,6 +9497,12 @@ mod tests {
             (Some("255"), 1),
             (Some("256"), 1),
             (Some("all"), 1),
+            (Some("02"), 1),
+            (Some("+2"), 1),
+            (Some("00"), 1),
+            (Some("+0"), 1),
+            (Some(" 2 "), 2),
+            (Some("0\n"), 0),
             (None, 1),
         ] {
             assert_eq!(late_edged_mode_of(v), mode, "{v:?}");
@@ -9480,6 +9544,109 @@ mod tests {
             drop(guard);
             assert_eq!(derive.0.borrow().len(), if go { 2 } else { 0 }, "go {go}");
             assert_eq!(st.interrupted, !go, "go {go}");
+        }
+    }
+
+    /// [`derive_least`] checks the run's bounds within the signature of one side wider than
+    /// several checks, so that a run that one check lets on and the next stops ends there,
+    /// before any comparison or derivation, and within the bounds both sides are derived
+    /// (item 1232).
+    #[test]
+    fn the_least_choices_poll_inside_one_wide_side() {
+        let ix = index();
+        let run = DlRun::new(false, Default::default());
+        // 9,000 literals, past eight checks, and a side that the first literal of the
+        // wide one already tells apart
+        let wide: Vec<Ex> = (1..=9000).collect();
+        for allow in [None, Some(1)] {
+            let mut sink = GroundSink::new(&run);
+            sink.allow = allow;
+            let mut st = State::default();
+            let _ = ds(&mut st);
+            let mut held = vec![side(&wide), side(&[0])];
+            let mut lits = held.iter().map(side_lits).sum();
+            let derive = Collect(std::cell::RefCell::new(Vec::new()));
+            let mut guard = Guard::new(&mut sink);
+            let went = derive_least(
+                &ix, &mut st, &mut held, &mut lits, 0, false, "test", false, &mut guard, &derive,
+            );
+            drop(guard);
+            assert_eq!(went, allow.is_none(), "allow {allow:?}");
+            assert_eq!(st.interrupted, allow.is_some(), "allow {allow:?}");
+            if allow.is_some() {
+                assert!(derive.0.borrow().is_empty());
+                assert_eq!(sink.polls.get(), 2);
+            } else {
+                assert_eq!(derive.0.borrow().len(), 2);
+                assert!(sink.polls.get() >= 8, "{} polls", sink.polls.get());
+            }
+        }
+    }
+
+    /// Sides `{shared prefix of 64 + i % 64 literals, u_i}` for `i` below `n`, where `u_i` is
+    /// greater than every shared literal, so that none contains another although the
+    /// signatures of most pass and each subset test scans the shorter prefix.
+    fn nested(n: usize) -> Vec<Side> {
+        (0..n)
+            .map(|i| {
+                let mut h: Vec<Ex> = (1..=(64 + i % 64) as Ex).collect();
+                h.push(1000 + i as Ex);
+                side(&h)
+            })
+            .collect()
+    }
+
+    /// Approximate timing of one ground product whose waiting buffer is full of choices that
+    /// contain none of each other, with pruning on and off in the order A, B, B, A, for item
+    /// 1232's record. It derives through [`Collect`], which costs nothing, and through
+    /// [`ContextDerive`], the context's own derivation into its store. Run it with
+    /// `--release --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn time_a_full_wait_of_incomparable_choices() {
+        let ix = index();
+        let rooted = rooted_index();
+        let rounds = 5;
+        for (shape, sides) in [
+            ("singles", singles(1, GROUND_PRUNE as Ex + 1)),
+            ("nested", nested(GROUND_PRUNE)),
+        ] {
+            assert_eq!(sides.len(), GROUND_PRUNE);
+            for deriver in ["collect", "derive"] {
+                for round in 0..rounds {
+                    for prune in [true, false, false, true] {
+                        let run = DlRun::new(false, Default::default());
+                        let mut sink = GroundSink::new(&run);
+                        let mut st = State::default();
+                        let _ = ds(&mut st);
+                        let mut found = Found::default();
+                        found.ground_products(vec![sides.clone()], side(&[]));
+                        let derive = Collect(std::cell::RefCell::new(Vec::new()));
+                        let t = std::time::Instant::now();
+                        with_ground_prune_override(prune, || {
+                            if deriver == "collect" {
+                                drain_with(&ix, &mut st, found, &mut sink, &derive);
+                            } else {
+                                drain_with(&rooted, &mut st, found, &mut sink, &ContextDerive);
+                            }
+                        });
+                        let ms = t.elapsed().as_secs_f64() * 1000.0;
+                        assert!(!st.interrupted);
+                        let got = if deriver == "collect" {
+                            derive.0.borrow().len()
+                        } else {
+                            // a choice of one literal is a unit, which the context keeps
+                            // as a subsumer, and a wider one a stored clause
+                            dl(&st).map_or(0, |x| x.store.clauses.len()) + st.subs.len()
+                        };
+                        println!(
+                            "GROUNDBENCH\t{shape}\t{deriver}\t{round}\t{}\t{ms:.3}\t{}\t{got}",
+                            if prune { "A" } else { "B" },
+                            sink.peak
+                        );
+                    }
+                }
+            }
         }
     }
 
