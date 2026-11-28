@@ -39,6 +39,12 @@ release's RDF/XML file, with the annotation assertions left out. The classifier 
 annotations, so both reasoners read the same logical axioms from a smaller file. The
 records give each file's SHA-256.
 
+The [universal holder census](RESULTS.md#universal-holder-lookup-on-ore-2015-dl-development-files)
+counts processed holder keys on ordinary successor edges in the disjunctive
+classifier. It uses only ORE 2015 DL development files. A separate series runs
+fresh release processes in interleaved orders and compares their classification
+time, taxonomy hashes, completion status and work counters.
+
 An end-to-end time is the wall time of one `sparkles ontology classify FILE --format ofn`
 process from its start to its exit, with the taxonomy written to a file, and its peak
 resident memory is the process's. It includes reading the file, the selection of the

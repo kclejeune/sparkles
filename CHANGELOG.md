@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Universal restriction lookup on ordinary edges
+
+The disjunctive OWL classifier skips processed clause holders that cannot
+propagate a universal along an ordinary successor edge.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body
