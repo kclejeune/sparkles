@@ -11,7 +11,7 @@
 //! against that run's own signature before it is kept.
 
 use super::dl_clause::{hash_table_bytes, next_vec_cap};
-use super::index::{Axioms, Ex, Interner};
+use super::index::{Axioms, Ex, Interner, MAX_DEPTH};
 use super::{Error, Limits, PhysHashMap, poll};
 use crate::model::AxiomKind;
 use crate::vocab;
@@ -47,8 +47,69 @@ thread_local! {
     /// Set by a test to make the next first attempt at a taxonomy refuse as over the
     /// memory budget, so that the run sheds its optional state and tries again.
     pub(super) static TAXONOMY_HALT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The polls of the copies of disjointness sets in [`RetainedNorm::flatten`].
+    /// The polls of the copies of disjointness sets, counted before each poll.
     pub(super) static COPY_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The first normalization of an edit's premises on this thread, once a test arms
+    /// it with `Some(Premise::default())`.
+    pub(super) static PREMISE: std::cell::Cell<Option<Premise>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// What [`PREMISE`] records of a normalization of premises.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Premise {
+    /// it started, and so passed the build's baseline
+    pub ran: bool,
+    /// it ended
+    pub done: bool,
+    /// the bytes the build's budget held when it started
+    pub entry: usize,
+    /// the most bytes it allocated beyond what was live when it started, when a test
+    /// measures the allocations
+    pub peak: usize,
+    /// it stopped with an error
+    pub refused: bool,
+}
+
+/// Records the first normalization of premises in [`PREMISE`] once a test arms it.
+#[cfg(test)]
+pub(super) struct PremiseProbe {
+    live: Option<usize>,
+}
+
+#[cfg(test)]
+impl PremiseProbe {
+    pub(super) fn enter(it: &Interner) -> Self {
+        if !PREMISE.with(|c| c.get()).is_some_and(|p| !p.ran) {
+            return PremiseProbe { live: None };
+        }
+        let entry = it.ranges.budget.as_ref().map_or(0, |b| b.peak());
+        let live = super::numeric::tests::restart_peak();
+        PREMISE.with(|c| {
+            c.set(Some(Premise {
+                ran: true,
+                entry,
+                ..Premise::default()
+            }))
+        });
+        PremiseProbe { live: Some(live) }
+    }
+
+    pub(super) fn exit(self, refused: bool) {
+        let Some(live) = self.live else {
+            return;
+        };
+        let peak = super::numeric::tests::sample().peak.saturating_sub(live);
+        PREMISE.with(|c| {
+            c.set(c.get().map(|p| Premise {
+                done: true,
+                peak,
+                refused,
+                ..p
+            }))
+        });
+    }
 }
 
 /// Sets one of the test flags above for the life of the guard and gives back the value
@@ -82,14 +143,35 @@ pub(super) const POLL_STEP: usize = 4096;
 /// Counts the `n` entries that a loop is about to copy in one step into `work`, the
 /// entries since its last poll, and polls first when they reach [`POLL_STEP`], so that
 /// a loop over wide sets polls by the entries it copies and not only by the sets. The
-/// answer is the new count, which is `n` after a poll.
+/// answer is the new count, which is `n` after a poll, since those entries are copied
+/// after it.
 fn poll_by(work: usize, n: usize, limits: &Limits) -> Result<usize, Error> {
-    let work = work.saturating_add(n.max(1));
+    let n = n.max(1);
+    let work = work.saturating_add(n);
     if work >= POLL_STEP {
+        #[cfg(test)]
+        COPY_POLLS.with(|c| c.set(c.get() + 1));
         poll(limits)?;
-        return Ok(0);
+        return Ok(n);
     }
     Ok(work)
+}
+
+/// A copy of the disjointness set `d`, with the capacity of its length as `d.clone()`
+/// gives it, made [`POLL_STEP`] classes at a time with a [`poll_by`] before each step,
+/// so that one wide set does not copy past a deadline or a cancellation. `work` counts
+/// the classes since the last poll.
+fn copy_set(d: &[Ex], work: &mut usize, limits: &Limits) -> Result<Vec<Ex>, Error> {
+    if d.is_empty() {
+        *work = poll_by(*work, 0, limits)?;
+        return Ok(Vec::new());
+    }
+    let mut v = Vec::with_capacity(d.len());
+    for part in d.chunks(POLL_STEP) {
+        *work = poll_by(*work, part.len(), limits)?;
+        v.extend_from_slice(part);
+    }
+    Ok(v)
 }
 
 /// The bytes of one entry of the table of inclusions.
@@ -212,105 +294,170 @@ pub(super) fn push_peak(len: usize, cap: usize, add: usize, size: usize) -> usiz
     c.saturating_add(prev).saturating_mul(size)
 }
 
-/// The lists of class expressions in one axiom, counted by [`normalize_bound`].
+/// The walk of one axiom's class expressions by [`normalize_bound`].
 #[derive(Default)]
 struct Shape {
-    /// the entries of every list
-    entries: usize,
-    /// what collecting each list into a vector allocates, at most
-    scratch: usize,
     /// the expressions walked, for the polls
     nodes: usize,
+    /// whether the normalization may fail and intern the axiom's signature: an
+    /// expression nested past the depth limit or one that
+    /// [`index::class_expression`](super::index::class_expression) refuses
+    fails: bool,
 }
 
 impl Shape {
-    fn list(&mut self, n: usize) {
-        self.entries = self.entries.saturating_add(n);
-        self.scratch = self
-            .scratch
-            .saturating_add(push_peak(0, 0, n, std::mem::size_of::<Ex>()));
-    }
-
-    fn ce(&mut self, c: &crate::model::ClassExpression, limits: &Limits) -> Result<(), Error> {
+    /// The most bytes of operand vectors that the normalization of `c` at `depth` holds
+    /// at once. An intersection collects its operands into a vector while it normalizes
+    /// them one after another, so it holds its own vector, at the capacity that its
+    /// growth reaches and with the buffer before it, beside the largest of its operands'.
+    /// The depth follows `class_expression`, which refuses an expression deeper than
+    /// [`MAX_DEPTH`] and does not descend into it.
+    fn ce(
+        &mut self,
+        c: &crate::model::ClassExpression,
+        depth: usize,
+        limits: &Limits,
+    ) -> Result<usize, Error> {
         use crate::model::ClassExpression as C;
+        use crate::model::ObjectPropertyExpression as P;
         self.nodes += 1;
         if self.nodes.is_multiple_of(POLL_STEP) {
             poll(limits)?;
         }
-        match c {
-            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
-                self.list(cs.len());
-                for x in cs {
-                    self.ce(x, limits)?;
-                }
-            }
-            C::ObjectOneOf(is) => self.list(is.len()),
-            C::ObjectComplementOf(c)
-            | C::ObjectSomeValuesFrom(_, c)
-            | C::ObjectAllValuesFrom(_, c)
-            | C::ObjectMinCardinality(_, _, Some(c))
-            | C::ObjectMaxCardinality(_, _, Some(c))
-            | C::ObjectExactCardinality(_, _, Some(c)) => self.ce(c, limits)?,
-            C::DataSomeValuesFrom(ps, _) | C::DataAllValuesFrom(ps, _) => self.list(ps.len()),
-            _ => {}
+        if depth > MAX_DEPTH {
+            self.fails = true;
+            return Ok(0);
         }
-        Ok(())
+        match c {
+            C::Class(_) => Ok(0),
+            C::ObjectIntersectionOf(cs) => self.list(cs.iter(), depth + 1, limits),
+            C::ObjectSomeValuesFrom(p, f) => {
+                self.fails |= matches!(p, P::InverseOf(_));
+                self.ce(f, depth + 1, limits)
+            }
+            C::ObjectHasValue(p, _) | C::ObjectHasSelf(p) => {
+                self.fails |= matches!(p, P::InverseOf(_));
+                Ok(0)
+            }
+            C::ObjectOneOf(is) => {
+                self.fails |= is.len() != 1;
+                Ok(0)
+            }
+            // what the patch never meets, which the normalization refuses or reads
+            // with data ranges that may refuse it
+            _ => {
+                self.fails = true;
+                Ok(0)
+            }
+        }
+    }
+
+    /// [`Shape::ce`] for a list of expressions at `depth`, which the normalization
+    /// collects into one vector.
+    fn list<'a>(
+        &mut self,
+        cs: impl ExactSizeIterator<Item = &'a crate::model::ClassExpression>,
+        depth: usize,
+        limits: &Limits,
+    ) -> Result<usize, Error> {
+        let own = push_peak(0, 0, cs.len(), std::mem::size_of::<Ex>());
+        let mut child = 0usize;
+        for c in cs {
+            child = child.max(self.ce(c, depth, limits)?);
+        }
+        Ok(own.saturating_add(child))
     }
 }
 
+/// An upper bound of the bytes that [`index::intern_signature`](super::index::intern_signature)
+/// allocates for `k`: the B-tree of the axiom's [`Signature`](crate::model::Signature), with
+/// a copy of each entity's IRI for each time the axiom names it, since a repeat is copied
+/// before the set drops it. A node of the tree holds 11 entries and every node but the
+/// root at least 5, so there are at most twice as many nodes as a fifth of the entries,
+/// and one more. The walk polls every [`POLL_STEP`] entities and allocates nothing.
+fn signature_bound(k: &AxiomKind, limits: &Limits) -> Result<usize, Error> {
+    let (mut entries, mut text) = (0usize, 0usize);
+    crate::model::visit_axiom_entities(k, &mut |e| {
+        entries += 1;
+        text = text.saturating_add(e.iri_str().map_or(0, str::len));
+        if entries.is_multiple_of(POLL_STEP) {
+            poll(limits)?;
+        }
+        Ok::<(), Error>(())
+    })?;
+    let node =
+        11 * std::mem::size_of::<crate::model::Entity>() + 12 * std::mem::size_of::<usize>() + 16;
+    Ok((entries / 5)
+        .saturating_mul(2)
+        .saturating_add(1)
+        .saturating_mul(node)
+        .saturating_add(text))
+}
+
 /// An upper bound of the bytes that the normalization of `k` allocates beside the
-/// interner, when it adds to `out`: the vectors into which it collects the operands of
-/// each list of the axiom's class expressions, at the capacity that their growth reaches
-/// and with the buffer before it, and the growth of the lists of `out` that the axiom's
-/// kind adds to. A class axiom of a kind that the patch takes adds to the inclusions at
-/// most one entry for each entry of its lists and two more, and at most one disjointness
-/// set and one declared class. The disjointness set of a `DisjointClasses` is one of the
-/// operand vectors, which moves into `out` as it is. An axiom of another kind may add that
-/// many entries to every list of `out`, counting the names it mentions as list entries.
-/// An axiom whose normalization fails, such as one nested past the depth limit, also
-/// interns its signature, which the bound leaves out with the interner's growth. The walk
-/// polls every [`POLL_STEP`] expressions and allocates nothing. The caller admits the
-/// bound before it normalizes `k` (roadmap item 1254).
+/// interner, when it adds to `out`. The normalization collects the operands of each list
+/// of the axiom's class expressions into a vector, and normalizes the members of a list
+/// one after another, so the operand vectors live at once are those along one path into
+/// the expressions, which [`Shape`] bounds. The lists of `out` grow by what the axiom's
+/// kind adds: a `SubClassOf` and a domain one inclusion, an equivalence of n expressions
+/// at most n inclusions, a disjointness at most n - 1 inclusions and one set, which is the
+/// top-level operand vector moved into `out`, and a declaration one class. An axiom whose
+/// normalization may fail, by an expression nested past the depth limit or one the
+/// classifier refuses, then interns its signature, whose temporary set the bound adds
+/// ([`signature_bound`]). An axiom of another kind may add an entry to every list of
+/// `out` for each name it mentions and two more, with two vectors of that many entries
+/// and its signature beside them. The interner's growth for new names and expressions is
+/// left out. The walk polls every [`POLL_STEP`] expressions and allocates nothing. The
+/// caller admits the bound before it normalizes `k` (roadmap item 1254).
 pub(super) fn normalize_bound(
     k: &AxiomKind,
     out: &Axioms,
     limits: &Limits,
 ) -> Result<usize, Error> {
+    use crate::model::ObjectPropertyExpression as P;
     use AxiomKind as K;
     let mut s = Shape::default();
+    // the scratch of the class expressions, the inclusions, sets and classes the axiom
+    // adds to `out`, or `None` for an axiom of another kind
     let class_kind = match k {
-        K::Declaration(_) => true,
+        K::Declaration(_) => Some((0, 0, 0, 1)),
         K::SubClassOf(a, b) => {
-            s.ce(a, limits)?;
-            s.ce(b, limits)?;
-            true
+            let a = s.ce(a, 0, limits)?;
+            let b = s.ce(b, 0, limits)?;
+            Some((a.max(b), 1, 0, 0))
         }
-        K::EquivalentClasses(cs) => {
-            s.list(cs.len());
-            for c in cs.iter() {
-                s.ce(c, limits)?;
-            }
-            true
+        K::EquivalentClasses(cs) => Some((s.list(cs.iter(), 0, limits)?, cs.len(), 0, 0)),
+        K::DisjointClasses(cs) => Some((
+            s.list(cs.iter(), 0, limits)?,
+            cs.len().saturating_sub(1),
+            1,
+            0,
+        )),
+        K::ObjectPropertyDomain(p, c) => {
+            s.fails |= matches!(p, P::InverseOf(_));
+            Some((s.ce(c, 0, limits)?, 1, 0, 0))
         }
-        K::DisjointClasses(cs) => {
-            s.list(cs.len());
-            for c in cs.iter() {
-                s.ce(c, limits)?;
-            }
-            true
+        _ => None,
+    };
+    let (scratch, lists) = match class_kind {
+        Some((scratch, subs, sets, classes)) => {
+            let lists = push_peak(out.subs.len(), out.subs.capacity(), subs, 8)
+                .saturating_add(push_peak(
+                    out.disjoint.len(),
+                    out.disjoint.capacity(),
+                    sets,
+                    24,
+                ))
+                .saturating_add(push_peak(
+                    out.classes.len(),
+                    out.classes.capacity(),
+                    classes,
+                    4,
+                ));
+            (scratch, lists)
         }
-        K::ObjectPropertyDomain(_, c) => {
-            s.ce(c, limits)?;
-            true
-        }
-        K::DisjointUnion(_, cs) => {
-            s.list(cs.len());
-            for c in cs.iter() {
-                s.ce(c, limits)?;
-            }
-            false
-        }
-        _ => {
+        None => {
+            s.fails = true;
             let mut n = 0usize;
             crate::model::visit_axiom_entities(k, &mut |_| {
                 n += 1;
@@ -319,48 +466,52 @@ pub(super) fn normalize_bound(
                 }
                 Ok::<(), Error>(())
             })?;
-            s.list(n);
-            s.list(n);
-            false
+            // the class expressions of the kinds that normalize one
+            let ce = match k {
+                K::ObjectPropertyRange(_, c)
+                | K::ClassAssertion(c, _)
+                | K::DataPropertyDomain(_, c)
+                | K::HasKey(c, _, _) => s.ce(c, 0, limits)?,
+                _ => 0,
+            };
+            let scratch = push_peak(0, 0, n, std::mem::size_of::<Ex>())
+                .saturating_mul(2)
+                .saturating_add(ce);
+            let add = n.saturating_add(2);
+            let grow = |len: usize, cap: usize, size: usize| push_peak(len, cap, add, size);
+            let lists = [
+                grow(out.subs.len(), out.subs.capacity(), 8),
+                grow(out.disjoint.len(), out.disjoint.capacity(), 24),
+                grow(out.classes.len(), out.classes.capacity(), 4),
+                grow(out.role_subs.len(), out.role_subs.capacity(), 8),
+                grow(
+                    out.chains.len(),
+                    out.chains.capacity(),
+                    std::mem::size_of::<(Vec<super::index::Role>, super::index::Role)>(),
+                ),
+                grow(out.reflexive.len(), out.reflexive.capacity(), 4),
+                grow(out.ranges.len(), out.ranges.capacity(), 8),
+                grow(out.data_ranges.len(), out.data_ranges.capacity(), 8),
+                grow(out.functional.len(), out.functional.capacity(), 4),
+                grow(out.dt_ranges.len(), out.dt_ranges.capacity(), 8),
+                grow(out.dt_disjoint.len(), out.dt_disjoint.capacity(), 8),
+                grow(out.keys.len(), out.keys.capacity(), 72),
+                grow(out.individuals.len(), out.individuals.capacity(), 4),
+            ]
+            .into_iter()
+            .fold(0, usize::saturating_add);
+            (scratch, lists)
         }
     };
-    let add = s.entries.saturating_add(2);
-    let subs = push_peak(out.subs.len(), out.subs.capacity(), add, 8);
-    let lists = if class_kind {
-        subs.saturating_add(push_peak(
-            out.disjoint.len(),
-            out.disjoint.capacity(),
-            1,
-            24,
-        ))
-        .saturating_add(push_peak(out.classes.len(), out.classes.capacity(), 1, 4))
+    let signature = if s.fails {
+        signature_bound(k, limits)?
     } else {
-        let grow = |len: usize, cap: usize, size: usize| push_peak(len, cap, add, size);
-        [
-            subs,
-            grow(out.disjoint.len(), out.disjoint.capacity(), 24),
-            grow(out.classes.len(), out.classes.capacity(), 4),
-            grow(out.role_subs.len(), out.role_subs.capacity(), 8),
-            grow(
-                out.chains.len(),
-                out.chains.capacity(),
-                std::mem::size_of::<(Vec<super::index::Role>, super::index::Role)>(),
-            ),
-            grow(out.reflexive.len(), out.reflexive.capacity(), 4),
-            grow(out.ranges.len(), out.ranges.capacity(), 8),
-            grow(out.data_ranges.len(), out.data_ranges.capacity(), 8),
-            grow(out.functional.len(), out.functional.capacity(), 4),
-            grow(out.dt_ranges.len(), out.dt_ranges.capacity(), 8),
-            grow(out.dt_disjoint.len(), out.dt_disjoint.capacity(), 8),
-            grow(out.keys.len(), out.keys.capacity(), 72),
-            grow(out.individuals.len(), out.individuals.capacity(), 4),
-        ]
-        .into_iter()
-        .fold(0, usize::saturating_add)
+        0
     };
     // and the first leaf of the map of axioms used in part, with room to spare
     Ok(lists
-        .saturating_add(s.scratch)
+        .saturating_add(scratch)
+        .saturating_add(signature)
         .saturating_add(PARTIAL_ENTRY))
 }
 
@@ -566,9 +717,8 @@ impl RetainedNorm {
         let mut disjoint_elems = 0usize;
         let mut work = 0usize;
         for d in disjoint {
-            work = poll_by(work, d.len(), limits)?;
             disjoint_elems += d.len();
-            copied.push(d.clone());
+            copied.push(copy_set(d, &mut work, limits)?);
         }
         poll(limits)?;
         let rest = Axioms {
@@ -724,9 +874,8 @@ impl RetainedNorm {
         self.disjoint.reserve(new.disjoint.len());
         let mut work = 0usize;
         for d in &new.disjoint {
-            work = poll_by(work, d.len(), limits)?;
             self.disjoint_elems += d.len();
-            self.disjoint.push(d.clone());
+            self.disjoint.push(copy_set(d, &mut work, limits)?);
         }
         self.declared.extend(new.classes.iter().copied());
         // one growth to the interner's classes, which bounds every id of the edit
@@ -788,13 +937,7 @@ impl RetainedNorm {
         let mut disjoint = Vec::with_capacity(self.disjoint.len());
         let mut work = 0usize;
         for d in &self.disjoint {
-            work = poll_by(work, d.len(), limits)?;
-            // the count is 0 only after a poll
-            #[cfg(test)]
-            if work == 0 {
-                COPY_POLLS.with(|c| c.set(c.get() + 1));
-            }
-            disjoint.push(d.clone());
+            disjoint.push(copy_set(d, &mut work, limits)?);
         }
         poll(limits)?;
         let r = &self.rest;

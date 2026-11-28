@@ -2286,7 +2286,7 @@ fn object_role(p: &ObjectPropertyExpression, it: &mut Interner) -> Option<Role> 
 
 /// The deepest nesting of class expressions that normalization follows, as the reverse
 /// mapping bounds it.
-const MAX_DEPTH: usize = 256;
+pub(super) const MAX_DEPTH: usize = 256;
 const NUMERIC_HALTED: &str = "numeric construction halted";
 /// A restriction over the top data property, or an axiom that makes a checker property
 /// universal or empty, in a run with checker components. The top data property

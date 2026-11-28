@@ -240,8 +240,18 @@ The patch admits the normalization of the edit, a bound of what it allocates and
 growth of the kept state on the build's budget before it allocates them. Before each axiom
 of the edit it also admits a bound of what that axiom adds to the edit's normalization and
 of the operand vectors it collects on the way, so that one wide axiom is refused before it
-allocates. The interner's growth for the edit's new names and expressions is counted after
-each axiom, as in a normalization of every axiom, and item 1365 bounds it first. The growth stays
+allocates. The members of a list normalize one after another, so the bound counts the
+operand vectors along one path into the axiom's expressions, and the inclusions it adds come
+from the axiom's kind and the length of its top-level list. An axiom that may fail its
+normalization, such as one nested past the depth limit, then interns its signature, and its
+bound also counts the temporary set of that signature. A kept run also normalizes the
+premises of its changed axioms, which its invalidation reads, before it builds the index.
+They normalize under the build's budget with the same bound before each axiom and stay
+reserved on it until the invalidation. The interner's growth for the edit's new names and
+expressions is counted after each axiom, as in a normalization of every axiom, and item 1365
+bounds it first. The checks that decide whether a run keeps its contexts and whether an edit
+patches build a temporary signature of each changed axiom before the budget is installed,
+which item 1365 also bounds. The growth stays
 counted until the run stores the state, since the build's floor counts the state at its
 size before the edit. Retention and the patch count the classes that each axiom names with
 one stamp per class, whose size the estimate and the patch's bound hold before the walk
@@ -256,7 +266,9 @@ ranges neither patches nor keeps the state, since the later definition wins and 
 swaps the two changes what the data restrictions stand for without an edit that names a
 datatype. The loops over the state and over a wide axiom's classes poll for cancellation
 and the deadline every 4,096 entries, and the walk over an axiom's classes returns at the
-poll that stops it. The copies of disjointness sets poll by the classes they copy.
+poll that stops it. The copies of disjointness sets copy each set 4,096 classes at a time
+with a poll before each step. The check for repeats hashes and compares one axiom between
+two polls, as a normalization normalizes one axiom between two polls.
 
 A structural oracle in the unit tests compares the patched state after every edit with a
 normalization of every held axiom over the same interner. The two give the same multisets of

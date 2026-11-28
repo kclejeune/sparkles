@@ -78,7 +78,7 @@ fn oracle(sat: &mut Saturation, now: &[AxiomKind]) {
     let orig = sat.index.take();
     // the patch with an empty edit, as a kept run gives it
     let before = patches();
-    let (ax_a, ix_a, _, out_a, vis_a) = sat
+    let (ax_a, ix_a, _, out_a, vis_a, _) = sat
         .build_with(
             &refs,
             &none,
@@ -91,6 +91,7 @@ fn oracle(sat: &mut Saturation, now: &[AxiomKind]) {
             Some(Delta {
                 changes: Changes::default(),
                 patch: true,
+                premises: false,
             }),
         )
         .expect("patched build");
@@ -1463,4 +1464,237 @@ fn a_wide_edit_under_a_cap_near_its_need_patches() {
             "{wide}: a cap of 3 x {need} bytes above the held state patches"
         );
     }
+}
+
+/// A kept OWL 2 EL edit normalizes the premises of its changed axioms under the build's
+/// budget, so that one wide axiom over classes the interner holds is refused by a memory
+/// cap and by a refusing pool before the operands and the inclusions are allocated. The
+/// disjointness repeats two names, so that its signature stays small while its
+/// normalization adds an inclusion for each repeat.
+#[test]
+fn a_wide_premise_edit_is_refused_before_it_allocates() {
+    const N: usize = 10_000;
+    let held = format!("{BASE}\nDeclaration(Class(:P0))\nDeclaration(Class(:P1))");
+    let ops = [":P0", ":P1"].repeat(N / 2).join(" ");
+    let edit = kinds(&format!("DisjointClasses({ops})"));
+    let run = |limits: &Limits| {
+        let (mut sat, warm) = kept(&held);
+        let mut now: Vec<&AxiomKind> = warm.iter().collect();
+        now.push(&edit[0]);
+        let _armed = retained_norm::Scoped::set(&retained_norm::PREMISE, Some(Default::default()));
+        let (out, _) = numeric::tests::measure(|| {
+            sat.classify(
+                &now,
+                Some(Changes {
+                    added: &[&edit[0]],
+                    removed: &[],
+                }),
+                limits,
+            )
+        });
+        let probe = retained_norm::PREMISE.with(|c| c.get()).unwrap();
+        (out.map(|_| ()), probe)
+    };
+    let (open, need) = run(&lim(1));
+    open.unwrap();
+    assert!(need.ran && need.done && !need.refused, "{need:?}");
+    assert!(
+        need.peak >= N * std::mem::size_of::<Ex>(),
+        "the premises of the wide edit allocate {} bytes",
+        need.peak
+    );
+    const ROOM: usize = 4096;
+    for pool in [false, true] {
+        let limits = if pool {
+            Limits {
+                charge: Some(std::sync::Arc::new(|more| {
+                    more <= ROOM
+                        || !retained_norm::PREMISE
+                            .with(|c| c.get())
+                            .is_some_and(|p| p.ran && !p.done)
+                })),
+                ..lim(1)
+            }
+        } else {
+            Limits {
+                max_memory: Some(need.entry + ROOM),
+                ..lim(1)
+            }
+        };
+        let (_, p) = run(&limits);
+        assert!(
+            p.ran,
+            "pool {pool}: the premises normalize after the baseline"
+        );
+        assert!(p.refused, "pool {pool}: the wide premise is refused, {p:?}");
+        assert!(
+            p.peak < N * std::mem::size_of::<Ex>(),
+            "pool {pool}: {} bytes were allocated before the refusal",
+            p.peak
+        );
+    }
+}
+
+/// The bound of a disjointness that repeats one wide intersection the interner holds
+/// counts one operand vector of the intersection beside the top-level one, and one
+/// inclusion for each repeat, so that it stays near what the normalization allocates
+/// and a cap near that need patches.
+#[test]
+fn a_nested_wide_edit_patches_near_its_need() {
+    const N: usize = 300;
+    let names: Vec<String> = (0..N).map(|i| format!(":W{i}")).collect();
+    let wide = format!("ObjectIntersectionOf({})", names.join(" "));
+    let held = format!("{BASE}\nSubClassOf(:Q {wide})");
+    let edit = kinds(&format!("DisjointClasses({})", vec![wide; N].join(" ")));
+    // the bound beside what the normalization allocates
+    {
+        let (mut sat, _) = kept(&held);
+        let limits = lim(1);
+        let budget = numeric::Budget::new(&limits, 0, None);
+        sat.interner.ranges.begin(budget.clone());
+        let mut out = Normalized::default();
+        let _bound = retained_norm::Scoped::set(&retained_norm::DELTA_BOUND, 0);
+        let (r, sample) = numeric::tests::measure(|| {
+            normalize_delta(&[&edit[0]], &mut sat.interner, &mut out, &limits)
+        });
+        sat.interner.ranges.end();
+        r.unwrap();
+        assert!(out.partial.is_empty());
+        assert_eq!(
+            out.ax.subs.len(),
+            N - 1,
+            "an inclusion in owl:Nothing per repeat"
+        );
+        let bound = retained_norm::DELTA_BOUND.with(|c| c.get());
+        assert!(
+            sample.peak <= bound,
+            "the bound {bound} covers the {} bytes allocated",
+            sample.peak
+        );
+        assert!(
+            bound <= 4 * sample.peak,
+            "the bound {bound} stays near the {} bytes allocated",
+            sample.peak
+        );
+    }
+    let run = |cap: Option<usize>| {
+        let (mut sat, warm) = kept(&held);
+        sat.distinct_axioms = true;
+        let added: Vec<&AxiomKind> = edit.iter().collect();
+        let mut now: Vec<&AxiomKind> = warm.iter().collect();
+        now.extend(added.iter().copied());
+        let r = sat.retained_norm.take().unwrap();
+        let pre = r.bytes() + sat.interner.bytes();
+        let limits = Limits {
+            max_memory: cap.map(|c| pre + c),
+            ..lim(1)
+        };
+        let budget = numeric::Budget::new(&limits, r.bytes(), None);
+        budget.baseline(sat.interner.bytes()).unwrap();
+        sat.interner.ranges.begin(budget.clone());
+        let (out, sample) = numeric::tests::measure(|| {
+            sat.patch_norm(
+                r,
+                &now,
+                Changes {
+                    added: &added,
+                    removed: &[],
+                },
+                &limits,
+            )
+        });
+        sat.interner.ranges.end();
+        (out.map(|o| o.is_some()), sample.peak)
+    };
+    let (open, need) = run(None);
+    assert!(open.unwrap(), "the edit patches");
+    let (capped, _) = run(Some(3 * need));
+    assert!(
+        matches!(capped, Ok(true)),
+        "a cap of 3 x {need} bytes above the held state patches"
+    );
+}
+
+/// An axiom nested past the depth limit fails its normalization, which then interns the
+/// axiom's signature, and its bound covers that signature with the copy of a long IRI
+/// the interner already holds. An axiom at the limit normalizes and adds no signature to
+/// its bound.
+#[test]
+fn a_deep_axiom_admits_its_signature() {
+    use crate::model::{Class, ClassExpression as C, ObjectProperty};
+    let long = Class::new(format!("urn:norm:{}", "L".repeat(100_000)));
+    let deep = |levels: usize| {
+        let mut c = C::Class(long.clone());
+        for _ in 0..levels {
+            c = C::some(ObjectProperty::new("urn:norm:r"), c);
+        }
+        AxiomKind::SubClassOf(c, C::Class(Class::new("urn:norm:A")))
+    };
+    let mut it = Interner::default();
+    it.ensure_top_bottom();
+    it.class(&long);
+    it.class(&Class::new("urn:norm:A"));
+    let limits = lim(1);
+    let budget = numeric::Budget::new(&limits, 0, None);
+    it.ranges.begin(budget.clone());
+    let k = deep(index::MAX_DEPTH + 1);
+    let mut out = Normalized::default();
+    let _bound = retained_norm::Scoped::set(&retained_norm::DELTA_BOUND, 0);
+    let (r, sample) =
+        numeric::tests::measure(|| normalize_delta(&[&k], &mut it, &mut out, &limits));
+    r.unwrap();
+    assert_eq!(out.partial.len(), 1, "the axiom nests too deeply");
+    let bound = retained_norm::DELTA_BOUND.with(|c| c.get());
+    assert!(
+        sample.peak >= 100_000,
+        "the signature copies the long IRI, {} bytes",
+        sample.peak
+    );
+    assert!(
+        sample.peak <= bound,
+        "the bound {bound} covers the {} bytes allocated",
+        sample.peak
+    );
+    let k = deep(index::MAX_DEPTH);
+    let mut out = Normalized::default();
+    let _bound = retained_norm::Scoped::set(&retained_norm::DELTA_BOUND, 0);
+    normalize_delta(&[&k], &mut it, &mut out, &limits).unwrap();
+    it.ranges.end();
+    assert!(out.partial.is_empty(), "an axiom at the limit normalizes");
+    assert_eq!(out.ax.subs.len(), 1);
+    let bound = retained_norm::DELTA_BOUND.with(|c| c.get());
+    assert!(
+        bound < 100_000,
+        "the bound {bound} of an axiom at the limit holds no signature"
+    );
+}
+
+/// One disjointness set wider than several poll intervals polls inside its copy, and a
+/// cancellation at such a poll stops the copy.
+#[test]
+fn copying_one_wide_set_polls_inside_it() {
+    let names: Vec<String> = (0..3 * retained_norm::POLL_STEP + 100)
+        .map(|i| format!(":S{i}"))
+        .collect();
+    let held = format!("{BASE}\nDisjointClasses({})", names.join(" "));
+    let (mut sat, _) = kept(&held);
+    let r = sat.retained_norm.take().unwrap();
+    {
+        let _polls = retained_norm::Scoped::set(&retained_norm::COPY_POLLS, 0);
+        r.flatten(&mut sat.interner, &lim(1)).unwrap();
+        let polls = retained_norm::COPY_POLLS.with(|c| c.get());
+        assert!(polls >= 3, "{polls} polls over one set of three intervals");
+    }
+    let _polls = retained_norm::Scoped::set(&retained_norm::COPY_POLLS, 0);
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(|| {
+            retained_norm::COPY_POLLS.with(|c| c.get()) >= 2
+        })),
+        ..lim(1)
+    };
+    let out = r.flatten(&mut sat.interner, &limits);
+    assert!(
+        matches!(out, Err(Error::Cancelled)),
+        "a cancellation inside the set stops its copy"
+    );
 }
