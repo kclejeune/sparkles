@@ -898,8 +898,19 @@ fn prepare(it: &Interner, ax: &Axioms, all_body: bool, m: &Meter<'_>) -> Result<
     let u32_ = std::mem::size_of::<u32>();
     let atoms_n = it.dt.atoms.len();
     let roles_n = it.roles.len();
-    if roles_n >= NO_KEY as usize || atoms_n >= NO_KEY as usize {
-        return Err(Wired::Declined("too many roles or atoms".into()));
+    if [
+        roles_n,
+        atoms_n,
+        ax.dt_ranges.len(),
+        ax.role_subs.len(),
+        ax.dt_disjoint.len(),
+    ]
+    .iter()
+    .any(|&n| n >= NO_KEY as usize)
+    {
+        return Err(Wired::Declined(
+            "too many roles, atoms or inputs to number".into(),
+        ));
     }
     if !m.grow(atoms_n.saturating_mul(std::mem::size_of::<Option<Ex>>())) {
         return Err(Wired::Stopped);
@@ -1317,6 +1328,15 @@ fn publish(
     Some(n_clauses)
 }
 
+/// The stop that a refusal of the budget latches.
+fn halted(e: super::Error) -> Halted {
+    match e {
+        super::Error::Memory { used, .. } => Halted::Memory(used.max(1)),
+        super::Error::Timeout => Halted::Timeout,
+        _ => Halted::Cancelled,
+    }
+}
+
 /// Latches the meter's stop, or a cancellation, in the run's `DtRun`.
 fn latch(run: &mut Option<Box<super::dtcheck::atoms::DtRun>>, m: &Meter<'_>) -> Wired {
     let h = m.latched.get().unwrap_or(Halted::Cancelled);
@@ -1332,12 +1352,19 @@ fn latch(run: &mut Option<Box<super::dtcheck::atoms::DtRun>>, m: &Meter<'_>) -> 
 /// latches in the run's `DtRun`, which the caller reads. The preparation, the
 /// enumeration and the clauses that enter the axioms draw on one scratch guard, which
 /// hands the bytes the axioms and the interner keep to the build's baseline at the end.
-pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> Wired {
+pub fn wire(
+    it: &mut Interner,
+    ax: &mut Axioms,
+    all_body: bool,
+    cap: usize,
+    base_extra: usize,
+) -> Wired {
     let Some(run) = it.dt_run.as_deref() else {
         return Wired::Declined("no checker components".into());
     };
     let stop_src = run.stop.clone();
-    let guard = run.budget.as_ref().map(|b| b.scratch_guard());
+    let budget = run.budget.clone();
+    let guard = budget.as_ref().map(|b| b.scratch_guard());
     let m = Meter {
         guard: std::cell::RefCell::new(guard),
         stop: &stop_src,
@@ -1360,6 +1387,18 @@ pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> W
     let Some(before) = held_bytes(it, ax, &m) else {
         return latch(&mut it.dt_run, &m);
     };
+    // The EL side last set the budget's baseline, before the Tier D normalization added
+    // its axioms, so the baseline is brought up to what the interner and the axioms hold,
+    // with the build's `base_extra` as its final baseline counts it, before the
+    // preparation admits its scratch beside it.
+    if let Some(b) = &budget
+        && let Err(e) = b.refresh_base(before.saturating_add(base_extra))
+    {
+        if let Some(run) = it.dt_run.as_deref_mut() {
+            run.stopped.get_or_insert(halted(e));
+        }
+        return Wired::Stopped;
+    }
     let Prepared {
         node_of,
         jobs,
@@ -1449,12 +1488,8 @@ pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> W
     if let Some(g) = m.guard.into_inner()
         && let Err(e) = g.commit_retained(kept)
     {
-        let h = match e {
-            super::Error::Memory { used, .. } => Halted::Memory(used.max(1)),
-            _ => Halted::Cancelled,
-        };
         if let Some(run) = it.dt_run.as_deref_mut() {
-            run.stopped.get_or_insert(h);
+            run.stopped.get_or_insert(halted(e));
         }
         return Wired::Stopped;
     }
@@ -2138,6 +2173,41 @@ mod tests {
                 assert!(admitted.get() > 0, "{n} heads: {out:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_stop_during_the_scan_of_disjoint_pairs_releases_what_the_check_admitted() {
+        // two atoms, whose work stays below one poll, and many disjoint pairs, whose scan
+        // in the first check polls the stop
+        let c = Case {
+            roles: plain(2),
+            ranges: vec![vec![], vec![]],
+            disjoint: vec![(0, 1); 4 * POLL],
+            heads: vec![value(0, V::Int(1)), value(1, V::Int(2))],
+            body: vec![],
+        };
+        let polls = Cell::new(0usize);
+        // the first poll is the enumeration's own, before any check
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 1
+        };
+        let (net, most) = (Cell::new(0isize), Cell::new(0isize));
+        let mem = |b: isize| {
+            net.set(net.get() + b);
+            most.set(most.get().max(net.get()));
+            true
+        };
+        let l = Limits {
+            stop: &stop,
+            mem: &mem,
+            ..free()
+        };
+        let out = run_case(&c, &l);
+        assert_eq!(out, Outcome::Stopped);
+        assert_eq!(polls.get(), 2, "the scan's first poll stops it");
+        assert!(most.get() > 0);
+        assert_eq!(net.get(), 0, "every admitted byte is released");
     }
 
     /// Random small components against the brute-force oracle.

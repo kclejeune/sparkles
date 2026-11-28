@@ -2139,7 +2139,8 @@ pub struct Saturation {
     #[cfg_attr(not(test), allow(dead_code))]
     dl_data_last: bool,
     /// whether the last answer came from the pass after a declined data attempt, so that
-    /// an edit that cannot change the tier keeps that pass and its contexts
+    /// an edit that only adds axioms that cannot remove the decline's cause keeps that
+    /// pass and its contexts
     dl_data_declined: bool,
     /// in tests, the data attempt reads every atom as a body atom
     #[cfg(test)]
@@ -9239,22 +9240,6 @@ impl Saturation {
         {
             self.dl_data_wired += 1;
         }
-        // The EL side last set the budget's baseline, before the Tier D normalization
-        // added its axioms, so the baseline is brought up to what the interner and the
-        // axioms hold, as the build's final baseline counts it, before the clauses'
-        // preparation admits its scratch beside it.
-        if let Some(b) = &self.interner.ranges.budget {
-            let live = self
-                .interner
-                .bytes()
-                .checked_add(ax.bytes())
-                .and_then(|n| n.checked_add(chain_ranges_bytes))
-                .ok_or(Error::Memory {
-                    limit: limits.max_memory.unwrap_or(usize::MAX),
-                    used: usize::MAX,
-                })?;
-            b.refresh_base(live)?;
-        }
         #[cfg(test)]
         let (all_body, cap) = (
             self.dl_data_all_body,
@@ -9262,7 +9247,7 @@ impl Saturation {
         );
         #[cfg(not(test))]
         let (all_body, cap) = (false, dl_data::CAP);
-        match dl_data::wire(&mut self.interner, ax, all_body, cap) {
+        match dl_data::wire(&mut self.interner, ax, all_body, cap, chain_ranges_bytes) {
             dl_data::Wired::Added {
                 comps,
                 heads,
