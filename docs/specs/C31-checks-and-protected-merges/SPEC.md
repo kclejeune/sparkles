@@ -103,6 +103,28 @@ the running check. A replay into a gated
 branch is refused, since the gate judges one merge commit, and
 [item 1377](../../ROADMAP.md) covers gated replays.
 
+The requirement pins each suite's revision together with the digest of each shapes graph
+it reads, and `PUT /$/gate` computes them from the branch's head under the branch's
+writer lock. A merge reads the requirement under the same lock, so a change of the
+requirement and a merge publication never interleave, and a replay checks it again at
+each replayed commit. A merge that changes a pinned shapes graph is judged by the old
+shapes, and later merges are refused with `suite-input-changed` until an administrator
+requires the suite again, so an ordinary merge cannot change the rules that later merges
+meet. An override must name the source and target branch identities as well as their
+heads, so a branch deleted and made again under its name cannot reuse one. The gate's
+checks run under finite budgets, the server's query limits and memory pool lowered to
+the gate's own defaults, and a check past a budget leaves its suite unjudged. The gate
+reads a suite up to its 1 MiB limit and digests a shapes graph up to 64 MiB of N-Triples
+without holding a joined copy. The gate's clock starts before it opens the stored-query
+catalog, the reading of SHACL shapes stops at a cancel as well as at the deadline, and a
+merge's wait for each branch's writer when it reads the heads stops at its cancel and
+deadline. ShEx polls between its stages only, and [item 1455](../../ROADMAP.md) makes
+the bounds configurable. A request merge stops when its client disconnects. A merge's
+dry run returns the verdict it would merge under. The task of a merge is visible only to
+callers who may read both branches whole. MCP callers limited to some graphs cannot
+merge into a gated branch ([item 1457](../../ROADMAP.md)), and the UI has no gate view
+([item 1456](../../ROADMAP.md)).
+
 The record design writes each run into `urn:x-sparkles:checks:runs` in the merge commit
 itself rather than in a second write after it, so a crash cannot leave an overridden merge
 without its record. Three-way merges leave both sides' changes to the runs graph out of
@@ -110,8 +132,10 @@ the plan, so a record never reaches another branch and a source branch cannot fo
 An unprotected branch still accepts ordinary writes to that graph, and
 [item 1378](../../ROADMAP.md) registers it as a managed graph. A record keeps the digest of
 each shapes graph its suite read, and a record is stale when the suite's revision or one
-of those digests differs on the branch now. Stored queries are pinned by digest inside the
-suite, so they count in its revision. Reverts and cherry-picks never reach a gated branch,
+of those digests differs on the branch now, or when a stored query that the suite pins no
+longer resolves to its digest. Replays leave the runs graph out as three-way merges do.
+The run history reads a page of the branch's records by their IRIs without decoding the
+rest of the graph, so it stays available past the gate's graph read cap. Reverts and cherry-picks never reach a gated branch,
 since a protected branch refuses them. A merge with `dryRun` runs the gate as the merge
 would, but the merge preview does not ([item 1375](../../ROADMAP.md)), and the CLI, MCP and bindings run the gate on their
 merges but cannot require suites or override ([item 1376](../../ROADMAP.md)). Commits of

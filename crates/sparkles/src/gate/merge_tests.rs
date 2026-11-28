@@ -109,6 +109,8 @@ fn an_override_merges_a_failing_candidate_and_is_recorded() {
     let o = MergeOptions {
         expect_source: Some(dev.store().head_commit().seq),
         expect_target: Some(ds.store().head_commit().seq),
+        expect_source_id: Some(dev.store().branch_id()),
+        expect_target_id: Some(ds.store().branch_id()),
         gate_override: Some(GateOverride {
             principal: "user:admin".into(),
             reason: "known exception".into(),
@@ -185,6 +187,21 @@ fn a_changed_shapes_graph_makes_a_record_stale() {
     // both merges read the shapes as they were before the second one changed them
     assert_eq!(stale_inputs(&records[0], &snap), vec![SHAPES.to_string()]);
     assert_eq!(records[1].inputs[SHAPES], records[0].inputs[SHAPES]);
+    // The shapes are pinned with the suite, so the changed shapes judge no merge until
+    // the suite is required again: an ordinary merge cannot change the rules.
+    dev.update("INSERT DATA { <urn:dave> a <urn:Person> ; <urn:name> \"Dave\" }")
+        .unwrap();
+    let e = ds.merge("dev", MAIN, &Default::default()).unwrap_err();
+    let Error::GateFailed(v) = &e else {
+        panic!("{e}")
+    };
+    assert_eq!(v.suites[0].error.as_deref(), Some("suite-input-changed"));
+    let pinned = require(ds.store(), MAIN, &[SUITE.to_string()]).unwrap();
+    assert_eq!(
+        pinned[0].inputs[SHAPES],
+        super::merge::graph_digest(&ds.store().snapshot(), SHAPES, None).unwrap()
+    );
+    ds.merge("dev", MAIN, &Default::default()).unwrap();
 }
 
 /// A check that runs for minutes: a three-way join of 500 values whose filter never
@@ -200,7 +217,14 @@ fn slow_gate(
 ) -> (tempfile::TempDir, Dataset) {
     let (dir, ds) = gated_by(SLOW);
     ds.store().set_merge_gate(Some(std::sync::Arc::new(
-        super::merge::SuiteGate::new(ds.store().root()).with_timeouts(gate, check),
+        super::merge::SuiteGate::new(ds.store().root())
+            .with_timeouts(gate, check)
+            // the join holds more than the default budgets before its bounds end it
+            .with_budgets(super::merge::GateBudgets {
+                memory_bytes: u64::MAX,
+                rows_produced: u64::MAX,
+                ..Default::default()
+            }),
     )));
     let values: String = (0..500)
         .map(|i| format!("<urn:s{i}> <urn:n> {i} . "))
@@ -280,6 +304,8 @@ fn an_override_never_covers_a_check_that_timed_out() {
     let o = MergeOptions {
         expect_source: Some(dev.store().head_commit().seq),
         expect_target: Some(head),
+        expect_source_id: Some(dev.store().branch_id()),
+        expect_target_id: Some(ds.store().branch_id()),
         gate_override: Some(GateOverride {
             principal: "user:admin".into(),
             reason: "the check is slow".into(),
@@ -297,4 +323,169 @@ fn an_override_never_covers_a_check_that_timed_out() {
     assert_eq!(v.suites[0].error.as_deref(), Some("check-timeout"));
     assert!(v.overridden.is_none());
     target_unchanged(&ds, head);
+}
+
+/// The installed gate's checks run under finite bounds, which a merge's limits lower
+/// and never raise (C31).
+#[test]
+fn the_gate_bounds_are_finite_and_the_merge_lowers_them() {
+    use super::merge::{
+        DEFAULT_GATE_MEMORY_BYTES, DEFAULT_GATE_REPORT_BYTES, DEFAULT_GATE_RESULTS,
+        DEFAULT_GATE_ROWS_PRODUCED, SuiteGate,
+    };
+    let gate = SuiteGate::new(None);
+    let own = gate.controls(&Default::default(), None);
+    assert_eq!(
+        own.budgets.max_memory_bytes,
+        Some(DEFAULT_GATE_MEMORY_BYTES)
+    );
+    assert_eq!(
+        own.budgets.max_rows_produced,
+        Some(DEFAULT_GATE_ROWS_PRODUCED)
+    );
+    assert_eq!(own.max_results, Some(DEFAULT_GATE_RESULTS));
+    assert_eq!(own.max_report_bytes, Some(DEFAULT_GATE_REPORT_BYTES));
+    let opts = sparkles_core::guard::GateOptions {
+        limits: sparkles_core::guard::GateLimits {
+            max_memory_bytes: Some(1 << 20),
+            max_rows: Some(10),
+            max_rows_produced: Some(u64::MAX),
+            max_results: Some(5),
+            max_report_bytes: Some(1024),
+            pool: None,
+        },
+        ..Default::default()
+    };
+    let lowered = gate.controls(&opts, None);
+    assert_eq!(lowered.budgets.max_memory_bytes, Some(1 << 20));
+    assert_eq!(lowered.budgets.max_rows, Some(10));
+    assert_eq!(
+        lowered.budgets.max_rows_produced,
+        Some(DEFAULT_GATE_ROWS_PRODUCED)
+    );
+    assert_eq!(lowered.max_results, Some(5));
+    assert_eq!(lowered.max_report_bytes, Some(1024));
+}
+
+/// A merge's limits reach the checks of its gate: a check past them leaves its suite
+/// unjudged, which no override covers, and nothing is published (C31).
+#[test]
+fn a_check_past_the_merge_limits_refuses_the_merge() {
+    let (_dir, ds) = gated_by("SELECT ?s WHERE { ?s ?p ?o . ?t ?q ?u }");
+    let dev = ds.branch("dev").unwrap();
+    let values: String = (0..50)
+        .map(|i| format!("<urn:s{i}> <urn:n> {i} . "))
+        .collect();
+    dev.update(&format!("INSERT DATA {{ {values} }}")).unwrap();
+    let head = ds.store().head_commit().seq;
+    let o = MergeOptions {
+        gate_limits: sparkles_core::guard::GateLimits {
+            max_rows_produced: Some(100),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let e = ds.merge("dev", MAIN, &o).unwrap_err();
+    let Error::GateFailed(v) = &e else {
+        panic!("not refused by the gate: {e}");
+    };
+    assert_eq!(
+        v.suites[0].error.as_deref(),
+        Some("budget-exceeded"),
+        "{v:?}"
+    );
+    assert_eq!(ds.store().head_commit().seq, head);
+    assert!(runs(&ds.store().snapshot()).unwrap().is_empty());
+    // without the limit the same merge is judged: the check finds rows and fails
+    let e = ds.merge("dev", MAIN, &Default::default()).unwrap_err();
+    let Error::GateFailed(v) = &e else {
+        panic!("{e}")
+    };
+    assert_eq!(v.suites[0].error, None);
+}
+
+/// A page of a branch's run history is read from a runs graph past the read cap of
+/// [`super::merge::MAX_GRAPH_TRIPLES`], and holds only the branch's own records (C31).
+#[test]
+fn a_page_of_run_history_is_read_past_the_graph_read_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("ds")).unwrap();
+    ds.update(&suite_update("SELECT ?s WHERE { ?s a <urn:Bad> }"))
+        .unwrap();
+    // records that are not this branch's, beyond the cap, written before protection
+    let junk = super::merge::MAX_GRAPH_TRIPLES + 10;
+    let mut txn = ds.store().write();
+    let mut labels = std::collections::HashMap::new();
+    for i in 0..junk {
+        let q = oxrdf::Quad::new(
+            oxrdf::NamedNode::new_unchecked(format!("urn:x-sparkles:checks:run:other:{i}:0")),
+            oxrdf::NamedNode::new_unchecked("urn:p"),
+            oxrdf::Literal::new_simple_literal("x"),
+            oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
+                sparkles_core::guard::RUNS_GRAPH,
+            )),
+        );
+        let ids = txn.encode_quad(&q, &mut labels).unwrap();
+        txn.insert(ids).unwrap();
+    }
+    txn.commit().unwrap();
+    ds.set_branch_protected(MAIN, true).unwrap();
+    require(ds.store(), MAIN, &[SUITE.to_string()]).unwrap();
+    ds.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = ds.branch("dev").unwrap();
+    for i in 0..3 {
+        dev.update(&format!("INSERT DATA {{ <urn:g{i}> <urn:p> <urn:o> }}"))
+            .unwrap();
+        ds.merge("dev", MAIN, &Default::default()).unwrap();
+    }
+    let snap = ds.store().snapshot();
+    assert!(runs(&snap).is_err(), "the whole graph is past the read cap");
+    let id = ds.store().branch_id().to_string();
+    let first = super::merge::runs_page(&snap, &id, None, 2, None, None).unwrap();
+    assert_eq!(first.runs.len(), 2);
+    assert!(first.runs.iter().all(|r| r.target_branch == id));
+    let rest = super::merge::runs_page(&snap, &id, first.next, 2, None, None).unwrap();
+    assert_eq!(rest.runs.len(), 1);
+    assert_eq!(rest.next, None);
+    assert!(rest.runs[0].parent_commit > first.runs[1].parent_commit);
+}
+
+/// A run that pinned a stored query is stale once that version no longer resolves to
+/// the pinned text (C31).
+#[test]
+fn a_run_is_stale_once_its_stored_query_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("ds")).unwrap();
+    let text = "SELECT ?s WHERE { ?s a <urn:Bad> }";
+    let catalog = crate::stored::Catalog::open(ds.store().root()).unwrap();
+    let def: crate::stored::Definition =
+        serde_json::from_value(serde_json::json!({ "query": text })).unwrap();
+    catalog.put("bad", def, Default::default()).unwrap();
+    let digest = sparkles_core::managed::settings_digest(text.as_bytes());
+    ds.update(&format!(
+        "PREFIX chk: <urn:x-sparkles:checks#>
+         INSERT DATA {{ GRAPH <{SUITE}> {{
+           <{SUITE}> a chk:Suite ; chk:check <{CHECK}> .
+           <{CHECK}> a chk:QueryCheck ; chk:storedQuery \"bad\" ;
+             chk:storedQueryVersion 1 ; chk:storedQueryDigest \"{digest}\" .
+         }} }}"
+    ))
+    .unwrap();
+    ds.set_branch_protected(MAIN, true).unwrap();
+    require(ds.store(), MAIN, &[SUITE.to_string()]).unwrap();
+    ds.create_branch("dev", &BranchOptions::default()).unwrap();
+    ds.branch("dev")
+        .unwrap()
+        .update("INSERT DATA { <urn:x> a <urn:Good> }")
+        .unwrap();
+    ds.merge("dev", MAIN, &Default::default()).unwrap();
+    let snap = ds.store().snapshot();
+    let records = runs(&snap).unwrap();
+    let current = crate::stored::Catalog::open(ds.store().root()).unwrap();
+    let mut stale = super::merge::Staleness::new(&snap, Some(&current), None, None);
+    assert!(stale.of(&records[0]).unwrap().is_empty());
+    current.delete("bad", None).unwrap();
+    let gone = crate::stored::Catalog::open(ds.store().root()).unwrap();
+    let mut stale = super::merge::Staleness::new(&snap, Some(&gone), None, None);
+    assert_eq!(stale.of(&records[0]).unwrap(), vec![CHECK.to_string()]);
 }

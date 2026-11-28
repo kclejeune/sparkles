@@ -153,6 +153,8 @@ pub struct GateControls {
     /// result entries, terms, paths, labels, diagnostic evidence and messages.
     /// This allowance covers the report. Nested query work uses `budgets`.
     pub max_report_bytes: Option<u64>,
+    /// A server-wide memory pool the checks' queries take their memory from.
+    pub pool: Option<Arc<sparkles_core::sparql::pool::QueryPool>>,
 }
 
 /// Run every check of `suite`, in its order. A check that cannot run is an
@@ -205,6 +207,7 @@ impl Bound<'_> {
             no_cache: true,
             forbid_service: true,
             work: self.work.clone(),
+            pool: self.controls.pool.clone(),
             ..Default::default()
         };
         self.controls.budgets.lower(&mut opts);
@@ -383,12 +386,15 @@ fn shacl(
     let mut exclude = vec![super::RUNS_GRAPH.to_string()];
     let shapes = match shapes {
         Shapes::Graph(g) => {
-            let Some(shapes) = sparkles_shacl::Shapes::from_store_for_gate(
-                inputs.before,
-                g.as_str(),
-                bound.deadline,
-            )
-            .map_err(|e| failure(&e))?
+            let Some(shapes) =
+                sparkles_shacl::with_gate_cancel(bound.controls.cancel.clone(), || {
+                    sparkles_shacl::Shapes::from_store_for_gate(
+                        inputs.before,
+                        g.as_str(),
+                        bound.deadline,
+                    )
+                })
+                .map_err(|e| failure(&e))?
             else {
                 return Err((
                     "input-missing",
@@ -401,13 +407,17 @@ fn shacl(
             exclude.push(g.as_str().to_string());
             shapes
         }
-        Shapes::Inline(text) => sparkles_shacl::Shapes::parse_for_gate(
-            text,
-            ShapesSyntax::Rdf(oxrdfio::RdfFormat::Turtle),
-            None,
-            bound.deadline,
-        )
-        .map_err(|e| failure(&e))?,
+        Shapes::Inline(text) => {
+            sparkles_shacl::with_gate_cancel(bound.controls.cancel.clone(), || {
+                sparkles_shacl::Shapes::parse_for_gate(
+                    text,
+                    ShapesSyntax::Rdf(oxrdfio::RdfFormat::Turtle),
+                    None,
+                    bound.deadline,
+                )
+            })
+            .map_err(|e| failure(&e))?
+        }
     };
     bound.check()?;
     // a shape that `sh:deactivated true` turns off selects no focus node
@@ -642,6 +652,53 @@ fn diagnostics_check(_: Vec<String>, _: bool, _: &Inputs<'_>, _: &Bound<'_>) -> 
     unreachable!("an unavailable check does not run")
 }
 
+/// The text of version `version` of stored query `name`, checked as a gate check runs
+/// it: the suite pins its digest, the catalog holds the version, it takes no parameters
+/// and its text has the pinned digest.
+pub(super) fn resolve_stored(
+    stored: Option<&crate::stored::Catalog>,
+    name: &str,
+    version: u64,
+    digest: Option<&String>,
+) -> Result<String, (&'static str, String)> {
+    let Some(digest) = digest else {
+        return Err((
+            "input-invalid",
+            format!(
+                "the stored query {name:?} is not pinned by chk:storedQueryDigest, so its text could change under the same version"
+            ),
+        ));
+    };
+    let catalog = stored.ok_or_else(|| {
+        (
+            "input-missing",
+            "the dataset's stored queries are not available".to_string(),
+        )
+    })?;
+    let s = catalog.get(name, Some(version)).ok_or_else(|| {
+        (
+            "input-missing",
+            format!("no version {version} of the stored query {name:?}"),
+        )
+    })?;
+    if !s.definition.parameters.is_empty() {
+        return Err((
+            "input-invalid",
+            format!("the stored query {name:?} takes parameters, which a check cannot give"),
+        ));
+    }
+    let found = sparkles_core::managed::settings_digest(s.definition.query.as_bytes());
+    if *digest != found {
+        return Err((
+            "input-invalid",
+            format!(
+                "version {version} of the stored query {name:?} is not the query the suite pinned"
+            ),
+        ));
+    }
+    Ok(s.definition.query)
+}
+
 fn query(q: &Query, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
     let text = match q {
         Query::Inline(t) => t.clone(),
@@ -649,46 +706,7 @@ fn query(q: &Query, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
             name,
             version,
             digest,
-        } => {
-            let Some(digest) = digest else {
-                return Err((
-                    "input-invalid",
-                    format!(
-                        "the stored query {name:?} is not pinned by chk:storedQueryDigest, so its text could change under the same version"
-                    ),
-                ));
-            };
-            let catalog = inputs.stored.ok_or_else(|| {
-                (
-                    "input-missing",
-                    "the dataset's stored queries are not available".to_string(),
-                )
-            })?;
-            let s = catalog.get(name, Some(*version)).ok_or_else(|| {
-                (
-                    "input-missing",
-                    format!("no version {version} of the stored query {name:?}"),
-                )
-            })?;
-            if !s.definition.parameters.is_empty() {
-                return Err((
-                    "input-invalid",
-                    format!(
-                        "the stored query {name:?} takes parameters, which a check cannot give"
-                    ),
-                ));
-            }
-            let found = sparkles_core::managed::settings_digest(s.definition.query.as_bytes());
-            if *digest != found {
-                return Err((
-                    "input-invalid",
-                    format!(
-                        "version {version} of the stored query {name:?} is not the query the suite pinned"
-                    ),
-                ));
-            }
-            s.definition.query
-        }
+        } => resolve_stored(inputs.stored, name, *version, digest.as_ref())?,
     };
     bound.check()?;
     let opts = bound.query_options();

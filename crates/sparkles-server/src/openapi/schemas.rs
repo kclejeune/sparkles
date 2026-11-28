@@ -79,6 +79,16 @@ pub(super) fn schemas() -> Map<String, J> {
     };
 
     // ------------------------------------------------------------------ errors --
+    let error_properties = json!({
+        "error": { "type": "string", "description": "What went wrong, for people." },
+        "detail": { "type": "string", "description": "The whole message when `error` was cut." },
+        "line": { "type": "integer", "description": "1-based line of a syntax error." },
+        "column": { "type": "integer", "description": "1-based column of a syntax error, in characters." },
+        "code": { "type": "string", "description": "A machine-readable reason, such as `precondition-failed`, `history-gone`, `dataset-restoring` or a backup error code." },
+        "commit": { "type": "integer", "minimum": 0, "description": "The resolved commit for a history-gone error. Omitted when pruned time metadata leaves the sequence unknown." },
+        "at": { "type": "string", "description": "The canonical original selector when a history-gone error cannot resolve its commit." },
+        "requestId": { "type": "string", "description": "The response's `X-Request-Id`." },
+    });
     put(
         "Error",
         with_desc(
@@ -904,8 +914,8 @@ pub(super) fn schemas() -> Map<String, J> {
                 })),
                 "expect": {
                     "type": "object",
-                    "properties": { "source": { "type": "integer", "minimum": 0, "maximum": u64::MAX }, "target": { "type": "integer", "minimum": 0, "maximum": u64::MAX }, "targetId": { "type": "string", "format": "uuid" } },
-                    "description": "The heads the caller saw: `409 head-moved` when either moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed.",
+                    "properties": { "source": { "type": "integer", "minimum": 0, "maximum": u64::MAX }, "target": { "type": "integer", "minimum": 0, "maximum": u64::MAX }, "sourceId": { "type": "string", "format": "uuid" }, "targetId": { "type": "string", "format": "uuid" } },
+                    "description": "The heads the caller saw: `409 head-moved` when either moved. Optional sourceId and targetId pin the branch incarnations and return 412 when one changed, and a gate override needs all four fields. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed.",
                 },
                 "base": { "type": "object", "description": "The merge base to use among several." },
                 "inferences": string_enum(&["exclude", "include"]),
@@ -925,11 +935,50 @@ pub(super) fn schemas() -> Map<String, J> {
             "type": "object",
             "additionalProperties": false,
             "required": ["reason", "checks"],
-            "description": "An override of a failing merge gate. It needs admin on the target and `expect` with both heads, and it must name every blocking check. A missing, invalid or changed suite cannot be overridden. The run record keeps the caller's name and the reason.",
+            "description": "An override of a failing merge gate. It needs admin on the target and `expect` with both heads and both branch ids, and it must name every blocking check. A suite that was not judged cannot be overridden: a missing, invalid or changed suite, changed shapes, a check that timed out, could not run or exceeded a budget, and a gate past its report budget. The run record keeps the caller's name and the reason.",
             "properties": {
                 "reason": { "type": "string", "maxLength": 4096 },
                 "checks": { "type": "array", "items": { "type": "string" }, "description": "The IRIs of the blocking checks the override accepts." },
             },
+        }),
+    );
+    put(
+        "GateVerdict",
+        json!({
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["passed", "suites"],
+            "description": "The verdict of the target's required gate suites on a merge candidate.",
+            "properties": {
+                "passed": { "type": "boolean" },
+                "overridden": { "type": ["object", "null"], "description": "The override that let a failed gate merge." },
+                "source": { "type": ["object", "null"], "description": "The source branch, its `branchId` and head `seq`, which an override names in `expect`." },
+                "target": { "type": ["object", "null"], "description": "The target branch, its `branchId` and head `seq`, which an override names in `expect`." },
+                "suites": array(json!({
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {
+                        "suite": { "type": "string" },
+                        "revision": { "type": "string" },
+                        "passed": { "type": "boolean" },
+                        "blocked": strings(),
+                        "error": { "type": ["string", "null"], "description": "Why the suite was not judged, such as `suite-missing`, `suite-invalid`, `suite-revision-mismatch`, `suite-input-changed`, `check-timeout`, `budget-exceeded` or `gate-report-too-large`. No override covers it." },
+                        "report": { "type": "object" },
+                    },
+                })),
+            },
+        }),
+    );
+    let mut refusal = error_properties.clone();
+    refusal["gate"] = sref("GateVerdict");
+    put(
+        "GateRefusal",
+        json!({
+            "type": "object",
+            "required": ["error"],
+            "additionalProperties": true,
+            "description": "A merge refused by its target's gate (`gate-failed`, with the verdict) or by the write guard (`validation-failed`): the `Error` body with the gate's verdict.",
+            "properties": refusal,
         }),
     );
     put(
@@ -952,6 +1001,7 @@ pub(super) fn schemas() -> Map<String, J> {
                     "properties": {
                         "suite": { "type": "string" },
                         "revision": { "type": "string" },
+                        "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "The digest of each shapes graph the suite reads, pinned with it." },
                         "state": string_enum(&["current", "changed", "missing", "invalid"]),
                         "currentRevision": { "type": ["string", "null"] },
                     },
@@ -966,6 +1016,7 @@ pub(super) fn schemas() -> Map<String, J> {
             "required": ["branch", "runs"],
             "properties": {
                 "branch": { "type": "string" },
+                "next": { "type": ["integer", "null"], "description": "The `after` of the next page, when there is one." },
                 "runs": array(json!({
                     "type": "object",
                     "additionalProperties": true,

@@ -5945,6 +5945,14 @@ fn task_visible(st: &AppState, p: &Principal, t: &crate::state::Task) -> bool {
     }
     // a task acts on a whole dataset: hidden from callers who see only some of its graphs
     let sees = |ds: &str| p.can(ds, Level::Read) && !p.restricted(ds);
+    // A task whose detail shows branches, such as a merge's gate verdict and conflicts,
+    // is visible only to callers who may read each of those branches whole.
+    if !t.branches.is_empty() {
+        return t.branches.iter().all(|b| {
+            let q = crate::auth::on_branch(&t.dataset, b);
+            p.level(&q).is_some_and(|l| l >= Level::Read) && !p.restricted(&q)
+        });
+    }
     sees(&t.dataset) || t.target.as_deref().is_some_and(sees)
 }
 

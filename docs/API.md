@@ -5266,11 +5266,16 @@ refuses reverts and cherry-picks, so none reaches a gated branch. A gate suite i
 [reasoning and validation guide](reasoning/README.md#gate-suite-validation) describes,
 stored in the named graph whose name is the suite's IRI. `PUT /$/gate/{ds}/{name}` with
 `{"suites": [IRI, …]}` requires the suites and pins each one at the revision the branch
-holds now. An empty list removes the requirement. The route needs `admin` on the branch,
+holds now, together with the digest of each shapes graph the suite reads. The route
+waits for the branch's writer lock and reads the suites under it, so a merge in progress
+publishes under the old requirement before the new one is saved, and every later merge
+meets the new one. An empty list removes the requirement. The route needs `admin` on the branch,
 and the branch must be protected, which `409 branch-not-protected` reports otherwise. A
 branch that requires suites keeps its protection, and removing it answers
-`409 gate-suites-required`. `GET /$/gate/{ds}/{name}` lists the required suites and the
-`state` of each on the branch, which is `current`, `changed`, `missing` or `invalid`.
+`409 gate-suites-required`. `GET /$/gate/{ds}/{name}` lists the required suites, their
+pinned `inputs` and the `state` of each on the branch, which is `current`, `changed`,
+`missing` or `invalid`. A suite is `changed` when its revision or one of its pinned
+shapes graphs differs on the branch now.
 The requirement is kept in `branches.json`, which a build that requires suites stamps
 format 4, so that older builds refuse the dataset rather than merge without the checks.
 
@@ -5280,17 +5285,28 @@ target's writer lock, so the verdict is about the commit that lands and a source
 cannot weaken the checks it is judged by. A suite fails when a check of severity
 `sh:Violation` does not pass. A failing merge answers `422 gate-failed` with the verdict
 under `gate`, which lists each suite, the checks that block it and the suite's report,
-and nothing is written. A suite that is missing, invalid or no longer at its pinned
-revision fails as well, and requiring the suite again pins the new revision. A replay
-answers `409 cannot-replay`, since the gate judges one merge commit. A merge that passes
-returns the verdict under `gate` in its result. A merge with `dryRun: true` runs the gate
-as the merge would, and the preview `GET /$/merge/{ds}` does not.
+names the `source` and `target` branches with their `branchId` and head `seq`, and
+nothing is written. A suite that is missing, invalid or no longer at its pinned
+revision fails as well, with `suite-missing`, `suite-invalid` or
+`suite-revision-mismatch`. A suite whose shapes graph differs from the pinned digest
+fails with `suite-input-changed`, so a merge that changes a shapes graph is judged by the
+old shapes and leaves later merges refused until an administrator requires the suite
+again. Requiring the suite again pins the new revision and shapes. A replay answers
+`409 cannot-replay`, since the gate judges one merge commit, and a replay that is
+running stops with `cannot-replay` at its next commit once suites are required. A merge
+that passes returns the verdict under `gate` in its result. A merge with
+`dryRun: true` runs the gate as the merge would and returns the verdict under
+`merge.gate`, for a passing gate and for an override it would accept, while the preview
+`GET /$/merge/{ds}` does not run it.
 
 An administrator of the target overrides a failing gate with
 `"gateOverride": {"reason": "…", "checks": [IRI, …]}` in the merge body. The override
-must name every blocking check and comes with `expect` naming both heads, so it applies
-to the one merge the administrator saw. Without both heads the merge answers
-`400 invalid-merge`, and a caller without `admin` on the target gets `403`. A suite that
+must name every blocking check and comes with `expect` naming both heads and both
+branch identities, `source`, `target`, `sourceId` and `targetId`, which the refusal's
+`gate.source` and `gate.target` give. The override then applies to the one merge the
+administrator saw, and a branch deleted and made again under the same name answers
+`412 precondition-failed`. Without all four the merge answers `400 invalid-merge`, and
+a caller without `admin` on the target gets `403`. A suite that
 could not be judged cannot be overridden, and neither can a check that timed out or
 could not run, since its suite was not judged either. The override records the caller's
 authenticated name and the reason. Changes to the required suites and accepted overrides
@@ -5298,29 +5314,52 @@ are also written to the `sparkles::audit` log as `gate_requirement` and `gate_ov
 events, whether the merge answers at once or runs as a task with
 `Prefer: respond-async`. An override that does not merge writes a
 `gate_override_refused` event with the caller, the reason, the checks it names and the
-refusal's `code`. That covers a caller without `admin`, an override that does not cover
-the verdict, a merge that fails for another reason and a merge that conflicts. A dry
+refusal's `code`. That covers a caller refused by the merge's access checks or without
+`admin`, a task that the server cannot queue, an override that does not cover the
+verdict, a merge that fails for another reason and a merge that conflicts, whose code
+is `merge-conflict`. The worker that runs the merge writes the `gate_override` event, so
+it is written also when the client is gone before the answer. `gate_requirement` names
+the branch. A dry
 run writes the event only for the authorization refusal, since it would not merge in any
 case. The event repeats at most 512 characters of the reason and the first 32 checks.
 
-The gate runs under the target's writer lock, so it always has a deadline. A request
-brings its own, and a merge task, which has no request deadline, gets the gate's
-default of 5 minutes. Each check also stops after 60 seconds by default. A check that
-reaches its bound ends with `check-timeout`, and a gate that reaches its deadline
-refuses the merge with `timeout`. Cancelling a merge task stops the check that is
-running, and the merge then writes nothing.
+The gate runs under the target's writer lock, so it always has a deadline and finite
+budgets. Its deadline is the earlier of the request's deadline and 5 minutes from the
+gate's start, so the 5-minute bound also caps a request that brings a longer timeout,
+and a merge task, which has no request deadline, gets the 5 minutes. Each check also
+stops after 60 seconds. These bounds are fixed in this release. A check that reaches its
+bound ends with `check-timeout`, and a gate that reaches its deadline refuses the merge
+with `timeout`. A merge request stops when its client disconnects, and cancelling a
+merge task stops the check that is running, including the reading of its shapes, and
+the merge then writes nothing. The checks' queries run under the server's query memory,
+row and produced-row limits and its query memory pool, and under the gate's own bounds
+of 2 GiB of query memory and 1 billion produced rows per check, whichever is lower. A
+check retains at most 100,000 results and 16 MiB of report, and one gate holds at most
+64 MiB of reports. A suite graph is read up to its 1 MiB limit and a shapes graph is
+digested up to 64 MiB of N-Triples. A check past one of these budgets ends with
+`budget-exceeded`, which leaves its suite unjudged, so no override covers it, and a
+gate past its report budget leaves the remaining suites unjudged with
+`gate-report-too-large`.
 
 Each gated merge writes one run record per required suite into the graph
 `urn:x-sparkles:checks:runs` in the merge commit itself. A record names the suite and its
 revision, the source and target heads, the report, the digests of the shapes graphs the
 suite read and any override. Merges never carry the runs graph from one branch to
 another, so a record exists only on the branch whose gated merge wrote it.
-`GET /$/gate/{ds}/{name}/runs` lists the records of the gated merges into the branch,
-leaving out the records it inherited from its upstream, and marks a record `stale`
-when the suite or a shapes graph it read is different on the branch now, with the changed
-inputs under `staleInputs`. The gate and run routes need read on the branch and grants
-without graph restrictions. Merges through MCP and the CLI run the same gate, and an
-override is given through the HTTP API.
+A replay carries no runs-graph changes either. `GET /$/gate/{ds}/{name}/runs` lists
+the records of the gated merges into the branch, oldest first, leaving out the records
+it inherited from its upstream. It answers one page of at least `limit` records (100 by
+default, at most 1,000) in whole merges, and `next`, when set, is the `after` parameter
+of the next page. A record is marked `stale` when the suite, a shapes graph or a pinned
+stored query it read is different on the branch now, with the changed inputs under
+`staleInputs`, where a stored query is named by its check's IRI. The gate and run routes
+need read on the branch and grants without graph restrictions, run under the server's
+default timeout and stop when the client disconnects. The task of a merge that runs
+with `Prefer: respond-async` is visible only to callers who may read both branches
+without graph restrictions, since its detail holds the verdict and any conflicts.
+Merges through MCP and the CLI run the same gate, and an override is given through the
+HTTP API. An MCP caller whose access is limited to some graphs or triples cannot merge
+into a branch that requires gate suites.
 
 ### Reverts and cherry-picks
 

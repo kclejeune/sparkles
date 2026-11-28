@@ -2091,10 +2091,11 @@ fn kept_scratch_marks_need_table_format_three() {
     let t = table();
     assert_eq!(t["format"], 3, "{t}");
     assert_eq!(t["branches"][0]["scratch"]["keep"], true, "{t}");
-    // a release that reads format 2 refuses the table instead of expiring the branch
+    // a release that reads format 2 refuses the table instead of expiring the branch,
+    // and this one refuses a format past its own (4, for required gate suites)
     crate::formats::check_settings(BRANCHES_FILE, &t).unwrap();
     let mut newer = t.clone();
-    newer["format"] = 4.into();
+    newer["format"] = 5.into();
     assert!(matches!(
         crate::formats::check_settings(BRANCHES_FILE, &newer),
         Err(Error::Unsupported(_))

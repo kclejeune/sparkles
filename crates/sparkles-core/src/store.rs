@@ -5377,6 +5377,27 @@ impl Store {
         self.guarded_writer().head
     }
 
+    /// [`head_commit`](Self::head_commit), waiting for the writer lock only until `o`
+    /// is cancelled or past its deadline (see
+    /// [`WriteOptions::check`](crate::guard::WriteOptions::check)).
+    pub(crate) fn head_commit_until(&self, o: &crate::guard::WriteOptions) -> Result<CommitInfo> {
+        if o.cancel.is_none() && o.cancellation.is_none() && o.deadline.is_none() {
+            return Ok(self.head_commit());
+        }
+        crate::sparql::extensions::assert_family(self.owner_dataset_id());
+        let mut w = loop {
+            o.check()?;
+            if let Some(w) = self
+                .writer
+                .try_lock_for(std::time::Duration::from_millis(20))
+            {
+                break w;
+            }
+        };
+        self.drain_group(&mut w, None).ok();
+        Ok(w.head)
+    }
+
     /// A receiver that sees each newly published commit's number (the newest only, as
     /// a watch channel does). Change feeds wait on it for new commits.
     pub fn subscribe_commits(&self) -> tokio::sync::watch::Receiver<u64> {

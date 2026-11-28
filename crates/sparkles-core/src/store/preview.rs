@@ -238,6 +238,7 @@ impl Store {
                 before: head_snap,
                 after: Arc::new(b.candidate.clone()),
             }),
+            gate: None,
         })
     }
 }
@@ -419,6 +420,7 @@ impl WriteTxn<'_> {
             precondition: pre,
             storage,
             states,
+            gate: None,
         })
     }
 }

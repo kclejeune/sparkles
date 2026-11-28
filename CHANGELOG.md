@@ -19,12 +19,27 @@ cannot be overridden. Accepted overrides are audited as `gate_override` on both 
 request and the task path, and refused ones as `gate_override_refused`. This completes
 roadmap item 1136.
 
+The requirement also pins the digest of each shapes graph a suite reads, and a merge
+whose starting state holds other shapes is refused with `suite-input-changed` until the
+suite is required again. Requiring suites waits for the branch's writer lock, so it never
+interleaves with a merge's publication, and a running replay stops once suites are
+required. An override names both branch identities (`expect.sourceId` and
+`expect.targetId`) as well as their heads, which the refusal's `gate.source` and
+`gate.target` give. The gate's checks run under finite memory, row, result and report
+budgets lowered by the server's query limits and memory pool. A dry run returns the
+verdict under `merge.gate`. `GET /$/gate/{ds}/{branch}/runs` is paged with `limit` and
+`after` and reports a run stale when its pinned stored query is gone. Merge tasks are
+visible only to readers of both branches, request merges stop when the client
+disconnects, and replays never carry the runs graph.
+
 - **Format.** `branches.json` is stamped format 4 while a branch requires gate suites.
   Older builds refuse such a dataset.
 - **Rust compatibility.** `MergeOptions` has a new public field `gate_override`, and
   `MergeReport` has `gate`. `Error` has the variants `GateFailed` and `GateMissing`.
-  `sparkles::write_guard::install` also installs the merge gate. `GateControls` has a
-  new public field `cancel`.
+  `sparkles::write_guard::install` also installs the merge gate. `GateControls` has
+  new public fields `cancel` and `pool`. `MergeOptions` also has `expect_source_id` and
+  `gate_limits`, `GateOptions` has `limits`, `GateVerdict` has `source` and `target`,
+  `RequiredSuite` has `inputs`, and `Preview` has `gate`.
 
 ### View access by grant containment
 

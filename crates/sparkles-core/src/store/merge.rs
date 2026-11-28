@@ -462,10 +462,19 @@ impl Store {
                 "the target branch identity changed since it was read".into(),
             ));
         }
+        if o.expect_source_id
+            .is_some_and(|expected| expected != src.dataset_id)
+        {
+            return Err(Error::PreconditionFailed(
+                "the source branch identity changed since it was read".into(),
+            ));
+        }
         let (sid, tid) = (src.dataset_id, tgt.dataset_id);
+        let waits = head_waits(o);
         for _attempt in 0..3 {
-            let s_head = src.head_commit().seq;
-            let t_head = tgt.head_commit().seq;
+            // the heads wait for each writer under the merge's own cancel and deadline
+            let s_head = src.head_commit_until(&waits)?.seq;
+            let t_head = tgt.head_commit_until(&waits)?.seq;
             let moved = |which: &str, want: u64, now: u64| {
                 branch::conflict(
                     "head-moved",
@@ -792,8 +801,11 @@ impl Store {
                 deadline: o.deadline,
                 cancel: o.cancel.clone(),
                 timeout_per_check: None,
+                limits: o.gate_limits.clone(),
             };
-            let verdict = gate.check(&base, &candidate, &required, &gate_opts)?;
+            let mut verdict = gate.check(&base, &candidate, &required, &gate_opts)?;
+            verdict.source = Some(report.source.clone());
+            verdict.target = Some(report.target.clone());
             let verdict = admit_override(verdict, o)?;
             txn.opts.check()?;
             let ctx = crate::guard::GateRecordContext {
@@ -816,7 +828,14 @@ impl Store {
         }
         // a cancel that came while the changes were applied publishes nothing
         txn.opts.check()?;
-        let receipt = txn.commit()?;
+        let receipt = match txn.commit() {
+            // a dry run reports the verdict it would merge under with its preview
+            Err(Error::DryRun(mut p)) => {
+                p.gate = report.gate.take();
+                return Err(Error::DryRun(p));
+            }
+            r => r?,
+        };
         o.progress.report(1.0, "committed");
         if !receipt.committed {
             report.up_to_date = true;
@@ -955,8 +974,9 @@ impl Store {
             })?;
         }
         let tid = tgt.dataset_id;
+        let waits = head_waits(o);
         for _attempt in 0..3 {
-            let t_head = tgt.head_commit().seq;
+            let t_head = tgt.head_commit_until(&waits)?.seq;
             if let Some(e) = o.expect_target.filter(|e| *e != t_head) {
                 return Err(branch::conflict(
                     "head-moved",
@@ -1006,6 +1026,17 @@ impl Store {
     }
 }
 
+/// The cancel flag and deadline that bound a merge's waits for a branch's writer when it
+/// reads the branch's head.
+fn head_waits(o: &MergeOptions) -> crate::guard::WriteOptions {
+    crate::guard::WriteOptions {
+        cancel: o.cancel.clone().or_else(|| o.write.cancel.clone()),
+        cancellation: o.write.cancellation.clone(),
+        deadline: o.deadline.or(o.write.deadline),
+        ..Default::default()
+    }
+}
+
 /// The options every kind of merge checks before it starts.
 pub(crate) fn check_options(o: &MergeOptions) -> Result<()> {
     if matches!(o.on_conflict, Some(Take::Objects(_))) {
@@ -1014,10 +1045,15 @@ pub(crate) fn check_options(o: &MergeOptions) -> Result<()> {
         ));
     }
     if let Some(g) = &o.gate_override {
-        if o.expect_source.is_none() || o.expect_target.is_none() {
+        if o.expect_source.is_none()
+            || o.expect_target.is_none()
+            || o.expect_source_id.is_none()
+            || o.expect_target_id.is_none()
+        {
             return Err(branch::invalid_merge(
-                "a gate override names the source and target heads it was given for \
-                 (expect.source and expect.target)",
+                "a gate override names the source and target branches and heads it was \
+                 given for (expect.source, expect.target, expect.sourceId and \
+                 expect.targetId)",
             ));
         }
         if g.principal.trim().is_empty() || g.reason.trim().is_empty() {

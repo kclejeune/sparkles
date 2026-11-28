@@ -601,14 +601,27 @@ pub struct GateVerdict {
     /// the override that let a failed gate merge
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overridden: Option<GateOverride>,
+    /// The source and target branches and heads the verdict is about, which an override
+    /// must name. The merge sets them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::branch::NamedCommitRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<crate::branch::NamedCommitRef>,
 }
 
 impl GateVerdict {
     /// The verdict as JSON: `passed`, `overridden` and each suite's report.
     pub fn to_json(&self) -> serde_json::Value {
+        let at = |c: &Option<crate::branch::NamedCommitRef>| {
+            c.as_ref().map(|c| {
+                serde_json::json!({ "branch": c.branch, "branchId": c.branch_id, "seq": c.seq })
+            })
+        };
         serde_json::json!({
             "passed": self.passed,
             "overridden": self.overridden,
+            "source": at(&self.source),
+            "target": at(&self.target),
             "suites": self.suites.iter().map(|s| serde_json::json!({
                 "suite": s.suite_iri,
                 "revision": s.revision,
@@ -651,6 +664,28 @@ pub struct GateOptions {
     pub deadline: Option<Instant>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub timeout_per_check: Option<Duration>,
+    /// The caller's resource limits, which lower the gate's own finite defaults.
+    pub limits: GateLimits,
+}
+
+/// The resource limits a caller, such as a server, sets on the checks of a merge gate.
+/// Each field that is set lowers the gate's own finite default, and a field that is
+/// `None` keeps that default. The gate runs under the target's writer lock, so it never
+/// runs unbounded.
+#[derive(Clone, Debug, Default)]
+pub struct GateLimits {
+    /// the estimated memory of one query's intermediate results
+    pub max_memory_bytes: Option<u64>,
+    /// the rows of any intermediate result of one query
+    pub max_rows: Option<usize>,
+    /// the rows all operators of one check's queries produce together
+    pub max_rows_produced: Option<u64>,
+    /// the validation results one check retains
+    pub max_results: Option<usize>,
+    /// the estimated bytes of the retained results of one check
+    pub max_report_bytes: Option<u64>,
+    /// a server-wide memory pool the gate's queries take their memory from
+    pub pool: Option<Arc<crate::sparql::pool::QueryPool>>,
 }
 
 /// The merge a run record describes.

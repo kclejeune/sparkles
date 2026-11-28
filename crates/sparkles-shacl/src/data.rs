@@ -261,7 +261,45 @@ pub(crate) fn set_deadline_checks_left(checks: Option<usize>) {
     DEADLINE_CHECKS_LEFT.set(checks);
 }
 
+thread_local! {
+    /// The cancel flag of the gate check that reads shapes on this thread, if any.
+    static GATE_CANCEL: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `cancel` as the cancel flag of the deadline checks on this thread, so
+/// that the gate readers and parsers that take a deadline
+/// ([`Shapes::from_store_for_gate`](crate::Shapes::from_store_for_gate) and
+/// [`Shapes::parse_for_gate`](crate::Shapes::parse_for_gate)) also stop with
+/// [`Error::Cancelled`](sparkles_core::Error::Cancelled) once it is set. The previous
+/// flag is restored when `f` returns or unwinds.
+pub fn with_gate_cancel<R>(
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            GATE_CANCEL.with(|c| *c.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(GATE_CANCEL.with(|c| std::mem::replace(&mut *c.borrow_mut(), cancel)));
+    f()
+}
+
+fn gate_cancelled() -> bool {
+    GATE_CANCEL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    })
+}
+
 pub(crate) fn check_deadline(deadline: Option<Instant>) -> sparkles_core::Result<()> {
+    if gate_cancelled() {
+        return Err(sparkles_core::Error::Cancelled);
+    }
     #[cfg(test)]
     if DEADLINE_CHECKS_LEFT.with(|left| match left.get() {
         Some(0) => true,
@@ -373,6 +411,28 @@ pub(crate) fn scan_fixture() -> (
 #[cfg(test)]
 mod control_tests {
     use super::*;
+
+    /// A merge gate's cancel stops the shapes reader of a SHACL check (C31), not only its
+    /// deadline.
+    #[test]
+    fn a_gate_cancel_stops_the_shapes_reader() {
+        let (_store, before, _after, _graph) = scan_fixture();
+        let deadline = Instant::now().checked_add(std::time::Duration::from_secs(60));
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let read = with_gate_cancel(Some(flag), || {
+            crate::Shapes::from_store_for_gate(&before, "urn:shapes", deadline)
+        });
+        assert!(
+            matches!(
+                read.as_ref().err().and_then(|e| e.downcast_ref()),
+                Some(sparkles_core::Error::Cancelled)
+            ),
+            "the shapes reader ignored the cancel: {:?}",
+            read.as_ref().err()
+        );
+        // the flag is gone once the scope ends
+        assert!(!gate_cancelled());
+    }
 
     #[test]
     fn pinned_graph_load_expires_inside_deleted_rows() {

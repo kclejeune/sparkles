@@ -106,6 +106,8 @@ impl Store {
             return self.preview_replay(tgt, &commits, &report, o, &dopts, dry);
         }
         let inferred: Arc<[u8]> = crate::id::iri_key(INFERRED_GRAPH).into();
+        // run records stay on the branch whose gated merge wrote them (C31)
+        let runs: Arc<[u8]> = crate::id::iri_key(crate::guard::RUNS_GRAPH).into();
         let mut excluded = 0u64;
         let mut expected = report.target.seq;
         let n = commits.len();
@@ -129,6 +131,9 @@ impl Store {
                 .map_err(super::merge::gone)?;
             let mut changes: Vec<(QuadKey, bool)> = Vec::new();
             for (op, k) in d.keys() {
+                if k[0] == runs {
+                    continue;
+                }
                 if !o.include_inferences && k[0] == inferred {
                     excluded += 1;
                     continue;
@@ -163,6 +168,12 @@ impl Store {
                         "{target} moved during the replay: {done} of {n} commits were replayed; merge again"
                     ),
                 ));
+            }
+            // Gate suites required since the replay started refuse it here, under the
+            // writer lock that a change of the requirement also takes (C31).
+            if !set.required_suites_by_id(tgt.dataset_id).is_empty() {
+                let done = report.replayed.len();
+                return Err(replay_gated(&target, done, n));
             }
             // The preceding fence released its reservations and may have grown
             // files. Sample again at admission while holding the target writer.
@@ -232,7 +243,16 @@ impl Store {
                 "target moved before replay preview",
             ));
         }
+        if !self
+            .owned_set()?
+            .required_suites_by_id(target.dataset_id)
+            .is_empty()
+        {
+            let name = report.target.branch.as_deref().unwrap_or("the target");
+            return Err(replay_gated(name, 0, commits.len()));
+        }
         let inferred: Arc<[u8]> = crate::id::iri_key(INFERRED_GRAPH).into();
+        let runs: Arc<[u8]> = crate::id::iri_key(crate::guard::RUNS_GRAPH).into();
         let mut terms_from = txn.mark.entries();
         let mut wal_file = FileProjection {
             end: txn.guard.wal_len,
@@ -290,7 +310,7 @@ impl Store {
             };
             let start = txn.log.len();
             for (operation, key) in changes.keys() {
-                if !options.include_inferences && key[0] == inferred {
+                if key[0] == runs || (!options.include_inferences && key[0] == inferred) {
                     continue;
                 }
                 let added = operation == DiffOp::Add;
@@ -413,6 +433,17 @@ impl Store {
         unchanged.up_to_date = true;
         Ok(MergeOutcome::UpToDate(unchanged))
     }
+}
+
+/// The refusal of a replay into a branch that requires gate suites.
+fn replay_gated(target: &str, done: usize, n: usize) -> Error {
+    branch::conflict(
+        "cannot-replay",
+        format!(
+            "{target} requires gate suites, which judge one merge commit; {done} of {n} \
+             commits were replayed; merge without replay"
+        ),
+    )
 }
 
 #[cfg(test)]

@@ -28,6 +28,27 @@ use std::time::{Duration, Instant};
 /// The most triples read from one suite or shapes graph for a gate.
 pub const MAX_GRAPH_TRIPLES: usize = 200_000;
 
+/// The most bytes of N-Triples of one input graph, such as a shapes graph, that a gate
+/// digests.
+pub const MAX_INPUT_BYTES: usize = 64 << 20;
+
+/// The estimated memory of one query of a gate check, unless the merge sets less.
+pub const DEFAULT_GATE_MEMORY_BYTES: u64 = 2 << 30;
+
+/// The rows the queries of one gate check produce together, unless the merge sets fewer.
+pub const DEFAULT_GATE_ROWS_PRODUCED: u64 = 1_000_000_000;
+
+/// The validation results one gate check retains, unless the merge sets fewer.
+pub const DEFAULT_GATE_RESULTS: usize = 100_000;
+
+/// The estimated bytes of the retained results of one gate check, unless the merge sets
+/// fewer.
+pub const DEFAULT_GATE_REPORT_BYTES: u64 = 16 << 20;
+
+/// The most bytes of suite reports one gate holds. A suite whose report would pass it
+/// is left unjudged with `gate-report-too-large`.
+pub const MAX_GATE_REPORT_BYTES: usize = 64 << 20;
+
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
@@ -50,6 +71,30 @@ pub struct SuiteGate {
     gate_timeout: Duration,
     /// the bound on each check when the merge sets none
     check_timeout: Duration,
+    /// the gate's own budgets for each check, which a merge's limits lower
+    budgets: GateBudgets,
+}
+
+/// The budgets of each check of a [`SuiteGate`] before a merge's limits lower them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateBudgets {
+    pub memory_bytes: u64,
+    pub rows_produced: u64,
+    pub results: usize,
+    pub report_bytes: u64,
+}
+
+impl Default for GateBudgets {
+    /// [`DEFAULT_GATE_MEMORY_BYTES`], [`DEFAULT_GATE_ROWS_PRODUCED`],
+    /// [`DEFAULT_GATE_RESULTS`] and [`DEFAULT_GATE_REPORT_BYTES`].
+    fn default() -> GateBudgets {
+        GateBudgets {
+            memory_bytes: DEFAULT_GATE_MEMORY_BYTES,
+            rows_produced: DEFAULT_GATE_ROWS_PRODUCED,
+            results: DEFAULT_GATE_RESULTS,
+            report_bytes: DEFAULT_GATE_REPORT_BYTES,
+        }
+    }
 }
 
 impl SuiteGate {
@@ -60,7 +105,15 @@ impl SuiteGate {
             root: root.map(Path::to_path_buf),
             gate_timeout: DEFAULT_GATE_TIMEOUT,
             check_timeout: DEFAULT_CHECK_TIMEOUT,
+            budgets: GateBudgets::default(),
         }
+    }
+
+    /// The same gate with other budgets for each check, which a merge's limits still
+    /// lower.
+    pub fn with_budgets(mut self, budgets: GateBudgets) -> SuiteGate {
+        self.budgets = budgets;
+        self
     }
 
     /// The same gate with other default bounds on the whole gate and on each check.
@@ -68,6 +121,35 @@ impl SuiteGate {
         self.gate_timeout = gate;
         self.check_timeout = check;
         self
+    }
+
+    /// The resource bounds of each check of a gate that ends at `deadline`: the gate's
+    /// finite budgets ([`GateBudgets::default`] unless
+    /// [`with_budgets`](Self::with_budgets) set others) lowered by the merge's limits,
+    /// and the merge's query pool. A check past one of them is an error,
+    /// so its suite is unjudged and no override covers it.
+    pub fn controls(&self, opts: &GateOptions, deadline: Option<Instant>) -> GateControls {
+        fn low<T: Ord>(own: T, theirs: Option<T>) -> Option<T> {
+            Some(match theirs {
+                Some(t) => t.min(own),
+                None => own,
+            })
+        }
+        let (l, own) = (&opts.limits, self.budgets);
+        GateControls {
+            budgets: crate::Budgets {
+                timeout: None,
+                max_rows: l.max_rows,
+                max_memory_bytes: low(own.memory_bytes, l.max_memory_bytes),
+                max_rows_produced: low(own.rows_produced, l.max_rows_produced),
+                max_spill_bytes: None,
+            },
+            deadline,
+            cancel: opts.cancel.clone(),
+            max_results: low(own.results, l.max_results),
+            max_report_bytes: low(own.report_bytes, l.max_report_bytes),
+            pool: l.pool.clone(),
+        }
     }
 }
 
@@ -122,10 +204,21 @@ fn read_graph_until(
     iri: &str,
     stop: Stop<'_>,
 ) -> Result<Option<Vec<Triple>>, String> {
+    read_graph_capped(snap, iri, stop, None)
+}
+
+/// [`read_graph_until`] that also stops past `max_bytes` of N-Triples lines.
+fn read_graph_capped(
+    snap: &Snapshot,
+    iri: &str,
+    stop: Stop<'_>,
+    max_bytes: Option<usize>,
+) -> Result<Option<Vec<Triple>>, String> {
     let Some(g) = sparkles_core::validation::graph_id(snap, iri) else {
         return Ok(None);
     };
     let mut out = Vec::new();
+    let mut bytes = 0usize;
     let r = snap.scan_checked(
         Perm::Gspo,
         &[g.0],
@@ -141,7 +234,16 @@ fn read_graph_until(
                 let q = snap.quad_to_terms(&q).ok_or_else(|| {
                     sparkles_core::Error::invalid(format!("cannot decode quad {q:?}"))
                 })?;
-                out.push(Triple::new(q.subject, q.predicate, q.object));
+                let t = Triple::new(q.subject, q.predicate, q.object);
+                if let Some(max) = max_bytes {
+                    bytes = bytes.saturating_add(t.to_string().len() + 3);
+                    if bytes > max {
+                        return Err(sparkles_core::Error::invalid(format!(
+                            "the graph <{iri}> holds more than {max} bytes of N-Triples"
+                        )));
+                    }
+                }
+                out.push(t);
                 Ok(())
             };
             match c {
@@ -180,15 +282,53 @@ pub fn graph_digest(
 }
 
 fn graph_digest_until(snap: &Snapshot, iri: &str, stop: Stop<'_>) -> Result<String, String> {
-    let mut lines: Vec<String> = read_graph_until(snap, iri, stop)?
-        .unwrap_or_default()
-        .iter()
-        .map(|t| format!("{t} .\n"))
-        .collect();
+    let Some(g) = sparkles_core::validation::graph_id(snap, iri) else {
+        return Ok(sparkles_core::managed::settings_digest(b""));
+    };
+    // the lines alone, within a byte budget, and hashed in order without a joined copy
+    let mut lines: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    snap.scan_checked(
+        Perm::Gspo,
+        &[g.0],
+        || stop.check(),
+        |c| {
+            let mut add = |k: Key| -> sparkles_core::Result<()> {
+                let q = Perm::Gspo.to_quad(&k);
+                let q = snap.quad_to_terms(&q).ok_or_else(|| {
+                    sparkles_core::Error::invalid(format!("cannot decode quad {q:?}"))
+                })?;
+                let line = format!("{} .\n", Triple::new(q.subject, q.predicate, q.object));
+                bytes = bytes.saturating_add(line.len());
+                if bytes > MAX_INPUT_BYTES {
+                    return Err(sparkles_core::Error::invalid(format!(
+                        "the graph <{iri}> holds more than {MAX_INPUT_BYTES} bytes of N-Triples"
+                    )));
+                }
+                lines.push(line);
+                Ok(())
+            };
+            match c {
+                Chunk::Block(b, s, e) => {
+                    for i in s..e {
+                        if i % 256 == 0 {
+                            stop.check()?;
+                        }
+                        add(b.key(i))?;
+                    }
+                }
+                Chunk::Row(k) => add(k)?,
+            }
+            Ok(true)
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    stop.check().map_err(|e| e.to_string())?;
     lines.sort_unstable();
     lines.dedup();
-    Ok(sparkles_core::managed::settings_digest(
-        lines.concat().as_bytes(),
+    stop.check().map_err(|e| e.to_string())?;
+    Ok(sparkles_core::managed::settings_digest_parts(
+        lines.iter().map(|l| l.as_bytes()),
     ))
 }
 
@@ -212,7 +352,9 @@ pub fn read_suite(
 }
 
 fn read_suite_until(snap: &Snapshot, iri: &str, stop: Stop<'_>) -> Result<Suite, Unjudged> {
-    let triples = read_graph_until(snap, iri, stop).map_err(|e| ("suite-invalid", e))?;
+    // no more than a suite's limit of N-Triples is read before the suite is parsed
+    let triples = read_graph_capped(snap, iri, stop, Some(super::MAX_SUITE_BYTES))
+        .map_err(|e| ("suite-invalid", e))?;
     let Some(triples) = triples else {
         return Err((
             "suite-missing",
@@ -281,9 +423,9 @@ impl MergeGate for SuiteGate {
         required: &[RequiredSuite],
         opts: &GateOptions,
     ) -> sparkles_core::Result<GateVerdict> {
-        let stored = sparkles_core::stored::Catalog::open_or_broken(self.root.as_deref());
         // The gate runs under the target's writer lock, so it always has a deadline: the
-        // merge's, or its own default when the merge has none (a merge task).
+        // merge's, or its own default when the merge has none (a merge task). Its clock
+        // starts before anything is read.
         let own = Instant::now()
             .checked_add(self.gate_timeout)
             .ok_or_else(|| sparkles_core::Error::invalid("the merge gate's bound is too large"))?;
@@ -292,12 +434,12 @@ impl MergeGate for SuiteGate {
             deadline,
             cancel: opts.cancel.as_deref(),
         };
-        let controls = GateControls {
-            deadline,
-            cancel: opts.cancel.clone(),
-            ..Default::default()
-        };
+        stop.check()?;
+        let stored = sparkles_core::stored::Catalog::open_or_broken(self.root.as_deref());
+        stop.check()?;
+        let controls = self.controls(opts, deadline);
         let timeout = Some(opts.timeout_per_check.unwrap_or(self.check_timeout));
+        let mut report_bytes = 0usize;
         let mut suites = Vec::with_capacity(required.len());
         for r in required {
             stop.check()?;
@@ -333,6 +475,34 @@ impl MergeGate for SuiteGate {
                     continue;
                 }
             };
+            // The inputs are pinned with the revision, so a merge that changed a shapes
+            // graph leaves the suite unjudged until it is required again.
+            if inputs != r.inputs {
+                let changed: Vec<&String> = inputs
+                    .keys()
+                    .chain(r.inputs.keys())
+                    .filter(|g| inputs.get(*g) != r.inputs.get(*g))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                suites.push(unjudged(
+                    r,
+                    (
+                        "suite-input-changed",
+                        format!(
+                            "the inputs of the gate suite <{}> are not the ones pinned with it \
+                             (changed: {}); require it again to pin them",
+                            r.iri,
+                            changed
+                                .iter()
+                                .map(|g| format!("<{g}>"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ),
+                ));
+                continue;
+            }
             let report = run_controlled(
                 &suite,
                 &Inputs {
@@ -347,6 +517,21 @@ impl MergeGate for SuiteGate {
             stop.check()?;
             let mut json = report.to_json();
             json["inputs"] = serde_json::json!(inputs);
+            // the reports a gate holds stay within its budget
+            report_bytes = report_bytes.saturating_add(json.to_string().len());
+            if report_bytes > MAX_GATE_REPORT_BYTES {
+                suites.push(unjudged(
+                    r,
+                    (
+                        "gate-report-too-large",
+                        format!(
+                            "the reports of the required gate suites hold more than \
+                             {MAX_GATE_REPORT_BYTES} bytes"
+                        ),
+                    ),
+                ));
+                continue;
+            }
             // A blocking check that could not run (it timed out, or this build cannot
             // run it) leaves the suite unjudged, and an override never covers it.
             let error = report
@@ -369,6 +554,8 @@ impl MergeGate for SuiteGate {
             passed: suites.iter().all(|s| s.passed),
             suites,
             overridden: None,
+            source: None,
+            target: None,
         })
     }
 
@@ -455,21 +642,48 @@ pub fn require(
     branch: &str,
     iris: &[String],
 ) -> sparkles_core::Result<Vec<RequiredSuite>> {
-    let snap = store.branch(branch)?.snapshot();
-    let mut out = Vec::with_capacity(iris.len());
-    for iri in iris {
-        let suite = read_suite(&snap, iri, None)
-            .map_err(|(code, msg)| sparkles_core::Error::invalid(format!("{code}: {msg}")))?;
-        out.push(RequiredSuite {
-            iri: iri.clone(),
-            revision: suite.revision(),
-        });
-    }
-    store.set_required_suites(branch, &out)
+    require_with(store, branch, iris, &Default::default())
+}
+
+/// [`require`] whose wait for the branch's writer and whose reads stop when `o` is
+/// cancelled or past its deadline. The suites and the digests of their inputs are read
+/// from the branch's head under its writer lock, so they are pinned on the state the
+/// next merge starts from.
+pub fn require_with(
+    store: &Store,
+    branch: &str,
+    iris: &[String],
+    o: &sparkles_core::guard::WriteOptions,
+) -> sparkles_core::Result<Vec<RequiredSuite>> {
+    store.set_required_suites_with(branch, o, |snap| {
+        let stop = Stop {
+            deadline: o.deadline,
+            cancel: o.cancel.as_deref(),
+        };
+        let mut out = Vec::with_capacity(iris.len());
+        for iri in iris {
+            let suite = read_suite_until(snap, iri, stop).map_err(|(code, msg)| {
+                stop.check()
+                    .err()
+                    .unwrap_or_else(|| sparkles_core::Error::invalid(format!("{code}: {msg}")))
+            })?;
+            let inputs = input_digests(&suite, snap, stop).map_err(|e| {
+                stop.check()
+                    .err()
+                    .unwrap_or_else(|| sparkles_core::Error::invalid(format!("suite-invalid: {e}")))
+            })?;
+            out.push(RequiredSuite {
+                iri: iri.clone(),
+                revision: suite.revision(),
+                inputs,
+            });
+        }
+        Ok(out)
+    })
 }
 
 /// A run record read from the runs graph.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunRecord {
     pub iri: String,
     pub suite: String,
@@ -523,70 +737,10 @@ pub fn runs(snap: &Snapshot) -> sparkles_core::Result<Vec<RunRecord>> {
                 .push((t.predicate.into_string(), t.object));
         }
     }
-    let local = |p: &str| p.strip_prefix(super::NS).map(str::to_string);
-    let lit = |t: &Term| match t {
-        Term::Literal(l) => Some(l.value().to_string()),
-        Term::NamedNode(n) => Some(n.as_str().to_string()),
-        _ => None,
-    };
-    let mut out = Vec::new();
-    for (iri, props) in by {
-        let mut r = RunRecord {
-            iri,
-            suite: String::new(),
-            revision: String::new(),
-            passed: false,
-            source_branch: String::new(),
-            source_commit: 0,
-            target_branch: String::new(),
-            parent_commit: 0,
-            created: None,
-            report: serde_json::Value::Null,
-            inputs: BTreeMap::new(),
-            overridden: None,
-        };
-        let mut is_run = false;
-        let mut ov = GateOverride::default();
-        for (p, o) in &props {
-            if p == RDF_TYPE {
-                is_run |=
-                    matches!(o, Term::NamedNode(n) if n.as_str() == format!("{}Run", super::NS));
-                continue;
-            }
-            if p == DCT_CREATED {
-                r.created = lit(o);
-                continue;
-            }
-            let Some(v) = lit(o) else { continue };
-            match local(p).as_deref() {
-                Some("suite") => r.suite = v,
-                Some("revision") => r.revision = v,
-                Some("passed") => r.passed = v == "true",
-                Some("sourceBranch") => r.source_branch = v,
-                Some("sourceCommit") => r.source_commit = v.parse().unwrap_or(0),
-                Some("targetBranch") => r.target_branch = v,
-                Some("parentCommit") => r.parent_commit = v.parse().unwrap_or(0),
-                Some("report") => r.report = serde_json::from_str(&v).unwrap_or_default(),
-                Some("input") => {
-                    if let Some((g, d)) = v.split_once(' ') {
-                        r.inputs.insert(g.to_string(), d.to_string());
-                    }
-                }
-                Some("overriddenBy") => ov.principal = v,
-                Some("overrideReason") => ov.reason = v,
-                Some("overriddenCheck") => ov.checks.push(v),
-                _ => {}
-            }
-        }
-        if !is_run {
-            continue;
-        }
-        if !ov.principal.is_empty() {
-            ov.checks.sort();
-            r.overridden = Some(ov);
-        }
-        out.push(r);
-    }
+    let mut out: Vec<RunRecord> = by
+        .into_iter()
+        .filter_map(|(iri, props)| decode_record(iri, &props))
+        .collect();
     out.sort_by(|a, b| {
         (a.target_branch.as_str(), a.parent_commit, a.iri.as_str()).cmp(&(
             b.target_branch.as_str(),
@@ -597,26 +751,276 @@ pub fn runs(snap: &Snapshot) -> sparkles_core::Result<Vec<RunRecord>> {
     Ok(out)
 }
 
+/// The run record of subject `iri` with properties `props`, if it is one.
+fn decode_record(iri: String, props: &[(String, Term)]) -> Option<RunRecord> {
+    let local = |p: &str| p.strip_prefix(super::NS).map(str::to_string);
+    let lit = |t: &Term| match t {
+        Term::Literal(l) => Some(l.value().to_string()),
+        Term::NamedNode(n) => Some(n.as_str().to_string()),
+        _ => None,
+    };
+    let mut r = RunRecord {
+        iri,
+        suite: String::new(),
+        revision: String::new(),
+        passed: false,
+        source_branch: String::new(),
+        source_commit: 0,
+        target_branch: String::new(),
+        parent_commit: 0,
+        created: None,
+        report: serde_json::Value::Null,
+        inputs: BTreeMap::new(),
+        overridden: None,
+    };
+    let mut is_run = false;
+    let mut ov = GateOverride::default();
+    for (p, o) in props {
+        if p == RDF_TYPE {
+            is_run |= matches!(o, Term::NamedNode(n) if n.as_str() == format!("{}Run", super::NS));
+            continue;
+        }
+        if p == DCT_CREATED {
+            r.created = lit(o);
+            continue;
+        }
+        let Some(v) = lit(o) else { continue };
+        match local(p).as_deref() {
+            Some("suite") => r.suite = v,
+            Some("revision") => r.revision = v,
+            Some("passed") => r.passed = v == "true",
+            Some("sourceBranch") => r.source_branch = v,
+            Some("sourceCommit") => r.source_commit = v.parse().unwrap_or(0),
+            Some("targetBranch") => r.target_branch = v,
+            Some("parentCommit") => r.parent_commit = v.parse().unwrap_or(0),
+            Some("report") => r.report = serde_json::from_str(&v).unwrap_or_default(),
+            Some("input") => {
+                if let Some((g, d)) = v.split_once(' ') {
+                    r.inputs.insert(g.to_string(), d.to_string());
+                }
+            }
+            Some("overriddenBy") => ov.principal = v,
+            Some("overrideReason") => ov.reason = v,
+            Some("overriddenCheck") => ov.checks.push(v),
+            _ => {}
+        }
+    }
+    if !is_run {
+        return None;
+    }
+    if !ov.principal.is_empty() {
+        ov.checks.sort();
+        r.overridden = Some(ov);
+    }
+    Some(r)
+}
+
+/// The most run records one page of [`runs_page`] holds.
+pub const MAX_RUNS_PAGE: usize = 1000;
+
+/// A page of the run records of one branch's gated merges, oldest first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunsPage {
+    pub runs: Vec<RunRecord>,
+    /// the parent commit to pass as `after` for the next page, when there is one
+    pub next: Option<u64>,
+}
+
+/// The run records of the gated merges into the branch with id `branch_id` whose parent
+/// commit follows `after`, oldest first, in whole merges of at least `limit` records
+/// (at most [`MAX_RUNS_PAGE`]) when that many remain. A gated merge names its records
+/// `urn:x-sparkles:checks:run:{branch}:{parent}:{i}`, so the records of other branches,
+/// such as those a branch inherited from its upstream, and subjects that are not run
+/// records are passed over without being read. Only the page's records are decoded.
+/// The reads stop at `deadline` or when `cancel` is set.
+pub fn runs_page(
+    snap: &Snapshot,
+    branch_id: &str,
+    after: Option<u64>,
+    limit: usize,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> sparkles_core::Result<RunsPage> {
+    let stop = Stop { deadline, cancel };
+    let limit = limit.clamp(1, MAX_RUNS_PAGE);
+    let empty = RunsPage {
+        runs: Vec::new(),
+        next: None,
+    };
+    let Some(g) = sparkles_core::validation::graph_id(snap, RUNS_GRAPH) else {
+        return Ok(empty);
+    };
+    let prefix = format!("urn:x-sparkles:checks:run:{branch_id}:");
+    // (parent, index, subject id) of each of the branch's records
+    let mut found: Vec<(u64, u64, u64)> = Vec::new();
+    let mut last = None;
+    snap.scan_checked(
+        Perm::Gspo,
+        &[g.0],
+        || stop.check(),
+        |c| {
+            let mut see = |k: Key| -> sparkles_core::Result<()> {
+                if last == Some(k[1]) {
+                    return Ok(());
+                }
+                last = Some(k[1]);
+                let id = Perm::Gspo.to_quad(&k)[0];
+                if let Some(Term::NamedNode(n)) = snap.term(id)
+                    && let Some(rest) = n.as_str().strip_prefix(&prefix)
+                    && let Some((parent, i)) = rest.split_once(':')
+                    && let (Ok(parent), Ok(i)) = (parent.parse(), i.parse())
+                    && after.is_none_or(|a| parent > a)
+                {
+                    found.push((parent, i, k[1]));
+                }
+                Ok(())
+            };
+            match c {
+                Chunk::Block(b, s, e) => {
+                    for i in s..e {
+                        if i % 256 == 0 {
+                            stop.check()?;
+                        }
+                        see(b.key(i))?;
+                    }
+                }
+                Chunk::Row(k) => see(k)?,
+            }
+            Ok(true)
+        },
+    )?;
+    found.sort_unstable();
+    // whole merges: the page ends at a parent commit
+    let mut end = found.len().min(limit);
+    while end < found.len() && end > 0 && found[end].0 == found[end - 1].0 {
+        end += 1;
+    }
+    let next = (end < found.len()).then(|| found[end - 1].0);
+    let mut out = Vec::with_capacity(end);
+    for &(_, _, sid) in &found[..end] {
+        stop.check()?;
+        let mut iri = None;
+        let mut props: Vec<(String, Term)> = Vec::new();
+        snap.scan_checked(
+            Perm::Gspo,
+            &[g.0, sid],
+            || stop.check(),
+            |c| {
+                let mut add = |k: Key| -> sparkles_core::Result<()> {
+                    let q = Perm::Gspo.to_quad(&k);
+                    let q = snap.quad_to_terms(&q).ok_or_else(|| {
+                        sparkles_core::Error::invalid(format!("cannot decode quad {q:?}"))
+                    })?;
+                    if let oxrdf::NamedOrBlankNode::NamedNode(s) = q.subject {
+                        iri.get_or_insert_with(|| s.into_string());
+                    }
+                    props.push((q.predicate.into_string(), q.object));
+                    Ok(())
+                };
+                match c {
+                    Chunk::Block(b, s, e) => {
+                        for i in s..e {
+                            add(b.key(i))?;
+                        }
+                    }
+                    Chunk::Row(k) => add(k)?,
+                }
+                Ok(true)
+            },
+        )?;
+        if let Some(r) = iri.and_then(|iri| decode_record(iri, &props))
+            && r.target_branch == branch_id
+        {
+            out.push(r);
+        }
+    }
+    Ok(RunsPage { runs: out, next })
+}
+
 /// The inputs of `record` that `snap` holds differently: `suite` when the suite is
 /// missing, invalid or at another revision, and each input graph whose digest changed.
-/// Empty when the record is current.
+/// Empty when the record is current. Stored queries are not checked (see
+/// [`Staleness`]).
 pub fn stale_inputs(record: &RunRecord, snap: &Snapshot) -> Vec<String> {
-    let mut out = Vec::new();
-    match read_suite(snap, &record.suite, None) {
-        Ok(s) if s.revision() == record.revision => {
-            let now: Vec<String> = input_graphs(&s);
-            let recorded: Vec<&String> = record.inputs.keys().collect();
-            if now.iter().collect::<Vec<_>>() != recorded {
-                out.push(record.suite.clone());
-                return out;
-            }
-            for (g, d) in &record.inputs {
-                if graph_digest(snap, g, None).ok().as_ref() != Some(d) {
-                    out.push(g.clone());
+    Staleness::new(snap, None, None, None)
+        .of(record)
+        .unwrap_or_else(|_| vec![record.suite.clone()])
+}
+
+/// The staleness of run records against one state, which reads each suite and digests
+/// each input graph once however many records name it.
+pub struct Staleness<'a> {
+    snap: &'a Snapshot,
+    stored: Option<&'a crate::stored::Catalog>,
+    stop: Stop<'a>,
+    suites: BTreeMap<String, Option<Suite>>,
+    digests: BTreeMap<String, Option<String>>,
+}
+
+impl<'a> Staleness<'a> {
+    /// Staleness against `snap`. With `stored`, a check whose pinned stored query no
+    /// longer resolves to its digest makes the record stale with the check's IRI. The
+    /// reads stop at `deadline` or when `cancel` is set.
+    pub fn new(
+        snap: &'a Snapshot,
+        stored: Option<&'a crate::stored::Catalog>,
+        deadline: Option<Instant>,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Staleness<'a> {
+        Staleness {
+            snap,
+            stored,
+            stop: Stop { deadline, cancel },
+            suites: BTreeMap::new(),
+            digests: BTreeMap::new(),
+        }
+    }
+
+    /// The inputs of `record` that the state holds differently, as [`stale_inputs`]
+    /// gives them. `Err` when the reads were stopped.
+    pub fn of(&mut self, record: &RunRecord) -> sparkles_core::Result<Vec<String>> {
+        self.stop.check()?;
+        let (snap, stop) = (self.snap, self.stop);
+        let suite = self
+            .suites
+            .entry(record.suite.clone())
+            .or_insert_with(|| read_suite_until(snap, &record.suite, stop).ok());
+        self.stop.check()?;
+        let mut out = Vec::new();
+        let Some(s) = suite.as_ref().filter(|s| s.revision() == record.revision) else {
+            out.push(record.suite.clone());
+            return Ok(out);
+        };
+        let now: Vec<String> = input_graphs(s);
+        let recorded: Vec<&String> = record.inputs.keys().collect();
+        if now.iter().collect::<Vec<_>>() != recorded {
+            out.push(record.suite.clone());
+            return Ok(out);
+        }
+        if let Some(catalog) = self.stored {
+            for c in s.checks() {
+                if let CheckKind::Query(super::Query::Stored {
+                    name,
+                    version,
+                    digest,
+                }) = &c.kind
+                    && super::run::resolve_stored(Some(catalog), name, *version, digest.as_ref())
+                        .is_err()
+                {
+                    out.push(c.iri.as_str().to_string());
                 }
             }
         }
-        _ => out.push(record.suite.clone()),
+        for (g, d) in &record.inputs {
+            let now = self
+                .digests
+                .entry(g.clone())
+                .or_insert_with(|| graph_digest_until(snap, g, stop).ok());
+            self.stop.check()?;
+            if now.as_ref() != Some(d) {
+                out.push(g.clone());
+            }
+        }
+        Ok(out)
     }
-    out
 }

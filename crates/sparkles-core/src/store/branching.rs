@@ -82,6 +82,53 @@ pub(crate) struct GenHold {
     pub generation: String,
 }
 
+/// Refuse a list of required gate suites that is too long, names a suite that is not an
+/// absolute IRI or twice, or carries a revision or an input digest that is not a
+/// `sha256:` digest.
+fn check_required_suites(suites: &[RequiredSuite]) -> Result<()> {
+    if suites.len() > MAX_REQUIRED_SUITES {
+        return Err(branch::invalid_branch(format!(
+            "at most {MAX_REQUIRED_SUITES} required gate suites"
+        )));
+    }
+    let digest = |d: &str| {
+        let hex = d.strip_prefix("sha256:").unwrap_or("");
+        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let mut seen = HashSet::new();
+    for r in suites {
+        if NamedNode::new(r.iri.as_str()).is_err() {
+            return Err(branch::invalid_branch(format!(
+                "the gate suite {:?} is not an absolute IRI",
+                r.iri
+            )));
+        }
+        if !digest(&r.revision) {
+            return Err(branch::invalid_branch(format!(
+                "the revision of gate suite <{}> is not a sha256: digest",
+                r.iri
+            )));
+        }
+        if let Some((g, _)) = r
+            .inputs
+            .iter()
+            .find(|(g, d)| NamedNode::new(g.as_str()).is_err() || !digest(d))
+        {
+            return Err(branch::invalid_branch(format!(
+                "the input <{g}> of gate suite <{}> is not an IRI with a sha256: digest",
+                r.iri
+            )));
+        }
+        if !seen.insert(r.iri.as_str()) {
+            return Err(branch::invalid_branch(format!(
+                "the gate suite <{}> is listed twice",
+                r.iri
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A gate suite required on a protected branch's merges: the suite's IRI and the
 /// SHA-256 revision of its canonical N-Triples at configuration time. A merge into the
 /// branch refuses unless the suite's graph matches the pinned revision, the suite
@@ -94,6 +141,13 @@ pub const MAX_REQUIRED_SUITES: usize = 32;
 pub struct RequiredSuite {
     pub iri: String,
     pub revision: String,
+    /// The `sha256:` digest of each graph the suite reads from the state a merge
+    /// starts from, such as a SHACL shapes graph, by graph IRI, pinned with the
+    /// revision. A merge whose starting state holds other inputs is not judged until the
+    /// suite is required again, so an ordinary merge cannot change the rules that
+    /// later merges meet.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub inputs: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2219,34 +2273,30 @@ impl Store {
         name: &str,
         suites: &[RequiredSuite],
     ) -> Result<Vec<RequiredSuite>> {
-        if suites.len() > MAX_REQUIRED_SUITES {
-            return Err(branch::invalid_branch(format!(
-                "at most {MAX_REQUIRED_SUITES} required gate suites"
-            )));
-        }
-        let mut seen = HashSet::new();
-        for r in suites {
-            if NamedNode::new(r.iri.as_str()).is_err() {
-                return Err(branch::invalid_branch(format!(
-                    "the gate suite {:?} is not an absolute IRI",
-                    r.iri
-                )));
-            }
-            let hex = r.revision.strip_prefix("sha256:").unwrap_or("");
-            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(branch::invalid_branch(format!(
-                    "the revision of gate suite <{}> is not a sha256: digest",
-                    r.iri
-                )));
-            }
-            if !seen.insert(r.iri.as_str()) {
-                return Err(branch::invalid_branch(format!(
-                    "the gate suite <{}> is listed twice",
-                    r.iri
-                )));
-            }
-        }
-        self.try_update_entry(name, |m, e| {
+        let suites = suites.to_vec();
+        self.set_required_suites_with(name, &Default::default(), |_| Ok(suites))
+    }
+
+    /// [`set_required_suites`](Self::set_required_suites) with the list that `f`
+    /// computes from the branch's head. The branch's writer lock is held from before
+    /// `f` runs until the table is saved, so the list is pinned on the head that later
+    /// merges start from, a merge that read the old requirement under that lock
+    /// publishes before this returns, and every merge after it reads the new one. The
+    /// wait for the lock stops when `o` is cancelled or past its deadline.
+    pub fn set_required_suites_with(
+        &self,
+        name: &str,
+        o: &crate::guard::WriteOptions,
+        f: impl FnOnce(&Snapshot) -> Result<Vec<RequiredSuite>>,
+    ) -> Result<Vec<RequiredSuite>> {
+        let set = self.owned_set()?;
+        self.check_branch_info_writers(set, name)?;
+        let tgt = self.branch(name)?;
+        // the family permit, then the branch's writer, then the table
+        let held = tgt.lock_writer(o)?;
+        let suites = f(&tgt.snapshot())?;
+        check_required_suites(&suites)?;
+        self.update_entry_in(set, name, |m, e| {
             let (protected, list) = match e {
                 Some(e) => (e.protected, &mut e.required_suites),
                 None => (m.protected, &mut m.required_suites),
@@ -2260,9 +2310,10 @@ impl Store {
                     ),
                 ));
             }
-            *list = suites.to_vec();
+            *list = suites.clone();
             Ok(())
         })?;
+        drop(held);
         self.required_suites(name)
     }
 
@@ -2342,6 +2393,17 @@ impl Store {
         let _family = self.shared_family(&Default::default())?;
         let set = self.owned_set()?;
         self.check_branch_info_writers(set, name)?;
+        self.update_entry_in(set, name, f)
+    }
+
+    /// The table change of [`try_update_entry`](Self::try_update_entry), for a caller
+    /// that holds the family permit already (through a branch's writer lock, say).
+    fn update_entry_in(
+        &self,
+        set: &BranchSet,
+        name: &str,
+        f: impl Fn(&mut MainEntry, Option<&mut Entry>) -> Result<()>,
+    ) -> Result<()> {
         let mut t = set.table.lock();
         let mut next = t.clone();
         if name == MAIN {

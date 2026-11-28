@@ -269,6 +269,8 @@ pub struct MergeOptions {
     pub expect_target: Option<u64>,
     /// The target store UUID the caller saw, including the branch incarnation.
     pub expect_target_id: Option<uuid::Uuid>,
+    /// The source store UUID the caller saw, including the branch incarnation.
+    pub expect_source_id: Option<uuid::Uuid>,
     /// the merge base to use when there are several
     pub base: Option<CommitRef>,
     /// merge the inferred graph like any other graph
@@ -284,8 +286,12 @@ pub struct MergeOptions {
     /// where the merge reports how far it got
     pub progress: crate::task::Progress,
     /// an administrator's override of a failing merge gate (spec C31). The caller
-    /// authorizes it; the merge requires `expect_source` and `expect_target` with it.
+    /// authorizes it. The merge requires `expect_source`, `expect_target`,
+    /// `expect_source_id` and `expect_target_id` with it, so the override applies to
+    /// one incarnation of each branch at one head.
     pub gate_override: Option<crate::guard::GateOverride>,
+    /// The caller's resource limits on the target's merge gate (spec C31).
+    pub gate_limits: crate::guard::GateLimits,
 }
 
 impl MergeOptions {

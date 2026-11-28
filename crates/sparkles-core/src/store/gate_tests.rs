@@ -56,6 +56,8 @@ impl MergeGate for Fake {
             passed: !bad,
             suites,
             overridden: None,
+            source: None,
+            target: None,
         })
     }
 
@@ -88,6 +90,7 @@ fn gated() -> (tempfile::TempDir, Store) {
         &[RequiredSuite {
             iri: SUITE.into(),
             revision: revision(),
+            inputs: Default::default(),
         }],
     )
     .unwrap();
@@ -99,6 +102,8 @@ fn heads(s: &Store) -> MergeOptions {
     MergeOptions {
         expect_source: Some(s.branch("dev").unwrap().head_commit().seq),
         expect_target: Some(s.head_commit().seq),
+        expect_source_id: Some(s.branch("dev").unwrap().dataset_id),
+        expect_target_id: Some(s.dataset_id),
         ..Default::default()
     }
 }
@@ -134,6 +139,7 @@ fn a_gate_on_the_target_branch_store_counts() {
         &[RequiredSuite {
             iri: SUITE.into(),
             revision: revision(),
+            inputs: Default::default(),
         }],
     )
     .unwrap();
@@ -256,6 +262,26 @@ fn an_override_needs_bound_heads_and_must_name_every_blocking_check() {
         s.merge("dev", MAIN, &partial),
         Err(Error::GateFailed(_))
     ));
+    // heads without the branch identities: refused before anything runs
+    let no_ids = MergeOptions {
+        gate_override: Some(ov(vec![CHECK.into()])),
+        expect_source_id: None,
+        ..heads(&s)
+    };
+    assert_eq!(
+        s.merge("dev", MAIN, &no_ids).unwrap_err().code(),
+        "invalid-merge"
+    );
+    // another incarnation of the source: a branch of the same name made again
+    let other = MergeOptions {
+        gate_override: Some(ov(vec![CHECK.into()])),
+        expect_source_id: Some(uuid::Uuid::new_v4()),
+        ..heads(&s)
+    };
+    assert!(matches!(
+        s.merge("dev", MAIN, &other),
+        Err(Error::PreconditionFailed(_))
+    ));
     // stale heads
     let mut stale = MergeOptions {
         gate_override: Some(ov(vec![CHECK.into()])),
@@ -303,6 +329,8 @@ fn an_unjudged_suite_is_never_overridden() {
                     report_json: serde_json::json!({}),
                 }],
                 overridden: None,
+                source: None,
+                target: None,
             })
         }
         fn record(&self, _: &GateVerdict, _: &GateRecordContext) -> Result<Vec<Quad>> {
@@ -350,6 +378,7 @@ fn a_gated_target_refuses_replay_and_stays_protected() {
             &[RequiredSuite {
                 iri: SUITE.into(),
                 revision: revision(),
+                inputs: Default::default(),
             }]
         )
         .unwrap_err()
@@ -376,6 +405,7 @@ fn branches_json_is_stamped_format_4_only_while_suites_are_required() {
         &[RequiredSuite {
             iri: SUITE.into(),
             revision: revision(),
+            inputs: Default::default(),
         }],
     )
     .unwrap();
@@ -414,6 +444,7 @@ fn invalid_requirements_are_refused() {
             &[RequiredSuite {
                 iri: iri.into(),
                 revision: revision.into(),
+                inputs: Default::default(),
             }],
         )
         .unwrap_err()
@@ -425,6 +456,7 @@ fn invalid_requirements_are_refused() {
     let twice = RequiredSuite {
         iri: SUITE.into(),
         revision: revision(),
+        inputs: Default::default(),
     };
     assert_eq!(
         s.set_required_suites(MAIN, &[twice.clone(), twice])
@@ -432,4 +464,166 @@ fn invalid_requirements_are_refused() {
             .code(),
         "invalid-branch"
     );
+}
+
+/// A change of the requirement waits for a merge that holds the target's writer, so a
+/// merge that read the old requirement publishes before the new one is saved (C31).
+#[test]
+fn requiring_gate_suites_waits_for_an_open_target_writer() {
+    let (_dir, s) = setup();
+    s.set_branch_protected(MAIN, true).unwrap();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let s = &s;
+        scope.spawn(move || {
+            let txn = s.write();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            drop(txn);
+        });
+        held_rx.recv().unwrap();
+        let t0 = std::time::Instant::now();
+        scope.spawn(move || {
+            s.set_required_suites(
+                MAIN,
+                &[RequiredSuite {
+                    iri: SUITE.into(),
+                    revision: revision(),
+                    inputs: Default::default(),
+                }],
+            )
+            .unwrap();
+            done_tx.send(()).unwrap();
+        });
+        done_rx.recv().unwrap();
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_millis(400),
+            "the requirement was saved while a transaction held the target's writer"
+        );
+    });
+}
+
+/// A replay never carries the runs graph to its target, which takes run records only
+/// from its own gated merges (C31).
+#[test]
+fn a_replay_never_carries_run_records() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    apply(
+        &dev,
+        &format!("+<urn:run> <urn:p> <urn:o> <{RUNS_GRAPH}> ."),
+    );
+    apply(&dev, "+<urn:c> <urn:p> <urn:x> .");
+    let o = MergeOptions {
+        replay: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.merge("dev", MAIN, &o).unwrap(),
+        MergeOutcome::Merged(_)
+    ));
+    let main = dump(&s);
+    assert!(main.iter().any(|l| l.starts_with("<urn:c>")), "{main:?}");
+    assert!(
+        !main.iter().any(|l| l.contains(RUNS_GRAPH)),
+        "the replay carried run records: {main:?}"
+    );
+}
+
+/// Gate suites required while a replay runs stop it at its next commit, under the
+/// target's writer lock (C31).
+#[test]
+fn a_replay_stops_when_suites_are_required_between_commits() {
+    let (_dir, s) = setup();
+    s.set_branch_protected(MAIN, true).unwrap();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    apply(&dev, "+<urn:c1> <urn:p> <urn:x> .");
+    apply(&dev, "+<urn:c2> <urn:p> <urn:x> .");
+    drop(dev);
+    let acquisitions = Arc::new(AtomicUsize::new(0));
+    let seen = acquisitions.clone();
+    s.set_failpoint(
+        "writer-acquiring",
+        Some(Arc::new(move |st: &Store| {
+            // the second replayed commit, once: the setter's own acquisition passes
+            if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                st.set_required_suites(
+                    MAIN,
+                    &[RequiredSuite {
+                        iri: SUITE.into(),
+                        revision: revision(),
+                        inputs: Default::default(),
+                    }],
+                )
+                .unwrap();
+            }
+        })),
+    );
+    let o = MergeOptions {
+        replay: true,
+        ..Default::default()
+    };
+    let e = s.merge("dev", MAIN, &o).unwrap_err();
+    s.set_failpoint("writer-acquiring", None);
+    assert_eq!(e.code(), "cannot-replay", "{e}");
+    let main = dump(&s);
+    assert!(main.iter().any(|l| l.starts_with("<urn:c1>")), "{main:?}");
+    assert!(
+        !main.iter().any(|l| l.starts_with("<urn:c2>")),
+        "a commit landed after the requirement: {main:?}"
+    );
+}
+
+/// The heads of a merge wait for each branch's writer only as long as the merge's own
+/// deadline allows.
+#[test]
+fn a_merge_waiting_for_a_held_writer_ends_at_its_deadline() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    apply(&s.branch("dev").unwrap(), "+<urn:c> <urn:p> <urn:x> .");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let s = &s;
+        scope.spawn(move || {
+            let dev = s.branch("dev").unwrap();
+            let txn = dev.write();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            drop(txn);
+        });
+        held_rx.recv().unwrap();
+        let t0 = std::time::Instant::now();
+        let o = MergeOptions {
+            deadline: Some(t0 + std::time::Duration::from_millis(200)),
+            ..Default::default()
+        };
+        let r = s.merge("dev", MAIN, &o);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "the merge waited past its deadline"
+        );
+        assert!(matches!(r, Err(Error::Timeout)), "{:?}", r.err());
+    });
+}
+
+/// A merge's dry run returns the verdict it would merge under, and writes nothing (C31).
+#[test]
+fn a_dry_run_returns_the_gate_verdict() {
+    let (_dir, s) = gated();
+    s.set_merge_gate(Some(Arc::new(Fake::default())));
+    apply(&s.branch("dev").unwrap(), "+<urn:c> <urn:p> <urn:x> .");
+    let before = dump(&s);
+    let mut o = heads(&s);
+    o.write.dry_run = Some(crate::preview::DryRun::default());
+    let p = match s.merge("dev", MAIN, &o) {
+        Err(Error::DryRun(p)) => p,
+        r => panic!("{:?}", r.map(|_| ()).err()),
+    };
+    let g = p.gate.expect("the dry run's verdict");
+    assert!(g.passed);
+    assert_eq!(g.target.as_ref().map(|t| t.branch_id), Some(s.dataset_id));
+    assert_eq!(dump(&s), before, "nothing was merged");
 }

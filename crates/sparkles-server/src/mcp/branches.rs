@@ -575,9 +575,23 @@ impl Tools<'_> {
             deadline: Some(deadline),
             cancel: Some(self.call.cancel.clone()),
             squash: a.squash.unwrap_or(false),
+            gate_limits: crate::http::branches::gate_limits(&self.server.state),
             ..Default::default()
         };
         if restricted {
+            // A gate judges the whole candidate and writes its run record to a graph
+            // the caller cannot see, so gated merges need whole-branch access (C31).
+            let gated = !ds
+                .store
+                .required_suites(&target)
+                .map_err(|e| store_error(e, rid))?
+                .is_empty();
+            if gated {
+                return Err(forbidden(format!(
+                    "branch {target} of dataset {} requires gate suites, and your access is limited to some graphs or triples: gated merges need access to whole branches",
+                    ds.name
+                )));
+            }
             // C17 §5.7: only its own scratch branches, and only into graphs it may write
             let info = ds
                 .store
@@ -632,6 +646,9 @@ impl Tools<'_> {
                         elapsed(),
                     );
                     doc["mergeable"] = true.into();
+                    if let Some(g) = &pv.gate {
+                        doc["gate"] = g.to_json();
+                    }
                     doc
                 }
                 Ok(MergeOutcome::Conflicts(c)) => {
