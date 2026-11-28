@@ -759,6 +759,57 @@ before it refuses it, which item 869 removed too.
 | `ore_ont_14375` | 20.2 | 59.9 | 2.97 | 364,763 | 2,467,444 |
 | `ore_ont_10951` | 13.6 | 33.5 | 2.47 | 176,238 | 1,689,814 |
 
+### The Horn rules with individuals against Konclude
+
+Roadmap item 885 times the 47 files of [the Horn rules with individuals](#horn-individuals)
+against Konclude 0.7.0-1138 on `atlas`, since the build before item 692 left their Horn
+axioms out and is no measure of the target. The classifier at commit a599af6a and Konclude
+ran in three rounds on one and four threads, each tool in turn with the order alternating
+by round, one process per tool, file and thread count, in 13 GiB scopes under the host's
+benchmark and heavy locks with nothing else running. The classifier's value for a round is
+its process's median of three classifications, or of one for `ore_ont_8737` and
+`ore_ont_16744`, and leaves out reading the file. Konclude's value is the processing time
+that its log reports minus its parse, which covers the classification and the written
+hierarchy, as in the [reference reasoner comparison](#reference-reasoners). The table gives
+the median over the rounds in ms for the files above 40 ms on one thread and the two
+assertion-heavy files below, and the
+[record](runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json) holds every file and
+round.
+
+The classifier's taxonomy equals HermiT 1.4.5.519's on the 44 files with a reference and
+Konclude's on `ore_ont_11311`, `ore_ont_8737` and `ore_ont_16744`, on both thread counts,
+and no run leaves an axiom out. Konclude's taxonomy equals HermiT's on all 44 files. The
+classifier is faster than Konclude on every file in every round on both thread counts. The
+geometric mean of the ratios is 0.087 on one thread and 0.084 on four, and the largest
+ratio is 0.43, for `ore_ont_8737` on one thread. A whole process, which sets the
+classifier's read and first classification against Konclude's process from start to exit,
+takes 0.18 of Konclude's time in geometric mean on one thread and 0.15 on four, and at most
+0.67 on `ore_ont_13762`, which both finish within 20 ms. The two large OBO files took 34 and
+43 s on four threads at item 692 and now take 1.5 and 1.8 s, with peak resident sets of 2.2
+and 2.5 GiB against Konclude's 6.7 and 7.8 GiB. Konclude's log gives whole milliseconds,
+which limits the precision on the ten files that it classifies within 20 ms. No file is
+slower than Konclude, so the item gives none a roadmap item of its own or a place in items
+693 and 1025, which measure the Horn rules against the EL rules.
+
+| Ontology | Classifier 1 | Konclude 1 | Ratio 1 | Classifier 4 | Konclude 4 | Ratio 4 |
+|---|---:|---:|---:|---:|---:|---:|
+| `ore_ont_16744` | 4,352 | 10,811 | 0.40 | 1,790 | 10,920 | 0.16 |
+| `ore_ont_8737` | 4,100 | 9,557 | 0.43 | 1,529 | 9,400 | 0.16 |
+| `ore_ont_3914` | 880 | 5,117 | 0.17 | 501 | 3,642 | 0.14 |
+| `ore_ont_10073` | 154 | 2,326 | 0.07 | 106 | 1,857 | 0.06 |
+| `ore_ont_5481` | 138 | 2,253 | 0.06 | 107 | 1,836 | 0.06 |
+| `ore_ont_4755` | 135 | 1,484 | 0.09 | 83.0 | 1,268 | 0.07 |
+| `ore_ont_4510` | 197 | 1,323 | 0.15 | 133 | 871 | 0.15 |
+| `ore_ont_1370` | 101 | 1,319 | 0.08 | 72.3 | 2,125 | 0.03 |
+| `ore_ont_4572` | 289 | 1,138 | 0.25 | 277 | 771 | 0.36 |
+| `ore_ont_12414` | 69.8 | 1,079 | 0.06 | 56.5 | 924 | 0.06 |
+| `ore_ont_12901` | 144 | 971 | 0.15 | 102 | 647 | 0.16 |
+| `ore_ont_12448` | 58.6 | 733 | 0.08 | 42.0 | 671 | 0.06 |
+| `ore_ont_11110` | 42.5 | 568 | 0.07 | 30.2 | 512 | 0.06 |
+| `ore_ont_11311` | 48.2 | 437 | 0.11 | 28.9 | 411 | 0.07 |
+| `ore_ont_14375` | 26.9 | 362 | 0.07 | 24.3 | 320 | 0.08 |
+| `ore_ont_10951` | 12.0 | 251 | 0.05 | 12.1 | 245 | 0.05 |
+
 <a id="code-layout"></a>
 
 ### Code layout

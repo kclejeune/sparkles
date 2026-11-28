@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# timing885.sh (roadmap item 885): Sparkles' el_classify at a599af6a (bin/sparkles) and
+# Konclude 0.7.0-1138 on the 47 Horn files with individuals, functional data properties or
+# top properties of the ORE 2015 DL development set (affected.txt), on atlas, on one and four
+# threads. Interleaved rounds with the order alternating by round, one process per tool, file
+# and thread count, each in a 13 GiB scope without swap and a 900 s limit. Sparkles runs
+# --repeat 3 (1 on ore_ont_8737 and ore_ont_16744), and its round's value is the process's
+# median classification. Konclude runs one process per round through scripts/konclude.py,
+# whose classifyMs is Konclude's total processing time minus its parse. Round 1 writes both
+# taxonomies, which are judged against HermiT elsewhere. The caller holds
+# ~/lanes/.bench.lock and ~/lanes/.heavy.lock. ROUNDS, FILES, THREADS and OUTNAME shorten a smoke run.
+set -u
+D=${D:-$HOME/lanes/wc-885-horn-konclude}
+F=$D/files
+K=/nix/store/wdpc7cr8as4kscxmaxlf7wh9rhayd0r6-konclude-0.7.0-1138/bin/Konclude
+OUT=$D/out/${OUTNAME:-timing885}; mkdir -p "$OUT"
+{ echo "host=$(hostname) start=$(date -Is)"; uptime; free -g; nproc; sha256sum "$D/bin/sparkles" "$K" "$D/scripts/konclude.py"; } > "$OUT/before.txt"
+files=${FILES:-$(cat "$D/affected.txt")}
+cap() { systemd-run --user --scope -q -p MemoryMax=13G -p MemorySwapMax=0 -p OOMPolicy=continue timeout 900 "$@"; }
+one() { # round tool name threads
+  local r=$1 tool=$2 n=$3 t=$4 o=$OUT/r$1/$2 tax=() s0 s1 rc rep=3
+  mkdir -p "$o"
+  case $n in ore_ont_8737|ore_ont_16744) rep=1;; esac
+  s0=$(date +%s%N)
+  if [ "$tool" = sparkles ]; then
+    [ "$r" = 1 ] && tax=(--taxonomy "$o/$n.t$t.tax")
+    cap "$D/bin/sparkles" --threads "$t" --repeat "$rep" "${tax[@]}" "$F/$n.owl" > "$o/$n.t$t.json" 2> "$o/$n.t$t.err"
+  else
+    [ "$r" = 1 ] && tax=(--taxonomy "$o/$n.t$t.ofn") || tax=(--raw "$o/$n.t$t.konclude.owx")
+    cap python3 -I "$D/scripts/konclude.py" run --konclude "$K" --threads "$t" --repeat 1 "${tax[@]}" "$F/$n.owl" > "$o/$n.t$t.json" 2> "$o/$n.t$t.err"
+  fi
+  rc=$?; s1=$(date +%s%N)
+  [ "$r" = 1 ] || rm -f "$o/$n.t$t.konclude.owx"
+  echo "r$r $tool $n t$t status=$rc wallMs=$(( (s1 - s0) / 1000000 )) load=$(cut -d' ' -f1 /proc/loadavg)" >> "$OUT/log.txt"
+}
+for round in ${ROUNDS:-1 2 3}; do
+  order="sparkles konclude"; [ $((round % 2)) -eq 0 ] && order="konclude sparkles"
+  for n in $files; do
+    for t in ${THREADS:-1 4}; do
+      for tool in $order; do one "$round" "$tool" "$n" "$t"; done
+    done
+  done
+done
+{ echo "end=$(date -Is)"; uptime; free -g; } > "$OUT/after.txt"
+echo TIME-DONE >> "$OUT/log.txt"

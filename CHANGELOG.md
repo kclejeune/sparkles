@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### The Horn rules with individuals against Konclude (item 885)
+
+On `atlas`, the classifier at a599af6a classified the 47 Horn files with individuals,
+functional data properties or top properties of the ORE 2015 DL development set faster
+than Konclude 0.7.0-1138 on every file in every round, on one and four threads. The
+geometric mean of the classification ratios is 0.087 on one thread and 0.084 on four, and
+whole processes take 0.18 and 0.15 of Konclude's time. Every taxonomy equals HermiT's on
+the 44 files with a HermiT reference and Konclude's on the other three. `ore_ont_8737` and
+`ore_ont_16744`, which took 34 and 43 s on four threads when item 692 landed, take 1.5 and
+1.8 s. No file needed a follow-up item.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in
