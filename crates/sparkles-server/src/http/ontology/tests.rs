@@ -1340,16 +1340,45 @@ async fn partial_over_http_under_budgets(inconsistent: bool) -> Vec<String> {
     let (full, _) = whole_over_http(inconsistent).await;
     let estimate = full["stats"]["estimatedBytes"].as_u64().unwrap();
     let mut seen = Vec::new();
+    let mut lo = 0u64;
+    let mut hi = estimate;
     for k in 1..20 {
+        let budget = estimate * k / 20;
         let r = stopped_over_http(
             inconsistent,
             &full,
             "",
-            Some(estimate * k / 20),
+            Some(budget),
             StatusCode::INSUFFICIENT_STORAGE,
         )
         .await;
-        seen.extend(r.flatten());
+        match r {
+            None => lo = lo.max(budget),
+            Some(c) => {
+                hi = hi.min(budget);
+                seen.extend(c);
+            }
+        }
+    }
+    // If the 5% grid stepped across the saturation window, bisect between the
+    // highest refusal/fallback and the lowest answer just as `partial_over_http` does.
+    while seen.is_empty() && hi.saturating_sub(lo) > 4096 {
+        let mid = lo + (hi - lo) / 2;
+        let r = stopped_over_http(
+            inconsistent,
+            &full,
+            "",
+            Some(mid),
+            StatusCode::INSUFFICIENT_STORAGE,
+        )
+        .await;
+        match r {
+            None => lo = mid,
+            Some(c) => {
+                hi = mid;
+                seen.extend(c);
+            }
+        }
     }
     seen
 }
