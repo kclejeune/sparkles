@@ -8899,7 +8899,7 @@ impl Saturation {
                     // a conversion that the run's stop interrupted stops the run, before
                     // the clauses of the checker components read the atoms
                     self.interner.check_dt_stop(limits)?;
-                    self.wire_data(&mut ax, limits)?;
+                    self.wire_data(&mut ax, limits, chain_ranges_bytes)?;
                     if self.dl_data_next.is_some() {
                         return self.declined_build(limits);
                     }
@@ -9229,10 +9229,31 @@ impl Saturation {
     }
 
     /// The clauses of the checker components of a data attempt, after its normalization.
-    fn wire_data(&mut self, ax: &mut Axioms, limits: &Limits) -> Result<(), Error> {
+    fn wire_data(
+        &mut self,
+        ax: &mut Axioms,
+        limits: &Limits,
+        chain_ranges_bytes: usize,
+    ) -> Result<(), Error> {
         #[cfg(test)]
         {
             self.dl_data_wired += 1;
+        }
+        // The EL side last set the budget's baseline, before the Tier D normalization
+        // added its axioms, so the baseline is brought up to what the interner and the
+        // axioms hold, as the build's final baseline counts it, before the clauses'
+        // preparation admits its scratch beside it.
+        if let Some(b) = &self.interner.ranges.budget {
+            let live = self
+                .interner
+                .bytes()
+                .checked_add(ax.bytes())
+                .and_then(|n| n.checked_add(chain_ranges_bytes))
+                .ok_or(Error::Memory {
+                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                    used: usize::MAX,
+                })?;
+            b.refresh_base(live)?;
         }
         #[cfg(test)]
         let (all_body, cap) = (
@@ -9561,18 +9582,20 @@ impl Saturation {
         // at most four passes, and the last cannot ask for another.
         let mut discarded_peak = 0usize;
         self.dl_data_last = false;
-        // An edit after a declined attempt whose axioms are neutral to the tier and inside
-        // OWL 2 EL would decline again, so it runs as the pass without the attempt and keeps
-        // that pass's contexts. Such an axiom holds no data restriction, so it adds or
-        // removes no part of the EL normalization that an attempt declines on, and it is
-        // no candidate of Tier D. An axiom outside OWL 2 EL, such as an object maximum
-        // that Tier D without counting leaves out, may be the reason for the decline.
+        // An edit after a declined attempt that only adds axioms neutral to the tier and
+        // inside OWL 2 EL would decline again, so it runs as the pass without the attempt
+        // and keeps that pass's contexts. Every cause of a decline is an axiom the run
+        // holds: one the EL normalization uses in part, one Tier D leaves out, or the
+        // data of a component past its cap. An added axiom of that kind removes none of
+        // them and is no candidate of Tier D. A removed axiom may be the cause, even one
+        // inside OWL 2 EL, which the normalization can use in part when it nests too
+        // deeply, so an edit that removes any axiom probes again.
         if std::mem::take(&mut self.dl_data_declined)
             && changes.as_ref().is_some_and(|c| {
-                c.added
-                    .iter()
-                    .chain(c.removed)
-                    .all(|k| tier_neutral(k) && el_break(k).is_none())
+                c.removed.is_empty()
+                    && c.added
+                        .iter()
+                        .all(|k| tier_neutral(k) && el_break(k).is_none())
             })
         {
             self.dl_data = DataMode::Off;

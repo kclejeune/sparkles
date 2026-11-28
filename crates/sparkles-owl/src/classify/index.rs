@@ -21,6 +21,11 @@ use std::collections::BTreeSet;
 
 /// An interned class expression.
 pub type Ex = u32;
+
+/// The bytes that [`Interner::core_bytes`] counts for each slot of the node table, with
+/// its entry in the map.
+pub const NODE_BYTES: usize = 40;
+
 /// An interned role: an object property, a data property or a role the chain
 /// normalization introduces.
 pub type Role = u32;
@@ -579,7 +584,7 @@ impl Interner {
     /// O(1) bytes of the interner excluding [`Interner::dt_run`].
     pub fn core_bytes(&self) -> usize {
         self.data_bytes()
-            + self.nodes.capacity() * 40
+            + self.nodes.capacity() * NODE_BYTES
             + self.classes.bytes()
             + self.classes.name_bytes()
             + self.met.capacity()
@@ -787,6 +792,40 @@ impl Interner {
 
     pub fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// The bytes of the new buffers that [`Interner::reserve_nodes`] makes for `n` more
+    /// nodes, the node table's and its map's, which live beside the old ones while their
+    /// entries move, or `None` on overflow.
+    pub fn nodes_growth_bytes(&self, n: usize) -> Option<usize> {
+        let end = self.nodes.len().checked_add(n)?;
+        let table = if end > self.nodes.capacity() {
+            end.checked_mul(std::mem::size_of::<Node>())?
+        } else {
+            0
+        };
+        let map = super::dl_clause::hash_table_grow_bound(
+            self.map.len(),
+            self.map.capacity(),
+            n,
+            std::mem::size_of::<(Node, Ex)>(),
+        )?;
+        table.checked_add(map)
+    }
+
+    /// Makes room for `n` more nodes in the node table and its map, so that interning
+    /// them moves neither.
+    pub fn reserve_nodes(&mut self, n: usize) {
+        self.nodes.reserve_exact(n);
+        self.map.reserve(n);
+    }
+
+    /// Leaves the node table and its map without spare capacity, so that the next node
+    /// grows both.
+    #[cfg(test)]
+    pub fn shrink_nodes(&mut self) {
+        self.nodes.shrink_to_fit();
+        self.map.shrink_to_fit();
     }
 
     pub fn node(&mut self, n: Node) -> Ex {

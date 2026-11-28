@@ -192,8 +192,9 @@ when an enumeration passes its cap or a checker bound, or when it meets a value 
 checker does not count. A deadline, cancellation or memory stop during the enumeration
 stops the run as it would stop any other Tier D run. A data attempt keeps no contexts for
 the next run, so the next edit classifies from nothing. After a declined attempt, an edit
-whose axioms are all inside OWL 2 EL and neutral to the tier runs as the pass without the
-attempt and keeps its contexts, and any other edit asks the probe again. Item 1387 follows that cost
+that removes no axiom and adds only axioms inside OWL 2 EL and neutral to the tier runs as
+the pass without the attempt and keeps its contexts, and any other edit asks the probe
+again, since a removed axiom may be the cause of the decline. Item 1387 follows that cost
 together with the probe pass. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0` turns
 off, compares the two paths.
 Universal, maximum and exact data restrictions on the left, `DisjointDataProperties`,
@@ -202,11 +203,14 @@ records. The
 rooted run's data and keys over data properties are item 1385, and runs that count are
 item 1386.
 Among the twelve development files of the ORE 2015 DL sample that the item's design
-selected, two move to Tier D and become complete. On a Boat worker with four threads,
-ore_ont_11401 leaves no axiom out where it left 15 out in about 0.9 ms, and classifies in
-about 4.1 ms. On the same worker ore_ont_7525 leaves none out where it left 12 out in
-about 1.0 ms, and classifies in about 3.2 ms. Both times match those of the files without
-their data axioms, since their only data is three functional data properties each. Both
+selected, two move to Tier D and become complete. An uncommitted development build that
+preceded the commit of the attempt and its later changes to the preparation and the
+publication of the clauses gave these times on a Boat worker with four threads.
+ore_ont_11401 left no axiom out where it left 15 out in about 0.9 ms, and classified in
+about 4.1 ms. On the same worker ore_ont_7525 left none out where it left 12 out in about
+1.0 ms, and classified in about 3.2 ms. Both times matched those of the files without
+their data axioms, since their only data is three functional data properties each. The
+times of the current path come with item 768's acceptance measurements. Both
 taxonomies equal those of the data-free copies at one and four threads. The other ten
 files keep their tier and their count of axioms left out. ore_ont_3260 and ore_ont_6855
 are Horn and already complete. Six files, ore_ont_1445, ore_ont_3231, ore_ont_7584,

@@ -117,6 +117,44 @@ fn completed_deallocation(address: usize, layout: Layout) {
     });
 }
 
+thread_local! {
+    /// While set, the bytes a caller has admitted, the most it has admitted and the
+    /// largest excess of the sample's live bytes over the admitted bytes at an allocation.
+    static ADMITTED: Cell<Option<(usize, usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Starts comparing every allocation of the sample with the bytes admitted from here on.
+pub(in crate::classify) fn admit_begin() {
+    ADMITTED.with(|a| a.set(Some((0, 0, 0))));
+}
+
+/// Adds admitted bytes, or releases them when negative.
+pub(in crate::classify) fn admit_add(bytes: isize) {
+    let _ = ADMITTED.try_with(|a| {
+        if let Some((now, most, over)) = a.get() {
+            let now = if bytes >= 0 {
+                now.saturating_add(bytes.unsigned_abs())
+            } else {
+                now.saturating_sub(bytes.unsigned_abs())
+            };
+            a.set(Some((now, most.max(now), over)));
+        }
+    });
+}
+
+/// Ends the comparison: the most bytes admitted and the largest excess.
+pub(in crate::classify) fn admit_end() -> (usize, usize) {
+    ADMITTED.with(|a| a.take().map_or((0, 0), |(_, most, over)| (most, over)))
+}
+
+fn admit_check(live: usize) {
+    let _ = ADMITTED.try_with(|a| {
+        if let Some((now, most, over)) = a.get() {
+            a.set(Some((now, most, over.max(live.saturating_sub(now)))));
+        }
+    });
+}
+
 struct Counting;
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
@@ -130,6 +168,7 @@ fn allocated(bytes: usize) {
             v.alloc_events += 1;
             v.requested_alloc_bytes += bytes;
             s.set(v);
+            admit_check(v.live);
         }
     });
 }
@@ -149,6 +188,7 @@ fn reallocated(old: usize, new: usize) {
         if v.enabled {
             v.live += new;
             v.peak = v.peak.max(v.live);
+            admit_check(v.live);
             v.live = v.live.saturating_sub(old);
             v.events += 1;
             v.realloc_events += 1;

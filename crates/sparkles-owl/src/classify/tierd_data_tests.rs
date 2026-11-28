@@ -870,3 +870,189 @@ fn a_memory_cap_stops_or_admits_the_attempt_within_it() {
     }
     assert!(refused > 0 && taken > 0, "{refused} refused, {taken} taken");
 }
+
+#[test]
+fn removing_a_deep_el_axiom_after_a_decline_lets_the_attempt_take_the_run() {
+    // an existential nested past the depth that the EL normalization takes is inside
+    // OWL 2 EL and neutral to the tier, yet the normalization uses it in part, which
+    // declines the attempt; its removal must let the attempt take the run again
+    let base = "FunctionalDataProperty(:d)\n\
+                SubClassOf(:X ObjectUnionOf(:Y :Z))\n\
+                SubClassOf(:Y :W)\n\
+                SubClassOf(:Z :W)";
+    let mut nested = ClassExpression::Class(Class::new("urn:dt:Leaf"));
+    for _ in 0..257 {
+        nested = ClassExpression::some(ObjectProperty::new("urn:dt:r"), nested);
+    }
+    let deep = AxiomKind::SubClassOf(ClassExpression::Class(Class::new("urn:dt:Deep")), nested);
+    assert!(tier_neutral(&deep) && el_break(&deep).is_none());
+    let o = Opts::default();
+    let mut held = axioms(base);
+    held.push(deep.clone());
+    let mut sat = fresh(o);
+    let all: Vec<&AxiomKind> = held.iter().collect();
+    sat.saturate(&all, None, &limits(o)).unwrap();
+    assert!(!sat.dl_data_last);
+    assert!(
+        sat.dl_data_why
+            .as_deref()
+            .is_some_and(|w| w.contains("used in part")),
+        "the attempt ran and declined on the deep axiom: {:?}",
+        sat.dl_data_why
+    );
+    held.pop();
+    let all: Vec<&AxiomKind> = held.iter().collect();
+    sat.dl_data_why = None;
+    let out = sat
+        .saturate(
+            &all,
+            Some(Changes {
+                added: &[],
+                removed: &[&deep],
+            }),
+            &limits(o),
+        )
+        .unwrap();
+    let got = answer(&sat, out.consistent, &classes(base));
+    let (_, again, _) = run(base, o);
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert_eq!(got, again);
+    assert!(holds(&got, "X", "W"), "{got:?}");
+}
+
+/// Resets the probe of the clauses' preparation and publication when a test ends.
+struct Probe;
+
+impl Probe {
+    fn on(full: bool) -> Probe {
+        use super::dl_data::probe;
+        probe::reset();
+        probe::ON.with(|c| c.set(true));
+        probe::FULL.with(|c| c.set(full));
+        Probe
+    }
+
+    fn report(&self) -> super::dl_data::probe::Report {
+        super::dl_data::probe::REPORT.with(std::cell::Cell::get)
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        use super::dl_data::probe;
+        probe::reset();
+        probe::ON.with(|c| c.set(false));
+        probe::FULL.with(|c| c.set(false));
+    }
+}
+
+/// Independent checker components, each a functional property with two values, and
+/// `subs` named subclass axioms beside them.
+fn components(n: usize, subs: usize) -> String {
+    let mut body = String::from(UNION);
+    for i in 0..n {
+        body.push_str(&format!(
+            "\nFunctionalDataProperty(:d{i})\n\
+             SubClassOf(:A{i} ObjectUnionOf(:B{i} DataHasValue(:d{i} \"1\"^^xsd:integer)))\n\
+             SubClassOf(:A{i} ObjectUnionOf(:C{i} DataHasValue(:d{i} \"2\"^^xsd:integer)))"
+        ));
+    }
+    for i in 0..subs {
+        body.push_str(&format!("\nSubClassOf(:P{i} :Q{i})"));
+    }
+    body
+}
+
+#[test]
+fn the_preparation_and_the_publication_admit_every_allocation_first() {
+    // the counting allocator compares the live bytes at every allocation with the bytes
+    // the meter admitted, and the publication starts with full destinations
+    let body = components(40, 2000);
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    for full in [false, true] {
+        let p = Probe::on(full);
+        let o = Opts::default();
+        let mut sat = fresh(o);
+        sat.saturate(&all, None, &limits(o)).unwrap();
+        let r = p.report();
+        assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+        assert!(r.prepare.events > 0 && r.prepare.admitted > 0, "{r:?}");
+        assert!(r.publish.events > 0 && r.publish.admitted > 0, "{r:?}");
+        assert_eq!(
+            (r.prepare.over, r.publish.over, r.excess),
+            (0, 0, 0),
+            "full {full}: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_admission_in_the_preparation_or_the_publication_allocates_nothing_after_it() {
+    let body = components(40, 0);
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let o = Opts::default();
+    let grows = {
+        let p = Probe::on(true);
+        let mut sat = fresh(o);
+        sat.saturate(&all, None, &limits(o)).unwrap();
+        assert!(sat.dl_data_last);
+        p.report().grows
+    };
+    assert!(grows > 0);
+    let mut hit = [0usize; 4];
+    for n in 1..=grows {
+        let p = Probe::on(true);
+        super::dl_data::probe::REFUSE.with(|c| c.set(Some(n)));
+        let mut sat = fresh(o);
+        let res = sat.saturate(&all, None, &limits(o));
+        let r = p.report();
+        // the refusal latches, so the meter counts no admission after it; a refusal
+        // between the phases, such as the shared ranges' first table, counts as phase 0
+        assert_eq!(r.grows, n, "n = {n}: {r:?}");
+        hit[usize::from(r.refused_in)] += 1;
+        match &res {
+            Ok(_) => assert!(!sat.dl_data_last, "n = {n}: a refused attempt took the run"),
+            Err(Error::Memory { .. }) => {}
+            Err(e) => panic!("n = {n}: {e:?}"),
+        }
+        assert_eq!(
+            (r.prepare.after_refusal, r.publish.after_refusal),
+            (0, 0),
+            "n = {n}: {r:?}"
+        );
+        assert_eq!((r.prepare.over, r.publish.over), (0, 0), "n = {n}: {r:?}");
+    }
+    assert!(hit[1] > 0 && hit[3] > 0, "refusals by phase {hit:?}");
+}
+
+#[test]
+fn a_stop_in_the_preparation_or_the_publication_ends_its_loops_at_once() {
+    // enough components that the publication polls, and enough roots that the
+    // preparation's walk of the axioms polls many times
+    let body = components(100, 300);
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let o = Opts::default();
+    let polls = {
+        let p = Probe::on(false);
+        let mut sat = fresh(o);
+        sat.saturate(&all, None, &limits(o)).unwrap();
+        assert!(sat.dl_data_last);
+        p.report().polls
+    };
+    assert!(polls > 0);
+    let mut hit = [0usize; 4];
+    for n in 1..=polls {
+        let p = Probe::on(false);
+        super::dl_data::probe::STOP.with(|c| c.set(Some(n)));
+        let mut sat = fresh(o);
+        let res = sat.saturate(&all, None, &limits(o));
+        let r = p.report();
+        assert!(matches!(res, Err(Error::Cancelled)), "n = {n}: {res:?}");
+        hit[usize::from(r.stopped_in)] += 1;
+        assert!(r.after_latch <= 4, "n = {n}: {r:?}");
+    }
+    assert!(hit[1] > 0 && hit[3] > 0, "stops by phase {hit:?}");
+}

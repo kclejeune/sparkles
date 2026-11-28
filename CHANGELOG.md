@@ -13,11 +13,14 @@ declines as a whole, and the run answers as it did before, when anything would b
 out, when the clause enumeration of a component passes its cap of 65,536 sets and checks
 or a checker bound, or when the Horn rules would take an axiom that Tier D leaves out. On
 the ORE 2015 DL development files that the item selected, ore_ont_11401 and ore_ont_7525
-now leave no axiom out where they left 15 and 12 out. On a Boat worker they took about
-0.9 and 1.0 ms before and about 4.1 and 3.2 ms after, which are the times of the same files
-without their data axioms. The ten other files keep their tier and their axioms left out.
+now leave no axiom out where they left 15 and 12 out. On a Boat worker an uncommitted
+development build of the attempt, before its final preparation and publication of the
+clauses, took about 0.9 and 1.0 ms before and about 4.1 and 3.2 ms after, which were the
+times of the same files without their data axioms. Item 768's acceptance measures the
+current path. The ten other files keep their tier and their axioms left out.
 A data attempt keeps no contexts, so the next edit of such an ontology classifies from
-nothing. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0` turns off, keeps runs on the
+nothing, and after a declined attempt only an edit that removes no axiom and adds axioms
+inside OWL 2 EL and neutral to the tier keeps the contexts of the pass without it. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0` turns off, keeps runs on the
 previous path. The rooted run's data, runs that count and the left-side data universals
 and maximums remain open as items 1385, 1386 and 1388.
 
