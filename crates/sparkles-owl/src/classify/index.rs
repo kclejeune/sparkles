@@ -756,7 +756,7 @@ impl Interner {
     }
 
     #[inline]
-    fn mark_met(&mut self, id: u32) {
+    pub(super) fn mark_met(&mut self, id: u32) {
         if self.met.len() <= id as usize {
             self.met.resize(id as usize + 1, false);
         }

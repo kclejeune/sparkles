@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Incremental EL normalization (item 1254)
+
+A classifier that keeps the contexts of an OWL 2 EL run now normalizes only the axioms
+that an edit adds and removes when the edit holds only class axioms and declarations. It
+keeps the normalized axioms of the last run, with a count of the axioms that give each
+inclusion and a count of the axioms that name each class, so that a class whose last
+axiom goes leaves the signature as it does in a run over every axiom. The first edit after
+a run without kept axioms normalizes every axiom and keeps them at the end of the run when
+the memory budget and the pool's grant cover them, and later edits patch them. An edit that
+names an individual, a key, a data property or a datatype, that changes a role or that is
+outside OWL 2 EL normalizes every axiom as before. So does a run over a list that holds an
+axiom twice or that leaves out interchangeable class assertions. The whole index is still
+built after each edit, which item 1365 follows.
+
+On a 52,668-axiom synthetic EL ontology with 20,000 classes on a Boat worker, a kept edit
+fell from 25.4 to 17.5 ms with one thread and from 18.6 to 12.4 ms with four, and the
+kept index stage fell from 15.6 to 6.4 ms with one thread. Every run matched a fresh
+classifier. These are approximate Boat timings. The kept state adds about 20 bytes per
+axiom, 1.08 MB or 2.6% of the kept memory on that ontology, which `Stats::memory`
+reports. The first edit after a run without kept axioms pays a pass over every axiom to
+count the classes they name, which took it from 33.1 to 42.6 ms, and the second edit
+recovers that cost.
+
 ### View access by grant containment
 
 A caller reads an incremental view when its grants cover every quad of the dataset, when
