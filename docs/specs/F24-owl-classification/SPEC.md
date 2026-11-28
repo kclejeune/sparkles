@@ -872,13 +872,134 @@ producer that arrives later still finds it. That producer passes its own filter 
 it supplies the fixed side, even when an earlier holder that the filter excluded announced
 the same literal, so both orders of arrival reach the filtered product. The diagnostic of
 the return assesses the filtered products and adds no inference. Counting in the sixth
-obligation belongs to item 1229. The first three obligations, the completeness of the
-repaired selection and item 1220's Eq and Factor query case stay open. The next target is a
-context that is neither the query context nor the root and that holds a conditional clause
-over `f_e(u)`, which the second obligation is about. The audit did not check the
-construction of the stage of facts, so the closed arguments stay relative to it.
+obligation belongs to item 1229. The audit did not check the construction of the stage of
+facts, so the closed arguments stay relative to it.
 
-The unit tests of `rooted_lemma_tests` check the flags and the bodies after every finished
+**Transport along one Pred edge.** In a completed run without counting, a clause that
+passes `pred_ready` can carry its plain ground body along an eligible edge when the
+receiver accepts its head and holds an eligible partner for each remaining body atom.
+The sender checks every head literal. An atom over x or any literal over `f_e(u)` in
+the head prevents the entire clause from being sent. A role head between x and a
+constant passes the sender and only the receiver for an edge over `f_e(u)` accepts it.
+The ordinary receiver reads y as x and x as `f_e(x)`. The rooted receiver reads y as
+u and x as `f_e(u)`. Each keeps literals over constants and unions the bodies and
+residual heads of its partners with the transported clause. The premises are available
+from the live send in `process`, from the sender's replay of its stored Pred clauses in
+`dedge` and `back`, or from the receiver's replay in `pred_c`, on edge creation, and
+with a newly processed maximal partner fixed in the product. The shared-fact path may
+store an eligible constants-only clause directly because both substitutions leave it
+unchanged. A root unit whose provenance is forwarded uses the root's delivery path.
+These entry points preserve the one-hop product subject to redundancy and the rule's
+partner conditions. Every further hop applies the sender and receiver conditions to the
+new clause.
+
+For example, along a rooted edge the sender's `G(v) → x ≈ w` can yield
+`G(v) → f_e(u) ≈ w` in a holder outside the query context and the root. The resulting
+clause fails `pred_ready` even when the holder has a registered predecessor, so neither
+live send nor late registration relays it. Succ can open the edge over `f_e(u)` from
+the maximum, but the equality fails `ground_trigger` and cannot be sent as a marker or
+reported as a held trigger to the repair. The marker `G(v) → G(v)` has no head-side
+Join. Promotion requires an empty body, and mode `129` can return a consequence of
+a clause the root already holds. The rule-level test obtains the first product through
+the actual sender and receiver, checks the missing second send with both registration
+orders, and contrasts the two receivers on an x–constant role head. This limits the
+Pred argument for the first obligation. An applicable clause with a false head at an
+outside element still needs a replacement with the right residual at the query
+context or root, or a proof that its reduct follows at that element.
+
+**Discharge in the holder.** The Join induction for a wholly plain ground body also
+applies in a context outside the query context and the root. The two Join entry points
+use that context's processed maxima and ground-body indices. A head-side producer has
+an empty body and the exact pivot as an active maximum, so the cut and the Join
+restriction with exemption 2 both pass. Root registration requests every constant in
+the body and root delivery can supply such a producer. Delivery asks for root facts
+and leaves facts that hold only in a different non-root context with their holders.
+In a false-head argument the producer residues must all be false in the same
+valuation. The producers make the body literals true in that valuation, so a
+false residue cannot coincide with a remaining body literal. After each Join
+the number of body literals decreases. A literal-subset
+subsumer keeps the smaller body and a subset of the still-false head. The endpoint is
+an applicable false clause with an empty body, including the unit, bottom or
+fact-promotion exits of `derive`. A test uses the actual root offer and replay paths
+to deliver the unit for a conditional equality over `f_e(u)`, and observes promotion
+after either activation order. A holder with only the marker keeps the condition.
+The second obligation still needs producer availability in that holder, including
+when different predecessors hold the condition and the head. If a later inference
+needs a particular maximum, the false-head conclusion alone supplies no such
+guarantee.
+
+**Successor terms in the model.** The transport of `f_e(u)` gives a syntactic
+boundary for the third obligation. In a run without counting, constant Hyper can
+introduce the term by unfolding an existential at u. Rooted Pred introduces it by
+substituting for x in an eligible successor head, and Eq can change the constant of
+an existing term. Counting also supplies pairs of minimum witnesses to the root
+initializer and constant Hyper and uses existing terms in its maximum rules. For
+the other rules, a term in the conclusion comes from a premise, including the root's
+clauses in a delivery or return. The two-hop test exercises constant Hyper and the
+rooted Pred substitution. A separate test exercises both arrival orders of a
+constant equality that rewrites inside the function term. Ordinary Pred cannot carry
+an existing `f_e(u)` head, and a rooted
+Pred conclusion containing it cannot use another Pred hop as it stands. Ground
+markers carry only their constant trigger, and an empty-body root delivery can
+carry a clause with `f_e(u)` to a registered context. A marker return uses a
+root-owned clause and resolves its body with the receiver's own premises. To
+complete the lifting argument, every applicable clause with a remaining
+`f_e(u)` head literal needs either a true such disjunct in the stage-of-facts model
+or a live replacement whose reduct is contained in the rest. This needs a construction
+across shared successors and chains, including cases where no usable exact producer
+is co-located with the conditional head.
+
+**Eq and Factor in a reused query context.** In the ordinary predecessor, a
+transported maximal `f_e(x) ≈ u` can rewrite the filler atom `A(f_e(x))` to
+`A(u)` with the original condition. This simulates the query core's `x → u`
+rewrite when the edge has that filler as a unit and the transported equality is
+still maximal. The presence of `f_e(x)` makes the inference local under
+`dl_rules::local`, and prevents the eligibility test for a purely ground pair.
+Factor can also use two equalities of `f_e(x)` that arrive in one head with the
+required maximum. It keeps that equality and the inequality of the two right
+sides. The reverse query rewrite of `B(u)` to `B(x)` has no direct counterpart
+on that edge because `f_e(x)` is above u and Eq refuses `u → f_e(x)`. A unit
+producer in the query context can let Join discharge a condition without adding
+a head literal. A disjunctive producer can add a false residue above the
+required equality. The rule tests witness forward Eq and Factor in the
+ordinary predecessor of a reused named context and check the blocked reverse
+orientation. A further test performs the Join in both orders and shows its
+ground role residue becoming maximal in place of `x ≈ u`.
+
+On an edge over `f_e(u)`, the images of the query equalities and of the two
+atom pivots in the query rewrites hold neither x nor y. Selection tests the
+actual participating literals, independently of the local terms that the
+transported clauses may still hold elsewhere in the head or body. The ground-body
+cut blocks a pure Eq pair in a non-root holder if either premise is ground-bodied,
+and a pure Factor pair if its clause is ground-bodied. The root has no such flag,
+though the restriction on conditional ground conclusions still applies there.
+Tests exercise both cut arms before and after exact discharge for the same rooted
+Eq and Factor pivots. Reclassifying the transported pair identifies the rule it
+faces. A completeness argument still has to supply the unblocked inference or
+cover its conclusion. This leaves reverse Eq, loss of maximality and the rooted
+edge case open in the query proof.
+
+**The repaired partner lookups.** In Hyper over x a processed clause with
+`A(x)` as a maximum cannot pass `pred_ready`, so `sel_x = sel && ready`
+cannot prevent its activation. The lookup for every other x atom admits the
+selected partners under the repair, or uses the existing unit. Rooted Pred's
+atom lookup likewise admits selected maximal partners over `f_e(u)`. Its
+fixed-premise path supplies the newly processed premise while the same lookup
+finds the other partners. The role lookup reads its own eligible maxima.
+The tests exercise both orders of two selected premises and check both the
+received-clause and fixed-premise paths of rooted Pred. The same products are
+absent with the partner repair disabled. These lemmas establish availability
+for those two products. Compared with the cut alone, the full selection also
+omits mixed non-local Eq and Factor. Eq checks locality on either pivot, while
+Factor checks locality on the chosen maximum under full selection and checks
+groundness on the pair under the cut. The comparison with the uncut run also
+needs to account for the cut's ground Hyper and head-side Join cases. For a Pred-shaped clause
+that depends on the right owner and surviving partners or maxima. For a clause
+with a mixed head that cannot go by Pred, Hyper over x can keep the other
+residues, which can still obstruct the ground or successor pivot. A reduct
+argument or a decreasing replacement derivation is required for those cases.
+
+The census tests of `rooted_lemma_tests` check the flags and the bodies after every finished
 saturation of the `shoi` fixtures, the hand cases with nominals, keys and the universal
 property, the fixtures of item 1061 and eleven ontologies built for this item. Each runs in
 the default arm, in the cut with the selection off and in the uncut control, under both
