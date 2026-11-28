@@ -8226,7 +8226,10 @@ impl Saturation {
     ///
     /// What the patch holds beside the kept state, the normalized edit, the scratch of
     /// the patch and the growth of the state, is admitted on the build's budget before it
-    /// is allocated. The growth stays reserved in the answer's [`numeric::Reservation`]
+    /// is allocated, and so is what each axiom of the edit adds to its normalization
+    /// ([`normalize_delta`]). The interner's growth for the edit's new names and
+    /// expressions is counted after each axiom, as in a normalization of every axiom.
+    /// The growth of the state stays reserved in the answer's [`numeric::Reservation`]
     /// until the caller stores the state, since the build's budget counts the state at
     /// its size before the edit. A caller whose axioms may repeat has `axioms` checked
     /// for an axiom held twice first, which the counts would hold once, and such a list
@@ -8260,8 +8263,9 @@ impl Saturation {
             let _scan = budget.as_ref().map(|b| b.reserve(table)).transpose()?;
             let mut seen: FxHashSet<&AxiomKind> =
                 FxHashSet::with_capacity_and_hasher(axioms.len(), Default::default());
+            // one axiom's hash runs between two polls
             for (i, &k) in axioms.iter().enumerate() {
-                if i.is_multiple_of(POLL_AXIOMS) {
+                if i.is_multiple_of(retained_norm::POLL_STEP) {
                     poll(limits)?;
                 }
                 if logical(k) && !seen.insert(k) {
@@ -8270,30 +8274,18 @@ impl Saturation {
             }
         }
         let mut gone = Normalized::default();
-        normalize_axioms(
-            c.removed,
-            0,
-            &vec![false; c.removed.len()],
-            &mut self.interner,
-            &mut gone,
-            limits,
-            None,
-        )?;
-        // the removed axioms' normalization stays while the added axioms normalize
-        let gone_held = budget
-            .as_ref()
-            .map(|b| b.reserve(gone.ax.bytes()))
-            .transpose()?;
+        normalize_delta(c.removed, &mut self.interner, &mut gone, limits)?;
+        // the removed axioms' normalization stays while the added axioms normalize, and
+        // the base counts the interner alone, so that it is counted once
+        let gone_held = match &budget {
+            Some(b) => {
+                b.refresh_base(self.interner.bytes())?;
+                Some(b.reserve(gone.ax.bytes())?)
+            }
+            None => None,
+        };
         let mut new = Normalized::default();
-        normalize_axioms(
-            c.added,
-            0,
-            &vec![false; c.added.len()],
-            &mut self.interner,
-            &mut new,
-            limits,
-            None,
-        )?;
+        normalize_delta(c.added, &mut self.interner, &mut new, limits)?;
         if !gone.partial.is_empty()
             || !gone.chains.is_empty()
             || !new.partial.is_empty()
@@ -14878,6 +14870,10 @@ impl Saturation {
             charge_fn,
         );
         let mut built = taxonomy::build(self, consistent, threads, is_partial, &stop, &budget);
+        #[cfg(test)]
+        if built.is_ok() && retained_norm::TAXONOMY_HALT.with(|c| c.replace(false)) {
+            built = Err(taxonomy::Halt::Memory(0));
+        }
         if matches!(built, Err(taxonomy::Halt::Memory(_)))
             && !is_partial
             && !self.el_deps.is_empty()
@@ -14889,7 +14885,16 @@ impl Saturation {
             let freed_deps = self.el_deps.bytes();
             self.el_deps.clear();
             self.entangled = true;
-            post_drop_held = post_drop_held.saturating_sub(freed_deps);
+            // a run without its tracked EL dependencies starts again next time, so the
+            // normalized axioms it kept go too (roadmap item 1254), whose bytes the
+            // retained size counts with the index
+            let kept = self.retained_norm.take();
+            let freed_norm = kept
+                .filter(|_| self.split_answer.is_none())
+                .map_or(0, |r| r.bytes());
+            post_drop_held = post_drop_held
+                .saturating_sub(freed_deps)
+                .saturating_sub(freed_norm);
             let retry_budget = Self::taxonomy_budget(
                 post_drop_held,
                 &paid,
@@ -16918,6 +16923,63 @@ fn normalize_axioms<'k>(
         it.check_dt_stop(limits)?;
     }
     tell(it, out)
+}
+
+/// Normalizes the axioms of an edit that a kept OWL 2 EL run patches (roadmap item
+/// 1254), as [`normalize_axioms`] does on one thread for axioms inside OWL 2 EL. Before
+/// each axiom it admits on the build's budget an upper bound of what the axiom's
+/// normalization adds to `out` and of the operand lists it collects on the way
+/// ([`retained_norm::normalize_bound`]), and the refreshed base counts the classes of
+/// the disjointness sets in `out`, which [`Axioms::rough_bytes`] leaves out. The
+/// interner's own growth is counted after each axiom, as in a normalization of every
+/// axiom.
+fn normalize_delta<'k>(
+    axioms: &[&'k AxiomKind],
+    it: &mut Interner,
+    out: &mut Normalized<'k>,
+    limits: &Limits,
+) -> Result<(), Error> {
+    let budget = it.ranges.budget.clone();
+    // the bytes of the classes of the disjointness sets in `out`
+    let mut sets = 0usize;
+    for &k in axioms {
+        poll(limits)?;
+        if !logical(k) {
+            continue;
+        }
+        if matches!(
+            k,
+            AxiomKind::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(_), _)
+        ) && !index::top_inclusion(k)
+        {
+            out.chains.push(k);
+            continue;
+        }
+        let _admitted = match &budget {
+            Some(b) => {
+                b.refresh_base(
+                    it.bytes()
+                        .saturating_add(out.ax.rough_bytes())
+                        .saturating_add(sets),
+                )?;
+                let bound = retained_norm::normalize_bound(k, &out.ax, limits)?;
+                #[cfg(test)]
+                retained_norm::DELTA_BOUND.with(|c| c.set(c.get().max(bound)));
+                Some(b.reserve(bound)?)
+            }
+            None => None,
+        };
+        let had = out.ax.disjoint.len();
+        if let Some(why) = index::normalize(k, it, &mut out.ax) {
+            out.partial.insert(k, why);
+        }
+        for d in &out.ax.disjoint[had..] {
+            sets = sets.saturating_add(d.capacity().saturating_mul(std::mem::size_of::<Ex>()));
+        }
+        it.ranges.check()?;
+        it.check_dt_stop(limits)?;
+    }
+    Ok(())
 }
 
 /// Runs the datatype component pre-pass under `budget`, pre-admitting non-reserved

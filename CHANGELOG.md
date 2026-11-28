@@ -20,7 +20,7 @@ server's ontology handle, has its list checked for a repeated axiom before each 
 kept run whose memory cap covers the run without the kept axioms but not with them starts
 again as a fresh run, also when partial answers are allowed. The patch admits the
 normalized edit, what it allocates and the growth of the kept axioms before it allocates
-them. The whole index is still built after each edit, which item 1365 follows.
+them, and it admits what each axiom of the edit adds before it normalizes that axiom. The whole index is still built after each edit, which item 1365 follows.
 
 On a 52,668-axiom synthetic EL ontology with 20,000 classes on a Boat worker, a kept edit
 fell from 25.4 to 17.5 ms with one thread and from 18.6 to 12.4 ms with four, and the

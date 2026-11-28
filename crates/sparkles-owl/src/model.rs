@@ -1410,36 +1410,61 @@ impl Signature {
         on_class: &mut impl FnMut(&'a Class),
         on_ind: &mut impl FnMut(&'a NamedIndividual),
     ) {
-        fn visit_ind<'a>(i: &'a Individual, on_ind: &mut impl FnMut(&'a NamedIndividual)) {
+        Self::try_visit_classes_and_individuals::<std::convert::Infallible>(
+            k,
+            &mut |c| {
+                on_class(c);
+                Ok(())
+            },
+            &mut |i| {
+                on_ind(i);
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|e| match e {})
+    }
+
+    /// Like [`Signature::visit_classes_and_individuals`], with callbacks that can fail:
+    /// the walk returns at the first error, also inside a wide n-ary axiom.
+    pub(crate) fn try_visit_classes_and_individuals<'a, E>(
+        k: &'a AxiomKind,
+        on_class: &mut impl FnMut(&'a Class) -> Result<(), E>,
+        on_ind: &mut impl FnMut(&'a NamedIndividual) -> Result<(), E>,
+    ) -> Result<(), E> {
+        fn visit_ind<'a, E>(
+            i: &'a Individual,
+            on_ind: &mut impl FnMut(&'a NamedIndividual) -> Result<(), E>,
+        ) -> Result<(), E> {
             if let Individual::Named(n) = i {
-                on_ind(n);
+                on_ind(n)?;
             }
+            Ok(())
         }
-        fn visit_ce<'a>(
+        fn visit_ce<'a, E>(
             c: &'a ClassExpression,
-            on_class: &mut impl FnMut(&'a Class),
-            on_ind: &mut impl FnMut(&'a NamedIndividual),
-        ) {
+            on_class: &mut impl FnMut(&'a Class) -> Result<(), E>,
+            on_ind: &mut impl FnMut(&'a NamedIndividual) -> Result<(), E>,
+        ) -> Result<(), E> {
             use ClassExpression as C;
             match c {
-                C::Class(c) => on_class(c),
+                C::Class(c) => on_class(c)?,
                 C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
                     for x in cs {
-                        visit_ce(x, on_class, on_ind);
+                        visit_ce(x, on_class, on_ind)?;
                     }
                 }
                 C::ObjectComplementOf(c)
                 | C::ObjectSomeValuesFrom(_, c)
-                | C::ObjectAllValuesFrom(_, c) => visit_ce(c, on_class, on_ind),
+                | C::ObjectAllValuesFrom(_, c) => visit_ce(c, on_class, on_ind)?,
                 C::ObjectOneOf(is) => {
                     for i in is {
-                        visit_ind(i, on_ind);
+                        visit_ind(i, on_ind)?;
                     }
                 }
-                C::ObjectHasValue(_, i) => visit_ind(i, on_ind),
+                C::ObjectHasValue(_, i) => visit_ind(i, on_ind)?,
                 C::ObjectMinCardinality(_, _, Some(c))
                 | C::ObjectMaxCardinality(_, _, Some(c))
-                | C::ObjectExactCardinality(_, _, Some(c)) => visit_ce(c, on_class, on_ind),
+                | C::ObjectExactCardinality(_, _, Some(c)) => visit_ce(c, on_class, on_ind)?,
                 C::ObjectHasSelf(_)
                 | C::ObjectMinCardinality(_, _, None)
                 | C::ObjectMaxCardinality(_, _, None)
@@ -1451,55 +1476,56 @@ impl Signature {
                 | C::DataMaxCardinality(_, _, _)
                 | C::DataExactCardinality(_, _, _) => {}
             }
+            Ok(())
         }
         use AxiomKind as K;
         match k {
-            K::Declaration(Entity::Class(c)) => on_class(c),
-            K::Declaration(Entity::NamedIndividual(n)) => on_ind(n),
+            K::Declaration(Entity::Class(c)) => on_class(c)?,
+            K::Declaration(Entity::NamedIndividual(n)) => on_ind(n)?,
             K::SubClassOf(a, b) => {
-                visit_ce(a, on_class, on_ind);
-                visit_ce(b, on_class, on_ind);
+                visit_ce(a, on_class, on_ind)?;
+                visit_ce(b, on_class, on_ind)?;
             }
             K::EquivalentClasses(cs) => {
                 for c in cs {
-                    visit_ce(c, on_class, on_ind);
+                    visit_ce(c, on_class, on_ind)?;
                 }
             }
             K::DisjointClasses(cs) => {
                 for c in cs {
-                    visit_ce(c, on_class, on_ind);
+                    visit_ce(c, on_class, on_ind)?;
                 }
             }
             K::DisjointUnion(c, cs) => {
-                on_class(c);
+                on_class(c)?;
                 for x in cs {
-                    visit_ce(x, on_class, on_ind);
+                    visit_ce(x, on_class, on_ind)?;
                 }
             }
             K::ObjectPropertyDomain(_, c)
             | K::ObjectPropertyRange(_, c)
             | K::DataPropertyDomain(_, c)
-            | K::HasKey(c, _, _) => visit_ce(c, on_class, on_ind),
+            | K::HasKey(c, _, _) => visit_ce(c, on_class, on_ind)?,
             K::SameIndividual(is) => {
                 for i in is {
-                    visit_ind(i, on_ind);
+                    visit_ind(i, on_ind)?;
                 }
             }
             K::DifferentIndividuals(is) => {
                 for i in is {
-                    visit_ind(i, on_ind);
+                    visit_ind(i, on_ind)?;
                 }
             }
             K::ClassAssertion(c, i) => {
-                visit_ce(c, on_class, on_ind);
-                visit_ind(i, on_ind);
+                visit_ce(c, on_class, on_ind)?;
+                visit_ind(i, on_ind)?;
             }
             K::ObjectPropertyAssertion(_, a, b) | K::NegativeObjectPropertyAssertion(_, a, b) => {
-                visit_ind(a, on_ind);
-                visit_ind(b, on_ind);
+                visit_ind(a, on_ind)?;
+                visit_ind(b, on_ind)?;
             }
             K::DataPropertyAssertion(_, a, _) | K::NegativeDataPropertyAssertion(_, a, _) => {
-                visit_ind(a, on_ind);
+                visit_ind(a, on_ind)?;
             }
             K::Declaration(_)
             | K::SubObjectPropertyOf(_, _)
@@ -1524,6 +1550,7 @@ impl Signature {
             | K::AnnotationPropertyDomain(_, _)
             | K::AnnotationPropertyRange(_, _) => {}
         }
+        Ok(())
     }
 }
 

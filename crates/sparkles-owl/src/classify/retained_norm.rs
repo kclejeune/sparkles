@@ -10,7 +10,7 @@
 //! by a run that came with an edit and normalized every axiom, and it is checked once
 //! against that run's own signature before it is kept.
 
-use super::dl_clause::hash_table_bytes;
+use super::dl_clause::{hash_table_bytes, next_vec_cap};
 use super::index::{Axioms, Ex, Interner};
 use super::{Error, Limits, PhysHashMap, poll};
 use crate::model::AxiomKind;
@@ -39,6 +39,16 @@ thread_local! {
     /// normalized axioms, and their bytes, which the assembly counts beside it.
     pub(super) static ASSEMBLY: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
+    /// The class occurrences that [`each_class`] has visited on this thread, counted
+    /// before it polls, so that a test sees where the walk stopped.
+    pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The largest bound that the normalization of an edit admitted for one axiom.
+    pub(super) static DELTA_BOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Set by a test to make the next first attempt at a taxonomy refuse as over the
+    /// memory budget, so that the run sheds its optional state and tries again.
+    pub(super) static TAXONOMY_HALT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The polls of the copies of disjointness sets in [`RetainedNorm::flatten`].
+    pub(super) static COPY_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Sets one of the test flags above for the life of the guard and gives back the value
@@ -67,7 +77,20 @@ impl<T: Copy + 'static> Drop for Scoped<T> {
 }
 
 /// The number of entries between polls in the loops over every retained entry.
-const POLL_STEP: usize = 4096;
+pub(super) const POLL_STEP: usize = 4096;
+
+/// Counts the `n` entries that a loop is about to copy in one step into `work`, the
+/// entries since its last poll, and polls first when they reach [`POLL_STEP`], so that
+/// a loop over wide sets polls by the entries it copies and not only by the sets. The
+/// answer is the new count, which is `n` after a poll.
+fn poll_by(work: usize, n: usize, limits: &Limits) -> Result<usize, Error> {
+    let work = work.saturating_add(n.max(1));
+    if work >= POLL_STEP {
+        poll(limits)?;
+        return Ok(0);
+    }
+    Ok(work)
+}
 
 /// The bytes of one entry of the table of inclusions.
 const SUB_ENTRY: usize = std::mem::size_of::<((Ex, Ex), u32)>();
@@ -114,65 +137,210 @@ pub(super) fn class_only(ax: &Axioms) -> bool {
 /// Calls `f` with the class id of each class that the signature of `k` names, once for
 /// each occurrence, without the top and bottom classes, which the interner never marks
 /// as met. `Ok(false)` when the interner lacks one of them. The walk allocates nothing
-/// and polls every [`POLL_STEP`] occurrences, so that a wide axiom does not run past a
-/// deadline or a cancellation.
+/// and polls every [`POLL_STEP`] occurrences, and it returns at a failed poll or a
+/// missing class, so that a wide axiom does not run past a deadline or a cancellation.
 pub(super) fn each_class(
     k: &AxiomKind,
     it: &Interner,
     limits: &Limits,
     f: &mut impl FnMut(u32),
 ) -> Result<bool, Error> {
-    let mut missing = false;
-    let mut stopped = None;
+    enum Stop {
+        Missing,
+        Halt(Error),
+    }
     let mut seen = 0usize;
-    crate::model::Signature::visit_classes_and_individuals(
+    let walk = crate::model::Signature::try_visit_classes_and_individuals(
         k,
         &mut |c| {
-            if missing || stopped.is_some() {
-                return;
-            }
+            #[cfg(test)]
+            VISITS.with(|v| v.set(v.get() + 1));
             seen += 1;
-            if seen.is_multiple_of(POLL_STEP)
-                && let Err(e) = poll(limits)
-            {
-                stopped = Some(e);
-                return;
+            if seen.is_multiple_of(POLL_STEP) {
+                poll(limits).map_err(Stop::Halt)?;
             }
             match c.as_str() {
-                vocab::OWL_THING | vocab::OWL_NOTHING => {}
+                vocab::OWL_THING | vocab::OWL_NOTHING => Ok(()),
                 _ => match it.classes.get(c) {
-                    Some(id) => f(id),
-                    None => missing = true,
+                    Some(id) => {
+                        f(id);
+                        Ok(())
+                    }
+                    None => Err(Stop::Missing),
                 },
             }
         },
-        &mut |_| {},
+        &mut |_| Ok(()),
     );
-    if let Some(e) = stopped {
-        return Err(e);
+    match walk {
+        Ok(()) => Ok(true),
+        Err(Stop::Missing) => Ok(false),
+        Err(Stop::Halt(e)) => Err(e),
     }
-    Ok(!missing)
 }
 
 /// The bytes that growing a vector of `len` entries of `size` bytes with capacity `cap`
-/// by `add` entries allocates, at most: the new buffer of a doubling, which the old one
-/// overlaps until it is copied.
-fn vec_growth(len: usize, cap: usize, add: usize, size: usize) -> usize {
+/// by `add` entries in one reservation allocates, at most: the new buffer, which the old
+/// one overlaps until it is copied, at the larger of the need and the next capacity of
+/// the vector's growth, which starts from its minimum non-zero capacity.
+pub(super) fn vec_growth(len: usize, cap: usize, add: usize, size: usize) -> usize {
     let need = len.saturating_add(add);
     if need <= cap {
         0
     } else {
-        need.max(cap.saturating_mul(2)).saturating_mul(size)
+        need.max(next_vec_cap(cap, size).unwrap_or(usize::MAX))
+            .saturating_mul(size)
     }
 }
 
-/// The scratch of [`remove_last`] for `n` entries: the table of wanted entries, which
-/// overlaps its last rehash, and the positions.
-fn remove_scratch(n: usize, key: usize) -> usize {
+/// The most bytes that a vector of `len` entries of `size` bytes with capacity `cap`
+/// allocates while `add` entries are pushed one at a time: the last buffer of its growth
+/// and the one before it, which overlap while the entries move.
+pub(super) fn push_peak(len: usize, cap: usize, add: usize, size: usize) -> usize {
+    let need = len.saturating_add(add);
+    if need <= cap {
+        return 0;
+    }
+    let (mut prev, mut c) = (cap, cap);
+    while c < need {
+        prev = c;
+        match next_vec_cap(c, size) {
+            Some(n) => c = n,
+            None => return usize::MAX,
+        }
+    }
+    c.saturating_add(prev).saturating_mul(size)
+}
+
+/// The lists of class expressions in one axiom, counted by [`normalize_bound`].
+#[derive(Default)]
+struct Shape {
+    /// the entries of every list
+    entries: usize,
+    /// what collecting each list into a vector allocates, at most
+    scratch: usize,
+    /// the expressions walked, for the polls
+    nodes: usize,
+}
+
+impl Shape {
+    fn list(&mut self, n: usize) {
+        self.entries = self.entries.saturating_add(n);
+        self.scratch = self
+            .scratch
+            .saturating_add(push_peak(0, 0, n, std::mem::size_of::<Ex>()));
+    }
+
+    fn ce(&mut self, c: &crate::model::ClassExpression, limits: &Limits) -> Result<(), Error> {
+        use crate::model::ClassExpression as C;
+        self.nodes += 1;
+        if self.nodes.is_multiple_of(POLL_STEP) {
+            poll(limits)?;
+        }
+        match c {
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                self.list(cs.len());
+                for x in cs {
+                    self.ce(x, limits)?;
+                }
+            }
+            C::ObjectOneOf(is) => self.list(is.len()),
+            C::ObjectComplementOf(c)
+            | C::ObjectSomeValuesFrom(_, c)
+            | C::ObjectAllValuesFrom(_, c)
+            | C::ObjectMinCardinality(_, _, Some(c))
+            | C::ObjectMaxCardinality(_, _, Some(c))
+            | C::ObjectExactCardinality(_, _, Some(c)) => self.ce(c, limits)?,
+            C::DataSomeValuesFrom(ps, _) | C::DataAllValuesFrom(ps, _) => self.list(ps.len()),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// An upper bound of the bytes that the normalization of `k` allocates beside the
+/// interner, when it adds to `out`: the growth of the lists of `out`, each by at most one
+/// entry for each entry of a list of the axiom's class expressions and two more, and the
+/// vectors into which it collects the operands of each list, at the capacity that their
+/// growth reaches and with the buffer before it. The disjointness set of a
+/// `DisjointClasses` is one of those vectors, which moves into `out` as it is. An axiom
+/// of a kind that the patch does not take is bounded by the names it mentions. The walk
+/// polls every [`POLL_STEP`] expressions and allocates nothing. The caller admits the
+/// bound before it normalizes `k` (roadmap item 1254).
+pub(super) fn normalize_bound(
+    k: &AxiomKind,
+    out: &Axioms,
+    limits: &Limits,
+) -> Result<usize, Error> {
+    use AxiomKind as K;
+    let mut s = Shape::default();
+    match k {
+        K::Declaration(_) => {}
+        K::SubClassOf(a, b) => {
+            s.ce(a, limits)?;
+            s.ce(b, limits)?;
+        }
+        K::EquivalentClasses(cs) => {
+            s.list(cs.len());
+            for c in cs.iter() {
+                s.ce(c, limits)?;
+            }
+        }
+        K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
+            s.list(cs.len());
+            for c in cs.iter() {
+                s.ce(c, limits)?;
+            }
+        }
+        K::ObjectPropertyDomain(_, c) => s.ce(c, limits)?,
+        _ => {
+            let mut n = 0usize;
+            crate::model::visit_axiom_entities(k, &mut |_| {
+                n += 1;
+                if n.is_multiple_of(POLL_STEP) {
+                    poll(limits)?;
+                }
+                Ok::<(), Error>(())
+            })?;
+            s.list(n);
+            s.list(n);
+        }
+    }
+    let add = s.entries.saturating_add(2);
+    let grow = |len: usize, cap: usize, size: usize| push_peak(len, cap, add, size);
+    let lists = [
+        grow(out.subs.len(), out.subs.capacity(), 8),
+        grow(out.disjoint.len(), out.disjoint.capacity(), 24),
+        grow(out.classes.len(), out.classes.capacity(), 4),
+        grow(out.role_subs.len(), out.role_subs.capacity(), 8),
+        grow(
+            out.chains.len(),
+            out.chains.capacity(),
+            std::mem::size_of::<(Vec<super::index::Role>, super::index::Role)>(),
+        ),
+        grow(out.reflexive.len(), out.reflexive.capacity(), 4),
+        grow(out.ranges.len(), out.ranges.capacity(), 8),
+        grow(out.data_ranges.len(), out.data_ranges.capacity(), 8),
+        grow(out.functional.len(), out.functional.capacity(), 4),
+        grow(out.dt_ranges.len(), out.dt_ranges.capacity(), 8),
+        grow(out.dt_disjoint.len(), out.dt_disjoint.capacity(), 8),
+        grow(out.keys.len(), out.keys.capacity(), 72),
+        grow(out.individuals.len(), out.individuals.capacity(), 4),
+    ];
+    // and the entry of an axiom used in part
+    Ok(lists
+        .into_iter()
+        .fold(s.scratch, usize::saturating_add)
+        .saturating_add(256))
+}
+
+/// The scratch of [`remove_last`] for `n` entries of type `T`: the table of wanted
+/// entries, which overlaps its last rehash, and the positions.
+fn remove_scratch<T>(n: usize) -> usize {
     if n == 0 {
         return 0;
     }
-    hash_table_bytes(n, key + 4)
+    hash_table_bytes(n, std::mem::size_of::<(&T, u32)>())
         .saturating_mul(2)
         .saturating_add(n.saturating_mul(std::mem::size_of::<usize>()))
 }
@@ -362,10 +530,9 @@ impl RetainedNorm {
         }
         let mut copied = Vec::with_capacity(disjoint.len());
         let mut disjoint_elems = 0usize;
-        for (i, d) in disjoint.iter().enumerate() {
-            if i.is_multiple_of(POLL_STEP) {
-                poll(limits)?;
-            }
+        let mut work = 0usize;
+        for d in disjoint {
+            work = poll_by(work, d.len(), limits)?;
             disjoint_elems += d.len();
             copied.push(d.clone());
         }
@@ -431,9 +598,8 @@ impl RetainedNorm {
             classes.saturating_sub(self.mentions.len()),
             4,
         );
-        let removal = remove_scratch(gone.disjoint.len(), std::mem::size_of::<&Vec<Ex>>()).max(
-            remove_scratch(gone.classes.len(), std::mem::size_of::<&Ex>()),
-        );
+        let removal = remove_scratch::<Vec<Ex>>(gone.disjoint.len())
+            .max(remove_scratch::<Ex>(gone.classes.len()));
         // the stamps that count each class of an edit's axiom once
         let stamps = classes.saturating_mul(4);
         subs.saturating_add(disjoint)
@@ -485,6 +651,7 @@ impl RetainedNorm {
         let mut stamps = vec![0u32; it.classes.len()];
         let mut ordinal = 0u32;
         for &k in removed {
+            poll(limits)?;
             if !super::logical(k) {
                 continue;
             }
@@ -521,10 +688,9 @@ impl RetainedNorm {
             self.sub_count += 1;
         }
         self.disjoint.reserve(new.disjoint.len());
-        for (i, d) in new.disjoint.iter().enumerate() {
-            if i.is_multiple_of(POLL_STEP) {
-                poll(limits)?;
-            }
+        let mut work = 0usize;
+        for d in &new.disjoint {
+            work = poll_by(work, d.len(), limits)?;
             self.disjoint_elems += d.len();
             self.disjoint.push(d.clone());
         }
@@ -534,6 +700,7 @@ impl RetainedNorm {
             self.mentions.resize(it.classes.len(), 0);
         }
         for &k in added {
+            poll(limits)?;
             if !super::logical(k) {
                 continue;
             }
@@ -585,9 +752,13 @@ impl RetainedNorm {
             }
         }
         let mut disjoint = Vec::with_capacity(self.disjoint.len());
-        for (i, d) in self.disjoint.iter().enumerate() {
-            if i.is_multiple_of(POLL_STEP) {
-                poll(limits)?;
+        let mut work = 0usize;
+        for d in &self.disjoint {
+            work = poll_by(work, d.len(), limits)?;
+            // the count is 0 only after a poll
+            #[cfg(test)]
+            if work == 0 {
+                COPY_POLLS.with(|c| c.set(c.get() + 1));
             }
             disjoint.push(d.clone());
         }

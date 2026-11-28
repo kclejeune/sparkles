@@ -237,7 +237,11 @@ scratch is most of the 4.59 MB peak of a run over every axiom, and a patched edi
 admit a patched edit.
 
 The patch admits the normalization of the edit, a bound of what it allocates and the
-growth of the kept state on the build's budget before it allocates them. The growth stays
+growth of the kept state on the build's budget before it allocates them. Before each axiom
+of the edit it also admits a bound of what that axiom adds to the edit's normalization and
+of the operand vectors it collects on the way, so that one wide axiom is refused before it
+allocates. The interner's growth for the edit's new names and expressions is counted after
+each axiom, as in a normalization of every axiom, and item 1365 bounds it first. The growth stays
 counted until the run stores the state, since the build's floor counts the state at its
 size before the edit. Retention and the patch count the classes that each axiom names with
 one stamp per class, whose size the estimate and the patch's bound hold before the walk
@@ -251,7 +255,8 @@ ontology handle is such a caller. A list that defines one datatype twice with di
 ranges neither patches nor keeps the state, since the later definition wins and a list that
 swaps the two changes what the data restrictions stand for without an edit that names a
 datatype. The loops over the state and over a wide axiom's classes poll for cancellation
-and the deadline every 4,096 entries.
+and the deadline every 4,096 entries, and the walk over an axiom's classes returns at the
+poll that stops it. The copies of disjointness sets poll by the classes they copy.
 
 A structural oracle in the unit tests compares the patched state after every edit with a
 normalization of every held axiom over the same interner. The two give the same multisets of
@@ -269,7 +274,11 @@ without the state gives the fresh run's answer with and without partial answers,
 `Stats::memory` counts the state. Further tests cover a repeat that appears after the state
 is kept, swapped datatype definitions under `el_only`, removals that leave tombstones, the
 admitted bound of a wide edit, a poll inside a wide axiom, and a parallel normalization
-whose kept state comes from more than one chunk. A counting allocator checks that the
+whose kept state comes from more than one chunk. A counting allocator checks that one wide
+axiom is refused by a cap and by a refusing pool before its normalization allocates, that
+the bound of each axiom covers its normalization, and that the patch's bound covers the
+minimum capacity of a list that grows from empty or from one entry. A taxonomy that is
+refused once sheds the kept state with the tracked EL dependencies. A counting allocator checks that the
 budget's peak covers the heap a patch allocates on top of the state and the interner it
 starts from, while a table of inclusions grows. Sweeps of memory caps and of
 cancellations with partial answers allowed check that a patched run's memory stop inside
@@ -289,12 +298,14 @@ patch makes no parallel normalization's chunks. Holding more memory for a faster
 tradeoff this item takes. The first edit after a run without kept axioms counts the classes of
 every axiom, which took it from 33.1 to 42.6 ms over 24 runs, and the second edit, at 20.6
 against 31.8 ms, recovers that cost. A fresh classifier run beside the kept one measured 1.05
-of the earlier time in every round with one thread and between 0.92 and 1.04 with four. Boat
+to 1.06 of the earlier time with one thread and between 0.92 and 1.04 with four. Boat
 timings are approximate, and item 1365 checks that effect on `atlas`. The [benchmark report](../../benchmarks/el-classification/RESULTS.md#incremental-el-normalization-item-1254)
 records that run, whose tip binary came from a working state before the item's first
 commit. A second run on the same worker at commit `f6afc3bb`, which holds the later fixes,
 measured the kept edit at 0.60 to 0.82 of the base's time with one thread and 0.65 to
-0.71 with four, and a state of 1,075,505 bytes, while the worker ran slower overall. Item 1365 also patches
+0.71 with four, and a state of 1,075,505 bytes, while the worker ran slower overall. In that
+run a fresh classifier run took 0.97 to 1.23 of the base's time with one thread and more
+than the base's time in every round with four, from 1.004 to 1.29. Item 1365 also patches
 the index and takes edits of assertions, which item 590 now waits for.
 
 Item 1277 charges the modules' pass of [completeness for the whole

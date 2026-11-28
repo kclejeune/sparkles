@@ -884,9 +884,19 @@ fn a_wide_axiom_polls_inside_the_walk() {
         ..lim(1)
     };
     let mut n = 0usize;
+    let _visits = retained_norm::Scoped::set(&retained_norm::VISITS, 0);
     let r = retained_norm::each_class(&k[0], &it, &stop, &mut |_| n += 1);
     assert!(matches!(r, Err(Error::Cancelled)));
     assert!(n < 5000, "the walk stops inside the axiom");
+    let visits = retained_norm::VISITS.with(|v| v.get());
+    assert!(
+        visits <= retained_norm::POLL_STEP,
+        "the walk visits {visits} of 5000 classes, and none after the poll that stops it"
+    );
+    // without a stop, the walk names every class once for each occurrence
+    let mut ids = Vec::new();
+    assert!(retained_norm::each_class(&k[0], &it, &lim(1), &mut |id| ids.push(id)).unwrap());
+    assert_eq!(ids.len(), 5000);
 }
 
 #[test]
@@ -1161,4 +1171,240 @@ fn the_dependency_assembly_counts_the_kept_axioms() {
     assert!(peak > 0, "the run assembled its tracked EL dependencies");
     assert!(src > 0, "beside the normalized axioms it keeps");
     assert!(sat.retained_norm.is_some());
+}
+
+/// A saturation over `held` with a kept state, from a warm-up edit that adds `SubClassOf(:H
+/// :A)` to it, whose distinct axioms skip the check for repeats.
+fn kept(held: &str) -> (Saturation, Vec<AxiomKind>) {
+    let base = kinds(held);
+    let warm = kinds(&format!("{held}\nSubClassOf(:H :A)"));
+    let mut sat = Saturation::new();
+    let refs: Vec<&AxiomKind> = base.iter().collect();
+    sat.classify(&refs, None, &lim(1)).unwrap();
+    edit(&mut sat, &base, &warm, 1);
+    assert!(
+        sat.retained_norm.is_some(),
+        "the warm-up edit keeps the state"
+    );
+    (sat, warm)
+}
+
+/// One wide axiom over classes the interner holds is refused by a memory cap and by a
+/// refusing pool before its normalization allocates the operands or the inclusions.
+#[test]
+fn a_wide_edit_is_refused_before_it_allocates() {
+    const N: usize = 10_000;
+    let names: Vec<String> = (0..N).map(|i| format!(":W{i}")).collect();
+    let mut held = String::from(BASE);
+    for n in &names {
+        held.push_str(&format!("\nDeclaration(Class({n}))"));
+    }
+    for wide in ["EquivalentClasses", "DisjointClasses"] {
+        for pool in [false, true] {
+            let (mut sat, warm) = kept(&held);
+            sat.distinct_axioms = true;
+            let edit = kinds(&format!("{wide}({})", names.join(" ")));
+            let added: Vec<&AxiomKind> = edit.iter().collect();
+            let mut now: Vec<&AxiomKind> = warm.iter().collect();
+            now.extend(added.iter().copied());
+            let r = sat.retained_norm.take().unwrap();
+            let pre = r.bytes() + sat.interner.bytes();
+            let room = pre + 4096;
+            let limits = if pool {
+                let granted = std::sync::Arc::new(AtomicUsize::new(0));
+                Limits {
+                    charge: Some(std::sync::Arc::new(move |more| {
+                        granted.fetch_add(more, Ordering::Relaxed) + more <= room
+                    })),
+                    ..lim(1)
+                }
+            } else {
+                Limits {
+                    max_memory: Some(room),
+                    ..lim(1)
+                }
+            };
+            let budget = numeric::Budget::new(&limits, r.bytes(), None);
+            budget.baseline(sat.interner.bytes()).unwrap();
+            sat.interner.ranges.begin(budget.clone());
+            let (out, sample) = numeric::tests::measure(|| {
+                sat.patch_norm(
+                    r,
+                    &now,
+                    Changes {
+                        added: &added,
+                        removed: &[],
+                    },
+                    &limits,
+                )
+            });
+            sat.interner.ranges.end();
+            assert!(
+                matches!(out, Err(Error::Memory { .. })),
+                "{wide}, pool {pool}: the wide edit is refused"
+            );
+            assert!(
+                sample.peak < N * std::mem::size_of::<Ex>(),
+                "{wide}, pool {pool}: {} bytes were allocated before the refusal",
+                sample.peak
+            );
+        }
+    }
+}
+
+/// The bound that the normalization of an edit admits before each axiom covers what the
+/// axiom's normalization allocates, for wide axioms over classes the interner holds,
+/// into empty lists and into full ones.
+#[test]
+fn the_bound_of_a_wide_axiom_covers_its_normalization() {
+    let names: Vec<String> = (0..3000).map(|i| format!(":W{i}")).collect();
+    let mut it = Interner::default();
+    it.ensure_top_bottom();
+    for c in &names {
+        it.class(&crate::model::Class::new(format!("urn:norm:{}", &c[1..])));
+    }
+    let limits = lim(1);
+    let budget = numeric::Budget::new(&limits, 0, None);
+    it.ranges.begin(budget.clone());
+    for wide in ["EquivalentClasses", "DisjointClasses"] {
+        for full in [false, true] {
+            let k = kinds(&format!("{wide}({})", names.join(" ")));
+            let mut out = Normalized::default();
+            if full {
+                out.ax.subs = Vec::with_capacity(4);
+                out.ax.subs.extend([(0, 0); 4]);
+                out.ax.disjoint = Vec::with_capacity(1);
+                out.ax.disjoint.push(vec![0, 1]);
+            }
+            let _bound = retained_norm::Scoped::set(&retained_norm::DELTA_BOUND, 0);
+            let (r, sample) =
+                numeric::tests::measure(|| normalize_delta(&[&k[0]], &mut it, &mut out, &limits));
+            r.unwrap();
+            let bound = retained_norm::DELTA_BOUND.with(|c| c.get());
+            assert!(sample.peak > 0);
+            assert!(
+                sample.peak <= bound,
+                "{wide}, full {full}: the bound {bound} covers the {} bytes allocated",
+                sample.peak
+            );
+        }
+    }
+    it.ranges.end();
+}
+
+/// The bound of a patch covers the first entries of empty lists of disjointness sets and
+/// declared classes, and of lists with one entry, which a vector grows to its minimum
+/// capacity.
+#[test]
+fn the_apply_bound_covers_the_minimum_capacity() {
+    let empty = "SubClassOf(:A :B)\nSubClassOf(:B :C)\nSubClassOf(:G :C)";
+    let one =
+        "SubClassOf(:A :B)\nSubClassOf(:B :C)\nDisjointClasses(:C :G)\nDeclaration(Class(:G))";
+    for held in [empty, one] {
+        let (mut sat, _) = kept(held);
+        let mut r = sat.retained_norm.take().unwrap();
+        let add = kinds("DisjointClasses(:H :A)\nDeclaration(Class(:H))");
+        let added: Vec<&AxiomKind> = add.iter().collect();
+        let gone = Normalized::default();
+        let mut new = Normalized::default();
+        normalize_axioms(
+            &added,
+            0,
+            &vec![false; added.len()],
+            &mut sat.interner,
+            &mut new,
+            &lim(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(new.ax.disjoint.len(), 1);
+        assert_eq!(new.ax.classes.len(), 1);
+        let bound = r.apply_bound(&gone.ax, &new.ax, sat.interner.classes.len());
+        let (ok, sample) = numeric::tests::measure(|| {
+            r.apply(&gone.ax, &[], &new.ax, &added, &sat.interner, &lim(1))
+        });
+        assert!(ok.unwrap(), "the edit applies");
+        assert!(
+            sample.peak <= bound,
+            "the bound {bound} covers the {} bytes that the patch allocated",
+            sample.peak
+        );
+    }
+}
+
+/// Copying wide disjointness sets out of the kept state polls by the classes it copies,
+/// and not only every so many sets.
+#[test]
+fn copying_wide_sets_polls_inside_them() {
+    let mut held = String::from(BASE);
+    for s in 0..2 {
+        let names: Vec<String> = (0..4100).map(|i| format!(":S{s}x{i}")).collect();
+        held.push_str(&format!("\nDisjointClasses({})", names.join(" ")));
+    }
+    let (mut sat, _) = kept(&held);
+    let r = sat.retained_norm.take().unwrap();
+    let _polls = retained_norm::Scoped::set(&retained_norm::COPY_POLLS, 0);
+    let ax = r.flatten(&mut sat.interner, &lim(1)).unwrap();
+    assert!(ax.disjoint.len() >= 3);
+    let polls = retained_norm::COPY_POLLS.with(|c| c.get());
+    assert!(polls >= 2, "{polls} polls over two sets of 4,100 classes");
+}
+
+/// A patched run whose first taxonomy is refused sheds its tracked EL dependencies and
+/// the normalized axioms it kept, answers as a fresh run does, and reports a size
+/// without either.
+#[test]
+fn a_taxonomy_retry_sheds_the_kept_state() {
+    let base = "SubClassOf(:A :B)\n\
+        ClassAssertion(:A :a)\n\
+        SubClassOf(:N ObjectOneOf(:a))\n\
+        SubClassOf(:B ObjectSomeValuesFrom(:p ObjectOneOf(:c)))\n\
+        SubClassOf(:W ObjectOneOf(:w))\n\
+        SubClassOf(:W :WTag)\n\
+        SubClassOf(ObjectIntersectionOf(ObjectOneOf(:w) :WTag) :WHit)\n\
+        SubClassOf(:Q1 ObjectSomeValuesFrom(:s :W))\n\
+        SubClassOf(:Q2 ObjectSomeValuesFrom(:s :W))";
+    let now = kinds(&format!("{base}\nSubClassOf(:H :A)\nSubClassOf(:I :N)"));
+    let refs: Vec<&AxiomKind> = now.iter().collect();
+    let last = [refs[refs.len() - 1]];
+    let run = |halt: bool| {
+        let (mut sat, _) = kept(base);
+        let before = patches();
+        let _halt = retained_norm::Scoped::set(&retained_norm::TAXONOMY_HALT, halt);
+        let (out, counts) = el_test_hooks::with_counts(|| {
+            sat.classify(
+                &refs,
+                Some(Changes {
+                    added: &last,
+                    removed: &[],
+                }),
+                &lim(1),
+            )
+        });
+        assert_eq!(patches(), before + 1, "the edit patched");
+        (sat, out.unwrap(), counts)
+    };
+    let (twin, plain, _) = run(false);
+    assert!(
+        !twin.el_deps.is_empty(),
+        "the run keeps its EL dependencies"
+    );
+    let state = twin.retained_norm.as_ref().map(|r| r.bytes()).unwrap();
+    let deps = twin.el_deps.bytes();
+    let (sat, out, counts) = run(true);
+    assert!(counts.taxonomy_shed >= 1, "the taxonomy retry shed");
+    assert!(sat.entangled && sat.el_deps.is_empty());
+    assert!(
+        sat.retained_norm.is_none(),
+        "and keeps no normalized axioms"
+    );
+    let fresh = Saturation::new().classify(&refs, None, &lim(1)).unwrap();
+    assert_eq!(out.taxonomy, fresh.taxonomy);
+    assert_eq!(out.taxonomy, plain.taxonomy);
+    assert!(
+        out.stats.memory + state <= plain.stats.memory.saturating_sub(deps) + 64,
+        "the {} bytes reported leave out the {state} bytes of the state and the {deps} of the dependencies, from {}",
+        out.stats.memory,
+        plain.stats.memory
+    );
 }
