@@ -954,6 +954,44 @@ against 390,545 without it and 507,837 with the selection, so it exceeds the def
 of 524,288 with the selection off, as it does on four threads under the eager strategy with
 the selection on. Item 1324 follows it and C4.
 
+Item 1251 defers one form of conditional unary premise when the marker repair is enabled.
+When a non-root context holds a live, processed marker `G(u) → G(u)`, Hyper along a
+local role can use that marker in place of a singleton premise `H(v) → G(u)` whose one
+condition is a distinct plain ground trigger. The inference under `G(u)` remains, and
+`H(v) → G(u)` stays in the store for Join and Pred. Both orders of arrival make the
+same check. A denial can subsume the marker, in which case the original premise stays
+eligible. A condition over a successor term of a constant stays eligible because Join
+cannot discharge it. Premises with a residue or a local condition keep their original
+rule.
+
+Substituting the conditional producer in the local rule makes a separate successor
+condition for each proof of each marker. In the generated family, the `H(v)` markers
+reach the context of `F` and give alternative conditions for each `G(u)`. The
+`G(u)` markers reach the context of `E`, where the inverse readings of the negative
+existentials feed one conjunction. Its guard supplies both the role into the constant
+and the universal on that role. Pairing their alternative proofs repeats the same
+ground consequences. Pred copies those consequences into other contexts. Deferring
+substitution at the local rule avoids expanding those independent conditions before
+the conjunction.
+
+The replacement is exact when discharge of `H(v)` produces a clause in which
+`G(u)` stays maximal. That clause can meet the local role while keeping the
+discharge producer's residual head. The argument is conditional when another ground
+literal dominates the intermediate `G(u)`. The soundness consult with Claude
+Fable 5.2 identified this case and a return to a holder of `H(v)` that never announces
+`G(u)`. A fixture with an intervening ground disjunct agrees exactly with HermiT
+1.4.5 in both declaration orders. Items 1515 and 1516 track the remaining proof
+obligations for the stall and the return.
+
+At `dcdf4726`, three of the 24 generated inputs pass 524,288 conclusions with the
+repair on, also with its returns disabled. With the repair off their runs take 2,995,
+2,233 and 3,861 conclusions. All 24 inputs now finish in both schedules in modes
+`0`, `33` and `129`, and all 144 taxonomies match HermiT 1.4.5. The largest
+run takes 147,952 conclusions with the default repair and 146,026 with only its
+sends. The generated family has Horn rules apart from an independent disjunctive
+axiom that selects Tier D. The separate residue fixture exercises a disjunction in
+the dependency of the answer.
+
 The repair keeps the resource contract of the rest of Tier D, and the contract is
 cooperative. A run charges each conclusion that it derives to the work bound, and several
 of the repair's scans also charge one conclusion for every 16 entries that they read.

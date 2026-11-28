@@ -29,6 +29,14 @@ shoi-022 finishing within the bound under shared facts and merging. Items 1405 a
 follow the 33 generated ontologies that still pass the bound, and item 1337 follows
 ore_ont_14924, which now passes it because of the marker repair's charges.
 
+### Local universals under the rooted marker repair
+
+When a live ground marker supplies a local universal premise, the rooted run defers
+the alternative singleton premise with one ground condition. The nested-condition
+family finishes within the default rooted bound and matches HermiT's taxonomy with
+the marker repair enabled. Items 1515 and 1516 track disjunctive discharge and root
+returns that still need a completeness argument.
+
 ### Combined SHACL and ShEx write-time validation
 
 A dataset can enforce both languages with independent modes, data graphs and baseline

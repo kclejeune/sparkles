@@ -2194,6 +2194,44 @@ fn put_with_fact_parts_admitted<S: Sink>(
     found.push_admitted(bytes, || merge_parts(prem, pb, ph, without, add), out)
 }
 
+/// Defers a unary ground implication `H(v) → G(u)` when a live marker for `G(u)`
+/// already supplies the local universal premise. The implication stays available for
+/// ground discharge and Pred. A successor term of a constant cannot be discharged by
+/// Join. A marker that a denial subsumed supplies no premise.
+fn defer_ground_holder<S: Sink>(
+    ix: &Index,
+    st: &State,
+    out: &S,
+    pivot: Lit,
+    body: &[Lit],
+) -> Option<bool> {
+    let &[condition] = body else {
+        return Some(false);
+    };
+    let Some(d) = dl(st) else {
+        return Some(false);
+    };
+    if out.dl().mrepair & MREPAIR_ON == 0
+        || condition == pivot
+        || condition.kind() != XL
+        || !d.root.as_ref().is_some_and(|r| r.gmarks.contains(&pivot))
+        || !ground_trigger(out.dl().lits.view(condition, inv_of(ix, dix(ix))))
+    {
+        return Some(false);
+    }
+    let meter = Meter::checks();
+    for &id in d.store.by_xl.get(&pivot).into_iter().flatten() {
+        if !meter.read(1, out) {
+            return None;
+        }
+        let s = &d.store.clauses[id as usize];
+        if !s.dead && is_marker(&s.c) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Hyper on a new premise `prem` of `d(u)`: the ontology clauses with d in the body, with
 /// their x bound to u. A conclusion is a ground inference's unless it holds x or y. A
 /// premise cut by `gbody` (including a marker) takes only the universals over the role
@@ -2212,6 +2250,18 @@ fn hyper_at<S: Sink>(
     found.rule = "hyperc";
     let dx = dix(ix);
     if gbody {
+        if prem.1.is_empty()
+            && let Some(l) = out
+                .dl()
+                .lits
+                .get(XLit::Atom(d, RTerm::C(u)), inv_of(ix, dx))
+        {
+            match defer_ground_holder(ix, st, &*out, l, &prem.0) {
+                Some(true) => return true,
+                Some(false) => {}
+                None => return false,
+            }
+        }
         return hyper_roles(ix, st, out, d, u, prem, found, gbody);
     }
     let h = ix.head(d);
@@ -2801,9 +2851,17 @@ fn on_role<S: Sink>(
             for &l in x.store.maxima(i) {
                 if let XLit::Atom(b, RTerm::C(w)) = out.dl().lits.view(l, inv)
                     && w == u
-                    && !over(b, c.c.body(), c.c.head(), Some(l), c.fact, found, out)
                 {
-                    return false;
+                    if c.gbody && c.c.head() == [l] {
+                        match defer_ground_holder(ix, st, &*out, l, c.c.body()) {
+                            Some(true) => continue,
+                            Some(false) => {}
+                            None => return false,
+                        }
+                    }
+                    if !over(b, c.c.body(), c.c.head(), Some(l), c.fact, found, out) {
+                        return false;
+                    }
                 }
             }
         }
@@ -9646,6 +9704,67 @@ pub(super) mod tests {
             );
             assert_eq!(found.products_len(), want, "fixed premise, sel {sel}");
         }
+    }
+
+    #[test]
+    fn a_ground_holder_needs_a_plain_condition_and_a_live_marker_to_be_deferred() {
+        use super::super::dl_clause::Rooted;
+        let mut sig = Sig::new();
+        let g = sig.class("G");
+        let h = sig.class("H");
+        let individual = sig.ind("u");
+        let role = sig.role("r");
+        let e = sig.some_h(role, h);
+        let (ix, _) = probe_ix(sig);
+        let mut run = DlRun::new(false, Default::default());
+        run.mrepair = MREPAIR_ON;
+        let inv = inv_of(&ix, dix(&ix));
+        let RTerm::C(u) = c(individual, &ix) else {
+            unreachable!()
+        };
+        let lit = |view| match run.lits.lit(view, inv) {
+            Made::Lit(l) => l,
+            _ => panic!("expected a literal"),
+        };
+        let guard = lit(XLit::Atom(g, RTerm::C(u)));
+        let plain = lit(XLit::Atom(h, RTerm::C(u)));
+        let successor = lit(XLit::Atom(h, RTerm::Fc(e, u)));
+        let mut out = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        let mut st = State::default();
+        assert!(hyp_l(&mut st, guard.xid(), &mut out));
+        let order = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: true,
+        };
+        let mut max = Vec::new();
+        assert!(
+            ds(&mut st)
+                .store
+                .next(&ix, Some(&order), &mut max)
+                .is_some()
+        );
+        assert_eq!(
+            defer_ground_holder(&ix, &st, &out, guard, &[plain]),
+            Some(true)
+        );
+        assert_eq!(
+            defer_ground_holder(&ix, &st, &out, guard, &[successor]),
+            Some(false),
+            "Join cannot discharge a successor-term condition"
+        );
+
+        ds(&mut st).store.add(Clause::new(vec![guard], vec![]));
+        assert_eq!(
+            defer_ground_holder(&ix, &st, &out, guard, &[plain]),
+            Some(false),
+            "a denial has subsumed the marker"
+        );
     }
 
     /// Item 1250 Layer 1: split partner policies between Ground Hyper (`!s.gbody`) and Fc
