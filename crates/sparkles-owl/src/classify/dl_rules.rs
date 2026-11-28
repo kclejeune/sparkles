@@ -82,6 +82,8 @@ pub struct DlIx {
     /// One bit per expression that can produce a row in `alls`. Unindexed ids
     /// are kept by the lookup, including the padding bits in the last word.
     has_universal: Box<[u64]>,
+    univ_by_required_role: Option<Box<[Vec<Ex>]>>,
+    univ_census: Option<UnivCensus>,
     /// whether the run takes a number restriction, so that successor terms can be equal
     pub counting: bool,
     /// the first qualified role; qualified role k is `base + 2k`, its inverse `base + 2k + 1`
@@ -130,6 +132,16 @@ pub struct DlIx {
     least: Vec<bool>,
 }
 
+#[derive(Default)]
+struct UnivCensus([AtomicUsize; 11]);
+
+impl Drop for UnivCensus {
+    fn drop(&mut self) {
+        let counts = self.0.each_ref().map(|v| v.load(Ordering::Relaxed));
+        eprintln!("WC1523 {counts:?}");
+    }
+}
+
 impl DlIx {
     pub fn new(dl: &super::dl_norm::DlAx, sets: &[Vec<Ex>], ix: &Index, nodes: usize) -> DlIx {
         let mut d = DlIx {
@@ -163,6 +175,13 @@ impl DlIx {
         // the at-most restrictions' and the inverses of the qualified roles'; only these
         // get lists, so that a role with many superroles costs nothing for the others
         let mut wanted = vec![false; n];
+        let census = std::env::var_os("WC1523_CENSUS").is_some();
+        if census {
+            d.univ_census = Some(UnivCensus::default());
+        }
+        if census || std::env::var_os("WC1523_REVERSE").is_some() {
+            d.univ_by_required_role = Some(vec![Vec::new(); n].into_boxed_slice());
+        }
         let mut ps = Vec::new();
         d.has_universal = vec![!0; nodes.div_ceil(64)].into_boxed_slice();
         for e in 0..nodes as Ex {
@@ -173,6 +192,14 @@ impl DlIx {
             for &(r, _) in &ps {
                 if let Some(w) = wanted.get_mut(r as usize) {
                     *w = true;
+                }
+                if let Some(posting) = d
+                    .univ_by_required_role
+                    .as_mut()
+                    .and_then(|rows| rows.get_mut(r as usize))
+                    && posting.last() != Some(&e)
+                {
+                    posting.push(e);
                 }
             }
         }
@@ -459,10 +486,23 @@ impl DlIx {
             .is_none_or(|word| word & (1 << (e % 64)) != 0)
     }
 
+    fn univ_reverse_bytes(&self, capacity: bool) -> usize {
+        self.univ_by_required_role.as_ref().map_or(0, |rows| {
+            std::mem::size_of_val(rows.as_ref())
+                + rows
+                    .iter()
+                    .map(|v| {
+                        std::mem::size_of::<Ex>() * if capacity { v.capacity() } else { v.len() }
+                    })
+                    .sum::<usize>()
+        })
+    }
+
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
         let mut total = table_bytes(self.hyp.capacity(), 8) * 2
             + self.reach.len()
             + std::mem::size_of_val(self.has_universal.as_ref())
+            + self.univ_reverse_bytes(true)
             + self.quals.capacity() * 8
             + table_bytes(self.quals_of.capacity(), 32)
             + table_bytes(self.atmost.capacity(), 12)
@@ -546,6 +586,7 @@ impl DlIx {
                 .sum::<usize>()
             + self.reach.len()
             + std::mem::size_of_val(self.has_universal.as_ref())
+            + self.univ_reverse_bytes(false)
             + self.below.iter().map(|v| 24 + v.len() * 4).sum::<usize>()
             + self.quals.len() * 8
             + table_bytes(self.quals_of.len(), 32)
@@ -5675,24 +5716,71 @@ fn univ_over<S: Sink>(
         }
     }
     let Some(d) = dl(st) else { return true };
-    let mut holders: Vec<Ex> = d
-        .store
-        .by_x
-        .keys()
-        .copied()
-        .filter(|&b| dx.may_have_universal(b))
-        .collect();
-    holders.sort_unstable();
+    let by_x = &d.store.by_x;
+    let mut postings_scanned = 0;
+    let reverse = dx.univ_by_required_role.as_ref().and_then(|postings| {
+        let supers = roles.sup.get(r as usize)?;
+        if by_x.len() < 8 || supers.len() > by_x.len() / 2 {
+            return None;
+        }
+        let mut cost = supers.len();
+        for &t in supers {
+            cost += postings[t as usize].len();
+            if cost > by_x.len() / 2 {
+                return None;
+            }
+        }
+        postings_scanned = cost - supers.len();
+        Some((supers, postings))
+    });
+    let mut holders = Vec::new();
+    if let Some((supers, postings)) = reverse
+        && dx.univ_census.is_none()
+    {
+        for &t in supers {
+            holders.extend(
+                postings[t as usize]
+                    .iter()
+                    .copied()
+                    .filter(|b| by_x.contains_key(b)),
+            );
+        }
+        holders.sort_unstable();
+        holders.dedup();
+    } else {
+        holders.extend(by_x.keys().copied().filter(|&b| dx.may_have_universal(b)));
+        holders.sort_unstable();
+    }
+    let mut seen = [
+        1,
+        by_x.len(),
+        holders.len(),
+        0,
+        0,
+        usize::from(!by_x.is_empty()),
+        usize::from(!holders.is_empty()),
+        usize::from(reverse.is_some()),
+        postings_scanned,
+        if reverse.is_some() { holders.len() } else { 0 },
+        0,
+    ];
     let mut ps = Vec::new();
     for b in holders {
         if st.subs.contains(&b) {
             continue;
         }
         alls(ix, b, &mut ps);
+        if dx.univ_census.is_some() {
+            seen[3] += usize::from(ps.iter().any(|&(t, _)| roles.sub(r, t)));
+            seen[10] += 1;
+        }
         for &(t, c) in &ps {
             if roles.sub(r, t) {
                 // the inference is local to the context, so a selected holder takes part
                 for i in d.store.with_x(b) {
+                    if dx.univ_census.is_some() {
+                        seen[4] += 1;
+                    }
                     let cl = &d.store.clauses[i as usize].c;
                     let w = Some(Lit::x(b));
                     let add = Some(Lit::f(f, c));
@@ -5709,6 +5797,11 @@ fn univ_over<S: Sink>(
                     }
                 }
             }
+        }
+    }
+    if let Some(census) = &dx.univ_census {
+        for (to, from) in census.0.iter().zip(seen) {
+            to.fetch_add(from, Ordering::Relaxed);
         }
     }
     true
@@ -8930,6 +9023,8 @@ mod tests {
                 })
                 .expect("normalization generates a transition between automaton states");
 
+            // A wide local store also reaches the selective reverse path.
+            let inactive: Vec<_> = (0..24).map(|_| it.fresh_class()).collect();
             ax.dl = Some(Box::new(dl_ax));
             for rooted in [false, true] {
                 if rooted {
@@ -8954,7 +9049,10 @@ mod tests {
                     (b, a),
                     (plain, d),
                     (plain, c),
-                ] {
+                ]
+                .into_iter()
+                .chain(inactive.iter().map(|&holder| (holder, a)))
+                {
                     let mut head = vec![Lit::x(holder)];
                     if holder == plain && condition == c {
                         head.push(Lit::x(b));
@@ -8977,7 +9075,7 @@ mod tests {
                     .next(&ix, rooted.then_some(&order), &mut max)
                     .is_some()
                 {}
-                assert_eq!(store.by_x.len(), 6);
+                assert_eq!(store.by_x.len(), 6 + inactive.len());
                 let ids = &store.by_x[&plain];
                 assert_eq!(ids.len(), 3);
                 store.clauses[ids[0] as usize].sel = true;
