@@ -60,7 +60,7 @@ impl PyStoredQueries {
             dataset_commit: Some(ds.head_commit().seq),
         };
         let r = py
-            .detach(|| ds.queries().put(name, def, change, author.as_deref(), true))
+            .detach(|| ds.queries().put(name, def, change))
             .py(py)?;
         admin::to_py(
             py,
@@ -70,7 +70,7 @@ impl PyStoredQueries {
     #[pyo3(signature=(name,*,if_version=None))]
     fn delete(&self, py: Python<'_>, name: &str, if_version: Option<u64>) -> PyResult<bool> {
         let ds = self.write(py)?;
-        py.detach(|| ds.queries().delete(name, if_version, None, true))
+        py.detach(|| ds.queries().delete(name, if_version))
             .py(py)
     }
     #[pyo3(signature=(name,params=None,*,version=None,progress=None,**query_kwargs))]

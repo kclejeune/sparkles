@@ -455,7 +455,7 @@ async fn graphql_query() {
 fn put_query(ds: &crate::state::Dataset, name: &str, def: Value) {
     let d: sparkles::stored::Definition = serde_json::from_value(def).unwrap();
     ds.queries
-        .put(name, d, sparkles::stored::Change::default())
+        .put(name, d, sparkles::stored::Change::default(), None, true)
         .unwrap();
 }
 
@@ -683,7 +683,7 @@ async fn subscriptions_listen() {
     let n = next_change(&mut c).await;
     assert_eq!(n["method"], "notifications/resources/list_changed", "{n}");
     // the stored query removed: the tool list again
-    ds.queries.delete("everything", None).unwrap();
+    ds.queries.delete("everything", None, None, true).unwrap();
     let n = next_change(&mut c).await;
     assert_eq!(n["method"], "notifications/tools/list_changed", "{n}");
     // cancelled: no more notifications, and the stream's slot is free again

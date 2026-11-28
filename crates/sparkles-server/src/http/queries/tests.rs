@@ -189,7 +189,7 @@ async fn values_are_checked_and_never_change_the_query() {
         ("minAge=old", "parameter 'minAge'"),
         ("minAge=1.5", "parameter 'minAge'"),
         ("nope=1", "unknown parameter 'nope'"),
-        ("minAge=1&%24minAge=2", "more than once"),
+        ("minAge=1&%24minAge=2", "list"),
     ] {
         let r = get(&s.app, &format!("/t/queries/adults?{q}"), "*/*").await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}: {}", r.body);

@@ -283,8 +283,6 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
                     dataset_commit: Some(ds.snapshot().commit),
                     if_version: None,
                 },
-                author.as_deref(),
-                true,
             )?;
             if saved.changed {
                 writeln!(out, "{name}: version {}", saved.stored.version.version)?;
@@ -297,11 +295,7 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
             }
         }
         QueriesCmd::Delete { loc, name } => {
-            let author = std::env::var("USER").ok();
-            if !open_dataset(&loc, opts)?
-                .queries()
-                .delete(&name, None, author.as_deref(), true)?
-            {
+            if !open_dataset(&loc, opts)?.queries().delete(&name, None)? {
                 bail!("no stored query '{name}'");
             }
         }

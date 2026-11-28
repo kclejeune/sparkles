@@ -1972,7 +1972,13 @@ pub(crate) async fn run_query(
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
         for (k, vs) in &bindings.lists {
-            parts.push(format!("{k}=[{}]", vs.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")));
+            parts.push(format!(
+                "{k}=[{}]",
+                vs.iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
         }
         inline::QuickQueries::key(&ds.name, &format!("{query}\n{}", parts.join("\n")))
     };

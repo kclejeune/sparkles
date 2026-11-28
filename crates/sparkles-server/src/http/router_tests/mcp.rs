@@ -279,7 +279,13 @@ async fn subscriptions_stream_over_http() {
             let d: sparkles::stored::Definition =
                 serde_json::from_value(json!({"query": "ASK { ?s ?p ?o }"})).unwrap();
             ds.queries
-                .put("anything", d, sparkles::stored::Change::default())
+                .put(
+                    "anything",
+                    d,
+                    sparkles::stored::Change::default(),
+                    None,
+                    true,
+                )
                 .unwrap();
             added = true;
         }
@@ -1411,7 +1417,7 @@ mod auth {
         .unwrap();
         s.state.datasets()["my.data"]
             .queries
-            .put("q", def, sparkles::stored::Change::default())
+            .put("q", def, sparkles::stored::Change::default(), None, true)
             .unwrap();
         let alice = b("alice");
         let h = [("authorization", alice.as_str())];
@@ -1937,7 +1943,13 @@ mod auth {
         }))
         .unwrap();
         ds.queries
-            .put("foxes", def, sparkles::stored::Change::default())
+            .put(
+                "foxes",
+                def,
+                sparkles::stored::Change::default(),
+                None,
+                true,
+            )
             .unwrap();
         let call = |user: &'static str, name: &'static str, args: J| {
             let app = s.app.clone();

@@ -443,7 +443,7 @@ fn put_query(server: &McpServer, ds: &str, name: &str, def: Value) {
     let ds = server.state.datasets()[ds].clone();
     let d: sparkles::stored::Definition = serde_json::from_value(def).unwrap();
     ds.queries
-        .put(name, d, sparkles::stored::Change::default())
+        .put(name, d, sparkles::stored::Change::default(), None, true)
         .unwrap();
 }
 

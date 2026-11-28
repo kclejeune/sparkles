@@ -83,7 +83,15 @@ pub const RESERVED: &[&str] = &[
 ];
 
 /// Additional reserved names for stored updates (write-path parameters).
-pub const RESERVED_UPDATE: &[&str] = &["dryRun", "message", "ifHead", "branch"];
+pub const RESERVED_UPDATE: &[&str] = &[
+    "dryRun",
+    "message",
+    "ifHead",
+    "branch",
+    "validate",
+    "validationLimit",
+    "receipt",
+];
 
 /// Result formats a definition may name as its default: solutions formats for SELECT
 /// and ASK, RDF syntaxes for CONSTRUCT and DESCRIBE.
@@ -229,7 +237,7 @@ impl Visibility {
 
 /// What a client stores: the query (or update) and how to run it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Definition {
     pub query: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -409,9 +417,8 @@ fn update_patterns(ops: &[spargebra::GraphUpdateOperation]) -> Vec<&GraphPattern
 /// (where initial_bindings can take effect). Data-only operations (INSERT DATA,
 /// DELETE DATA) take no variables.
 fn has_where_clause(ops: &[spargebra::GraphUpdateOperation]) -> bool {
-    ops.iter().any(|op| {
-        matches!(op, spargebra::GraphUpdateOperation::DeleteInsert { .. })
-    })
+    ops.iter()
+        .any(|op| matches!(op, spargebra::GraphUpdateOperation::DeleteInsert { .. }))
 }
 
 impl Definition {
@@ -469,14 +476,14 @@ impl Definition {
                 if !self.parameters.is_empty() && !has_where_clause(&parsed.operations) {
                     return Err(invalid(
                         "parameters require a DELETE/INSERT operation with a WHERE clause; \
-                         INSERT DATA and DELETE DATA take no variables"
+                         INSERT DATA and DELETE DATA take no variables",
                     ));
                 }
                 (Kind::Update, assigns)
             }
         };
         let reserved_extra = match self.kind {
-            DefKind::Update => &RESERVED_UPDATE[..],
+            DefKind::Update => RESERVED_UPDATE,
             DefKind::Query => &[],
         };
         for (name, p) in &self.parameters {
@@ -533,12 +540,12 @@ impl Definition {
                         "parameter '{name}': maxItems {max} exceeds the ceiling of {MAX_LIST_ITEMS}"
                     )));
                 }
-                if let Some(min) = p.min_items {
-                    if min > max {
-                        return Err(invalid(format!(
-                            "parameter '{name}': minItems {min} exceeds maxItems {max}"
-                        )));
-                    }
+                if let Some(min) = p.min_items
+                    && min > max
+                {
+                    return Err(invalid(format!(
+                        "parameter '{name}': minItems {min} exceeds maxItems {max}"
+                    )));
                 }
                 if p.allowed.is_some() {
                     return Err(invalid(format!(
@@ -554,7 +561,9 @@ impl Definition {
             if let Some(d) = &p.default {
                 if p.list {
                     let arr = d.as_array().ok_or_else(|| {
-                        invalid(format!("parameter '{name}': default of a list must be an array"))
+                        invalid(format!(
+                            "parameter '{name}': default of a list must be an array"
+                        ))
                     })?;
                     for v in arr {
                         term(name, p, v, &none)
@@ -661,13 +670,13 @@ impl Definition {
                         n = values.len()
                     )));
                 }
-                if let Some(min) = p.min_items {
-                    if values.len() < min {
-                        return Err(invalid(format!(
-                            "parameter '{name}': {n} values is below the minimum of {min}",
-                            n = values.len()
-                        )));
-                    }
+                if let Some(min) = p.min_items
+                    && values.len() < min
+                {
+                    return Err(invalid(format!(
+                        "parameter '{name}': {n} values is below the minimum of {min}",
+                        n = values.len()
+                    )));
                 }
                 let mut terms = Vec::with_capacity(values.len());
                 for v in &values {
@@ -708,10 +717,7 @@ impl Definition {
                 initial.push((name.clone(), t));
             }
         }
-        Ok(Bindings {
-            initial: initial,
-            lists: lists,
-        })
+        Ok(Bindings { initial, lists })
     }
 }
 
@@ -1047,11 +1053,7 @@ impl Catalog {
     }
 
     /// The current version of every query visible to `viewer`.
-    pub fn list_visible(
-        &self,
-        viewer: Option<&str>,
-        is_admin: bool,
-    ) -> Vec<(String, Stored)> {
+    pub fn list_visible(&self, viewer: Option<&str>, is_admin: bool) -> Vec<(String, Stored)> {
         self.doc
             .read()
             .queries
@@ -1155,24 +1157,24 @@ impl Catalog {
                 }
             }
         }
-        // per-owner count cap for new private queries
-        if current.is_none() && def.visibility == Visibility::Private {
-            if let Some(owner) = &def.owner {
-                let count = doc
-                    .queries
-                    .values()
-                    .filter(|e| {
-                        e.versions
-                            .last()
-                            .and_then(|s| s.definition.owner.as_deref())
-                            == Some(owner.as_str())
-                    })
-                    .count();
-                if count >= MAX_PER_OWNER {
-                    return Err(invalid(format!(
-                        "owner '{owner}' has {count} stored queries, the maximum is {MAX_PER_OWNER}"
-                    )));
-                }
+        if current.is_none()
+            && def.visibility == Visibility::Private
+            && let Some(owner) = &def.owner
+        {
+            let count = doc
+                .queries
+                .values()
+                .filter(|e| {
+                    e.versions
+                        .last()
+                        .and_then(|s| s.definition.owner.as_deref())
+                        == Some(owner.as_str())
+                })
+                .count();
+            if count >= MAX_PER_OWNER {
+                return Err(invalid(format!(
+                    "owner '{owner}' has {count} stored queries, the maximum is {MAX_PER_OWNER}"
+                )));
             }
         }
         let have = current.as_ref().map_or(0, |c| c.version.version);

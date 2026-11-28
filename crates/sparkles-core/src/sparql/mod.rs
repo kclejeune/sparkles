@@ -2343,10 +2343,7 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
 /// Inject `VALUES` blocks for list parameters: each list becomes a `Values` node
 /// joined inside the innermost group of the pattern, so that FILTER, LIMIT and
 /// aggregates see the bound variables.
-pub fn inject_list_values(
-    pattern: GraphPattern,
-    lists: &[(String, Vec<Term>)],
-) -> GraphPattern {
+pub fn inject_list_values(pattern: GraphPattern, lists: &[(String, Vec<Term>)]) -> GraphPattern {
     if lists.is_empty() {
         return pattern;
     }

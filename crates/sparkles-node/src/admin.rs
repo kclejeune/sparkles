@@ -867,7 +867,7 @@ fn run_admin(
             };
             let viewer = a["viewer"].as_str();
             let is_admin = a["isAdmin"].as_bool().unwrap_or(true);
-            let saved = ds.queries().put(
+            let saved = ds.queries().put_as(
                 text(a, "name")?,
                 decode(&a["definition"])?,
                 change,
@@ -883,7 +883,7 @@ fn run_admin(
         "queries.delete" => {
             let viewer = a["viewer"].as_str();
             let is_admin = a["isAdmin"].as_bool().unwrap_or(true);
-            value(ds.queries().delete(
+            value(ds.queries().delete_as(
                 text(a, "name")?,
                 if a["ifVersion"].is_null() {
                     None

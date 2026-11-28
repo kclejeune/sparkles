@@ -442,7 +442,7 @@ async fn stored_queries_run_on_the_protected_view() {
     }))
     .unwrap();
     ds.queries
-        .put("pay", def, sparkles::stored::Change::default())
+        .put("pay", def, sparkles::stored::Change::default(), None, true)
         .unwrap();
     let run = |user: &'static str| {
         let app = s.app.clone();

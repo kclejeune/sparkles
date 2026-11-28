@@ -510,7 +510,13 @@ async fn scope_targets_follow_the_operation() {
     .unwrap();
     s.state.datasets()["wiki"]
         .queries
-        .put("param", def, sparkles::stored::Change::default())
+        .put(
+            "param",
+            def,
+            sparkles::stored::Change::default(),
+            None,
+            true,
+        )
         .unwrap();
     let wiki = bearer_of(&token(&m, json!(RESOURCE), "sparkles:read:wiki"));
     let r = tool(&s, &wiki, "wiki__param", json!({"dataset": "team-a"})).await;
@@ -646,7 +652,7 @@ algorithms = ["RS256"]
     for name in ["my_data", "my.data"] {
         let ds = s.state.attach(name, DbType::Mem, None).unwrap();
         ds.queries
-            .put("q", def(), sparkles::stored::Change::default())
+            .put("q", def(), sparkles::stored::Change::default(), None, true)
             .unwrap();
     }
     let t = bearer_of(&token(&m, json!(RESOURCE), "sparkles:read:my_data"));

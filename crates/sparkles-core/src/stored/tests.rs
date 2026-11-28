@@ -290,9 +290,10 @@ fn versions_and_persistence() {
     assert_eq!(s2.stored.version.version, 2);
     assert_eq!(s2.stored.version.parent, Some(1));
     assert_ne!(s2.stored.version.digest, s1.stored.version.digest);
-    assert!(c
-        .put("bad name", d1.clone(), Change::default(), None, true)
-        .is_err());
+    assert!(
+        c.put("bad name", d1.clone(), Change::default(), None, true)
+            .is_err()
+    );
     let c2 = Catalog::open(Some(dir.path())).unwrap();
     assert_eq!(c2.get("adults", None).unwrap().definition, d2);
     assert_eq!(c2.get("adults", Some(1)).unwrap().definition, d1);
@@ -410,15 +411,14 @@ fn list_parameters() {
     assert_eq!(names, ["Ann", "Cy"]);
 
     let too_many = d.bind(
-        &given(json!({ "who": (0..1001).map(|i| format!("<http://ex.org/{i}>")).collect::<Vec<_>>() })),
+        &given(
+            json!({ "who": (0..1001).map(|i| format!("<http://ex.org/{i}>")).collect::<Vec<_>>() }),
+        ),
         &prefixes(),
     );
     assert!(too_many.is_err());
 
-    let non_list_array = def(
-        PEOPLE,
-        json!({ "min": { "type": "integer" } }),
-    );
+    let non_list_array = def(PEOPLE, json!({ "min": { "type": "integer" } }));
     let e = non_list_array
         .bind(&given(json!({ "min": [1, 2] })), &prefixes())
         .unwrap_err()
@@ -429,21 +429,34 @@ fn list_parameters() {
 #[test]
 fn private_queries() {
     let c = Catalog::open(None).unwrap();
-    let mut priv_def = def(PEOPLE, json!({ "min": { "type": "integer", "default": 18 } }));
+    let mut priv_def = def(
+        PEOPLE,
+        json!({ "min": { "type": "integer", "default": 18 } }),
+    );
     priv_def.visibility = Visibility::Private;
     priv_def.owner = Some("alice".into());
-    c.put("my-query", priv_def.clone(), Change::default(), Some("alice"), false)
-        .unwrap();
+    c.put(
+        "my-query",
+        priv_def.clone(),
+        Change::default(),
+        Some("alice"),
+        false,
+    )
+    .unwrap();
     assert_eq!(c.list_visible(Some("alice"), false).len(), 1);
     assert_eq!(c.list_visible(Some("bob"), false).len(), 0);
     assert_eq!(c.list_visible(None, true).len(), 1);
-    assert!(c.get_visible("my-query", None, Some("alice"), false).is_some());
-    assert!(c.get_visible("my-query", None, Some("bob"), false).is_none());
+    assert!(
+        c.get_visible("my-query", None, Some("alice"), false)
+            .is_some()
+    );
+    assert!(
+        c.get_visible("my-query", None, Some("bob"), false)
+            .is_none()
+    );
     assert!(c.get_visible("my-query", None, None, true).is_some());
 
-    let e = c
-        .delete("my-query", None, Some("bob"), false)
-        .unwrap();
+    let e = c.delete("my-query", None, Some("bob"), false).unwrap();
     assert!(!e);
 
     assert!(c.delete("my-query", None, Some("alice"), false).unwrap());

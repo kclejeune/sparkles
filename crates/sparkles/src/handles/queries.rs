@@ -20,11 +20,7 @@ impl StoredQueries {
     }
 
     /// Every stored query visible to `viewer`, at its latest version.
-    pub fn list_visible(
-        &self,
-        viewer: Option<&str>,
-        is_admin: bool,
-    ) -> Vec<(String, Stored)> {
+    pub fn list_visible(&self, viewer: Option<&str>, is_admin: bool) -> Vec<(String, Stored)> {
         self.ds.state().queries.list_visible(viewer, is_admin)
     }
 
@@ -52,8 +48,16 @@ impl StoredQueries {
         self.ds.state().queries.versions(name)
     }
 
-    /// Create or replace query `name` as a new version.
-    pub fn put(
+    /// Create or replace query `name` as a new version. This is the trusted path: it
+    /// runs with full admin visibility and no per-owner visibility checks. Use
+    /// [`put_as`](Self::put_as) for requests on behalf of a principal with visibility
+    /// filtering.
+    pub fn put(&self, name: &str, def: Definition, change: Change) -> Result<Saved> {
+        self.ds.state().queries.put(name, def, change, None, true)
+    }
+
+    /// Create or replace query `name` as `viewer` with `is_admin` visibility.
+    pub fn put_as(
         &self,
         name: &str,
         def: Definition,
@@ -74,8 +78,13 @@ impl StoredQueries {
     }
 
     /// Remove query `name` (if its latest version is `if_version`, when given); whether
-    /// it existed.
-    pub fn delete(
+    /// it existed. This is the trusted path with full visibility.
+    pub fn delete(&self, name: &str, if_version: Option<u64>) -> Result<bool> {
+        self.ds.state().queries.delete(name, if_version, None, true)
+    }
+
+    /// Remove query `name` as `viewer` with `is_admin` visibility.
+    pub fn delete_as(
         &self,
         name: &str,
         if_version: Option<u64>,

@@ -393,7 +393,7 @@ fn embedding_fixture() -> (McpServer, sparkles::vector::embed::mock::MockProvide
     ds.queries.put("team", serde_json::from_value(json!({
         "query":"SELECT ?t WHERE { <http://example.org/resource/ana> <http://example.org/ontology#memberOf> ?t }",
         "description":"Which team is Ana on?", "questions":["Which team is Ana on?"]
-    })).unwrap(), sparkles::stored::Change::default()).unwrap();
+    })).unwrap(), sparkles::stored::Change::default(), None, true).unwrap();
     ds.dataset.indexes().vector().put("labels", serde_json::from_value(json!({
         "predicate":"urn:profile:embedding", "dimension":8,
         "embedding":{"url":provider.url(),"model":"mock","predicates":["http://www.w3.org/2000/01/rdf-schema#label"]}

@@ -940,7 +940,7 @@ async fn stored_queries_are_tools() {
     let put = |name: &str, def: Value| {
         let d: sparkles::stored::Definition = serde_json::from_value(def).unwrap();
         ds.queries
-            .put(name, d, sparkles::stored::Change::default())
+            .put(name, d, sparkles::stored::Change::default(), None, true)
             .unwrap();
     };
     put(
