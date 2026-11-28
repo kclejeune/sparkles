@@ -263,7 +263,11 @@ check accidentally. No estimate can substitute for any required precondition. It
 validates outputs and budgets, then stages business quads, immutable publication record,
 source checkpoint, completion state and outbox entries in one transaction. The actual
 sequence is assigned under that writer and is the publication's commit. A publication
-whose quads make no net change creates no commit. Its record names the business head it
+whose quads make no net change creates no commit. A built-in kind such as `classify` may
+also replace the content of a definition graph. Under the writer, the publisher then
+deletes each stored quad of that graph that the result does not hold, blank-node quads
+included, and inserts the rest, and the definition's output bound counts the quads that
+change. An external worker's publication cannot replace a graph. Its record names the business head it
 follows instead of a commit, its receipt says that no business commit was created, and a
 retry returns the same receipt. Validation refusal publishes none of these changes. A
 synchronization error is not a success acknowledgement and can leave the transaction

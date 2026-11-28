@@ -13,6 +13,9 @@ dataset becomes the dataset's kept classification of that commit. `GET`, `PUT` a
 `DELETE /$/ontology/{ds}/auto` configure automatic classification after commits, with a
 debounce and a maximum delay as `/$/reason/{ds}/auto` has. Commits that arrive while a run
 waits are classified together, and the taxonomy's own commit is not classified again.
+A submitter must read every graph and write the taxonomy's graph under a view that
+protects no triple, the publication replaces that graph under the writer, and a refused
+automatic submission is tried again after a growing delay.
 
 #### Format
 

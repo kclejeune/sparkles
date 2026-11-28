@@ -2884,6 +2884,7 @@
         },
         "properties": {
           "debounceSeconds": {
+            "maximum": 31536000,
             "minimum": 0,
             "type": "number"
           },
@@ -2895,12 +2896,12 @@
             "type": "boolean"
           },
           "maxDelaySeconds": {
+            "maximum": 31536000,
             "minimum": 0,
             "type": "number"
           },
           "payload": {
-            "description": "The payload of each run: `graph`, `imports`, `mode`, `elOnly`, `expansion` and `threads`.",
-            "type": "object"
+            "$ref": "#/components/schemas/ClassifyPayload"
           }
         },
         "required": [
@@ -2919,8 +2920,7 @@
             "type": "boolean"
           },
           "classified": {
-            "description": "The checkpoint of the latest successful run: `commit`, `elOnly`, `complete`, `consistency`, `classes`, `unsatisfiable`, `retained`, `reused` and `graph`.",
-            "type": "object"
+            "$ref": "#/components/schemas/ClassifyCheckpoint"
           },
           "debounceSeconds": {
             "type": "number"
@@ -2935,7 +2935,7 @@
             "type": "number"
           },
           "payload": {
-            "type": "object"
+            "$ref": "#/components/schemas/ClassifyPayload"
           },
           "stale": {
             "description": "Whether the head moved past the classified commit.",
@@ -5331,6 +5331,116 @@
             "type": "object"
           }
         ]
+      },
+      "ClassifyCheckpoint": {
+        "description": "The checkpoint of a `classify` run, which its record keeps.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
+        },
+        "properties": {
+          "classes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "commit": {
+            "description": "The commit that was classified.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "complete": {
+            "description": "Whether no axiom was left out or used only in part.",
+            "type": "boolean"
+          },
+          "consistency": {
+            "enum": [
+              "consistent",
+              "inconsistent",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "elOnly": {
+            "type": "boolean"
+          },
+          "graph": {
+            "description": "The graph that holds the taxonomy, when the definition names one.",
+            "type": "string"
+          },
+          "retained": {
+            "description": "Whether the dataset kept the classification as its kept classification.",
+            "type": "boolean"
+          },
+          "reused": {
+            "description": "Whether the dataset's kept classification of the same state answered.",
+            "type": "boolean"
+          },
+          "unsatisfiable": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "commit",
+          "elOnly",
+          "complete",
+          "consistency",
+          "classes",
+          "unsatisfiable",
+          "retained",
+          "reused"
+        ],
+        "type": "object"
+      },
+      "ClassifyPayload": {
+        "additionalProperties": false,
+        "description": "The payload of a `classify` run. Every member is optional, and the defaults are those of an interactive classification.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
+        },
+        "properties": {
+          "elOnly": {
+            "description": "Whether the run classifies the OWL 2 EL part only.",
+            "type": "boolean"
+          },
+          "expansion": {
+            "enum": [
+              "cautious",
+              "eager"
+            ],
+            "type": "string"
+          },
+          "graph": {
+            "description": "The graph or graphs that hold the ontology, as `POST /$/ontology/{ds}/classify` names them: an IRI, `default` or `union`.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ]
+          },
+          "imports": {
+            "description": "Whether the run follows `owl:imports`.",
+            "type": "boolean"
+          },
+          "mode": {
+            "enum": [
+              "lenient",
+              "strict"
+            ],
+            "type": "string"
+          },
+          "threads": {
+            "maximum": 1024,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
       },
       "CloneRequest": {
         "properties": {

@@ -3,8 +3,8 @@
 //! The server's built-in worker claims the runs of `classify` definitions, which no other
 //! worker may claim, and runs each one through [`sparkles::jobs::Jobs::run_classify`] with
 //! the server's query options and no request deadline. One run of a dataset runs at a time.
-//! At a drain the worker stops its runs, which record a transient failure that the next
-//! start takes up at once.
+//! When the server starts to drain, the worker stops its runs, which record a transient
+//! failure that another attempt takes up after the retry policy's backoff.
 //!
 //! `GET`, `PUT` and `DELETE /$/ontology/{ds}/auto` read and change the dataset's automatic
 //! classification, which the main dataset's `ontology-classify.json` keeps. While it is on,
@@ -51,6 +51,21 @@ pub(crate) struct AutoSetting {
 }
 
 impl AutoSetting {
+    /// Refuse a debounce or maximum delay that is not a number of seconds up to one year.
+    fn check_timing(&self) -> Result<(), String> {
+        for (k, v) in [
+            ("debounceSeconds", self.debounce_seconds),
+            ("maxDelaySeconds", self.max_delay_seconds),
+        ] {
+            if let Some(s) = v
+                && !(s.is_finite() && (0.0..=MAX_SECONDS).contains(&s))
+            {
+                return Err(format!("{k} must be a number of seconds up to one year"));
+            }
+        }
+        Ok(())
+    }
+
     fn debounce(&self) -> Duration {
         Duration::from_secs_f64(self.debounce_seconds.unwrap_or(DEFAULT_DEBOUNCE_SECONDS))
     }
@@ -65,16 +80,7 @@ impl AutoSetting {
     /// Check the timing, the payload, and that `settings` registers an enabled `classify`
     /// definition of that name whose submitters admit the built-in worker.
     fn check(&self, settings: &Settings) -> Result<(), String> {
-        for (k, v) in [
-            ("debounceSeconds", self.debounce_seconds),
-            ("maxDelaySeconds", self.max_delay_seconds),
-        ] {
-            if let Some(s) = v
-                && !(s.is_finite() && (0.0..=MAX_SECONDS).contains(&s))
-            {
-                return Err(format!("{k} must be a number of seconds up to one year"));
-            }
-        }
+        self.check_timing()?;
         let def = settings
             .definitions
             .get(&self.definition)
@@ -112,9 +118,12 @@ pub(crate) fn read_setting(st: &AppState, ds: &Dataset) -> anyhow::Result<Option
     if let (Some(f), Some(m)) = (sparkles::formats::settings_file(FILE), v.as_object_mut()) {
         m.remove(f.member);
     }
-    Ok(Some(serde_json::from_value(v).map_err(|e| {
-        anyhow::anyhow!("{FILE} of {}: {e}", ds.name)
-    })?))
+    let s: AutoSetting =
+        serde_json::from_value(v).map_err(|e| anyhow::anyhow!("{FILE} of {}: {e}", ds.name))?;
+    // a file edited by hand may hold a timing that `PUT` refuses
+    s.check_timing()
+        .map_err(|e| anyhow::anyhow!("{FILE} of {}: {e}", ds.name))?;
+    Ok(Some(s))
 }
 
 fn setting_json(st: &AppState, ds: &Dataset, s: Option<&AutoSetting>) -> J {
@@ -124,7 +133,7 @@ fn setting_json(st: &AppState, ds: &Dataset, s: Option<&AutoSetting>) -> J {
     let mut v = json!({
         "enabled": true,
         "definition": s.definition,
-        "payload": s.payload,
+        "payload": if s.payload.is_null() { json!({}) } else { s.payload.clone() },
         "debounceSeconds": s.debounce().as_secs_f64(),
         "maxDelaySeconds": s.max_delay().as_secs_f64(),
         "active": !st.read_only,
@@ -238,10 +247,15 @@ pub(crate) async fn delete_auto(State(st): St, Path(name): Path<String>) -> ApiR
     .await
 }
 
-/// Whether `p` may have the server classify `name` on its behalf: it writes the dataset
-/// and reads every graph, since the run reads the whole dataset.
-pub(crate) fn may_classify(p: &Principal, name: &str) -> bool {
+/// Whether `p` may have the server classify `name` on its behalf and publish into the
+/// definition's `graphs`: it reads every graph, since the run reads the whole dataset,
+/// and it writes each of `graphs` under an update view that protects no triple, since the
+/// worker publishes with the server's authority.
+pub(crate) fn may_classify(p: &Principal, name: &str, graphs: &[String]) -> bool {
     p.can_at(name, Endpoint::Update, Level::Write)
+        && p.view(name, Endpoint::Update).is_none_or(|view| {
+            view.triples.is_none() && graphs.iter().all(|g| view.writable_iri(g))
+        })
         && p.can_at(name, Endpoint::Query, Level::Read)
         && p.view(name, Endpoint::Query).is_none()
 }
@@ -259,14 +273,14 @@ pub(crate) fn check_submission(
     let Ok(status) = ds.dataset.jobs().settings() else {
         return Ok(());
     };
-    if status
+    let Some(def) = status
         .settings
         .definitions
         .get(definition)
-        .is_none_or(|d| d.kind != KIND_CLASSIFY)
-    {
+        .filter(|d| d.kind == KIND_CLASSIFY)
+    else {
         return Ok(());
-    }
+    };
     let _ = st;
     if !super::has_durable_identity(p) {
         return Err(err_code(
@@ -275,49 +289,21 @@ pub(crate) fn check_submission(
             "a classify run is authorized again when the worker starts it, so it needs a durable identity such as a user or a configured token",
         ));
     }
-    if !may_classify(p, name) {
+    if !may_classify(p, name, &def.graphs) {
         return Err(err_code(
             StatusCode::FORBIDDEN,
             "not-permitted",
-            "a classify run reads the whole dataset, so its submitter reads every graph",
+            "a classify run reads the whole dataset and publishes into the definition's graph, so its submitter reads every graph and writes that graph under a view that protects no triple",
         ));
     }
     Ok(())
 }
 
-/// The datasets whose `classify` runs wait for the worker: a run is queued, a retry is
-/// due, or a run is leased by no attempt of this process.
+/// Whether a claim of the built-in worker could take a run of `ds` at `now_ms`: a run is
+/// queued, a retry is due or past its horizon, or a lease that this process granted
+/// expired, for an enabled built-in definition of the run's revision.
 fn waiting(ds: &Dataset, now_ms: i64) -> bool {
-    let jobs = ds.dataset.jobs();
-    let Ok(status) = jobs.settings() else {
-        return false;
-    };
-    if !status.settings.enabled {
-        return false;
-    }
-    let caller = Caller::builtin();
-    status
-        .settings
-        .definitions
-        .iter()
-        .filter(|(_, d)| d.kind == KIND_CLASSIFY && d.enabled)
-        .any(|(name, _)| {
-            [RunState::Queued, RunState::RetryWait, RunState::Leased]
-                .into_iter()
-                .any(|state| {
-                    let filter = ListFilter {
-                        state: Some(state),
-                        definition: Some(name.clone()),
-                        limit: Some(16),
-                    };
-                    jobs.list(&filter, &caller).is_ok_and(|runs| {
-                        runs.iter().any(|r| match state {
-                            RunState::RetryWait => r.next_eligible_ms.is_none_or(|n| n <= now_ms),
-                            _ => true,
-                        })
-                    })
-                })
-        })
+    ds.dataset.jobs().builtin_waiting(now_ms).unwrap_or(false)
 }
 
 /// The query options of a worker's classification: the server's budgets and settings,
@@ -333,6 +319,10 @@ fn worker_options(st: &AppState, ds: &Dataset) -> sparkles::sparql::QueryOptions
 
 /// Claim and run one `classify` run of `ds`, if one is eligible.
 pub(crate) fn run_once(st: &AppState, ds: &Dataset, stop: &AtomicBool) {
+    // a worker that is already stopping claims nothing, so no attempt is spent
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
     let jobs = ds.dataset.jobs();
     let worker = Caller::builtin();
     let claimed = match jobs.claim_builtin(&[], &worker) {
@@ -351,13 +341,15 @@ pub(crate) fn run_once(st: &AppState, ds: &Dataset, stop: &AtomicBool) {
         .map(|r| r.principal);
     let authorized = match submitter.as_deref() {
         Some(BUILTIN_WORKER) => true,
-        Some(id) => super::durable_principal(st, id).is_some_and(|p| may_classify(&p, &ds.name)),
+        Some(id) => super::durable_principal(st, id)
+            .is_some_and(|p| may_classify(&p, &ds.name, &claimed.graphs)),
         None => false,
     };
     if !authorized {
         let f = sparkles::jobs::Failure {
             transient: false,
-            reason: "the submitter no longer writes the dataset and reads every graph".into(),
+            reason: "the submitter no longer reads every graph and writes the definition's graph"
+                .into(),
             retry_after_ms: None,
         };
         if let Err(error) = jobs.fail(claimed.run, &claimed.token, &f, None, &worker) {
@@ -402,7 +394,17 @@ pub(crate) struct Pending {
     run: Option<(uuid::Uuid, u64)>,
     /// a head that a run classified, or at which a run failed
     done: Option<u64>,
+    /// the digest of the setting's definition and payload that `done` and `run` follow
+    config: String,
+    /// when a refused submission is tried again, and the delay before the next one
+    retry_at: Option<Instant>,
+    backoff: Duration,
 }
+
+/// The shortest and the longest delay before a refused automatic submission is tried
+/// again, the delay doubling from the debounce between the two.
+const MIN_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(600);
 
 /// One pass of the automatic classification over the server's datasets at `now`.
 pub(crate) fn auto_tick(st: &AppState, pending: &mut HashMap<String, Pending>, now: Instant) {
@@ -436,13 +438,30 @@ fn auto_dataset(
     now: Instant,
 ) {
     let head = ds.store.head_commit().seq;
-    let p = pending.entry(ds.name.clone()).or_insert(Pending {
+    let digest = sparkles::jobs::digest_hex(&sparkles::jobs::canonical_json(&s.payload));
+    let config = sparkles::jobs::digest_hex(&sparkles::jobs::canonical_json(&json!([
+        s.definition,
+        digest
+    ])));
+    let p = pending.entry(ds.name.clone()).or_insert_with(|| Pending {
         head,
         changed: now,
         since: now,
         run: None,
         done: None,
+        config: config.clone(),
+        retry_at: None,
+        backoff: Duration::ZERO,
     });
+    // a changed definition or payload classifies the head again
+    if p.config != config {
+        p.config = config;
+        p.run = None;
+        p.done = None;
+        p.since = now;
+        p.retry_at = None;
+        p.backoff = Duration::ZERO;
+    }
     if p.head != head {
         p.head = head;
         p.changed = now;
@@ -472,7 +491,6 @@ fn auto_dataset(
                 }
                 p.done = Some(classified);
             }
-            // a failed run is not repeated until the head changes
             // a failed or cancelled run is not repeated until the head changes
             Some(RunState::Failed | RunState::Cancelled) => p.done = Some(at),
             // no longer listed: the stale period goes on
@@ -488,6 +506,9 @@ fn auto_dataset(
     let quiet = now.duration_since(p.changed) >= s.debounce();
     let forced = now.duration_since(p.since) >= s.max_delay();
     if !quiet && !forced {
+        return;
+    }
+    if p.retry_at.is_some_and(|at| now < at) {
         return;
     }
     // another submitter's run of the definition classifies the head as well
@@ -507,7 +528,6 @@ fn auto_dataset(
     if busy {
         return;
     }
-    let digest = sparkles::jobs::digest_hex(&sparkles::jobs::canonical_json(&s.payload));
     // The key names this process's epoch, so the first run after a restart classifies
     // again and restores the kept classification that the restart lost, and a key that
     // this process already used replays its run, whose state the next tick reads.
@@ -527,10 +547,19 @@ fn auto_dataset(
             tracing::info!(dataset = %ds.name, run = %submitted.run, head, replayed = submitted.replayed, "automatic classification submitted");
             p.run = Some((submitted.run, head));
             p.since = now;
+            p.retry_at = None;
+            p.backoff = Duration::ZERO;
         }
+        // A refused submission, as when the dataset's queue is full, leaves the head
+        // unclassified, so it is tried again after a delay that grows while it is refused.
         Err(error) => {
-            tracing::warn!(dataset = %ds.name, %error, "automatic classification submission failed");
-            p.done = Some(head);
+            p.backoff = if p.backoff.is_zero() {
+                s.debounce().clamp(MIN_RETRY, MAX_RETRY)
+            } else {
+                (p.backoff * 2).min(MAX_RETRY)
+            };
+            p.retry_at = Some(now + p.backoff);
+            tracing::warn!(dataset = %ds.name, %error, retry_seconds = p.backoff.as_secs_f64(), "automatic classification submission failed");
         }
     }
 }
@@ -585,13 +614,15 @@ pub(crate) fn spawn(st: &Arc<AppState>) {
             .unwrap_or_default();
             for (name, ds) in eligible {
                 let st2 = st.clone();
-                let stop = Arc::new(AtomicBool::new(false));
+                // the shutdown sets it as the drain starts, before this loop's next tick
+                let stop = st.builtin_stops.register();
                 let stop2 = stop.clone();
                 let task = tasks.spawn_blocking(move || run_once(&st2, &ds, &stop2));
                 active.insert(task.id(), (name, stop));
             }
         }
-        // a drain stops the runs, which record a transient failure for the next start
+        // the drain already stopped the runs, which record a transient failure for a
+        // later attempt, and a supervisor that ends otherwise stops them here
         for (_, stop) in active.values() {
             stop.store(true, Ordering::Release);
         }

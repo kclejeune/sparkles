@@ -77,9 +77,9 @@ pub struct Runtime {
     /// outcome reaches the runtime, so a test can order other operations there.
     #[cfg(test)]
     pub(crate) after_commit: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// How long a `classify` run waits after its classification, its lease still
-    /// watched, so a test can renew, cancel or stop a run that works for a while.
-    #[cfg(test)]
+    /// How long a `classify` run waits after it prepared its publication, its lease
+    /// still watched, so a test can renew, cancel or stop a run that works for a while.
+    #[cfg(all(feature = "ontology", any(test, feature = "failpoints")))]
     pub(crate) classify_pause: parking_lot::Mutex<Option<std::time::Duration>>,
 }
 
@@ -103,7 +103,7 @@ impl Default for Runtime {
             grants: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             after_commit: parking_lot::Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(feature = "ontology", any(test, feature = "failpoints")))]
             classify_pause: parking_lot::Mutex::new(None),
         }
     }
@@ -476,6 +476,14 @@ impl Jobs {
     /// The boot epoch of this process for the dataset, which changes at every open.
     pub fn epoch(&self) -> uuid::Uuid {
         self.runtime().epoch()
+    }
+
+    /// Make each `classify` run wait `pause` after it prepared its publication, its lease
+    /// still watched, so a test can stop or cancel a run that works for a while.
+    #[cfg(all(feature = "ontology", feature = "failpoints"))]
+    #[doc(hidden)]
+    pub fn set_classify_pause(&self, pause: Option<std::time::Duration>) {
+        *self.runtime().classify_pause.lock() = pause;
     }
 }
 

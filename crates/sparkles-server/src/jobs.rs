@@ -441,15 +441,13 @@ async fn publish(
     let id = run_id(&id)?;
     let token = lease(&headers)?;
     let r: PublishRequest = parse(&bytes, "publication")?;
-    let publication = Publication {
-        operation: r.operation,
-        expected_version: r.expected_version,
-        insert: parse_quads("insert", &r.insert)?,
-        delete: parse_quads("delete", &r.delete)?,
-        checkpoint: r.checkpoint,
-        message: r.message,
-        deliveries: r.deliveries,
-    };
+    let mut publication = Publication::new(r.operation);
+    publication.expected_version = r.expected_version;
+    publication.insert = parse_quads("insert", &r.insert)?;
+    publication.delete = parse_quads("delete", &r.delete)?;
+    publication.checkpoint = r.checkpoint;
+    publication.message = r.message;
+    publication.deliveries = r.deliveries;
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
     let read = delivery_read_access(&p, &name);

@@ -2080,9 +2080,12 @@ at most one graph, has concurrency 1 and is claimed only by the server's own wor
 `urn:x-sparkles:principal:builtin-worker`, through `Jobs::claim_builtin`. `Jobs::claim`
 skips built-in kinds, so an external worker cannot publish a result for them. A payload
 names the ontology read and the classifier's options and is checked at submission, and a
-payload that reads the definition's graph is refused. A submitter must read every graph,
-since the run reads the whole ontology with the server's authority, and over HTTP it must
-also have a durable identity, whose grants the worker checks again when it claims the run.
+payload that reads the definition's graph is refused, and a recurring job of the kind
+checks its payload in the same way. A submitter must read every graph, since the run reads
+the whole ontology with the server's authority. It must also write the definition's graph
+under a view that protects no triple, since the worker publishes with that authority. The
+submission needs a durable identity, whose grants the worker checks again when it claims
+the run, and `Jobs::claim_builtin` takes runs only for the built-in worker's principal.
 
 `Jobs::run_classify` classifies the head it reads when the run starts, with no deadline. A
 side thread renews the lease at a third of its length and reads the run's state every
@@ -2092,29 +2095,47 @@ restart interrupts expires, and either way the run spends an attempt and waits f
 retry policy's backoff. A renewal that waits behind a writer past the rest of the lease
 ends the attempt the same way. A classification that read the definition's graph, such
 as through an import, fails without writing, since its publication would replace that
-graph. The publication counts against the definition's `maxOutputQuads`, so a large
-taxonomy needs a raised bound. The publication replaces the definition's graph with the taxonomy, a header that
-carries `prov:wasGeneratedBy` the run, `prov:generatedAtTime`, `prov:wasDerivedFrom` the
+graph. The side thread goes on renewing the lease while the worker turns the taxonomy into
+quads, and a stop or a lost lease in that time ends the run before it publishes. The
+publication replaces the definition's graph under the writer. It deletes every stored quad
+of the graph that the new taxonomy does not hold, blank-node quads and quads written after
+the classification read its snapshot included, and inserts the rest. The quads it changes
+count against the definition's `maxOutputQuads`, so a first publication of a large taxonomy
+needs a raised bound, while a reclassification that changes little counts only its
+changes. The new content is the taxonomy and a header that carries `prov:wasGeneratedBy`
+the run, `prov:generatedAtTime`, `prov:wasDerivedFrom` the
 graphs read and the classified commit, all in the commit that completes the run. Its
 checkpoint records the classified commit, the mode, completeness, consistency and the
 counts. A run of the whole dataset becomes the dataset's kept classification of that commit
 when it fits the 1 GiB retention bound, as an interactive run does.
 
 The automatic classification is a setting of the main dataset in `ontology-classify.json`,
-format 1, that names a `classify` definition, a payload and the debounce and maximum delay
-of `/$/reason/{ds}/auto`. The server's tick submits a run under an idempotency key of the
+format 1, that names a `classify` definition, a payload, the debounce and the maximum
+delay, which `/$/ontology/{ds}/auto` reads and changes. The tick reads it at each pass and
+skips a file whose timing is out of range. The server's tick submits a run under an idempotency key of the
 head and the payload's digest once the head is quiet or the delay passes, and only while
 no run of the definition is queued, leased or waiting. A run classifies the head when it
 starts, so the commits that arrive while it waits are coalesced. A successful run marks its
 checkpoint's commit as classified, and also the commit of its own publication when no other
 commit came between, so the worker does not classify its taxonomy's commit. A failed run is
-not repeated until the head changes, and neither is a cancelled one. The idempotency key
+not repeated until the head changes, and neither is a cancelled one. A refused
+submission, as when the dataset's queue is full, leaves the head unclassified, and the
+tick tries it again after a delay that starts at the debounce, at least one second, and
+doubles up to ten minutes. A change of the setting's definition or payload classifies the
+head again. The server stops its runs when its drain starts, so each records a transient
+failure before the runtime ends, and the worker looks for runs with the claim's own rules
+of eligibility. The idempotency key
 also names the process's boot epoch, so the first automatic run after a restart
 classifies the head again and restores the kept classification. Each run stays in the
 ledger as a terminal record, and item 934 covers the retention of terminal records. A caller who does not
 read every graph reads the setting without its payload and without the latest checkpoint.
-The classification reads a snapshot and the
-publication takes the writer for one commit, so writers never wait for a run.
+The classification reads a snapshot, so writers do not wait while a run classifies. The
+publication takes the writer for one commit, and while it holds it the publication encodes
+the taxonomy and scans the definition's graph, so other writers wait for a time that grows
+with the size of the taxonomy. Item 1497 computes that change off the writer. The
+submitter's grants are checked when the worker claims the run and not again when it
+publishes, so a grant revoked while a run of several hours works does not stop its
+publication. Item 1498 checks them again under the writer.
 
 A run of several hours holds the dataset's classification flight, so an interactive
 classification of the same mode waits for it under its own deadline and times out, while
@@ -2125,10 +2146,15 @@ Library tests in `jobs/tests.rs` cover definition checks, payload and submitter 
 claim fence, publication and replacement of the taxonomy, the kept classification of a
 run without a graph, a run that imports the definition's graph, a taxonomy past the
 output bound, a run that outlives its lease length, a cancellation and a stop while the
-run works, and a run that a restart interrupted. Server tests cover submission over HTTP,
-the submitter checks of the route and of the worker's claim, the redacted setting, the
-built-in worker and the automatic classification's debounce, coalescing, maximum delay
-and settings routes.
+run works, a run that a restart interrupted, the replacement of blank-node quads and of a
+write made during the run, the count of a steady reclassification, a submitter whose
+write view protects triples, a submission without a durable identity, a built-in claim by
+another principal and a recurring job with a bad payload. Server tests cover submission
+over HTTP, the submitter checks of the route and of the worker's claim, a submitter who
+does not write the definition's graph, the redacted setting, the built-in worker, the
+automatic classification's debounce, coalescing, maximum delay and settings routes, a
+refused submission tried again, a changed setting, a malformed timing on disk, the
+waiting check and a shutdown that stops a running classification.
 
 ### The Horn rules
 

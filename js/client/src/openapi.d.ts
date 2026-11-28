@@ -6530,20 +6530,18 @@ export interface components {
             definition?: string;
             enabled: boolean;
             maxDelaySeconds?: number;
-            /** @description The payload of each run: `graph`, `imports`, `mode`, `elOnly`, `expansion` and `threads`. */
-            payload?: Record<string, never>;
+            payload?: components["schemas"]["ClassifyPayload"];
         };
         /** @description The dataset's automatic classification and the commit its latest run classified. */
         AutoClassifyStatus: {
             /** @description False on a read-only server, which runs no automatic classification. */
             active?: boolean;
-            /** @description The checkpoint of the latest successful run: `commit`, `elOnly`, `complete`, `consistency`, `classes`, `unsatisfiable`, `retained`, `reused` and `graph`. */
-            classified?: Record<string, never>;
+            classified?: components["schemas"]["ClassifyCheckpoint"];
             debounceSeconds?: number;
             definition?: string;
             enabled: boolean;
             maxDelaySeconds?: number;
-            payload?: Record<string, never>;
+            payload?: components["schemas"]["ClassifyPayload"];
             /** @description Whether the head moved past the classified commit. */
             stale?: boolean;
         };
@@ -7194,6 +7192,38 @@ export interface components {
             kind: "warning";
             message: string;
             ordinal: number;
+        };
+        /** @description The checkpoint of a `classify` run, which its record keeps. */
+        ClassifyCheckpoint: {
+            classes: number;
+            /** @description The commit that was classified. */
+            commit: number;
+            /** @description Whether no axiom was left out or used only in part. */
+            complete: boolean;
+            /** @enum {string} */
+            consistency: "consistent" | "inconsistent" | "unknown";
+            elOnly: boolean;
+            /** @description The graph that holds the taxonomy, when the definition names one. */
+            graph?: string;
+            /** @description Whether the dataset kept the classification as its kept classification. */
+            retained: boolean;
+            /** @description Whether the dataset's kept classification of the same state answered. */
+            reused: boolean;
+            unsatisfiable: number;
+        };
+        /** @description The payload of a `classify` run. Every member is optional, and the defaults are those of an interactive classification. */
+        ClassifyPayload: {
+            /** @description Whether the run classifies the OWL 2 EL part only. */
+            elOnly?: boolean;
+            /** @enum {string} */
+            expansion?: "cautious" | "eager";
+            /** @description The graph or graphs that hold the ontology, as `POST /$/ontology/{ds}/classify` names them: an IRI, `default` or `union`. */
+            graph?: string | string[];
+            /** @description Whether the run follows `owl:imports`. */
+            imports?: boolean;
+            /** @enum {string} */
+            mode?: "lenient" | "strict";
+            threads?: number;
         };
         CloneRequest: {
             /** @description A point-in-time selector. */

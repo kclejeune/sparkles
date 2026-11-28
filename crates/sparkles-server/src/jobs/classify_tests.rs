@@ -233,7 +233,10 @@ async fn a_classify_run_needs_a_submitter_who_reads_every_graph() {
              [[users]]\nname = \"full\"\npassword = \"{hash}\"\n\
              [[users.grants]]\ndataset = \"d\"\nlevel = \"write\"\n\
              [[users]]\nname = \"narrow\"\npassword = \"{hash}\"\n\
-             [[users.grants]]\ndataset = \"d\"\nlevel = \"write\"\ngraphs = [\"urn:open\"]\n"
+             [[users.grants]]\ndataset = \"d\"\nlevel = \"write\"\ngraphs = [\"urn:open\"]\n\
+             [[users]]\nname = \"split\"\npassword = \"{hash}\"\n\
+             [[users.grants]]\ndataset = \"d\"\nlevel = \"read\"\n\
+             [[users.grants]]\ndataset = \"d\"\nlevel = \"write\"\nendpoints = [\"update\"]\ngraphs = [\"urn:scratch\"]\n"
         ),
     )
     .unwrap();
@@ -285,8 +288,21 @@ async fn a_classify_run_needs_a_submitter_who_reads_every_graph() {
     let submission = |key: &str| json!({"definition": "classify", "idempotencyKey": key});
     let (s, j) = as_user("narrow", "POST", "/$/jobs/d", Some(submission("n"))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+    // a submitter who reads every graph but does not write the taxonomy's graph
+    let (s, j) = as_user("split", "POST", "/$/jobs/d", Some(submission("s"))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
     let (s, j) = as_user("full", "POST", "/$/jobs/d", Some(submission("f"))).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+    // the same submitter through the library, whose write grant the claim checks
+    let split = Caller::admin(oxrdf::NamedNode::new_unchecked(
+        "urn:x-sparkles:principal:user:split",
+    ));
+    let split_run = ds
+        .dataset
+        .jobs()
+        .submit(&Submission::new("classify", J::Null, "s"), &split)
+        .unwrap()
+        .run;
     // a submitter whose grants no longer resolve is refused when the worker claims the run
     let ghost = Caller::admin(oxrdf::NamedNode::new_unchecked(
         "urn:x-sparkles:principal:user:ghost",
@@ -299,6 +315,7 @@ async fn a_classify_run_needs_a_submitter_who_reads_every_graph() {
         .run;
     let (st2, ds2) = (st.clone(), ds.clone());
     tokio::task::spawn_blocking(move || {
+        run_once(&st2, &ds2, &AtomicBool::new(false));
         run_once(&st2, &ds2, &AtomicBool::new(false));
         run_once(&st2, &ds2, &AtomicBool::new(false));
     })
@@ -315,7 +332,20 @@ async fn a_classify_run_needs_a_submitter_who_reads_every_graph() {
             .contains("submitter"),
         "{ghost_view:?}"
     );
-    let full = all.iter().find(|r| r.id != ghost_run).unwrap();
+    let split_view = all.iter().find(|r| r.id == split_run).unwrap();
+    assert_eq!(split_view.state, RunState::Failed, "{split_view:?}");
+    assert!(
+        split_view
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("submitter"),
+        "{split_view:?}"
+    );
+    let full = all
+        .iter()
+        .find(|r| r.id != ghost_run && r.id != split_run)
+        .unwrap();
     assert_eq!(full.state, RunState::Succeeded, "{full:?}");
     // a reader of some graphs sees the setting without the payload or the counts
     let setting = AutoSetting {
@@ -336,4 +366,286 @@ async fn a_classify_run_needs_a_submitter_who_reads_every_graph() {
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["payload"]["graph"][0], "urn:private");
     assert!(j["classified"]["commit"].is_u64(), "{j}");
+}
+
+// Round 1 review regressions.
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+async fn put_settings(app: &axum::Router, extra: J) {
+    let mut body = json!({
+        "format": 1, "profile": 1, "enabled": true,
+        "definitions": {
+            "classify": {"kind": "classify", "graphs": [TAXONOMY]},
+            "collect": {"kind": "quads", "graphs": ["urn:g"]}
+        }
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    let (s, j) = call(app, "PUT", "/$/jobs/d/settings", Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+}
+
+fn classify_runs(ds: &Dataset) -> usize {
+    runs(ds)
+        .iter()
+        .filter(|r| r.definition == "classify")
+        .count()
+}
+
+#[tokio::test]
+async fn a_refused_automatic_submission_is_tried_again() {
+    let (_dir, st, app, ds) = served().await;
+    put_settings(&app, json!({"maxQueued": 1})).await;
+    let (s, j) = call(
+        &app,
+        "PUT",
+        "/$/ontology/d/auto",
+        Some(json!({"enabled": true, "debounceSeconds": 1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    ontology(&ds, "");
+    tokio::task::spawn_blocking(move || {
+        let jobs = ds.dataset.jobs();
+        let other = jobs
+            .submit(
+                &Submission::new("collect", J::Null, "other"),
+                &Caller::builtin(),
+            )
+            .unwrap()
+            .run;
+        let mut pending = HashMap::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        auto_tick(&st, &mut pending, at(0));
+        auto_tick(&st, &mut pending, at(2));
+        assert_eq!(classify_runs(&ds), 0, "the dataset's queue is full");
+        // a cancellation changes no commit, and the head is still unclassified
+        jobs.cancel(other, &Caller::builtin()).unwrap();
+        let head = ds.store.head_commit().seq;
+        for t in 3..30 {
+            auto_tick(&st, &mut pending, at(t));
+        }
+        assert_eq!(ds.store.head_commit().seq, head);
+        assert_eq!(classify_runs(&ds), 1, "the refused head is submitted again");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_changed_setting_classifies_the_head_again() {
+    let (_dir, st, app, ds) = served().await;
+    let (s, j) = call(
+        &app,
+        "PUT",
+        "/$/ontology/d/auto",
+        Some(json!({"enabled": true, "debounceSeconds": 1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    ontology(&ds, "");
+    let (st2, ds2) = (st.clone(), ds.clone());
+    let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let p2 = pending.clone();
+    let t0 = Instant::now();
+    tokio::task::spawn_blocking(move || {
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut pending = p2.lock();
+        auto_tick(&st2, &mut pending, at(0));
+        auto_tick(&st2, &mut pending, at(2));
+        run_once(&st2, &ds2, &AtomicBool::new(false));
+        auto_tick(&st2, &mut pending, at(3));
+        auto_tick(&st2, &mut pending, at(20));
+        assert_eq!(classify_runs(&ds2), 1, "the head is classified");
+    })
+    .await
+    .unwrap();
+    let (s, j) = call(
+        &app,
+        "PUT",
+        "/$/ontology/d/auto",
+        Some(json!({"enabled": true, "debounceSeconds": 1, "payload": {"elOnly": true}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    tokio::task::spawn_blocking(move || {
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut pending = pending.lock();
+        for t in 21..40 {
+            auto_tick(&st, &mut pending, at(t));
+        }
+        assert_eq!(classify_runs(&ds), 2, "the new setting classifies the head");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_malformed_timing_on_disk_is_refused_without_a_panic() {
+    let (_dir, st, _app, ds) = served().await;
+    ontology(&ds, "");
+    crate::assist::write_file(
+        &st,
+        &ds,
+        FILE,
+        &json!({"definition": "classify", "debounceSeconds": -1.0}),
+    )
+    .unwrap();
+    tokio::task::spawn_blocking(move || {
+        assert!(read_setting(&st, &ds).is_err());
+        let mut pending = HashMap::new();
+        let t0 = Instant::now();
+        auto_tick(&st, &mut pending, t0);
+        auto_tick(&st, &mut pending, t0 + Duration::from_secs(3600));
+        assert_eq!(classify_runs(&ds), 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_status_names_an_empty_payload_as_an_object() {
+    let (_dir, _st, app, _ds) = served().await;
+    let (s, j) = call(
+        &app,
+        "PUT",
+        "/$/ontology/d/auto",
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["payload"], json!({}), "{j}");
+    let (s, j) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["payload"], json!({}), "{j}");
+}
+
+#[tokio::test]
+async fn waiting_finds_an_older_due_retry_and_skips_fenced_runs() {
+    let (_dir, _st, app, ds) = served().await;
+    let ds2 = ds.clone();
+    tokio::task::spawn_blocking(move || {
+        let ds = ds2;
+        let jobs = ds.dataset.jobs();
+        let worker = Caller::builtin();
+        let fail = |claimed: &sparkles::jobs::Claimed, after: u64| {
+            let f = sparkles::jobs::Failure {
+                transient: true,
+                reason: "test".into(),
+                retry_after_ms: Some(after),
+            };
+            jobs.fail(claimed.run, &claimed.token, &f, None, &worker)
+                .unwrap();
+        };
+        jobs.submit(&Submission::new("classify", J::Null, "k0"), &worker)
+            .unwrap();
+        let first = jobs.claim_builtin(&[], &worker).unwrap().unwrap();
+        fail(&first, 60_000);
+        for i in 1..=17 {
+            jobs.submit(
+                &Submission::new("classify", J::Null, &format!("k{i}")),
+                &worker,
+            )
+            .unwrap();
+            let c = jobs.claim_builtin(&[], &worker).unwrap().unwrap();
+            assert_ne!(c.run, first.run);
+            fail(&c, 3_600_000);
+        }
+        let now = now_ms();
+        assert!(!waiting(&ds, now), "no retry is due yet");
+        assert!(
+            waiting(&ds, now + 120_000),
+            "the oldest retry is due behind newer ones"
+        );
+    })
+    .await
+    .unwrap();
+    // a queued run of an earlier revision of the definition is fenced, so it waits for
+    // no claim
+    let (_dir, _st, app2, ds) = served().await;
+    let _ = app;
+    ds.dataset
+        .jobs()
+        .submit(
+            &Submission::new("classify", J::Null, "old"),
+            &Caller::builtin(),
+        )
+        .unwrap();
+    assert!(waiting(&ds, now_ms()));
+    let (s, j) = call(
+        &app2,
+        "PUT",
+        "/$/jobs/d/settings",
+        Some(json!({
+            "format": 1, "profile": 1, "enabled": true,
+            "definitions": {
+                "classify": {"kind": "classify", "graphs": [TAXONOMY], "leaseMs": 120000},
+                "collect": {"kind": "quads", "graphs": ["urn:g"]}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert!(!waiting(&ds, now_ms()), "the fenced run waits for no claim");
+}
+
+#[tokio::test]
+async fn a_shutdown_stops_a_running_classification_before_the_drain() {
+    let (_dir, st, _app, ds) = served().await;
+    ontology(&ds, "");
+    let jobs = ds.dataset.jobs();
+    let run = jobs
+        .submit(
+            &Submission::new("classify", J::Null, "k"),
+            &Caller::builtin(),
+        )
+        .unwrap()
+        .run;
+    jobs.set_classify_pause(Some(Duration::from_secs(60)));
+    let stop = st.builtin_stops.register();
+    let (st2, ds2) = (st.clone(), ds.clone());
+    let started = Instant::now();
+    let runner = std::thread::spawn(move || run_once(&st2, &ds2, &stop));
+    // the run is leased and works before the shutdown starts
+    while jobs.get(run, &Caller::builtin()).unwrap().unwrap().state != RunState::Leased {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the run never started"
+        );
+        std::thread::yield_now();
+    }
+    crate::startup::begin_shutdown(&st, &crate::startup::StopFlag::unset());
+    runner.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the shutdown stopped the run"
+    );
+    let view = jobs.get(run, &Caller::builtin()).unwrap().unwrap();
+    assert_eq!(view.state, RunState::RetryWait, "{view:?}");
+    assert!(
+        view.reason.as_deref().unwrap_or("").contains("stopped"),
+        "{view:?}"
+    );
+    // work registered after the shutdown started is stopped at once, and claims nothing
+    let late = st.builtin_stops.register();
+    assert!(late.load(Ordering::Acquire));
+    let queued = jobs
+        .submit(
+            &Submission::new("classify", J::Null, "late"),
+            &Caller::builtin(),
+        )
+        .unwrap()
+        .run;
+    run_once(&st, &ds, &late);
+    let view = jobs.get(queued, &Caller::builtin()).unwrap().unwrap();
+    assert_eq!(view.state, RunState::Queued, "{view:?}");
+    assert_eq!(view.attempts, 0, "{view:?}");
 }

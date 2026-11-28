@@ -26,12 +26,11 @@
 //! classification is not retained.
 
 use super::{Caller, Claimed, Failure, Jobs, Publication, Published, State};
-use crate::embed::{GraphMatch, QuadPattern};
 use crate::error::{Error, Result};
 use crate::handles::ontology::classify::ClassifyRequest;
 use crate::handles::ontology::{INFERRED_GRAPH, OntologyRequest, wire};
 use crate::sparql::QueryOptions;
-use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
+use oxrdf::{GraphName, Literal, NamedNode, Quad, Term};
 use serde_json::Value as J;
 use sparkles_core::jobs::Definition;
 use sparkles_owl::classify::{Consistency, Expansion};
@@ -155,8 +154,8 @@ pub enum ClassifyRun {
     },
     /// The run recorded a failure: transient, it waits for another attempt.
     Failed { transient: bool, reason: String },
-    /// The worker was asked to stop, as at a shutdown, and recorded a transient failure
-    /// that the next attempt takes up at once.
+    /// The worker was asked to stop, as at a shutdown, and recorded a transient failure,
+    /// so another attempt takes the run up after the retry policy's backoff.
     Stopped,
     /// The run was cancelled, or its lease expired or was taken, so the worker recorded
     /// nothing.
@@ -181,8 +180,8 @@ impl Jobs {
     /// Run the claimed `classify` run `claimed` as the server's worker `caller`: classify
     /// the ontology its payload names at the head with `opts`, whose deadline is ignored,
     /// renewing the lease meanwhile, and publish the taxonomy. `stop` asks the run to end
-    /// early, as at a shutdown, and the run then records a transient failure so the next
-    /// attempt starts at once.
+    /// early, as at a shutdown, and the run then records a transient failure, so another
+    /// attempt takes it up after the retry policy's backoff.
     pub fn run_classify(
         &self,
         claimed: &Claimed,
@@ -217,15 +216,29 @@ impl Jobs {
             .store(stop.load(Ordering::Acquire), Ordering::Release);
         opts.cancel = Some(watch.cancel.clone());
         let c = payload.classify_request();
-        let classified = std::thread::scope(|scope| {
+        // The watcher renews the lease and watches the stops until the publication is
+        // prepared, since turning a large taxonomy into quads takes a while too.
+        let prepared = std::thread::scope(|scope| {
             scope.spawn(|| self.watch_lease(claimed, caller, &watch, renew_every));
-            let r = self.ds.ontology().classify(&payload.request, &c, &opts);
+            let r = self
+                .ds
+                .ontology()
+                .classify(&payload.request, &c, &opts)
+                .and_then(|classified| prepare(def, &payload, claimed, classified));
             // a stop during the test's pause stops the run as it would stop the classifier
-            #[cfg(test)]
+            #[cfg(any(test, feature = "failpoints"))]
             let r = if self.test_pause(&watch) {
                 Err(Error::Cancelled)
             } else {
                 r
+            };
+            // a stop or a lost lease while the publication was prepared ends the run
+            // before it publishes
+            let r = match r {
+                Ok(_) if watch.cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
+                    Err(Error::Cancelled)
+                }
+                r => r,
             };
             *watch.done.lock() = true;
             watch.wake.notify_all();
@@ -234,8 +247,9 @@ impl Jobs {
         if watch.lost.load(Ordering::Acquire) {
             return Ok(ClassifyRun::LeaseLost);
         }
-        let classified = match classified {
-            Ok(c) => c,
+        let (checkpoint, p) = match prepared {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(refused)) => return self.end(claimed, caller, false, refused),
             Err(_) if stop.load(Ordering::Acquire) => {
                 let f = Failure {
                     transient: true,
@@ -256,57 +270,6 @@ impl Jobs {
                 return self.end(claimed, caller, transient, e.to_string());
             }
         };
-        // An import can resolve to the definition's graph, which the publication replaces.
-        if let Some(g) = def.graphs.first()
-            && classified
-                .opened
-                .graphs
-                .contains(&GraphRef::Named(g.clone()))
-        {
-            return self.end(
-                claimed,
-                caller,
-                false,
-                format!(
-                    "the classification read the definition's graph <{g}>, which its publication would replace; name another graph"
-                ),
-            );
-        }
-        let t = &classified.classification.taxonomy;
-        let commit = classified.opened.snapshot.commit;
-        let checkpoint = Checkpoint {
-            commit,
-            el_only: payload.el_only,
-            complete: classified.complete(),
-            consistency: match classified.classification.consistency {
-                Consistency::Consistent => "consistent",
-                Consistency::Inconsistent => "inconsistent",
-                Consistency::Unknown => "unknown",
-            }
-            .into(),
-            classes: t.classes().count(),
-            unsatisfiable: t.unsatisfiable().count(),
-            retained: classified.retained(),
-            reused: classified.reused,
-            graph: def.graphs.first().cloned(),
-        };
-        let mut p = Publication::new(uuid::Uuid::new_v4());
-        p.checkpoint = Some(serde_json::to_string(&checkpoint).expect("a checkpoint serializes"));
-        p.message = Some(format!("jobs: classification of commit {commit}"));
-        if let Some(g) = def.graphs.first() {
-            let graph = NamedNode::new(g.as_str())
-                .map_err(|e| Error::invalid(format!("graph <{g}>: {e}")))?;
-            p.insert = taxonomy_quads(&classified, &graph, claimed.run, commit);
-            drop(classified);
-            p.delete = self.graph_quads(&graph)?;
-            // what stays needs neither removal nor insertion
-            let kept: std::collections::HashSet<Quad> = p.delete.iter().cloned().collect();
-            let inserted: std::collections::HashSet<Quad> = p.insert.iter().cloned().collect();
-            p.delete.retain(|q| !inserted.contains(q));
-            p.insert.retain(|q| !kept.contains(q));
-        } else {
-            drop(classified);
-        }
         match self.publish(claimed.run, &claimed.token, &p, caller) {
             Ok(receipt) => Ok(ClassifyRun::Published {
                 receipt,
@@ -321,7 +284,7 @@ impl Jobs {
     }
 
     /// Wait for the test's pause, or until the run's stop is set.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "failpoints"))]
     fn test_pause(&self, w: &Watch<'_>) -> bool {
         let Some(pause) = *self.runtime().classify_pause.lock() else {
             return false;
@@ -399,17 +362,57 @@ impl Jobs {
             }
         }
     }
+}
 
-    /// The quads of `graph` at the head.
-    fn graph_quads(&self, graph: &NamedNode) -> Result<Vec<Quad>> {
-        let pattern = QuadPattern {
-            graph: GraphMatch::Named(NamedOrBlankNode::NamedNode(graph.clone())),
-            ..QuadPattern::any()
-        };
-        self.ds
-            .quads_in(self.ds.store().snapshot(), &pattern)
-            .collect::<Result<Vec<_>>>()
+/// The checkpoint and the publication of the classification `classified` of a run of
+/// `def`, or the reason the run fails for good.
+fn prepare(
+    def: &Definition,
+    payload: &ClassifyPayload,
+    claimed: &Claimed,
+    classified: crate::handles::ontology::classify::Classified,
+) -> Result<std::result::Result<(Checkpoint, Publication), String>> {
+    // An import can resolve to the definition's graph, which the publication replaces.
+    if let Some(g) = def.graphs.first()
+        && classified
+            .opened
+            .graphs
+            .contains(&GraphRef::Named(g.clone()))
+    {
+        return Ok(Err(format!(
+            "the classification read the definition's graph <{g}>, which its publication would replace; name another graph"
+        )));
     }
+    let t = &classified.classification.taxonomy;
+    let commit = classified.opened.snapshot.commit;
+    let checkpoint = Checkpoint {
+        commit,
+        el_only: payload.el_only,
+        complete: classified.complete(),
+        consistency: match classified.classification.consistency {
+            Consistency::Consistent => "consistent",
+            Consistency::Inconsistent => "inconsistent",
+            Consistency::Unknown => "unknown",
+        }
+        .into(),
+        classes: t.classes().count(),
+        unsatisfiable: t.unsatisfiable().count(),
+        retained: classified.retained(),
+        reused: classified.reused,
+        graph: def.graphs.first().cloned(),
+    };
+    let mut p = Publication::new(uuid::Uuid::new_v4());
+    p.checkpoint = Some(serde_json::to_string(&checkpoint).expect("a checkpoint serializes"));
+    p.message = Some(format!("jobs: classification of commit {commit}"));
+    // the publication replaces the graph's content under the writer, so a quad written
+    // there meanwhile, or a blank-node quad, does not survive it
+    if let Some(g) = def.graphs.first() {
+        let graph =
+            NamedNode::new(g.as_str()).map_err(|e| Error::invalid(format!("graph <{g}>: {e}")))?;
+        p.insert = taxonomy_quads(&classified, &graph, claimed.run, commit);
+        p.replace = vec![g.clone()];
+    }
+    Ok(Ok((checkpoint, p)))
 }
 
 /// Whether `e` says the lease is no longer the caller's: lost, expired, fenced or

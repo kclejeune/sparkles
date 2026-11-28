@@ -284,6 +284,7 @@ impl Jobs {
                 "the recurring invocation exceeds the definition's payload or principal scope",
             ));
         }
+        Self::check_kind(def, &definition.payload)?;
         let key = key(name);
         let previous = base.get(&key).map(|v| read(&key, v)).transpose()?;
         if previous.is_none() && base.prefix(PREFIX).take(MAX_SCHEDULES).count() == MAX_SCHEDULES {
@@ -512,7 +513,10 @@ impl Jobs {
         };
         let authority = caller
             .zip(settings.definitions.get(&d.definition))
-            .filter(|(c, def)| Self::may_submit(def, &d.definition, c).is_ok());
+            .filter(|(c, def)| {
+                Self::may_submit(def, &d.definition, c).is_ok()
+                    && Self::check_kind(def, &d.payload).is_ok()
+            });
         let mut result = None;
         if let Some((caller, def)) = authority.filter(|_| allow) {
             let payload = String::from_utf8(canonical_json(&d.payload)).expect("JSON is UTF-8");

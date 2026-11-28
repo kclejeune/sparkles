@@ -1644,7 +1644,7 @@ fn ontology(p: &mut Paths) {
         )
         .see("automatic-classification")
         .json("200", "The setting.", "AutoClassifyStatus")
-        .errors(&[404]),
+        .errors(&[403, 404]),
     );
     let mut o = op(POST, "/$/ontology/{ds}/imports/catalog", "loadOntologyImportCatalog", "Ontology", "Load an XML catalog")
         .doc("Loads an OASIS XML catalog and the files it names in one commit on the branch, and writes its entries to the import map with source `catalog`. Each `uri` entry maps its `name` to a graph. A relative `uri` whose file is a part of the body replaces the graph named by `name`, and an absolute `uri` maps the name to that graph. Other entries, entries under an `xml:base` and missing files are listed in `skipped`. A document type or entity declaration is refused, and nothing outside the body is read. The catalog is at most 1 MiB with 1,000 entries.")

@@ -448,9 +448,45 @@ impl Drop for Swapping<'_> {
     }
 }
 
+/// The stop flags of the built-in worker's running work, which a shutdown sets as its
+/// drain starts, so that work records how it ended before the runtime stops.
+#[derive(Debug, Default)]
+pub struct BuiltinStops {
+    stopping: AtomicBool,
+    flags: Mutex<Vec<std::sync::Weak<AtomicBool>>>,
+}
+
+impl BuiltinStops {
+    /// A stop flag that [`stop_all`](Self::stop_all) sets, already set once a shutdown
+    /// started.
+    #[cfg_attr(not(feature = "ontology"), allow(dead_code))]
+    pub fn register(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut flags = self.flags.lock();
+        flags.retain(|f| f.strong_count() > 0);
+        flags.push(Arc::downgrade(&flag));
+        // under the lock that `stop_all` holds, so no flag escapes a stop
+        if self.stopping.load(Ordering::Acquire) {
+            flag.store(true, Ordering::Release);
+        }
+        flag
+    }
+
+    /// Set every registered flag and each one registered later.
+    pub fn stop_all(&self) {
+        let flags = self.flags.lock();
+        self.stopping.store(true, Ordering::Release);
+        for flag in flags.iter().filter_map(std::sync::Weak::upgrade) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub catalog: sparkles::Catalog,
+    /// the stops of the built-in worker's runs (spec F24, item 589)
+    pub builtin_stops: BuiltinStops,
     /// the disclosure guard of reports graphs (spec C22 §6), which only authenticated
     /// principals carry
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
@@ -862,6 +898,7 @@ impl AppState {
         AppState {
             data_dir: data_dir.to_path_buf(),
             graphrag_guard: Arc::new(crate::graphrag::guard::Guard::new()),
+            builtin_stops: Default::default(),
             projections: Default::default(),
             #[cfg(feature = "mcp")]
             graphrag: Default::default(),
@@ -950,6 +987,7 @@ impl AppState {
         AppState {
             data_dir: PathBuf::new(),
             graphrag_guard: Arc::new(crate::graphrag::guard::Guard::new()),
+            builtin_stops: Default::default(),
             projections: Default::default(),
             #[cfg(feature = "mcp")]
             graphrag: Default::default(),

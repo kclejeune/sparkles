@@ -142,12 +142,14 @@ impl StopFlag {
 }
 
 /// What the server does first when a shutdown starts, before it drains its requests:
-/// readiness reports `draining`, and startup opens no more datasets and runs no more
-/// steps. The datasets opening now finish, and the server waits for them once the
+/// readiness reports `draining`, startup opens no more datasets and runs no more steps,
+/// and the built-in worker's runs stop. The datasets opening now finish, and the server waits for them once the
 /// requests have drained ([`Startup::stop_and_join`]).
 pub fn begin_shutdown(st: &AppState, stop: &StopFlag) {
     st.set_phase(crate::obs::Phase::Draining);
     st.resources.stop.store(true, Ordering::Relaxed);
+    // the built-in worker's runs record a transient failure while requests drain
+    st.builtin_stops.stop_all();
     stop.0.store(true, Ordering::SeqCst);
 }
 

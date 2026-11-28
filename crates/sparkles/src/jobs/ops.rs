@@ -258,6 +258,12 @@ pub struct Publication {
     pub checkpoint: Option<String>,
     pub message: Option<String>,
     pub deliveries: Vec<super::DeliveryInput>,
+    /// Definition graphs whose content the publication replaces with its inserts: under
+    /// the writer, every stored quad of these graphs that the inserts do not hold is
+    /// deleted, blank-node quads and quads written after the result was computed
+    /// included. Only a built-in kind's worker sets it, and the definition's output
+    /// bound counts the quads that change.
+    pub(crate) replace: Vec<String>,
 }
 
 impl Publication {
@@ -270,6 +276,7 @@ impl Publication {
             checkpoint: None,
             message: None,
             deliveries: Vec::new(),
+            replace: Vec::new(),
         }
     }
 
@@ -294,6 +301,13 @@ impl Publication {
         if !self.deliveries.is_empty() {
             let value = serde_json::to_value(&self.deliveries).expect("deliveries serialize");
             frame(&mut bytes, &canonical_json(&value));
+        }
+        // and the digests of publications that replace no graph
+        if !self.replace.is_empty() {
+            let mut graphs = self.replace.clone();
+            graphs.sort();
+            frame(&mut bytes, b"replace");
+            frame(&mut bytes, graphs.join("\n").as_bytes());
         }
         digest_hex(&bytes)
     }
@@ -387,6 +401,14 @@ fn refused(e: &Error) -> bool {
 
 /// The time the retries of `run` end under the policy it was accepted with (spec C26
 /// §4.4).
+/// Whether a claim on the `builtin` side of the kinds may take `run` under `def`: the
+/// definition is enabled, of that side, and of the revision the run was accepted under.
+fn claimable(def: &Definition, run: &Run, builtin: bool) -> bool {
+    def.enabled
+        && sparkles_core::jobs::builtin_kind(&def.kind) == builtin
+        && def.revision() == run.revision
+}
+
 fn retry_horizon(run: &Run) -> i64 {
     run.submitted_ms
         .saturating_add(i64::try_from(run.retry_horizon_ms).unwrap_or(i64::MAX))
@@ -1010,13 +1032,15 @@ impl Jobs {
             Error::NotFound(format!("definition {:?} is not registered", s.definition))
         })?;
         Self::may_submit(def, &s.definition, caller)?;
-        if def.kind == sparkles_core::jobs::KIND_CLASSIFY {
-            #[cfg(feature = "ontology")]
-            super::ClassifyPayload::parse(&s.payload)?.check_graphs(def)?;
-            #[cfg(not(feature = "ontology"))]
-            return Err(Error::unsupported(
-                "a classify run needs a build with the `ontology` feature",
-            ));
+        Self::check_kind(def, &s.payload)?;
+        // The server's worker authorizes a built-in run again when it starts it, from the
+        // submitter's identity alone, so a credential that cannot be resolved again
+        // cannot submit one. The check reads the definition that admission uses.
+        if sparkles_core::jobs::builtin_kind(&def.kind) && !durable_submitter {
+            return Err(Error::NotPermitted(format!(
+                "a run of {:?} is authorized again when the server's worker starts it, so it needs a durable identity such as a user or a configured token",
+                s.definition
+            )));
         }
         let payload = canonical_json(&s.payload);
         if payload.len() as u64 > def.max_input_bytes {
@@ -1169,6 +1193,18 @@ impl Jobs {
                 name
             )));
         }
+        // The server's worker publishes a built-in run's result with the server's
+        // authority, so the submitter's own write view must protect no triple, as a
+        // publication under such a view is refused.
+        if sparkles_core::jobs::builtin_kind(&def.kind)
+            && caller.write.as_ref().is_some_and(|a| a.triples.is_some())
+        {
+            return Err(Error::NotPermitted(format!(
+                "{} writes under a view that protects triples, so it may not submit runs of {:?}",
+                caller.principal.as_str(),
+                name
+            )));
+        }
         // A submitter whose own grants do not reach a definition graph cannot have
         // work published there on its behalf (C26 §4.2).
         if let Some(access) = &caller.write {
@@ -1177,6 +1213,24 @@ impl Jobs {
                 if !access.writable(Some(&term)) {
                     return Err(crate::access::GraphAccess::refused(Some(&term)));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// The checks of a run's payload that its kind makes: a `classify` payload must parse
+    /// and read no definition graph, and needs a build with the `ontology` feature.
+    /// Submissions, recurring jobs and their occurrences all make them.
+    pub(super) fn check_kind(def: &Definition, payload: &serde_json::Value) -> Result<()> {
+        if def.kind == sparkles_core::jobs::KIND_CLASSIFY {
+            #[cfg(feature = "ontology")]
+            super::ClassifyPayload::parse(payload)?.check_graphs(def)?;
+            #[cfg(not(feature = "ontology"))]
+            {
+                let _ = payload;
+                return Err(Error::unsupported(
+                    "a classify run needs a build with the `ontology` feature",
+                ));
             }
         }
         Ok(())
@@ -1373,12 +1427,79 @@ impl Jobs {
         self.claim_as(definitions, caller, true)
     }
 
+    /// Whether [`claim_builtin`](Self::claim_builtin) could change a run at `now_ms`
+    /// without a commit of its own: a run of an enabled built-in definition of the run's
+    /// revision is queued or due for a retry within the definition's concurrency, or a
+    /// built-in run's retry passed its horizon or its lease expired, which the claim
+    /// settles. It reads the ledger as the claim does, without the writer.
+    pub fn builtin_waiting(&self, now_ms: i64) -> Result<bool> {
+        let (settings, _) = self.enabled_settings()?;
+        let builtin =
+            |def: &Definition| def.enabled && sparkles_core::jobs::builtin_kind(&def.kind);
+        if !settings.definitions.values().any(builtin) {
+            return Ok(false);
+        }
+        let rt = self.runtime();
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let mut takeable: Vec<String> = Vec::new();
+        let mut leased: std::collections::HashMap<String, u32> = Default::default();
+        for st in [State::Queued, State::RetryWait, State::Leased] {
+            let scan = l.runs_in(st)?;
+            // a claim answers an overloaded ledger, which the worker logs
+            if scan.truncated {
+                return Ok(true);
+            }
+            for id in scan.ids {
+                let Some(run) = l.run_header(id)? else {
+                    continue;
+                };
+                if !sparkles_core::jobs::builtin_kind(&run.kind) {
+                    continue;
+                }
+                match run.state {
+                    State::Queued => {}
+                    State::RetryWait => {
+                        if run.next_eligible_ms.is_some_and(|n| n > now_ms) {
+                            continue;
+                        }
+                        if now_ms > retry_horizon(&run) {
+                            return Ok(true);
+                        }
+                    }
+                    State::Leased => {
+                        if rt.lease_expired(run.id, run.version) {
+                            return Ok(true);
+                        }
+                        *leased.entry(run.definition.clone()).or_default() += 1;
+                        continue;
+                    }
+                    _ => continue,
+                }
+                if settings
+                    .definitions
+                    .get(&run.definition)
+                    .is_some_and(|def| claimable(def, &run, true))
+                {
+                    takeable.push(run.definition);
+                }
+            }
+        }
+        Ok(takeable.iter().any(|name| {
+            leased.get(name).copied().unwrap_or(0) < settings.definitions[name].concurrency
+        }))
+    }
+
     fn claim_as(
         &self,
         definitions: &[String],
         caller: &Caller,
         builtin: bool,
     ) -> Result<Option<Claimed>> {
+        // only the server's own worker runs a built-in kind
+        if builtin && caller.principal.as_str() != sparkles_core::jobs::BUILTIN_WORKER {
+            return Ok(None);
+        }
         let ds = self.main()?;
         self.ensure_epoch()?;
         let rt = self.runtime();
@@ -1390,9 +1511,9 @@ impl Jobs {
         let mut l = Ledger::new(&base);
         self.refuse_while_recovering(&mut l, "a claim")?;
         let now = now_ms();
-        let permitted = |def: &Definition, name: &str| {
-            def.enabled
-                && sparkles_core::jobs::builtin_kind(&def.kind) == builtin
+        let permitted = |def: &Definition, run: &Run| {
+            let name = run.definition.as_str();
+            claimable(def, run, builtin)
                 && (definitions.is_empty() || definitions.iter().any(|d| d == name))
                 && (def.workers.is_empty()
                     || def.workers.iter().any(|w| w == caller.principal.as_str()))
@@ -1472,7 +1593,7 @@ impl Jobs {
                 let Some(def) = def else {
                     continue;
                 };
-                if def.revision() != run.revision || !permitted(def, &run.definition) {
+                if !permitted(def, &run) {
                     continue;
                 }
                 candidates.push(run);
@@ -1782,26 +1903,49 @@ impl Jobs {
                 "the submission or publisher cannot authorize the delivery footprint".into(),
             ));
         }
-        let count = (p.insert.len() + p.delete.len()) as u64;
-        if count > def.max_output_quads {
-            return Err(Error::invalid(format!(
-                "the result holds {count} quads, more than the definition's {}",
-                def.max_output_quads
-            )));
+        let bound = def.max_output_quads;
+        let past_bound = |count: u64| {
+            Error::invalid(format!(
+                "the result holds {count} quads, more than the definition's {bound}"
+            ))
+        };
+        // A replacement's bound counts the quads it changes, under the writer below.
+        let count = (p.insert.len() as u64).saturating_add(p.delete.len() as u64);
+        if p.replace.is_empty() && count > bound {
+            return Err(past_bound(count));
+        }
+        if !p.replace.is_empty() && !sparkles_core::jobs::builtin_kind(&def.kind) {
+            return Err(Error::invalid(
+                "only the server's worker replaces a graph's content",
+            ));
         }
         if caller.write.as_ref().is_some_and(|a| a.triples.is_some()) {
             return Err(Error::NotPermitted(
                 "a publication under a view that protects triples is not supported; the worker needs graph-level grants".into(),
             ));
         }
+        let replaced = p
+            .replace
+            .iter()
+            .map(|g| {
+                NamedNode::new(g.as_str()).map_err(|e| Error::invalid(format!("graph <{g}>: {e}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
         {
             let registry = ds.store().managed_snapshot()?;
-            for q in p.insert.iter().chain(&p.delete) {
-                let GraphName::NamedNode(g) = &q.graph_name else {
-                    return Err(Error::invalid(
+            let graphs = p
+                .insert
+                .iter()
+                .chain(&p.delete)
+                .map(|q| match &q.graph_name {
+                    GraphName::NamedNode(g) => Ok(g),
+                    _ => Err(Error::invalid(
                         "a publication's quads lie in named graphs of the definition",
-                    ));
-                };
+                    )),
+                })
+                .chain(replaced.iter().map(Ok));
+            for g in graphs {
+                let g = g?;
                 if !def.graphs.iter().any(|d| d == g.as_str()) {
                     return Err(Error::NotPermitted(format!(
                         "graph <{}> is not among the definition's graphs",
@@ -1829,14 +1973,19 @@ impl Jobs {
             }
         }
         let mut labels = std::collections::HashMap::new();
-        for q in &p.delete {
-            let ids = t.encode_quad(q, &mut labels)?;
-            t.delete(ids)?;
-        }
-        for q in &p.insert {
-            let ids = t.encode_quad(q, &mut labels)?;
-            t.insert(ids)?;
-        }
+        let (inserted, deleted) = if replaced.is_empty() {
+            for q in &p.delete {
+                let ids = t.encode_quad(q, &mut labels)?;
+                t.delete(ids)?;
+            }
+            for q in &p.insert {
+                let ids = t.encode_quad(q, &mut labels)?;
+                t.insert(ids)?;
+            }
+            (p.insert.len() as u64, p.delete.len() as u64)
+        } else {
+            Self::replace_graphs(&mut t, p, &replaced, bound)?
+        };
         // A result that changes no quad makes no commit: its record names the head it
         // follows, and its receipt says no commit was made (spec C26 §4.3).
         let stamp = t.control_stamp()?;
@@ -1848,8 +1997,8 @@ impl Jobs {
             digest: digest.clone(),
             commit: stamp.commit.unwrap_or(stamp.head),
             committed: stamp.commit.is_some(),
-            inserted: p.insert.len() as u64,
-            deleted: p.delete.len() as u64,
+            inserted,
+            deleted,
             checkpoint: p.checkpoint.clone(),
             published_ms: stamp.time_ms,
         });
@@ -1883,10 +2032,82 @@ impl Jobs {
             commit: receipt.commit.seq,
             committed: receipt.committed,
             version: run.version + 1,
-            inserted: p.insert.len() as u64,
-            deleted: p.delete.len() as u64,
+            inserted,
+            deleted,
             replayed: false,
         })
+    }
+
+    /// Stage a publication that replaces the content of the graphs `replaced` under the
+    /// writer: delete its deletes and every stored quad of those graphs that its inserts
+    /// do not hold, then insert the inserts that the graphs lack. The change is worked out
+    /// before the transaction changes a quad, and a change of more than `bound` quads is
+    /// refused then. The counts of inserted and deleted quads are answered.
+    ///
+    /// The scan and the encoding of the inserts hold the writer for time that grows with
+    /// the size of the graph, which roadmap item 1497 moves off the writer.
+    fn replace_graphs(
+        t: &mut WriteTxn<'_>,
+        p: &Publication,
+        replaced: &[NamedNode],
+        bound: u64,
+    ) -> Result<(u64, u64)> {
+        let past = |count: u64| {
+            Error::invalid(format!(
+                "the result changes {count} quads, more than the definition's {bound}"
+            ))
+        };
+        let mut labels = std::collections::HashMap::new();
+        let mut kept: std::collections::HashSet<[crate::id::Id; 4]> =
+            std::collections::HashSet::with_capacity(p.insert.len());
+        for q in &p.insert {
+            kept.insert(t.encode_quad(q, &mut labels)?);
+        }
+        let mut deletes = Vec::with_capacity(p.delete.len());
+        for q in &p.delete {
+            deletes.push(t.encode_quad(q, &mut labels)?);
+        }
+        let mut stale = Vec::new();
+        let mut present = std::collections::HashSet::new();
+        for g in replaced {
+            let pattern = crate::embed::QuadPattern {
+                graph: crate::embed::GraphMatch::Named(oxrdf::NamedOrBlankNode::NamedNode(
+                    g.clone(),
+                )),
+                ..crate::embed::QuadPattern::any()
+            };
+            let mut it = crate::embed::quads_in(t.base().clone(), &pattern);
+            while let Some(q) = it.next_ids() {
+                let q = q?;
+                if kept.contains(&q) {
+                    present.insert(q);
+                    continue;
+                }
+                stale.push(q);
+                // a replacement that already deletes more than the bound is refused
+                // without reading the rest of the graph
+                let count = (stale.len() as u64).saturating_add(deletes.len() as u64);
+                if count > bound {
+                    return Err(past(count));
+                }
+            }
+        }
+        let missing: Vec<[crate::id::Id; 4]> =
+            kept.into_iter().filter(|q| !present.contains(q)).collect();
+        let count = (deletes.len() as u64)
+            .saturating_add(stale.len() as u64)
+            .saturating_add(missing.len() as u64);
+        if count > bound {
+            return Err(past(count));
+        }
+        let (mut inserted, mut deleted) = (0u64, 0u64);
+        for q in deletes.into_iter().chain(stale) {
+            deleted += u64::from(t.delete(q)?);
+        }
+        for q in missing {
+            inserted += u64::from(t.insert(q)?);
+        }
+        Ok((inserted, deleted))
     }
 
     /// The original receipt of a completed publication, for the worker that made it:
