@@ -13835,6 +13835,8 @@ impl Saturation {
                 let mut cs = Vec::with_capacity(if ok { n } else { 0 });
                 let diag = dl_root::marker_diag();
                 let mut refs = Vec::new();
+                // the counts that size the search, added up as each copy is made
+                let mut size = dl_root::MarkerSize::default();
                 for (e, c) in self
                     .ctx
                     .iter()
@@ -13848,6 +13850,7 @@ impl Saturation {
                     let st = c.st.lock();
                     match dl_root::marker_ctx(&ix, e, &st, &d.lits, &mut admit, &mut mpoll) {
                         Ok(Some(m)) => {
+                            size.add(&m);
                             cs.push(m);
                             if diag {
                                 refs.push(c);
@@ -13863,7 +13866,7 @@ impl Saturation {
                 if let Some(e) = stop.take() {
                     return Err(e);
                 }
-                ok = ok && admit(dl_root::marker_search_bytes(&cs) as isize);
+                ok = ok && admit(dl_root::marker_search_bytes(size) as isize);
                 drop(admit);
                 // the deficits' copies, outside the run's memory budget, as the diagnostic's
                 // sets are: the root's live clauses with ground bodies first, which each

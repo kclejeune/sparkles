@@ -3565,7 +3565,20 @@ fn successors_read(ix: &Index, st: &State, rd: &mut Reads) -> Option<Vec<Ex>> {
         return None;
     }
     v.sort_unstable();
-    v.dedup();
+    // the repeats removed one successor at a time
+    let mut w = 0;
+    for i in 0..v.len() {
+        if !rd.read(1) {
+            return None;
+        }
+        #[cfg(test)]
+        super::dl_rules::meter_probe::visit(1);
+        if w == 0 || v[w - 1] != v[i] {
+            v[w] = v[i];
+            w += 1;
+        }
+    }
+    v.truncate(w);
     Some(v)
 }
 
@@ -5666,16 +5679,35 @@ pub(super) struct MarkerDef {
 /// rounds them up to a power of two.
 const SLACK: usize = 3;
 
+/// The counts of the copies of the marker pass that [`marker_search_bytes`] sizes, which
+/// the pass adds up as it makes each copy, so that sizing the search scans no list
+/// (roadmap item 1260).
+#[derive(Clone, Copy, Default)]
+pub(super) struct MarkerSize {
+    n: usize,
+    succ: usize,
+    root: usize,
+}
+
+impl MarkerSize {
+    /// Counts the copy `c`.
+    pub(super) fn add(&mut self, c: &MarkerCtx) {
+        self.n = self.n.saturating_add(1);
+        self.succ = self.succ.saturating_add(c.succ.len());
+        self.root = self
+            .root
+            .saturating_add(c.units.len().saturating_add(c.edges.len()));
+    }
+}
+
 /// A bound on the bytes of the maps, sets and buffers that [`marker_trips`] builds over
-/// the copies `cs` with a `stop`, which the run admits before the search: the index by
-/// context, the predecessors with their lists, the root's reach, its successors and the
-/// singleton contexts, the root's units and registrations, one holder's successors and
-/// predecessors at a time, and the copies of successor lists that the searches take.
-pub(super) fn marker_search_bytes(cs: &[MarkerCtx]) -> usize {
+/// the copies that `size` counts with a `stop`, which the run admits before the search: the
+/// index by context, the predecessors with their lists, the root's reach, its successors
+/// and the singleton contexts, the root's units and registrations, one holder's successors
+/// and predecessors at a time, and the copies of successor lists that the searches take.
+pub(super) fn marker_search_bytes(size: MarkerSize) -> usize {
     use std::mem::size_of;
-    let n = cs.len();
-    let succ: usize = cs.iter().map(|c| c.succ.len()).sum();
-    let root: usize = cs.iter().map(|c| c.units.len() + c.edges.len()).sum();
+    let MarkerSize { n, succ, root } = size;
     // a hash entry of a context, of a context and its index, of a context and its list
     let set = size_of::<Ex>() + 1;
     let map = size_of::<(Ex, usize)>() + 1;
@@ -5720,8 +5752,18 @@ pub(super) fn marker_ctx(
     if is_root {
         kept += x.store.clauses.len() * std::mem::size_of::<Lit>();
         if let Some(r) = x.root.as_deref() {
+            // the registrations' lengths read one constant at a time
+            let mut regs = 0usize;
+            for v in r.edges.values() {
+                if !rd.read(1) {
+                    return Err(());
+                }
+                #[cfg(test)]
+                super::dl_rules::meter_probe::visit(1);
+                regs = regs.saturating_add(v.len());
+            }
             kept += r.edges.len() * std::mem::size_of::<(u32, Vec<Ex>)>()
-                + r.edges.values().map(|v| v.len()).sum::<usize>() * std::mem::size_of::<Ex>();
+                + regs * std::mem::size_of::<Ex>();
         }
     }
     let kept = SLACK * kept;
@@ -6312,7 +6354,20 @@ pub(super) fn marker_trips(
                 }
             }
             regs.sort_unstable_by_key(|&(_, d)| d);
-            regs.dedup_by_key(|p| p.1);
+            // the repeats of a destination removed one registration at a time, the first kept
+            let mut w = 0;
+            for i in 0..regs.len() {
+                if !rd.read(1) {
+                    return None;
+                }
+                #[cfg(test)]
+                super::dl_rules::meter_probe::visit(1);
+                if w == 0 || regs[w - 1].1 != regs[i].1 {
+                    regs[w] = regs[i];
+                    w += 1;
+                }
+            }
+            regs.truncate(w);
             for (_, d) in regs {
                 if !rd.read(1 + us.len()) {
                     return None;
@@ -13005,6 +13060,104 @@ pub(super) mod tests {
             made <= METER_CHECK,
             "{made} entries visited between two checks"
         );
+    }
+
+    /// The copy of the marker pass reads the root's registrations for 2,000 constants one
+    /// constant at a time as it sizes what it admits, so that no more than [`METER_CHECK`]
+    /// entries are visited between two checks of the bounds (roadmap item 1260).
+    #[test]
+    fn the_marker_copy_checks_while_it_sizes_the_registrations() {
+        use super::super::dl_rules::meter_probe;
+        let mut sig = Sig::new();
+        let us: Vec<Ex> = (0..2000).map(|i| sig.ind(&format!("u{i}"))).collect();
+        let (ix, root) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        let mut out = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        for (i, &u) in us.iter().enumerate() {
+            let RTerm::C(cu) = c(u, &ix) else { panic!() };
+            assert!(redge(&mut st, 500_000 + i as Ex, cu, &mut out));
+        }
+        let _ = meter_probe::take_gap();
+        let m = marker_ctx(&ix, root, &st, &run.lits, &mut |_| true, &mut |_| true)
+            .expect("a copy that goes on")
+            .expect("the root's copy");
+        let made = meter_probe::take_gap();
+        assert_eq!(m.edges.len(), 2000);
+        assert!(
+            made <= METER_CHECK,
+            "{made} entries visited between two checks"
+        );
+    }
+
+    /// The copy of the marker pass removes the repeats of 2,000 successors of a context one
+    /// successor at a time, so that no more than [`METER_CHECK`] entries are visited between
+    /// two checks of the bounds (roadmap item 1260).
+    #[test]
+    fn the_marker_copy_checks_while_it_removes_repeated_successors() {
+        use super::super::dl_rules::meter_probe;
+        let mut sig = Sig::new();
+        let r = sig.role("r");
+        let fs: Vec<Ex> = (0..2000).map(|i| sig.class(&format!("F{i}"))).collect();
+        let es: Vec<Ex> = fs.iter().map(|&f| sig.some(r, f)).collect();
+        let k = sig.class("K");
+        let (ix, _) = probe_ix(sig);
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        ds(&mut st);
+        for &e in &es {
+            st.subs.insert(e);
+        }
+        let run = DlRun::new(false, Default::default());
+        let _ = meter_probe::take_gap();
+        let m = marker_ctx(&ix, k, &st, &run.lits, &mut |_| true, &mut |_| true)
+            .expect("a copy that goes on")
+            .expect("a copy");
+        let made = meter_probe::take_gap();
+        assert!(!m.succ.is_empty());
+        assert!(
+            made <= METER_CHECK,
+            "{made} entries visited between two checks"
+        );
+    }
+
+    /// The counts that the marker pass adds up as it makes each copy size its search as a
+    /// scan of the copies does (roadmap item 1260).
+    #[test]
+    fn the_marker_search_is_sized_from_the_counts_of_its_copies() {
+        let ctx = |me: Ex, s: usize, u: usize, e: usize| MarkerCtx {
+            me,
+            held: vec![],
+            succ: (0..s as Ex).collect(),
+            edges: (0..e as u32).map(|i| (i, vec![])).collect(),
+            units: vec![Lit::xl(0); u],
+        };
+        let cs = vec![ctx(1, 3, 2, 5), ctx(2, 0, 0, 0), ctx(3, 7, 1, 0)];
+        let mut size = MarkerSize::default();
+        for c in &cs {
+            size.add(c);
+        }
+        let scanned = MarkerSize {
+            n: cs.len(),
+            succ: cs.iter().map(|c| c.succ.len()).sum(),
+            root: cs.iter().map(|c| c.units.len() + c.edges.len()).sum(),
+        };
+        assert_eq!(
+            (size.n, size.succ, size.root),
+            (scanned.n, scanned.succ, scanned.root)
+        );
+        assert_eq!((size.n, size.succ, size.root), (3, 10, 8));
+        assert_eq!(marker_search_bytes(size), marker_search_bytes(scanned));
+        assert!(marker_search_bytes(size) > marker_search_bytes(MarkerSize::default()));
     }
 
     /// A sink that counts the admissions asked of it after the root derived the empty

@@ -1169,7 +1169,10 @@ a time where they visit or copy it, and each copy checks the deadline and cancel
 it starts, after every 1,024 reads and at its end. A copy's successors read each edge,
 successor of the root and subsumer they scan, and charge their sort before it runs. That
 sort and the pair count's sort of a literal's registrations stay library calls that no
-check splits, and item 1323 lists them. The pair count reads the contexts,
+check splits, and item 1323 lists them. The removal of repeats after each sort reads one
+entry at a time, and so does the root copy's sizing of its registrations before it admits
+them. The pass sizes its search from counts that it adds up as it makes each copy, so it
+scans no list for that. The pair count reads the contexts,
 successors, registrations, units, constants and literals and the contexts and edges of its
 searches in the same way, so that no more than 1,024 entries are visited between two
 checks however long one list is, and checks at its end as well. Its searches read the successor and predecessor lists in place instead of

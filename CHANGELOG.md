@@ -20,7 +20,8 @@ already did for a stop after its saturation finished. The last step of a wide pr
 between its unions since item 1291, and a new test covers it. Rooted runs never run in
 steps, so the root's give-way after an offer in a stepped run, which matches the flush of
 another context, is not reached by any driver. Item 1510 follows the activations of runs
-without a root, which still check for a stop after every 4,096 conclusions. Answers of runs that finish are unchanged, and rooted runs stay off
+that have neither a root nor named-domain rules, which still check for a stop after every
+4,096 conclusions. Answers of runs that finish are unchanged, and rooted runs stay off
 by default.
 
 ### Verified source loads and vocabulary policies
