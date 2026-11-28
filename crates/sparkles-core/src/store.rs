@@ -129,7 +129,7 @@ pub(crate) use branching::BRANCH_FILE as BRANCH_FILE_NAME;
 pub(crate) use branching::write_initial_table;
 pub use branching::{
     BRANCHES_DIR, BRANCHES_FILE, BranchCommit, BranchSet, BranchStore, ListedBranches,
-    read_branch_table,
+    RequiredSuite, read_branch_table,
 };
 pub use changelog::{
     CHANGE_LOG_FILE, CHANGES_DIR, ChangeCommit, ChangeLog, ChangeLogSettings, ChangeLogStatus,
@@ -2715,6 +2715,10 @@ pub struct Store {
     guard_required: AtomicBool,
     /// why the required guard is not installed, for the error of a refused commit
     guard_missing_reason: parking_lot::RwLock<Option<String>>,
+    /// merge gate checked on merge candidates of branches with required suites (C31)
+    merge_gate: parking_lot::RwLock<Option<Arc<dyn crate::guard::MergeGate>>>,
+    /// the branch's `branches.json` requires gate suites: merges fail without a gate
+    gate_required: AtomicBool,
     /// write transactions waiting for the writer lock
     writers_waiting: AtomicUsize,
     /// the newest published commit, for waiters on new commits (change feeds)
@@ -3142,6 +3146,8 @@ impl Store {
             guard_observer: parking_lot::RwLock::new(None),
             guard_required: AtomicBool::new(false),
             guard_missing_reason: parking_lot::RwLock::new(None),
+            merge_gate: parking_lot::RwLock::new(None),
+            gate_required: AtomicBool::new(false),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(0),
             commits: tokio::sync::watch::Sender::new(root.seq),
@@ -3798,6 +3804,8 @@ impl Store {
             guard_observer: parking_lot::RwLock::new(None),
             guard_required: AtomicBool::new(guard_required_by(root)),
             guard_missing_reason: parking_lot::RwLock::new(None),
+            merge_gate: parking_lot::RwLock::new(None),
+            gate_required: AtomicBool::new(false),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(wal_len),
             commits: tokio::sync::watch::Sender::new(head.seq),
@@ -7002,6 +7010,28 @@ impl Store {
     pub fn set_guard_required(&self, required: bool) {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
         self.guard_required.store(required, Ordering::Relaxed);
+    }
+
+    /// Install (or remove) the merge gate checked on merge candidates of branches with
+    /// required gate suites (spec C31, roadmap item 1136). The write guard's
+    /// `bypass_validation` does not reach this gate.
+    pub fn set_merge_gate(&self, g: Option<Arc<dyn crate::guard::MergeGate>>) {
+        *self.merge_gate.write() = g;
+    }
+
+    /// The installed merge gate, if any.
+    pub fn merge_gate(&self) -> Option<Arc<dyn crate::guard::MergeGate>> {
+        self.merge_gate.read().clone()
+    }
+
+    /// Whether this branch's `branches.json` requires gate suites on its merges.
+    pub fn gate_required(&self) -> bool {
+        self.gate_required.load(Ordering::Relaxed)
+    }
+
+    /// Mark whether this branch requires gate suites (set when the branch table is read).
+    pub fn set_gate_required(&self, required: bool) {
+        self.gate_required.store(required, Ordering::Relaxed);
     }
 
     /// Run the write guard on a candidate commit (writer lock held): `Ok(None)` when no

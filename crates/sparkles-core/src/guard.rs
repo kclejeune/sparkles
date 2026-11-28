@@ -550,3 +550,48 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Merge gates (spec C31, roadmap item 1136)
+// ---------------------------------------------------------------------------
+
+/// The result of one suite evaluated on a merge candidate.
+#[derive(Clone, Debug)]
+pub struct SuiteVerdict {
+    pub suite_iri: String,
+    pub revision: String,
+    pub passed: bool,
+    pub report_json: serde_json::Value,
+}
+
+/// What a merge gate found about one merge candidate.
+#[derive(Clone, Debug)]
+pub struct GateVerdict {
+    pub passed: bool,
+    pub suites: Vec<SuiteVerdict>,
+}
+
+/// Resource bounds for each gate check.
+#[derive(Clone, Debug, Default)]
+pub struct GateOptions {
+    pub deadline: Option<Instant>,
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub timeout_per_check: Option<Duration>,
+}
+
+/// A check that runs required gate suites on a merge candidate and may refuse the
+/// merge. Installed on a store beside the write guard. The write guard's
+/// `bypass_validation` does not reach this gate.
+pub trait MergeGate: Send + Sync {
+    /// Run the required suites on the candidate. `base` is the state the merge starts
+    /// from, which holds the suite graphs and shapes. `candidate` is the uncommitted
+    /// merge result. `required` lists the suite IRIs and their pinned revisions from
+    /// `branches.json`.
+    fn check(
+        &self,
+        base: &Arc<Snapshot>,
+        candidate: &Arc<Snapshot>,
+        required: &[crate::store::RequiredSuite],
+        opts: &GateOptions,
+    ) -> Result<GateVerdict>;
+}

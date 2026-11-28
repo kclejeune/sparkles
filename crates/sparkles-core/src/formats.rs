@@ -814,7 +814,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("quota.json", 1),
     ds("changelog.json", 1),
     ds("history.json", 3),
-    ds("branches.json", 3),
+    ds("branches.json", 4),
     ds("branch.json", 2),
     ds("queries.json", 1),
     ds("mappings.json", 1),

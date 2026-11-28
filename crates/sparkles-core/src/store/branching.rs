@@ -82,6 +82,17 @@ pub(crate) struct GenHold {
     pub generation: String,
 }
 
+/// A gate suite required on a protected branch's merges: the suite's IRI and the
+/// SHA-256 revision of its canonical N-Triples at configuration time. A merge into the
+/// branch refuses unless the suite's graph matches the pinned revision, the suite
+/// passes on the merge candidate, or an authorized override is recorded.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RequiredSuite {
+    pub iri: String,
+    pub revision: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Entry {
@@ -103,6 +114,8 @@ pub(crate) struct Entry {
     /// set on a scratch branch (C17 §5.7)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch: Option<branch::Scratch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_suites: Vec<RequiredSuite>,
 }
 
 /// A deleted branch: kept so that the commits other branches merged from it still have
@@ -123,6 +136,8 @@ pub(crate) struct MainEntry {
     pub protected: bool,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_suites: Vec<RequiredSuite>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -156,16 +171,22 @@ impl TableFile {
     /// table without retired branches or kept scratch branches stays readable by older
     /// releases.
     pub(crate) fn stamped_format(&self) -> u32 {
-        let kept = self
-            .branches
-            .iter()
-            .any(|e| e.scratch.as_ref().is_some_and(|s| s.keep));
-        if kept {
-            3
-        } else if self.retired.is_empty() {
-            1
+        let has_suites = !self.main.required_suites.is_empty()
+            || self.branches.iter().any(|e| !e.required_suites.is_empty());
+        if has_suites {
+            4
         } else {
-            2
+            let kept = self
+                .branches
+                .iter()
+                .any(|e| e.scratch.as_ref().is_some_and(|s| s.keep));
+            if kept {
+                3
+            } else if self.retired.is_empty() {
+                1
+            } else {
+                2
+            }
         }
     }
 
@@ -2347,6 +2368,7 @@ impl Store {
                     seq: start.commit.seq,
                 }),
                 scratch: None,
+                required_suites: Vec::new(),
             };
             t.next_ordinal += 1;
             t.branches.push(e.clone());
@@ -2545,6 +2567,7 @@ impl Store {
             holds: Vec::new(),
             base_hold: Some(from),
             scratch: None,
+            required_suites: Vec::new(),
         });
         let mut bases = set.memory_bases.lock();
         bases.insert((owner_id, root.seq), (resolved.commit, snap));
