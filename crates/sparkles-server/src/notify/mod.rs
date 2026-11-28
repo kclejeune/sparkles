@@ -985,8 +985,9 @@ fn attempt_before(
         ) {
             Ok(response) => Ok(response),
             Err(PostAbort::Failed(failure)) => Err(failure),
-            Err(PostAbort::Cancelled | PostAbort::TimedOutBeforeSend) => {
-                return Attempt::NotSent;
+            Err(PostAbort::Cancelled) => return Attempt::NotSent,
+            Err(PostAbort::TimedOutBeforeSend) => {
+                return Attempt::Retry("webhook timed out before sending".into(), None);
             }
         }
     } else {

@@ -70,23 +70,16 @@ pub fn routes() -> Router<Arc<AppState>> {
 fn caller(st: &AppState, name: &str, p: &Principal) -> Caller {
     let _ = st;
     Caller {
-        principal: job_identity(p),
+        principal: crate::evidence::principal_iri(p),
         admin: p.can(name, Level::Admin),
         write: p.view(name, Endpoint::Update),
     }
 }
 
-fn job_identity(p: &Principal) -> oxrdf::NamedNode {
-    // In particular, a token-backed session has the token's identity, even
-    // when evidence attribution records the owner who minted the token.
-    if let Some(id) = &p.info.token_id
-        && !p.info.static_token
-    {
-        return oxrdf::NamedNode::new_unchecked(format!(
-            "urn:x-sparkles:principal:minted-token:{id}"
-        ));
-    }
-    crate::evidence::principal_iri(p)
+fn has_durable_identity(p: &Principal) -> bool {
+    p.info.static_token
+        || (p.info.token_id.is_none()
+            && matches!(p.kind, Kind::Local | Kind::Anonymous | Kind::User))
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(bytes: &[u8], what: &str) -> ApiResult<T> {
@@ -232,7 +225,14 @@ async fn submit(
         message: r.message,
         retry_of: None,
     };
-    let s = blocking(move || Ok(ds.dataset.jobs().submit(&submission, &c)?)).await?;
+    let s = blocking(move || {
+        Ok(ds.dataset.jobs().submit_with_delivery_authority(
+            &submission,
+            &c,
+            has_durable_identity(&p),
+        )?)
+    })
+    .await?;
     let location = format!("/$/jobs/{name}/{}", s.run);
     let status = if s.replayed {
         StatusCode::OK
@@ -467,8 +467,8 @@ fn publication_authority(
         ));
     }
     if with_deliveries
-        && (!matches!(p.kind, Kind::Local | Kind::Anonymous | Kind::User) && !p.info.static_token
-            || durable_principal(st, job_identity(p).as_str()).is_none()
+        && (!has_durable_identity(p)
+            || durable_principal(st, crate::evidence::principal_iri(p).as_str()).is_none()
             || submitter.is_some_and(|(id, graphs)| {
                 durable_principal(st, id.as_str())
                     .is_none_or(|principal| !delivery_write_access(&principal, name, graphs))
@@ -557,7 +557,15 @@ async fn retry(
     let r: RetryRequest = parse(&bytes, "retry")?;
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
-    let s = blocking(move || Ok(ds.dataset.jobs().retry(id, &r.idempotency_key, &c)?)).await?;
+    let s = blocking(move || {
+        Ok(ds.dataset.jobs().retry_with_delivery_authority(
+            id,
+            &r.idempotency_key,
+            &c,
+            has_durable_identity(&p),
+        )?)
+    })
+    .await?;
     let location = format!("/$/jobs/{name}/{}", s.run);
     Ok((
         StatusCode::ACCEPTED,

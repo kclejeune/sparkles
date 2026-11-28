@@ -191,7 +191,7 @@ pub(super) struct Run {
     /// The control sequence number of the submission's frame, which orders submissions
     /// and decides a restored run's membership in a recovery (spec C26 §7.3).
     pub submitted_seq: u64,
-    /// The submitter identity was recorded by a delivery-capable submission.
+    /// The run was submitted under the delivery profile by a durable credential.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivery_authority: bool,
     pub state: State,

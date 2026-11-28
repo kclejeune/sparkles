@@ -14409,7 +14409,10 @@ publication names its `operation`, a UUID the worker keeps across retries, and i
 receipt with `replayed: true`, even after the lease ended, and another result under the
 same operation is `409 publication-conflict`, so a retry after a lost response can never
 duplicate its effects. A publication whose quads make no net change creates no commit,
-and its receipt has `committed: false` and names the head it follows as its commit. A failure is `transient`, which enters `retry-wait` with
+and its receipt has `committed: false` and names the head it follows as its commit.
+Publication returns `503 authority-changed` if the caller's credential or the access
+policy changes before the server can commit or replay the result.
+A failure is `transient`, which enters `retry-wait` with
 exponential backoff and jitter and honors `retryAfterMs` within the definition's attempts
 and horizon, or permanent, which ends the run. A `retryAfterMs` that does not fit in the
 remaining horizon ends the run too.
@@ -14460,6 +14463,8 @@ footprint. Outbox publication requires a run submitted under profile 2 with a du
 submitter and a durable publishing worker. Configured local users, static tokens and
 the anonymous policy principal can be resolved outside a request. Minted tokens,
 token-backed sessions, OIDC and proxy credentials can publish quads without deliveries.
+Minted tokens and their sessions use the token owner's identity for run routes,
+including worker allowlists and submission replay.
 When authentication is off, the durable principal is `urn:x-sparkles:principal:local`.
 
 The signed event UUID is the receiver's deduplication key. Retries have a 24-hour
@@ -14467,7 +14472,8 @@ horizon and at most eight attempts per retry cycle with jitter and a bounded
 `Retry-After`. A permanent failure ends in `dead-letter`. Loss of authorization,
 a changed destination or an unreadable webhook secret pauses the entry. Shutdown
 or a policy reload that stops a send before transmission releases the claim
-without spending the retry budget. Earlier unresolved entries block the same
+without spending the retry budget. A timeout before transmission uses the regular
+retry policy. Earlier unresolved entries block the same
 destination and stream. Failure to admit new entries returns `429 jobs-overloaded`
 and leaves the lease and publication available to retry. A delivered or discarded
 event retains its header and digest while releasing its payload. Retained headers

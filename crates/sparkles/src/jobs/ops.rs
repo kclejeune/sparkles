@@ -452,6 +452,7 @@ pub(super) fn jobs_disabled(error: &Error) -> bool {
 pub(super) struct Staging<'a> {
     pub(super) s: &'a Submission,
     pub(super) caller: &'a Caller,
+    pub(super) durable_submitter: bool,
     pub(super) def: &'a Definition,
     pub(super) payload: &'a str,
     pub(super) inputs: &'a [CommitRef],
@@ -985,6 +986,17 @@ impl Jobs {
     /// run, a different request is `idempotency-conflict`, and admission past the
     /// dataset's bound on waiting runs is `jobs-overloaded` without storing a run.
     pub fn submit(&self, s: &Submission, caller: &Caller) -> Result<Submitted> {
+        self.submit_with_delivery_authority(s, caller, true)
+    }
+
+    /// Submit with a credential that may or may not authorize durable delivery.
+    /// The credential does not change the run's owner or idempotency key.
+    pub fn submit_with_delivery_authority(
+        &self,
+        s: &Submission,
+        caller: &Caller,
+        durable_submitter: bool,
+    ) -> Result<Submitted> {
         let ds = self.main()?;
         self.ensure_epoch()?;
         let key = s.idempotency_key.as_str();
@@ -1066,6 +1078,7 @@ impl Jobs {
             Staging {
                 s,
                 caller,
+                durable_submitter,
                 def,
                 payload: &payload,
                 inputs: &inputs,
@@ -1254,7 +1267,8 @@ impl Jobs {
                 submitted_ms: stamp.time_ms,
                 submitted_commit: stamp.head,
                 submitted_seq: stamp.seq,
-                delivery_authority: settings.profile == sparkles_core::jobs::DELIVERY_PROFILE,
+                delivery_authority: st.durable_submitter
+                    && settings.profile == sparkles_core::jobs::DELIVERY_PROFILE,
                 state,
                 version: 1,
                 attempts: 0,
@@ -2002,6 +2016,17 @@ impl Jobs {
     /// Create a new run from a failed or cancelled one, with its payload, checkpoint and
     /// inputs, under a new idempotency key. The old run stays as evidence.
     pub fn retry(&self, run_id: Uuid, idempotency_key: &str, caller: &Caller) -> Result<Submitted> {
+        self.retry_with_delivery_authority(run_id, idempotency_key, caller, true)
+    }
+
+    /// Retry with the acting credential's delivery authority for the new run.
+    pub fn retry_with_delivery_authority(
+        &self,
+        run_id: Uuid,
+        idempotency_key: &str,
+        caller: &Caller,
+        durable_submitter: bool,
+    ) -> Result<Submitted> {
         let Some(view) = self.get(run_id, caller)? else {
             return Err(not_found(run_id));
         };
@@ -2019,7 +2044,7 @@ impl Jobs {
                 Error::Corrupt(format!("the payload of run {run_id} is not JSON: {e}"))
             })?
         };
-        self.submit(
+        self.submit_with_delivery_authority(
             &Submission {
                 definition: view.definition,
                 payload,
@@ -2030,6 +2055,7 @@ impl Jobs {
                 retry_of: Some(run_id),
             },
             caller,
+            durable_submitter,
         )
     }
 

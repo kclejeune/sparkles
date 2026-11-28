@@ -1937,6 +1937,72 @@ fn outbox_publication_refusal_and_replay_are_atomic() {
 }
 
 #[test]
+fn outbox_refuses_deliveries_from_a_profile_one_run() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let submitted = submit(&ds, "profile-one");
+    let jobs = ds.jobs();
+    jobs.configure(&delivery_settings()).unwrap();
+    let worker = worker("alice");
+    let lease = claim(&ds, &worker);
+    assert_eq!(lease.run, submitted.run);
+
+    let mut p = publication(Uuid::new_v4(), 1);
+    p.deliveries.push(event("sink"));
+    assert!(matches!(
+        jobs.publish(lease.run, &lease.token, &p, &worker),
+        Err(Error::NotPermitted(_))
+    ));
+    assert!(!has(&ds, 1));
+    assert!(jobs.deliveries(None, 1, &admin()).unwrap().is_empty());
+    p.deliveries.clear();
+    assert!(jobs.publish(lease.run, &lease.token, &p, &worker).is_ok());
+}
+
+#[test]
+fn outbox_pauses_a_legacy_delivery_without_recorded_authority() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    jobs.configure(&delivery_settings()).unwrap();
+    submit(&ds, "legacy-header");
+    let worker = worker("alice");
+    let lease = claim(&ds, &worker);
+    let mut p = publication(Uuid::new_v4(), 1);
+    p.deliveries.push(event("sink"));
+    jobs.publish(lease.run, &lease.token, &p, &worker).unwrap();
+    let row = jobs.deliveries(None, 1, &admin()).unwrap().remove(0);
+
+    let store = ds.store();
+    let mut t = store.write();
+    t.set_control(
+        store
+            .control_writer(crate::store::ControlOwner::Jobs)
+            .unwrap(),
+    )
+    .unwrap();
+    let base = t.control_base().unwrap();
+    let (key, raw) = base
+        .prefix(sparkles_core::jobs::DELIVERY_RECORD_PREFIX)
+        .next()
+        .unwrap();
+    let mut record: serde_json::Value = ledger::decode(key, raw).unwrap();
+    assert_eq!(
+        record.as_object_mut().unwrap().remove("authority_recorded"),
+        Some(serde_json::Value::Bool(true))
+    );
+    t.control_put(key, ledger::encode(&record)).unwrap();
+    t.commit().unwrap();
+
+    assert!(jobs.claim_delivery(&admin()).unwrap().is_none());
+    let paused = jobs.deliveries(None, 1, &admin()).unwrap().remove(0);
+    assert_eq!(paused.state, DeliveryState::Paused);
+    assert_eq!(paused.attempts, 0);
+    assert!(jobs.resolve_delivery(row.id, false, &admin()).is_err());
+    let discarded = jobs.resolve_delivery(row.id, true, &admin()).unwrap();
+    assert_eq!(discarded.state, DeliveryState::Discarded);
+}
+
+#[test]
 fn outbox_retry_dead_letter_stream_order_and_fencing() {
     let ds = Dataset::memory();
     let jobs = ds.jobs();

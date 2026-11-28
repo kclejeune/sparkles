@@ -725,6 +725,7 @@ fn an_unframed_delta_vocabulary_is_refused_with_dump_and_reload() {
     drop(Store::open(&root, StoreOptions::default()).unwrap());
     let mut ds: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("dataset.json")).unwrap()).unwrap();
+    assert_eq!(sparkles_core::commit::DATASET_READER, 12);
     let newer_reader = sparkles_core::commit::DATASET_READER + 1;
     ds["minimumReader"] = serde_json::json!(newer_reader);
     std::fs::write(root.join("dataset.json"), ds.to_string()).unwrap();

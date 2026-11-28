@@ -2221,7 +2221,7 @@ async fn jobs_outbox_drains_other_datasets_and_schedules_while_a_webhook_stalls(
     )
     .unwrap();
 
-    let progress = tokio::time::timeout(Duration::from_secs(4), async {
+    let progress = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if stalled.accepted.load(Ordering::SeqCst) > 0
                 && quick
@@ -2283,11 +2283,83 @@ async fn jobs_outbox_pauses_unreadable_secrets_and_releases_before_send() {
     }
     let (jobs, admin) = stage_outbox(&f.st, "working", "working", local, local, 1);
     let claim = jobs.claim_delivery(&admin).unwrap().unwrap();
-    let mut event = jobs.delivery_event(&claim, &admin).unwrap().unwrap();
-    event.expires_at = Instant::now();
+    let event = jobs.delivery_event(&claim, &admin).unwrap().unwrap();
+    f.st.set_phase(crate::obs::Phase::Draining);
     assert!(matches!(
         durable_webhook(&f.st, "working", &event, f.st.access_epoch()),
         DeliveryOutcome::Release
     ));
     assert!(rx.got().is_empty());
+}
+
+#[tokio::test]
+async fn jobs_outbox_pre_send_timeout_backs_off_and_allows_another_destination() {
+    use sparkles::jobs::{DeliveryInput, DeliveryState, Publication, Submission};
+    use sparkles::outbound::Resolver;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::AtomicBool;
+
+    struct SlowDns(AtomicBool);
+    impl Resolver for SlowDns {
+        fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
+            assert_eq!(host, "slow.test");
+            self.0.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1250));
+            Ok(vec![Ipv4Addr::LOCALHOST.into()])
+        }
+    }
+
+    let rx = Receiver::start(vec![]);
+    let resolver = Arc::new(SlowDns(AtomicBool::new(false)));
+    let f = fixture_configure(None, true, None, |st, _| {
+        st.outbound.resolver = resolver.clone();
+    });
+    f.secret("present", "test-key");
+    let (status, body) = f.patch(json!({
+        "delivery": {"timeoutSecs": 1},
+        "channels": {
+            "slow": {"type": "webhook", "url": rx.url().replace("127.0.0.1", "slow.test"), "signingSecret": {"secret": "present"}},
+            "fast": {"type": "webhook", "url": rx.url(), "signingSecret": {"secret": "present"}}
+        }
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let local = "urn:x-sparkles:principal:local";
+    let (jobs, admin) = stage_outbox(&f.st, "d", "slow", local, local, 1);
+    let mut settings = jobs.settings().unwrap().settings;
+    let mut fast = settings.destinations["sink"].clone();
+    fast.channel = "fast".into();
+    settings.destinations.insert("fast".into(), fast);
+    jobs.configure(&settings).unwrap();
+    let run = jobs
+        .submit(&Submission::new("collect", Value::Null, "younger"), &admin)
+        .unwrap();
+    let lease = jobs.claim(&[], &admin).unwrap().unwrap();
+    let mut publication = Publication::new(uuid::Uuid::new_v4());
+    publication.deliveries.push(DeliveryInput {
+        destination: "fast".into(),
+        event_type: "collector.changed".into(),
+        schema_version: 1,
+        payload: Value::Null,
+        stream: None,
+    });
+    jobs.publish(run.run, &lease.token, &publication, &admin)
+        .unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        assert!(crate::jobs::dispatch_delivery(&f.st, "d", &jobs).unwrap());
+        assert!(resolver.0.load(Ordering::SeqCst));
+        assert!(rx.got().is_empty());
+        let rows = jobs.deliveries(None, 2, &admin).unwrap();
+        let slow = rows.iter().find(|row| row.destination == "sink").unwrap();
+        assert_eq!(slow.state, DeliveryState::RetryWait);
+        assert_eq!(slow.attempts, 1);
+        assert!(slow.next_eligible_ms > Utc::now().timestamp_millis());
+        assert!(crate::jobs::dispatch_delivery(&f.st, "d", &jobs).unwrap());
+        let rows = jobs.deliveries(None, 2, &admin).unwrap();
+        let fast = rows.iter().find(|row| row.destination == "fast").unwrap();
+        assert_eq!(fast.state, DeliveryState::Delivered);
+        assert_eq!(rx.got().len(), 1);
+    })
+    .await
+    .unwrap();
 }

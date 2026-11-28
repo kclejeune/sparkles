@@ -520,6 +520,7 @@ async fn scoped_token_and_token_session_cannot_upgrade_to_durable_authority() {
         .unwrap()
         .with_guard(state.graphrag_guard.clone(), state.access_epoch());
     let login = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -550,20 +551,22 @@ async fn scoped_token_and_token_session_cannot_upgrade_to_durable_authority() {
     let mut config = settings();
     config["profile"] = json!(2);
     config["definitions"]["collect"]["concurrency"] = json!(2);
+    let owner_iri = "urn:x-sparkles:principal:user:worker";
+    config["definitions"]["collect"]["submitters"] = json!([owner_iri]);
+    config["definitions"]["collect"]["workers"] = json!([owner_iri]);
     config["destinations"] = json!({
         "sink": {"channel": "hook", "recipient": "urn:x-sparkles:principal:user:worker", "definitions": ["collect"]}
     });
     jobs.configure(&serde_json::from_value::<Settings>(config).unwrap())
         .unwrap();
     let c = super::caller(&state, "d", &p);
-    assert_eq!(
-        c.principal.as_str(),
-        format!("urn:x-sparkles:principal:minted-token:{id}")
-    );
-    assert_eq!(super::job_identity(&session), c.principal);
+    assert_eq!(c.principal.as_str(), owner_iri);
+    assert_eq!(super::caller(&state, "d", &session).principal, c.principal);
+    assert!(!super::has_durable_identity(&p));
+    assert!(!super::has_durable_identity(&session));
 
     let run = jobs
-        .submit(&Submission::new("collect", J::Null, "token-run"), &c)
+        .submit(&Submission::new("collect", J::Null, "owner-run"), &c)
         .unwrap();
     let lease = jobs.claim(&[], &c).unwrap().unwrap();
     let mut publication = Publication::new(uuid::Uuid::new_v4());
@@ -588,13 +591,43 @@ async fn scoped_token_and_token_session_cannot_upgrade_to_durable_authority() {
         ));
     }
 
-    let second = jobs
-        .submit(&Submission::new("collect", J::Null, "second-token-run"), &c)
+    let request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/$/jobs/d")
+            .header(header::CONTENT_TYPE, "application/json")
+    };
+    let submission =
+        || Body::from(json!({"definition": "collect", "idempotencyKey": "token-run"}).to_string());
+    let submitted = app
+        .clone()
+        .oneshot(
+            request()
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(submission())
+                .unwrap(),
+        )
+        .await
         .unwrap();
+    assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+    let location = submitted.headers()[header::LOCATION].clone();
+    let replay = app
+        .oneshot(
+            request()
+                .header(header::AUTHORIZATION, format!("Basic {basic}"))
+                .body(submission())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()[header::LOCATION], location);
+
     let owner = auth.user_principal("worker").unwrap();
     let owner_caller = super::caller(&state, "d", &owner);
     let owner_lease = jobs.claim(&[], &owner_caller).unwrap().unwrap();
-    assert_eq!(second.run, owner_lease.run);
+    assert_eq!(location, format!("/$/jobs/d/{}", owner_lease.run).as_str());
+    assert!(jobs.get(owner_lease.run, &owner_caller).unwrap().is_some());
     assert_eq!(auth.tokens.remove(&[id.to_owned()]).unwrap(), 1);
     assert!(
         auth.user_principal("worker")
@@ -603,7 +636,7 @@ async fn scoped_token_and_token_session_cannot_upgrade_to_durable_authority() {
     );
     assert!(matches!(
         jobs.publish_with_delivery_fence(
-            second.run,
+            owner_lease.run,
             &owner_lease.token,
             &publication,
             &owner_caller,
@@ -633,4 +666,22 @@ async fn scoped_token_and_token_session_cannot_upgrade_to_durable_authority() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn external_principals_cannot_authorize_durable_publication() {
+    use crate::auth::{Kind, Principal};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    let mut principal = Principal::local();
+    for kind in [Kind::Oidc, Kind::Proxy] {
+        principal.kind = kind;
+        assert!(matches!(
+            super::publication_authority(&state, "d", &principal, true, None),
+            Err(sparkles::Error::NotPermitted(_))
+        ));
+        assert!(super::publication_authority(&state, "d", &principal, false, None).is_ok());
+    }
 }

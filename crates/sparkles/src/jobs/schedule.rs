@@ -545,6 +545,7 @@ impl Jobs {
                     Staging {
                         s: &s,
                         caller,
+                        durable_submitter: true,
                         def,
                         payload: &payload,
                         inputs: &[],
