@@ -3726,6 +3726,14 @@ impl<'a> Run<'a> {
         if self.stopped() || root_st.bottom {
             return;
         }
+        if dl.split_mode() == super::dl_rules::SplitMode::TopOnProbe {
+            let won = self.publish_split_stop();
+            drop(root_st);
+            if won {
+                self.wake_split_stop();
+            }
+            return;
+        }
         let Some(x) = root_st.extra.as_ref().and_then(|e| e.dl.as_deref()) else {
             return;
         };

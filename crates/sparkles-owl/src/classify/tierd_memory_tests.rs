@@ -10090,6 +10090,7 @@ fn split_round4_declined_forked_plan_leaves_empty_interner() {
         probe: 0,
         epoch: 1,
         forked: true,
+        top_case: false,
         orig_individuals: Arc::default(),
         neq: Vec::new(),
     });

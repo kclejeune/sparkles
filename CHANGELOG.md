@@ -103,6 +103,15 @@ family finishes within the default rooted bound and matches HermiT's taxonomy wi
 the marker repair enabled. Items 1515 and 1516 track disjunctive discharge and root
 returns that still need a completeness argument.
 
+### Universal-property cases in rooted classification
+
+Small rooted runs can replace the universal-property hub with cases over class
+nonemptiness under `SPARKLES_ROOTED_TOP_CASES=1`. The probe, cases, constant merges
+and named equality splits share the original work bound. Completed consistent leaves
+contribute closed classification and instance answers over the input signature.
+All 36 generated ontologies in the work-bound cohort match HermiT within
+524,288 conclusions on one thread and four eager threads.
+
 ### Combined SHACL and ShEx write-time validation
 
 A dataset can enforce both languages with independent modes, data graphs and baseline

@@ -66,6 +66,23 @@ additional configurations finished and agreed with HermiT. Every previously
 exact configuration remained exact. The two recorded differences for
 s2-g2-150 were present in both versions.
 
+## Universal-property cases in rooted classification
+
+The release classifier on Boat `bx_7ghn4kdv` checked the 36 generated item 805
+inputs in the original rooted work-bound cohort. The cap was 524,288 conclusions
+per input. HermiT 1.4.5.519 supplied consistency, unsatisfiable classes and the closed
+named subsumptions. Both arms enabled shared facts, constant merging, named equality
+splitting and known-atom equality pruning. The baseline was `dcdf4726`.
+
+| Rooted configuration | Exact complete on one thread | Exact complete on four eager threads |
+|---|---:|---:|
+| Existing hub rewriting | 13 of 36 | 13 of 36 |
+| Universal-property cases | 36 of 36 | 36 of 36 |
+
+The case work includes the original probe, the terminal leaves and all merge and
+equality-split restarts. The [classification spec](../../specs/F24-owl-classification/SPEC.md#item-1405-cases-over-the-universal-property)
+describes the ontology transformations and the shared cap.
+
 ## Rooted equality pruning on ORE 2015 DL development files
 
 This Boat census is a working measurement of derived work and taxonomy
