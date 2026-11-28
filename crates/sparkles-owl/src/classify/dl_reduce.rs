@@ -11,20 +11,18 @@
 //! irreflexivity or disjointness of it has no replacement, which leaves the ontology to the
 //! run without the reductions.
 //!
-//! A key `HasKey(C (r_1 … r_m) ())` holds only of named individuals, and its values are
-//! named too. For each named individual `b` other than the first and each key property
-//! `r_j`, the axiom `{b} ⊓ C ⊑ ∀r_j.V_jb` marks the values of `b` when `b` is a `C`. For
-//! each pair of distinct named individuals `a` and `b`, each `r_j` and each named individual
-//! `c`, the axiom `{a} ⊓ ∃r_j.({c} ⊓ V_jb) ⊑ M_jab` marks that `a` has a named value of `b`,
-//! and `{a} ⊓ C ⊓ M_1ab ⊓ … ⊓ M_mab ⊑ {b}` makes them equal. A model of the ontology
-//! extends to the fresh classes, with `V_jb` the `r_j`-values of `b` when `b` is a `C` and
-//! empty otherwise and `M_jab` the set `{a}` when `a` has a named `r_j`-value in `V_jb`, and
-//! a model of the rewritten axioms satisfies the key. The marks stay on the values, so no
-//! axiom links every element to the individuals, which the reduction through a fresh
-//! property `W_b` with `⊤ ⊑ ∃W_b.{b}` did and which took most generated ontologies with
-//! keys past the rooted run's bound. The reduction has about `m·n·n(n-1)/2` axioms for `n`
-//! named individuals, and an ontology whose keys pass the bound is left to the run without
-//! the reductions.
+//! An object key holds of named subjects with shared named values. For each key, a fresh
+//! class `N` marks every original named individual. For each named subject `b` and key
+//! property `r_j`, `{b} ⊓ C ⊑ ∀r_j.V_jb` marks the values of `b` when it belongs to `C`.
+//! The axiom `N ⊓ C ⊓ ⋂_j ∃r_j.(N ⊓ V_jb) ⊑ {b}` then identifies each named instance of
+//! `C` that shares a named value with `b` for every property. Each property can have a
+//! different witness. A model of the original ontology extends to these axioms by taking
+//! `N` to be exactly the denotations of the original named individuals and each `V_jb` to
+//! be the values forced by the corresponding universal restriction. The generated axioms
+//! also entail the original key. A nontrivial key with `m` properties and `n` names uses
+//! `n(m + 2)` class inclusions, subject to the reduction's admission limits. Set
+//! `SPARKLES_ROOTED_FACTORED_KEYS=1` to select it. The default pair encoding anchors
+//! each match to two named subjects and tests each possible named value separately.
 //!
 //! Every fresh name has the IRI prefix [`PREFIX`], and an ontology that names anything with
 //! it is left to the run without the reductions. The run hides the classes among them from
@@ -358,6 +356,14 @@ fn exact_v_class(k: usize, j: usize, b: usize, len: usize) -> Class {
     use std::fmt::Write;
     let mut s = String::with_capacity(len);
     let _ = write!(&mut s, "{PREFIX}v{k}-{j}-{b}");
+    debug_assert_eq!(s.capacity(), len);
+    Class::new(s)
+}
+
+fn exact_n_class(k: usize, len: usize) -> Class {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(len);
+    let _ = write!(&mut s, "{PREFIX}n{k}");
     debug_assert_eq!(s.capacity(), len);
     Class::new(s)
 }
@@ -2330,6 +2336,22 @@ pub fn plan_budgeted<'a, E>(
     poll: &mut impl FnMut() -> Result<(), E>,
     admit: &mut impl FnMut(usize) -> bool,
 ) -> Result<Plan, E> {
+    static FACTORED_KEYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let factored_keys = *FACTORED_KEYS.get_or_init(|| {
+        std::env::var_os("SPARKLES_ROOTED_FACTORED_KEYS").is_some_and(|v| v == "1")
+    });
+    plan_with_keys(axioms, memory, canon, live_base, poll, admit, factored_keys)
+}
+
+fn plan_with_keys<'a, E>(
+    axioms: &[&'a AxiomKind],
+    memory: Option<usize>,
+    canon: Option<&'a super::index::CanonMap>,
+    live_base: usize,
+    poll: &mut impl FnMut() -> Result<(), E>,
+    admit: &mut impl FnMut(usize) -> bool,
+    factored_keys: bool,
+) -> Result<Plan, E> {
     let mut poller = Poller { steps: 0, poll };
     // an inclusion in the top property alone needs no rewriting, since the run takes it
     // as an axiom that adds nothing (roadmap item 1282)
@@ -2427,7 +2449,6 @@ pub fn plan_budgeted<'a, E>(
     budget.release(inds_tree_bytes);
 
     let n = inds.len();
-    let pairs = n * n.saturating_sub(1) / 2;
     let limit = memory.map_or(KEY_AXIOMS, |m| (m / AXIOM_BYTES).min(KEY_AXIOMS));
     if !budget.try_add(axioms.len()) {
         return Ok(Plan::Declined);
@@ -2449,11 +2470,24 @@ pub fn plan_budgeted<'a, E>(
         if let AxiomKind::HasKey(c, ops, _) = k
             && !ops.is_empty()
         {
-            let m = ops.len();
-            total = total.saturating_add(m.saturating_mul(n).saturating_mul(pairs + 1) + pairs);
-            if total > limit {
+            let count = if factored_keys {
+                if n < 2 {
+                    Some(0)
+                } else {
+                    ops.len()
+                        .checked_add(2)
+                        .and_then(|per_name| per_name.checked_mul(n))
+                }
+            } else {
+                pair_key_axiom_estimate(n, ops.len())
+            };
+            let Some(next) = count
+                .and_then(|count| total.checked_add(count))
+                .filter(|&sum| sum <= limit)
+            else {
                 return Ok(Plan::Declined);
-            }
+            };
+            total = next;
             let Ok(c_rewritten_heap) = estimate_ce_polled(c, &mut poller)? else {
                 return Ok(Plan::NotNeeded);
             };
@@ -2538,7 +2572,12 @@ pub fn plan_budgeted<'a, E>(
                 }
             };
             let key_c = owned_name.as_ref().unwrap_or(c);
-            let ok = key_budgeted(
+            let emit_key = if factored_keys {
+                factored_key_budgeted
+            } else {
+                pair_key_budgeted
+            };
+            let ok = emit_key(
                 keys,
                 key_c,
                 ops,
@@ -2682,12 +2721,38 @@ pub fn plan_budgeted<'a, E>(
     }
 }
 
+/// The pair encoding's preflight estimate includes one mark per role for the first
+/// name, which the generator skips. Keep its existing admission bound.
+fn pair_key_axiom_estimate(names: usize, roles: usize) -> Option<usize> {
+    let pairs = names.checked_mul(names.saturating_sub(1))? / 2;
+    roles
+        .checked_mul(names)?
+        .checked_mul(pairs + 1)?
+        .checked_add(pairs)
+}
+
+fn key_nominal(individual: &NamedIndividual) -> ClassExpression {
+    ClassExpression::ObjectOneOf(btree_set_1(Individual::Named(
+        super::index::exact_individual(individual),
+    )))
+}
+
+fn key_property(property: &ObjectPropertyExpression) -> ObjectPropertyExpression {
+    if !is_top(property) {
+        return property.clone();
+    }
+    match property {
+        ObjectPropertyExpression::Property(_) => ObjectPropertyExpression::Property(u()),
+        ObjectPropertyExpression::InverseOf(_) => ObjectPropertyExpression::InverseOf(u()),
+    }
+}
+
 /// Emits the class axioms that stand for the key `HasKey(c (ops) ())`, number `k`, over the
 /// named individuals `inds`, admitting every axiom and temporary buffer against `budget`
 /// and polling `poller` cooperatively on every emitted axiom and every key role inside the
 /// final key-body construction. Returns `Ok(false)` when `budget` declines.
 #[allow(clippy::too_many_arguments)]
-fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+fn factored_key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     k: usize,
     c: &ClassExpression,
     ops: &BTreeSet<ObjectPropertyExpression>,
@@ -2701,21 +2766,108 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     if inds.len() < 2 {
         return Ok(true);
     }
-    let one = |i: &NamedIndividual| {
-        C::ObjectOneOf(btree_set_1(Individual::Named(
-            super::index::exact_individual(i),
-        )))
-    };
-    let make_ope = |p: &ObjectPropertyExpression| {
-        if is_top(p) {
-            match p {
-                ObjectPropertyExpression::Property(_) => ObjectPropertyExpression::Property(u()),
-                ObjectPropertyExpression::InverseOf(_) => ObjectPropertyExpression::InverseOf(u()),
-            }
-        } else {
-            p.clone()
+    let one_node = btree_set_bytes::<Individual>(1);
+    let inter2_node = btree_set_bytes::<ClassExpression>(2);
+    let box_ce = std::mem::size_of::<ClassExpression>();
+    let c_heap = ce_retained_bytes(c);
+    let n_len = PREFIX.len() + 1 + dec_len(k);
+    let named = || C::Class(exact_n_class(k, n_len));
+    let v_prefix = n_len + 1;
+    let v_len = |j: usize, b: usize| v_prefix + dec_len(j) + 1 + dec_len(b);
+    let v = |j: usize, b: usize| C::Class(exact_v_class(k, j, b, v_len(j, b)));
+
+    for &i in inds {
+        poller.tick()?;
+        let heap = one_node
+            .saturating_add(i.as_str().len())
+            .saturating_add(n_len);
+        if !push_axiom_polled(out, budget, origin_i, heap, 0, || {
+            Ok(AxiomKind::SubClassOf(key_nominal(i), named()))
+        })? {
+            return Ok(false);
         }
-    };
+    }
+
+    let body_node = btree_set_bytes::<ClassExpression>(2usize.saturating_add(ops.len()));
+    for (b, &ib) in inds.iter().enumerate() {
+        let ib_len = ib.as_str().len();
+        let mut body_heap = body_node
+            .saturating_add(n_len)
+            .saturating_add(c_heap)
+            .saturating_add(one_node)
+            .saturating_add(ib_len);
+        for (j, r) in ops.iter().enumerate() {
+            poller.tick()?;
+            let restriction_heap = ope_rewritten_bytes(r)
+                .saturating_add(box_ce)
+                .saturating_add(v_len(j, b));
+            let ax_heap = inter2_node
+                .saturating_add(one_node)
+                .saturating_add(ib_len)
+                .saturating_add(c_heap)
+                .saturating_add(restriction_heap);
+            if !push_axiom_polled(out, budget, origin_i, ax_heap, 0, || {
+                Ok(AxiomKind::SubClassOf(
+                    C::ObjectIntersectionOf(btree_set_2(key_nominal(ib), c.clone())),
+                    C::ObjectAllValuesFrom(key_property(r), Box::new(v(j, b))),
+                ))
+            })? {
+                return Ok(false);
+            }
+            body_heap = body_heap
+                .saturating_add(restriction_heap)
+                .saturating_add(inter2_node)
+                .saturating_add(n_len);
+        }
+        poller.tick()?;
+        if !push_axiom_polled(out, budget, origin_i, body_heap, 0, || {
+            let mut body = btree_set_2(named(), c.clone());
+            #[cfg(test)]
+            let mut probed = false;
+            for (j, r) in ops.iter().enumerate() {
+                #[cfg(test)]
+                if j == 1 {
+                    super::admission_test::merge_phase_key_body();
+                    probed = true;
+                }
+                poller.tick()?;
+                body.insert(C::ObjectSomeValuesFrom(
+                    key_property(r),
+                    Box::new(C::ObjectIntersectionOf(btree_set_2(named(), v(j, b)))),
+                ));
+            }
+            #[cfg(test)]
+            if probed {
+                super::admission_test::merge_phase_key_body_done();
+            }
+            Ok(AxiomKind::SubClassOf(
+                C::ObjectIntersectionOf(body),
+                key_nominal(ib),
+            ))
+        })? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Marks the shared named values for each subject pair and joins its role marks
+/// to derive equality. Admit allocations and poll in each value loop and final key body.
+#[allow(clippy::too_many_arguments)]
+fn pair_key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    k: usize,
+    c: &ClassExpression,
+    ops: &BTreeSet<ObjectPropertyExpression>,
+    inds: &[&NamedIndividual],
+    origin_i: usize,
+    out: &mut Reduction,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<bool, E> {
+    use ClassExpression as C;
+    if inds.len() < 2 {
+        return Ok(true);
+    }
     let one_node = btree_set_bytes::<Individual>(1);
     let inter2_node = btree_set_bytes::<ClassExpression>(2);
     let box_ce = std::mem::size_of::<ClassExpression>();
@@ -2741,8 +2893,8 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
                 .saturating_add(v_len(j, b));
             if !push_axiom_polled(out, budget, origin_i, ax_heap, 0, || {
                 Ok(AxiomKind::SubClassOf(
-                    C::ObjectIntersectionOf(btree_set_2(one(ib), c.clone())),
-                    C::ObjectAllValuesFrom(make_ope(r), Box::new(C::Class(v(j, b)))),
+                    C::ObjectIntersectionOf(btree_set_2(key_nominal(ib), c.clone())),
+                    C::ObjectAllValuesFrom(key_property(r), Box::new(C::Class(v(j, b)))),
                 ))
             })? {
                 return Ok(false);
@@ -2781,11 +2933,11 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
                     if !push_axiom_polled(out, budget, origin_i, ax_heap, 0, || {
                         Ok(AxiomKind::SubClassOf(
                             C::ObjectIntersectionOf(btree_set_2(
-                                one(ia),
+                                key_nominal(ia),
                                 C::ObjectSomeValuesFrom(
-                                    make_ope(r),
+                                    key_property(r),
                                     Box::new(C::ObjectIntersectionOf(btree_set_2(
-                                        one(ic),
+                                        key_nominal(ic),
                                         C::Class(vj.clone()),
                                     ))),
                                 ),
@@ -2809,7 +2961,7 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
                 .saturating_add(ib.as_str().len());
             if !push_axiom_polled(out, budget, origin_i, final_heap, 0, || {
                 let mut body = BTreeSet::new();
-                body.insert(one(ia));
+                body.insert(key_nominal(ia));
                 body.insert(c.clone());
                 #[cfg(test)]
                 let mut probed = false;
@@ -2828,7 +2980,7 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
                 }
                 Ok(AxiomKind::SubClassOf(
                     C::ObjectIntersectionOf(body),
-                    one(ib),
+                    key_nominal(ib),
                 ))
             })? {
                 return Ok(false);
@@ -2841,6 +2993,88 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn factored_plan(axioms: &[&AxiomKind], memory: Option<usize>) -> Plan {
+        plan_with_keys(
+            axioms,
+            memory,
+            None,
+            0,
+            &mut || Ok::<(), ()>(()),
+            &mut |_| true,
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn object_key_axiom_limit_counts_each_key_at_its_factored_size() {
+        let mut input = String::from(
+            "Prefix(:=<urn:test:>) Ontology(
+             SubClassOf(:Z ObjectUnionOf(:X :Y))
+             HasKey(:K (:p :q) ())
+             HasKey(:L (:p) ())",
+        );
+        for i in 0..64 {
+            input.push_str(&format!(" Declaration(NamedIndividual(:i{i}))"));
+        }
+        input.push(')');
+        let doc = crate::ofn_read::parse(&input).unwrap();
+        let axioms: Vec<_> = doc.axioms.iter().map(|ax| &ax.kind).collect();
+        let generated = 64 * (4 + 3);
+        assert!(matches!(
+            factored_plan(&axioms, Some((generated - 1) * AXIOM_BYTES)),
+            Plan::Declined
+        ));
+        let Plan::Ready(red) = factored_plan(&axioms, Some(generated * AXIOM_BYTES)) else {
+            panic!("the exact allowance must admit both factored keys");
+        };
+        let inclusions = |origin| {
+            red.axioms
+                .iter()
+                .zip(&red.origin)
+                .filter(|(ax, i)| **i == origin && matches!(ax, AxiomKind::SubClassOf(..)))
+                .count()
+        };
+        assert_eq!(inclusions(1), 64 * 4);
+        assert_eq!(inclusions(2), 64 * 3);
+        assert_eq!(red.replaced.iter().filter(|&&r| r).count(), 2);
+    }
+
+    #[test]
+    fn object_keys_mark_only_original_named_individuals() {
+        let input = crate::ofn_read::parse(
+            "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>) Ontology(
+             SubClassOf(:Z ObjectUnionOf(:X :Y))
+             HasKey(:K (:p) ())
+             Declaration(NamedIndividual(:a))
+             ObjectPropertyAssertion(:p :b _:w)
+             SubClassOf(:X ObjectAllValuesFrom(owl:topObjectProperty :Y))
+             )",
+        )
+        .unwrap();
+        let axioms: Vec<_> = input.axioms.iter().map(|ax| &ax.kind).collect();
+        let Plan::Ready(red) = factored_plan(&axioms, None) else {
+            panic!("the key and universal property must be rewritten");
+        };
+        assert_eq!(red.hub, Some(NamedIndividual::new(HUB_IRI)));
+        let key_inclusions: Vec<_> = red
+            .axioms
+            .iter()
+            .zip(&red.origin)
+            .filter_map(|(ax, &i)| match ax {
+                AxiomKind::SubClassOf(lhs, rhs) if i == 1 => Some((lhs, rhs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(key_inclusions.len(), 6);
+        let named = ClassExpression::Class(Class::new(format!("{PREFIX}n0")));
+        for i in ["urn:test:a", "urn:test:b"] {
+            let singleton = ClassExpression::ObjectOneOf([Individual::named(i)].into());
+            assert!(key_inclusions.contains(&(&singleton, &named)));
+            assert!(key_inclusions.iter().any(|(_, rhs)| **rhs == singleton));
+        }
+    }
 
     #[test]
     fn polled_hash_and_eq_match_structural_eq_and_stop_on_poll_error() {
