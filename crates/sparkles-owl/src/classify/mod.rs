@@ -706,12 +706,6 @@ fn with_merge_root_first<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// one passes 8 million.
 const DL_WORK_BOUND: usize = 1 << 18;
 
-/// The bound on the conclusions of the run that starts again without counting once the run
-/// that counts has passed its bound. The ontology has shown that its case analysis is
-/// heavy, and without a bound such a run can go on for minutes where the Horn rules answer
-/// in seconds. Four million conclusions take a few seconds.
-const DL_RETRY_WORK: usize = 1 << 22;
-
 /// The least bound on the conclusions that a run of Tier D without counting or the rooted
 /// rules derives before it ends and the Horn rules answer (roadmap item 990). The largest
 /// such run among the 2,166 generated ontologies of item 969 with a union derives 536,000
@@ -809,10 +803,17 @@ pub struct Limits {
     /// larger of [`ROOTED_WORK_BOUND`] and 32 conclusions per visible named class for a
     /// rooted run without counting (unless `SPARKLES_ROOTED_BOUND_PER_CLASS=0` keeps
     /// [`ROOTED_WORK_BOUND`]). It applies only with
-    /// [`counting`](Limits::counting) or [`rooted`](Limits::rooted). A run of Tier D
-    /// with neither has the bound of [`dl_attempt_work`](Limits::dl_attempt_work),
-    /// except the run that starts again after a run that counted passed it, whose bound
-    /// is 4 million.
+    /// [`counting`](Limits::counting) or [`rooted`](Limits::rooted). A run that counts
+    /// also charges the restrictions that its Pred rule reads, 16 to a conclusion, so that
+    /// a run whose clauses over predecessors derive nothing still reaches the bound. A run
+    /// of Tier D with neither has the bound of
+    /// [`dl_attempt_work`](Limits::dl_attempt_work), and so does the run that starts
+    /// again without counting and without the rooted rules after a run that counted passed
+    /// it, which takes the attempt policy of a run without counting: that bound, the limit
+    /// on the width of a product on one thread and the driver without steps. It still
+    /// shares the caller's deadline, sets [`Stats::dl_counting_over`] beside the flags of
+    /// its own outcome, keeps the memory peak of the run that counted and keeps no
+    /// contexts for a later run. A rooted run that starts again keeps the rooted bound.
     pub dl_work: Option<usize>,
     /// the most conclusions, kept or redundant, that a run of Tier D without counting and
     /// without the rooted rules derives before it ends and the Horn rules answer, which
@@ -923,9 +924,10 @@ pub struct Limits {
     /// conclusions proceed in steps, so that the run derives the same conclusions, passes
     /// or keeps its bound on them, and so answers in full or falls back, in the same way
     /// on every number of threads and every schedule (roadmap item 727). On by default.
-    /// The runs with such a bound are a run that counts, the run that starts again
-    /// without counting after it, and a rooted run. The bound of any other run of Tier D,
-    /// [`dl_attempt_work`](Limits::dl_attempt_work), keeps the driver without steps. A
+    /// The runs with such a bound are a run that counts and a rooted run. The bound of any
+    /// other run of Tier D, [`dl_attempt_work`](Limits::dl_attempt_work), keeps the driver
+    /// without steps, and that includes the run that starts again without counting after
+    /// a run that counted passed its bound. A
     /// step activates the waiting contexts in parallel and delivers their messages at its
     /// end in a fixed order.
     /// The run does not repeat on one thread an attempt that passed its bound. A rooted
@@ -1112,7 +1114,9 @@ pub struct Stats {
     pub dl_contexts: usize,
     /// the clauses that the contexts of Tier D stored, those deleted as subsumed included
     pub dl_stored: usize,
-    /// the conclusions Tier D derived, kept or not, which its work bound counts
+    /// the work that Tier D's bound counts: the conclusions it derived, kept or not, and in
+    /// a run that counts one unit for every 16 candidate entries that its scans for
+    /// blockers and its Pred rule read
     pub dl_work: usize,
     /// prefix conclusions spent across merge restarts of the answering rooted attempt
     #[doc(hidden)]
@@ -1154,7 +1158,9 @@ pub struct Stats {
     pub dl_marker_deficits: [usize; 3],
     /// a run of Tier D without counting and without the rooted rules passed its bound on
     /// derived conclusions ([`Limits::dl_attempt_work`]), so the run classified with the
-    /// Horn rules and left the disjunctive axioms out
+    /// Horn rules and left the disjunctive axioms out. That run can be the one that started
+    /// again without counting after a run that counted passed its bound, and then
+    /// [`dl_counting_over`](Stats::dl_counting_over) is set too.
     pub dl_attempt_over: bool,
     /// the candidate subsumers that Tier D tested in contexts of their own
     pub dl_tests: usize,
@@ -2195,9 +2201,9 @@ pub struct Saturation {
     /// fallback its bound on derived conclusions takes
     dl_rooted: bool,
     dl_counted: bool,
-    /// whether the current run of Tier D neither counts nor is rooted nor starts again
-    /// without counting, so that its bound on derived conclusions ends it for the Horn
-    /// rules (roadmap item 990)
+    /// whether the current run of Tier D neither counts nor is rooted, so that its bound on
+    /// derived conclusions ends it for the Horn rules (roadmap item 990), which holds for
+    /// the run that starts again without counting too (item 1395)
     dl_attempt: bool,
     /// set by a run of Tier D that passed its bound on derived conclusions
     dl_worked: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -8084,10 +8090,11 @@ impl Saturation {
             && self.dl_worked.load(Ordering::Relaxed)
             && self.dl_counted
         {
-            // Tier D with counting passed its bound on derived conclusions, which a run
-            // without counting never does: the run starts again with the axioms that need
-            // counting left out and reported, as before counting was built, before it falls
-            // back to the Horn rules. Its charges draw first on what the pool admitted.
+            // Tier D with counting passed its bound on derived conclusions: the run starts
+            // again with the axioms that need counting left out and reported, as before
+            // counting was built, with the attempt policy of a run without counting (item
+            // 1395), before it falls back to the Horn rules. Its charges draw first on what
+            // the pool admitted.
             self.reset_empty();
             self.merge.clear();
             self.canon_want = None;
@@ -10290,9 +10297,10 @@ impl Saturation {
         // the Horn rules without individuals, universal roles or keys (including EL data
         // lattice, functional data properties and datatype-checker components), whose
         // contexts depend on one another only along their links, or Tier D (cautious or
-        // eager) without a bound on its conclusions, which a run that counts, a rooted
-        // run and the run after a passed bound have, and whose count of conclusions a
-        // kept context would change
+        // eager) when it neither counts nor is rooted, since the bound of a run that
+        // counts or is rooted decides its rules and counts derivations in an order that
+        // a kept context would change. The run that starts again without counting after
+        // a passed counting bound keeps no contexts either
         let tier = match (horn, disj) {
             (false, false) => Some(KeptTier::El),
             // also a run whose Horn normalization gave the index no rule that can fire,
@@ -10897,8 +10905,7 @@ impl Saturation {
         // which it classifies by the EL rules alone (run_with).
         self.dl_rooted = rooted.is_some();
         self.dl_counted = ax.dl.as_ref().is_some_and(|d| d.counting);
-        self.dl_attempt =
-            dl_run.is_some() && !self.dl_rooted && !self.dl_counted && !self.no_counting;
+        self.dl_attempt = dl_run.is_some() && !self.dl_rooted && !self.dl_counted;
         let mut pending_adaptive: Option<(
             dl_rules::AdaptivePolicy,
             bool,
@@ -10923,10 +10930,9 @@ impl Saturation {
         }
         if let Some(d) = &mut dl_run {
             // a run that counts has the bound of the limits, and the run that starts again
-            // without counting after it passed that bound has the larger one of a run that
-            // cannot expect to finish soon, before the Horn rules take over; a rooted run
-            // without counting has its own bound, past which the run starts again without
-            // the rooted rules
+            // without counting after it passed that bound has the bound of an attempt, as
+            // any other run without counting does; a rooted run without counting has its
+            // own bound, past which the run starts again without the rooted rules
             // only an attempt has a limit on the choices of a product
             d.set_width_limit(0);
             if self.dl_rooted && !self.dl_counted {
@@ -11056,15 +11062,16 @@ impl Saturation {
                         branch_neq.into_boxed_slice(),
                     );
                 }
-            } else if self.no_counting {
-                d.set_work_limit(DL_RETRY_WORK);
             } else if self.dl_counted {
                 d.set_work_limit(limits.dl_work.unwrap_or(DL_WORK_BOUND).max(1));
             } else {
                 // Any other run has a bound that grows with the classes, past which the
                 // Horn rules answer (roadmap item 990). The classes are the signature's,
                 // which a run that keeps contexts and one that starts again share, so
-                // both take the same bound.
+                // both take the same bound. The run that starts again without counting
+                // after a run that counted passed its bound takes it too, with the limit
+                // on the width of a product and the driver without steps, so that it has
+                // the attempt policy of a run without counting (item 1395).
                 let classes = roots.len();
                 d.set_work_limit(limits.dl_attempt_work.unwrap_or_else(|| {
                     DL_ATTEMPT_FLOOR.max(DL_ATTEMPT_PER_CLASS.saturating_mul(classes))
@@ -27169,6 +27176,75 @@ mod tests {
             k.sat.kept.is_none(),
             "post-counting Tier D fallback unexpectedly retained kept contexts"
         );
+    }
+
+    /// Item 1395: the run that starts again without counting after a run that counted
+    /// passed its bound has the attempt policy of the run without counting, the bound of
+    /// `Limits::dl_attempt_work` and on one thread the limit on the width of a product,
+    /// so it falls back to the Horn rules where that run does and gives its answer. It
+    /// had a bound of 4 million conclusions of its own and no limit on the width, which a
+    /// small ontology never reaches.
+    #[test]
+    fn the_run_after_counting_takes_the_attempt_policy_and_answers_as_without_counting() {
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>)
+             Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+             Ontology(
+                 SubClassOf(:W ObjectSomeValuesFrom(:r :S))
+                 SubClassOf(:W ObjectUnionOf(:Q1 ObjectAllValuesFrom(:r :P1)))
+                 SubClassOf(:W ObjectUnionOf(:Q2 ObjectAllValuesFrom(:r :P1)))
+                 SubClassOf(:W ObjectUnionOf(:R1 ObjectAllValuesFrom(:r :P2)))
+                 SubClassOf(:W ObjectUnionOf(:R2 ObjectAllValuesFrom(:r :P2)))
+                 SubClassOf(ObjectIntersectionOf(:P1 :P2) owl:Nothing)
+                 SubClassOf(:W ObjectMaxCardinality(2 :t :S))
+             )",
+        )
+        .unwrap();
+        // (bound on the attempt, limit on the width, whether the run without counting
+        // falls back): the successor of W takes two clauses over P1 and two over P2, so
+        // the contradiction of P1 and P2 makes a product of four choices, as in
+        // `eager_kept_width_stop_fires_before_fresh_retry`
+        for (attempt_work, width, falls_back) in [
+            (Some(1), None, true),
+            (None, Some(1), true),
+            (None, None, false),
+        ] {
+            let without = Limits {
+                threads: 1,
+                dl_attempt_work: attempt_work,
+                dl_attempt_width: width,
+                ..Limits::default()
+            };
+            let with = Limits {
+                counting: true,
+                dl_work: Some(1),
+                ..without.clone()
+            };
+            let mut kp = Classifier::of(&doc.axioms);
+            let plain = kp.classify(&without).unwrap();
+            let mut kc = Classifier::of(&doc.axioms);
+            let counted = kc.classify(&with).unwrap();
+            let case = format!("attempt_work {attempt_work:?}, width {width:?}");
+            assert!(!plain.stats.dl_counting_over, "{case}");
+            assert!(
+                counted.stats.dl_counting_over,
+                "the run that counts passes dl_work = 1, {case}"
+            );
+            assert_eq!(plain.stats.dl_attempt_over, falls_back, "{case}");
+            assert_eq!(
+                counted.stats.dl_attempt_over, plain.stats.dl_attempt_over,
+                "{case}"
+            );
+            assert_eq!(counted.stats.tier, plain.stats.tier, "{case}");
+            assert_eq!(counted.taxonomy, plain.taxonomy, "{case}");
+            assert_eq!(counted.consistency, plain.consistency, "{case}");
+            assert_eq!(counted.complete, plain.complete, "{case}");
+            assert_eq!(
+                counted.complete_for_taken, plain.complete_for_taken,
+                "{case}"
+            );
+            assert_eq!(kc.excluded(), kp.excluded(), "{case}");
+        }
     }
 
     /// Kept-run width-stop observation under `Expansion::Eager` (Item 753 Phase 1): using pure

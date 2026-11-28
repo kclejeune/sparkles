@@ -1536,13 +1536,54 @@ raised bound. A context of the disjunctive rules now
 keeps a generated ontology of this item within the bound on one thread. Counting stays
 off by default until item 896.
 
+Items 1395 and 1396 make a counting attempt that fails cost little more than the run
+without counting. ore_ont_541's attempt gave up in 0.16 s, but the run that started again
+without counting had a bound of 4 million conclusions of its own, no limit on the width
+of a product and the driver in steps, and it took 6.3 s where the run without counting
+gives up in 1.8 s. That run is now the run without counting, with the bound of item 990,
+the limit on the width of a product on one thread and the driver without steps, so a
+classification whose counting attempt fails takes the path of the classification without
+counting unless the run is rooted, in which case the run that starts again keeps the
+rooted bound and driver, and the three development files whose attempts fail give its taxonomy. ore_ont_14817's attempt took 4.6 to 5.7 s on one thread, most of it in its
+Pred rule, which read 35 million restrictions and derived nothing from them before the
+attempt's first conclusions, so the bound did not see that work. A run that counts now
+charges those reads, one conclusion for every 16 entries, and checks its bounds during the
+scans, and in a trace of the prototype on one thread the attempt gave up after about 1 s. On one thread on a Boat worker, in two interleaved rounds of
+five classifications, ore_ont_541 with counting requested takes 1.08 times its run
+without counting, where it took 3.39 to 3.51 times, and ore_ont_14817 takes 1.23 to 1.49
+times, where it took 3.35 to 3.74 times. ore_ont_9663 takes 0.93 to 1.09 times against
+1.24 times. The charge adds about 400 units of charged reads to the work of
+ore_ont_6485, ore_ont_6952 and ore_ont_10140, which finish with counting as before and
+derive the same number of conclusions. In the same rounds ore_ont_6952 with counting
+takes 1,047.2 and 1,000.0 ms against 985.5 and 979.0 ms before, 6.3% and 2.1% slower,
+which item 1415 follows. The 206 development files that give a taxonomy give the same
+bytes with counting as before. On four threads the run after a failed attempt has no limit on the width of a
+product, as the run without counting has none, and it no longer ends at 4 million
+conclusions. There ore_ont_14817 and ore_ont_9663 with counting requested cost about
+what their runs without counting cost, 13.2 to 18.9 s and 9.6 to 14.1 s in two rounds
+against 13.5 to 15.7 s and 11.6 to 16.1 s without counting, where they took 7.8 to
+10.7 s and 6.8 to 6.9 s before, which item 1415 follows.
+These figures are Boat measurements of commit c82f2030 against its base, and no quiet
+Intel comparison has run, which item 1415 asks for. A later change of the same items
+moved the probe for an ordinary edge out of Pred's scans in a run without the root and
+made the scans count every entry they read toward the check of their bounds after
+every 256 entries, and it has not been timed.
+ore_ont_6485 still takes 4.0 to 4.2 times its run without counting in the same rounds,
+and its classification with counting takes 29.7 to 32.5 ms against 26.9 to 30.0 ms before
+these items, which item 1415 also follows. Only the run with counting answers that file
+in full, and the default of counting waits on that file as item
+896 states.
+
 Item 727 makes the disjunctive rules
 [proceed in steps](#steps-for-a-bound-that-every-schedule-shares) in a run that has a
 bound on its derived conclusions. `Limits::dl_steps` controls the steps and is on by
 default. Such a run derives the same conclusions on one thread and on eight, so that it
 keeps or passes its bound, and answers in full or falls back, in the same way on every
 schedule. The 150 counting fixtures and the generated ontologies of items 894 and 897
-show it, with the answers of a run without steps. On `atlas` on four threads the two ORE
+show it, with the answers of a run without steps. Since items 1395 and 1396 a fixture
+that passes the counting bound, such as `shiq-028`, passes it on every number of threads
+and then goes on with the attempt of a run without counting, which keeps the driver
+without steps. On `atlas` on four threads the two ORE
 2015 DL files that finish with counting take 4.0 and 4.9% longer in steps, and the three
 whose attempt fails take 1.3 to 2.6 times less. With the steps ore_ont_6485's
 classification with counting requested takes 213 ms with the order between number
@@ -3643,16 +3684,36 @@ that is not simple. A minimum above 64 is left out and reported, as in the Horn 
 
 The equalities can make a context derive millions of conclusions that subsumption
 discards, which the memory budget does not see. A run that counts when asked therefore has a bound
-of 262,144 derived conclusions, kept or redundant, which `Limits::dl_work` sets. A run
-that passes it on several threads starts again on one, since how many conclusions a
-parallel run derives depends on the order in which the threads deliver them. When that
-run passes the bound too, the run starts again without counting. That run leaves the
+of 262,144 derived conclusions, kept or redundant, which `Limits::dl_work` sets. With
+`Limits::dl_steps` off, a run that passes it on several threads starts again on one,
+since how many conclusions a parallel run derives depends on the order in which the
+threads deliver them. A run in steps keeps or passes its bound in the same way on every
+number of threads and does not repeat on one. When the run that counts passes the bound,
+on one thread or in steps, the run starts again without counting. That run leaves the
 axioms that need counting out and reports them, as the classifier did before it counted,
-with a bound of 4 million conclusions of its own, and sets `Stats::dl_counting_over` and
-`Stats::dl_over_budget`. A run that passes the second bound falls back to the Horn rules
-as before. Any other run that neither counts nor is rooted has the bound of item 990,
-`Limits::dl_attempt_work`, past which the Horn rules answer without a repeat on one thread
-or a run without counting, as [Outcome](#outcome) describes. Of the 150 counting fixtures, all but four derive at most 21,747 conclusions on
+and sets `Stats::dl_counting_over` and `Stats::dl_over_budget`. Unless it is rooted, it
+takes the attempt policy of a run without counting, the bound of item 990,
+`Limits::dl_attempt_work`, the limit on the width of a product on one thread and the
+driver without steps, and it falls back to the Horn rules past that bound with
+`Stats::dl_attempt_over` set. It differs from a run without counting in that it shares the
+caller's deadline with the run that counted, keeps that run's memory peak in its
+statistics and keeps no contexts for a later run, and on several threads an attempt near
+its bound can answer in full on one schedule and fall back on another, as any attempt
+can. A rooted run that starts again keeps the rooted bound. Any other run that neither
+counts nor is rooted has the same bound, past which the Horn rules answer without a
+repeat on one thread or a run without counting, as [Outcome](#outcome) describes. A run
+that counts also charges the candidate entries that its Pred rule reads for a successor,
+one conclusion for every 16, with the remainder carried in the context, as it charges the
+reads of its scans for blockers. A rooted run that counts charges in the same way the
+entries it reads when a shared ground clause looks for an ordinary edge to its successor.
+That probe reads the context's explicit edges first and stops at the first eligible edge,
+so it is charged only for the entries it read.
+Such a run checks its bounds before each of these scans and again after every 256
+entries the scan reads, whether they match or not. Pred can read millions of entries in such a run and derive nothing from them,
+and without the charge the bound would not see that work. The entries an activation reads
+depend on its premises alone, so a run in steps still keeps or passes its bound in the
+same way on every schedule. With `Limits::dl_steps` off, a run that counts on several
+threads keeps or passes its bound by the schedule, as it did before the charge. Of the 150 counting fixtures, all but four derive at most 21,747 conclusions on
 one thread. `sriq-004` derives 369,367, `shiq-038` 815,758 and `shiq-046` 1.1 million, and
 these need a raised `Limits::dl_work`. `shiq-028` passes any bound, which item 729
 follows. `shq-041` derives 17,844 conclusions with the order between number restrictions
@@ -5510,15 +5571,18 @@ remains between schedules is the subject of item 727.
 
 This subsection records what item 727 delivers. `Limits::dl_steps`, which is on by
 default, makes every saturation of the disjunctive rules proceed in steps in a run that
-has one of the three bounds below on its derived conclusions. With it such a run derives the same conclusions,
+has one of the two bounds below on its derived conclusions. With it such a run derives the same conclusions,
 passes or keeps its bound on them, and so answers in full or falls back, in the same way
 on every number of threads and every schedule. The memory budget, the deadline and a
 cancellation still stop a run when their checks see them, and the Horn rules' fallback on
 their memory budget is unchanged.
 
-Three runs have such a bound. They are a run that counts, the run that starts again without
-counting after it passed the bound, and a rooted run. A run that counts is one that
-`Limits::counting` allows on an ontology with an axiom that needs counting. Any other run
+Two runs have such a bound, a run that counts and a rooted run. A run that counts is one
+that `Limits::counting` allows on an ontology with an axiom that needs counting. The run
+that starts again without counting after a run that counted passed its bound has the bound
+of item 990 since items 1395 and 1396 and keeps the driver without steps, so on several
+threads its outcome near that bound can depend on the schedule. The counting fixture
+`shiq-028`, which passes any bound, shows it. Any other run
 of the disjunctive rules has the bound of item 990, past which the Horn rules answer. That
 bound keeps the driver without steps, since the steps made the attempts that finish up to
 1.9 times slower on eight threads on the laptop, so near it a schedule can decide whether a run on several threads
@@ -7808,9 +7872,9 @@ Both keep their contexts, the contexts of conjunctions or of tests, and for the
 disjunctive rules the table of the clauses that contexts sent one another. The other
 runs start again after every edit: Horn runs with individuals, which wait on items 590
 and 664, and runs whose bound on derived conclusions decides their rules, which a
-counting run, a rooted run and the run after a passed bound have and which item 953
-follows, since that bound counts derivations in an order that a kept context would
-change. The bound of a run of the disjunctive rules that neither counts nor is rooted,
+counting run and a rooted run have and which item 953 follows, since that bound counts
+derivations in an order that a kept context would change. The run that starts again
+without counting after a passed counting bound keeps no contexts either. The bound of a run of the disjunctive rules that neither counts nor is rooted,
 past which the Horn rules answer, is counted across kept runs instead, as described
 below.
 

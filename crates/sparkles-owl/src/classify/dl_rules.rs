@@ -128,6 +128,12 @@ pub struct DlIx {
 }
 
 impl DlIx {
+    /// The restrictions whose successor is each context, for tests in other modules.
+    #[cfg(test)]
+    pub(super) fn by_succ_mut(&mut self) -> &mut FxHashMap<Ex, Vec<Ex>> {
+        &mut self.by_succ
+    }
+
     pub fn new(dl: &super::dl_norm::DlAx, sets: &[Vec<Ex>], ix: &Index, nodes: usize) -> DlIx {
         let mut d = DlIx {
             sets: sets.to_vec(),
@@ -191,7 +197,10 @@ impl DlIx {
                 let mut core = Vec::new();
                 flatten(ix, h.succ, &mut core);
                 d.cores.insert(e, core.into_boxed_slice());
-                d.by_succ.entry(h.succ).or_default().push(e);
+                let es = d.by_succ.entry(h.succ).or_default();
+                // the scans of `reaching` merge these lists in ascending order
+                debug_assert!(es.last().is_none_or(|&l| l < e));
+                es.push(e);
                 roles.push(r);
                 for &s in ix
                     .roles
@@ -1808,9 +1817,11 @@ pub struct DlSt {
     /// exact empty-body unit delivered from the root (`Stored::fact == true`), cleared on
     /// every exit from `process`
     pub given_fact: bool,
-    /// carried remainder `< WORK_READS` of clause-blocker scan reads across calls so
-    /// repeated short scans still accrue global work (item 896, R1a)
-    blocker_reads: u8,
+    /// carried remainder `< WORK_READS` of the reads of a run that counts which derive
+    /// nothing by themselves, the clause-blocker scans (item 896, R1a) and Pred's scans
+    /// of the restrictions that reach a successor (item 1396), so that repeated short
+    /// scans still accrue global work
+    scan_reads: u8,
     /// in a rooted run with row 1231's marker repair, one more than the index of the
     /// context's slot in the run's [`MTab`](super::dl_root::MTab), 0 for none, which the
     /// padding after the flags above holds on a 64-bit target (item 1247). A clone of the context copies the
@@ -1863,7 +1874,7 @@ const _: () = {
         offset_of!(DlSt, empty_core),
         offset_of!(DlSt, taking_fact),
         offset_of!(DlSt, given_fact),
-        offset_of!(DlSt, blocker_reads),
+        offset_of!(DlSt, scan_reads),
     ];
     let mut i = 0;
     while i < flags.len() {
@@ -1888,6 +1899,12 @@ const _: () = {
 };
 
 impl DlSt {
+    /// The carried remainder of the charged reads, for tests in other modules.
+    #[cfg(test)]
+    pub(super) fn scan_reads(&self) -> u8 {
+        self.scan_reads
+    }
+
     pub fn bytes(&self) -> usize {
         std::mem::size_of::<DlSt>()
             + self.store.bytes()
@@ -2991,7 +3008,7 @@ fn blocked_clause<S: Sink>(
     let Some(bs) = dx.blockers.get(&d) else {
         return BlockerScan::Clear;
     };
-    let rem = dl(st).map_or(0, |x| x.blocker_reads as usize);
+    let rem = dl(st).map_or(0, |x| x.scan_reads as usize);
     let mut meter = BlockerMeter {
         rem,
         out,
@@ -2999,7 +3016,7 @@ fn blocked_clause<S: Sink>(
     };
     let save = |st: &mut State, rem: usize| {
         if let Some(x) = st.extra.as_mut().and_then(|e| e.dl.as_deref_mut()) {
-            x.blocker_reads = rem as u8;
+            x.scan_reads = rem as u8;
         }
     };
     for &h in bs {
@@ -3045,7 +3062,7 @@ fn blocked_clause<S: Sink>(
     if !meter.aborted && reads > 0 {
         meter.tick(reads);
     }
-    x.blocker_reads = meter.rem as u8;
+    x.scan_reads = meter.rem as u8;
     if meter.aborted {
         BlockerScan::Aborted
     } else if hit {
@@ -3230,6 +3247,69 @@ pub(super) fn has_eligible_ordinary_edge(ix: &Index, dx: &DlIx, st: &State, v: E
         es.iter()
             .any(|&e| st.subs.contains(&e) && into_nominal(ix, e).is_none())
     })
+}
+
+/// [`has_eligible_ordinary_edge`] for [`pred_c`], in the same order, the context's
+/// explicit edges before the restrictions whose successor is `v`. A run that counts
+/// checks its bounds before the probe, charges the entries the probe reads as Pred's scan
+/// does, with the context's remainder carried, and charges and checks again after every
+/// [`PRODUCT_POLL`] of them, so a probe that stops at its first eligible edge is charged
+/// for the entries up to that edge and not for those behind it. It answers `None` on a refusal (item 1396). A run that does not
+/// count probes as before, uncharged.
+fn eligible_ordinary_edge_metered<S: Sink>(
+    ix: &Index,
+    dx: &DlIx,
+    st: &mut State,
+    v: Ex,
+    out: &mut S,
+) -> Option<bool> {
+    if !dx.counting {
+        return Some(has_eligible_ordinary_edge(ix, dx, st, v));
+    }
+    if !out.go_on() {
+        return None;
+    }
+    let mut rem = dl(st).map_or(0, |x| x.scan_reads as usize);
+    let mut read = 0usize;
+    // reads one entry, charging and checking the bounds after every `PRODUCT_POLL`, and
+    // answers whether the probe goes on
+    let mut step = |out: &mut S| {
+        rem += 1;
+        read += 1;
+        if read < PRODUCT_POLL {
+            return true;
+        }
+        read = 0;
+        out.worked(rem / WORK_READS);
+        rem %= WORK_READS;
+        out.go_on()
+    };
+    let mut has = false;
+    let mut refused = false;
+    let explicit = dl(st).map_or(&[][..], |x| x.edges_to(v));
+    for &(e, _) in explicit {
+        has = into_nominal(ix, e).is_none();
+        refused = !step(out);
+        if refused || has {
+            break;
+        }
+    }
+    if !has && !refused && !dx.of_hyp.contains_key(&v) {
+        for &e in dx.by_succ.get(&v).map_or(&[][..], Vec::as_slice) {
+            has = st.subs.contains(&e) && into_nominal(ix, e).is_none();
+            refused = !step(out);
+            if refused || has {
+                break;
+            }
+        }
+    }
+    if rem >= WORK_READS {
+        out.worked(rem / WORK_READS);
+    }
+    if let Some(x) = st.extra.as_mut().and_then(|e| e.dl.as_deref_mut()) {
+        x.scan_reads = (rem % WORK_READS) as u8;
+    }
+    if refused { None } else { Some(has) }
 }
 
 /// Whether a run takes the rule of [`late_unit_mode`]: one that counts or has the root,
@@ -7428,61 +7508,137 @@ pub fn dedge<S: Sink>(ix: &Index, me: Ex, st: &mut State, u: Ex, e: Ex, out: &mu
 /// ascending restriction-ID order without duplicates and without allocating an
 /// intermediate edge snapshot, stopping early when `cb` returns `false`.
 fn for_each_reaching(dx: &DlIx, st: &State, v: Ex, mut cb: impl FnMut(Ex) -> bool) -> bool {
+    reaching::<false>(dx, st, v, 0, |e| e.is_none_or(&mut cb))
+}
+
+/// [`for_each_reaching`], which also calls `cb(None)` after every `every` candidate
+/// entries that the scan reads, from the context's explicit edges and from `by_succ[v]`,
+/// whether they match or not, so that a long scan checks the run's bounds however much or
+/// little each visit does, and stops when that call returns `false` (item 1396).
+fn for_each_reaching_polled(
+    dx: &DlIx,
+    st: &State,
+    v: Ex,
+    every: usize,
+    cb: impl FnMut(Option<Ex>) -> bool,
+) -> bool {
+    reaching::<true>(dx, st, v, every.max(1), cb)
+}
+
+/// The scan of [`for_each_reaching`] and [`for_each_reaching_polled`]. Without `POLL` the
+/// count of the entries read is compiled out and `cb` never sees `None`, so a run that
+/// does not count scans as it did before item 1396.
+#[inline(always)]
+fn reaching<const POLL: bool>(
+    dx: &DlIx,
+    st: &State,
+    v: Ex,
+    every: usize,
+    mut cb: impl FnMut(Option<Ex>) -> bool,
+) -> bool {
+    let mut read = 0usize;
+    // counts `n` entries read and checks the bounds once `every` have been
+    macro_rules! tick {
+        ($n:expr) => {
+            if POLL {
+                read += $n;
+                if read >= every {
+                    read = 0;
+                    if !cb(None) {
+                        return false;
+                    }
+                }
+            }
+        };
+    }
     let explicit = dl(st).map_or(&[][..], |x| x.edges_to(v));
     if dx.of_hyp.contains_key(&v) {
         for &(e, _) in explicit {
-            if !cb(e) {
+            if !cb(Some(e)) {
                 return false;
             }
+            tick!(1);
         }
         return true;
     }
+    // strictly ascending, as `DlIx::new` asserts when it builds the lists
     let unit_candidates = dx.by_succ.get(&v).map_or(&[][..], Vec::as_slice);
-    debug_assert!(unit_candidates.windows(2).all(|w| w[0] < w[1]));
     let mut ei = 0usize;
     let mut ui = 0usize;
     loop {
         while ui < unit_candidates.len() && !st.subs.contains(&unit_candidates[ui]) {
             ui += 1;
+            tick!(1);
         }
-        match (
+        let (next, n) = match (
             explicit.get(ei).map(|&(e, _)| e),
             unit_candidates.get(ui).copied(),
         ) {
-            (Some(ee), Some(ue)) => {
-                let next = match ee.cmp(&ue) {
-                    std::cmp::Ordering::Less => {
-                        ei += 1;
-                        ee
-                    }
-                    std::cmp::Ordering::Greater => {
-                        ui += 1;
-                        ue
-                    }
-                    std::cmp::Ordering::Equal => {
-                        ei += 1;
-                        ui += 1;
-                        ee
-                    }
-                };
-                if !cb(next) {
-                    return false;
+            (Some(ee), Some(ue)) => match ee.cmp(&ue) {
+                std::cmp::Ordering::Less => {
+                    ei += 1;
+                    (ee, 1)
                 }
-            }
+                std::cmp::Ordering::Greater => {
+                    ui += 1;
+                    (ue, 1)
+                }
+                std::cmp::Ordering::Equal => {
+                    ei += 1;
+                    ui += 1;
+                    (ee, 2)
+                }
+            },
             (Some(ee), None) => {
                 ei += 1;
-                if !cb(ee) {
-                    return false;
-                }
+                (ee, 1)
             }
             (None, Some(ue)) => {
                 ui += 1;
-                if !cb(ue) {
-                    return false;
-                }
+                (ue, 1)
             }
             (None, None) => return true,
+        };
+        if !cb(Some(next)) {
+            return false;
         }
+        // one entry at a time, so that a duplicate read from both streams cannot carry
+        // the count past `every`
+        for _ in 0..n {
+            tick!(1);
+        }
+    }
+}
+
+/// The candidate entries [`for_each_reaching`] reads for the successor `v`, at most: the
+/// context's explicit edges to `v` and, unless `v` is hypothetical, the restrictions whose
+/// successor is `v`. A scan that stops early reads fewer.
+fn reaching_reads(dx: &DlIx, st: &State, v: Ex) -> usize {
+    let explicit = dl(st).map_or(0, |x| x.edges_to(v).len());
+    if dx.of_hyp.contains_key(&v) {
+        explicit
+    } else {
+        explicit + dx.by_succ.get(&v).map_or(0, Vec::len)
+    }
+}
+
+/// Charges the candidate entries that Pred reads for the successor `v` to the bound on
+/// derived conclusions, [`WORK_READS`] entries to a conclusion, with the context's
+/// remainder carried across calls (item 1396). A run that counts can send each predecessor so many clauses
+/// over it that Pred reads millions of restrictions and derives nothing from them, which
+/// the bound would otherwise not see: ore_ont_14817 of the ORE 2015 DL sample read 35
+/// million on one thread in 4.6 s before its first thousand conclusions. The count of an
+/// activation's reads depends on its premises alone, so a run in steps still passes or
+/// keeps its bound in the same way on every schedule.
+fn charge_reaching_reads<S: Sink>(dx: &DlIx, st: &mut State, v: Ex, out: &mut S) {
+    let reads = reaching_reads(dx, st, v);
+    let Some(x) = st.extra.as_mut().and_then(|e| e.dl.as_deref_mut()) else {
+        return;
+    };
+    let rem = x.scan_reads as usize + reads;
+    x.scan_reads = (rem % WORK_READS) as u8;
+    if rem >= WORK_READS {
+        out.worked(rem / WORK_READS);
     }
 }
 
@@ -7495,7 +7651,6 @@ pub fn pred_c<S: Sink>(ix: &Index, me: Ex, st: &mut State, v: Ex, cid: u32, out:
     }
     let dx = dix(ix);
     let root = dx.is_root(me);
-    let has_ord = !root && has_eligible_ordinary_edge(ix, dx, st, v);
     let Some(x) = ds_admit(st, out) else {
         return false;
     };
@@ -7509,6 +7664,20 @@ pub fn pred_c<S: Sink>(ix: &Index, me: Ex, st: &mut State, v: Ex, cid: u32, out:
         (cs, cs && super::dl_root::is_marker(c))
     };
     let pairs_nonempty = x.root.as_deref().is_some_and(|r| !r.edges_to(v).is_empty());
+    // only a shared ground clause that is no marker asks whether an ordinary edge reaches
+    // v, and only when no rooted pair does
+    let has_ord = is_const_shared
+        && !is_mark
+        && !pairs_nonempty
+        && !root
+        && match eligible_ordinary_edge_metered(ix, dx, st, v, out) {
+            Some(has) => has,
+            None => {
+                mark_interrupted(st);
+                return false;
+            }
+        };
+    let x = ds(st);
     let has_edge = pairs_nonempty || has_ord;
     let queue_pending = is_const_shared && !has_edge && !is_mark;
     if queue_pending && super::dl_root::root_admit(x, out).is_none() {
@@ -7577,10 +7746,27 @@ pub fn pred_c<S: Sink>(ix: &Index, me: Ex, st: &mut State, v: Ex, cid: u32, out:
         }
     } else {
         if !root {
-            ok = for_each_reaching(dx, st, v, |e| {
-                into_nominal(ix, e).is_some()
-                    || pred(ix, st, e, cid, None, &mut found, &mut found_guard)
-            });
+            if dx.counting {
+                // a run that counts charges the scan before it starts and checks its
+                // bounds, and the scan checks them again as it passes over candidates
+                charge_reaching_reads(dx, st, v, &mut found_guard);
+                if !found_guard.go_on() {
+                    mark_interrupted(st);
+                    return true;
+                }
+                ok = for_each_reaching_polled(dx, st, v, PRODUCT_POLL, |e| match e {
+                    None => found_guard.go_on(),
+                    Some(e) => {
+                        into_nominal(ix, e).is_some()
+                            || pred(ix, st, e, cid, None, &mut found, &mut found_guard)
+                    }
+                });
+            } else {
+                ok = for_each_reaching(dx, st, v, |e| {
+                    into_nominal(ix, e).is_some()
+                        || pred(ix, st, e, cid, None, &mut found, &mut found_guard)
+                });
+            }
         }
         if ok
             && let Some(pairs) = dl(st)
@@ -9125,6 +9311,335 @@ mod tests {
         assert!(!run.too_wide(&lists));
     }
 
+    /// Item 1396: the restrictions that Pred reads for a successor are charged to the bound
+    /// on derived conclusions, `WORK_READS` reads to a conclusion, with the remainder
+    /// carried in the context, so that scans which derive nothing still pass the bound.
+    #[test]
+    fn pred_reads_charge_the_work_bound_with_a_carried_remainder() {
+        let mut dx = DlIx::default();
+        // 11 restrictions reach the successor 10, and two explicit edges do
+        dx.by_succ.insert(10, (1..=11).collect());
+        // a hypothetical successor reads only its explicit edges
+        dx.of_hyp.insert(20, 7);
+        dx.by_succ.insert(20, (1..=40).collect());
+        let mut st = State::default();
+        let x = ds(&mut st);
+        x.insert_edge(14, 10);
+        x.insert_edge(4, 10);
+        x.insert_edge(7, 20);
+        assert_eq!(reaching_reads(&dx, &st, 10), 13);
+        assert_eq!(reaching_reads(&dx, &st, 20), 1);
+        assert_eq!(reaching_reads(&dx, &st, 30), 0);
+
+        let mut sink = Charges::default();
+        // 13 reads stay below one conclusion and are carried
+        charge_reaching_reads(&dx, &mut st, 10, &mut Guard::new(&mut sink));
+        assert_eq!(sink.work, 0);
+        assert_eq!(super::dl(&st).unwrap().scan_reads, 13);
+        // 13 + 13 = 26 charge one conclusion and carry 10
+        charge_reaching_reads(&dx, &mut st, 10, &mut Guard::new(&mut sink));
+        assert_eq!(sink.work, 1);
+        assert_eq!(super::dl(&st).unwrap().scan_reads, 10);
+        // the hypothetical successor's one read is carried with them
+        charge_reaching_reads(&dx, &mut st, 20, &mut Guard::new(&mut sink));
+        assert_eq!(sink.work, 1);
+        assert_eq!(super::dl(&st).unwrap().scan_reads, 11);
+        // many scans charge their reads in whole conclusions: 11 + 100 * 13 = 1,311 reads
+        for _ in 0..100 {
+            charge_reaching_reads(&dx, &mut st, 10, &mut Guard::new(&mut sink));
+        }
+        assert_eq!(sink.work, 1 + 1_311 / WORK_READS);
+        assert_eq!(
+            super::dl(&st).unwrap().scan_reads as usize,
+            1_311 % WORK_READS
+        );
+        // a context without Tier D's state has nothing to carry and is charged nothing
+        let mut bare = State::default();
+        charge_reaching_reads(&dx, &mut bare, 10, &mut Guard::new(&mut sink));
+        assert_eq!(sink.work, 1 + 1_311 / WORK_READS);
+    }
+
+    /// Item 1396: in a run that counts, Pred over a successor whose restrictions the
+    /// context does not hold charges the scan, checks the run's bounds before it scans, and
+    /// a refusal interrupts the context without a conclusion. Without the check the scan
+    /// passed over every candidate and the bound never saw it.
+    #[test]
+    fn pred_in_a_counting_run_checks_its_bounds_after_charging_a_scan() {
+        use super::super::dl_norm::DlAx;
+        use super::super::index::{Axioms, Interner};
+        use crate::model::Class;
+        use std::cell::Cell;
+
+        struct Refuse<'a> {
+            run: &'a DlRun,
+            work: usize,
+            refusals: Cell<usize>,
+            out: usize,
+        }
+        impl Sink for Refuse<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {
+                self.out += 1;
+            }
+            fn me(&mut self, _: Concl) {
+                self.out += 1;
+            }
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+            }
+            // the bound refuses once any work is charged
+            fn go_on(&self) -> bool {
+                let go = self.work == 0;
+                if !go {
+                    self.refusals.set(self.refusals.get() + 1);
+                }
+                go
+            }
+        }
+
+        let mut it = Interner::new();
+        let a = it.class(&Class::new("http://ex.org/A"));
+        let b = it.class(&Class::new("http://ex.org/B"));
+        let mut ax = Axioms::default();
+        ax.subs.push((a, b));
+        ax.dl = Some(Box::new(DlAx {
+            counting: true,
+            order: true,
+            ..DlAx::default()
+        }));
+        let mut ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        {
+            let dx = ix.dl.as_deref_mut().unwrap();
+            assert!(dx.counting);
+            assert!(dx.root.is_none());
+            // 64 restrictions reach B, none of which the context holds
+            dx.by_succ.insert(b, (10_000..10_064).collect());
+        }
+        let run = DlRun::new(false, Default::default());
+        let cid = run.table.push(Clause::new(Vec::new(), vec![Lit::y(b)]));
+        for counting in [true, false] {
+            ix.dl.as_deref_mut().unwrap().counting = counting;
+            let mut st = State {
+                init: true,
+                ..State::default()
+            };
+            ds(&mut st);
+            let mut out = Refuse {
+                run: &run,
+                work: 0,
+                refusals: Cell::new(0),
+                out: 0,
+            };
+            assert!(pred_c(&ix, a, &mut st, b, cid, &mut out));
+            assert_eq!(out.out, 0, "no conclusion, counting {counting}");
+            assert!(dl(&st).unwrap().store.clauses.is_empty());
+            if counting {
+                assert_eq!(out.work, 64 / WORK_READS, "the scan is charged");
+                assert!(out.refusals.get() >= 1, "the bound is checked");
+                assert!(st.interrupted, "the refusal interrupts the context");
+                assert!(dl(&st).unwrap().store.interrupted);
+            } else {
+                // a run that does not count reads the same entries uncharged
+                assert_eq!(out.work, 0);
+                assert!(!st.interrupted);
+            }
+        }
+    }
+
+    /// Item 1396, round 1 of review: a deadline that passes after the check that follows
+    /// the charge still stops Pred's scan through `pred_c`, whether the candidates are all
+    /// filtered out, all held by the context, or explicit edges. Each matching candidate
+    /// finds no partner and returns at once, so before the fix only the filtered entries
+    /// polled and the other two scans ran to the end.
+    #[test]
+    fn pred_c_stops_its_scan_when_the_deadline_passes_during_it() {
+        use super::super::dl_norm::DlAx;
+        use super::super::index::{Axioms, Interner};
+        use crate::model::Class;
+        use std::cell::Cell;
+
+        // the deadline passes after the first check
+        struct Deadline<'a> {
+            run: &'a DlRun,
+            checks: Cell<usize>,
+            out: usize,
+        }
+        impl Sink for Deadline<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {
+                self.out += 1;
+            }
+            fn me(&mut self, _: Concl) {
+                self.out += 1;
+            }
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn worked(&mut self, _: usize) {}
+            fn go_on(&self) -> bool {
+                self.checks.set(self.checks.get() + 1);
+                self.checks.get() <= 1
+            }
+        }
+
+        let mut it = Interner::new();
+        let a = it.class(&Class::new("http://ex.org/A"));
+        let b = it.class(&Class::new("http://ex.org/B"));
+        let mut ax = Axioms::default();
+        ax.subs.push((a, b));
+        ax.dl = Some(Box::new(DlAx {
+            counting: true,
+            order: true,
+            ..DlAx::default()
+        }));
+        let mut ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let n = 4 * PRODUCT_POLL;
+        let cands: Vec<Ex> = (10_000..10_000 + n as Ex).collect();
+        let run = DlRun::new(false, Default::default());
+        // A(x) → B(y): Pred needs a premise with F(f, A), which no candidate has
+        let cid = run
+            .table
+            .push(Clause::new(vec![Lit::x(a)], vec![Lit::y(b)]));
+        for case in ["filtered", "held", "explicit"] {
+            {
+                let dx = ix.dl.as_deref_mut().unwrap();
+                assert!(dx.counting && dx.root.is_none());
+                if case == "explicit" {
+                    dx.by_succ.remove(&b);
+                } else {
+                    dx.by_succ.insert(b, cands.clone());
+                }
+            }
+            let mut st = State {
+                init: true,
+                ..State::default()
+            };
+            let x = ds(&mut st);
+            if case == "explicit" {
+                for &e in &cands {
+                    x.insert_edge(e, b);
+                }
+            }
+            if case == "held" {
+                for &e in &cands {
+                    st.subs.insert(e);
+                }
+            }
+            let mut out = Deadline {
+                run: &run,
+                checks: Cell::new(0),
+                out: 0,
+            };
+            assert!(pred_c(&ix, a, &mut st, b, cid, &mut out), "{case}");
+            assert_eq!(out.out, 0, "no conclusion, {case}");
+            assert!(
+                out.checks.get() >= 2,
+                "the scan checks the deadline, {case}"
+            );
+            assert!(
+                st.interrupted,
+                "the deadline interrupts the context, {case}"
+            );
+            assert!(dl(&st).unwrap().store.interrupted, "{case}");
+        }
+    }
+
+    /// Item 1396: the scan checks the bounds after every `every` candidate entries it
+    /// reads, matching or not, and a refusal stops it.
+    #[test]
+    fn a_polled_scan_ticks_over_filtered_candidates_and_stops_on_refusal() {
+        let mut dx = DlIx::default();
+        dx.by_succ.insert(10, (1..=10).collect());
+        let mut st = State::default();
+        // the context holds 5 and 10, so the scan passes over the eight others
+        st.subs.insert(5);
+        st.subs.insert(10);
+        ds(&mut st);
+        let mut ticks = 0;
+        let mut seen = Vec::new();
+        assert!(for_each_reaching_polled(&dx, &st, 10, 3, |e| {
+            match e {
+                None => ticks += 1,
+                Some(e) => seen.push(e),
+            }
+            true
+        }));
+        assert_eq!(seen, vec![5, 10]);
+        assert_eq!(ticks, 10 / 3, "one tick for every three candidates read");
+        // the candidates that match tick as well: with all ten held, three ticks
+        let mut all = State::default();
+        for e in 1..=10 {
+            all.subs.insert(e);
+        }
+        let x = ds(&mut all);
+        // and so do explicit edges, read once each where they meet a held candidate
+        x.insert_edge(10, 10);
+        x.insert_edge(11, 10);
+        let (mut ticks, mut seen) = (0, 0);
+        assert!(for_each_reaching_polled(&dx, &all, 10, 3, |e| {
+            match e {
+                None => ticks += 1,
+                Some(_) => seen += 1,
+            }
+            true
+        }));
+        assert_eq!((seen, ticks), (11, 12 / 3));
+        // a hypothetical successor ticks over its explicit edges
+        dx.of_hyp.insert(10, 7);
+        let mut ticks = 0;
+        assert!(for_each_reaching_polled(&dx, &all, 10, 1, |e| {
+            ticks += usize::from(e.is_none());
+            true
+        }));
+        assert_eq!(ticks, 2);
+        dx.of_hyp.remove(&10);
+        // a refusal at the first tick stops the scan before the first match
+        let mut seen = Vec::new();
+        assert!(!for_each_reaching_polled(&dx, &st, 10, 3, |e| match e {
+            None => false,
+            Some(e) => {
+                seen.push(e);
+                true
+            }
+        }));
+        assert!(seen.is_empty());
+        // without a period the scan never ticks, as `for_each_reaching`
+        let mut ticks = 0;
+        assert!(for_each_reaching_polled(&dx, &st, 10, usize::MAX, |e| {
+            ticks += usize::from(e.is_none());
+            true
+        }));
+        assert_eq!(ticks, 0);
+    }
+
+    /// Item 1396, round 2 of review: an entry that both streams hold counts as two reads
+    /// one at a time, so the scan checks its bounds after exactly every `every` reads and
+    /// does not carry the count one past a period.
+    #[test]
+    fn a_polled_scan_checks_exactly_every_period_across_a_duplicate() {
+        let mut dx = DlIx::default();
+        dx.by_succ.insert(30, (1..=20).collect());
+        let mut st = State::default();
+        for e in 1..=20 {
+            st.subs.insert(e);
+        }
+        // the tenth read is the first half of the duplicate 10
+        ds(&mut st).insert_edge(10, 30);
+        let (mut seen, mut polls) = (0usize, Vec::new());
+        assert!(for_each_reaching_polled(&dx, &st, 30, 10, |e| {
+            match e {
+                None => polls.push(seen),
+                Some(_) => seen += 1,
+            }
+            true
+        }));
+        // 21 reads of 20 entries, with checks after reads 10 and 20, which follow the
+        // entries 10 and 19
+        assert_eq!(seen, 20);
+        assert_eq!(polls, vec![10, 19]);
+    }
+
     #[test]
     fn for_each_reaching_merges_sorted_unique_and_handles_early_stop() {
         let mut dx = DlIx::default();
@@ -9241,7 +9756,7 @@ mod tests {
                 );
             }
             assert_eq!(sink.work, 0);
-            assert_eq!(super::dl(&st).unwrap().blocker_reads, 8);
+            assert_eq!(super::dl(&st).unwrap().scan_reads, 8);
             // Second call: 8 + 8 = 16 -> charges 1 work unit, polls go_on() which sees 1 > 0 -> Aborted
             // even though Charges::stopped() stays false.
             {
@@ -9253,7 +9768,7 @@ mod tests {
                 );
             }
             assert_eq!(sink.work, 1);
-            assert_eq!(super::dl(&st).unwrap().blocker_reads, 0);
+            assert_eq!(super::dl(&st).unwrap().scan_reads, 0);
         }
 
         // Helper building a pre-populated single-context saturation with 4,000 dead G1 clauses
