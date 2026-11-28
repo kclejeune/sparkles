@@ -837,6 +837,17 @@ impl BranchSet {
         self.table.lock().branches.len()
     }
 
+    pub(crate) fn required_suites_for(&self, branch: &str) -> Vec<RequiredSuite> {
+        let t = self.table.lock();
+        if branch == branch::MAIN {
+            t.main.required_suites.clone()
+        } else {
+            t.by_name(branch)
+                .map(|e| e.required_suites.clone())
+                .unwrap_or_default()
+        }
+    }
+
     fn branch_root(&self, id: uuid::Uuid) -> PathBuf {
         self.root.join(BRANCHES_DIR).join(id.to_string())
     }

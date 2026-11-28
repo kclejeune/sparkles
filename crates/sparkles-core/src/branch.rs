@@ -363,6 +363,9 @@ pub struct MergeReport {
     /// a replayed fast-forward: the source commits replayed, in order
     #[serde(skip)]
     pub replayed: Vec<ReplayedCommit>,
+    /// the gate verdict, when the target has required suites (C31)
+    #[serde(skip)]
+    pub gate: Option<crate::guard::GateVerdict>,
 }
 
 /// One commit of a replayed fast-forward.
@@ -397,6 +400,7 @@ impl MergeReport {
             inferences_excluded: None,
             conflicts: None,
             replayed: Vec::new(),
+            gate: None,
         }
     }
 }

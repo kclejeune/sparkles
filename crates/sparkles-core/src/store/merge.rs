@@ -756,6 +756,36 @@ impl Store {
                 None => {}
             }
         }
+        // gate suites (C31): run required checks on the merge candidate
+        if tgt.gate_required() {
+            let gate = tgt.merge_gate().ok_or_else(|| {
+                Error::GateMissing(
+                    "this branch requires gate suites; install the gate \
+                     (sparkles::gate) or remove the requirement"
+                        .into(),
+                )
+            })?;
+            let required = report
+                .target
+                .branch
+                .as_deref()
+                .map(|n| set.required_suites_for(n))
+                .unwrap_or_default();
+            if !required.is_empty() {
+                let base = std::sync::Arc::new(snap.clone());
+                let candidate = std::sync::Arc::new(txn.view());
+                let gate_opts = crate::guard::GateOptions {
+                    deadline: o.deadline,
+                    cancel: o.cancel.clone(),
+                    timeout_per_check: None,
+                };
+                let verdict = gate.check(&base, &candidate, &required, &gate_opts)?;
+                if !verdict.passed {
+                    return Err(Error::GateFailed(Box::new(verdict)));
+                }
+                report.gate = Some(verdict);
+            }
+        }
         // a cancel that came while the changes were applied publishes nothing
         txn.opts.check()?;
         let receipt = txn.commit()?;

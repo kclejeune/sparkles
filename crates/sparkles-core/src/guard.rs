@@ -571,6 +571,22 @@ pub struct GateVerdict {
     pub suites: Vec<SuiteVerdict>,
 }
 
+impl std::fmt::Display for GateVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let failed: Vec<&str> = self
+            .suites
+            .iter()
+            .filter(|s| !s.passed)
+            .map(|s| s.suite_iri.as_str())
+            .collect();
+        if failed.is_empty() {
+            write!(f, "all required gate suites passed")
+        } else {
+            write!(f, "{} required gate suite(s) failed", failed.len())
+        }
+    }
+}
+
 /// Resource bounds for each gate check.
 #[derive(Clone, Debug, Default)]
 pub struct GateOptions {
