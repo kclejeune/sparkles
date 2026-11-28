@@ -646,6 +646,84 @@ fn an_existential_over_the_universal_property_reaches_a_nominal() {
     );
 }
 
+#[test]
+fn a_nominal_key_bound_keeps_both_class_guards_and_all_named_values() {
+    let common = "HasKey(:K (:r :s) ())
+                  SubClassOf(:K ObjectOneOf(:a :b))
+                  DifferentIndividuals(:a :b)
+                  ClassAssertion(:K :a)
+                  ObjectPropertyAssertion(:r :a :outside_r)
+                  ObjectPropertyAssertion(:r :b :outside_r)
+                  ObjectPropertyAssertion(:s :a :outside_s)";
+    for (extra, expected) in [
+        (
+            "ClassAssertion(:K :b) ObjectPropertyAssertion(:s :b :outside_s)",
+            Consistency::Inconsistent,
+        ),
+        ("ClassAssertion(:K :b)", Consistency::Consistent),
+        (
+            "ClassAssertion(ObjectComplementOf(:K) :b) ObjectPropertyAssertion(:s :b :outside_s)",
+            Consistency::Consistent,
+        ),
+    ] {
+        let out = rooted(&format!("{common} {extra}"), false, &[]);
+        assert_eq!(out.consistency, expected, "{extra}");
+    }
+}
+
+#[test]
+fn a_nominal_key_bound_matches_alias_only_edges_from_disjoint_spellings() {
+    let common = "HasKey(:K (:r :s) ())
+                  SubClassOf(:K ObjectOneOf(:a :b))
+                  SubClassOf(:K ObjectOneOf(:alias_a :alias_b))
+                  DifferentIndividuals(:a :b)
+                  ClassAssertion(:K :a)
+                  ClassAssertion(:K :b)
+                  ObjectPropertyAssertion(:r :alias_a :outside_r)
+                  ObjectPropertyAssertion(:r :alias_b :outside_r)
+                  ObjectPropertyAssertion(:s :alias_a :outside_s)
+                  ObjectPropertyAssertion(:s :alias_b :outside_s)";
+    for aliases in [
+        "SameIndividual(:a :alias_a) SameIndividual(:b :alias_b)",
+        "ClassAssertion(ObjectOneOf(:a :b) :alias_a)
+         ClassAssertion(ObjectOneOf(:a :b) :alias_b)
+         DifferentIndividuals(:b :alias_a) DifferentIndividuals(:a :alias_b)",
+    ] {
+        let axioms = axioms(&format!("{common} {aliases}"));
+        for threads in [1, 4] {
+            let mut classifier = Classifier::of(&axioms);
+            let out = classifier
+                .classify(&Limits {
+                    rooted: true,
+                    rooted_merge: false,
+                    expansion: Expansion::Eager,
+                    threads,
+                    ..Limits::default()
+                })
+                .unwrap();
+            assert!(out.complete && !out.stats.dl_rooted_over);
+            assert!(classifier.excluded().is_empty());
+            assert_eq!(
+                out.consistency,
+                Consistency::Inconsistent,
+                "{threads}t: {aliases}"
+            );
+        }
+    }
+}
+
+#[test]
+fn disjoint_universal_has_values_make_the_ontology_inconsistent() {
+    let out = rooted(
+        "DisjointClasses(ObjectHasValue(owl:topObjectProperty :a)
+                         ObjectHasValue(owl:topObjectProperty :b))
+         SubClassOf(:A ObjectUnionOf(:B :C))",
+        false,
+        &[],
+    );
+    assert_eq!(out.consistency, Consistency::Inconsistent);
+}
+
 /// `∃top.A` and `≥1 top.A` are the same class, and the rewriting gives both `∃U.A`. Their
 /// disjointness makes that class empty, and with an element in the domain A is empty,
 /// as HermiT answers for this ontology (row 1304). The set of images alone held one

@@ -7392,15 +7392,17 @@ fn disjoint_union_full_vector_duplicate_does_not_reserve_unused_growth() {
 
     // Variant order in `ClassExpression`:
     //   ObjectSomeValuesFrom < ObjectHasValue < ObjectMinCardinality
-    // So 1 existential + 1,023 distinct `ObjectHasValue` fill `images` to len == cap == 1024
-    // before the trailing equivalent `ObjectMinCardinality(1, top, Some(filler))` is visited.
+    // The 1,023 has-value operands use an ordinary role so that they stay distinct
+    // after retargeting. With the existential they fill the image vector before
+    // the equivalent minimum restriction arrives.
     let first = ClassExpression::ObjectSomeValuesFrom(top.clone(), Box::new(filler.clone()));
     let dup = ClassExpression::ObjectMinCardinality(1, top.clone(), Some(Box::new(filler)));
+    let r = ObjectPropertyExpression::Property(ObjectProperty::new("urn:tierd1291:FullVecRole"));
     let mut base_ops = std::collections::BTreeSet::new();
     base_ops.insert(first);
     for i in 0..1023usize {
         base_ops.insert(ClassExpression::ObjectHasValue(
-            top.clone(),
+            r.clone(),
             Individual::anonymous(format!("fv{i}")),
         ));
     }

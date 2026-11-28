@@ -77,6 +77,8 @@ pub struct Reduction {
     /// the generated hub individual if this reduction introduced `owl:topObjectProperty`
     /// via `⊤ ⊑ ∃U.{hub}`, identifying the generated hub by provenance rather than prefix
     pub hub: Option<NamedIndividual>,
+    /// A restricted key's original index and the original axiom that bounds its subjects.
+    key_bounds: BTreeMap<usize, usize>,
     /// accumulated heap bytes owned inside `self.axioms` elements (strings, `BTreeSet`s,
     /// `Box`ed expressions, and chain vectors), excluding `self.axioms`'s own `Vec` buffer
     axiom_heap_bytes: usize,
@@ -95,6 +97,7 @@ impl Reduction {
                     .saturating_mul(std::mem::size_of::<usize>()),
             )
             .saturating_add(self.replaced.capacity())
+            .saturating_add(btree_map_bytes::<usize, usize>(self.key_bounds.len()))
             .saturating_add(self.hub.as_ref().map_or(0, |h| h.as_str().len()))
     }
 
@@ -130,13 +133,19 @@ impl Reduction {
     ) -> Result<bool, Error> {
         use std::mem::size_of;
 
-        let start = |k: &AxiomKind| excluded.partition_point(|e| e.axiom < *k);
-        let reported = |k: &AxiomKind| excluded.get(start(k)).is_some_and(|e| e.axiom == *k);
+        let report = excluded.as_slice();
+        let start = |k: &AxiomKind| report.partition_point(|e| e.axiom < *k);
+        let reported = |k: &AxiomKind| report.get(start(k)).is_some_and(|e| e.axiom == *k);
         if excluded.is_empty() {
             return Ok(false);
         }
         let matches = self.axioms.iter().filter(|k| reported(k)).count();
-        if matches == 0 {
+        if matches == 0
+            && !self
+                .key_bounds
+                .values()
+                .any(|&bound| !self.replaced[bound] && reported(axioms[bound]))
+        {
             return Ok(false);
         }
 
@@ -145,7 +154,7 @@ impl Reduction {
         admit(scratch)?;
         let mut dropped = vec![false; excluded.len()];
         let mut first = BTreeMap::new();
-        let range = |k: &AxiomKind| start(k)..excluded.partition_point(|e| e.axiom <= *k);
+        let range = |k: &AxiomKind| start(k)..report.partition_point(|e| e.axiom <= *k);
         for (k, &origin) in self.axioms.iter().zip(&self.origin) {
             let entries = range(k);
             if entries.is_empty() {
@@ -164,13 +173,25 @@ impl Reduction {
                 dropped[range(k)].fill(false);
             }
         }
-        let report = excluded.as_slice();
         let restored = || {
-            first.iter().flat_map(|(&origin, indices)| {
-                indices
-                    .iter()
-                    .filter_map(move |&i| report.get(i).map(|e| (axioms[origin], &e.gap)))
-            })
+            let key_gaps = self.key_bounds.iter().filter_map(|(&key, &bound)| {
+                if first.contains_key(&key) {
+                    return None;
+                }
+                let missing = first.contains_key(&bound)
+                    || (!self.replaced[bound] && reported(axioms[bound]));
+                static GAP: Gap =
+                    Gap::Partial("the axiom bounding this key's subjects was not fully used");
+                missing.then_some((axioms[key], &GAP))
+            });
+            first
+                .iter()
+                .flat_map(|(&origin, indices)| {
+                    indices
+                        .iter()
+                        .filter_map(move |&i| report.get(i).map(|e| (axioms[origin], &e.gap)))
+                })
+                .chain(key_gaps)
         };
         let (entries, bytes) = restored().fold(
             (dropped.iter().filter(|&&drop| !drop).count(), 0usize),
@@ -655,6 +676,8 @@ impl Cx {
                 };
                 C::ObjectAllValuesFrom(self.ope(p), Box::new(inner))
             }
+            // Every element reaches the denotation of i through the universal property.
+            C::ObjectHasValue(p, _) if is_top(p) => C::Class(Class::thing()),
             C::ObjectHasValue(p, i) => C::ObjectHasValue(self.ope(p), i.clone()),
             C::ObjectHasSelf(p) if is_top(p) => return Ok(Err(())),
             C::ObjectHasSelf(p) => C::ObjectHasSelf(p.clone()),
@@ -1121,6 +1144,7 @@ fn estimate_ce_polled<E, F: FnMut() -> Result<(), E>>(
                 .saturating_add(std::mem::size_of::<ClassExpression>())
                 .saturating_add(h)
         }
+        C::ObjectHasValue(p, _) if is_top(p) => vocab::OWL_THING.len(),
         C::ObjectHasValue(p, i) => ope_rewritten_bytes(p).saturating_add(ind_retained_bytes(i)),
         C::ObjectHasSelf(p) if is_top(p) => return Ok(Err(())),
         C::ObjectHasSelf(p) => p.named().as_str().len(),
@@ -2293,6 +2317,175 @@ fn blocked<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     }
 }
 
+/// One enumeration of named individuals that bounds a key class.
+#[derive(Clone, Copy)]
+struct KeyBound<'a> {
+    class: &'a ClassExpression,
+    individuals: &'a BTreeSet<Individual>,
+    origin: Option<usize>,
+}
+
+/// The hash indexes structurally equal key expressions. Every hit still compares the
+/// expression, and equal-hash entries stay in original axiom order.
+type KeyBounds<'a> = BTreeMap<(u64, usize), KeyBound<'a>>;
+
+/// Finds one positive enumeration. Taking a conjunct is sound, whereas the spelled names
+/// in two enumerations cannot be intersected because different names can denote one element.
+fn named_nominal<'a, E, P: FnMut() -> Result<(), E>>(
+    c: &'a ClassExpression,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<Option<&'a BTreeSet<Individual>>, E> {
+    poller.tick()?;
+    match c {
+        ClassExpression::ObjectOneOf(inds) if !inds.is_empty() => {
+            for i in inds {
+                poller.tick()?;
+                if !matches!(i, Individual::Named(_)) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(inds))
+        }
+        ClassExpression::ObjectIntersectionOf(cs) => {
+            for c in cs {
+                if let Some(inds) = named_nominal(c, poller)? {
+                    return Ok(Some(inds));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Indexes a subclass's whole left side or each of an equivalence's operands. The proof of
+/// the bound uses only the positive nominal expression found on the other side.
+fn index_key_bounds<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    k: &'a AxiomKind,
+    origin: usize,
+    bounds: &mut KeyBounds<'a>,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<bool, E> {
+    let mut save = |class, individuals, poller: &mut Poller<'_, E, P>| {
+        let hash = hash_ce_polled(class, poller)?;
+        let len = bounds.len();
+        let old = btree_map_bytes::<(u64, usize), KeyBound<'_>>(len);
+        let new = btree_map_bytes::<(u64, usize), KeyBound<'_>>(len + 1);
+        if !budget.try_add(new.saturating_sub(old)) {
+            return Ok(false);
+        }
+        bounds.insert(
+            (hash, len),
+            KeyBound {
+                class,
+                individuals,
+                origin: Some(origin),
+            },
+        );
+        Ok(true)
+    };
+    match k {
+        AxiomKind::SubClassOf(sub, sup) => {
+            if let Some(inds) = named_nominal(sup, poller)? {
+                return save(sub, inds, poller);
+            }
+        }
+        AxiomKind::EquivalentClasses(cs) => {
+            for c in cs {
+                if let Some(inds) = named_nominal(c, poller)? {
+                    for class in cs {
+                        if !save(class, inds, poller)? {
+                            return Ok(false);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(true)
+}
+
+fn key_bound<'a, E, P: FnMut() -> Result<(), E>>(
+    c: &'a ClassExpression,
+    bounds: &KeyBounds<'a>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<Option<KeyBound<'a>>, E> {
+    if let Some(individuals) = named_nominal(c, poller)? {
+        return Ok(Some(KeyBound {
+            class: c,
+            individuals,
+            origin: None,
+        }));
+    }
+    let hash = hash_ce_polled(c, poller)?;
+    for bound in bounds
+        .range((hash, 0)..=(hash, usize::MAX))
+        .map(|(_, bound)| bound)
+    {
+        if eq_ce_polled(c, bound.class, poller)? {
+            return Ok(Some(*bound));
+        }
+    }
+    Ok(None)
+}
+
+/// Collects the subjects of one bound with the same canonical names as the key's full
+/// value domain. The tree orders and deduplicates their representatives one at a time.
+fn key_subjects<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    inds: &'a BTreeSet<Individual>,
+    canon: Option<&'a super::index::CanonMap>,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<Option<(Vec<&'a NamedIndividual>, usize)>, E> {
+    let mut subjects: BTreeSet<&NamedIndividual> = BTreeSet::new();
+    let mut tree_bytes = 0;
+    for i in inds {
+        poller.tick()?;
+        let Individual::Named(i) = i else {
+            unreachable!("named bound")
+        };
+        let i = canon.and_then(|c| c.get(i)).unwrap_or(i);
+        if !subjects.contains(&i) {
+            let bytes = btree_set_bytes::<&NamedIndividual>(subjects.len() + 1);
+            if !budget.try_add(bytes - tree_bytes) {
+                return Ok(None);
+            }
+            subjects.insert(i);
+            tree_bytes = bytes;
+        }
+    }
+    let Some(bytes) = subjects
+        .len()
+        .checked_mul(std::mem::size_of::<&NamedIndividual>())
+    else {
+        return Ok(None);
+    };
+    if !budget.try_add(bytes) {
+        return Ok(None);
+    }
+    let mut sorted = Vec::with_capacity(subjects.len());
+    for i in subjects {
+        poller.tick()?;
+        sorted.push(i);
+    }
+    budget.release(tree_bytes);
+    Ok(Some((sorted, bytes)))
+}
+
+fn key_axiom_count(subjects: usize, values: usize, roles: usize) -> Option<usize> {
+    if subjects < 2 {
+        return Some(0);
+    }
+    let previous = subjects - 1;
+    let pairs = subjects.checked_mul(previous)? / 2;
+    roles
+        .checked_mul(previous)?
+        .checked_add(pairs.checked_mul(roles.checked_mul(values)?.checked_add(1)?)?)
+}
+
 /// The rewriting of the axioms for a rooted run, or `None` when no axiom needs it, when
 /// the ontology has no axiom that needs case analysis, which the Horn rules take, when
 /// something keeps Tier D from it anyway, or when an axiom has no reduction or the keys'
@@ -2334,13 +2527,17 @@ pub fn plan_budgeted<'a, E>(
     // an inclusion in the top property alone needs no rewriting, since the run takes it
     // as an axiom that adds nothing (roadmap item 1282)
     let mut needed = false;
+    let mut has_keys = false;
     for &k in axioms {
         poller.tick()?;
-        if (!super::index::top_inclusion(k) && ax_has_top_polled(k, &mut poller)?)
-            || matches!(k, AxiomKind::HasKey(_, ops, dps) if !ops.is_empty() && dps.is_empty())
-        {
+        has_keys |=
+            matches!(k, AxiomKind::HasKey(_, ops, dps) if !ops.is_empty() && dps.is_empty());
+        if has_keys {
             needed = true;
             break;
+        }
+        if !needed {
+            needed = !super::index::top_inclusion(k) && ax_has_top_polled(k, &mut poller)?;
         }
     }
     if !needed {
@@ -2352,7 +2549,8 @@ pub fn plan_budgeted<'a, E>(
         admit,
     };
     let mut inds: BTreeSet<&'a NamedIndividual> = BTreeSet::new();
-    for &k in axioms {
+    let mut bounds = KeyBounds::new();
+    for (i, &k) in axioms.iter().enumerate() {
         poller.tick()?;
         // an inclusion in a top property is dropped below, and its subproperty, such as
         // a data property, keeps nothing from the rewriting
@@ -2363,6 +2561,9 @@ pub fn plan_budgeted<'a, E>(
             Blocked::Ok => {}
             Blocked::Ineligible => return Ok(Plan::NotNeeded),
             Blocked::BudgetDeclined => return Ok(Plan::Declined),
+        }
+        if has_keys && !index_key_bounds(k, i, &mut bounds, &mut budget, &mut poller)? {
+            return Ok(Plan::Declined);
         }
     }
     let mut has_disj = false;
@@ -2427,7 +2628,6 @@ pub fn plan_budgeted<'a, E>(
     budget.release(inds_tree_bytes);
 
     let n = inds.len();
-    let pairs = n * n.saturating_sub(1) / 2;
     let limit = memory.map_or(KEY_AXIOMS, |m| (m / AXIOM_BYTES).min(KEY_AXIOMS));
     if !budget.try_add(axioms.len()) {
         return Ok(Plan::Declined);
@@ -2438,6 +2638,7 @@ pub fn plan_budgeted<'a, E>(
         origin: Vec::new(),
         replaced: vec![false; axioms.len()],
         hub: None,
+        key_bounds: BTreeMap::new(),
         axiom_heap_bytes: 0,
     };
     let mut any_replaced = false;
@@ -2449,11 +2650,37 @@ pub fn plan_budgeted<'a, E>(
         if let AxiomKind::HasKey(c, ops, _) = k
             && !ops.is_empty()
         {
-            let m = ops.len();
-            total = total.saturating_add(m.saturating_mul(n).saturating_mul(pairs + 1) + pairs);
-            if total > limit {
-                return Ok(Plan::Declined);
+            let mut subject_storage = Vec::new();
+            let mut subject_bytes = 0;
+            let mut subjects = inds.as_slice();
+            if let Some(bound) = key_bound(c, &bounds, &mut poller)? {
+                let Some((names, bytes)) =
+                    key_subjects(bound.individuals, canon, &mut budget, &mut poller)?
+                else {
+                    return Ok(Plan::Declined);
+                };
+                subject_storage = names;
+                subject_bytes = bytes;
+                if subject_storage.len() < n {
+                    subjects = &subject_storage;
+                    if let Some(origin) = bound.origin {
+                        let len = out.key_bounds.len();
+                        let old = btree_map_bytes::<usize, usize>(len);
+                        let new = btree_map_bytes::<usize, usize>(len + 1);
+                        if !budget.try_add(new.saturating_sub(old)) {
+                            return Ok(Plan::Declined);
+                        }
+                        out.key_bounds.insert(i, origin);
+                    }
+                }
             }
+            let Some(count) = key_axiom_count(subjects.len(), n, ops.len()) else {
+                return Ok(Plan::Declined);
+            };
+            let Some(next) = total.checked_add(count).filter(|&n| n <= limit) else {
+                return Ok(Plan::Declined);
+            };
+            total = next;
             let Ok(c_rewritten_heap) = estimate_ce_polled(c, &mut poller)? else {
                 return Ok(Plan::NotNeeded);
             };
@@ -2543,6 +2770,7 @@ pub fn plan_budgeted<'a, E>(
                 key_c,
                 ops,
                 &inds,
+                subjects,
                 i,
                 &mut out,
                 &mut budget,
@@ -2550,6 +2778,8 @@ pub fn plan_budgeted<'a, E>(
             )?;
             drop(owned_name);
             budget.release(owned_name_len);
+            drop(subject_storage);
+            budget.release(subject_bytes);
             if !ok {
                 return Ok(Plan::Declined);
             }
@@ -2576,6 +2806,9 @@ pub fn plan_budgeted<'a, E>(
     }
     drop(inds);
     budget.release(inds_vec_bytes);
+    let bounds_bytes = btree_map_bytes::<(u64, usize), KeyBound<'_>>(bounds.len());
+    drop(bounds);
+    budget.release(bounds_bytes);
 
     if let Some(i) = first_use {
         let hub_len = HUB_IRI.len();
@@ -2692,13 +2925,14 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     c: &ClassExpression,
     ops: &BTreeSet<ObjectPropertyExpression>,
     inds: &[&NamedIndividual],
+    subjects: &[&NamedIndividual],
     origin_i: usize,
     out: &mut Reduction,
     budget: &mut PlanBudget<'_, F>,
     poller: &mut Poller<'_, E, P>,
 ) -> Result<bool, E> {
     use ClassExpression as C;
-    if inds.len() < 2 {
+    if subjects.len() < 2 {
         return Ok(true);
     }
     let one = |i: &NamedIndividual| {
@@ -2728,7 +2962,7 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
         |j: usize, a: usize, b: usize| m_prefix + dec_len(j) + 1 + dec_len(a) + 1 + dec_len(b);
     let v = |j: usize, b: usize| exact_v_class(k, j, b, v_len(j, b));
     let m_cls = |j: usize, a: usize, b: usize| exact_m_class(k, j, a, b, m_len(j, a, b));
-    for (b, &ib) in inds.iter().enumerate().skip(1) {
+    for (b, &ib) in subjects.iter().enumerate().skip(1) {
         let ib_len = ib.as_str().len();
         for (j, r) in ops.iter().enumerate() {
             poller.tick()?;
@@ -2750,9 +2984,9 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
         }
     }
     let body_node = btree_set_bytes::<ClassExpression>(2usize.saturating_add(ops.len()));
-    for (a, &ia) in inds.iter().enumerate() {
+    for (a, &ia) in subjects.iter().enumerate() {
         let ia_len = ia.as_str().len();
-        for (b, &ib) in inds.iter().enumerate().skip(a + 1) {
+        for (b, &ib) in subjects.iter().enumerate().skip(a + 1) {
             let mut m_total_len = 0usize;
             for (j, r) in ops.iter().enumerate() {
                 let r_len = ope_rewritten_bytes(r);
@@ -2841,6 +3075,218 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key_input(class: &str, bound: &str) -> Vec<Axiom> {
+        crate::ofn_read::parse(&format!(
+            "Prefix(:=<urn:test:>)
+             Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+             Ontology(
+               HasKey({class} (:r :s) ())
+               {bound}
+               SubClassOf(:Q ObjectUnionOf(:A :B))
+               Declaration(NamedIndividual(:a))
+               Declaration(NamedIndividual(:b))
+               Declaration(NamedIndividual(:v0))
+               Declaration(NamedIndividual(:v1))
+             )",
+        ))
+        .unwrap()
+        .axioms
+    }
+
+    fn key_rules(red: &Reduction) -> usize {
+        red.axioms
+            .iter()
+            .zip(&red.origin)
+            .filter(|(a, origin)| **origin == 0 && matches!(a, AxiomKind::SubClassOf(..)))
+            .count()
+    }
+
+    #[test]
+    fn key_reduction_bounds_the_subjects_by_one_positive_named_enumeration() {
+        let cases = [
+            (":K", "EquivalentClasses(:K ObjectOneOf(:a :b))", 11),
+            (
+                ":K",
+                "SubClassOf(:K ObjectIntersectionOf(:Gate ObjectOneOf(:a :b)))",
+                11,
+            ),
+            (
+                ":K",
+                "SubClassOf(:K ObjectOneOf(:a :b)) SubClassOf(:K ObjectOneOf(:v0 :v1))",
+                11,
+            ),
+            (
+                "ObjectUnionOf(:K :U)",
+                "SubClassOf(ObjectUnionOf(:K :U) ObjectOneOf(:a :b))",
+                11,
+            ),
+            ("owl:Thing", "SubClassOf(owl:Thing ObjectOneOf(:a :b))", 11),
+            (":K", "SubClassOf(ObjectOneOf(:a :b) :K)", 60),
+            (
+                ":K",
+                "SubClassOf(ObjectIntersectionOf(:K :Gate) ObjectOneOf(:a :b))",
+                60,
+            ),
+            (
+                ":K",
+                "SubClassOf(:K ObjectUnionOf(:Gate ObjectOneOf(:a :b)))",
+                60,
+            ),
+            (":K", "SubClassOf(:K ObjectOneOf(:a :b _:blank))", 60),
+        ];
+        for (class, bound, expected) in cases {
+            let input = key_input(class, bound);
+            let axioms: Vec<_> = input.iter().map(|a| &a.kind).collect();
+            let red = plan(&axioms, None, None).unwrap();
+            assert_eq!(key_rules(&red), expected, "{bound}");
+            assert!(!red.replaced[1], "the bound is retained: {bound}");
+        }
+    }
+
+    #[test]
+    fn a_key_subject_bound_keeps_its_origin_and_checks_its_report() {
+        let input = key_input(
+            ":K",
+            "SubClassOf(:K ObjectIntersectionOf(ObjectOneOf(:a :b)
+                   ObjectHasValue(owl:topObjectProperty :a)))",
+        );
+        let axioms: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let red = plan(&axioms, None, None).unwrap();
+        assert_eq!(red.key_bounds.get(&0), Some(&1));
+        assert_eq!(key_rules(&red), 11);
+        let rewritten = red
+            .axioms
+            .iter()
+            .zip(&red.origin)
+            .find(|(a, i)| **i == 1 && matches!(a, AxiomKind::SubClassOf(..)))
+            .unwrap()
+            .0;
+        let mut excluded = vec![Excluded {
+            axiom: rewritten.clone(),
+            gap: Gap::Partial("test bound gap"),
+        }];
+        assert!(
+            red.restore(&axioms, &mut excluded, &mut |_| Ok(()))
+                .unwrap()
+        );
+        assert_eq!(excluded.len(), 2);
+        for original in &axioms[..2] {
+            assert!(
+                excluded
+                    .iter()
+                    .any(|e| e.axiom == **original && matches!(e.gap, Gap::Partial(_)))
+            );
+        }
+
+        let input = key_input(":K", "SubClassOf(:K ObjectOneOf(:a :b))");
+        let axioms: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let red = plan(&axioms, None, None).unwrap();
+        let mut excluded = vec![Excluded {
+            axiom: axioms[1].clone(),
+            gap: Gap::Partial("test unreplaced bound gap"),
+        }];
+        assert!(
+            red.restore(&axioms, &mut excluded, &mut |_| Ok(()))
+                .unwrap()
+        );
+        assert!(
+            excluded
+                .iter()
+                .any(|e| e.axiom == *axioms[0] && matches!(e.gap, Gap::Partial(_)))
+        );
+    }
+
+    #[test]
+    fn a_bound_with_one_canonical_subject_needs_no_key_rule() {
+        let input = key_input(":K", "SubClassOf(:K ObjectOneOf(:a :b))");
+        let axioms: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let [a, b] = ["urn:test:a", "urn:test:b"].map(NamedIndividual::new);
+        let canon = super::super::index::CanonMap::new_from_parts(
+            vec![a.clone()],
+            [(a, 0), (b, 0)].into_iter().collect(),
+            None,
+            0,
+            0,
+        );
+        let red = plan(&axioms, None, Some(&canon)).unwrap();
+        assert_eq!(key_rules(&red), 0);
+        assert!(red.replaced[0] && !red.replaced[1]);
+        assert_eq!(red.key_bounds.get(&0), Some(&1));
+    }
+
+    #[test]
+    fn collecting_wide_key_subjects_admits_and_polls_the_deduplication() {
+        let inds = (0..3 * POLL_WORK)
+            .map(|i| Individual::named(format!("urn:test:i{i}")))
+            .collect();
+        let mut poller = Poller {
+            steps: 0,
+            poll: &mut || Ok::<_, ()>(()),
+        };
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |n| n == 0,
+        };
+        assert!(
+            key_subjects(&inds, None, &mut budget, &mut poller)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(budget.held, 0);
+
+        let mut calls = 0;
+        let mut poll = || {
+            calls += 1;
+            if calls == 2 { Err(()) } else { Ok(()) }
+        };
+        let mut poller = Poller {
+            steps: 0,
+            poll: &mut poll,
+        };
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |_| true,
+        };
+        assert!(key_subjects(&inds, None, &mut budget, &mut poller).is_err());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_universal_has_value_keeps_its_individual_without_asking_for_the_hub() {
+        let input = crate::ofn_read::parse(
+            "Prefix(:=<urn:test:>)
+             Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+             Ontology(
+               SubClassOf(:A ObjectHasValue(ObjectInverseOf(owl:topObjectProperty) :only))
+               SubClassOf(:A ObjectUnionOf(:B :C))
+               SubClassOf(:X ObjectSomeValuesFrom(owl:topObjectProperty :A))
+             )",
+        )
+        .unwrap();
+        let axioms: Vec<_> = input.axioms.iter().map(|axiom| &axiom.kind).collect();
+        let red = plan(&axioms[..2], None, None).unwrap();
+        assert_eq!(red.replaced, [true, false]);
+        assert!(red.hub.is_none());
+        let thing = ClassExpression::Class(Class::thing());
+        let a = ClassExpression::Class(Class::new("urn:test:A"));
+        assert!(
+            red.axioms
+                .contains(&AxiomKind::SubClassOf(a, thing.clone()))
+        );
+        assert!(red.axioms.contains(&AxiomKind::ClassAssertion(
+            thing,
+            Individual::named("urn:test:only"),
+        )));
+
+        let red = plan(&axioms, None, None).unwrap();
+        assert!(red.hub.is_some());
+        let symmetry = AxiomKind::SymmetricObjectProperty(ObjectPropertyExpression::Property(u()));
+        let pos = red.axioms.iter().position(|a| *a == symmetry).unwrap();
+        assert_eq!(red.origin[pos], 2, "the genuine universal use owns the hub");
+    }
 
     #[test]
     fn polled_hash_and_eq_match_structural_eq_and_stop_on_poll_error() {

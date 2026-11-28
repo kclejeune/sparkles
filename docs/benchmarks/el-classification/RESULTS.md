@@ -34,6 +34,38 @@ their conclusions. Total DL work increased by 7.2% and 17.5%. A maximum of two w
 three neighbours can introduce three alternative equalities into subsequent inferences.
 Item 1232 tracks the cost of repeated products.
 
+## Recovered bounds after repaired selection
+
+On Boat `bx_z8s55a5v`, the rooted classifier ran the original generated
+s2-g2-011 and the prepared shoi-022 with its equal individuals already merged.
+All rows used eager expansion, unmerged classifier settings, Rust 1.99.1
+and Boxington 1.29.1. The baseline is `a599af6a`. Baseline work comes from
+the same input and settings at a diagnostic cap of 2,000,000 because the
+524,288-conclusion cap stops those runs. The recovered runs use 524,288 and
+finish with no differences against HermiT in consistency, unsatisfiability
+or named-class subsumptions.
+
+| Fixture | Selection | Threads | Baseline conclusions | Recovered conclusions |
+|---|---|---:|---:|---:|
+| s2-g2-011 | Repaired | 1 and 4 | 789,533 | 43,228 |
+| s2-g2-011 | Off | 1 and 4 | 786,388 | 42,114 |
+| shoi-022 premerged | Repaired | 1 and 4 | 549,214 | 512,956 |
+
+The raised-bound control with item 1406's equality pruning alone needed
+759,341 conclusions for s2-g2-011 and 514,970 for premerged shoi-022 at four
+threads. Item 1337's notice deferral alone in its development build left the
+two repaired-selection eager inputs over the fixed cap, at 787,135 and
+549,147 conclusions at the raised cap. The [F24 argument](../../specs/F24-owl-classification/SPEC.md#recovered-bounds-after-repaired-selection)
+describes the key and promotion reductions.
+
+The public fixture comparison ran one cautious thread and four eager threads.
+All 76 nominal fixtures and all 50 SHOI fixtures gave exact HermiT taxonomies.
+The SHOI comparison enabled shared facts, constant merging and equality splitting.
+On the 393 generated key and top-property inputs Sparkles could parse, seven
+additional configurations finished and agreed with HermiT. Every previously
+exact configuration remained exact. The two recorded differences for
+s2-g2-150 were present in both versions.
+
 ## Rooted equality pruning on ORE 2015 DL development files
 
 This Boat census is a working measurement of derived work and taxonomy

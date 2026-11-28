@@ -9,7 +9,7 @@
 //! families that the classifier takes whole are counted in [`HORN_WHOLE`], so that a rule
 //! that stops taking a case shows.
 
-use sparkles_owl::classify::{Classifier, Expansion, Limits};
+use sparkles_owl::classify::{Classifier, Consistency, Expansion, Limits, Tier};
 use sparkles_owl::model::*;
 use sparkles_owl::ofn_read;
 use std::collections::{BTreeMap, BTreeSet};
@@ -462,6 +462,100 @@ fn a_context_that_gives_way_keeps_shq_041_within_the_bound_without_the_order() {
                 }
             }
             assert_eq!(got, want, "{threads} threads, {expansion:?}");
+        }
+    }
+}
+
+/// The repaired selection switches are cached per process. Run the checked arms in two
+/// copies of this test binary so every worker sees the requested settings.
+#[test]
+fn the_repaired_selection_regressions_finish_with_hermits_taxonomies() {
+    const ARM: &str = "SPARKLES_TEST_REPAIR_BOUNDS_ARM";
+    const TEST: &str = "the_repaired_selection_regressions_finish_with_hermits_taxonomies";
+    let Some(arm) = std::env::var_os(ARM) else {
+        for select in ["1", "0"] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(ARM, select)
+                .env("SPARKLES_ROOTED_SELECT_GROUND", select)
+                .env("SPARKLES_ROOTED_SEL_PARTNERS_X", select)
+                .env("SPARKLES_ROOTED_GROUND_BODY_CUT", "1")
+                .env("SPARKLES_ROOTED_JOIN_EXEMPT", "2")
+                .env("SPARKLES_ROOTED_SHARED_FACTS", "0")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "selection {select} failed:\n{}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr),
+            );
+        }
+        return;
+    };
+    let dir = fixtures().with_file_name("dl_repair_bounds");
+    let mut cases = vec![("s2-g2-011", dir.join("s2-g2-011.hermit.ofn"))];
+    if arm == "1" {
+        cases.push(("shoi-022-merged", fixtures().join("shoi-022.hermit.ofn")));
+    }
+
+    const BOUND: usize = 524_288;
+    for (case, reference_path) in cases {
+        let doc =
+            ofn_read::parse(&std::fs::read_to_string(dir.join(format!("{case}.ofn"))).unwrap())
+                .unwrap();
+        let mut classes = BTreeSet::from([THING.to_owned(), NOTHING.to_owned()]);
+        classes.extend(doc.axioms.iter().filter_map(|a| match &a.kind {
+            AxiomKind::Declaration(Entity::Class(c)) => Some(c.as_str().to_owned()),
+            _ => None,
+        }));
+        let want = reference(&std::fs::read_to_string(reference_path).unwrap(), &classes);
+        for threads in [1, 4] {
+            let mut classifier = Classifier::of(&doc.axioms);
+            let out = classifier
+                .classify(&Limits {
+                    rooted: true,
+                    rooted_merge: false,
+                    rooted_eq_split: false,
+                    dl_work: Some(BOUND),
+                    threads,
+                    expansion: Expansion::Eager,
+                    ..Limits::default()
+                })
+                .unwrap();
+            let at = format!("{case} {threads}t eager");
+            assert!(
+                out.complete && !out.stats.dl_rooted_over,
+                "{at}: {:?}",
+                out.stats
+            );
+            assert!(
+                !out.stats.dl_rooted_declined && !out.stats.dl_over_budget,
+                "{at}"
+            );
+            assert!(
+                classifier.excluded().is_empty(),
+                "{at}: {:?}",
+                classifier.excluded()
+            );
+            assert_eq!(out.stats.tier, Tier::Disjunctive, "{at}");
+            assert_eq!(out.consistency, Consistency::Consistent, "{at}");
+            assert!(
+                out.stats.dl_work + out.stats.dl_rooted_spent <= BOUND,
+                "{at}"
+            );
+            let mut got = BTreeSet::new();
+            for a in &classes {
+                for b in &classes {
+                    if out
+                        .taxonomy
+                        .is_subclass(&Class::new(a.as_str()), &Class::new(b.as_str()))
+                    {
+                        got.insert((a.clone(), b.clone()));
+                    }
+                }
+            }
+            assert_eq!(got, want, "{at}: taxonomy differs from HermiT");
         }
     }
 }
