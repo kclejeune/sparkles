@@ -69,7 +69,17 @@ pub fn refuses(
     roles: Roles<'_>,
     stop: &dyn Fn() -> bool,
 ) -> Result<bool, Halt> {
-    Ok(refusing(candidates, it, roles, stop)?.is_some())
+    Ok(refusing(candidates, it, roles, stop, true)?.is_some())
+}
+
+/// The same coverage check for an unrooted run newly eligible through diagonals.
+pub(super) fn unrooted_refuses(
+    candidates: &[&AxiomKind],
+    it: &Interner,
+    ax: &Axioms,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, Halt> {
+    Ok(refusing(candidates, it, Roles::El(ax), stop, false)?.is_some())
 }
 
 /// The candidate that [`refuses`] refuses for, the first one.
@@ -78,6 +88,7 @@ fn refusing(
     it: &Interner,
     roles: Roles<'_>,
     stop: &dyn Fn() -> bool,
+    require_individual: bool,
 ) -> Result<Option<usize>, Halt> {
     let (reduction, role_axioms, el) = match roles {
         Roles::El(ax) => (None, candidates, Some(ax)),
@@ -98,7 +109,7 @@ fn refusing(
         }
         if takes {
             // the run is rooted, as the normalization reads it, only with an individual
-            if !it.individuals.is_empty() {
+            if !require_individual || !it.individuals.is_empty() {
                 return Ok(Some(i));
             }
             for k in candidates {
@@ -624,8 +635,8 @@ impl<'a> Scan<'a> {
                     self.td(g, d + 1, inner, f);
                 }
             }
-            C::ObjectHasValue(p, _) => self.td_role(p, f),
-            // self restrictions and data restrictions
+            C::ObjectHasValue(p, _) | C::ObjectHasSelf(p) => self.td_role(p, f),
+            // data restrictions
             _ => f.other = true,
         }
     }
@@ -1638,8 +1649,8 @@ mod tests {
     }
 
     #[test]
-    fn a_counting_axiom_with_a_self_restriction_does_not_refuse() {
-        assert!(!check(&[sub(
+    fn a_counting_axiom_with_a_self_restriction_keeps_its_horn_share() {
+        assert!(check(&[sub(
             C::ObjectHasSelf(prop("t")),
             min(2, "r", None)
         )]));
@@ -2041,7 +2052,7 @@ mod tests {
         for (name, input) in &inputs {
             let (it, ax, outside) = built(input);
             let refs: Vec<&AxiomKind> = outside.iter().collect();
-            let Some(i) = refusing(&refs, &it, Roles::El(&ax), &|| false).unwrap() else {
+            let Some(i) = refusing(&refs, &it, Roles::El(&ax), &|| false, true).unwrap() else {
                 // an axiom that only counting keeps from the rooted rules and that the Horn
                 // rules take, which the check misses
                 if let (Some(without), Some(with)) = (tier_d(input, false), tier_d(input, true)) {
@@ -2063,9 +2074,15 @@ mod tests {
             if let Some(flags) = tier_d(input, false) {
                 assert!(!flags[i], "{at}: the rooted rules without counting take it");
             }
-            if let Some(flags) = tier_d(input, true) {
+            if let Some(flags) = tier_d(input, true)
+                && !flags[i]
+            {
+                // The counted retry can leave out an axiom that itself contains a
+                // diagonal. An axiom without one must still be taken by the retry.
+                let mut signature = Signature::default();
+                signature.axiom(refs[i]);
                 assert!(
-                    flags[i],
+                    signature.2,
                     "{at}: the rooted rules with counting leave it out"
                 );
             }

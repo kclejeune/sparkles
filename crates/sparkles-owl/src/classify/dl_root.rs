@@ -547,7 +547,10 @@ fn inv_of<'a>(ix: &'a Index, dx: &'a DlIx) -> impl Fn(Role) -> Option<Role> + Co
 #[cfg(test)]
 #[inline]
 fn lit<S: Sink>(ix: &Index, out: &S, l: XLit) -> Made {
-    out.dl().lits.lit(l, inv_of(ix, dix(ix)))
+    out.dl().lits.lit(
+        super::dl_rules::diagonal_literal(ix, l),
+        inv_of(ix, dix(ix)),
+    )
 }
 
 /// The literal of a ground atom `a(u)`.
@@ -613,7 +616,11 @@ fn map_vec_push_keys_bound_with<K: Eq + std::hash::Hash>(
 /// The literal of `l`, pre-admitting and revalidating any `Lits` growth against `out`.
 #[inline]
 fn lit_admitted<S: Sink>(ix: &Index, out: &mut S, l: XLit) -> Option<Made> {
-    admit_lit(l, inv_of(ix, dix(ix)), out)
+    admit_lit(
+        super::dl_rules::diagonal_literal(ix, l),
+        inv_of(ix, dix(ix)),
+        out,
+    )
 }
 
 /// The literal of a ground atom `a(u)`, pre-admitting any `Lits` growth against `out`.
@@ -4234,7 +4241,7 @@ fn root_pred_of_admitted<S: Sink>(
             };
             let made = match guard.as_deref_mut() {
                 Some(g) => {
-                    let Some(m) = super::dl_clause::admit_lit(w, inv, g) else {
+                    let Some(m) = lit_admitted(ix, g, w) else {
                         drop(ground);
                         drop(head);
                         g.release_to(found.held_bytes());
@@ -12307,6 +12314,84 @@ pub(super) mod tests {
                 } else {
                     assert_eq!(after, expected, "the control still constructs the product");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_mixed_equality_makes_the_diagonal_in_both_arrival_orders() {
+        use super::super::dl_eq::Eqs;
+
+        let mut sig = Sig::new();
+        let [p, q, a, b] = ["P", "Q", "A", "B"].map(|n| sig.class(n));
+        let nominal = sig.ind("u");
+        let property = ObjectProperty::new("urn:t:r");
+        let role = sig.it.role(RoleName::Object(property.clone()));
+        let inverse = sig.it.role(RoleName::Inverse(property));
+        let diagonal = sig.it.node(Node::SelfLoop(role));
+        sig.sub(diagonal, diagonal);
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let u = c(nominal, &ix);
+        let run = DlRun::new(false, Default::default());
+        let make = |v| match run.lits.lit(v, inv) {
+            Made::Lit(l) => l,
+            _ => panic!("a context literal"),
+        };
+        let eqs = Eqs {
+            ix: &ix,
+            dx,
+            root: false,
+            query: None,
+        };
+        let order = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: true,
+        };
+        let eq = make(XLit::Eq(RTerm::X, u));
+        let equality = Clause::new(vec![Lit::x(p)], vec![eq, Lit::y(a)]);
+        for r in [role, inverse] {
+            let edge = make(XLit::Role(r, RTerm::X, u));
+            let relation = Clause::new(vec![Lit::x(q)], vec![edge, Lit::y(b)]);
+            for (old, old_max, given, given_max) in [
+                (&equality, eq, &relation, edge),
+                (&relation, edge, &equality, eq),
+            ] {
+                let mut st = State::default();
+                let store = &mut ds(&mut st).store;
+                assert!(store.add(old.clone()).is_some());
+                let mut maxima = Vec::new();
+                assert!(store.next(&ix, Some(&order), &mut maxima).is_some());
+                assert!(maxima.contains(&old_max));
+
+                let mut out = Stops::new(&run);
+                let mut guard = Guard::new(&mut out);
+                let mut found = Found::default();
+                assert!(eqs.on_max(
+                    &st,
+                    given_max,
+                    &side(given, given_max),
+                    &mut found,
+                    &mut guard,
+                    false,
+                    false,
+                ));
+                let mut body = vec![Lit::x(p), Lit::x(q)];
+                body.sort_unstable();
+                let mut sides = found.one_sides();
+                for (b, h) in &mut sides {
+                    b.sort_unstable();
+                    h.sort_unstable();
+                }
+                for at in [RTerm::X, u] {
+                    let mut head = vec![Lit::y(a), Lit::y(b), make(XLit::Atom(diagonal, at))];
+                    head.sort_unstable();
+                    assert!(sides.contains(&(body.clone(), head)), "{r}: {at:?}");
+                }
+                assert_eq!(sides.len(), 2);
             }
         }
     }

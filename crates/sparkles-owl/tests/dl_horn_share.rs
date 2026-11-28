@@ -28,7 +28,7 @@ const DEFAULT_TIER_D: [&str; 2] = ["sroiq-004", "sroiq-040"];
 
 /// The fixtures whose rooted run leaves out data axioms that the Horn rules take by
 /// default, which the disjunctive rules leave out in every run (items 768 and 1303).
-const DATA: [&str; 3] = ["data-015", "mixed-001", "mixed-010"];
+const DATA: [&str; 4] = ["data-015", "mixed-000", "mixed-001", "mixed-010"];
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl603")
@@ -714,9 +714,8 @@ fn disjuncts_the_horn_rules_intern_as_one_refuse() {
     }
 }
 
-/// A minimum of zero holds nothing, so a maximum in its filler does not refuse beside a
-/// self restriction or a data restriction, which the rooted rules leave out for their own
-/// reasons, and the rooted run keeps the union.
+/// A minimum of zero leaves its filler unread. Its maximum does not trigger the
+/// Horn-share check, whether the head has a self restriction or a data restriction.
 #[test]
 fn a_zero_minimum_beside_a_self_or_data_restriction_does_not_refuse() {
     let classes = ex(&["A", "D", "E", "F", "G"]);

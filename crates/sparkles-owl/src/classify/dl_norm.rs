@@ -18,7 +18,7 @@
 //! of ALCHI, so the normalization takes it as `∃R.C`, and a maximum in a negative position
 //! as its dual. That is sound in every case and complete when the run takes no number
 //! restriction, which this phase never does. What needs counting, nominals, data outside
-//! OWL 2 EL, self restrictions and the role axioms beyond the hierarchy, inverses, symmetry,
+//! OWL 2 EL and the role axioms beyond the hierarchy, inverses, symmetry,
 //! transitivity and chains stay left out and reported.
 //!
 //! The role hierarchy is closed under inverses. A universal restriction on a role that a
@@ -169,8 +169,7 @@ type Why = &'static str;
 
 /// Whether `dl_norm::normalize` can accept `ax` (ignoring counting/rooted flags, nesting
 /// depth, and role regularity): `ax` is an axiom kind Tier D handles and every
-/// subexpression that [`Norm::pos`] and [`Norm::neg`] visit avoids self restrictions and
-/// `Data*` restrictions.
+/// subexpression that [`Norm::pos`] and [`Norm::neg`] visit avoids `Data*` restrictions.
 ///
 /// In particular, `ObjectMinCardinality(0, ..)` short-circuits to `TOP` in both positive
 /// and negative positions without inspecting its filler, and `DisjointClasses` with fewer
@@ -190,9 +189,8 @@ pub fn may_accept(ax: &AxiomKind) -> bool {
             C::ObjectMinCardinality(_, _, f)
             | C::ObjectMaxCardinality(_, _, f)
             | C::ObjectExactCardinality(_, _, f) => f.as_deref().is_none_or(expr_ok),
-            C::ObjectOneOf(_) | C::ObjectHasValue(..) => true,
-            C::ObjectHasSelf(_)
-            | C::DataSomeValuesFrom(..)
+            C::ObjectOneOf(_) | C::ObjectHasValue(..) | C::ObjectHasSelf(_) => true,
+            C::DataSomeValuesFrom(..)
             | C::DataAllValuesFrom(..)
             | C::DataHasValue(..)
             | C::DataMinCardinality(..)
@@ -218,13 +216,12 @@ pub fn may_accept(ax: &AxiomKind) -> bool {
 }
 
 /// Whether the EL part of a run lets Tier D take the axioms outside OWL 2 EL: no top or
-/// bottom properties, data properties, self restrictions or reflexive roles, whose rules
+/// bottom properties or data properties, whose rules
 /// this phase does not have, and no individuals or nominals unless `rooted` lets the run
 /// take them through its root.
 pub fn eligible(it: &Interner, ax: &Axioms, rooted: bool) -> bool {
     (rooted || it.individuals.is_empty())
         && ax.functional.is_empty()
-        && ax.reflexive.is_empty()
         && ax.data_ranges.is_empty()
         && it.vals.is_empty()
         && !it.roles.iter().any(|r| match r {
@@ -237,11 +234,7 @@ pub fn eligible(it: &Interner, ax: &Axioms, rooted: bool) -> bool {
         })
         && !it.nodes.iter().any(|n| match n {
             Node::Nominal(_) => !rooted,
-            Node::SelfLoop(_)
-            | Node::DataSome(..)
-            | Node::DtAtom(_)
-            | Node::DtFire(_)
-            | Node::AtMost1(..) => true,
+            Node::DataSome(..) | Node::DtAtom(_) | Node::DtFire(_) | Node::AtMost1(..) => true,
             _ => false,
         })
 }
@@ -259,6 +252,7 @@ struct Out {
     rdis: Vec<(Role, Role)>,
     /// the irreflexive roles, which must be simple
     irreflexive: Vec<Role>,
+    reflexive: Vec<Role>,
     /// the minimum restrictions of a rooted run with counting, as [`DlAx::ne`]
     ne: Vec<(Ex, Vec<Ex>)>,
     /// item 728 / item 896 (R4) clauses of a cardinality in a negative position, as [`DlAx::lazy`]
@@ -284,6 +278,7 @@ struct OutMark {
     atmost: usize,
     rdis: usize,
     irreflexive: usize,
+    reflexive: usize,
     ne: usize,
     lazy: usize,
     low: usize,
@@ -303,6 +298,7 @@ impl Out {
             atmost: self.atmost.len(),
             rdis: self.rdis.len(),
             irreflexive: self.irreflexive.len(),
+            reflexive: self.reflexive.len(),
             ne: self.ne.len(),
             lazy: self.lazy.len(),
             low: self.low.len(),
@@ -321,6 +317,7 @@ impl Out {
         self.atmost.truncate(m.atmost);
         self.rdis.truncate(m.rdis);
         self.irreflexive.truncate(m.irreflexive);
+        self.reflexive.truncate(m.reflexive);
         self.ne.truncate(m.ne);
         self.lazy.truncate(m.lazy);
         self.low.truncate(m.low);
@@ -329,44 +326,46 @@ impl Out {
     }
 
     fn bytes(&self) -> usize {
-        self.subs.capacity() * 8
-            + self
-                .disjoint
-                .iter()
-                .map(|d| 24 + d.capacity() * 4)
-                .sum::<usize>()
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = self.subs.capacity() * 8
             + self.disjoint.capacity() * 24
             + self.ranges.capacity() * 8
             + self.role_subs.capacity() * 8
-            + self
-                .chains
-                .iter()
-                .map(|(c, _)| 32 + c.capacity() * 4)
-                .sum::<usize>()
             + self.chains.capacity() * 32
-            + self
-                .clauses
-                .iter()
-                .map(|(b, h)| 48 + (b.capacity() + h.capacity()) * 4)
-                .sum::<usize>()
             + self.clauses.capacity() * 48
             + self.atmost.capacity() * 16
             + self.rdis.capacity() * 8
             + self.irreflexive.capacity() * 4
-            + self
-                .ne
-                .iter()
-                .map(|(_, es)| 32 + es.capacity() * 4)
-                .sum::<usize>()
+            + self.reflexive.capacity() * 4
             + self.ne.capacity() * 32
-            + self
-                .lazy
-                .iter()
-                .map(|(_, _, _, _, h)| h.capacity() * 4)
-                .sum::<usize>()
             + self.lazy.capacity() * std::mem::size_of::<LazyAx>()
             + self.low.capacity() * 4
-            + self.least.capacity() * 20
+            + self.least.capacity() * 20;
+        for es in &self.disjoint {
+            tick(1)?;
+            total += 24 + es.capacity() * 4;
+        }
+        for (rs, _) in &self.chains {
+            tick(1)?;
+            total += 32 + rs.capacity() * 4;
+        }
+        for (body, head) in &self.clauses {
+            tick(1)?;
+            total += 48 + (body.capacity() + head.capacity()) * 4;
+        }
+        for (_, es) in &self.ne {
+            tick(1)?;
+            total += 32 + es.capacity() * 4;
+        }
+        for (_, _, _, _, head) in &self.lazy {
+            tick(1)?;
+            total += head.capacity() * 4;
+        }
+        Ok(total)
     }
 
     fn extend(&mut self, o: Out) {
@@ -383,6 +382,7 @@ impl Out {
             self.rdis.extend(o.rdis);
         }
         self.irreflexive.extend(o.irreflexive);
+        self.reflexive.extend(o.reflexive);
         self.ne.extend(o.ne);
         self.lazy.extend(o.lazy);
         self.low.extend(o.low);
@@ -400,6 +400,7 @@ struct Norm<'a, 'b> {
     /// whether the run has individuals, so that it is rooted: nominals become the
     /// singleton classes `N_u`, and what their rules leave out is refused
     rooted: bool,
+    diagonals_allowed: bool,
     /// whether a minimum gets a name of its own, for [`number_order`]: a run that counts
     /// without the root and was asked for the order
     order: bool,
@@ -485,6 +486,14 @@ impl Norm<'_, '_> {
     /// The role of an object property expression, with its inverse interned beside it.
     fn role(&mut self, p: &ObjectPropertyExpression) -> Result<Role, Why> {
         role_in(self.it, &mut self.out.inverse, p)
+    }
+
+    fn self_loop(&mut self, p: &ObjectPropertyExpression) -> Result<Ex, Why> {
+        // A role and its inverse have the same diagonal. This use of an inverse
+        // cannot introduce the nominal/counting interaction guarded by `out.inverse`.
+        role_in(self.it, &mut false, p)?;
+        let r = self.it.object_role(p.named());
+        Ok(self.it.node(Node::SelfLoop(r)))
     }
 
     fn conj(&mut self, mut es: Vec<Ex>) -> Ex {
@@ -698,6 +707,7 @@ impl Norm<'_, '_> {
                 self.it.node(Node::Exist(r, n))
             }
             C::ObjectOneOf(_) | C::ObjectHasValue(..) => return Err("individuals"),
+            C::ObjectHasSelf(p) if self.diagonals_allowed => self.self_loop(p)?,
             C::ObjectHasSelf(_) => return Err("self restrictions"),
             _ => return Err("data restrictions"),
         })
@@ -1046,6 +1056,7 @@ impl Norm<'_, '_> {
                 self.neg(&C::ObjectSomeValuesFrom(p.clone(), Box::new(one)), d)?
             }
             C::ObjectOneOf(_) | C::ObjectHasValue(..) => return Err("individuals"),
+            C::ObjectHasSelf(p) if self.diagonals_allowed => self.self_loop(p)?,
             C::ObjectHasSelf(_) => return Err("self restrictions"),
             _ => return Err("data restrictions"),
         })
@@ -1433,6 +1444,7 @@ impl Norm<'_, '_> {
                 | K::DisjointObjectProperties(_)
                 | K::AsymmetricObjectProperty(_)
                 | K::IrreflexiveObjectProperty(_)
+                | K::ReflexiveObjectProperty(_)
         )
     }
 
@@ -1477,6 +1489,10 @@ impl Norm<'_, '_> {
                 let r = self.role(p)?;
                 self.out.chains.push((vec![r, r], r));
             }
+            K::ReflexiveObjectProperty(p) if self.diagonals_allowed => {
+                let r = role_in(self.it, &mut false, p)?;
+                self.out.reflexive.push(r);
+            }
             // these four read the counting rules, so a run that does not count leaves them out
             K::FunctionalObjectProperty(_)
             | K::InverseFunctionalObjectProperty(_)
@@ -1517,15 +1533,11 @@ impl Norm<'_, '_> {
                 let (r, i) = (self.role(p)?, self.role(&p.inverse())?);
                 self.out.rdis.push((r, i));
             }
-            // without self restrictions, reflexive properties or nominals, which Tier D
-            // leaves out, a model's tree unravelling has no loop on a simple property; a
-            // transitive and symmetric one makes a loop of every edge, so the role box
-            // checks that the role is simple
             K::IrreflexiveObjectProperty(_) if self.rooted => {
                 return Err("irreflexive properties with individuals");
             }
             K::IrreflexiveObjectProperty(p) => {
-                let r = self.role(p)?;
+                let r = role_in(self.it, &mut false, p)?;
                 self.out.irreflexive.push(r);
             }
             _ => return Err("not a role axiom"),
@@ -1686,10 +1698,11 @@ pub fn normalize(
     stop: &dyn Fn() -> bool,
     allowed: Allowed,
 ) -> Result<Option<(Vec<bool>, DlAx)>, Halt> {
-    normalize_within(axioms, it, ax, limit, stop, allowed, ORDER_RELATIONS)
+    normalize_within(axioms, it, ax, limit, stop, allowed, ORDER_RELATIONS, true)
 }
 
 /// [`normalize`] with the most relations that [`number_order`] adds.
+#[allow(clippy::too_many_arguments)]
 fn normalize_within(
     axioms: &[&AxiomKind],
     it: &mut Interner,
@@ -1698,6 +1711,7 @@ fn normalize_within(
     stop: &dyn Fn() -> bool,
     allowed: Allowed,
     relations: usize,
+    diagonals_allowed: bool,
 ) -> Result<Option<(Vec<bool>, DlAx)>, Halt> {
     let mut taken = vec![false; axioms.len()];
     // individuals make the run rooted: those the EL part interned before the
@@ -1735,6 +1749,7 @@ fn normalize_within(
             out: Out::default(),
             counting,
             rooted,
+            diagonals_allowed,
             order,
             budget: Some(&mut budget),
             stop,
@@ -1777,7 +1792,8 @@ fn normalize_within(
                     + all.atmost.capacity() * 16
                     + all.subs.capacity() * 8
                     + all.rdis.capacity() * 8
-                    + all.irreflexive.capacity() * 4;
+                    + all.irreflexive.capacity() * 4
+                    + all.reflexive.capacity() * 4;
                 budget.set_accum(retained);
             }
             taken[i] = true;
@@ -1795,6 +1811,7 @@ fn normalize_within(
             out: Out::default(),
             counting,
             rooted,
+            diagonals_allowed,
             order,
             budget: None,
             stop,
@@ -1817,10 +1834,48 @@ fn normalize_within(
     if disjunctive == 0 {
         return Ok(None);
     }
-    // the Nom rule, which a nominal, an inverse and an at-most restriction need together,
-    // is not built
-    if rooted && all.inverse && (!all.atmost.is_empty() || !all.lazy.is_empty()) {
+    // The Nom rule is needed when nominals, inverses and upper bounds meet.
+    let needs_nom = rooted && all.inverse && (!all.atmost.is_empty() || !all.lazy.is_empty());
+    let self_roles = if diagonals_allowed {
+        active_self_roles(it, ax, &all, limit, stop)?
+    } else {
+        Vec::new()
+    };
+    let diagonals = diagonals_allowed
+        && (!ax.reflexive.is_empty() || !all.reflexive.is_empty() || !self_roles.is_empty());
+    if needs_nom && !diagonals {
         return Ok(None);
+    }
+    if rooted && diagonals {
+        // Rooted irreflexivity is handled only once the active ontology supplies
+        // diagonal rules. In other rooted runs its role is left unnormalized.
+        if budget.is_bounded() {
+            budget.set_accum(all.bytes_poll(&mut |work| {
+                if work != 0 && stop() {
+                    Err(Halt::Stopped)
+                } else {
+                    Ok(())
+                }
+            })?);
+        }
+        for (i, k) in axioms.iter().enumerate() {
+            if i.is_multiple_of(256) && stop() {
+                return Err(Halt::Stopped);
+            }
+            let AxiomKind::IrreflexiveObjectProperty(p) = k else {
+                continue;
+            };
+            if let Ok(r) = role_in(it, &mut false, p) {
+                let cap = all.irreflexive.capacity();
+                budget.check(
+                    it,
+                    super::dl_clause::vec_grow_bound(&all.irreflexive).unwrap_or(usize::MAX),
+                )?;
+                all.irreflexive.push(r);
+                budget.add_accum((all.irreflexive.capacity() - cap) * 4);
+                taken[i] = true;
+            }
+        }
     }
     // the role box: the inclusions closed under inverses, with the chains
     let inv = super::horn::inverses(it);
@@ -1841,29 +1896,73 @@ fn normalize_within(
     let mut chains = ax.chains.clone();
     chains.extend(all.chains.iter().cloned());
     let mut rb = RoleBox::new(it, &role_subs, &chains, limit, stop)?;
+    drop(chains);
+    // Number restrictions and role clashes require simple roles.
+    let non_simple = all.atmost.iter().any(|&(_, _, r, _)| !rb.simple(r))
+        || all.lazy.iter().any(|&(_, _, r, _, _)| !rb.simple(r))
+        || all
+            .rdis
+            .iter()
+            .any(|&(a, b)| !rb.simple(a) || !rb.simple(b))
+        || all.irreflexive.iter().any(|&r| !rb.simple(r));
+    if non_simple && !diagonals {
+        return Ok(None);
+    }
+    // Counted clauses cannot yet use the current node as a neighbour. In an
+    // unrooted run a loop on a simple counted role needs a self restriction or
+    // reflexive subrole of that role. A rooted equality can also make a loop.
+    let incompatible_counting = if diagonals && counting {
+        if rooted {
+            !all.atmost.is_empty() || !all.lazy.is_empty() || !all.ne.is_empty()
+        } else {
+            count_reaches_diagonal(&self_roles, ax, &all, &inv, &rb, stop)?
+        }
+    } else {
+        false
+    };
+    // Opening the ordinary uncounted tier for a diagonal must not trade away
+    // counting axioms the Horn rules previously took.
+    let preserve_horn = diagonals
+        && !rooted
+        && !counting
+        && super::horn_share::unrooted_refuses(axioms, it, ax, stop)?;
+    if needs_nom
+        || non_simple
+        || incompatible_counting
+        || preserve_horn
+        || self_roles.iter().any(|&r| !rb.simple(r))
+    {
+        drop(all);
+        drop(rb);
+        drop(taken);
+        drop(self_roles);
+        drop(role_subs);
+        drop(inv);
+        // An EL diagonal already blocked the old disjunctive route. Otherwise
+        // retry that route and report exactly which extra axioms it leaves out.
+        if !ax.reflexive.is_empty()
+            || !active_self_roles(it, ax, &Out::default(), limit, stop)?.is_empty()
+        {
+            return Ok(None);
+        }
+        return normalize_within(axioms, it, ax, limit, stop, allowed, relations, false);
+    }
     let roles = it.roles.len() as Role;
     for r in 0..roles {
         if !rb.simple(r) && rb.auto(r, &mut Vec::new()).is_none() {
             return Ok(None);
         }
     }
-    // number restrictions and disjointness need simple roles, which OWL 2 DL asks
-    if all.atmost.iter().any(|&(_, _, r, _)| !rb.simple(r))
-        || all.lazy.iter().any(|&(_, _, r, _, _)| !rb.simple(r))
-        || all
-            .rdis
-            .iter()
-            .any(|&(a, b)| !rb.simple(a) || !rb.simple(b))
-        || all.irreflexive.iter().any(|&r| !rb.simple(r))
-    {
-        return Ok(None);
-    }
+    drop(self_roles);
+    let diagonal_rules = diagonals_allowed && (diagonals || !all.irreflexive.is_empty());
     // the clauses read their atoms in place, so the axioms commit now
     ax.role_subs = role_subs;
-    ax.chains.extend(all.chains);
-    ax.subs.extend(all.subs);
-    ax.disjoint.extend(all.disjoint);
-    ax.ranges.extend(all.ranges);
+    drop(std::mem::take(&mut all.role_subs));
+    ax.chains.append(&mut all.chains);
+    ax.subs.append(&mut all.subs);
+    ax.reflexive.append(&mut all.reflexive);
+    ax.disjoint.append(&mut all.disjoint);
+    ax.ranges.append(&mut all.ranges);
     // a domain of r is a range of r⁻, which the successors of r⁻ take at once
     let domains: Vec<(Role, Ex)> = ax
         .subs
@@ -1920,7 +2019,12 @@ fn normalize_within(
     } else {
         Default::default()
     };
-    unfold(it, ax, &all.clauses, &all.lazy, &mut rb, allowed.automata);
+    let seen = unfold(it, ax, &all.clauses, &all.lazy, &mut rb, allowed.automata);
+    drop(rb);
+    if diagonal_rules {
+        DiagonalRules::add(it, ax, &all, &seen, &inv, limit, stop)?;
+    }
+    drop(seen);
     let mut dl = DlAx {
         clauses: all.clauses,
         atmost: all.atmost,
@@ -2553,7 +2657,7 @@ fn unfold(
     lazy: &[LazyAx],
     rb: &mut RoleBox,
     level: u8,
-) {
+) -> FxHashSet<(Ex, bool)> {
     let inv = super::horn::inverses(it);
     // the expressions in positive and in negative positions
     let mut pos: Vec<Ex> = ax.subs.iter().map(|&(_, c)| c).collect();
@@ -2641,6 +2745,302 @@ fn unfold(
             let x = it.node(Node::Forall(l, states[q as usize]));
             ax.subs.push((states[p as usize], x));
         }
+    }
+    seen
+}
+
+/// Consider only occurrences in the axioms taken in this run. The kept interner also
+/// holds diagonal atoms introduced by previous runs for use in their lowered rules.
+fn active_self_roles(
+    it: &Interner,
+    ax: &Axioms,
+    out: &Out,
+    limit: Option<usize>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<Role>, Halt> {
+    let mut count = 0usize;
+    for (i, node) in it.nodes.iter().enumerate() {
+        if i.is_multiple_of(256) && stop() {
+            return Err(Halt::Stopped);
+        }
+        count += usize::from(matches!(node, Node::SelfLoop(_)));
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(limit) = limit {
+        let mut reads = 0usize;
+        let mut tick = |n: usize| {
+            reads += n;
+            if reads.is_multiple_of(256) && stop() {
+                Err(Halt::Stopped)
+            } else {
+                Ok(())
+            }
+        };
+        let used = it
+            .core_bytes()
+            .saturating_add(it.dt_run_static_bytes())
+            .saturating_add(it.dt_run_memo_bytes())
+            .saturating_add(ax.bytes_poll(&mut tick)?)
+            .saturating_add(out.bytes_poll(&mut tick)?)
+            .saturating_add(it.nodes.len())
+            .saturating_add(count.saturating_mul(std::mem::size_of::<Role>()));
+        if used > limit {
+            return Err(Halt::Memory(used));
+        }
+    }
+    let mut seen = vec![false; it.nodes.len()];
+    // Conjunction children have earlier IDs. Walking marked nodes in reverse order
+    // visits each active node once and requires no stack even for wide conjunctions.
+    let roots = ax
+        .subs
+        .iter()
+        .chain(&out.subs)
+        .flat_map(|&(a, b)| [a, b])
+        .chain(ax.disjoint.iter().chain(&out.disjoint).flatten().copied())
+        .chain(ax.ranges.iter().chain(&out.ranges).map(|&(_, e)| e))
+        .chain(
+            out.clauses
+                .iter()
+                .flat_map(|(b, h)| b.iter().chain(h).copied()),
+        )
+        .chain(out.atmost.iter().map(|&(_, _, _, e)| e))
+        .chain(out.lazy.iter().flat_map(|(guard, _, _, qualifier, head)| {
+            guard
+                .iter()
+                .chain(std::iter::once(qualifier))
+                .chain(head)
+                .copied()
+        }));
+    for (i, root) in roots.enumerate() {
+        if i.is_multiple_of(256) && stop() {
+            return Err(Halt::Stopped);
+        }
+        seen[root as usize] = true;
+    }
+    let mut roles = Vec::with_capacity(count);
+    for (e, node) in it.nodes.iter().enumerate().rev() {
+        if e.is_multiple_of(256) && stop() {
+            return Err(Halt::Stopped);
+        }
+        if !seen[e] {
+            continue;
+        }
+        match *node {
+            Node::SelfLoop(r) => roles.push(r),
+            Node::Conj(a, b) => {
+                seen[a as usize] = true;
+                seen[b as usize] = true;
+            }
+            Node::Exist(_, f) | Node::Forall(_, f) => seen[f as usize] = true,
+            _ => {}
+        }
+    }
+    Ok(roles)
+}
+
+/// Whether a counted simple role can have a diagonal in the unrooted unravelling.
+fn count_reaches_diagonal(
+    self_roles: &[Role],
+    ax: &Axioms,
+    out: &Out,
+    inv: &[Role],
+    rb: &RoleBox,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, Halt> {
+    if out.atmost.is_empty() && out.lazy.is_empty() {
+        return Ok(false);
+    }
+    let mut reads = 0usize;
+    let mut tick = || {
+        reads += 1;
+        if reads.is_multiple_of(256) && stop() {
+            Err(Halt::Stopped)
+        } else {
+            Ok(())
+        }
+    };
+    let mut reached = |r: Role| {
+        let i = inv[r as usize];
+        for s in out
+            .atmost
+            .iter()
+            .map(|&(_, _, r, _)| r)
+            .chain(out.lazy.iter().map(|&(_, _, r, _, _)| r))
+        {
+            tick()?;
+            if rb.sub(r, s) || (i != NO_ROLE && rb.sub(i, s)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    for &r in ax.reflexive.iter().chain(&out.reflexive).chain(self_roles) {
+        if reached(r)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Lower the instances of the role rules in which both endpoints are the same.
+/// These are ordinary unary Horn clauses, used at a context's x and at its constants.
+struct DiagonalRules<'a> {
+    it: &'a mut Interner,
+    subs: &'a mut Vec<(Ex, Ex)>,
+    inv: &'a [Role],
+    limit: Option<usize>,
+    baseline: usize,
+}
+
+impl DiagonalRules<'_> {
+    fn add(
+        it: &mut Interner,
+        ax: &mut Axioms,
+        out: &Out,
+        seen: &FxHashSet<(Ex, bool)>,
+        inv: &[Role],
+        limit: Option<usize>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), Halt> {
+        let mut reads = 0usize;
+        let mut tick = |n: usize| {
+            reads += n;
+            if reads >= 256 {
+                reads = 0;
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+            }
+            Ok(())
+        };
+        let baseline = if limit.is_some() {
+            ax.bytes_poll(&mut tick)?
+                .saturating_sub(ax.subs.capacity() * 8)
+                .saturating_add(out.bytes_poll(&mut tick)?)
+                .saturating_add(super::dl_clause::hash_table_bytes(
+                    seen.capacity(),
+                    std::mem::size_of::<(Ex, bool)>(),
+                ))
+                .saturating_add(it.dt_run_static_bytes())
+        } else {
+            0
+        };
+        let mut rules = DiagonalRules {
+            it,
+            subs: &mut ax.subs,
+            inv,
+            limit,
+            baseline,
+        };
+        let nodes = rules.it.nodes.len();
+        let subs = rules.subs.len();
+        for r in 0..rules.it.roles.len() as Role {
+            tick(1)?;
+            if matches!(rules.it.roles[r as usize], RoleName::Object(_)) {
+                let d = rules.diagonal(r)?;
+                // Register the atom even when the role occurs only in a binary premise.
+                // Index::build discards this tautology after recording the occurrence.
+                rules.include(d, d)?;
+            }
+        }
+        for &(a, b) in &ax.role_subs {
+            tick(1)?;
+            let a = rules.diagonal(a)?;
+            let b = rules.diagonal(b)?;
+            if a != b {
+                rules.include(a, b)?;
+            }
+        }
+        for &r in &ax.reflexive {
+            tick(1)?;
+            let d = rules.diagonal(r)?;
+            rules.include(TOP, d)?;
+        }
+        for &r in &out.irreflexive {
+            tick(1)?;
+            let d = rules.diagonal(r)?;
+            rules.include(d, BOTTOM)?;
+        }
+        for &(a, b) in &out.rdis {
+            tick(1)?;
+            let a = rules.diagonal(a)?;
+            let b = rules.diagonal(b)?;
+            let both = rules.both(a, b)?;
+            rules.include(both, BOTTOM)?;
+        }
+        for e in 0..nodes as Ex {
+            tick(1)?;
+            let (r, holder, head) = match rules.it.nodes[e as usize] {
+                Node::Exist(r, f) if seen.contains(&(e, false)) => (r, f, e),
+                Node::Forall(r, f) if seen.contains(&(e, true)) => (r, e, f),
+                _ => continue,
+            };
+            rules.at_same_element(r, holder, head)?;
+        }
+        // Unfolding adds transition universals after its position scan.
+        for i in 0..subs {
+            tick(1)?;
+            let (_, e) = rules.subs[i];
+            if let Node::Forall(r, filler) = rules.it.nodes[e as usize]
+                && !seen.contains(&(e, true))
+            {
+                rules.at_same_element(r, e, filler)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn at_same_element(&mut self, r: Role, holder: Ex, head: Ex) -> Result<(), Halt> {
+        let d = self.diagonal(r)?;
+        let both = self.both(d, holder)?;
+        self.include(both, head)
+    }
+
+    fn check(&self, extra: Option<usize>) -> Result<(), Halt> {
+        let Some(limit) = self.limit else {
+            return Ok(());
+        };
+        let used = self
+            .baseline
+            .saturating_add(self.it.core_bytes())
+            .saturating_add(self.it.dt_run_memo_bytes())
+            .saturating_add(self.subs.capacity() * 8)
+            .saturating_add(extra.unwrap_or(usize::MAX));
+        if used > limit {
+            return Err(Halt::Memory(used));
+        }
+        Ok(())
+    }
+
+    fn node(&mut self, node: Node) -> Result<Ex, Halt> {
+        if self.limit.is_some() {
+            self.check(self.it.generic_node_growth(&node))?;
+        }
+        Ok(self.it.node(node))
+    }
+
+    fn diagonal(&mut self, r: Role) -> Result<Ex, Halt> {
+        let r = if matches!(self.it.roles[r as usize], RoleName::Inverse(_)) {
+            self.inv[r as usize]
+        } else {
+            r
+        };
+        self.node(Node::SelfLoop(r))
+    }
+
+    fn both(&mut self, a: Ex, b: Ex) -> Result<Ex, Halt> {
+        if b == TOP || a == b {
+            return Ok(a);
+        }
+        self.node(Node::Conj(a.min(b), a.max(b)))
+    }
+
+    fn include(&mut self, a: Ex, b: Ex) -> Result<(), Halt> {
+        self.check(super::dl_clause::vec_grow_bound(self.subs))?;
+        self.subs.push((a, b));
+        Ok(())
     }
 }
 
@@ -2750,6 +3150,7 @@ mod tests {
             &|| false,
             allowed,
             relations,
+            true,
         )
         .unwrap()
         .unwrap();
@@ -3130,6 +3531,30 @@ mod tests {
         assert_eq!(d.ne.len(), 1);
         assert_eq!(d.ne[0].1.len(), 3);
         assert!(ax.disjoint.is_empty(), "no fillers disjoint everywhere");
+    }
+
+    #[test]
+    fn diagonal_rule_growth_checks_memory_before_interning() {
+        let mut it = Interner::new();
+        let r = it.object_role(role("r").named());
+        let inv = super::super::horn::inverses(&it);
+        let mut ax = Axioms::default();
+        it.nodes.shrink_to_fit();
+        let cap = it.core_bytes();
+        assert!(matches!(
+            DiagonalRules::add(
+                &mut it,
+                &mut ax,
+                &Out::default(),
+                &FxHashSet::default(),
+                &inv,
+                Some(cap),
+                &|| false,
+            ),
+            Err(Halt::Memory(used)) if used > cap
+        ));
+        assert!(it.get(&Node::SelfLoop(r)).is_none());
+        assert!(ax.subs.is_empty());
     }
 
     #[test]

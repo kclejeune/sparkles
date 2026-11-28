@@ -1,0 +1,363 @@
+//! Diagonal role atoms in the disjunctive and rooted calculi.
+
+use sparkles_owl::classify::{Classification, Classifier, Limits, Tier};
+use sparkles_owl::model::{Axiom, Class};
+use sparkles_owl::ofn_read;
+
+const EX: &str = "http://ex.org/";
+
+// An independent GCI ensures that the selected tier has to do case analysis.
+const CASES: &str = "SubClassOf(:Query ObjectUnionOf(:Left :Right))
+     SubClassOf(:Left :Answer)
+     SubClassOf(:Right :Answer)";
+
+fn axioms(body: &str) -> Vec<Axiom> {
+    ofn_read::parse(&format!(
+        "Prefix(:=<{EX}>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(\n{body}\n)"
+    ))
+    .unwrap()
+    .axioms
+}
+
+fn c(name: &str) -> Class {
+    Class::new(format!("{EX}{name}"))
+}
+
+fn sub(answer: &Classification, left: &str, right: &str) -> bool {
+    answer.taxonomy.is_subclass(&c(left), &c(right))
+}
+
+fn disjunctive(body: &str, rooted: bool, counting: bool) -> Classification {
+    let input = axioms(&format!("{CASES}\n{body}"));
+    let mut classifier = Classifier::of(&input);
+    let answer = classifier
+        .classify(&Limits {
+            rooted,
+            counting,
+            ..Limits::default()
+        })
+        .unwrap();
+    assert_eq!(answer.stats.tier, Tier::Disjunctive);
+    assert!(answer.complete, "{:?}", classifier.excluded());
+    assert!(sub(&answer, "Query", "Answer"));
+    answer
+}
+
+#[test]
+fn positive_and_negative_self_are_opposite_cases() {
+    let out = disjunctive(
+        "SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) :B))
+         SubClassOf(:A ObjectComplementOf(ObjectHasSelf(ObjectInverseOf(:r))))
+         SubClassOf(ObjectHasSelf(:r) :C)",
+        false,
+        false,
+    );
+    assert!(sub(&out, "A", "B"));
+    assert!(!sub(&out, "A", "C"));
+    assert!(!out.taxonomy.is_unsatisfiable(&c("A")));
+}
+
+#[test]
+fn a_conditional_loop_meets_hierarchy_universals_domains_ranges_and_existentials() {
+    let out = disjunctive(
+        "SubObjectPropertyOf(:r ObjectInverseOf(:s))
+         ObjectPropertyDomain(:s :Domain)
+         ObjectPropertyRange(:s :Range)
+         SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) :B))
+         SubClassOf(:A ObjectAllValuesFrom(:s :C))
+         SubClassOf(ObjectHasSelf(:s) :D)
+         SubClassOf(ObjectSomeValuesFrom(:s :C) :E)
+         SubClassOf(:B ObjectIntersectionOf(:C :D :E :Domain :Range))",
+        false,
+        false,
+    );
+    for superclass in ["C", "D", "E", "Domain", "Range"] {
+        assert!(sub(&out, "A", superclass), "missing A ⊑ {superclass}");
+    }
+}
+
+#[test]
+fn a_reflexive_role_supplies_the_loop_of_its_superrole() {
+    let out = disjunctive(
+        "ReflexiveObjectProperty(:r)
+         SubObjectPropertyOf(:r :s)
+         SubClassOf(:A ObjectAllValuesFrom(:s :C))
+         SubClassOf(ObjectIntersectionOf(ObjectHasSelf(:s) :C) :D)",
+        false,
+        false,
+    );
+    assert!(sub(&out, "A", "D"));
+}
+
+#[test]
+fn chains_use_a_ground_loop_only_at_its_own_endpoint() {
+    for (chain, loop_at, other) in [(":r :s", ":a", ":b"), (":s :r", ":b", ":a")] {
+        let body = |at| {
+            format!(
+                "SubObjectPropertyOf(ObjectPropertyChain({chain}) :t)
+                 ClassAssertion(ObjectHasSelf(:r) {at})
+                 ObjectPropertyAssertion(:s :a :b)
+                 ClassAssertion(ObjectAllValuesFrom(:t :C) :a)
+                 SubClassOf(:Probe ObjectOneOf(:b))"
+            )
+        };
+        let out = disjunctive(&body(loop_at), true, false);
+        assert!(sub(&out, "Probe", "C"), "chain {chain}");
+        let negative = disjunctive(&body(other), true, false);
+        assert!(!sub(&negative, "Probe", "C"), "chain {chain}");
+    }
+}
+
+#[test]
+fn a_conditional_diagonal_on_a_successor_supplies_its_filler() {
+    let body = "SubClassOf(:A ObjectSomeValuesFrom(:s ObjectUnionOf(ObjectHasSelf(:r) :B)))
+                SubClassOf(ObjectHasSelf(:r) :C)
+                SubClassOf(:B :C)
+                SubClassOf(ObjectSomeValuesFrom(:s :C) :D)";
+    let out = disjunctive(body, false, false);
+    assert!(sub(&out, "A", "D"));
+
+    let out = disjunctive(
+        &format!("{body} ClassAssertion(:A :a) SubClassOf(:Probe ObjectOneOf(:a))"),
+        true,
+        false,
+    );
+    assert!(sub(&out, "Probe", "D"));
+}
+
+#[test]
+fn a_conditional_diagonal_over_the_predecessor_returns_to_its_holder() {
+    let body = "SubClassOf(:A ObjectSomeValuesFrom(:s :B))
+                SubClassOf(:B ObjectUnionOf(
+                    ObjectAllValuesFrom(ObjectInverseOf(:s) ObjectHasSelf(:r))
+                    ObjectAllValuesFrom(ObjectInverseOf(:s) :C)))
+                SubClassOf(ObjectHasSelf(:r) :D)
+                SubClassOf(:C :D)";
+    let out = disjunctive(body, false, false);
+    assert!(sub(&out, "A", "D"));
+
+    let out = disjunctive(
+        &format!("{body} ClassAssertion(:A :a) SubClassOf(:Probe ObjectOneOf(:a))"),
+        true,
+        false,
+    );
+    assert!(sub(&out, "Probe", "D"));
+}
+
+#[test]
+fn ground_equality_turns_a_binary_edge_into_a_loop() {
+    let out = disjunctive(
+        "ObjectPropertyAssertion(:r :a :b)
+         ClassAssertion(ObjectOneOf(:b) :a)
+         SubClassOf(ObjectHasSelf(:r) :C)
+         SubClassOf(:A ObjectOneOf(:a))",
+        true,
+        false,
+    );
+    assert!(sub(&out, "A", "C"));
+}
+
+#[test]
+fn mixed_equality_uses_both_edge_orientations_without_promoting_query_facts() {
+    for role in [":r", "ObjectInverseOf(:r)"] {
+        let out = disjunctive(
+            &format!(
+                "ClassAssertion(ObjectComplementOf(ObjectHasSelf(:r)) :o)
+                 SubClassOf(:A ObjectOneOf(:o))
+                 SubClassOf(:A ObjectHasValue({role} :o))"
+            ),
+            true,
+            false,
+        );
+        assert!(out.taxonomy.is_unsatisfiable(&c("A")), "{role}");
+        assert!(
+            out.consistent,
+            "{role}: a query cannot make the root inconsistent"
+        );
+    }
+}
+
+#[test]
+fn a_reused_successor_context_does_not_create_a_new_loop() {
+    for rooted in [false, true] {
+        let individual = if rooted {
+            "ClassAssertion(:Anchor :o)"
+        } else {
+            ""
+        };
+        let out = disjunctive(
+            &format!(
+                "{individual}
+                 IrreflexiveObjectProperty(:r)
+                 SubClassOf(:A ObjectSomeValuesFrom(:r :A))
+                 SubClassOf(:B ObjectUnionOf(ObjectHasSelf(:r) :Allowed))"
+            ),
+            rooted,
+            false,
+        );
+        assert!(sub(&out, "B", "Allowed"));
+        assert!(!out.taxonomy.is_unsatisfiable(&c("A")));
+    }
+}
+
+#[test]
+fn disjoint_and_asymmetric_roles_clash_only_in_the_loop_branch() {
+    for denial in [
+        "DisjointObjectProperties(:s :t) SubObjectPropertyOf(:r :t)",
+        "AsymmetricObjectProperty(:s)",
+    ] {
+        let out = disjunctive(
+            &format!(
+                "{denial}
+                 SubObjectPropertyOf(:r ObjectInverseOf(:s))
+                 SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) :Allowed))"
+            ),
+            false,
+            true,
+        );
+        assert!(sub(&out, "A", "Allowed"), "{denial}");
+        assert!(!out.taxonomy.is_unsatisfiable(&c("A")));
+    }
+}
+
+#[test]
+fn an_uncounted_diagonal_keeps_the_horn_share_without_individuals() {
+    for property in [
+        "AsymmetricObjectProperty(:r)",
+        "FunctionalObjectProperty(:r)",
+    ] {
+        let input = axioms(&format!(
+            "{CASES}
+             {property}
+             SubClassOf(:A ObjectHasSelf(:r))"
+        ));
+        let mut classifier = Classifier::of(&input);
+        let out = classifier.classify(&Limits::default()).unwrap();
+        assert_eq!(out.stats.outside_el.taken, 1);
+        let excluded = classifier.excluded();
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].axiom, axioms(CASES)[0].kind);
+        if property.starts_with("Asymmetric") {
+            assert!(out.taxonomy.is_unsatisfiable(&c("A")));
+        }
+    }
+}
+
+#[test]
+fn counting_an_independent_role_keeps_its_axioms() {
+    let out = disjunctive(
+        "SubClassOf(:A ObjectHasSelf(:r))
+         SubClassOf(:A ObjectMinCardinality(2 :s :F))
+         SubClassOf(ObjectMinCardinality(2 :s :F) :B)",
+        false,
+        true,
+    );
+    assert!(sub(&out, "A", "B"));
+}
+
+#[test]
+fn counting_with_a_diagonal_uses_reported_fallback() {
+    let input = axioms(&format!(
+        "{CASES}
+         FunctionalObjectProperty(:r)
+         SubClassOf(:A ObjectHasSelf(:r))
+         SubClassOf(:A ObjectSomeValuesFrom(:r :B))
+         SubClassOf(:B ObjectComplementOf(ObjectHasSelf(:r)))"
+    ));
+    let mut classifier = Classifier::of(&input);
+    let out = classifier
+        .classify(&Limits {
+            counting: true,
+            ..Limits::default()
+        })
+        .unwrap();
+    assert_eq!(out.stats.clauses, 0);
+    assert!(!out.complete);
+    assert!(!classifier.excluded().is_empty());
+    assert!(!sub(&out, "Query", "Answer"));
+}
+
+#[test]
+fn an_unsupported_counted_diagonal_leaves_the_existing_counted_rules_available() {
+    let diagonal = "SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) :B))";
+    let input = axioms(&format!(
+        "{CASES}
+         FunctionalObjectProperty(:r)
+         {diagonal}
+         SubClassOf(:C ObjectMinCardinality(2 :r))"
+    ));
+    let mut classifier = Classifier::of(&input);
+    let out = classifier
+        .classify(&Limits {
+            counting: true,
+            ..Limits::default()
+        })
+        .unwrap();
+    assert!(sub(&out, "Query", "Answer"));
+    assert!(out.taxonomy.is_unsatisfiable(&c("C")));
+    assert_eq!(out.stats.outside_el.taken, 3);
+    assert!(!out.complete);
+    let excluded = classifier.excluded();
+    assert_eq!(excluded.len(), 1);
+    assert_eq!(excluded[0].axiom, axioms(diagonal)[0].kind);
+}
+
+#[test]
+fn a_role_refusal_inside_a_rooted_diagonal_axiom_retries_without_that_axiom() {
+    for (extra, branch) in [
+        ("", "ObjectAllValuesFrom(ObjectInverseOf(:s) :B)"),
+        ("TransitiveObjectProperty(:s)", "ObjectMaxCardinality(1 :s)"),
+    ] {
+        let diagonal = format!("SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) {branch}))");
+        let input = axioms(&format!(
+            "{CASES}
+             ClassAssertion(:Anchor :o)
+             FunctionalObjectProperty(:r)
+             {extra}
+             {diagonal}"
+        ));
+        let mut classifier = Classifier::of(&input);
+        let out = classifier
+            .classify(&Limits {
+                rooted: true,
+                counting: true,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert!(sub(&out, "Query", "Answer"), "{branch}");
+        assert_eq!(out.stats.outside_el.taken, 2, "{branch}");
+        assert!(!out.complete, "{branch}");
+        let excluded = classifier.excluded();
+        assert_eq!(excluded.len(), 1, "{branch}");
+        assert_eq!(excluded[0].axiom, axioms(&diagonal)[0].kind, "{branch}");
+    }
+}
+
+#[test]
+fn changing_the_diagonal_and_its_consumers_matches_a_fresh_run() {
+    let base = axioms(&format!(
+        "{CASES}
+         SubObjectPropertyOf(:r :s)
+         SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) :B))
+         SubClassOf(:B :C)"
+    ));
+    let added = axioms("SubClassOf(ObjectHasSelf(:s) :C)");
+    let limits = Limits::default();
+    let mut classifier = Classifier::of(&base);
+    let before = classifier.classify(&limits).unwrap();
+    assert!(!sub(&before, "A", "C"));
+
+    classifier.add(&added);
+    let after = classifier.classify(&limits).unwrap();
+    assert!(sub(&after, "A", "C"));
+    let fresh = Classifier::of(base.iter().chain(&added))
+        .classify(&limits)
+        .unwrap();
+    assert_eq!(after.taxonomy, fresh.taxonomy);
+
+    classifier.remove(&added);
+    assert_eq!(
+        classifier.classify(&limits).unwrap().taxonomy,
+        before.taxonomy
+    );
+}

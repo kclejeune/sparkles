@@ -45,6 +45,15 @@ simplify to `owl:Thing`, and the root omits promotions subsumed by live root cla
 s2-g2-011 and the premerged shoi-022 fixture finish within 524,288 conclusions on
 one and four eager threads with HermiT's taxonomies.
 
+### Self restrictions in disjunctive classification
+
+Disjunctive and rooted classification now take `ObjectHasSelf` and reflexive
+properties. The classifier canonicalizes loops across inverses and equality,
+including loops formed when a rooted equality joins the endpoints of an
+asserted property. Runs that need to count a loop still fall back and report
+excluded axioms. `ore_ont_12107` gives HermiT's taxonomy with no excluded axioms
+with counting and a raised work limit.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in

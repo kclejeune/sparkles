@@ -1,7 +1,7 @@
 //! A classifier that keeps its state between runs decides the tier of each run from the
-//! axioms it holds then. The interner it keeps still holds the expressions of removed
-//! axioms, and a self restriction, the top or bottom object property or an at-most-one
-//! restriction among them must not keep Tier D from the disjunctions that remain.
+//! axioms it holds then. The interner it keeps can still hold expressions of removed
+//! axioms. Those expressions must neither block the disjunctions that remain nor
+//! contribute additional consequences to their taxonomies.
 
 use sparkles_owl::classify::{Classification, Classifier, Limits};
 use sparkles_owl::model::*;
@@ -141,9 +141,8 @@ fn an_added_self_restriction_in_an_el_run_leaves_tier_d_to_the_disjunction() {
     agree(&out, &held, &limits);
 }
 
-/// A first run whose rules outside OWL 2 EL intern a self restriction and then leave its
-/// disjunction out must not keep Tier D from a disjunction a later change adds, since a
-/// fresh classifier decides the tier before that normalization.
+/// A previously interned diagonal participates in case analysis after a new
+/// disjunction is added.
 #[test]
 fn a_self_restriction_interned_outside_el_leaves_tier_d_to_an_added_disjunction() {
     let base = axioms("SubClassOf(ObjectHasSelf(:r) ObjectUnionOf(:P :Q))");
@@ -157,11 +156,9 @@ fn a_self_restriction_interned_outside_el_leaves_tier_d_to_an_added_disjunction(
     agree(&out, &held, &limits);
 }
 
-/// A run that leaves the disjunction out, since a self restriction that stays keeps Tier D
-/// from it, keeps its state when a plain class axiom is removed, and agrees with a fresh
-/// classifier.
+/// A plain class edit keeps disjunctive state beside a self restriction.
 #[test]
-fn a_plain_removal_keeps_the_state_of_a_run_by_the_el_rules() {
+fn a_plain_removal_keeps_disjunctive_state_beside_a_self_restriction() {
     let stays = axioms(&format!("SubClassOf(:A ObjectHasSelf(:r))\n{CASES}"));
     let gone = axioms("SubClassOf(:X ObjectSomeValuesFrom(:s :Y))");
     let limits = Limits::default();
