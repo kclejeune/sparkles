@@ -1631,6 +1631,34 @@
    "metadata_note": "Generated rooted-counting agreement and inference counters on the two at-most sets."
   },
   {
+   "run_id": "sha256-97832fc76eac0b141de90f30a8b10f1841af7077feebf904b0dc827c080d94de",
+   "path": "runs/2026-11-28-counting-products-boat/record.json",
+   "sha256": "97832fc76eac0b141de90f30a8b10f1841af7077feebf904b0dc827c080d94de",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "rooted-atmost-agreement",
+    "scale": "3,000 generated at-most and 3,000 qualified at-most inputs, and 23,329 gate corpus inputs on three routes",
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "Boat bx_ddthxzdc",
+     "source": {
+      "base": "a599af6a00f6170474149fa7d4692c7404fa706c",
+      "base_binary_sha256": "fc25482b4bb8a515c7529c641a726bc06051e1c53c26f6e92255cc1a58962328",
+      "tip": "9d7d4a853b1c0129ffdd53c6523886e493abf371",
+      "tip_binary_sha256": "67db2bddda0b88bf377dc812c2d9e4e5bc82aa9577d9fd9969718389444bcb1c",
+      "tip_sources_sha256": {
+       "crates/sparkles-owl/src/classify/dl_rules.rs": "612c7aa8eef3dda8f35eeca3a5fa4ab5931e8b599a07ce9df800b103cfa86e82",
+       "crates/sparkles-owl/src/classify/saturate.rs": "3790e92e7944df3d94a543efd97c29c5d9d8916cddd231f8af7f96fdd1dcfd65"
+      }
+     },
+     "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify for the base and the tip on the same worker. hunt.py from the item 1229 agreement record ran each input with default bounds, cautious and eager expansion on one and four threads, with a 120 second limit, and HermiT 1.4.5.519 checked consistency, unsatisfiable named classes and the named subsumption closure of every complete answer. The generated sets ran with --rooted --counting. The gate corpora ran with --rooted --counting, --rooted and --counting. The residual runs repeated the tip on the configurations that item 1229's baseline completed correctly and the tip did not, with SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 or SPARKLES_ROOTED_EQ_KNOWN=1. The f1 runs raised the bound to 8,388,608 conclusions to record each file's need. with-term-gate.txt counts the qualified rule's scans through with_term on one thread with a diagnostic build. No timings were compared."
+    }
+   },
+   "metadata_note": "Generated rooted-counting agreement of item 1232's replay and ground-product rules against a599af6a on the two at-most sets and the gate corpora."
+  },
+  {
    "run_id": "sha256-2a3f2f009173fb1e09c0963b29dd75e8e9c28acb2aab87c029c2b622b7c46b43",
    "path": "runs/2026-11-28-dl-marker-default-boat-4d50167b/record.json",
    "sha256": "2a3f2f009173fb1e09c0963b29dd75e8e9c28acb2aab87c029c2b622b7c46b43",

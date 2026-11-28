@@ -32,7 +32,34 @@ changed by -9.1% and +2.9% on the two sets. The median ratios were
 were 7.58 and 5.52. Of 20,814 jointly completed configurations, 72 more than doubled
 their conclusions. Total DL work increased by 7.2% and 17.5%. A maximum of two with
 three neighbours can introduce three alternative equalities into subsequent inferences.
-Item 1232 tracks the cost of repeated products.
+The next section measures the rules that item 1232 adds against that cost.
+
+## Repeated counting products
+
+The release classifier on Boat `bx_ddthxzdc` ran the two generated sets of the previous
+section and the generated and fixture gate corpora at commit `a599af6a` and with item
+1232's rules at commit `9d7d4a85`. HermiT 1.4.5.519 checked every complete answer, as
+before. The [run record](runs/2026-11-28-counting-products-boat/record.json) identifies
+both builds, and the [raw results](runs/2026-11-28-counting-products-boat/results.tar.xz)
+hold every row.
+
+| Inputs and route | Runs | Complete before | Complete after | Lost | Disagreements | Conclusions after |
+|---|---:|---:|---:|---:|---:|---:|
+| At-most, rooted counting | 12,000 | 10,144 | 10,144 | 0 | 0 | -0.46% |
+| Qualified at-most, rooted counting | 12,000 | 10,894 | 10,898 | 0 | 0 | -0.41% |
+| Gate corpora, rooted counting | 90,472 | 34,924 | 34,928 | 0 | 0 | -0.36% |
+| Gate corpora, rooted | 90,472 | 17,922 | 17,926 | 0 | 0 | -0.33% |
+| Gate corpora, counting | 90,472 | 5,992 | 5,992 | 0 | 0 | 0.00% |
+
+The conclusions column compares the configurations that both builds complete. The
+gate corpora gain f1-chain c2766 and c3138 on one and four threads with cautious
+expansion. With the bound raised, c2766 needs 482,968 conclusions instead of 532,319
+against the rooted bound of 524,288. Against the baseline `05e2278e` of the previous
+section, 130 formerly correct configurations of the at-most set and 218 of the qualified
+set still pass the bound. All of them finish with the at-most rule at individuals off.
+Shared root facts finish 4 and 62 of them, and constant merging or the equality rewrites
+to known query atoms each finish 8 of the qualified ones, all with HermiT's answers.
+Roadmap item 1465 follows them.
 
 ## Rooted equality pruning on ORE 2015 DL development files
 

@@ -1,0 +1,96 @@
+{
+  "suite": "rooted-atmost-agreement",
+  "scale": "3,000 generated at-most and 3,000 qualified at-most inputs, and 23,329 gate corpus inputs on three routes",
+  "host": "Boat bx_ddthxzdc",
+  "source": {
+    "base": "a599af6a00f6170474149fa7d4692c7404fa706c",
+    "base_binary_sha256": "fc25482b4bb8a515c7529c641a726bc06051e1c53c26f6e92255cc1a58962328",
+    "tip": "9d7d4a853b1c0129ffdd53c6523886e493abf371",
+    "tip_binary_sha256": "67db2bddda0b88bf377dc812c2d9e4e5bc82aa9577d9fd9969718389444bcb1c",
+    "tip_sources_sha256": {
+      "crates/sparkles-owl/src/classify/dl_rules.rs": "612c7aa8eef3dda8f35eeca3a5fa4ab5931e8b599a07ce9df800b103cfa86e82",
+      "crates/sparkles-owl/src/classify/saturate.rs": "3790e92e7944df3d94a543efd97c29c5d9d8916cddd231f8af7f96fdd1dcfd65"
+    }
+  },
+  "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify for the base and the tip on the same worker. hunt.py from the item 1229 agreement record ran each input with default bounds, cautious and eager expansion on one and four threads, with a 120 second limit, and HermiT 1.4.5.519 checked consistency, unsatisfiable named classes and the named subsumption closure of every complete answer. The generated sets ran with --rooted --counting. The gate corpora ran with --rooted --counting, --rooted and --counting. The residual runs repeated the tip on the configurations that item 1229's baseline completed correctly and the tip did not, with SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 or SPARKLES_ROOTED_EQ_KNOWN=1. The f1 runs raised the bound to 8,388,608 conclusions to record each file's need. with-term-gate.txt counts the qualified rule's scans through with_term on one thread with a diagnostic build. No timings were compared.",
+  "raw_sha256": "0eecba7f48288cbf5f82026c28160047190ed1e5691dff0137cbedad787f93e5",
+  "results": {
+    "at": {
+      "base": {
+        "runs": 12000,
+        "claims": 10144,
+        "hits": 0
+      },
+      "tip": {
+        "runs": 12000,
+        "claims": 10144,
+        "hits": 0,
+        "lost": 0,
+        "gained": 0,
+        "joint_work_ratio": 0.9954
+      }
+    },
+    "atq": {
+      "base": {
+        "runs": 12000,
+        "claims": 10894,
+        "hits": 0
+      },
+      "tip": {
+        "runs": 12000,
+        "claims": 10898,
+        "hits": 0,
+        "lost": 0,
+        "gained": 4,
+        "joint_work_ratio": 0.9959
+      }
+    },
+    "gate_rooted_counting": {
+      "runs": 90472,
+      "base_claims": 34924,
+      "tip_claims": 34928,
+      "hits": 0,
+      "lost": 0,
+      "gained": 4,
+      "joint_work_ratio": 0.9964
+    },
+    "gate_rooted": {
+      "runs": 90472,
+      "base_claims": 17922,
+      "tip_claims": 17926,
+      "hits": 0,
+      "lost": 0,
+      "gained": 4,
+      "joint_work_ratio": 0.9967
+    },
+    "gate_counting": {
+      "runs": 90472,
+      "base_claims": 5992,
+      "tip_claims": 5992,
+      "hits": 0,
+      "lost": 0,
+      "gained": 0,
+      "joint_work_ratio": 1.0
+    },
+    "residual_vs_05e2278e": {
+      "at": 130,
+      "atq": 218,
+      "shared_facts_finish": {
+        "at": 4,
+        "atq": 62
+      },
+      "merge_finish": {
+        "at": 0,
+        "atq": 8
+      },
+      "eq_known_finish": {
+        "at": 0,
+        "atq": 8
+      }
+    },
+    "with_term_scans": {
+      "inputs": 23329,
+      "inputs_with_scans": 1
+    }
+  }
+}
