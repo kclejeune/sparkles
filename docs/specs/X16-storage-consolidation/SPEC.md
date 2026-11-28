@@ -3,8 +3,8 @@
 > Phases 1 through 5, the unified WAL commit path of Phase 6, and items 846, 1062 and
 > 1152 have shipped.
 >
-> [Roadmap item 455](../../ROADMAP.md) tracks the remaining work. Item 833 tracks Phase 6's
-> Intel writes benchmark.
+> [Roadmap item 455](../../ROADMAP.md) tracks the remaining work. The [Phase 6 outcome](#phase-6-outcome)
+> records the Intel writes verification.
 > The later candidate phases get their numbers when their prerequisites land.
 
 The design covers a first-release format cutoff, budgeted readers through one Control
@@ -1057,7 +1057,12 @@ acknowledged commits and their annotations. The crash-image suite exercises this
 with a single writer on both the buffered and direct I/O paths. The WAL and annotation
 formats are unchanged.
 
-The writes benchmark still needs to verify serial latency on an Intel benchmark worker.
+The native writes benchmark on `forge` compared `a599af6a` with the pre-merge `3ba8f6d6`.
+All eleven serial cases met the 10% p50 and p90 limit. With batching enabled, paired
+p50 rose by 2.4% to 3.8% for commits without messages and fell by 24.3% for annotated
+literal inserts. The newer build includes intervening engine changes. Item 1490 tracks
+isolating and recovering the measured costs. Every receipt matched the reopened history.
+[Writes results](../../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)
 
 [Item 455](../../ROADMAP.md) tracks the remaining work. The plan above replaced
 the earlier candidate list for the first eight phases on 2026-11-09 after an audit of the

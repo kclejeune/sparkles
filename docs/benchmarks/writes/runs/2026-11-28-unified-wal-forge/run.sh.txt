@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+lane=$HOME/lanes/wa-833-wal-writes-bench
+phase=$1
+cd "$lane"
+set -o noclobber
+exec >"$phase.log" 2>&1
+trap 'rc=$?; echo "$rc" > "$phase.exit"; exit "$rc"' EXIT
+date -u
+hostname
+uptime
+df -h "$PWD"
+ps -eo pid,ppid,comm,pcpu --sort=-pcpu | sed -n '1,30p'
+if ps -eo comm= | awk '$1 ~ /^(sparkles|rustc|cargo|mbx|fio|perf|bench-indexed)/ { found = 1 } END { exit !found }'; then
+    echo "another engine, build or benchmark is running"
+    exit 2
+fi
+lslocks --notruncate -o PID,COMMAND,TYPE,MODE,PATH | awk -v p="$HOME/lanes/.heavy.lock" '$NF == p { print; found = 1 } END { exit !found }'
+common=(
+    --write-bench "$PWD/write-bench"
+    --source-commit a599af6a00f6170474149fa7d4692c7404fa706c
+    --heavy-lock "$PWD/campaign.lock"
+    --people 100000
+    --port 3996 --provider-port 3997
+)
+sha256sum bench-indexed-commit.py gen-data.py write-bench sparkles-tip
+if [[ $phase == pilot ]]; then
+    python3 bench-indexed-commit.py "${common[@]}" --binary ./sparkles-tip --compare-binary ./sparkles-tip \
+        --out pilot-results --indexes none text --blocks 1 --serial-changes 25 --warmup 5 \
+        --scenarios serial-literal serial-iri serial-delete --message 'Item 833 serial receipt check'
+else
+    sha256sum -c comparison.sha256
+    for binary in sparkles-base sparkles-tip; do
+        readelf -p .comment "$binary"
+    done
+    compilers() {
+        readelf -p .comment "$1" | sed -n 's/^ *\[[^]]*\] *//p' | sort -u
+    }
+    test -n "$(compilers sparkles-base)"
+    diff -u <(compilers sparkles-base) <(compilers sparkles-tip)
+    common+=(--binary ./sparkles-base --compare-binary ./sparkles-tip --blocks 5)
+    python3 bench-indexed-commit.py "${common[@]}" \
+        --out native-default --indexes none text --scenarios serial-literal serial-iri serial-delete
+    python3 bench-indexed-commit.py "${common[@]}" --compare-ungrouped \
+        --out native-single --indexes none --scenarios serial-literal serial-iri serial-delete
+    python3 bench-indexed-commit.py "${common[@]}" \
+        --out native-annotated --indexes none --scenarios serial-literal --message 'Item 833 annotated WAL commit'
+    python3 bench-indexed-commit.py "${common[@]}" --compare-ungrouped \
+        --out native-annotated-single --indexes none --scenarios serial-literal --message 'Item 833 annotated WAL commit'
+fi
+date -u
