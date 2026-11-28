@@ -38,29 +38,54 @@ The next section measures the rules that item 1232 adds against that cost.
 
 The release classifier on Boat `bx_ddthxzdc` ran the two generated sets of the previous
 section and the generated and fixture gate corpora at commit `a599af6a` and with item
-1232's rules at commit `9d7d4a85`. HermiT 1.4.5.519 checked every complete answer, as
-before. The [run record](runs/2026-11-28-counting-products-boat/record.json) identifies
-both builds, and the [raw results](runs/2026-11-28-counting-products-boat/results.tar.xz)
-hold every row.
+1232's rules at commit `9d7d4a85`. HermiT 1.4.5.519 checked each complete answer that
+has a HermiT reference, as before. The
+[run record](runs/2026-11-28-counting-products-boat/record.json) identifies both builds,
+and the [raw results](runs/2026-11-28-counting-products-boat/results.tar.xz) hold every
+row.
 
-| Inputs and route | Runs | Complete before | Complete after | Lost | Disagreements | Conclusions after |
-|---|---:|---:|---:|---:|---:|---:|
-| At-most, rooted counting | 12,000 | 10,144 | 10,144 | 0 | 0 | -0.46% |
-| Qualified at-most, rooted counting | 12,000 | 10,894 | 10,898 | 0 | 0 | -0.41% |
-| Gate corpora, rooted counting | 90,472 | 34,924 | 34,928 | 0 | 0 | -0.36% |
-| Gate corpora, rooted | 90,472 | 17,922 | 17,926 | 0 | 0 | -0.33% |
-| Gate corpora, counting | 90,472 | 5,992 | 5,992 | 0 | 0 | 0.00% |
+| Inputs and route | Attempts | Parsed | Complete before | Complete after | Lost | Checked | Disagreements | DL work after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| At-most, rooted counting | 12,000 | 10,492 | 10,144 | 10,144 | 0 | 10,144 | 0 | -0.46% |
+| Qualified at-most, rooted counting | 12,000 | 12,000 | 10,894 | 10,898 | 0 | 10,898 | 0 | -0.41% |
+| Gate corpora, rooted counting | 93,316 | 90,472 | 34,924 | 34,928 | 0 | 34,704 | 0 | -0.36% |
+| Gate corpora, rooted | 93,316 | 90,472 | 17,922 | 17,926 | 0 | 17,858 | 0 | -0.33% |
+| Gate corpora, counting | 93,316 | 90,472 | 5,992 | 5,992 | 0 | 5,980 | 0 | 0.00% |
 
-The conclusions column compares the configurations that both builds complete. Both
-builds reject the same 2,844 gate runs at parse time, and the run counts include them. The
-gate corpora gain f1-chain c2766 and c3138 on one and four threads with cautious
-expansion. With the bound raised, c2766 needs 482,968 conclusions instead of 532,319
-against the rooted bound of 524,288. Against the baseline `05e2278e` of the previous
-section, 130 formerly correct configurations of the at-most set and 218 of the qualified
-set still pass the bound. All of them finish with the at-most rule at individuals off.
-Shared root facts finish 4 and 62 of them, and constant merging or the equality rewrites
-to known query atoms each finish 8 of the qualified ones, all with HermiT's answers.
-Roadmap item 1465 follows them.
+An attempt is one input on one configuration, and a parsed attempt is one that the
+classifier could read. Both builds reject the same 1,508 attempts of the at-most set and
+the same 2,844 attempts of each gate route at parse time. The checked column counts the
+complete answers at `9d7d4a85` that have a HermiT reference, and the disagreements are
+among those answers. The last column compares DL work, the Tier D conclusions that the
+work bound counts, over the configurations that both builds complete. The total
+conclusions of the whole saturation on those configurations changed by less than 0.01%
+on every route.
+
+The gate corpora gain f1-chain c2766 and c3138 on one and four threads with cautious
+expansion. With the bound raised, c2766 needs 482,968 Tier D conclusions instead of
+532,319 against the rooted bound of 524,288. Against the baseline `05e2278e` of the
+previous section, 130 formerly correct configurations of the at-most set and 218 of the
+qualified set still exceed the bound.
+
+A [second run record](runs/2026-11-28-counting-products-r1-boat/record.json) on Boat
+`bx_7ghn4kdv` ran exactly those 348 configurations at commit `ae227098`, which polls the
+replay filter and the comparison of waiting choices and streams the choices of contexts
+that promote to the root. On them and on 150 sampled complete configurations of each set,
+it gives the same completion, DL work and conclusions as `9d7d4a85`. With the at-most
+rule at individuals off, all 130 configurations of the at-most set and 214 of the
+qualified set finish with HermiT's answers. The other 4 give the same row as with the
+rule on, a Tier D run over its budget that leaves axioms out. Shared root facts
+finish 10 and 80 of them with HermiT's answers, and constant merging and the equality
+rewrites to known query atoms finish none. Roadmap item 1465 follows them.
+
+The same record times the pruning with that binary, running each case with
+`SPARKLES_ROOTED_GROUND_PRUNE` unset and `=0` in the order A, B, B, A, one run at a time. Boat timings are approximate. On the 5,263 configurations of the
+generated sets that completed on one thread with cautious expansion, both arms complete,
+and this timing run checks no taxonomy. Their median times sum to 39.35 s with pruning and 39.31 s without, a
+difference of 0.1% against 0.7% between the two runs of the pruning arm. On the 233 of
+them whose DL work the pruning lowers, by 1.8% in all, the sums are 6.70 s and 6.71 s.
+The 12 f1 fixture configurations give the same completion and DL work in both arms over
+ten rounds, and their median times sum to within 0.1%, so pruning left out nothing there. The maximum resident memory of the runs differs by 0.02% in sum.
 
 ## Rooted equality pruning on ORE 2015 DL development files
 

@@ -16,18 +16,22 @@
       "binary_sha256": "1654153b5fccb4e29f97c9dcc4c5f46c2c2b1b4dcc38a052d6a93aa1cf4494b8"
     }
   },
-  "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify for the base and the tip on the same worker. hunt.py from the item 1229 agreement record ran each input with default bounds, cautious and eager expansion on one and four threads, with a 120 second limit, and HermiT 1.4.5.519 checked consistency, unsatisfiable named classes and the named subsumption closure of every complete answer. The generated sets ran with --rooted --counting. The gate corpora ran with --rooted --counting, --rooted and --counting. The residual runs repeated the tip on the configurations that item 1229's baseline completed correctly and the tip did not, with SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 or SPARKLES_ROOTED_EQ_KNOWN=1. The f1 runs raised the bound to 8,388,608 conclusions to record each file's need. with-term-gate.txt counts the qualified rule's scans through with_term on one thread with a diagnostic build. No timings were compared. Both builds rejected the same 2,844 gate runs at parse time on every route. The candidate's rows on the generated sets are kept under candidate/.",
+  "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify for the base and the tip on the same worker. hunt.py from the item 1229 agreement record ran each input with default bounds, cautious and eager expansion on one and four threads, with a 120 second limit, and HermiT 1.4.5.519 checked consistency, unsatisfiable named classes and the named subsumption closure of every complete answer. The generated sets ran with --rooted --counting. The gate corpora ran with --rooted --counting, --rooted and --counting. The resid-* runs repeated the tip on the four configurations of 30 at-most and 51 qualified files chosen before the residual was pinned, with SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 or SPARKLES_ROOTED_EQ_KNOWN=1. The f1 runs raised the bound to 8,388,608 conclusions to record each file's need. with-term-gate.txt counts the qualified rule's scans through with_term on one thread with a diagnostic build. No timings were compared. An attempt is one input on one configuration. Both builds rejected the same 1,508 attempts of the at-most set and the same 2,844 attempts of each gate route, on 711 gate inputs, at parse time. The checked counts are the complete answers with a HermiT reference, among which the hits are counted. joint_work_ratio is the ratio of summed dlWork, the Tier D conclusions that the work bound counts, over the configurations that both builds complete, and the summed conclusions field changed by less than 0.01% on every route. The rows of the SPARKLES_COUNTING_LATE_EDGED=2 control are not retained. The candidate's rows on the generated sets are kept under candidate/.",
   "raw_sha256": "130eb4b303523e682be45c236e4c08e143058c2308a46dd06a46b7e273c4a18e",
   "results": {
     "at": {
       "base": {
-        "runs": 12000,
+        "attempts": 12000,
+        "parsed": 10492,
         "claims": 10144,
+        "checked": 10144,
         "hits": 0
       },
       "tip": {
-        "runs": 12000,
+        "attempts": 12000,
+        "parsed": 10492,
         "claims": 10144,
+        "checked": 10144,
         "hits": 0,
         "lost": 0,
         "gained": 0,
@@ -36,13 +40,17 @@
     },
     "atq": {
       "base": {
-        "runs": 12000,
+        "attempts": 12000,
+        "parsed": 12000,
         "claims": 10894,
+        "checked": 10894,
         "hits": 0
       },
       "tip": {
-        "runs": 12000,
+        "attempts": 12000,
+        "parsed": 12000,
         "claims": 10898,
+        "checked": 10898,
         "hits": 0,
         "lost": 0,
         "gained": 4,
@@ -50,27 +58,36 @@
       }
     },
     "gate_rooted_counting": {
-      "runs": 90472,
+      "attempts": 93316,
+      "parsed": 90472,
       "base_claims": 34924,
       "tip_claims": 34928,
+      "base_checked": 34700,
+      "tip_checked": 34704,
       "hits": 0,
       "lost": 0,
       "gained": 4,
       "joint_work_ratio": 0.9964
     },
     "gate_rooted": {
-      "runs": 90472,
+      "attempts": 93316,
+      "parsed": 90472,
       "base_claims": 17922,
       "tip_claims": 17926,
+      "base_checked": 17854,
+      "tip_checked": 17858,
       "hits": 0,
       "lost": 0,
       "gained": 4,
       "joint_work_ratio": 0.9967
     },
     "gate_counting": {
-      "runs": 90472,
+      "attempts": 93316,
+      "parsed": 90472,
       "base_claims": 5992,
       "tip_claims": 5992,
+      "base_checked": 5980,
+      "tip_checked": 5980,
       "hits": 0,
       "lost": 0,
       "gained": 0,
@@ -79,17 +96,47 @@
     "residual_vs_05e2278e": {
       "at": 130,
       "atq": 218,
-      "shared_facts_finish": {
-        "at": 4,
-        "atq": 62
-      },
-      "merge_finish": {
-        "at": 0,
-        "atq": 8
-      },
-      "eq_known_finish": {
-        "at": 0,
-        "atq": 8
+      "switch_runs_on_these_keys": "runs/2026-11-28-counting-products-r1-boat/record.json",
+      "earlier_selection": {
+        "note": "The resid-* rows ran four configurations of 30 at-most and 51 qualified files chosen before the residual was pinned. They leave 12 and 32 residual keys untested, and their finishes count claims inside and outside the residual.",
+        "configurations": {
+          "at": 120,
+          "atq": 204
+        },
+        "untested_residual_keys": {
+          "at": 12,
+          "atq": 32
+        },
+        "shared_facts_finish": {
+          "inside": {
+            "at": 2,
+            "atq": 48
+          },
+          "outside": {
+            "at": 2,
+            "atq": 14
+          }
+        },
+        "merge_finish": {
+          "inside": {
+            "at": 0,
+            "atq": 0
+          },
+          "outside": {
+            "at": 0,
+            "atq": 8
+          }
+        },
+        "eq_known_finish": {
+          "inside": {
+            "at": 0,
+            "atq": 0
+          },
+          "outside": {
+            "at": 0,
+            "atq": 8
+          }
+        }
       }
     },
     "with_term_scans": {
@@ -98,7 +145,8 @@
     },
     "gate_parse_rejections": {
       "base": 2844,
-      "tip": 2844
+      "tip": 2844,
+      "inputs": 711
     },
     "promoting_contexts": {
       "counting_bound": 262144,

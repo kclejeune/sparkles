@@ -160,7 +160,7 @@
      },
      "ended": "2026-11-02T20:50:54Z",
      "lock_note": "Each process took the bench lock and the heavy lock for itself. env.txt gives the time and load average when each took them. Another lane's benchmark jobs ran between the processes and never beside them.",
-     "reference": "ELK 0.6.0 with OWL API 5.1.20, the harness of commit 3d8fd876 (ElkClassify.java sha256 036a7224\u2026, pins.tsv sha256 4d470f93\u2026), Temurin 17.0.20+8",
+     "reference": "ELK 0.6.0 with OWL API 5.1.20, the harness of commit 3d8fd876 (ElkClassify.java sha256 036a7224…, pins.tsv sha256 4d470f93…), Temurin 17.0.20+8",
      "started": "2026-11-02T17:11:55Z"
     },
     "settings": {
@@ -262,7 +262,7 @@
      "binary": "crates/sparkles-owl/examples/el_classify.rs",
      "binary_sha256": "21ea154f772d48d70c60026e67bd5c8db20845f73d3cb3ee9472634efc7c7c06",
      "build": "MBX_LEARNED_INCREMENTAL=false mbx build --release -p sparkles-owl --example el_classify on wally, copied to the benchmark host",
-     "reference": "ELK 0.6.0 with OWL API 5.1.20 through scripts/elk-compare/elk.sh (ElkClassify.java sha256 8bc9178d\u2026, pins.tsv sha256 4d470f93\u2026), openjdk version \"17.0.20\" 2026-07-21 OpenJDK Runtime Environment Temurin-17.0.20+8 (build 17.0.20+8) OpenJDK 64-Bit Server VM Temurin-17.0.20+8 (build 17.0.20+8, mixed mode, sharing)",
+     "reference": "ELK 0.6.0 with OWL API 5.1.20 through scripts/elk-compare/elk.sh (ElkClassify.java sha256 8bc9178d…, pins.tsv sha256 4d470f93…), openjdk version \"17.0.20\" 2026-07-21 OpenJDK Runtime Environment Temurin-17.0.20+8 (build 17.0.20+8) OpenJDK 64-Bit Server VM Temurin-17.0.20+8 (build 17.0.20+8, mixed mode, sharing)",
      "data": {
       "chebi_lite": {
        "sha256": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4"
@@ -1631,9 +1631,9 @@
    "metadata_note": "Generated rooted-counting agreement and inference counters on the two at-most sets."
   },
   {
-   "run_id": "sha256-94328488043f58c074c690d2a293fd99b275dee378e4f5096a571f4c62ee71ad",
+   "run_id": "sha256-33be66d4405e4fd51e5ac35978f136386a700312b7db0ef02d186aa3c0e1de25",
    "path": "runs/2026-11-28-counting-products-boat/record.json",
-   "sha256": "94328488043f58c074c690d2a293fd99b275dee378e4f5096a571f4c62ee71ad",
+   "sha256": "33be66d4405e4fd51e5ac35978f136386a700312b7db0ef02d186aa3c0e1de25",
    "format": "legacy-assessment",
    "context": {
     "suite": "rooted-atmost-agreement",
@@ -1657,10 +1657,38 @@
        "binary_sha256": "1654153b5fccb4e29f97c9dcc4c5f46c2c2b1b4dcc38a052d6a93aa1cf4494b8"
       }
      },
-     "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify for the base and the tip on the same worker. hunt.py from the item 1229 agreement record ran each input with default bounds, cautious and eager expansion on one and four threads, with a 120 second limit, and HermiT 1.4.5.519 checked consistency, unsatisfiable named classes and the named subsumption closure of every complete answer. The generated sets ran with --rooted --counting. The gate corpora ran with --rooted --counting, --rooted and --counting. The residual runs repeated the tip on the configurations that item 1229's baseline completed correctly and the tip did not, with SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 or SPARKLES_ROOTED_EQ_KNOWN=1. The f1 runs raised the bound to 8,388,608 conclusions to record each file's need. with-term-gate.txt counts the qualified rule's scans through with_term on one thread with a diagnostic build. No timings were compared. Both builds rejected the same 2,844 gate runs at parse time on every route. The candidate's rows on the generated sets are kept under candidate/."
+     "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify for the base and the tip on the same worker. hunt.py from the item 1229 agreement record ran each input with default bounds, cautious and eager expansion on one and four threads, with a 120 second limit, and HermiT 1.4.5.519 checked consistency, unsatisfiable named classes and the named subsumption closure of every complete answer. The generated sets ran with --rooted --counting. The gate corpora ran with --rooted --counting, --rooted and --counting. The resid-* runs repeated the tip on the four configurations of 30 at-most and 51 qualified files chosen before the residual was pinned, with SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 or SPARKLES_ROOTED_EQ_KNOWN=1. The f1 runs raised the bound to 8,388,608 conclusions to record each file's need. with-term-gate.txt counts the qualified rule's scans through with_term on one thread with a diagnostic build. No timings were compared. An attempt is one input on one configuration. Both builds rejected the same 1,508 attempts of the at-most set and the same 2,844 attempts of each gate route, on 711 gate inputs, at parse time. The checked counts are the complete answers with a HermiT reference, among which the hits are counted. joint_work_ratio is the ratio of summed dlWork, the Tier D conclusions that the work bound counts, over the configurations that both builds complete, and the summed conclusions field changed by less than 0.01% on every route. The rows of the SPARKLES_COUNTING_LATE_EDGED=2 control are not retained. The candidate's rows on the generated sets are kept under candidate/."
     }
    },
    "metadata_note": "Generated rooted-counting agreement of item 1232's replay and ground-product rules against a599af6a on the two at-most sets and the gate corpora."
+  },
+  {
+   "run_id": "sha256-fc834bf3feb6e0bf7b10b0419061f31a05ecea2e141476b3fb3bb8ae99e4c6c6",
+   "path": "runs/2026-11-28-counting-products-r1-boat/record.json",
+   "sha256": "fc834bf3feb6e0bf7b10b0419061f31a05ecea2e141476b3fb3bb8ae99e4c6c6",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "rooted-atmost-agreement",
+    "scale": "130 at-most and 218 qualified at-most residual configurations, 150 sampled complete configurations of each set, and 5,263 complete one-thread configurations and 12 f1 fixture configurations timed",
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "Boat bx_7ghn4kdv",
+     "source": {
+      "commit": "ae227098c1b6402a3104dfe51dae2551ef17b6f2",
+      "tree": "1612d0922c2b508edc59b58f5cc31a8d45965878",
+      "binary_sha256": "b45540d2f6a1db0c4d1f3d6b03bb5aa3b01f96a2355afd9bd212a36c29f97bbc",
+      "sources_sha256": {
+       "crates/sparkles-owl/src/classify/dl_rules.rs": "a0cb416abd2362b69be8dbdad45f53aab29a0379b9c978f8e784e31c9f47f5f8",
+       "crates/sparkles-owl/src/classify/dl_root.rs": "3a52c65cbbfdfbb25e5d4937473052a4b0f1d7e31ca3da41a6047f0b36fe301a"
+      },
+      "compared_with": "runs/2026-11-28-counting-products-boat/record.json, tip 9d7d4a853b1c0129ffdd53c6523886e493abf371"
+     },
+     "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify at the commit on the worker, which ran no other work. The inputs were regenerated with the item 1229 generators beside their HermiT 1.4.5.519 references. harness/keyhunt.py runs hunt.py's classification and HermiT check on exact (file, configuration) keys with --rooted --counting and default bounds, four at a time. B1 ran the residual keys of the earlier record, the configurations that item 1229's baseline 05e2278e completed correctly and 9d7d4a85 did not, and 150 complete configurations of each set sampled with seed 1232, and compared each row with the earlier record's tip rows. B2 ran the residual keys with SPARKLES_ROOTED_ATMOST=0, SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 and SPARKLES_ROOTED_EQ_KNOWN=1. B3 ran harness/timeab.py, one run at a time, with SPARKLES_ROOTED_GROUND_PRUNE unset (A) and =0 (B) in the order A, B, B, A per case: one round over the 5,263 configurations on one thread with cautious expansion that the earlier record's tip completed, and ten rounds over the three f1 fixtures with --rooted --counting and --rooted on one thread with both strategies. Wall time comes from the parent and maximum resident memory from wait4. Boat timings are approximate and are not compared with any other host."
+    }
+   },
+   "metadata_note": "Generated rooted-counting residual switch runs, archive checks and an approximate same-binary ground-prune timing on Boat."
   },
   {
    "run_id": "sha256-2a3f2f009173fb1e09c0963b29dd75e8e9c28acb2aab87c029c2b622b7c46b43",

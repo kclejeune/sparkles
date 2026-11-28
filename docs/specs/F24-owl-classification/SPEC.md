@@ -6395,73 +6395,101 @@ replay of a new unit over its EL successor and the replay of a new edge are unch
 A restriction gets its edge only when the context processes a literal over its
 successor term, it keeps that edge, and the replay of the new edge runs before a later
 clause arrives. The argument relies on that replay and on the replay of later premises,
-which are item 1229's repair, so it is no more proved than the repair.
-`SPARKLES_COUNTING_LATE_EDGED=0` replays every clause, and `=2` replays none as a
-control that is not sound.
+which are item 1229's repair, so it is no more proved than the repair. The replay reads
+each clause it visits on the meter's cadence and charges nothing for it, so a replay that
+leaves every clause out still polls the run's bounds, and a stop leaves the context open.
+`SPARKLES_COUNTING_LATE_EDGED=0` replays every clause, `=2` replays none as a control
+that is not sound, and any other value keeps the filter.
 
 On f1-chain c2766 the replay of new units over earlier edges made 53,634 conclusions,
-of which 9 were new. With the rule the cautious rooted run derives 482,968 conclusions
-instead of 532,319, against 476,924 with no late replay, and it finishes within the bound
-of 524,288 on one and four threads, with and without counting. The eager runs need
-808,468 conclusions instead of 859,684, and 801,690 without the replay, so they pass the
-bound either way. f1-card c1495 needs
-264,528 conclusions with no late replay against the counting bound of 262,144, and
-f1-chain c3894 needs 527,764 against 524,288, and the rule takes it from 535,277 to
-531,617. At revision `a599af6a`, the replay therefore
+of which 9 were new. With the rule the cautious rooted run derives 482,968 Tier D
+conclusions instead of 532,319, against 476,924 with no late replay, and it finishes
+within the bound of 524,288 on one and four threads, with and without counting. The eager
+runs need 808,468 instead of 859,684, and 801,690 without the replay, so they exceed the
+bound either way. f1-card c1495 needs 264,528 with no late replay against the counting
+bound of 262,144, and f1-chain c3894 needs 527,764 against 524,288, and the rule takes it
+from 535,277 to 531,617. At revision `a599af6a`, the replay therefore
 cost only c2766's cautious runs of the three files that passed the bound after item 1229.
 
 No corpus separates the replay that the rule keeps from the replay it leaves out. The
-control gives no answer that differs from HermiT's in 139,974 runs of the generated and
-fixture sets on the rooted route with counting, the rooted route without it and the
-counting route without the root, on one thread with both strategies. The closure check
+control ran the 23,329 inputs of the generated and fixture gate corpora on the rooted
+route with counting, the rooted route without it and the counting route without the root,
+on one thread with both strategies. Of those 139,974 attempts, the 4,266 on the 711 inputs
+that do not parse gave no answer, and no complete answer of the rest that has a HermiT
+reference differs from it. The run record does not keep the control's rows. The closure check
 finds no open context with the control on the 60 smallest of those inputs on which a
 new unit replays clauses over an earlier edge. A regression test runs one of them, a generated attack of item 1220,
 on both strategies with counting on and off. It checks that the rule leaves clauses out,
 that every context stays closed under Pred and that the taxonomy equals that of the replay
 of every clause. Item 1466 follows a fixture that needs the kept replay.
 
-A ground product of the at-most rule takes one premise for each term from its list and
-makes every choice, and most choices contain another choice of the same product. On
+A ground product takes one premise for each term from its list and makes every choice,
+and most choices contain another choice of the same product. Hyper at a constant makes
+such products in rooted runs with counting on or off, and the at-most rule at a constant
+makes them in rooted runs that count. On
 the generated at-most input a1000015, 3,880 such products made 344,827 choices, of which
 121,513 passed the restriction on ground inferences and the product's record of
 repeats, and 112,117 of those contained another with fewer literals. A ground product now
-holds up to 4,096 of those choices and derives, in their order, only those that contain
+holds its first 4,096 such choices and derives, in their order, only those that contain
 no other. A choice left out contains a conclusion that the context derives in the same
 batch. Each test by which `derive` drops that conclusion also drops the larger choice,
 whether it is a head literal that holds, a tautology or a stored clause that subsumes it,
-and a stored conclusion subsumes the larger choice. A hypothetical successor with an
-empty core sends a conclusion that simplification leaves with an empty body and constants
-alone to the root, so such a context derives every choice. The order of the choices and
-their flags are charged to the memory budget before they are built, the comparisons poll
-the run's bounds, and a stop leaves the context open. Past 4,096 choices the product
-derives the rest as it makes them. The comparisons count toward no bound, as the pruning
-of a non-ground product's steps does not. Ground products arise only in rooted runs.
+and a stored conclusion subsumes the larger choice. When promotion is on, a hypothetical
+successor with an empty core that takes no fact and holds no negative assumption sends a
+conclusion that simplification leaves with an empty body and constants alone to the root,
+so such a context holds no choice and derives each as the product makes it. The test is
+made when the product starts, and nothing derives before the waiting choices do. The
+waiting choices, the order of the comparison and its flags are charged to the memory
+budget before they are built. The comparison's scratch and the choices it leaves out are
+given back when it ends, each derived choice when it is derived, and the buffer when the
+waiting choices are done. The signatures and the comparisons poll the run's bounds, and a
+stop leaves the context open. A product with more than 4,096 such choices derives the
+least of the first 4,096 and then each later choice as it makes it. The comparisons count
+toward no bound, as the pruning of a non-ground product's steps does not.
 `SPARKLES_ROOTED_GROUND_PRUNE=0` derives every choice.
+
+The buffer of waiting choices is kept for the DL work it saves against the bound, not for
+speed. On Boat with one binary at `ae227098`, the 5,263 configurations of the generated
+sets that complete on one thread with cautious expansion took 39.35 s with pruning and
+39.31 s without in sum, a difference of 0.1% within the 0.7% spread of repeated runs,
+and the 233 of them whose DL work fell, by 1.8%, took 6.70 s and 6.71 s. Their maximum
+resident memory differs by 0.02% in sum. These timings are approximate and need an Intel
+host to size an effect of this order.
 
 The generated at-most and qualified at-most sets of item 1229 ran with rooted counting
 on one and four threads with both strategies, at `a599af6a` and with both rules, against
-the same HermiT references. The at-most set keeps its 10,144 complete answers and the
-qualified set gains 4, to 10,898. Neither set loses an answer or gives one that differs
-from HermiT's, and the conclusions of the configurations that both versions complete
-fell by 0.46% and 0.41%. The rooted counting runs of the generated and fixture gate
-corpora, 90,472 in all, gain the answers of f1-chain c2766 and c3138 on one and four
-threads. They lose none, give no answer that differs from HermiT's and derive 0.36%
-fewer conclusions. Both builds reject the same 2,844 gate runs at parse time.
+the same HermiT references. Each set has 12,000 attempts, and 1,508 of the at-most set's
+do not parse in either build. The at-most set keeps its 10,144 complete answers and the
+qualified set gains 4, to 10,898, and HermiT checked every one. Neither set loses an
+answer or gives one that differs from HermiT's, and the DL work of the configurations
+that both versions complete fell by 0.46% and 0.41%. Each gate route has 93,316
+attempts, of which the same 2,844 do not parse in either build. On the rooted route with
+counting the gate corpora gain the answers of f1-chain c2766 and c3138 on one and four
+threads, to 34,928, and HermiT checked the 34,704 of them that have a reference. They
+lose none, give no checked answer that differs from HermiT's and do 0.36% less DL work.
+The rooted route without counting gains the same 4 answers, to 17,926 of which 17,858
+were checked, with 0.33% less DL work, and the counting route without the root keeps its
+5,992, of which 5,980 were checked. The total conclusions of the whole saturation changed
+by less than 0.01% on every set and route.
 
 Against the baseline `05e2278e` of item 1229, 130 formerly correct configurations of
-the at-most set and 218 of the qualified set still pass the bound. Every one of them
-finishes when the at-most rule at individuals is off, so the cost is that rule's. Most of
-their conclusions are equality steps on the disjunctive equality clauses that Pred
-brings from the root, and in a trace of a1000015 they make 1.49 million of its 1.68
-million conclusions. Shared root facts finish 4 of the at-most configurations and 62 of the
-qualified ones, and constant merging or the equality rewrites to known query atoms each
-finish 8 of the qualified ones, all with HermiT's answers. Item 1465 follows them.
+the at-most set and 218 of the qualified set still exceed the bound. At commit
+`ae227098`, which gives the same completion, DL work and conclusions on them and on 300
+sampled complete configurations, each ran with the switches below on its own
+configuration. With the at-most rule at individuals off, all 130 of the at-most set and
+214 of the qualified set finish with HermiT's answers, so most of the cost is that
+rule's. The other 4 give the same row as with the rule on, a Tier D run over its budget
+that leaves axioms out. Most of their conclusions are equality steps on the disjunctive equality
+clauses that Pred brings from the root, and in a trace of a1000015 they make 1.49 million
+of its 1.68 million conclusions. Shared root facts finish 10 of the at-most
+configurations and 80 of the qualified ones with HermiT's answers, and constant merging
+and the equality rewrites to known query atoms finish none. Item 1465 follows them.
 
 A hypothetical successor with an empty core derives every choice, as above. The rule
-takes a1002392 of the at-most set from 276,226 conclusions to 266,240 and q2002589 of
-the qualified set from 384,826 to 298,584, against the counting bound of 262,144, so both
-still fall back. A candidate that also took only the least choices in such a context
-finished them after 261,882 and 251,350 conclusions on one and four threads with
+takes a1002392 of the at-most set from 276,226 Tier D conclusions to 266,240 and
+q2002589 of the qualified set from 384,826 to 298,584, against the counting bound of
+262,144, so both still fall back. A candidate that also took only the least choices in
+such a context finished them after 261,882 and 251,350 on one and four threads with
 HermiT's answers. Item 1467 follows the proof that such a context can leave a choice
 out.
 

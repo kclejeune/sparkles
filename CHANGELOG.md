@@ -6,16 +6,21 @@
 
 When a new unit of a restriction replays the clauses of a successor that already had an
 edge, it now leaves out each clause with no need that the unit satisfies, since Pred
-already made those products with the same premises. A ground product of the at-most
-rule holds up to 4,096 choices and derives only those that contain no other choice. The
-held choices and their comparison are charged to the memory budget before they are
-built, and the comparison polls the run's bounds. `SPARKLES_COUNTING_LATE_EDGED=0` and
-`SPARKLES_ROOTED_GROUND_PRUNE=0` restore the earlier behaviour.
+already made those products with the same premises. A ground product of Hyper or of the
+at-most rule at a constant holds its first 4,096 fresh choices and derives only those
+that contain no other choice. A context that promotes conclusions to the root derives
+every choice as the product makes it. The held choices and their comparison are charged
+to the memory budget before they are built and given back once they are done, and the
+replay filter and the comparison poll the run's bounds. `SPARKLES_COUNTING_LATE_EDGED=0`
+and `SPARKLES_ROOTED_GROUND_PRUNE=0` restore the earlier behaviour, and
+`SPARKLES_COUNTING_LATE_EDGED=2` selects the unsound control that replays none of those
+clauses.
 
 f1-chain c2766 and c3138 finish within the rooted bound on one and four threads with
 cautious expansion, and the generated qualified at-most set gains 4 complete answers.
-No configuration of the generated sets or the gate corpora lost an answer or disagreed
-with HermiT, and their conclusions fell by 0.33% to 0.46% on the rooted routes.
+No configuration of the generated sets or the gate corpora lost an answer, no complete
+answer that HermiT checked disagreed with it, and their DL work fell by 0.33% to 0.46% on
+the rooted routes.
 Roadmap items 1465, 1466 and 1467 follow the remaining at-most cost, a fixture for the
 kept replay and pruning in contexts that promote to the root.
 
