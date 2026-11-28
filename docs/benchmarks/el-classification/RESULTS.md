@@ -762,8 +762,8 @@ before it refuses it, which item 869 removed too.
 ### The Horn rules with individuals against Konclude
 
 Roadmap item 885 times the 47 files of [the Horn rules with individuals](#horn-individuals)
-against Konclude 0.7.0-1138 on `atlas`, since the build before item 692 left their Horn
-axioms out and is no measure of the target. The classifier at commit a599af6a and Konclude
+against Konclude 0.7.0-1138 on `atlas`, since the build before item 692 left Horn axioms
+out and classified the sample incompletely, so it is no measure of the target. The classifier at commit a599af6a and Konclude
 ran in three rounds on one and four threads, each tool in turn with the order alternating
 by round, one process per tool, file and thread count, in 13 GiB scopes under the host's
 benchmark and heavy locks with nothing else running. The classifier's value for a round is
@@ -781,10 +781,10 @@ Konclude's on `ore_ont_11311`, `ore_ont_8737` and `ore_ont_16744`, on both threa
 and no run leaves an axiom out. Konclude's taxonomy equals HermiT's on all 44 files. The
 classifier is faster than Konclude on every file in every round on both thread counts. The
 geometric mean of the ratios is 0.087 on one thread and 0.084 on four, and the largest
-ratio is 0.43, for `ore_ont_8737` on one thread. A whole process, which sets the
-classifier's read and first classification against Konclude's process from start to exit,
-takes 0.18 of Konclude's time in geometric mean on one thread and 0.15 on four, and at most
-0.67 on `ore_ont_13762`, which both finish within 20 ms. The two large OBO files took 34 and
+ratio is 0.43, for `ore_ont_8737` on one thread. Setting the classifier's internal read
+and first-classification timers against Konclude's process wall time from start to exit
+gives a geometric mean ratio of 0.18 on one thread and 0.15 on four, and at most 0.67 on
+`ore_ont_13762`, where both measurements finish within 20 ms. The two large OBO files took 34 and
 43 s on four threads at item 692 and now take 1.5 and 1.8 s, with peak resident sets of 2.2
 and 2.5 GiB against Konclude's 6.7 and 7.8 GiB. Konclude's log gives whole milliseconds,
 which limits the precision on the ten files that it classifies within 20 ms. No file is
