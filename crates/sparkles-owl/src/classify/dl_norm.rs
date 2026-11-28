@@ -3102,6 +3102,8 @@ struct DiagonalRules<'a> {
     inv: &'a [Role],
     limit: Option<usize>,
     baseline: usize,
+    /// the bytes of the working buffers that are live beside the growth a check admits
+    held: usize,
 }
 
 impl DiagonalRules<'_> {
@@ -3147,6 +3149,7 @@ impl DiagonalRules<'_> {
             inv,
             limit,
             baseline,
+            held: 0,
         };
         let nodes = rules.it.nodes.len();
         let subs = rules.subs.len();
@@ -3207,22 +3210,36 @@ impl DiagonalRules<'_> {
         // conjunction is registered as a negative occurrence, so the rules derive it.
         let mut counts: Vec<(Role, Ex, Ex)> = Vec::new();
         if self_count {
+            // The pairs are deduplicated in their order of appearance by a table, so that
+            // every row read is polled, and the table and the result live through every
+            // later check.
             let n = out.atmost.len().saturating_add(out.lazy.len());
-            rules.check(n.checked_mul(8))?;
-            let mut counted: Vec<(Role, Ex)> = Vec::with_capacity(n);
-            counted.extend(out.atmost.iter().map(|&(_, _, s, b)| (s, b)));
-            counted.extend(out.lazy.iter().map(|&(_, _, s, b, _)| (s, b)));
-            tick(n)?;
-            counted.sort_unstable();
-            counted.dedup();
-            for (s, b) in counted {
+            let entry = std::mem::size_of::<(Role, Ex)>();
+            let table = super::dl_clause::hash_table_grow_bound(0, 0, n, entry);
+            let result = n.checked_mul(std::mem::size_of::<(Role, Ex, Ex)>());
+            rules.check(table.zip(result).and_then(|(t, r)| t.checked_add(r)))?;
+            let mut seen_pairs: FxHashSet<(Role, Ex)> =
+                FxHashSet::with_capacity_and_hasher(n, Default::default());
+            counts.reserve_exact(n);
+            rules.held = super::dl_clause::hash_table_bytes(seen_pairs.capacity(), entry)
+                .saturating_add(counts.capacity() * std::mem::size_of::<(Role, Ex, Ex)>());
+            rules.check(Some(0))?;
+            let rows = out
+                .atmost
+                .iter()
+                .map(|&(_, _, s, b)| (s, b))
+                .chain(out.lazy.iter().map(|&(_, _, s, b, _)| (s, b)));
+            for (s, b) in rows {
                 tick(1)?;
+                if !seen_pairs.insert((s, b)) {
+                    continue;
+                }
                 let d = rules.diagonal(s)?;
                 let atom = rules.both(d, b)?;
                 if atom != d {
                     rules.include(atom, atom)?;
                 }
-                rules.check(super::dl_clause::vec_grow_bound(&counts))?;
+                debug_assert!(counts.len() < counts.capacity());
                 counts.push((s, b, atom));
             }
         }
@@ -3244,6 +3261,7 @@ impl DiagonalRules<'_> {
             .saturating_add(self.it.core_bytes())
             .saturating_add(self.it.dt_run_memo_bytes())
             .saturating_add(self.subs.capacity() * 8)
+            .saturating_add(self.held)
             .saturating_add(extra.unwrap_or(usize::MAX));
         if used > limit {
             return Err(Halt::Memory(used));
@@ -3793,6 +3811,62 @@ mod tests {
         ));
         assert!(it.get(&Node::SelfLoop(r)).is_none());
         assert!(ax.subs.is_empty());
+    }
+
+    #[test]
+    fn self_counts_keep_their_buffers_in_every_memory_check() {
+        // Item 1450: N rows of one qualified maximum give one self-count atom. The working
+        // buffer over the N rows and the result vector are live while that atom is interned
+        // and included, so the smallest cap that admits the rules is above the run's final
+        // retained bytes by at least the N pairs of that buffer and one result entry.
+        const N: usize = 20_000;
+        let fixture = || {
+            let mut it = Interner::new();
+            let r = it.object_role(role("r").named());
+            let h = it.class(&Class::new("http://ex.org/H"));
+            let b = it.class(&Class::new("http://ex.org/B"));
+            let mut out = Out::default();
+            out.atmost.resize(N, (h, 1, r, b));
+            let inv = super::super::horn::inverses(&it);
+            (it, Axioms::default(), out, inv)
+        };
+        let attempt = |cap: Option<usize>| {
+            let (mut it, mut ax, out, inv) = fixture();
+            let seen = FxHashSet::default();
+            let baseline = {
+                let mut tick = |_: usize| Ok::<(), Halt>(());
+                ax.bytes_poll(&mut tick)
+                    .unwrap()
+                    .saturating_sub(ax.subs.capacity() * 8)
+                    + out.bytes_poll(&mut tick).unwrap()
+                    + super::super::dl_clause::hash_table_bytes(
+                        seen.capacity(),
+                        std::mem::size_of::<(Ex, bool)>(),
+                    )
+                    + it.dt_run_static_bytes()
+            };
+            let res = DiagonalRules::add(&mut it, &mut ax, &out, &seen, &inv, true, cap, &|| false);
+            let done = baseline + it.core_bytes() + ax.subs.capacity() * 8;
+            (res.map(|c| c.len()), done)
+        };
+        let (all, done) = attempt(None);
+        assert_eq!(all.unwrap(), 1);
+        let (mut lo, mut hi) = (0usize, done * 4 + N * 64);
+        assert!(attempt(Some(hi)).0.is_ok());
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if attempt(Some(mid)).0.is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let rows = N * std::mem::size_of::<(Role, Ex)>();
+        let result = std::mem::size_of::<(Role, Ex, Ex)>();
+        assert!(
+            hi >= done + rows + result,
+            "smallest cap {hi}, final retained {done}, row buffer {rows}, result {result}"
+        );
     }
 
     #[test]

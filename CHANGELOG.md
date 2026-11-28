@@ -9,8 +9,8 @@ self restriction, a reflexive property or an equality gives it a loop on a count
 A maximum then merges the element with a successor, its predecessor or a named
 individual, and the rooted rules count a named individual and its successor terms the
 same way. Such runs keep their self and reflexive axioms instead of falling back. A run
-without the rooted option whose minimum of two or more can meet a loop keeps the earlier
-fallback, which item 1555 follows.
+without the rooted option keeps the earlier fallback when it counts a loop and also has a
+minimum of two or more, even on an unrelated property, which item 1555 follows.
 
 ### Deferred marker notices in rooted classification
 

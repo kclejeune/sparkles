@@ -134,6 +134,9 @@ pub struct DlIx {
     /// item 1450: the atoms of [`DlIx::self_of`], sorted, so that a rule tests an atom
     /// with a binary search
     pub(super) self_atoms: Vec<Ex>,
+    /// item 1450: the rows that count by a self-count atom, as the atom and the row's
+    /// position, at-most restrictions first and then lazy clauses, sorted by atom
+    self_rows: Vec<(Ex, u32)>,
 }
 
 impl DlIx {
@@ -256,8 +259,13 @@ impl DlIx {
                 })
             }
         };
+        let self_counts: FxHashMap<(Role, Ex), Ex> = dl
+            .self_counts
+            .iter()
+            .map(|&(s, b, a)| ((s, b), a))
+            .collect();
         let selfs = |d: &mut DlIx, s: Role, b: Ex, q: Role| {
-            if let Some(&(_, _, a)) = dl.self_counts.iter().find(|&&(t, c, _)| (t, c) == (s, b)) {
+            if let Some(&a) = self_counts.get(&(s, b)) {
                 d.self_of.insert(q, a);
                 if q >= d.base {
                     d.self_of.insert(q ^ 1, a);
@@ -289,6 +297,20 @@ impl DlIx {
         d.self_atoms = d.self_of.values().copied().collect();
         d.self_atoms.sort_unstable();
         d.self_atoms.dedup();
+        let lazy_start = d.atmosts.len() as u32;
+        let mut rows: Vec<(Ex, u32)> = Vec::new();
+        for (i, &(_, _, q)) in d.atmosts.iter().enumerate() {
+            if let Some(&a) = d.self_of.get(&q) {
+                rows.push((a, i as u32));
+            }
+        }
+        for (j, &(_, _, q, _)) in d.lazy.iter().enumerate() {
+            if let Some(&a) = d.self_of.get(&q) {
+                rows.push((a, lazy_start + j as u32));
+            }
+        }
+        rows.sort_unstable();
+        d.self_rows = rows;
         d.order = dl.order;
         d.blockers = dl
             .blockers
@@ -490,6 +512,7 @@ impl DlIx {
             + table_bytes(self.self_of.capacity(), 8)
             + self.self_quals.capacity() * 12
             + self.self_atoms.capacity() * 4
+            + self.self_rows.capacity() * 8
             + self
                 .lazy_by_guard
                 .values()
@@ -576,6 +599,7 @@ impl DlIx {
             + table_bytes(self.self_of.len(), 8)
             + self.self_quals.len() * 12
             + self.self_atoms.len() * 4
+            + self.self_rows.len() * 8
             + self
                 .lazy_by_guard
                 .values()
@@ -2629,17 +2653,21 @@ pub(super) fn diagonal(ix: &Index, r: Role) -> Option<Ex> {
 /// The at-most restrictions and lazy clauses whose role counts the current element
 /// through the unary atom `a`, with the holder, the bound, the role and the lazy head.
 fn self_rows<'a>(dx: &'a DlIx, a: Ex) -> impl Iterator<Item = (Holder<'a>, u32, Role, &'a [Ex])> {
-    let ok = move |q: Role| dx.self_of.get(&q) == Some(&a);
-    dx.atmosts
+    let start = dx.self_rows.partition_point(|&(b, _)| b < a);
+    let lazy_start = dx.atmosts.len();
+    dx.self_rows[start..]
         .iter()
-        .filter(move |&&(_, _, q)| ok(q))
-        .map(|&(m, n, q)| (Holder::Class(m), n, q, &[][..]))
-        .chain(
-            dx.lazy
-                .iter()
-                .filter(move |(_, _, q, _)| ok(*q))
-                .map(|(m, n, q, head)| (m.map_or(Holder::Unit, Holder::Class), *n, *q, &head[..])),
-        )
+        .take_while(move |&&(b, _)| b == a)
+        .map(move |&(_, i)| {
+            let i = i as usize;
+            if i < lazy_start {
+                let (m, n, q) = dx.atmosts[i];
+                (Holder::Class(m), n, q, &[][..])
+            } else {
+                let (m, n, q, head) = &dx.lazy[i - lazy_start];
+                (m.map_or(Holder::Unit, Holder::Class), *n, *q, &head[..])
+            }
+        })
 }
 
 /// A new premise of the unary atom `a(x)` that makes x its own neighbour by a counted role
@@ -5021,6 +5049,20 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
     if dx.counting && equality_tautology(&head) {
         return;
     }
+    // a run without the root that counts the current element holds x ≈ y and x ≉ y in
+    // the general form, which Factor can put in one head (item 1450)
+    if dx.counting && dx.root.is_none() && head.iter().any(|l| l.kind() == XL) {
+        let lits = &out.dl().lits;
+        let inv = |r| dx.inv(ix, r);
+        if let (Some(e), Some(n)) = (
+            lits.get(XLit::Eq(RTerm::X, RTerm::Y), inv),
+            lits.get(XLit::Ne(RTerm::X, RTerm::Y), inv),
+        ) && head.binary_search(&e).is_ok()
+            && head.binary_search(&n).is_ok()
+        {
+            return;
+        }
+    }
     // a hypothetical successor's conclusion with an empty body whose literals hold neither
     // x nor y holds in every model, since the context's clauses hold of every element
     // under no assumption, so it goes to the root as a fact, once, and comes back as the
@@ -6095,7 +6137,13 @@ fn at_most<S: Sink>(
         let mut count = 0usize;
         let mut sides = 0usize;
         let mut over = false;
+        let mut stopped = false;
+        let meter = Meter::checks();
         for_each_partner_x(st, a, |pb, ph, without| {
+            if !meter.read(1 + pb.len() + ph.len(), &*guard) {
+                stopped = true;
+                return false;
+            }
             let Some(b) = side_parts_bytes(&empty_side, pb, ph, without, None)
                 .and_then(|b| sides.checked_add(b))
             else {
@@ -6110,6 +6158,11 @@ fn at_most<S: Sink>(
             .checked_mul(size_of::<Side>())
             .and_then(|b| b.checked_add(sides));
         match bytes {
+            _ if stopped => {
+                drop(refs);
+                guard.release_to(found.held_bytes());
+                return false;
+            }
             _ if over => {
                 drop(refs);
                 guard.release_to(found.held_bytes());
@@ -6399,10 +6452,20 @@ fn at_most<S: Sink>(
                     CandKind::Y(inv_q) => vec![(vec![Lit::ry(inv_q)], Vec::new())],
                     CandKind::SelfX(a) => {
                         let mut v = Vec::with_capacity(cands[i].count);
+                        let meter = Meter::checks();
+                        let mut stopped = false;
                         for_each_partner_x(st, a, |pb, ph, without| {
+                            if !meter.read(1 + pb.len() + ph.len(), &*guard) {
+                                stopped = true;
+                                return false;
+                            }
                             v.push(merge_parts(&empty_side, pb, ph, without, None));
                             true
                         });
+                        if stopped {
+                            ok = false;
+                            break 'subsets;
+                        }
                         v
                     }
                     CandKind::Unit => vec![unit()],
@@ -6768,8 +6831,10 @@ fn paramodulate<S: Sink>(
     guard: &mut Guard<'_, S>,
 ) -> bool {
     found.rule = "param";
-    let made = match (l2.kind(), t) {
-        (EQ | NE, Term::X) if !Lit::packs(t, l2.term()) => {
+    // x and y have no packed pair in either role: f(x) ≈ x into f(x) ≈ y, and f(x) ≈ y
+    // into f(x) ≈ x or f(x) ≉ x
+    let made = match l2.kind() {
+        EQ | NE if !Lit::packs(t, l2.term()) => {
             let Some(m) = pair_lit(ix, l2.kind(), t, l2.term(), guard) else {
                 return false;
             };
@@ -8438,7 +8503,7 @@ fn process<S: Sink>(
     let ready = if rooted {
         pred_ready(ix, dx, &found_guard.dl().lits, c)
     } else {
-        max.is_empty()
+        max.is_empty() && c.unrooted_pred_ready(&found_guard.dl().lits)
     };
     if ready {
         // Pred: the clause goes to the predecessors whose role meets its role atoms

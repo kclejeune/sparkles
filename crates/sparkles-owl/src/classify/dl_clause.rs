@@ -966,6 +966,20 @@ impl Clause {
         }
     }
 
+    /// Whether a clause of a run without the root whose head has no maximal literal may go
+    /// to a predecessor: each general literal of its head is `x ≈ y`, which Pred sends as
+    /// `f(x) ≈ x`. A head with `x ≉ y` stays in its context, since that literal is no
+    /// trigger of Pred and leaving it out would strengthen the clause (item 1450).
+    pub fn unrooted_pred_ready(&self, lits: &Lits) -> bool {
+        self.head().iter().all(|&l| {
+            l.kind() != XL
+                || matches!(
+                    lits.view(l, |_| None),
+                    XLit::Eq(RTerm::X, RTerm::Y) | XLit::Eq(RTerm::Y, RTerm::X)
+                )
+        })
+    }
+
     /// The maximal literals of the head under the context order: the one literal over a
     /// successor term that is greatest, else the greatest atom over x. Empty when the head
     /// is over y alone.
@@ -2249,6 +2263,7 @@ impl Store {
         rooted: Option<&Rooted>,
         id: u32,
         max: &[Lit],
+        pred_ok: bool,
     ) -> usize {
         let mut delta = 0usize;
         {
@@ -2257,7 +2272,7 @@ impl Store {
             s.max = max.first().copied();
         }
         // a rooted run lists the clauses over the predecessor by its own test
-        if max.is_empty() && rooted.is_none() {
+        if max.is_empty() && rooted.is_none() && pred_ok {
             delta += vec_push_delta(&mut self.preds, id);
         }
         if max.len() > 1 {
@@ -2319,7 +2334,7 @@ impl Store {
                 None => s.c.maximal(ix, max),
                 Some(o) => s.c.maximal_rooted(o, max),
             }
-            let delta = self.index_processed(ix, rooted, id, max);
+            let delta = self.index_processed(ix, rooted, id, max, true);
             self.grown += delta;
             return Some(id);
         }
@@ -2424,7 +2439,8 @@ impl Store {
         if popped.is_some() {
             dl.on_queue_pop(1);
         }
-        self.index_processed(ix, rooted, id, max)
+        let pred_ok = rooted.is_some() || self.clauses[id as usize].c.unrooted_pred_ready(&dl.lits);
+        self.index_processed(ix, rooted, id, max, pred_ok)
     }
 
     /// Whether the processing queue still holds at least one entry.

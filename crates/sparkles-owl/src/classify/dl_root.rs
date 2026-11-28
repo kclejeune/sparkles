@@ -12590,6 +12590,212 @@ pub(super) mod tests {
         }
     }
 
+    /// Item 1450: the context of `at` in a run without the root, saturated once with the
+    /// clauses of `first` and again after the clauses of `second` arrive.
+    fn unrooted_after(
+        mut s: Sig,
+        at: Ex,
+        first: impl FnOnce(&Index, &DlRun) -> Vec<Clause>,
+        second: impl FnOnce(&Index, &DlRun) -> Vec<Clause>,
+    ) -> Done {
+        s.dl.counting = true;
+        for set in &mut s.ax.disjoint {
+            set.sort_unstable();
+        }
+        s.ax.dl = Some(Box::new(std::mem::take(&mut s.dl)));
+        let ix = Index::build(&s.ax, &mut s.it, None, &|| false).unwrap();
+        assert!(dix(&ix).root.is_none());
+        let ctx: Contexts = (0..s.it.nodes.len()).map(|_| OnceLock::new()).collect();
+        let run = DlRun::new(false, Default::default());
+        let add = |batch: Vec<Clause>| {
+            {
+                let c = ctx[at as usize].get_or_init(Box::default);
+                let mut st = c.st.lock();
+                st.init = true;
+                for clause in batch {
+                    assert!(ds(&mut st).store.add(clause).is_some());
+                }
+            }
+            saturate(&ix, &ctx, &[at], &[], &[], &test_bounds(&run)).unwrap();
+        };
+        add(first(&ix, &run));
+        add(second(&ix, &run));
+        Done {
+            ix,
+            ctx,
+            root: at,
+            run,
+        }
+    }
+
+    fn packed(m: Made) -> Lit {
+        match m {
+            Made::Lit(l) => l,
+            _ => panic!("a packed literal"),
+        }
+    }
+
+    fn general(run: &DlRun, ix: &Index, v: XLit) -> Lit {
+        match run.lits.lit(v, inv_of(ix, dix(ix))) {
+            Made::Lit(l) => l,
+            _ => panic!("a general literal"),
+        }
+    }
+
+    #[test]
+    fn unrooted_eq_relates_x_and_y_in_both_arrival_orders() {
+        use super::super::dl_clause::Term;
+        // P(x) → f(x) ≈ x or f(x) ≉ x, and Q(x) → f(x) ≈ y, in both orders: Eq gives
+        // P(x) ∧ Q(x) → x ≈ y or x ≉ y in the general form
+        for negative in [false, true] {
+            for x_first in [true, false] {
+                let mut s = Sig::new();
+                let [w, p, q] = ["W", "P", "Q"].map(|n| s.class(n));
+                let r = s.role("r");
+                let f = s.some_h(r, TOP);
+                let with_x = move |_: &Index, _: &DlRun| {
+                    let l = if negative {
+                        Lit::ne(Term::Fun(f), Term::X)
+                    } else {
+                        Lit::eq(Term::Fun(f), Term::X)
+                    };
+                    vec![Clause::new(vec![Lit::x(p)], vec![packed(l)])]
+                };
+                let with_y = move |_: &Index, _: &DlRun| {
+                    vec![Clause::new(
+                        vec![Lit::x(q)],
+                        vec![packed(Lit::eq(Term::Fun(f), Term::Y))],
+                    )]
+                };
+                let done = if x_first {
+                    unrooted_after(s, w, with_x, with_y)
+                } else {
+                    unrooted_after(s, w, with_y, with_x)
+                };
+                let inv = inv_of(&done.ix, dix(&done.ix));
+                let pair = if negative {
+                    XLit::Ne(RTerm::X, RTerm::Y)
+                } else {
+                    XLit::Eq(RTerm::X, RTerm::Y)
+                }
+                .canon(inv);
+                let body = [XLit::Atom(p, RTerm::X), XLit::Atom(q, RTerm::X)];
+                let clauses = done.clauses();
+                assert!(
+                    clauses.iter().any(|(b, h)| {
+                        b.len() == 2 && body.iter().all(|v| b.contains(v)) && h.as_slice() == [pair]
+                    }),
+                    "negative {negative}, x first {x_first}: {clauses:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unrooted_clause_with_x_ne_y_stays_out_of_the_pred_list() {
+        for negative in [true, false] {
+            let mut s = Sig::new();
+            let [w, p, a] = ["W", "P", "A"].map(|n| s.class(n));
+            let done = unrooted_after(
+                s,
+                w,
+                |ix, run| {
+                    let pair = if negative {
+                        XLit::Ne(RTerm::X, RTerm::Y)
+                    } else {
+                        XLit::Eq(RTerm::X, RTerm::Y)
+                    };
+                    vec![Clause::new(
+                        vec![Lit::x(p)],
+                        vec![Lit::y(a), general(run, ix, pair)],
+                    )]
+                },
+                |_, _| Vec::new(),
+            );
+            let st = done.ctx[w as usize].get().unwrap().st.lock();
+            let x = dl(&st).unwrap();
+            let listed = x
+                .store
+                .preds
+                .iter()
+                .any(|&i| x.store.clauses[i as usize].c.body() == [Lit::x(p)]);
+            assert_eq!(listed, !negative, "listed, negative {negative}");
+            // live Pred gives a clause its sent copy whether or not a predecessor exists
+            let sent = x
+                .store
+                .clauses
+                .iter()
+                .any(|s| s.c.body() == [Lit::x(p)] && s.sent.is_some());
+            assert_eq!(sent, !negative, "sent, negative {negative}");
+        }
+    }
+
+    #[test]
+    fn factor_of_two_successor_equalities_makes_no_tautology_over_x_and_y() {
+        use super::super::dl_clause::Term;
+        let mut s = Sig::new();
+        let [w, p] = ["W", "P"].map(|n| s.class(n));
+        let r = s.role("r");
+        let f = s.some_h(r, TOP);
+        let done = unrooted_after(
+            s,
+            w,
+            |ix, run| {
+                vec![Clause::new(
+                    vec![Lit::x(p)],
+                    vec![
+                        general(run, ix, XLit::Eq(RTerm::X, RTerm::Y)),
+                        packed(Lit::eq(Term::Fun(f), Term::X)),
+                        packed(Lit::eq(Term::Fun(f), Term::Y)),
+                    ],
+                )]
+            },
+            |_, _| Vec::new(),
+        );
+        let inv = inv_of(&done.ix, dix(&done.ix));
+        let eq = XLit::Eq(RTerm::X, RTerm::Y).canon(inv);
+        let ne = XLit::Ne(RTerm::X, RTerm::Y).canon(inv);
+        let clauses = done.clauses();
+        assert!(
+            !clauses
+                .iter()
+                .any(|(_, h)| h.contains(&eq) && h.contains(&ne)),
+            "{clauses:?}"
+        );
+    }
+
+    #[test]
+    fn the_self_candidate_scan_is_metered() {
+        use super::super::dl_rules::meter_probe;
+        let mut s = Sig::new();
+        let [w, h, g] = ["W", "H", "G"].map(|n| s.class(n));
+        let role = s.role("s");
+        let diagonal = s.it.node(Node::SelfLoop(role));
+        s.sub(diagonal, diagonal);
+        s.dl.atmost.push((h, 1, role, TOP));
+        s.dl.self_counts.push((role, TOP, diagonal));
+        let parts: Vec<Ex> = (0..1500).map(|i| s.class(&format!("P{i}"))).collect();
+        let done = unrooted_after(
+            s,
+            w,
+            |_, _| {
+                parts
+                    .iter()
+                    .map(|&p| Clause::new(vec![Lit::x(p)], vec![Lit::x(diagonal)]))
+                    .collect()
+            },
+            |_, _| {
+                let _ = meter_probe::take();
+                vec![Clause::new(vec![Lit::x(g)], vec![Lit::x(h)])]
+            },
+        );
+        let (reads, checks, most) = meter_probe::take();
+        assert!(reads >= 1500, "{reads} reads");
+        assert!(checks >= 1, "{checks} checks");
+        assert!(most <= super::super::dl_rules::METER_CHECK, "{most}");
+        assert!(!done.bottom());
+    }
+
     #[test]
     fn known_query_equality_scans_poll_without_admitting_products() {
         use super::super::dl_eq::Eqs;

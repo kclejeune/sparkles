@@ -1963,8 +1963,8 @@ entailed.
 
 Item 1450 counts the current element as its own neighbour, as
 [the disjunctive rules](#the-disjunctive-rules) describe. Counted runs with loops no
-longer retry without their self and reflexive axioms, except a run without the root whose
-minimum of two or more gets disjoint witness classes. That encoding assumes no holder is
+longer retry without their self and reflexive axioms, except a run without the root that
+also has a minimum of two or more anywhere, which gets disjoint witness classes. That encoding assumes no holder is
 its own neighbour, and a centre with two looped leaves under `≥2 r` and `≤2 r` is a
 countermodel to it, so such a run keeps the fallback and item 1555 follows it. The
 at-most rule keeps every pair equality among the current element and its other
@@ -3536,8 +3536,10 @@ mixed `x ≈ u` as the diagonal of a role does, and the blocking of other rewrit
 
 A run without the root gives a minimum of two or more globally disjoint witness
 classes, which assumes that no holder is its own neighbour. A holder with a loop can
-make that encoding unsatisfiable when the ontology is not, so such a run keeps the
-earlier fallback, and item 1555 follows per-holder witness inequalities for it. The
+make that encoding unsatisfiable when the ontology is not. A run without the root that
+counts the current element therefore keeps the earlier fallback whenever it has such a
+minimum, even on a property that no loop reaches, and item 1555 follows per-holder
+witness inequalities for it. The
 fallback also covers a role that is not simple in a number restriction, a disjointness,
 an irreflexivity or a self restriction, and the cases of the Nom rule. It retries
 without the self or reflexive axioms outside OWL 2 EL, and a diagonal already taken by
