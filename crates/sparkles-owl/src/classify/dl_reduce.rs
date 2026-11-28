@@ -2586,7 +2586,10 @@ fn plan_with_keys<'a, E>(
             Blocked::Ineligible => return Ok(Plan::NotNeeded),
             Blocked::BudgetDeclined => return Ok(Plan::Declined),
         }
-        if has_keys && !index_key_bounds(k, i, &mut bounds, &mut budget, &mut poller)? {
+        if has_keys
+            && !factored_keys
+            && !index_key_bounds(k, i, &mut bounds, &mut budget, &mut poller)?
+        {
             return Ok(Plan::Declined);
         }
     }
