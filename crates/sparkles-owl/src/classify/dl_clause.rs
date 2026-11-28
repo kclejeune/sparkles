@@ -2671,6 +2671,10 @@ impl Store {
 pub struct ByTerm {
     pub any: FxHashMap<RTerm, Vec<u32>>,
     pub eqs: FxHashMap<RTerm, Vec<u32>>,
+    /// The maximal equalities indexed between x and a successor term `f(u)` of a constant,
+    /// the one kind of stored equality over x that Eq can use whatever the target (item
+    /// 1521). It counts every indexed literal and never decreases.
+    pub x_succ_eqs: usize,
     owned_bytes: usize,
 }
 
@@ -2682,6 +2686,7 @@ impl Clone for ByTerm {
         ByTerm {
             any,
             eqs,
+            x_succ_eqs: self.x_succ_eqs,
             owned_bytes,
         }
     }
@@ -2692,6 +2697,7 @@ impl Default for ByTerm {
         ByTerm {
             any: FxHashMap::default(),
             eqs: FxHashMap::default(),
+            x_succ_eqs: 0,
             owned_bytes: std::mem::size_of::<ByTerm>(),
         }
     }
@@ -2792,6 +2798,14 @@ impl ByTerm {
             if matches!(l, XLit::Eq(..)) {
                 delta += map_vec_push_dedup(&mut self.eqs, t, id);
             }
+        }
+        if let XLit::Eq(a, b) = l
+            && matches!(
+                (a, b),
+                (RTerm::X, RTerm::Fc(..)) | (RTerm::Fc(..), RTerm::X)
+            )
+        {
+            self.x_succ_eqs += 1;
         }
         self.owned_bytes += delta;
         delta

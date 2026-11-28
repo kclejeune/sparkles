@@ -81,6 +81,9 @@ pub struct DlIx {
     below: Vec<Vec<Ex>>,
     /// whether the run takes a number restriction, so that successor terms can be equal
     pub counting: bool,
+    /// whether the index has a self restriction `∃r.Self` in any position, whose atoms and
+    /// diagonal roles Eq with `x ≈ u` rewrites in every context (items 1285 and 1521)
+    pub self_loops: bool,
     /// the first qualified role; qualified role k is `base + 2k`, its inverse `base + 2k + 1`
     pub(super) base: Role,
     /// the role and the filler of each qualified role `S_B`
@@ -182,6 +185,9 @@ impl DlIx {
         }
         for e in 0..nodes as Ex {
             let h = ix.head(e);
+            if matches!(h.node, Node::SelfLoop(_)) {
+                d.self_loops = true;
+            }
             if d.root.is_some()
                 && let Node::Nominal(k) = h.node
             {
@@ -1091,6 +1097,9 @@ pub struct DlRun {
     /// whether Eq leaves out a rewriting whose rewritten literal is a live unit of the
     /// context's store, item 1406 (on unless `SPARKLES_ROOTED_EQ_UNITS=0`)
     pub(super) eq_units: bool,
+    /// whether Eq scans every partner of `x ≈ u` instead of the ones the blocking admits,
+    /// item 1521's oracle (default off, `SPARKLES_ROOTED_EQ_PRESCAN=0` turns it on)
+    pub(super) full_eq_scan: bool,
     /// whether item 1061 phase 2 root unit constant-equality discovery is active during
     /// the current saturation round (default off, disabled after the main round)
     pub(super) merge: std::sync::atomic::AtomicBool,
@@ -1161,6 +1170,7 @@ impl DlRun {
             forward_facts: forward_facts_switch(),
             skip_known_eq_atoms: super::dl_eq::skip_known_atoms_switch(),
             eq_units: super::dl_eq::eq_units_switch(),
+            full_eq_scan: !super::dl_eq::prescan_switch(),
             ..DlRun::default()
         }
     }
@@ -1190,6 +1200,7 @@ impl DlRun {
             shared_facts: self.shared_facts,
             forward_facts: self.forward_facts,
             eq_units: self.eq_units,
+            full_eq_scan: self.full_eq_scan,
             merge: std::sync::atomic::AtomicBool::new(self.merge.load(Ordering::Relaxed)),
             merge_skip: self.merge_skip,
             split_mode: std::sync::atomic::AtomicU8::new(self.split_mode.load(Ordering::Relaxed)),
@@ -3652,6 +3663,10 @@ impl Found {
     /// The direct (non-product) conclusions collected so far, for tests.
     pub(super) fn one_sides(&self) -> Vec<Side> {
         self.one.iter().map(|(s, _)| s.clone()).collect()
+    }
+    /// The direct conclusions in order, each with the rule that made it, for tests.
+    pub(super) fn one_traced(&self) -> Vec<(Side, &'static str)> {
+        self.one.clone()
     }
     /// Marks this batch as unconditionally exhausted, for tests.
     pub(super) fn mark_over(&mut self) {
