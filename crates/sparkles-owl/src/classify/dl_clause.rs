@@ -1705,13 +1705,20 @@ impl Store {
 
     /// Whether a live clause of the store is the unit `→ l`, and one the root delivered when
     /// `fact` is set (item 1406).
+    ///
+    /// Only the newest clause whose last head literal is `l` is inspected, so the check takes
+    /// constant time however many retired clauses share the bucket. Every insertion path
+    /// rejects a clause that a live clause subsumes, and a live unit `→ l` subsumes every
+    /// clause with `l` in its head, so no clause enters `by_last[l]` after a live unit `→ l`
+    /// until that unit is retired. Retired clauses never become live again, and provenance
+    /// upgrades change `fact` in place. A live unit `→ l` is therefore always the last entry
+    /// of `by_last[l]`.
     pub(super) fn holds_unit(&self, l: Lit, fact: bool) -> bool {
-        self.by_last.get(&l).is_some_and(|ids| {
-            ids.iter().any(|&i| {
-                let s = &self.clauses[i as usize];
-                !s.dead && s.c.body().is_empty() && s.c.head() == [l] && (!fact || s.fact)
-            })
-        })
+        let Some(&last) = self.by_last.get(&l).and_then(|ids| ids.last()) else {
+            return false;
+        };
+        let s = &self.clauses[last as usize];
+        !s.dead && s.c.body().is_empty() && s.c.head() == [l] && (!fact || s.fact)
     }
 
     /// Whether a clause of the store that is not dead subsumes `(body, head)`, whose
@@ -1872,7 +1879,22 @@ impl Store {
         let mut delta = c.lits.len() * std::mem::size_of::<Lit>();
         match c.head().last() {
             None => delta += vec_push_delta(&mut self.empty, id),
-            Some(&l) => delta += map_vec_push(&mut self.by_last, l, id),
+            Some(&l) => {
+                // `holds_unit` reads only the last entry, so a live unit `→ l` never has a
+                // clause appended after it: the subsumption check before every insert
+                // rejects any clause with `l` in its head while that unit lives
+                debug_assert!(
+                    self.by_last
+                        .get(&l)
+                        .and_then(|ids| ids.last())
+                        .is_none_or(|&i| {
+                            let s = &self.clauses[i as usize];
+                            s.dead || !s.c.body().is_empty() || s.c.head() != [l]
+                        }),
+                    "a clause is appended after a live unit of its by_last bucket"
+                );
+                delta += map_vec_push(&mut self.by_last, l, id);
+            }
         }
         for &l in c.head() {
             delta += map_vec_push(&mut self.by_lit, l, id);
@@ -3435,6 +3457,44 @@ mod tests {
         assert_eq!(s.over(e).collect::<Vec<_>>(), vec![(j, fy)]);
         assert_eq!(s.max_of(i, |l| l == g), Some(g));
         assert!(s.take_grown() > 0);
+    }
+
+    #[test]
+    fn a_held_unit_is_the_last_clause_of_its_bucket() {
+        let l = Lit::x(100);
+        let mut s = Store::default();
+        assert!(!s.holds_unit(l, false));
+        // Older clauses ending in `l` that the unit retires stay in the bucket.
+        for i in 0..8 {
+            assert!(s.add(Clause::new(vec![Lit::x(i)], vec![l])).is_some());
+        }
+        assert!(!s.holds_unit(l, false));
+        assert!(s.add(Clause::new(vec![], vec![l])).is_some());
+        assert_eq!(s.by_last[&l].len(), 9);
+        assert!(s.clauses[..8].iter().all(|c| c.dead));
+        assert!(s.holds_unit(l, false));
+        // A later clause ending in `l` is subsumed and leaves the unit last.
+        assert!(
+            s.add(Clause::new(vec![Lit::x(50)], vec![Lit::x(60), l]))
+                .is_none()
+        );
+        assert_eq!(s.by_last[&l].len(), 9);
+        // Root provenance is checked on the same clause.
+        assert!(!s.holds_unit(l, true));
+        s.clauses.last_mut().unwrap().fact = true;
+        assert!(s.holds_unit(l, true));
+        // A retired unit with no live replacement holds nothing.
+        s.kill_head(l);
+        assert!(!s.holds_unit(l, false));
+        assert!(!s.holds_unit(l, true));
+        // A live clause that is not a unit, added after the retired unit, holds nothing.
+        assert!(s.add(Clause::new(vec![Lit::x(50)], vec![l])).is_some());
+        assert!(!s.holds_unit(l, false));
+        // A new unit retires it and is the last entry again.
+        assert!(s.add(Clause::new(vec![], vec![l])).is_some());
+        assert!(s.holds_unit(l, false));
+        assert!(!s.holds_unit(l, true));
+        assert!(!s.holds_unit(Lit::x(101), false));
     }
 
     #[test]

@@ -19,9 +19,10 @@ backups include source manifests through the captured commit.
 ### Rooted runs leave out equality rewrites into held units (item 1406)
 
 A rooted run without counting now leaves out an Eq rewriting whose rewritten literal a
-context already holds as a live unit of its store. The unit subsumes every conclusion of
-such a rewriting, so the stored clauses of every context stay the same and the bound
-counts fewer conclusions. s1-g1-112 of item 805's generated ontologies finishes within
+context already holds as a live unit of its store. A context that sends its ground facts
+to the root uses only units that the root delivered. The unit subsumes every conclusion of
+such a rewriting, so a completed saturation stores the same clauses in every context and
+the bound counts fewer conclusions, which lets some bounded runs finish. s1-g1-112 of item 805's generated ontologies finishes within
 the rooted bound with HermiT's taxonomy after 300,911 conclusions, where it needed
 531,154 and passed the bound. On the generated ontologies that finish on one thread, with
 and without shared facts and merging, the live clauses of every context are the same

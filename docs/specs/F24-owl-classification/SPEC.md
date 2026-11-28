@@ -6554,13 +6554,18 @@ files and item 1406 the repeated conclusions, and item 823 follows both.
 
 A rooted run without counting leaves out an Eq rewriting whose rewritten literal `L` a
 context already holds as a live unit `→ L` of its store, in the root and in every other
-context. The rule is on in every rooted run, and `SPARKLES_ROOTED_EQ_UNITS=0` turns it off,
-after which the run derives exactly what it derived before. Each conclusion of such a
+context. A context whose empty-body conclusions over constants go to the root as facts
+uses only a unit that the root delivered. The rule is on by default in rooted runs without
+counting, and `SPARKLES_ROOTED_EQ_UNITS=0` turns it off, after which the run derives
+exactly what it derived before. Each conclusion of such a
 rewriting is the union of the rest of its premises with `L` in its head, so the unit
 subsumes it, and the bound no longer counts a conclusion that the store would discard.
 
-The rule leaves the stored clauses of every context the same. It takes no literal over x
-or y and no atom of owl:Nothing or owl:Thing. A context's derive removes from a head only
+In a saturation that completes, the rule leaves the stored clauses of every context the
+same. A bounded run can finish within its bound where it did not before, or stop at a
+different point. The rule takes no class atom on x or y and no atom of owl:Nothing or
+owl:Thing. Other literals that involve x, such as a role literal from x to a successor
+term, stay eligible, since derive never removes them from a head. A context's derive removes from a head only
 atoms of owl:Nothing, atoms over x that a test context denies or that the order between
 number restrictions rules out, and it reads owl:Thing as true, so `L` stays in the head of
 the clause that reaches the store and the unit subsumes that clause. The other exits of
@@ -6577,7 +6582,9 @@ store only for a clause that subsumes it, or when a new subsumer of the context 
 literal over a successor term hold, and derive then drops any clause with that literal
 as one that holds. A rewriting's conclusions are derived in the step that makes them, so
 the rule's reading of the unit still decides what the store does with them. The rule
-reads each rewriting it leaves out against the run's bounds, as admission would. What
+reads each rewriting it leaves out against the run's bounds, as admission would. Its
+lookup reads only the newest clause whose head ends in `L`, since a live unit `→ L`
+subsumes every later clause with `L` in its head and is therefore always that clause. What
 changes is the count of derived conclusions, the copies of facts that the root receives
 and discards, and the points at which a bounded run checks its bounds.
 
