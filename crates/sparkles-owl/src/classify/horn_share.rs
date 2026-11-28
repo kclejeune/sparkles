@@ -1738,7 +1738,7 @@ mod tests {
         let it = Interner::default();
         let refs: Vec<&AxiomKind> = axioms.iter().collect();
         let ax = Axioms::default();
-        let at = refusing(&refs, &it, Roles::El(&ax), true, &|| false).unwrap();
+        let at = refusing(&refs, &it, Roles::El(&ax), true, &|| false, false).unwrap();
         assert_eq!(
             refuses_unrooted(&refs, &it, &ax, &|| false).unwrap(),
             at.is_some()
@@ -2195,7 +2195,8 @@ mod tests {
         for (name, input) in &inputs {
             let (it, ax, outside) = built(input);
             let refs: Vec<&AxiomKind> = outside.iter().collect();
-            let Some(i) = refusing(&refs, &it, Roles::El(&ax), false, &|| false, true).unwrap() else {
+            let Some(i) = refusing(&refs, &it, Roles::El(&ax), false, &|| false, true).unwrap()
+            else {
                 // an axiom that only counting keeps from the rooted rules and that the Horn
                 // rules take, which the check misses
                 if let (Some(without), Some(with)) = (tier_d(input, false), tier_d(input, true)) {
