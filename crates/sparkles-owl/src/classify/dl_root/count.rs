@@ -3,10 +3,11 @@
 //! together into the result, including when a query assumption conditions a merge.
 
 use super::super::dl_rules::{
-    AT_MOST_PAYLOAD, AT_MOST_SUBSETS, AT_MOST_WIDEST, choose, side_bytes,
+    AT_MOST_PAYLOAD, AT_MOST_SUBSETS, AT_MOST_WIDEST, RuleRows, choose, side_bytes,
 };
 use super::*;
 use std::mem::size_of;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::OnceLock;
 
 pub(in crate::classify) fn enabled() -> bool {
@@ -188,6 +189,116 @@ fn scanning<S: Sink>(found: &mut Found, out: &mut S) -> bool {
     true
 }
 
+/// Charges `n` reads as `n` calls of [`scanning`] would. The same conclusions are
+/// charged and the bounds are checked at the same reads, so a run stops where the
+/// scan stops. A stop is tested before each charged block rather than before each
+/// read, and the reads it no longer tests derive nothing.
+fn skipping<S: Sink>(found: &mut Found, out: &mut S, mut n: usize) -> bool {
+    while n != 0 {
+        if out.stopped() {
+            return false;
+        }
+        if found.count_reads_left == 0 {
+            out.worked(1);
+            found.count_reads_left = WORK_READS as u8;
+            if !out.go_on() {
+                return false;
+            }
+        }
+        let take = n.min(usize::from(found.count_reads_left));
+        found.count_reads_left -= take as u8;
+        n -= take;
+    }
+    true
+}
+
+/// Visits the candidate rows of a rooted counting table in ascending order, once each,
+/// and charges one read for every row of the table, as the full scan does. Rows that
+/// are not candidates are charged in blocks before the next candidate, and the rows
+/// after the last candidate when the loop runs to its end. `visit` keeps the original
+/// eligibility tests. A break answers its value without charging the rest.
+fn billed_rows<'g, T, S: Sink>(
+    rows: RuleRows<'_>,
+    table: &[T],
+    found: &mut Found,
+    out: &mut Guard<'g, S>,
+    mut visit: impl FnMut(usize, &T, &mut Found, &mut Guard<'g, S>) -> ControlFlow<bool>,
+) -> bool {
+    #[cfg(test)]
+    dispatch_probe::lookup(rows.indexed());
+    let mut next = 0;
+    let mut exit = None;
+    rows.all_rows(table, |row, rule| {
+        if row < next {
+            return true;
+        }
+        #[cfg(test)]
+        dispatch_probe::skipped(row - next);
+        if !skipping(found, out, row + 1 - next) {
+            #[cfg(test)]
+            dispatch_probe::stopped_in_skip(row - next);
+            exit = Some(false);
+            return false;
+        }
+        next = row + 1;
+        match visit(row, rule, found, out) {
+            Continue(()) => true,
+            Break(answer) => {
+                exit = Some(answer);
+                false
+            }
+        }
+    });
+    match exit {
+        Some(answer) => answer,
+        None => {
+            #[cfg(test)]
+            dispatch_probe::skipped(table.len() - next);
+            let charged = skipping(found, out, table.len() - next);
+            #[cfg(test)]
+            if !charged {
+                dispatch_probe::stopped_in_skip(table.len() - next);
+            }
+            charged
+        }
+    }
+}
+
+/// What the rooted counting loops of the current thread did: the lookups that used an
+/// index, the rows charged without a visit, and the stops while charging more than one
+/// such row.
+#[cfg(test)]
+pub(in crate::classify) mod dispatch_probe {
+    use std::cell::Cell;
+    std::thread_local! {
+        static SEEN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    }
+
+    fn add(k: usize, n: usize) {
+        SEEN.with(|c| {
+            let mut seen = c.get();
+            seen[k] += n;
+            c.set(seen);
+        });
+    }
+
+    pub(super) fn lookup(indexed: bool) {
+        add(0, usize::from(indexed));
+    }
+
+    pub(super) fn skipped(rows: usize) {
+        add(1, rows);
+    }
+
+    pub(super) fn stopped_in_skip(rows: usize) {
+        add(2, usize::from(rows > 1));
+    }
+
+    pub(in crate::classify) fn take() -> [usize; 3] {
+        SEEN.with(|c| c.replace([0; 3]))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Given<'a> {
     side: &'a Side,
@@ -221,15 +332,13 @@ pub(super) fn on_max<S: Sink>(
         if pure && gbody {
             continue;
         }
-        for (k, &(r, b)) in dx.quals.iter().enumerate() {
-            if !scanning(found, out) {
-                return false;
-            }
+        let rows = dx.rooted_qualifiers_for_role(ix, s);
+        let qualified = billed_rows(rows, &dx.quals, found, out, |k, &(r, b), found, out| {
             if !dx.sub(ix, s, r) {
-                continue;
+                return Continue(());
             }
             let Some(a) = out.dl().lits.get(XLit::Atom(b, t), inv) else {
-                continue;
+                return Continue(());
             };
             let q = dx.base + 2 * k as Role;
             let implicit = match t {
@@ -239,19 +348,19 @@ pub(super) fn on_max<S: Sink>(
             };
             let Some(mut edge) = QualifiedEdge::lookup(ix, d, XLit::Role(q, u, t), found, out)
             else {
-                return false;
+                return Break(false);
             };
             if edge.held {
-                continue;
+                return Continue(());
             }
             if implicit {
                 if !edge.qualify(ix, st, prem, None, found, out) {
-                    return false;
+                    return Break(false);
                 }
             } else if ground(t) {
                 for &i in pivots(d, a) {
                     if !scanning(found, out) {
-                        return false;
+                        return Break(false);
                     }
                     let s = &d.store.clauses[i as usize];
                     if s.dead || pure && s.gbody {
@@ -259,60 +368,76 @@ pub(super) fn on_max<S: Sink>(
                     }
                     let p = (i, a);
                     if !edge.qualify(ix, st, prem, Some(p), found, out) {
-                        return false;
+                        return Break(false);
                     }
                 }
             } else {
                 for &i in with_term(d, t) {
                     if !scanning(found, out) {
-                        return false;
+                        return Break(false);
                     }
                     for &l in maxima(d, i) {
                         if !scanning(found, out) {
-                            return false;
+                            return Break(false);
                         }
                         if l == a {
                             if !edge.qualify(ix, st, prem, Some((i, a)), found, out) {
-                                return false;
+                                return Break(false);
                             }
                             break;
                         }
                     }
                 }
             }
-        }
-    }
-    let given = Given { side: prem, gbody };
-    for &(guard, n, q) in &dx.atmosts {
-        if !scanning(found, out) {
+            Continue(())
+        });
+        if !qualified {
             return false;
         }
-        let rule = Maximum { guard, n, q };
-        if let XLit::Atom(a, t) = v
-            && ground(t)
-            && a == guard
-        {
-            if !rule.apply(ix, st, t, None, given, found, out) {
-                return false;
-            }
-            out.release_to(found.held_bytes());
-            if found.over {
-                return true;
-            }
-        }
-        for (u, s, t) in directions(v, inv) {
-            if dx.sub(ix, s, q) {
-                if !rule.apply(ix, st, u, Some(t), given, found, out) {
-                    return false;
+    }
+    // An atom premise meets only the rows of its holder and a role premise only the
+    // rows below one of its directions. Each candidate keeps both original tests.
+    let rows = match v {
+        XLit::Atom(a, t) if ground(t) => dx.maxima_for_guard(a),
+        _ => directions(v, inv)
+            .map(|(_, s, _)| dx.maxima_for_role(ix, s))
+            .reduce(RuleRows::union)
+            .unwrap_or(RuleRows::Posting([].iter())),
+    };
+    let given = Given { side: prem, gbody };
+    billed_rows(
+        rows,
+        &dx.atmosts,
+        found,
+        out,
+        |_, &(guard, n, q), found, out| {
+            let rule = Maximum { guard, n, q };
+            if let XLit::Atom(a, t) = v
+                && ground(t)
+                && a == guard
+            {
+                if !rule.apply(ix, st, t, None, given, found, out) {
+                    return Break(false);
                 }
                 out.release_to(found.held_bytes());
                 if found.over {
-                    return true;
+                    return Break(true);
                 }
             }
-        }
-    }
-    true
+            for (u, s, t) in directions(v, inv) {
+                if dx.sub(ix, s, q) {
+                    if !rule.apply(ix, st, u, Some(t), given, found, out) {
+                        return Break(false);
+                    }
+                    out.release_to(found.held_bytes());
+                    if found.over {
+                        return Break(true);
+                    }
+                }
+            }
+            Continue(())
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -800,5 +925,71 @@ impl Maximum {
         }
         out.release_to(found.held_bytes() + scratch);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// Records each charge and check of the bounds, and stops at the `stop`-th check.
+    struct Tape {
+        events: RefCell<Vec<&'static str>>,
+        checks: Cell<usize>,
+        stop: Option<usize>,
+        stopped: Cell<bool>,
+    }
+
+    impl Tape {
+        fn new(stop: Option<usize>) -> Self {
+            Tape {
+                events: RefCell::default(),
+                checks: Cell::new(0),
+                stop,
+                stopped: Cell::new(false),
+            }
+        }
+    }
+
+    impl Sink for Tape {
+        fn send(&mut self, _: Ex, _: Concl) {}
+        fn me(&mut self, _: Concl) {}
+        fn worked(&mut self, n: usize) {
+            for _ in 0..n {
+                self.events.borrow_mut().push("work");
+            }
+        }
+        fn go_on(&self) -> bool {
+            self.events.borrow_mut().push("check");
+            self.checks.set(self.checks.get() + 1);
+            if Some(self.checks.get()) == self.stop {
+                self.stopped.set(true);
+            }
+            !self.stopped.get()
+        }
+        fn stopped(&self) -> bool {
+            self.stopped.get()
+        }
+    }
+
+    #[test]
+    fn skipped_reads_charge_and_check_as_the_scan_does() {
+        for left in 0..=WORK_READS as u8 {
+            for n in 0..80 {
+                for stop in [None, Some(1), Some(2), Some(4)] {
+                    let mut scan = (Found::default(), Tape::new(stop));
+                    scan.0.count_reads_left = left;
+                    let scanned = (0..n).all(|_| scanning(&mut scan.0, &mut scan.1));
+                    let mut skip = (Found::default(), Tape::new(stop));
+                    skip.0.count_reads_left = left;
+                    let skipped = skipping(&mut skip.0, &mut skip.1, n);
+                    let case = format!("left {left}, reads {n}, stop {stop:?}");
+                    assert_eq!(scanned, skipped, "{case}");
+                    assert_eq!(scan.1.events, skip.1.events, "{case}");
+                    assert_eq!(scan.0.count_reads_left, skip.0.count_reads_left, "{case}");
+                }
+            }
+        }
     }
 }
