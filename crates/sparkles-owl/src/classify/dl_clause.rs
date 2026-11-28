@@ -1849,7 +1849,7 @@ impl Store {
 
     /// Inserts an unsubsumed clause `c` with signature `sig`, marking backward-subsumed
     /// clauses dead, and returns the exact retained byte increase.
-    fn add_unchecked(&mut self, c: Clause, sig: u64, fact: bool) -> usize {
+    fn add_unchecked(&mut self, c: Clause, sig: u64, fact: bool, weight_heads: bool) -> usize {
         // the clauses it subsumes have every literal of its head
         match c.head().first() {
             Some(l) => {
@@ -1907,7 +1907,8 @@ impl Store {
             }
         }
         let q_cap = self.queue.capacity();
-        self.queue.push(std::cmp::Reverse((priority(&c), id)));
+        self.queue
+            .push(std::cmp::Reverse((priority(&c, weight_heads), id)));
         delta +=
             (self.queue.capacity() - q_cap) * std::mem::size_of::<std::cmp::Reverse<(u32, u32)>>();
         delta += vec_push_delta(
@@ -1936,7 +1937,7 @@ impl Store {
         if self.subsumed(&c, sig) {
             return None;
         }
-        Some(self.add_unchecked(c, sig, false))
+        Some(self.add_unchecked(c, sig, false, false))
     }
 
     /// Pre-admits peak growth against `out`, then adds `c` if not subsumed and commits its
@@ -1956,7 +1957,7 @@ impl Store {
             self.interrupted = true;
             return false;
         }
-        let delta = self.add_unchecked(c, sig, false);
+        let delta = self.add_unchecked(c, sig, false, out.dl().weight_clause_heads);
         out.commit_dl(bound, delta);
         out.dl().on_queue_push();
         true
@@ -2043,7 +2044,7 @@ impl Store {
             return (false, false);
         }
         let c = Clause::from_sorted(body, head);
-        let delta = self.add_unchecked(c, sig, unit_fact);
+        let delta = self.add_unchecked(c, sig, unit_fact, out.dl().weight_clause_heads);
         if unit_fact && let Some(s) = self.clauses.last_mut() {
             s.sent = root_id;
         }
@@ -2809,8 +2810,17 @@ pub fn terms_of(l: XLit) -> ([RTerm; 2], usize) {
 /// The order in which the store processes its clauses, least first: the Horn clauses before
 /// the others, as Sequoia does (Bate et al. 2018, Section 5.2.2), so that the clauses that
 /// simplify others come early, and then the shorter.
-fn priority(c: &Clause) -> u32 {
+fn priority(c: &Clause, weight_heads: bool) -> u32 {
     let horn = c.head().len() <= 1;
+    if weight_heads {
+        // Process short conclusions before expanding clauses with many alternatives.
+        // Horn clauses still come first at equal scores. Only processing order changes.
+        let weighted = c.lits.len().saturating_add(c.head().len());
+        return u32::try_from(weighted)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(2)
+            | u32::from(!horn);
+    }
     (!horn as u32) << 16 | c.lits.len() as u32
 }
 

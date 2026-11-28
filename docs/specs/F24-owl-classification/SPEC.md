@@ -735,8 +735,7 @@ default run answered. A refused run counts as one that did not try Tier D, so
 a memory refusal of its Horn build is the Horn rules' own and does not set
 `Stats::dl_over_budget`, and it sets neither `Stats::dl_rooted_over` nor
 `Stats::dl_rooted_declined`. A run asked to count that passes its bound starts again without
-counting and leaves those axioms out, as before counting was built, which item 1324
-follows. Items 1326 and 768 follow the remaining irreflexive properties and data axioms
+counting and leaves those axioms out, as before counting was built, which the classification reports. Items 1326 and 768 follow the remaining irreflexive properties and data axioms
 that the rooted rules leave out.
 
 At b47b582b, `mixed-031`, `sroiq-017`, `sroiq-030` and `sroiq-032` left out 1, 1, 1 and 4
@@ -1256,10 +1255,57 @@ runs also finish as complete rooted disjunctive runs both with and without the c
 them the cut derives 0.32 times the total conclusions of the uncut runs. C2, C3, min-C2 and
 min-C3 finish between 602,198 and 2,590,900 conclusions with the repair off, above the
 default bound of 524,288, with the cut as with the selection, and U4 does so in mode `129`.
-One file costs more. part022 p01 takes 568,223 conclusions on one thread with the cut,
-against 390,545 without it and 507,837 with the selection, so it exceeds the default bound
-of 524,288 with the selection off, as it does on four threads under the eager strategy with
-the selection on. Item 1324 follows it and C4.
+On the original cut, part022 p01 took 568,223 conclusions on one thread with the cut,
+390,545 without it and 507,837 with the selection. It exceeded the 524,288 default
+bound with selection off, and also exceeded the bound with selection on under
+four-thread eager expansion.
+
+#### Work bounds for part022 p01 and C4
+
+The rooted rewrite of item 1324 reads the largest set of pairwise different individuals
+while it checks the input signature. In `∃U.D ⊑ N`, the universal existential covers
+the whole domain whenever `D` has an instance. When `N` is bottom or an enumeration
+with fewer members than the asserted lower bound on the domain, the inclusion is
+equivalent to `D ⊑ ⊥`. If `D` is a complement, the rewrite puts the complemented
+class above `owl:Thing`. The source inequalities remain in the ontology. So do the
+original signature names, including individuals eliminated by the rewrite. A remaining
+use of the universal property still receives the hub. If all disjunctive axioms
+disappear, the run retains the lower-tier result under item 1313.
+
+C4 contains four universal existentials whose superclasses are singletons. An asserted
+inequality forces each filler to be empty. Before the rewrite, in the first 524,288
+conclusions with selection and marker repair off, Pred along successors of constants
+emits 280,189 events and ordinary Pred emits 115,361. Most of those rooted events have
+the same ground literal on both sides of the conclusion. Replacing the four
+existentials removes the shared universal hub from this reduction. C4 takes 311,854
+to 384,946 conclusions with the ordinary queue and gives HermiT's named taxonomy.
+
+In part022 p01 the original cut permits 75,579 more Eq and 47,590 more Eq-into
+conclusions in the one-thread trace. The repeated rewrites involve successor
+terms of a constant. A shorter-clause schedule makes more of the clauses that
+subsume those rewrites available early. Set `SPARKLES_ROOTED_WEIGHT_CLAUSE_HEADS=1`
+to order a rooted queue by the body length plus twice the head length. Ties
+prefer Horn clauses and then the earlier insertion. The switch applies to rooted
+contexts, including the root and restarts. It defaults to off.
+
+The same switch skips a normalized product union before storing it in the final
+product table when one of its first 16 head literals is an interned literal
+present in its body. The literal must survive head normalization, so an atom of
+`owl:Nothing` cannot justify the cut. An atom of `owl:Thing` makes the head true.
+The check uses the final union, so earlier product-width charges and the
+caller’s width checks still apply. A removed union takes no space in the final
+table and does not use the work of emitting a conclusion. The test build
+also derives each discarded union and asserts that it produces no stored or
+sent conclusion.
+
+With the switch on, the 24 part022 p01 runs with either selection setting, each
+of marker modes 0, 129 and 1, both classifier entry points and one or four
+eager threads take 276,317 to 515,974 conclusions. Each of the 24 C4 runs also
+finishes within the bound. Both files give the exact HermiT 1.4.5 taxonomy
+in every cell. The [classification results](../../benchmarks/el-classification/RESULTS.md#rooted-work-on-part022-p01-and-c4)
+give the configuration and work ranges. With shared facts and merging enabled, the
+weighted queue exceeds the bound on some shoi-022 runs that the ordinary queue
+completes. Item 1540 follows these configurations.
 
 The repair keeps the resource contract of the rest of Tier D, and the contract is
 cooperative. A run charges each conclusion that it derives to the work bound, and several

@@ -3065,6 +3065,53 @@ fn direct_axioms(body: &str) -> Vec<Axiom> {
     .axioms
 }
 
+#[test]
+fn universal_complement_keeps_the_lower_tier_result_and_disjointness() {
+    let rewrite = "SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty
+                       ObjectComplementOf(:C)) ObjectOneOf(:a))
+                   DifferentIndividuals(:b :c)";
+    for (axiom, consistent) in [
+        ("", true),
+        (
+            "DisjointClasses(:A ObjectHasValue(owl:topObjectProperty :a))",
+            true,
+        ),
+        (
+            "DisjointClasses(ObjectHasValue(owl:topObjectProperty :a)
+                             ObjectHasValue(owl:topObjectProperty :b))",
+            false,
+        ),
+    ] {
+        let axioms = direct_axioms(&format!("{rewrite}\n{axiom}"));
+        let mut classifier = Classifier::of(&axioms);
+        let answer = classifier
+            .classify(&Limits {
+                rooted: true,
+                strict: true,
+                threads: 1,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert!(answer.complete && answer.complete_for_taken);
+        assert!(classifier.excluded().is_empty());
+        assert_eq!(answer.stats.clauses, 0);
+        assert_eq!(
+            answer.consistency,
+            if consistent {
+                Consistency::Consistent
+            } else {
+                Consistency::Inconsistent
+            }
+        );
+        if consistent {
+            assert!(answer.taxonomy.is_subclass(&Class::thing(), &c("C")));
+        }
+        if axiom.starts_with("DisjointClasses(:A ") {
+            assert!(answer.taxonomy.is_unsatisfiable(&c("A")));
+        }
+    }
+}
+
 /// Asserts that a direct-parsed ontology whose item-805 rewriting turns a one-image
 /// `DisjointUnion` into Horn axioms keeps the rewritten result without an injected
 /// disjunction (row 1313).
@@ -3970,6 +4017,54 @@ fn taxonomy_subsumptions(
         }
     }
     got
+}
+
+#[test]
+fn q3b_c4_finishes_with_the_hermit_taxonomy() {
+    let text = include_str!("fixtures/dl1324/q3b-C4.ofn");
+    let oracle = include_str!("fixtures/dl1324/q3b-C4.hermit.ofn");
+    let doc = ofn_read::parse(text).unwrap();
+    let classes: std::collections::BTreeSet<_> = doc
+        .axioms
+        .iter()
+        .filter_map(|axiom| match &axiom.kind {
+            AxiomKind::Declaration(Entity::Class(class)) => Some(class.as_str().to_owned()),
+            _ => None,
+        })
+        .chain([vocab::OWL_THING.to_owned(), vocab::OWL_NOTHING.to_owned()])
+        .collect();
+    let expected = parse_hermit_subsumptions(oracle, &classes);
+    for (threads, expansion) in [(1, Expansion::Cautious), (4, Expansion::Eager)] {
+        let mut classifier = Classifier::of(&doc.axioms);
+        let answer = classifier
+            .classify(&Limits {
+                rooted: true,
+                threads,
+                expansion,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert!(
+            answer.complete && !answer.stats.dl_rooted_over && !answer.stats.dl_rooted_declined,
+            "{:?}",
+            answer.stats
+        );
+        assert!(answer.stats.dl_work + answer.stats.dl_rooted_spent <= 524_288);
+        assert_eq!(answer.consistency, Consistency::Consistent);
+        assert!(
+            classifier.excluded().is_empty(),
+            "{:?}",
+            classifier.excluded()
+        );
+        let visible = answer
+            .taxonomy
+            .classes()
+            .map(|class| class.as_str().to_owned())
+            .chain([vocab::OWL_THING.to_owned(), vocab::OWL_NOTHING.to_owned()])
+            .collect();
+        assert_eq!(classes, visible);
+        assert_eq!(taxonomy_subsumptions(&answer, &classes), expected);
+    }
 }
 
 #[test]

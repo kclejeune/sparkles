@@ -1091,6 +1091,8 @@ pub struct DlRun {
     /// whether Eq leaves out a rewriting whose rewritten literal is a live unit of the
     /// context's store, item 1406 (on unless `SPARKLES_ROOTED_EQ_UNITS=0`)
     pub(super) eq_units: bool,
+    /// Give head literals extra weight in the rooted clause queue.
+    pub(super) weight_clause_heads: bool,
     /// whether item 1061 phase 2 root unit constant-equality discovery is active during
     /// the current saturation round (default off, disabled after the main round)
     pub(super) merge: std::sync::atomic::AtomicBool,
@@ -1161,6 +1163,7 @@ impl DlRun {
             forward_facts: forward_facts_switch(),
             skip_known_eq_atoms: super::dl_eq::skip_known_atoms_switch(),
             eq_units: super::dl_eq::eq_units_switch(),
+            weight_clause_heads: false,
             ..DlRun::default()
         }
     }
@@ -1190,6 +1193,7 @@ impl DlRun {
             shared_facts: self.shared_facts,
             forward_facts: self.forward_facts,
             eq_units: self.eq_units,
+            weight_clause_heads: self.weight_clause_heads,
             merge: std::sync::atomic::AtomicBool::new(self.merge.load(Ordering::Relaxed)),
             merge_skip: self.merge_skip,
             split_mode: std::sync::atomic::AtomicU8::new(self.split_mode.load(Ordering::Relaxed)),
@@ -3348,6 +3352,35 @@ pub fn select_ground() -> bool {
     *ON.get_or_init(|| !std::env::var_os("SPARKLES_ROOTED_SELECT_GROUND").is_some_and(|v| v == "0"))
 }
 
+/// Whether a rooted clause queue counts each of its head literals twice.
+pub(super) fn weight_rooted_clause_heads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WEIGHT_CLAUSE_HEADS.with(|value| value.get()) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("SPARKLES_ROOTED_WEIGHT_CLAUSE_HEADS").is_some_and(|value| value == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WEIGHT_CLAUSE_HEADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_weighted_clause_heads<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WEIGHT_CLAUSE_HEADS.with(|value| value.set(self.0));
+        }
+    }
+    let _reset = Reset(TEST_WEIGHT_CLAUSE_HEADS.with(|value| value.replace(Some(on))));
+    f()
+}
+
 /// The settings of [`select_ground`], [`ground_body_cut`], [`sel_partners_x`] and
 /// [`join_exempt`] that a
 /// unit test sets for its own thread, so that one test binary can run every arm of item
@@ -4151,6 +4184,51 @@ impl Deriver for NoopDerive {
     fn derive<S: Sink>(&self, _ix: &Index, _st: &mut State, _s: Side, _out: &mut S) {}
 }
 
+/// The copy of an interned literal in both sides of a normalized union makes the
+/// clause redundant. A bottom atom can disappear from the head before the
+/// redundancy check. A top atom makes the head true. This bounded check also
+/// applies to a product with no premise lists, whose union is its base.
+fn tautological_rooted_union(ix: &Index, side: &Side, lits: &Lits) -> bool {
+    let dx = dix(ix);
+    side.1.iter().take(16).any(|&literal| {
+        literal.kind() == XL
+            && side.0.binary_search(&literal).is_ok()
+            && !matches!(
+                lits.view(literal, |role| dx.inv(ix, role)),
+                XLit::Atom(BOTTOM, _)
+            )
+    })
+}
+
+#[cfg(test)]
+fn shadow_tautological_union<D: Deriver>(
+    ix: &Index,
+    st: &mut State,
+    side: &Side,
+    run: &DlRun,
+    deriver: &D,
+) {
+    struct Shadow<'a>(&'a DlRun);
+    impl Sink for Shadow<'_> {
+        fn send(&mut self, _: Ex, _: Concl) {
+            panic!("a tautological product sent a conclusion");
+        }
+        fn me(&mut self, _: Concl) {
+            panic!("a tautological product changed the context");
+        }
+        fn admit_dl(&mut self, _: usize) -> bool {
+            panic!("a tautological product tried to grow retained state");
+        }
+        fn worked(&mut self, _: usize) {}
+        fn dl(&self) -> &DlRun {
+            self.0
+        }
+    }
+    let clauses = dl(st).map(|state| state.store.clauses.len());
+    deriver.derive(ix, st, side.clone(), &mut Shadow(run));
+    assert_eq!(dl(st).map(|state| state.store.clauses.len()), clauses);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fold<S: Sink, D: Deriver>(
     ix: &Index,
@@ -4173,6 +4251,14 @@ fn fold<S: Sink, D: Deriver>(
     };
     let lits_bytes = |s: &Side| (s.0.capacity() + s.1.capacity()) * std::mem::size_of::<Lit>();
     norm(&mut base);
+    let prune_tautologies =
+        ix.dl.as_deref().is_some_and(|dx| dx.root.is_some()) && out.dl().weight_clause_heads;
+    if prune_tautologies && lists.is_empty() && tautological_rooted_union(ix, &base, &out.dl().lits)
+    {
+        #[cfg(test)]
+        shadow_tautological_union(ix, st, &base, out.dl(), deriver);
+        return true;
+    }
     // Guard is declared before `acc` (and before every step's `seen`/`next`/`drained`) so
     // LIFO drop always frees the buffers before releasing their reservation, including on
     // panic unwind from a caller callback.
@@ -4235,7 +4321,14 @@ fn fold<S: Sink, D: Deriver>(
                 head.extend_from_slice(&t.1);
                 let mut s = (body, head);
                 norm(&mut s);
-                if !seen.contains(&s) {
+                let tautology = prune_tautologies
+                    && i == last
+                    && tautological_rooted_union(ix, &s, &guard.dl().lits);
+                #[cfg(test)]
+                if tautology {
+                    shadow_tautological_union(ix, st, &s, guard.dl(), deriver);
+                }
+                if !tautology && !seen.contains(&s) {
                     let s_lits = lits_bytes(&s);
                     let cloned_lits = (s.0.len() + s.1.len()) * std::mem::size_of::<Lit>();
                     let seen_rehash = if seen.len() >= seen.capacity() {
