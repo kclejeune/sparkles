@@ -18,6 +18,14 @@ to named individuals and their successor terms when applying object maximum
 cardinalities. A qualified edge keeps the conditions and alternatives of its
 role and filler premises, so a query-dependent merge stays conditional.
 
+### Serial WAL commit measurements
+
+The unified commit path meets the native writes benchmark's 10% p50 and p90 limit
+in all eleven serial cases on `forge`. In the comparison of `3ba8f6d6` and `a599af6a`,
+annotated inserts took 24.3% to 25.4% less time at p50. Item 1490 follows the measured
+costs for commits without messages. See the
+[writes results](docs/benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path).
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in

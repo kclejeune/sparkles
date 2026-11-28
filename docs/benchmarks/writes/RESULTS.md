@@ -63,6 +63,47 @@ The WAL preallocates space in steps from 64 KiB up to 4 MiB (`--wal-prealloc-kb`
 disables it). Replay, readers, backups and quotas use the logical end of the last commit,
 and recovery recognizes a torn tail.
 
+### Serial latency of the unified WAL path
+
+The native serial runs on `forge` compare the build immediately before the unified WAL
+merge, `3ba8f6d6`, with `a599af6a`. The newer build includes later
+engine changes. Every process started from a fresh copy of a 1.05M-triple dataset and
+sent one update at a time, with 200 warmups and 2,000 timed requests. The client checked
+commit receipts and the harness reopened the store to verify durable data and history.
+The [run record](runs/2026-11-28-unified-wal-forge/README.md) gives the commands and
+process records.
+
+All eleven cases met the 10% limit for p50 and p90. The latencies in each arm are
+medians across ten processes. The ratios are medians of the ten adjacent tip-to-base
+pairs, so division of the two arm medians can give a different value.
+
+| Index | Batching | Write | Base p50 / p90 (ms) | Tip p50 / p90 (ms) | Paired p50 / p90 ratio |
+|---|---|---|---:|---:|---:|
+| None | On | Literal insert | 0.4314 / 0.4632 | 0.4388 / 0.4711 | 1.025 / 1.039 |
+| None | On | IRI insert | 0.4190 / 0.4434 | 0.4323 / 0.4798 | 1.038 / 1.067 |
+| None | On | Delete | 0.4241 / 0.4534 | 0.4356 / 0.4690 | 1.036 / 1.045 |
+| Full-text | On | Literal insert | 0.4458 / 0.4973 | 0.4634 / 0.5060 | 1.034 / 1.025 |
+| Full-text | On | IRI insert | 0.4285 / 0.4558 | 0.4379 / 0.4681 | 1.024 / 1.018 |
+| Full-text | On | Delete | 0.4283 / 0.4664 | 0.4432 / 0.4845 | 1.028 / 1.022 |
+| None | Off | Literal insert | 0.4285 / 0.4642 | 0.4401 / 0.4743 | 1.014 / 1.004 |
+| None | Off | IRI insert | 0.4200 / 0.4444 | 0.4290 / 0.4558 | 1.021 / 1.024 |
+| None | Off | Delete | 0.4264 / 0.4625 | 0.4324 / 0.4589 | 1.016 / 0.999 |
+| None | On | Literal insert with message | 0.6711 / 0.7153 | 0.5117 / 0.5679 | 0.757 / 0.791 |
+| None | Off | Literal insert with message | 0.6710 / 0.7131 | 0.5004 / 0.5614 | 0.746 / 0.787 |
+
+With batching enabled, the paired p50 increased by 2.4% to 3.8% for writes without
+messages. The largest p90 increase was 6.7% for unindexed IRI inserts, a 30.3 µs
+paired increase with a 95% ratio interval of 1.059 to 1.073. With batching disabled,
+the paired p50 increases for writes without messages were 1.4% to 2.1%. Annotated
+literal inserts took 24.3% and 25.4% less at p50 with batching enabled and disabled,
+respectively. The [run record](runs/2026-11-28-unified-wal-forge/record.json) also
+includes p99 and the paired intervals. Roadmap item 1490 tracks isolating and
+recovering the measured slowdowns.
+
+Across 220 processes, 440,000 timed writes completed and all 616,000 receipts,
+including warmup and delete setup writes, matched the reopened histories. With batching
+enabled, the tip recorded 198,000 fences and every fence held one commit.
+
 ### Serial writes with reader work
 
 A bounded [write assessment](../2026-10-25-durable-write-assessment-forge.json)
