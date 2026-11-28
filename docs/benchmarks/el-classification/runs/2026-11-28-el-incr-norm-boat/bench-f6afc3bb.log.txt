@@ -1,0 +1,243 @@
+== base 9621fb27ac7cd7c0bdb87468f115f2e88ead2ce8 tree 1a5a7b66b8fad56087e6919ac47a686981363b09 changed 0
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling getrandom v0.3.4
+   Compiling zerocopy v0.8.63
+   Compiling typenum v1.20.1
+   Compiling thiserror v2.0.21
+   Compiling cpufeatures v0.3.1
+   Compiling const-oid v0.10.2
+   Compiling autocfg v1.5.1
+   Compiling rand_core v0.10.1
+   Compiling memchr v2.8.3
+   Compiling getrandom v0.4.3
+   Compiling oxilangtag v0.1.6
+   Compiling num-traits v0.2.19
+   Compiling hex v0.4.3
+   Compiling hybrid-array v0.4.15
+   Compiling syn v3.0.9
+   Compiling oxiri v0.2.11
+   Compiling rustix v1.1.6
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling cc v1.11.0
+   Compiling rand_core v0.9.5
+   Compiling zmij v1.0.23
+   Compiling parking_lot_core v0.9.12
+   Compiling bitflags v2.13.2
+   Compiling linux-raw-sys v0.12.1
+   Compiling serde_core v1.0.229
+   Compiling digest v0.11.3
+   Compiling serde_json v1.0.154
+   Compiling smallvec v1.16.4
+   Compiling sha2 v0.11.1
+   Compiling once_cell v1.21.4
+   Compiling scopeguard v1.2.0
+   Compiling fastrand v2.5.0
+   Compiling lock_api v0.4.14
+   Compiling num-integer v0.1.47
+   Compiling wait-timeout v0.2.1
+   Compiling libmimalloc-sys v0.1.49
+   Compiling quick-xml v0.37.5
+   Compiling thiserror-impl v2.0.21
+   Compiling itoa v1.0.18
+   Compiling json-event-parser v0.2.3
+   Compiling quick-error v1.2.3
+   Compiling fnv v1.0.7
+   Compiling bit-vec v0.10.1
+   Compiling cty v0.2.2
+   Compiling tempfile v3.27.0
+   Compiling ppv-lite86 v0.2.21
+   Compiling ryu-js v1.0.3
+   Compiling rusty-fork v0.3.1
+   Compiling bit-set v0.11.1
+   Compiling oxsdatatypes v0.2.4
+   Compiling num-bigint v0.4.8
+   Compiling rand_chacha v0.9.0
+   Compiling parking_lot v0.12.5
+   Compiling rand v0.10.3
+   Compiling rand v0.9.5
+   Compiling chacha20 v0.10.2
+   Compiling rand_xorshift v0.5.0
+   Compiling sparkles-budget v0.1.0 (/home/user/lanes/wc-1254-base/crates/sparkles-budget)
+   Compiling regex-syntax v0.8.11
+   Compiling hashbrown v0.16.1
+   Compiling oxrdf v0.3.5
+   Compiling unarray v0.1.4
+   Compiling rustc-hash v2.1.3
+   Compiling core_detect v1.0.0
+   Compiling oxrdfxml v0.2.5
+   Compiling oxjsonld v0.2.7
+   Compiling oxttl v0.2.5
+   Compiling sparkles-owl v0.1.0 (/home/user/lanes/wc-1254-base/crates/sparkles-owl)
+   Compiling proptest v1.12.0
+   Compiling oxrdfio v0.2.7
+   Compiling sparkles-alloc v0.1.0 (/home/user/lanes/wc-1254-base/crates/sparkles-alloc)
+    Finished `release` profile [optimized + debuginfo] target(s) in 2m 59s
+mbx[cache]: 0 hits, 108 misses, 2 not looked up, 5 bypassed; 0 B downloaded, 0 B uploaded, 401.6 MiB stored locally
+mbx[savings]: the running total stands at 7h 44m across 460 builds. nobody is counting except the box.
+== tip f6afc3bb2e137734f2106d0b57c3fc67b115270b tree 21ff7f50c129a7e53345c6d0ca00280943662d9f changed 0
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling zerocopy v0.8.63
+   Compiling typenum v1.20.1
+   Compiling getrandom v0.3.4
+   Compiling cpufeatures v0.3.1
+   Compiling hybrid-array v0.4.15
+   Compiling thiserror v2.0.21
+   Compiling block-buffer v0.12.1
+   Compiling crypto-common v0.2.2
+   Compiling const-oid v0.10.2
+   Compiling autocfg v1.5.1
+   Compiling rand_core v0.10.1
+   Compiling digest v0.11.3
+   Compiling getrandom v0.4.3
+   Compiling num-traits v0.2.19
+   Compiling memchr v2.8.3
+   Compiling sha2 v0.11.1
+   Compiling ppv-lite86 v0.2.21
+   Compiling rand_core v0.9.5
+   Compiling oxilangtag v0.1.6
+   Compiling hex v0.4.3
+   Compiling oxiri v0.2.11
+   Compiling syn v3.0.9
+   Compiling find-msvc-tools v0.1.15
+   Compiling rustix v1.1.6
+   Compiling shlex v2.0.1
+   Compiling rand_chacha v0.9.0
+   Compiling bitflags v2.13.2
+   Compiling parking_lot_core v0.9.12
+   Compiling thiserror-impl v2.0.21
+   Compiling cc v1.11.0
+   Compiling linux-raw-sys v0.12.1
+   Compiling rand v0.9.5
+   Compiling serde_core v1.0.229
+   Compiling zmij v1.0.23
+   Compiling smallvec v1.16.4
+   Compiling libmimalloc-sys v0.1.49
+   Compiling once_cell v1.21.4
+   Compiling serde_json v1.0.154
+   Compiling oxrdf v0.3.5
+   Compiling scopeguard v1.2.0
+   Compiling fastrand v2.5.0
+   Compiling lock_api v0.4.14
+   Compiling num-integer v0.1.47
+   Compiling tempfile v3.27.0
+   Compiling quick-xml v0.37.5
+   Compiling wait-timeout v0.2.1
+   Compiling quick-error v1.2.3
+   Compiling ryu-js v1.0.3
+   Compiling bit-vec v0.10.1
+   Compiling fnv v1.0.7
+   Compiling json-event-parser v0.2.3
+   Compiling cty v0.2.2
+   Compiling itoa v1.0.18
+   Compiling num-bigint v0.4.8
+   Compiling bit-set v0.11.1
+   Compiling rusty-fork v0.3.1
+   Compiling oxrdfxml v0.2.5
+   Compiling parking_lot v0.12.5
+   Compiling oxjsonld v0.2.7
+   Compiling oxttl v0.2.5
+   Compiling oxsdatatypes v0.2.4
+   Compiling rand v0.10.3
+   Compiling rand_xorshift v0.5.0
+   Compiling chacha20 v0.10.2
+   Compiling regex-syntax v0.8.11
+   Compiling hashbrown v0.16.1
+   Compiling unarray v0.1.4
+   Compiling rustc-hash v2.1.3
+   Compiling sparkles-budget v0.1.0 (/home/user/lanes/wc-1254-r1/crates/sparkles-budget)
+   Compiling core_detect v1.0.0
+   Compiling oxrdfio v0.2.7
+   Compiling sparkles-alloc v0.1.0 (/home/user/lanes/wc-1254-r1/crates/sparkles-alloc)
+   Compiling sparkles-owl v0.1.0 (/home/user/lanes/wc-1254-r1/crates/sparkles-owl)
+   Compiling proptest v1.12.0
+    Finished `release` profile [optimized + debuginfo] target(s) in 2m 15s
+mbx[cache]: 106 hits, 2 misses; 0 B downloaded, 0 B uploaded, 129.9 MiB stored locally
+mbx[savings]: 1.2 TiB logical of old files removed while you were busy compiling other things.
+c5e0db85c3675d9ee3ba7da75082fa27cb53ca1a494afcb43f77a5cb3f7c7413  base
+7f5e0e4125b6a744ccd916eb9d4d0c6af20fe5f68fe25e68ef1f046ec76e904a  tip
+06e381c34e02f4b1de9fdce74c14b6a328016606f9d2b755a4bab31a9561ec42  /home/user/bench_el.ofn
+== host box-node-85a5d36a38d5ec4b nproc 8 load 1.45 2.20 2.51
+== run round=1 arm=base threads=1 2026-11-28T18:37:51Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":80.97,"runs":20,"incremental":20,"removal_ms":[39.480,34.462,49.118],"return_ms":[40.523,34.437,58.797],"full_ms":[68.51,56.19,90.38],"cleared":[2,1,46],"kept_steps_ms":[23.726,0.154,12.510,0.014],"full_steps_ms":[21.166,19.881,14.833,0.021],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[28.625,18.020,18.692,0.020],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":41692176,"kept_peak":41823248,"cold_rss_peak":100798464,"first_edit_rss":[100798464,107089920],"checked":true}
+== rc=0
+== run round=1 arm=tip threads=1 2026-11-28T18:37:53Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":68.50,"runs":20,"incremental":20,"removal_ms":[33.173,22.378,53.665],"return_ms":[32.360,20.790,39.348],"full_ms":[91.50,63.17,126.86],"cleared":[2,1,46],"kept_steps_ms":[11.624,0.200,16.806,0.014],"full_steps_ms":[33.435,25.205,19.082,0.034],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[19.605,19.782,18.727,0.030],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":42767681,"kept_peak":42898753,"cold_rss_peak":100831232,"first_edit_rss":[100831232,107122688],"checked":true}
+== rc=0
+== run round=1 arm=tip threads=1 2026-11-28T18:37:55Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":108.15,"runs":20,"incremental":20,"removal_ms":[29.310,21.967,81.649],"return_ms":[27.049,21.663,32.500],"full_ms":[74.13,50.20,79.93],"cleared":[2,1,46],"kept_steps_ms":[10.399,0.146,13.516,0.013],"full_steps_ms":[22.877,19.122,16.950,0.020],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[41.721,23.648,22.837,0.032],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":42767681,"kept_peak":42898753,"cold_rss_peak":100708352,"first_edit_rss":[100708352,106999808],"checked":true}
+== rc=0
+== run round=1 arm=base threads=1 2026-11-28T18:37:57Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":71.83,"runs":20,"incremental":20,"removal_ms":[36.882,32.509,60.252],"return_ms":[36.670,30.871,50.984],"full_ms":[66.66,59.77,105.79],"cleared":[2,1,46],"kept_steps_ms":[23.225,0.136,11.957,0.013],"full_steps_ms":[19.702,20.489,13.947,0.026],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[23.849,19.255,16.694,0.033],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":41692176,"kept_peak":41823248,"cold_rss_peak":100593664,"first_edit_rss":[100593664,106950656],"checked":true}
+== rc=0
+== run round=1 arm=base threads=4 2026-11-28T18:37:59Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":36.14,"runs":20,"incremental":20,"removal_ms":[31.206,22.919,39.478],"return_ms":[29.218,21.822,34.003],"full_ms":[35.10,24.09,45.06],"cleared":[2,1,46],"kept_steps_ms":[18.538,0.284,7.372,0.013],"full_steps_ms":[14.862,7.834,7.538,0.014],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[16.643,6.178,8.249,0.016],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":44737168,"kept_peak":71776810,"cold_rss_peak":138964992,"first_edit_rss":[138964992,157843456],"checked":true}
+== rc=0
+== run round=1 arm=tip threads=4 2026-11-28T18:38:00Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":33.60,"runs":20,"incremental":20,"removal_ms":[19.531,17.149,38.179],"return_ms":[22.801,18.044,31.575],"full_ms":[41.34,37.62,46.58],"cleared":[2,1,46],"kept_steps_ms":[8.915,0.356,8.734,0.017],"full_steps_ms":[17.516,9.211,9.034,0.019],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[15.625,7.005,5.872,0.017],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":45812673,"kept_peak":69656977,"cold_rss_peak":124329984,"first_edit_rss":[124329984,162082816],"checked":true}
+== rc=0
+== run round=1 arm=tip threads=4 2026-11-28T18:38:02Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":51.96,"runs":20,"incremental":20,"removal_ms":[22.948,19.000,63.345],"return_ms":[23.269,20.100,28.580],"full_ms":[47.48,40.96,54.20],"cleared":[2,1,46],"kept_steps_ms":[9.756,0.378,9.775,0.018],"full_steps_ms":[20.698,9.599,10.688,0.023],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[22.438,11.454,10.877,0.029],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":45812673,"kept_peak":69656977,"cold_rss_peak":130555904,"first_edit_rss":[132653056,166215680],"checked":true}
+== rc=0
+== run round=1 arm=base threads=4 2026-11-28T18:38:03Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":46.51,"runs":20,"incremental":20,"removal_ms":[28.765,22.753,33.229],"return_ms":[24.797,22.793,35.509],"full_ms":[33.50,26.82,43.97],"cleared":[2,1,46],"kept_steps_ms":[16.760,0.286,6.653,0.012],"full_steps_ms":[13.263,9.050,6.648,0.019],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[21.002,9.707,7.749,0.020],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":44737168,"kept_peak":71776810,"cold_rss_peak":136945664,"first_edit_rss":[136945664,170569728],"checked":true}
+== rc=0
+== run round=2 arm=base threads=1 2026-11-28T18:38:04Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":57.52,"runs":20,"incremental":20,"removal_ms":[35.358,30.283,45.900],"return_ms":[37.713,29.594,42.087],"full_ms":[56.58,48.31,80.67],"cleared":[2,1,46],"kept_steps_ms":[21.455,0.153,12.058,0.013],"full_steps_ms":[18.556,16.758,12.470,0.018],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[19.687,15.806,11.700,0.016],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":41692176,"kept_peak":41823248,"cold_rss_peak":100769792,"first_edit_rss":[100769792,107126784],"checked":true}
+== rc=0
+== run round=2 arm=tip threads=1 2026-11-28T18:38:06Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":57.32,"runs":20,"incremental":20,"removal_ms":[25.733,17.758,37.300],"return_ms":[24.439,18.030,33.995],"full_ms":[62.90,52.67,73.34],"cleared":[2,1,46],"kept_steps_ms":[8.278,0.154,13.467,0.012],"full_steps_ms":[21.881,17.528,13.081,0.019],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[18.122,16.673,12.390,0.027],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":42767681,"kept_peak":42898753,"cold_rss_peak":100864000,"first_edit_rss":[100864000,107155456],"checked":true}
+== rc=0
+== run round=2 arm=tip threads=1 2026-11-28T18:38:07Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":77.25,"runs":20,"incremental":20,"removal_ms":[25.047,20.665,72.399],"return_ms":[23.788,20.139,34.443],"full_ms":[68.95,53.47,87.79],"cleared":[2,1,46],"kept_steps_ms":[8.521,0.155,12.949,0.014],"full_steps_ms":[24.237,19.461,14.982,0.024],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[24.680,18.342,20.390,0.029],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":42767681,"kept_peak":42898753,"cold_rss_peak":100790272,"first_edit_rss":[100790272,107081728],"checked":true}
+== rc=0
+== run round=2 arm=base threads=1 2026-11-28T18:38:09Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":79.41,"runs":20,"incremental":20,"removal_ms":[48.909,38.091,60.645],"return_ms":[47.687,32.681,52.318],"full_ms":[79.04,66.49,85.38],"cleared":[2,1,46],"kept_steps_ms":[28.864,0.204,15.918,0.017],"full_steps_ms":[25.193,21.215,16.062,0.025],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[24.224,27.966,15.470,0.025],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":41692176,"kept_peak":41823248,"cold_rss_peak":100786176,"first_edit_rss":[100786176,107077632],"checked":true}
+== rc=0
+== run round=2 arm=base threads=4 2026-11-28T18:38:11Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":38.97,"runs":20,"incremental":20,"removal_ms":[28.204,21.857,46.014],"return_ms":[26.657,23.590,49.973],"full_ms":[34.96,25.30,51.37],"cleared":[2,1,46],"kept_steps_ms":[18.146,0.299,6.633,0.014],"full_steps_ms":[15.371,7.242,7.168,0.013],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[18.588,7.368,6.770,0.016],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":44737168,"kept_peak":71776810,"cold_rss_peak":134758400,"first_edit_rss":[134758400,166219776],"checked":true}
+== rc=0
+== run round=2 arm=tip threads=4 2026-11-28T18:38:12Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":46.99,"runs":20,"incremental":20,"removal_ms":[20.473,13.982,52.815],"return_ms":[19.862,14.739,29.501],"full_ms":[39.57,30.87,50.20],"cleared":[2,1,46],"kept_steps_ms":[8.079,0.339,8.529,0.016],"full_steps_ms":[17.054,7.955,9.452,0.015],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[20.948,11.555,7.278,0.015],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":45812673,"kept_peak":69656977,"cold_rss_peak":134840320,"first_edit_rss":[134840320,164208640],"checked":true}
+== rc=0
+== run round=2 arm=tip threads=4 2026-11-28T18:38:14Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":52.84,"runs":20,"incremental":20,"removal_ms":[17.804,14.553,47.441],"return_ms":[17.019,14.267,18.420],"full_ms":[34.93,28.13,44.88],"cleared":[2,1,46],"kept_steps_ms":[7.039,0.280,7.132,0.014],"full_steps_ms":[15.958,7.427,6.962,0.014],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[24.121,12.032,9.959,0.017],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":45812673,"kept_peak":69656977,"cold_rss_peak":134692864,"first_edit_rss":[134692864,151474176],"checked":true}
+== rc=0
+== run round=2 arm=base threads=4 2026-11-28T18:38:15Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":54.30,"runs":20,"incremental":20,"removal_ms":[28.683,23.085,35.125],"return_ms":[27.364,23.382,30.209],"full_ms":[36.97,30.45,46.14],"cleared":[2,1,46],"kept_steps_ms":[17.342,0.303,7.474,0.014],"full_steps_ms":[18.142,7.395,7.058,0.017],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[24.186,10.429,9.185,0.019],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":44737168,"kept_peak":71776810,"cold_rss_peak":141266944,"first_edit_rss":[141266944,172728320],"checked":true}
+== rc=0
+== run round=3 arm=base threads=1 2026-11-28T18:38:16Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":56.95,"runs":20,"incremental":20,"removal_ms":[38.502,30.255,51.775],"return_ms":[35.632,30.255,47.429],"full_ms":[60.53,56.85,74.94],"cleared":[2,1,46],"kept_steps_ms":[21.573,0.146,12.076,0.014],"full_steps_ms":[20.124,18.051,14.003,0.019],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[17.226,15.869,13.780,0.031],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":41692176,"kept_peak":41823248,"cold_rss_peak":100593664,"first_edit_rss":[100593664,106950656],"checked":true}
+== rc=0
+== run round=3 arm=tip threads=1 2026-11-28T18:38:18Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":73.51,"runs":20,"incremental":20,"removal_ms":[26.373,21.454,52.637],"return_ms":[24.216,21.194,30.104],"full_ms":[68.72,52.60,76.27],"cleared":[2,1,46],"kept_steps_ms":[8.046,0.153,14.236,0.014],"full_steps_ms":[22.101,18.955,14.632,0.022],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[29.906,17.440,16.591,0.016],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":42767681,"kept_peak":42898753,"cold_rss_peak":100757504,"first_edit_rss":[100757504,107114496],"checked":true}
+== rc=0
+== run round=3 arm=tip threads=1 2026-11-28T18:38:19Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":75.87,"runs":20,"incremental":20,"removal_ms":[25.406,24.589,52.851],"return_ms":[24.664,19.765,32.654],"full_ms":[68.99,53.60,85.85],"cleared":[2,1,46],"kept_steps_ms":[9.202,0.167,14.492,0.014],"full_steps_ms":[22.751,18.481,15.041,0.022],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[26.105,19.484,17.888,0.024],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":42767681,"kept_peak":42898753,"cold_rss_peak":100802560,"first_edit_rss":[100802560,107094016],"checked":true}
+== rc=0
+== run round=3 arm=base threads=1 2026-11-28T18:38:21Z
+{"file":"bench_el.ofn","threads":1,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":52.69,"runs":20,"incremental":20,"removal_ms":[37.300,33.816,43.842],"return_ms":[35.290,31.640,40.721],"full_ms":[67.97,54.77,76.80],"cleared":[2,1,46],"kept_steps_ms":[21.326,0.145,12.346,0.013],"full_steps_ms":[20.915,20.379,13.894,0.021],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[15.368,14.729,13.470,0.025],"cold_memory":41692176,"cold_peak":41823248,"kept_memory":41692176,"kept_peak":41823248,"cold_rss_peak":100679680,"first_edit_rss":[100679680,106971136],"checked":true}
+== rc=0
+== run round=3 arm=base threads=4 2026-11-28T18:38:23Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":36.96,"runs":20,"incremental":20,"removal_ms":[27.728,23.043,37.215],"return_ms":[29.728,23.994,35.393],"full_ms":[38.28,31.12,46.09],"cleared":[2,1,46],"kept_steps_ms":[19.180,0.316,6.804,0.014],"full_steps_ms":[15.301,8.342,7.456,0.013],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[15.926,8.156,7.245,0.025],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":44737168,"kept_peak":71776810,"cold_rss_peak":132669440,"first_edit_rss":[132669440,164134912],"checked":true}
+== rc=0
+== run round=3 arm=tip threads=4 2026-11-28T18:38:24Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":36.69,"runs":20,"incremental":20,"removal_ms":[21.017,17.387,49.030],"return_ms":[21.496,16.825,27.303],"full_ms":[38.97,32.63,41.90],"cleared":[2,1,46],"kept_steps_ms":[9.485,0.358,9.026,0.016],"full_steps_ms":[15.429,7.452,8.732,0.015],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[14.098,7.383,8.068,0.015],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":45812673,"kept_peak":69656977,"cold_rss_peak":134758400,"first_edit_rss":[134758400,170418176],"checked":true}
+== rc=0
+== run round=3 arm=tip threads=4 2026-11-28T18:38:25Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":52.87,"runs":20,"incremental":20,"removal_ms":[20.105,16.355,41.262],"return_ms":[19.027,14.628,30.490],"full_ms":[38.07,28.42,48.14],"cleared":[2,1,46],"kept_steps_ms":[7.935,0.311,7.999,0.015],"full_steps_ms":[16.087,7.886,8.479,0.015],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[25.878,9.532,9.478,0.034],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":45812673,"kept_peak":69656977,"cold_rss_peak":134832128,"first_edit_rss":[134832128,164315136],"checked":true}
+== rc=0
+== run round=3 arm=base threads=4 2026-11-28T18:38:27Z
+{"file":"bench_el.ofn","threads":4,"counting":false,"tier":"El","axioms":52668,"classes":20000,"contexts":20001,"cold_ms":49.74,"runs":20,"incremental":20,"removal_ms":[35.302,28.748,39.718],"return_ms":[35.243,28.801,45.067],"full_ms":[38.47,33.04,46.01],"cleared":[2,1,46],"kept_steps_ms":[22.836,0.391,8.649,0.018],"full_steps_ms":[16.664,8.275,8.611,0.016],"abox":false,"restart_steps_ms":[0.000,0.000,0.000,0.000],"cold_steps_ms":[22.393,10.397,8.168,0.021],"cold_memory":42618704,"cold_peak":53845456,"kept_memory":44737168,"kept_peak":71776810,"cold_rss_peak":134836224,"first_edit_rss":[134836224,166367232],"checked":true}
+== rc=0
+== done 2026-11-28T18:38:28Z

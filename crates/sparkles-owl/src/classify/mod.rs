@@ -109,6 +109,9 @@ mod pred_audit_tests;
 mod query;
 #[cfg(test)]
 mod retained_accounting_tests;
+mod retained_norm;
+#[cfg(test)]
+mod retained_norm_tests;
 #[cfg(test)]
 mod rooted_adaptive_tests;
 #[cfg(test)]
@@ -2256,6 +2259,15 @@ pub struct Saturation {
     leaf_individuals: Vec<Ex>,
     /// set when a forked branch loses rooted eligibility (or reduction declines)
     split_ineligible: bool,
+    /// the normalized axioms of the last OWL 2 EL run, which a kept run patches with
+    /// the normalization of its edit (roadmap item 1254)
+    retained_norm: Option<retained_norm::RetainedNorm>,
+    /// set by a build with an edit that normalized every axiom of a pure OWL 2 EL run,
+    /// whose normalized axioms the run keeps at its end when they fit (item 1254)
+    norm_retainable: bool,
+    /// set while a [`Classifier`] runs this saturation over its held axioms, which hold
+    /// no axiom twice, so that keeping the normalized axioms need not check for repeats
+    distinct_axioms: bool,
 }
 
 /// Payload transferred from a winning `Stop::Merge` out of `run_once` into `run_merging`.
@@ -3469,6 +3481,11 @@ impl<K: Eq + std::hash::Hash, V> PhysHashMap<K, V> {
     }
 
     #[inline]
+    fn iter(&self) -> std::collections::hash_map::Iter<'_, K, V> {
+        self.inner.iter()
+    }
+
+    #[inline]
     fn insert(&mut self, k: K, v: V) -> Option<V> {
         let out = self.inner.insert(k, v);
         self.phys_cap = self.phys_cap.max(self.inner.capacity());
@@ -3629,6 +3646,40 @@ enum ElInvalidateOutcome {
 pub struct Changes<'a> {
     pub added: &'a [&'a AxiomKind],
     pub removed: &'a [&'a AxiomKind],
+}
+
+/// The edit of a run, whether the run keeps the contexts of an OWL 2 EL run, which
+/// patches the normalized axioms that the last run kept (roadmap item 1254), and whether
+/// the build normalizes the premises of the changed axioms for the invalidation of the
+/// kept contexts.
+#[derive(Clone, Copy)]
+struct Delta<'a> {
+    changes: Changes<'a>,
+    patch: bool,
+    premises: bool,
+}
+
+/// The most axioms that an edit of a run over `axioms` axioms may add and remove for
+/// the kept OWL 2 EL run to normalize the edit alone (roadmap item 1254). The patch
+/// normalizes the edit on one thread, while a run that normalizes every axiom does it on
+/// the run's threads, so a larger edit normalizes every axiom.
+fn patch_bound(axioms: usize) -> usize {
+    (axioms / 8).max(PATCH_FLOOR)
+}
+
+/// The edits that [`patch_bound`] lets an ontology patch whatever its size.
+const PATCH_FLOOR: usize = 64;
+
+/// Whether a kept OWL 2 EL run may normalize an edit of `ax` alone and patch the
+/// normalized axioms of the last run (roadmap item 1254): a class axiom inside OWL 2
+/// EL, or a declaration, that changes no role, names no individual or key and no data
+/// property or datatype, so that it changes only the inclusions, the disjointness sets
+/// and the signature's classes.
+fn patchable(ax: &AxiomKind) -> bool {
+    !needs_full_run(ax)
+        && !mentions_el_individual_or_key(ax)
+        && !mentions_data(ax)
+        && el_break(ax).is_none()
 }
 
 /// Whether a change to the axiom needs a run that starts again: one that changes the
@@ -4355,7 +4406,10 @@ impl Classifier {
             added: &added,
             removed: &removed,
         };
+        // the held axioms are distinct, as the table of their counts keeps them
+        self.sat.distinct_axioms = true;
         let r = run(&mut self.sat, &held, changes, held_bytes);
+        self.sat.distinct_axioms = false;
         drop((added, removed, held));
         // the changes are applied whether the run ends or not
         self.held_bytes = held_bytes;
@@ -4493,6 +4547,9 @@ impl Saturation {
             split_cfg: None,
             leaf_individuals: Vec::new(),
             split_ineligible: false,
+            retained_norm: None,
+            norm_retainable: false,
+            distinct_axioms: false,
         }
     }
 
@@ -8594,6 +8651,7 @@ impl Saturation {
         self.last_roots = Vec::new();
         self.split_answer = None;
         self.leaf_individuals = Vec::new();
+        self.retained_norm = None;
     }
 
     /// Drops the state of a run that stopped part way, since the next run starts again.
@@ -8603,11 +8661,204 @@ impl Saturation {
         self.interner.ensure_top_bottom();
     }
 
+    /// Normalizes the edit `c` of a kept OWL 2 EL run and patches the normalized axioms
+    /// `r` of the last run with it (roadmap item 1254). The answer holds the patched
+    /// state and the normalized axioms of every held axiom, before the met classes are
+    /// added, and the interner's met classes and individuals are those of a
+    /// normalization of every held axiom. `None` when the edit gives what the state
+    /// does not cover, or when the state does not hold what the edit removes, and then
+    /// the caller normalizes every axiom.
+    ///
+    /// What the patch holds beside the kept state, the normalized edit, the scratch of
+    /// the patch and the growth of the state, is admitted on the build's budget before it
+    /// is allocated, and so is what each axiom of the edit adds to its normalization
+    /// ([`normalize_delta`]). The interner's growth for the edit's new names and
+    /// expressions is counted after each axiom, as in a normalization of every axiom,
+    /// and the checks that choose the patch, such as [`patchable`], build a temporary
+    /// signature of each axiom of the edit outside the budget (roadmap item 1365).
+    /// The growth of the state stays reserved in the answer's [`numeric::Reservation`]
+    /// until the caller stores the state, since the build's budget counts the state at
+    /// its size before the edit. A caller whose axioms may repeat has `axioms` checked
+    /// for an axiom held twice first, which the counts would hold once, and such a list
+    /// normalizes every axiom.
+    #[allow(clippy::type_complexity)]
+    fn patch_norm(
+        &mut self,
+        mut r: retained_norm::RetainedNorm,
+        axioms: &[&AxiomKind],
+        c: Changes<'_>,
+        limits: &Limits,
+    ) -> Result<
+        Option<(
+            retained_norm::RetainedNorm,
+            Axioms,
+            Option<numeric::Reservation>,
+        )>,
+        Error,
+    > {
+        let budget = self.interner.ranges.budget.clone();
+        let overflow = || Error::Memory {
+            limit: limits.max_memory.unwrap_or(usize::MAX),
+            used: usize::MAX,
+        };
+        if !self.distinct_axioms {
+            let table = dl_clause::checked_hash_table_bytes(
+                axioms.len(),
+                std::mem::size_of::<&AxiomKind>(),
+            )
+            .ok_or_else(overflow)?;
+            let _scan = budget.as_ref().map(|b| b.reserve(table)).transpose()?;
+            let mut seen: FxHashSet<&AxiomKind> =
+                FxHashSet::with_capacity_and_hasher(axioms.len(), Default::default());
+            // one axiom's hash runs between two polls
+            for (i, &k) in axioms.iter().enumerate() {
+                if i.is_multiple_of(retained_norm::POLL_STEP) {
+                    poll(limits)?;
+                }
+                if logical(k) && !seen.insert(k) {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut gone = Normalized::default();
+        normalize_delta(c.removed, &mut self.interner, &mut gone, limits)?;
+        // the removed axioms' normalization stays while the added axioms normalize, and
+        // the base counts the interner alone, so that it is counted once
+        let gone_held = match &budget {
+            Some(b) => {
+                b.refresh_base(self.interner.bytes())?;
+                Some(b.reserve(gone.ax.bytes())?)
+            }
+            None => None,
+        };
+        let mut new = Normalized::default();
+        normalize_delta(c.added, &mut self.interner, &mut new, limits)?;
+        if !gone.partial.is_empty()
+            || !gone.chains.is_empty()
+            || !new.partial.is_empty()
+            || !new.chains.is_empty()
+            || !retained_norm::class_only(&gone.ax)
+            || !retained_norm::class_only(&new.ax)
+        {
+            return Ok(None);
+        }
+        // Both normalizations, and what the patch allocates, are admitted before it
+        // runs. The state is in the build's floor at its size before the edit.
+        let before = r.bytes();
+        let bound = r.apply_bound(&gone.ax, &new.ax, self.interner.classes.len());
+        let edit_held = match &budget {
+            Some(b) => {
+                let bytes = new.ax.bytes().checked_add(bound).ok_or_else(overflow)?;
+                b.refresh_base(self.interner.bytes())?;
+                Some(b.reserve(bytes)?)
+            }
+            None => None,
+        };
+        if !r.apply(
+            &gone.ax,
+            c.removed,
+            &new.ax,
+            c.added,
+            &self.interner,
+            limits,
+        )? {
+            return Ok(None);
+        }
+        drop(gone);
+        drop(new);
+        #[cfg(test)]
+        retained_norm::GROWTH.with(|g| g.set((bound, r.bytes().saturating_sub(before))));
+        // the growth of the state, which the edit's reservation covered, stays reserved
+        // until the caller stores it
+        drop(edit_held);
+        drop(gone_held);
+        let grown = budget
+            .as_ref()
+            .map(|b| b.reserve(r.bytes().saturating_sub(before)))
+            .transpose()?;
+        // the normalized axioms that the patch gives count as a normalization's do
+        if let Some(b) = &budget {
+            let live = self
+                .interner
+                .bytes()
+                .checked_add(r.flat_bytes())
+                .ok_or_else(overflow)?;
+            b.refresh_base(live)?;
+        }
+        self.interner.clear_met();
+        let ax = r.flatten(&mut self.interner, limits)?;
+        Ok(Some((r, ax, grown)))
+    }
+
+    /// Keeps the normalized axioms `src` of a run that normalized every axiom of
+    /// `axioms`, whose last `visible` classes are the met classes, for the next kept run
+    /// to patch (roadmap item 1254), or sheds a patched state, at the end of a run whose
+    /// retained estimate without them is `base`. Like the tracked EL dependencies, the
+    /// state is optional: it is admitted with the scratch that builds it against the
+    /// memory budget and the pool's grant, and a run they do not cover keeps none.
+    fn keep_norm(
+        &mut self,
+        src: Option<(Axioms, usize)>,
+        axioms: &[&AxiomKind],
+        base: usize,
+        totals: &mut saturate::Totals,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        let charge = limits
+            .charge
+            .as_deref()
+            .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+        let fits = |used: usize, totals: &mut saturate::Totals| {
+            !limits.max_memory.is_some_and(|m| used > m)
+                && (charge.is_none()
+                    || cover_memory(used, limits.max_memory, charge, &mut totals.paid))
+        };
+        let Some((src, visible)) = src else {
+            // a patched state counts in `base`, and goes when the run cannot keep it
+            if self.retained_norm.is_some() && !fits(base, totals) {
+                self.retained_norm = None;
+            }
+            return Ok(());
+        };
+        debug_assert!(self.retained_norm.is_none());
+        #[cfg(test)]
+        if retained_norm::OFF.with(|c| c.get()) {
+            return Ok(());
+        }
+        let repeats = !self.distinct_axioms;
+        let est = retained_norm::RetainedNorm::retain_estimate(
+            &src,
+            &self.disjoint,
+            if repeats { axioms.len() } else { 0 },
+            self.interner.classes.len(),
+            self.interner.met_individuals.len(),
+        );
+        #[cfg(test)]
+        let est = est.saturating_add(retained_norm::EXTRA_ESTIMATE.with(|c| c.get()));
+        let peak = base.saturating_add(src.bytes()).saturating_add(est);
+        if !fits(peak, totals) {
+            return Ok(());
+        }
+        totals.peak = totals.peak.max(peak);
+        let declared = src.classes.len().saturating_sub(visible);
+        self.retained_norm = retained_norm::RetainedNorm::retain(
+            &src,
+            declared,
+            &self.disjoint,
+            axioms,
+            repeats,
+            &self.interner,
+            limits,
+        )?;
+        Ok(())
+    }
+
     /// Normalizes the axioms inside OWL 2 EL and builds the index. `outside` names the
     /// axioms the profile check leaves out.
     /// The answer's last part is the estimated peak of a parallel normalization, with
     /// `held_bytes`, which the pool has been charged for, or 0. `kept_bytes` are those of
     /// the contexts the run keeps, [`Saturation::context_bytes`].
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn build(
         &mut self,
@@ -8620,6 +8871,31 @@ impl Saturation {
         limits: &Limits,
         attempt: AttemptProvenance,
     ) -> Result<(Axioms, Index, usize, OutsideEl, usize), Error> {
+        self.build_with(
+            axioms, outside, reduction, threads, held_bytes, kept_bytes, limits, attempt, None,
+        )
+        .map(|(ax, ix, peak, outside, visible, _)| (ax, ix, peak, outside, visible))
+    }
+
+    /// [`Saturation::build`], with the run's edit, which a kept OWL 2 EL run normalizes
+    /// alone into the normalized axioms the last run kept (roadmap item 1254). The
+    /// answer's last part is the normalization of the changed axioms when `delta` asks
+    /// for their premises. They normalize over the interner before the run's own axioms,
+    /// each admitted on the build's budget before it allocates as the patch's are
+    /// ([`normalize_admitted`]), and they stay reserved on it through the build.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn build_with(
+        &mut self,
+        axioms: &[&AxiomKind],
+        outside: &Vec<(usize, (String, String))>,
+        reduction: Option<(&dl_reduce::Reduction, &[&AxiomKind])>,
+        threads: usize,
+        held_bytes: usize,
+        kept_bytes: usize,
+        limits: &Limits,
+        attempt: AttemptProvenance,
+        delta: Option<Delta<'_>>,
+    ) -> Result<(Axioms, Index, usize, OutsideEl, usize, Option<Axioms>), Error> {
         let budget = numeric::Budget::new(
             limits,
             held_bytes
@@ -8640,22 +8916,68 @@ impl Saturation {
         )?;
         self.interner.ensure_top_bottom();
         self.interner.ranges.begin(budget.clone());
-        let result = self.build_inner(
-            axioms, outside, reduction, threads, held_bytes, limits, attempt,
-        );
+        let premises = match delta {
+            Some(d) if d.premises => self.normalize_premises(d.changes, limits).map(Some),
+            _ => Ok(None),
+        };
+        let result = premises.and_then(|premises| {
+            // the premises stay until the invalidation, and count on the budget as a
+            // reservation, since the build refreshes its base to what it normalizes
+            let _held = match &premises {
+                Some(p) => {
+                    budget.refresh_base(self.interner.bytes())?;
+                    Some(budget.reserve(p.bytes())?)
+                }
+                None => None,
+            };
+            self.build_inner(
+                axioms, outside, reduction, threads, held_bytes, limits, attempt, delta,
+            )
+            .map(|built| (built, premises))
+        });
         // the run's components and definitions end with its normalization, on every exit
         self.interner.dt_run = None;
         self.numeric_halt |= self.interner.ranges.check().is_err();
         self.interner.ranges.end();
-        result.map(|(ax, ix, peak, outside, visible_named_classes)| {
-            (
-                ax,
-                ix,
-                peak.max(budget.peak()),
-                outside,
-                visible_named_classes,
-            )
-        })
+        result.map(
+            |((ax, ix, peak, outside, visible_named_classes), premises)| {
+                (
+                    ax,
+                    ix,
+                    peak.max(budget.peak()),
+                    outside,
+                    visible_named_classes,
+                    premises,
+                )
+            },
+        )
+    }
+
+    /// The normalization of the added and then the removed axioms of `c`, whose premises
+    /// the invalidation of a kept OWL 2 EL run follows, over the interner before the
+    /// index of the new axioms is built and before the run clears its met classes. Each
+    /// axiom with logical content is admitted on the build's budget before it allocates
+    /// ([`normalize_admitted`]) and normalizes as in any other run, an annotation, which
+    /// normalizes to nothing, is passed over, and the normalization's answers are not read.
+    fn normalize_premises(&mut self, c: Changes<'_>, limits: &Limits) -> Result<Axioms, Error> {
+        #[cfg(test)]
+        let probe = retained_norm::PremiseProbe::enter(&self.interner);
+        let mut out = Axioms::default();
+        let mut sets = 0usize;
+        let r = (|| {
+            for &k in c.added.iter().chain(c.removed) {
+                poll(limits)?;
+                // an annotation normalizes to nothing, so it reserves nothing
+                if !logical(k) {
+                    continue;
+                }
+                normalize_admitted(k, &mut self.interner, &mut out, &mut sets, limits)?;
+            }
+            Ok(())
+        })();
+        #[cfg(test)]
+        probe.exit(r.is_err());
+        r.map(|()| out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8668,7 +8990,11 @@ impl Saturation {
         held_bytes: usize,
         limits: &Limits,
         attempt: AttemptProvenance,
+        delta: Option<Delta<'_>>,
     ) -> Result<(Axioms, Index, usize, OutsideEl, usize), Error> {
+        // the normalized axioms of the last run, which this run patches or replaces
+        let retained = self.retained_norm.take();
+        self.norm_retainable = false;
         let mut ax = Axioms::default();
         let mut partial: BTreeMap<&AxiomKind, &'static str> = BTreeMap::new();
         let mut chains: Vec<&AxiomKind> = Vec::new();
@@ -8684,14 +9010,21 @@ impl Saturation {
         self.interner.begin_run();
         // the datatype definitions, which the data ranges that name them stand for
         self.interner.ranges.definitions.clear();
+        // Whether a later definition of a datatype replaces a different one. The map
+        // then depends on the order of the list, which an edit need not change, so such
+        // a run neither patches nor keeps its normalized axioms (roadmap item 1254).
+        let mut superseded = false;
         for (i, &k) in axioms.iter().enumerate() {
             if let AxiomKind::DatatypeDefinition(d, r) = k
                 && !is_outside[i]
-            {
-                self.interner
+                && let Some(was) = self
+                    .interner
                     .ranges
                     .definitions
-                    .insert(d.clone(), r.clone());
+                    .insert(d.clone(), r.clone())
+                && was != *r
+            {
+                superseded = true;
             }
         }
         // The components of the data properties, and which of them the datatype checker
@@ -8751,11 +9084,47 @@ impl Saturation {
         // their values, which the merge does not map, so a run that has them normalizes
         // on one thread. So does a run whose chunks pass the memory budget or the pool's
         // grant, since each chunk holds the names it meets and the merge copies them.
-        let mut merged = false;
+        // A kept OWL 2 EL run whose edit holds only class axioms normalizes the edit
+        // alone and patches the normalized axioms that the last run kept (roadmap item
+        // 1254). A run that the patch does not cover normalizes every axiom, as does a
+        // patch that finds the kept state out of step with the edit.
+        let mut patched = None;
+        if let (Some(r), Some(d)) = (retained, delta)
+            && d.patch
+            && !superseded
+            && self.interner.dt_run.is_none()
+            && outside.is_empty()
+            && reduction.is_none()
+            && !self.hide_internal
+            && self.source_len.is_none()
+            && d.changes.added.len() + d.changes.removed.len() <= patch_bound(axioms.len())
+            && d.changes
+                .added
+                .iter()
+                .chain(d.changes.removed)
+                .all(|k| patchable(k))
+        {
+            patched = self.patch_norm(r, axioms, d.changes, limits)?;
+            if patched.is_none() {
+                // the edit's normalization met classes that a run over every axiom
+                // may not meet
+                self.interner.clear_met();
+            }
+        }
+        if let Some((_, a, _)) = &mut patched {
+            ax = std::mem::take(a);
+            #[cfg(test)]
+            retained_norm::PATCHES.with(|c| c.set(c.get() + 1));
+        }
+        let mut merged = patched.is_some();
         let mut peak = 0;
         // A chunk's interner has no checker components, so a run with them normalizes on
         // one thread, where each axiom over a checker property gets its atoms or report.
-        if threads > 1 && axioms.len() >= PARALLEL_AXIOMS && self.interner.dt_run.is_none() {
+        if !merged
+            && threads > 1
+            && axioms.len() >= PARALLEL_AXIOMS
+            && self.interner.dt_run.is_none()
+        {
             let gauge = Gauge {
                 limits,
                 numeric: self.interner.ranges.budget.clone(),
@@ -8797,6 +9166,8 @@ impl Saturation {
                     r => r.clone()?,
                 }
             }
+            #[cfg(test)]
+            retained_norm::CHUNKS.with(|c| c.set(parts.len()));
             if !gauge.over.load(Ordering::Relaxed)
                 && !parts.iter().any(|(_, it, _)| it.chunk_has_data())
             {
@@ -9339,12 +9710,37 @@ impl Saturation {
                 debug_assert!(!checker(r), "a lattice data range over a checker property");
             }
         }
+        let dt_free = self.interner.dt_run.is_none();
         let mut ix =
             Index::build(&ax, &mut self.interner, limits.max_memory, &stop).map_err(halt)?;
         if let Some(n) = self.dl_data_atoms.take()
             && self.interner.dt.atoms.len() != n
         {
             self.decline_data("the index made checker atoms after the clauses".to_string());
+        }
+        // the normalized axioms that the next kept run patches (roadmap item 1254)
+        // the growth of a patched state stays reserved on the build's budget to the end
+        // of the build, after which the run counts the state where it is kept
+        let mut _grown = None;
+        if let Some((r, _, grown)) = patched {
+            self.retained_norm = Some(r);
+            _grown = grown;
+        } else {
+            // only a kept run keeps the state, since a kept run that the state's bytes
+            // push past its memory budget starts again as a fresh run, which keeps none
+            self.norm_retainable = delta.is_some_and(|d| {
+                d.patch && (!d.changes.added.is_empty() || !d.changes.removed.is_empty())
+            }) && dt_free
+                && !superseded
+                && partial.is_empty()
+                && candidates.is_empty()
+                && chain_ranges.is_empty()
+                && ax.horn.is_none()
+                && ax.dl.is_none()
+                && outside.is_empty()
+                && reduction.is_none()
+                && !self.hide_internal
+                && self.source_len.is_none();
         }
         if plan_named_domains && ax.horn.is_none() && ax.dl.is_none() {
             let budget = self.interner.ranges.budget.as_ref().expect("build budget");
@@ -10132,6 +10528,7 @@ impl Saturation {
             self.dl_run = None;
             self.last_roots = Vec::new();
             self.el_deps.clear();
+            self.retained_norm = None;
         }
         // a run that keeps the contexts of a run with the Horn rules, Tier D, datatype
         // checker components, or data/individual/key/universal EL edits compares the two
@@ -10167,28 +10564,22 @@ impl Saturation {
                 self.worlds_bytes().saturating_add(self.el_deps.bytes())
             } else {
                 0
-            };
+            }
+            + self.retained_norm.as_ref().map_or(0, |r| r.bytes());
         // from here on a stop on the memory budget may be the kept state's, which a run
         // that starts again does not hold, whatever the tier of the kept contexts
         self.reused = kept.is_some();
-        // the premises of the changed axioms, read from the interner before the index of
-        // the new axioms is built
-        let premises = match changes {
-            Some(c) if !full && old_ix.is_none() => {
-                debug_assert!(
-                    !c.added.iter().chain(c.removed).any(|k| {
-                        dtcheck::comp::Comps::may_trigger(&[*k], &|| false).unwrap_or(false)
-                    }),
-                    "el_index_diff routes data-bearing EL edits through index comparison rather than the premise fast path"
-                );
-                let mut scratch = Axioms::default();
-                for &k in c.added.iter().chain(c.removed) {
-                    index::normalize(k, &mut self.interner, &mut scratch);
-                }
-                Some(scratch)
-            }
-            _ => None,
-        };
+        // the premises of the changed axioms, which the build reads from the interner
+        // before the index of the new axioms is built, under its budget
+        let want_premises = changes.is_some() && !full && old_ix.is_none();
+        if let Some(c) = changes.filter(|_| want_premises) {
+            debug_assert!(
+                !c.added.iter().chain(c.removed).any(|k| {
+                    dtcheck::comp::Comps::may_trigger(&[*k], &|| false).unwrap_or(false)
+                }),
+                "el_index_diff routes data-bearing EL edits through index comparison rather than the premise fast path"
+            );
+        }
         // The old index is no longer read. Drop its handles before constructing the
         // replacement, while cached contexts retain their shared numeric ledger.
         self.index = None;
@@ -10202,12 +10593,17 @@ impl Saturation {
                 .iter()
                 .map(|d| d.capacity() * 4)
                 .sum::<usize>();
-        // the normalized premises of the changed axioms, which stay until the
-        // invalidation
-        let premises_bytes = premises.as_ref().map_or(0, |p| p.bytes());
         let partial = limits.partial && with_taxonomy;
-        let (mut ax, mut ix, mut normalized_peak, outside_el, visible_named_classes) = self
-            .build(
+        // A kept EL run patches the normalized axioms of the last run with those of its
+        // edit, and a kept EL run with an edit that normalizes every axiom keeps them for
+        // the next one (roadmap item 1254).
+        let delta = changes.map(|c| Delta {
+            changes: c,
+            patch: kept.as_ref().is_some_and(|k| k.tier == KeptTier::El),
+            premises: want_premises,
+        });
+        let (mut ax, mut ix, mut normalized_peak, outside_el, visible_named_classes, premises) =
+            self.build_with(
                 axioms,
                 &outside,
                 reduction,
@@ -10215,11 +10611,11 @@ impl Saturation {
                 held_bytes
                     .saturating_add(old_bytes)
                     .saturating_add(sets_bytes)
-                    .saturating_add(premises_bytes)
                     .saturating_add(excluded_copy_bytes(&self.excluded)),
                 kept_bytes,
                 limits,
                 attempt,
+                delta,
             )
             .inspect_err(|e| {
                 // Preserve the active tier on pre-saturation memory refusals when a partial
@@ -10234,6 +10630,9 @@ impl Saturation {
         if self.dl_data_next.is_some() {
             return Ok(ControlFlow::Break(LateRestart::Data { normalized_peak }));
         }
+        // the normalized premises of the changed axioms, which stay until the
+        // invalidation
+        let premises_bytes = premises.as_ref().map_or(0, |p| p.bytes());
         if kept.is_some() && ix.top_chain.is_some() {
             #[cfg(test)]
             admission_test::hit(admission_test::Point::TopChainKeptPlan);
@@ -14340,6 +14739,14 @@ impl Saturation {
             reseed_real = Vec::new();
             totals.memory = totals.memory.saturating_sub(reseed_real_bytes);
         }
+        // A patched run holds the normalized axioms it keeps, which a run that starts
+        // again does not, so its memory stop goes back as the error that the kept run's
+        // fresh retry takes instead of a partial answer (roadmap item 1254).
+        if self.retained_norm.is_some() && matches!(halted, Some(Error::Memory { .. })) {
+            #[cfg(test)]
+            retained_norm::PARTIAL_RETRIES.with(|c| c.set(c.get() + 1));
+            return Err(halted.take().expect("a memory stop"));
+        }
         if !disj && halted.is_some() {
             // Release transient EL tracking and diff scratch before `live_record_bytes`
             // admits `partial::record` scratch, and drop any unvalidated stale worlds when
@@ -14909,6 +15316,14 @@ impl Saturation {
         if self.split_cfg.is_some() && !with_taxonomy {
             self.leaf_individuals = std::mem::take(&mut ax.individuals);
         }
+        // the normalized axioms that the run keeps at its end, if they fit (item 1254)
+        let mut norm_src = (std::mem::take(&mut self.norm_retainable)
+            && self.split_cfg.is_none()
+            && open.is_none())
+        .then(|| (std::mem::take(&mut ax), visible_named_classes));
+        // it stays live through the assembly of the tracked EL dependencies, which counts
+        // it and sheds it before the dependencies
+        let mut src_bytes = norm_src.as_ref().map_or(0, |(a, _)| a.bytes());
         drop(ax);
         // The saturation charges fixed allowances for new contexts/conclusions;
         // reuse counts their retained tables instead. Reconcile once the workers
@@ -15057,6 +15472,20 @@ impl Saturation {
                 .saturating_add(new_world_dep_staging)
                 .saturating_add(new_world_dep_payload)
                 .saturating_add(world_map_grow);
+            #[cfg(test)]
+            retained_norm::ASSEMBLY.with(|c| c.set((assemble_peak, src_bytes)));
+            // the kept normalized axioms are optional too, and go first (item 1254)
+            if src_bytes > 0 {
+                let with_src = assemble_peak.saturating_add(src_bytes);
+                if limits.max_memory.is_some_and(|m| with_src > m)
+                    || (charge_fn.is_some()
+                        && !cover_memory(with_src, limits.max_memory, charge_fn, &mut totals.paid))
+                {
+                    norm_src = None;
+                    src_bytes = 0;
+                }
+            }
+            let assemble_peak = assemble_peak.saturating_add(src_bytes);
             if limits.max_memory.is_some_and(|m| assemble_peak > m)
                 || (charge_fn.is_some()
                     && !cover_memory(
@@ -15116,7 +15545,9 @@ impl Saturation {
                     if candidate.world_deps.is_empty() {
                         candidate.world_deps = PhysHashMap::default();
                     }
-                    let with_deps = base_without_deps.saturating_add(candidate.bytes());
+                    let with_deps = base_without_deps
+                        .saturating_add(candidate.bytes())
+                        .saturating_add(src_bytes);
                     if limits.max_memory.is_some_and(|m| with_deps > m)
                         || (charge_fn.is_some()
                             && !cover_memory(
@@ -15142,6 +15573,18 @@ impl Saturation {
                 }
             }
         }
+        // A run that answers in part, or whose tracked EL dependencies were dropped,
+        // starts again next time, so it keeps no normalized axioms (roadmap item 1254).
+        if open.is_some() || self.entangled {
+            norm_src = None;
+            self.retained_norm = None;
+        }
+        let norm_base = self
+            .retained_bytes(held_bytes, 0, retained_world_bytes)
+            .saturating_add(incomplete_bytes)
+            .saturating_add(root_bytes)
+            .saturating_add(pending.saturating_mul(std::mem::size_of::<saturate::Concl>()));
+        self.keep_norm(norm_src, axioms, norm_base, &mut totals, limits)?;
         let retained_without_roots = self
             .retained_bytes(held_bytes, 0, retained_world_bytes)
             .saturating_add(incomplete_bytes);
@@ -15240,6 +15683,10 @@ impl Saturation {
             charge_fn,
         );
         let mut built = taxonomy::build(self, consistent, threads, is_partial, &stop, &budget);
+        #[cfg(test)]
+        if built.is_ok() && retained_norm::TAXONOMY_HALT.with(|c| c.replace(false)) {
+            built = Err(taxonomy::Halt::Memory(0));
+        }
         if matches!(built, Err(taxonomy::Halt::Memory(_)))
             && !is_partial
             && !self.el_deps.is_empty()
@@ -15251,7 +15698,16 @@ impl Saturation {
             let freed_deps = self.el_deps.bytes();
             self.el_deps.clear();
             self.entangled = true;
-            post_drop_held = post_drop_held.saturating_sub(freed_deps);
+            // a run without its tracked EL dependencies starts again next time, so the
+            // normalized axioms it kept go too (roadmap item 1254), whose bytes the
+            // retained size counts with the index
+            let kept = self.retained_norm.take();
+            let freed_norm = kept
+                .filter(|_| self.split_answer.is_none())
+                .map_or(0, |r| r.bytes());
+            post_drop_held = post_drop_held
+                .saturating_sub(freed_deps)
+                .saturating_sub(freed_norm);
             let retry_budget = Self::taxonomy_budget(
                 post_drop_held,
                 &paid,
@@ -15425,7 +15881,8 @@ impl Saturation {
             + self.canon_live_bytes()
             + self.merge.uf_bytes()
             + self.active_hub.as_ref().map_or(0, |h| h.as_str().len())
-            + self.disjoint.capacity() * 24;
+            + self.disjoint.capacity() * 24
+            + self.retained_norm.as_ref().map_or(0, |r| r.bytes());
         for d in &self.disjoint {
             tick(1)?;
             total += d.capacity() * 4;
@@ -17279,6 +17736,76 @@ fn normalize_axioms<'k>(
         it.check_dt_stop(limits)?;
     }
     tell(it, out)
+}
+
+/// Normalizes the axioms of an edit that a kept OWL 2 EL run patches (roadmap item
+/// 1254), as [`normalize_axioms`] does on one thread for axioms inside OWL 2 EL, with
+/// each axiom admitted before it normalizes ([`normalize_admitted`]).
+fn normalize_delta<'k>(
+    axioms: &[&'k AxiomKind],
+    it: &mut Interner,
+    out: &mut Normalized<'k>,
+    limits: &Limits,
+) -> Result<(), Error> {
+    // the bytes of the classes of the disjointness sets in `out`
+    let mut sets = 0usize;
+    for &k in axioms {
+        poll(limits)?;
+        if !logical(k) {
+            continue;
+        }
+        if matches!(
+            k,
+            AxiomKind::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(_), _)
+        ) && !index::top_inclusion(k)
+        {
+            out.chains.push(k);
+            continue;
+        }
+        if let Some(why) = normalize_admitted(k, it, &mut out.ax, &mut sets, limits)? {
+            out.partial.insert(k, why);
+        }
+        it.check_dt_stop(limits)?;
+    }
+    Ok(())
+}
+
+/// [`index::normalize`] of `k` into `out`, after it admits on the interner's budget an
+/// upper bound of what the normalization allocates beside the interner
+/// ([`retained_norm::normalize_bound`]) over a base refreshed to the interner, `out` and
+/// `sets`, the bytes of the classes of the disjointness sets in `out`, which
+/// [`Axioms::rough_bytes`] leaves out and which this adds to. The interner's own growth
+/// for new names and expressions is counted after the axiom, as in a normalization of
+/// every axiom (roadmap item 1365).
+fn normalize_admitted(
+    k: &AxiomKind,
+    it: &mut Interner,
+    out: &mut Axioms,
+    sets: &mut usize,
+    limits: &Limits,
+) -> Result<Option<&'static str>, Error> {
+    let budget = it.ranges.budget.clone();
+    let _admitted = match &budget {
+        Some(b) => {
+            b.refresh_base(
+                it.bytes()
+                    .saturating_add(out.rough_bytes())
+                    .saturating_add(*sets),
+            )?;
+            let bound = retained_norm::normalize_bound(k, out, limits)?;
+            #[cfg(test)]
+            retained_norm::DELTA_BOUND.with(|c| c.set(c.get().max(bound)));
+            Some(b.reserve(bound)?)
+        }
+        None => None,
+    };
+    let had = out.disjoint.len();
+    let why = index::normalize(k, it, out);
+    for d in &out.disjoint[had..] {
+        *sets = sets.saturating_add(d.capacity().saturating_mul(std::mem::size_of::<Ex>()));
+    }
+    it.ranges.check()?;
+    Ok(why)
 }
 
 /// Runs the datatype component pre-pass under `budget`, pre-admitting non-reserved
@@ -31421,6 +31948,10 @@ mod tests {
         const FRONTIER: usize = 400;
         const PHASE1_CHAIN: usize = 260;
         const SHED_KEY_CLIQUE: usize = 28;
+        // The kept normalized axioms of roadmap item 1254 count in the memory that the
+        // later stages hold beside their own, and would move the peaks that this test
+        // calibrates on, so the runs here keep none.
+        let _off = retained_norm::Scoped::set(&retained_norm::OFF, true);
         let unrestricted = Limits {
             threads: 1,
             ..Limits::default()
@@ -31943,6 +32474,9 @@ mod tests {
         const KEPT: usize = 360;
         const FACTS: usize = 6;
         const PHASE1_CHAIN: usize = 240;
+        // The kept normalized axioms of roadmap item 1254 would move the peaks that this
+        // test calibrates on, as in `el_phase2_reseed_transfer_preadmits_cap_and_pool`.
+        let _off = retained_norm::Scoped::set(&retained_norm::OFF, true);
         const SHED_WORLDS: usize = 360;
         const WORLD_CHAIN: usize = 150;
         let unrestricted = Limits {
@@ -33174,6 +33708,10 @@ mod tests {
         // retained `self.worlds` map under both a tight `max_memory` cap and a refusing
         // `charge` pool. Verify the join refuses BEFORE reserving when old+new exceeds the
         // budget, and admits the full old-plus-new allocation when it fits.
+        // The calibration run without EL tracking drops its tracked dependencies and so
+        // keeps no normalized axioms (roadmap item 1254), while the tracked runs it
+        // calibrates would keep them, so the runs here keep none.
+        let _off = retained_norm::Scoped::set(&retained_norm::OFF, true);
         let mut base_ofn = String::from(
             "Prefix(:=<http://ex.org/wtomb#>) Ontology(\n\
              SubClassOf(:W ObjectOneOf(:w))\n\

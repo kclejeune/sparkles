@@ -251,9 +251,144 @@ before any context changes, and an unsatisfiable context keeps no map. On `wally
 threads, in alternating runs of 7885a660 against 3afa8c52 that each passed the check against
 a fresh run, the kept index stage of `ore_ont_13482` fell from 423.5 to 347.6 ms and its edit
 from 485.9 to 408.1 ms, 0.68 of a run that starts again, and the edit of `ore_ont_9499` fell
-from 146.6 to 138.6 ms. Item 590 still waits for item 1254, since on `ore_ont_13482`
-the index build and the checks before it are 0.47 of a run
+from 146.6 to 138.6 ms. Item 590 then waited for item 1254, since on `ore_ont_13482`
+the index build and the checks before it were 0.47 of a run
 that starts again, while item 664 shipped ahead of item 1254 over the index-comparison path.
+
+Item 1254 normalizes only the edit in a run kept by the EL rules. Such a run normalized
+every axiom after each edit, which on the 52,668 axioms of a synthetic EL ontology with
+20,000 classes was most of a 15.6 ms index stage on a Boat worker with one thread. The
+classifier now keeps the normalized axioms of the last run. It counts the axioms that give
+each inclusion, holds the disjointness sets and declared classes in the order the runs gave
+them, and keeps the role, data, key and individual parts as the last normalization gave
+them, since an edit of class axioms does not change them. For each class it also counts the
+held axioms that name the class, since a class is in the signature when some axiom names it,
+even an axiom that normalizes to nothing such as `EquivalentClasses(:A :A)`. A kept run
+whose edit holds only class axioms and declarations inside OWL 2 EL, with no individual, key,
+data property, datatype or role change, normalizes the edit, takes the removed axioms'
+normalization out of the counts, adds the added axioms', and gives the index build the
+normalized axioms and the met classes and individuals that a normalization of every axiom
+gives, with the inclusions in another order. The index comparison of item 664 and the
+saturation read the inclusions as sets, and the disjointness sets keep their order, so the
+kept contexts number them as before. Any other edit, a run with a datatype checker component,
+a reduction or a list shortened by interchangeable class assertions normalizes every axiom
+as before, as does a patch that finds the kept state without an axiom that the edit removes.
+An edit that adds and removes more than an eighth of the run's axioms, and more than 64,
+also normalizes every axiom, since the patch normalizes the edit on one thread while a run
+over every axiom uses the run's threads. The patch takes the removed disjointness sets and
+declared classes out of the kept lists in one pass over each list.
+
+A kept EL run with an edit that normalizes every axiom of a pure OWL 2 EL ontology keeps
+its normalized axioms at its end, after the tracked EL dependencies, when the memory budget and
+the pool's grant cover the state and the scratch that builds it. The scratch is admitted
+before it is allocated, and a run that they do not cover keeps none and answers as before.
+The state counts in `Stats::memory` and in the floor of the next run's build. A patched
+state that the end of a run cannot cover is dropped. Before it keeps the state, the run
+checks that the classes the counts name are exactly those its normalization met, and keeps
+none when they differ. It also keeps none over a list that holds an axiom twice, since an
+edit removes such an axiom once and the counts would hold it twice. A `Classifier` holds
+each axiom once and skips that check. A run without an edit keeps nothing, so a
+classification that is never edited holds no extra state and reports the same memory as a
+fresh one. Once an edit has kept the state, later runs hold it beside the kept contexts. A
+kept run whose memory cap or pool grant covers the run without the state but not with it
+starts again as a fresh run, as a kept run does when its contexts do not fit, and answers
+as that fresh run does. Item 1365 sheds the state in that case instead. With partial
+answers allowed, a memory stop of a patched run also starts again as a fresh run rather
+than answering in part, and a run that answers in part or drops its tracked EL dependencies
+keeps no state, since the next run starts again. Only kept runs keep the state, so every
+run that holds it has that fresh run to fall back to. A patched run also leaves out the
+scratch of a normalization of every axiom. On the `integer-decimal` precision fixture that
+scratch is most of the 4.59 MB peak of a run over every axiom, and a patched edit of the
+first version of the patch peaked at 8,465 bytes with the pool granting what it reported, so a pool that refuses a fresh run can
+admit a patched edit.
+
+The patch admits the normalization of the edit, a bound of what it allocates and the
+growth of the kept state on the build's budget before it allocates them. Before each axiom
+of the edit it also admits a bound of what that axiom adds to the edit's normalization and
+of the operand vectors it collects on the way, so that one wide axiom is refused before it
+allocates. The members of a list normalize one after another, so the bound counts the
+operand vectors along one path into the axiom's expressions, and the inclusions it adds come
+from the axiom's kind and the length of its top-level list. An axiom that may fail its
+normalization, such as one nested past the depth limit, then interns its signature, and its
+bound also counts the classes of that signature, which it borrows without copying their
+IRIs. The collection compacts itself as it fills, so it keeps about one reference for each
+distinct class, and the bound counts one for each time the axiom names a class. A kept run also normalizes the premises of its changed axioms with logical content,
+which its invalidation reads, before it builds the index, and an annotation reserves nothing.
+They normalize under the build's budget with the same bound before each axiom, stay
+reserved on it through the build, and count in the invalidation's own scratch after it. The interner's growth for the edit's new names and
+expressions is counted after each axiom, as in a normalization of every axiom, and item 1365
+bounds it first. The checks that decide whether a run keeps its contexts and whether an edit
+patches build a temporary signature of each changed axiom before the budget is installed,
+which item 1365 also bounds. A kept run that its budget refuses starts again as a fresh run, whose
+normalization of every axiom counts each axiom's operand vectors only after it collects
+them, and item 1365 admits them first. The growth stays
+counted until the run stores the state, since the build's floor counts the state at its
+size before the edit. Retention and the patch count the classes that each axiom names with
+one stamp per class, whose size the estimate and the patch's bound hold before the walk
+starts. The normalized axioms that a
+run keeps count in the assembly of the tracked EL dependencies, which sheds them before the
+dependencies. The table of inclusion counts tracks the size of its live table, so removals
+that leave tombstones do not lower its bytes. A caller other than a `Classifier`, whose list
+may repeat an axiom, has its list checked for a repeat before every patch, admitted as
+scratch, and a list with a repeat normalizes every axiom and keeps nothing. The server's
+ontology handle is such a caller. A list that defines one datatype twice with different
+ranges neither patches nor keeps the state, since the later definition wins and a list that
+swaps the two changes what the data restrictions stand for without an edit that names a
+datatype. The loops over the state and over a wide axiom's classes poll for cancellation
+and the deadline every 4,096 entries, and the walk over an axiom's classes returns at the
+poll that stops it. The copies of disjointness sets copy each set 4,096 classes at a time
+with a poll before each step. The check for repeats hashes and compares one axiom between
+two polls, as a normalization normalizes one axiom between two polls.
+
+A structural oracle in the unit tests compares the patched state after every edit with a
+normalization of every held axiom over the same interner. The two give the same multisets of
+inclusions, disjointness sets, classes and role parts, the same met classes and
+individuals, and indexes whose tables agree and whose `Index::changed` reports no expression
+in either direction. The sequences cover additions, removals and returns, an inclusion that
+two axioms give, a class whose only axiom normalizes to nothing or to an inclusion in
+`owl:Thing`, disjointness and declaration edits, and a parallel normalization on two
+threads, and class edits beside nominals, keys on object and data properties, equal and
+different individuals, and data assertions. Other tests check
+that edits the patch does not cover normalize every axiom, that an edit at the size bound
+patches and one axiom more does not, that a list with a repeated axiom keeps nothing, that a
+budget that refuses the state leaves the run as it was, that a cap at the peak of a run
+without the state gives the fresh run's answer with and without partial answers, and that
+`Stats::memory` counts the state. Further tests cover a repeat that appears after the state
+is kept, swapped datatype definitions under `el_only`, removals that leave tombstones, the
+admitted bound of a wide edit, a poll inside a wide axiom, and a parallel normalization
+whose kept state comes from more than one chunk. A counting allocator checks that one wide
+axiom is refused by a cap and by a refusing pool before its normalization allocates, that
+the bound of each axiom covers its normalization, and that the patch's bound covers the
+minimum capacity of a list that grows from empty or from one entry. A taxonomy that is
+refused once sheds the kept state with the tracked EL dependencies. A counting allocator checks that the
+budget's peak covers the heap a patch allocates on top of the state and the interner it
+starts from, while a table of inclusions grows. Sweeps of memory caps and of
+cancellations with partial answers allowed check that a patched run's memory stop inside
+its saturation starts again as a fresh run and that a partial answer keeps no state, and
+another test checks that a run that drops its tracked EL dependencies keeps none. Two tests that calibrate memory caps
+on the peaks of EL Phase 2 run with the state turned off, since its bytes raise the later
+stages' peaks. So does the test of the Phase 3 join over a worlds table with tombstones,
+whose calibration run drops its tracked EL dependencies and so keeps no state.
+
+On that ontology on a Boat worker, in three rounds of alternating runs of the base and the
+change that each passed the check against a fresh classifier, a kept edit fell from 25.4 to
+17.5 ms with one thread and from 18.6 to 12.4 ms with four, 0.63 to 0.70 of the earlier time
+in every round. The kept index stage fell from 15.6 to 6.4 ms with one thread and from 12.2
+to 5.5 ms with four. The state adds 1,075,489 bytes to the kept memory, 2.6% with one thread
+and 2.4% with four, and with four threads the kept peak fell from 71.8 to 69.7 MB, since the
+patch makes no parallel normalization's chunks. Holding more memory for a faster edit is the
+tradeoff this item takes. The first edit after a run without kept axioms counts the classes of
+every axiom, which took it from 33.1 to 42.6 ms over 24 runs, and the second edit, at 20.6
+against 31.8 ms, recovers that cost. A fresh classifier run beside the kept one measured 1.05
+to 1.06 of the earlier time with one thread and between 0.92 and 1.04 with four. Boat
+timings are approximate, and item 1365 checks that effect on `atlas`. The [benchmark report](../../benchmarks/el-classification/RESULTS.md#incremental-el-normalization-item-1254)
+records that run, whose tip binary came from a working state before the item's first
+commit. A second run on the same worker at commit `f6afc3bb`, which holds the later fixes,
+measured the kept edit at 0.60 to 0.82 of the base's time with one thread and 0.65 to
+0.71 with four, and a state of 1,075,505 bytes, while the worker ran slower overall. In that
+run a fresh classifier run took 0.97 to 1.23 of the base's time with one thread and more
+than the base's time in every round with four, from 1.004 to 1.29. Item 1365 also patches
+the index and takes edits of assertions, which item 590 now waits for.
 
 Item 1277 charges the modules' pass of [completeness for the whole
 ontology](#completeness-for-the-whole-ontology) to the classifier's memory budget and the

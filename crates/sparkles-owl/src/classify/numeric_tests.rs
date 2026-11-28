@@ -232,6 +232,16 @@ unsafe impl GlobalAlloc for Counting {
 pub(in crate::classify) fn sample() -> Sample {
     SAMPLE.with(Cell::get)
 }
+/// Lowers the peak of the sample to what is live now and answers that, so that a test
+/// reads the peak of a stage that starts here.
+pub(in crate::classify) fn restart_peak() -> usize {
+    SAMPLE.with(|s| {
+        let mut v = s.get();
+        v.peak = v.live;
+        s.set(v);
+        v.live
+    })
+}
 pub(in crate::classify) fn measure<T>(f: impl FnOnce() -> T) -> (T, Sample) {
     struct Reset;
     impl Drop for Reset {

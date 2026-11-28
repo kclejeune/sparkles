@@ -2466,7 +2466,48 @@ files in `fz` and `gen` in both configurations across every arm (1,380 rows), le
   shared side-table mutex on four concurrent workers remains open for `atlas` alongside the
   unified rooted-DL benchmark sweep of item 823.
 
+### Incremental EL normalization (item 1254)
+
+Manual report from two A/Bs on Boat worker `bx_4xarzecx`, cataloged in the
+[incremental normalization record](runs/2026-11-28-el-incr-norm-boat/record.json). In the
+first run the base binary was built from commit `9621fb27`, and the tip binary from a
+working state of the item's branch before its first commit `0a173fef`, which the record
+identifies only by its digest. The second run built `9621fb27` and commit `f6afc3bb`, which
+holds the item's later fixes, from clean checkouts. Boat timings are approximate, and an `atlas` A/B is open
+under roadmap item 1365.
+
+The input is a synthetic EL ontology of 52,668 axioms and 20,000 classes. Each process made
+10 edits with seed 7 and checked every kept run against a fresh classifier, and all 24
+processes passed that check. Three rounds ran the arms in the order base, tip, tip, base
+with one and four threads.
+
+| Threads | Kept edit, base | Kept edit, tip | Kept index stage, base | Kept index stage, tip |
+|---:|---:|---:|---:|---:|
+| 1 | 25.4 ms | 17.5 ms | 15.6 ms | 6.4 ms |
+| 4 | 18.6 ms | 12.4 ms | 12.2 ms | 5.5 ms |
+
+The table holds the first run. Its kept edit took 0.63 to 0.70 of the base's time in
+every round. The kept state added 1,075,489 bytes to the kept memory, 2.6% with one thread
+and 2.4% with four, and with four threads the kept peak fell from 71.8 to 69.7 MB. In 24
+further runs of each arm, the first edit after a run without kept axioms rose from 33.1 to
+42.6 ms, and the second edit fell from 31.8 to 20.6 ms. A fresh classifier run beside the
+kept one took 1.05 to 1.06 of the base's time with one thread and between 0.92 and 1.04 with
+four.
+
+The worker ran slower during the second run, whose base took 37.9 ms for a kept edit with
+one thread against 25.4 ms in the first. At `f6afc3bb` the kept edit took 0.60 to 0.82 of
+the base's time with one thread and 0.65 to 0.71 with four, and the kept index stage fell
+from 22.4 to 8.9 ms with one thread and from 18.3 to 8.5 ms with four. The kept state added
+1,075,505 bytes. A fresh classifier run took between 0.97 and 1.23 of the base's time with
+one thread, and with four it took more than the base's time in every round, from 1.004 to
+1.29. Both runs leave the `atlas` check of item 1365 open.
+
 ## Records
+
+The [incremental normalization record](runs/2026-11-28-el-incr-norm-boat/record.json)
+holds the raw logs of both runs of three A/B rounds and of the first-edit runs, the scripts
+that ran the rounds and summarized them, the digests of the binaries and of the input, and
+the relation of each tip binary to the item's commits.
 
 The [marker-default and side-table record](runs/2026-11-28-dl-marker-default-boat-4d50167b/record.json)
 catalogs the six generated-corpus arms on `boat:bx_azx7qhs7`, the relationship between the

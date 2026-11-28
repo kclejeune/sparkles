@@ -1,0 +1,39 @@
+{
+ "suite": "el-classification",
+ "kind": "kept-edit-ab",
+ "scale": "one 52,668-axiom synthetic OWL 2 EL ontology with 20,000 classes (bench_el.ofn), 10 edits per process, threads 1 and 4, two A/B runs",
+ "host": {
+  "name": "boat:bx_4xarzecx",
+  "note": "Boat worker; timings are approximate and decide nothing (an Intel A/B on atlas is open under roadmap item 1365)"
+ },
+ "provenance": "Manual record of the item 1254 A/Bs. Run 1 (bench4.log.txt, first-edit.txt): base built from 9621fb27, tip built from an uncommitted working state of the item's branch at 15:47Z, before the branch's first commit 0a173fef, identified by its digest only. Run 2 (bench-f6afc3bb.log.txt): fresh builds of 9621fb27 and of commit f6afc3bb, which holds the item's later fixes, from clean checkouts, at 18:33Z on the same worker, which ran slower overall than during run 1.",
+ "base_commit": "9621fb27ac7cd7c0bdb87468f115f2e88ead2ce8",
+ "candidate_commit": {
+  "run1": "uncommitted state of the item's branch before 0a173fef (binary identified by its digest only)",
+  "run2": "f6afc3bb2e137734f2106d0b57c3fc67b115270b"
+ },
+ "native_sha256": {
+  "run1": {
+   "base": "9db49af6ea01b3adc98e262358dfb1dcb32b0c6662831e91a710548429725769",
+   "tip": "14dd588c0e833d25393a0e6b080a263568b3250eac8237c6a61357717dce9c83"
+  },
+  "run2": {
+   "base": "c5e0db85c3675d9ee3ba7da75082fa27cb53ca1a494afcb43f77a5cb3f7c7413",
+   "tip": "7f5e0e4125b6a744ccd916eb9d4d0c6af20fe5f68fe25e68ef1f046ec76e904a"
+  }
+ },
+ "native_compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13), mbx 1.29.1, release profile, example incremental_classify of sparkles-owl",
+ "method": "bench4.sh.txt and bench-f6afc3bb.sh.txt: three rounds; for threads 1 and 4 the arms run base, tip, tip, base, each `incremental_classify --threads T --edits 10 --seed 7 --check bench_el.ofn`. analyze.py.txt gives the reported figures: kept edit is the median of removal_ms[0] over an arm's six processes, the kept index stage the median of kept_steps_ms[0], and per-round ratios use the mean of the round's two processes of each arm. first-edit.txt holds 24 runs of each arm of run 1 in ABBA order with the first and second edit times in ms.",
+ "measurement": {
+  "input_sha256": "06e381c34e02f4b1de9fdce74c14b6a328016606f9d2b755a4bab31a9561ec42",
+  "correctness": "every process of both runs exited 0 with \"checked\":true, which compares each kept run with a fresh classifier (24 of 24 in each run)",
+  "raw": {
+   "bench4.log.txt": "f1dbcf2cbb093ae5732888029ca86ffcb84d40ba57b1e013f55e417cadbc3614",
+   "first-edit.txt": "1a3e2bc10d9f5a430a94f1674034cc5c61ca428bc308a132120da21cb5e7279a",
+   "bench4.sh.txt": "e028d919c1ce05fef463264eed9bff9052b931c00a5475230b2a7f9a0f166bf7",
+   "bench-f6afc3bb.log.txt": "d825946406cfc989c68f7c8fb0f9719a9526d97ec23f3c3a93845fe2fe41ef40",
+   "bench-f6afc3bb.sh.txt": "4b057c2ee212e531f19d484854416d829e6bb524419794eec0d66a38d04ba2ea",
+   "analyze.py.txt": "500bbeb6d38a1ece9ccdfe5421575f8302eb9eaea4250242d16426edbbdfb2b2"
+  }
+ }
+}

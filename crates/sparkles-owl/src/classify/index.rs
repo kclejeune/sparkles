@@ -761,7 +761,7 @@ impl Interner {
     }
 
     #[inline]
-    fn mark_met(&mut self, id: u32) {
+    pub(super) fn mark_met(&mut self, id: u32) {
         if self.met.len() <= id as usize {
             self.met.resize(id as usize + 1, false);
         }
@@ -1946,14 +1946,34 @@ pub fn holds_individual(ax: &AxiomKind) -> bool {
             .any(|i| matches!(i, Individual::Anonymous(_)))
 }
 
-/// Interns the classes of an axiom's signature.
+/// Interns the classes of an axiom's signature, in the order of the classes and once
+/// each. The classes are collected as borrowed names, so a class the axiom repeats costs
+/// no copy of its IRI. A full collection is sorted and deduplicated in place before the
+/// vector grows, and it grows only while more than half of it holds distinct classes, so
+/// the collection stays within four times the axiom's distinct classes, and never above
+/// one entry for each time the axiom names a class (roadmap item 1254).
 pub fn intern_signature(ax: &AxiomKind, it: &mut Interner) {
-    let mut sig = crate::model::Signature::default();
-    sig.axiom(ax);
-    for e in &sig.0 {
-        if let Entity::Class(c) = e {
-            it.class(c);
-        }
+    let mut classes: Vec<&Class> = Vec::new();
+    crate::model::Signature::visit_classes_and_individuals(
+        ax,
+        &mut |c| {
+            let cap = classes.capacity();
+            if classes.len() == cap && cap > 0 {
+                classes.sort_unstable();
+                classes.dedup();
+                if classes.len() > cap / 2 {
+                    // the doubling that a push into the full vector takes
+                    classes.reserve(cap + 1 - classes.len());
+                }
+            }
+            classes.push(c);
+        },
+        &mut |_| {},
+    );
+    classes.sort_unstable();
+    classes.dedup();
+    for c in classes {
+        it.class(c);
     }
 }
 
@@ -2341,7 +2361,7 @@ fn object_role(p: &ObjectPropertyExpression, it: &mut Interner) -> Option<Role> 
 
 /// The deepest nesting of class expressions that normalization follows, as the reverse
 /// mapping bounds it.
-const MAX_DEPTH: usize = 256;
+pub(super) const MAX_DEPTH: usize = 256;
 const NUMERIC_HALTED: &str = "numeric construction halted";
 /// A restriction over the top data property, or an axiom that makes a checker property
 /// universal or empty, in a run with checker components. The top data property
