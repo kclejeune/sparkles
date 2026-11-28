@@ -12650,8 +12650,9 @@ pub(super) mod tests {
     }
 
     /// Item 1521, the other premise order: the equality `P(x) → x ≈ u` is stored first and
-    /// the unit `Query(x)` or the clause `→ Query(x)` arrives later, through Eq's rewritten
-    /// side, which the lookup leaves alone. Both orders make `P(x) → Query(u)`.
+    /// the unit `Query(x)` or the clause `→ Query(x)` arrives later as the rewritten
+    /// literal. The query's own unit is the one literal over x for which `into` keeps the
+    /// scan of the stored equalities over x, and both arrivals make `P(x) → Query(u)`.
     #[test]
     fn eq_partner_lookup_keeps_the_late_unit_order() {
         use super::super::dl_eq::Eqs;
@@ -12708,6 +12709,103 @@ pub(super) mod tests {
                 [expected.clone(), expected.clone()].concat(),
                 "full {full}"
             );
+        }
+    }
+
+    /// Item 1521: the count of live clauses with a maximal `x ≈ f(u)` falls back to zero
+    /// when the last of them dies, by backward subsumption or by `kill_head`, so `into` skips
+    /// the stored equalities over x again. A second kill and a dead clause that a later
+    /// subsumption meets again leave the count alone.
+    #[test]
+    fn retiring_the_last_successor_equality_over_x_restores_the_skip() {
+        use super::super::dl_eq::Eqs;
+
+        let mut sig = Sig::new();
+        let [query, b, p, q] = ["Query", "B", "P", "Q"].map(|n| sig.class(n));
+        let nu = sig.ind("u");
+        let role = sig.role("s");
+        let e = sig.some_h(role, b);
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let mut run = DlRun::new(false, Default::default());
+        let RTerm::C(cu) = c(nu, &ix) else {
+            unreachable!()
+        };
+        let Made::Lit(x_fu) = run.lits.lit(XLit::Eq(RTerm::X, RTerm::Fc(e, cu)), inv) else {
+            panic!("x ≈ f(u) must be a literal");
+        };
+        let order = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: true,
+        };
+        let eqs = Eqs {
+            ix: &ix,
+            dx,
+            root: false,
+            query: Some(query),
+        };
+        let held = |st: &State| {
+            dl(st)
+                .and_then(|d| d.store.terms.as_deref())
+                .map_or(0, |t| t.x_succ_eqs)
+        };
+        for subsume in [true, false] {
+            let mut st = State::default();
+            let store = &mut ds(&mut st).store;
+            let mut maxima = Vec::new();
+            for body in [p, q] {
+                let wide = Clause::new(vec![Lit::x(body)], vec![Lit::x(b), x_fu]);
+                assert!(store.add(wide).is_some());
+                assert!(store.next(&ix, Some(&order), &mut maxima).is_some());
+                assert!(maxima.contains(&x_fu), "x ≈ f(u) is maximal in {maxima:?}");
+            }
+            assert_eq!(held(&st), 2, "subsume {subsume}");
+            let store = &mut ds(&mut st).store;
+            if subsume {
+                // `P(x) → B(x)` retires the first, and `Q(x) → B(x)` the second
+                assert!(
+                    store
+                        .add(Clause::new(vec![Lit::x(p)], vec![Lit::x(b)]))
+                        .is_some()
+                );
+                assert_eq!(held(&st), 1);
+                let store = &mut ds(&mut st).store;
+                assert!(
+                    store
+                        .add(Clause::new(vec![Lit::x(q)], vec![Lit::x(b)]))
+                        .is_some()
+                );
+            } else {
+                store.kill_head(x_fu);
+                store.kill_head(x_fu);
+            }
+            assert_eq!(held(&st), 0, "subsume {subsume}");
+            // with the count at zero, a new atom over x reads no stored equality, and the
+            // full scans agree that none of them rewrites it
+            let atom = Clause::new(vec![Lit::x(q)], vec![Lit::x(b)]);
+            let mut arms = Vec::new();
+            for full in [true, false] {
+                run.full_eq_scan = full;
+                let mut out = Stops::new(&run);
+                let mut found = Found::default();
+                let mut guard = Guard::new(&mut out);
+                assert!(eqs.on_max(
+                    &st,
+                    Lit::x(b),
+                    &side(&atom, Lit::x(b)),
+                    &mut found,
+                    &mut guard,
+                    false,
+                    false,
+                ));
+                drop(guard);
+                arms.push(found.one_traced());
+            }
+            assert_eq!(arms[0], arms[1]);
+            assert!(arms[0].is_empty(), "{:?}", arms[0]);
         }
     }
 

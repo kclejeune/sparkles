@@ -25,8 +25,8 @@
 //! either direction. In a query context `x ↦ u` rewrites only the core atom's unit, which is
 //! the context's subsumer or a processed unit clause of that atom. Its partners are looked
 //! up directly, and `u ↦ x` keeps the full scan. In the other premise order, a new literal
-//! over x skips the stored equalities over x when none of them is `x ≈ f(u)` and the literal
-//! is not the query's core unit. The lookups hold only while the two query forms are the
+//! over x skips the stored equalities over x when no live clause holds `x ≈ f(u)` and the
+//! literal is not the query's core unit. The lookups hold only while the two query forms are the
 //! whole test, which [`Eqs::query_forms_only`] decides.
 //!
 //! An Eq or Factor whose equality and rewritten literal hold neither `x` nor `y` is a ground
@@ -371,7 +371,7 @@ impl Eqs<'_> {
     }
 
     /// Whether no stored equality with x on one side can rewrite the literal `v` of `prem`
-    /// when none of them is `x ≈ f(u)`, the one kind [`ByTerm::x_succ_eqs`] counts. The
+    /// when no live clause holds `x ≈ f(u)`, as [`ByTerm::x_succ_eqs`] counts them. The
     /// others are `x ≈ u`, which then rewrites only the unit of a query context's core atom,
     /// and `x ≈ y` and `x ≈ f(x)`, which never rewrite x.
     ///

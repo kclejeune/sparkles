@@ -6897,9 +6897,12 @@ and the stored equalities still rewrite the new equality as a target.
 The other premise order uses the same argument. A new literal over x meets the stored
 equalities with x on one side. Under the blocking, the only one of these that can
 rewrite x in an arbitrary literal is `x ≈ f(u)` for a successor term of a constant. The
-store counts those equalities as it indexes them. While there are none, Eq skips the
-stored equalities over x unless the new literal is the unit of the query's class with an
-empty body and head.
+store counts the live processed clauses with such a maximal equality, and a clause leaves
+the count when backward subsumption or the removal of a head literal retires it. While
+the count is zero, Eq skips the stored equalities over x unless the new literal is the unit
+of the query's class with an empty body and head. The count adds 8 bytes to each store's
+term index, and the flag that marks a counted clause fits in the padding of a stored
+clause, which stays at 64 bytes.
 
 Both lookups are partial evaluations of the admission test that the scans apply. They
 make the same conclusions in the same order, and neither path read a metered scan
@@ -6915,15 +6918,18 @@ only those in negative positions.
 
 A census on a Boat worker compared `SPARKLES_ROOTED_EQ_PRESCAN=0` and `=1` in one
 release build of this change on `dcdf4726`, with partner counters added for the
-measurement. It ran rooted and counting, on one thread,
+measurement. That build kept retired clauses in the count of `x ≈ f(u)` equalities, so the
+current count skips at least as often. It ran rooted and counting, on one thread,
 over 167 inputs. These were five ORE 2015 DL development files, the `shoi`, `sroiq`,
 `horn-sroiq` and hand-written nominal fixtures of item 603, and the generated item 1061
 fixtures. Every input gave the same tier, completeness, DL work, conclusion count and
 taxonomy in both settings. The partner candidates that Eq examined for `x ≈ u` fell from
-about 1.65 million to about 181,000, and 61 inputs lost some. The partners that reached a
-rewrite were the same 655 for `x ↦ u` and 16,138 for `u ↦ x`. The remaining candidates are
-those of `u ↦ x` in query contexts, which keeps its full scan. User-space instruction
-counts of single-thread runs of the base and the change were exact across three runs.
+about 1.65 million to about 181,000, and 61 inputs lost some. The remaining candidates
+are those of `u ↦ x` in query contexts, which keeps its full scan, and 793 direct checks
+for `x ↦ u`. In the order where the equality arrives after its partner, the partners that
+reached a rewrite were the same 655 for `x ↦ u` and 16,138 for `u ↦ x`. User-space
+instruction counts of single-thread runs of the base and the change differed by at most
+0.0014% across three runs.
 They fell by 5.6% on `shoi-042`, by 3.8% on `shoi-017` and by 0.5% to 1.6% on five other
 `shoi` fixtures. On `ore_ont_5857` and `s1-g1-002-count`, which make few `x ≈ u` partners,
 they changed by less than 0.1%. Timings on the same worker showed no consistent

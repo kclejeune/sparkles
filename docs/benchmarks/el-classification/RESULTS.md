@@ -152,7 +152,10 @@ This Boat census is an approximate working measurement of item 1521. It
 is not a benchmark-host result. On worker `bx_ddthxzdc`, release builds of
 the example `el_classify` used Rust 1.99.1 and Boxington 1.29.1. The base
 arm is `dcdf4726`. The change arm is item 1521 on that commit, with the
-crates tree `0f8af1e6` before the change was rebased onto `dca00f03`. Every
+crates tree `0f8af1e6` before the change was rebased onto `dca00f03`. That
+tree counted every indexed `x ≈ f(u)` equality and kept clauses that later
+died in the count. The current count drops retired clauses, so it is never
+larger and skips the stored equalities at least as often. Every
 run used `--rooted --counting` with the default bounds. The inputs were
 five ORE 2015 DL development files, `ore_ont_5857`, `ore_ont_3250`,
 `ore_ont_10362`, `ore_ont_12698` and `ore_ont_9540`. They also included the
@@ -168,12 +171,17 @@ once with `SPARKLES_ROOTED_EQ_PRESCAN=0` and once with the lookup on.
 | Partner candidates examined for `x ≈ u` | 1,650,335 | 181,448 |
 | Partners that reached a rewrite, `x ↦ u` and `u ↦ x` | 655 and 16,138 | 655 and 16,138 |
 
-The remaining candidates belong to `u ↦ x` in query contexts, which keeps
-its scan. 61 inputs examined fewer candidates.
+With the full scans, 976,456 candidates come from the scans that run when the
+equality arrives after its partner, and 673,879 are stored clauses that `into`
+visits when the equality was stored first. With the lookup, 180,655 candidates
+come from the scan for `u ↦ x` in query contexts, which the lookup keeps, and
+793 are direct checks for `x ↦ u`. The rewrite counts are those of the order
+in which the equality arrives after its partner. 61 inputs examined fewer
+candidates.
 
 User-space instruction counts compare the base and change binaries on one
 thread with `perf stat -e instructions:u`. Each binary ran three times,
-with no variation between runs.
+and the runs of one binary differed by at most 0.0014%.
 
 | Input | Base instructions | Change | Difference |
 |---|---:|---:|---:|
@@ -192,6 +200,10 @@ Four cells whose three first-pass rounds were all slower ran again for ten
 rounds beside a second copy of the base binary. The change was slower in
 three to six of the ten rounds, and the copy in four or five. Counts do not
 size an effect on time, which needs an Intel host.
+
+The change adds one counter to the store's term index and one flag to each
+stored clause. The flag fits in existing padding, so a stored clause stays
+at 64 bytes and the term index grows by 8 bytes per store.
 
 ## Agreement
 
