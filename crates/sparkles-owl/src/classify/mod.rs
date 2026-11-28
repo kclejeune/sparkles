@@ -473,14 +473,6 @@ fn count_actual_queue_len(ctx: &Contexts, dynamic: Option<&saturate::Dynamic>) -
     total
 }
 
-/// Item 1395's experiment (`SPARKLES_DL_RETRY_STEPS=1`): the run that starts again
-/// without counting keeps the driver in steps, with the smaller of 4 million conclusions
-/// and the attempt's bound, instead of taking the attempt policy of a run without counting.
-fn retry_in_steps() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_DL_RETRY_STEPS").is_some_and(|v| v == "1"))
-}
-
 /// Whether item 1061 phase 2 rooted constant merging is enabled by default
 /// (`SPARKLES_ROOTED_MERGE=1`), off by default.
 fn rooted_merge_switch() -> bool {
@@ -10194,10 +10186,7 @@ impl Saturation {
         // which it classifies by the EL rules alone (run_with).
         self.dl_rooted = rooted.is_some();
         self.dl_counted = ax.dl.as_ref().is_some_and(|d| d.counting);
-        self.dl_attempt = dl_run.is_some()
-            && !self.dl_rooted
-            && !self.dl_counted
-            && !(self.no_counting && retry_in_steps());
+        self.dl_attempt = dl_run.is_some() && !self.dl_rooted && !self.dl_counted;
         let mut pending_adaptive: Option<(
             dl_rules::AdaptivePolicy,
             bool,
@@ -10353,22 +10342,6 @@ impl Saturation {
                         const_rank.into_boxed_slice(),
                         branch_neq.into_boxed_slice(),
                     );
-                }
-            } else if self.no_counting && retry_in_steps() {
-                // item 1395's experiment: the run after a failed counting attempt keeps the
-                // driver in steps, with the smaller of 4 million conclusions and the bound
-                // of an attempt, and on one thread the limit on the width of a product
-                let classes = roots.len();
-                let attempt = limits.dl_attempt_work.unwrap_or_else(|| {
-                    DL_ATTEMPT_FLOOR.max(DL_ATTEMPT_PER_CLASS.saturating_mul(classes))
-                });
-                d.set_work_limit(if attempt == 0 {
-                    1 << 22
-                } else {
-                    attempt.min(1 << 22)
-                });
-                if threads == 1 {
-                    d.set_width_limit(limits.dl_attempt_width.unwrap_or(DL_ATTEMPT_WIDTH));
                 }
             } else if self.dl_counted {
                 d.set_work_limit(limits.dl_work.unwrap_or(DL_WORK_BOUND).max(1));
