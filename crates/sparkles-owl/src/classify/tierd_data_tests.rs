@@ -1,0 +1,570 @@
+//! Tier D with the data restrictions of an unrooted run without counting as checker atoms
+//! (F24, "The disjunctive rules", roadmap item 768): the probe that starts a data attempt,
+//! the clauses of [`super::dl_data::wire`], and the declines, whose answers equal those of
+//! a run without the attempt.
+
+use super::*;
+use std::collections::BTreeSet;
+
+fn axioms(body: &str) -> Vec<AxiomKind> {
+    crate::ofn_read::parse(&format!(
+        "Prefix(:=<urn:dt:>)\nPrefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)\n\
+         Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\nPrefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)\nOntology(\n{body}\n)"
+    ))
+    .expect("test ontology")
+    .axioms
+    .into_iter()
+    .map(|a| a.kind)
+    .collect()
+}
+
+/// How a test run is set up.
+#[derive(Clone, Copy, Default)]
+struct Opts {
+    /// a run before data attempts
+    no_probe: bool,
+    /// every atom a body atom
+    all_body: bool,
+    cap: Option<usize>,
+    threads: usize,
+}
+
+fn fresh(o: Opts) -> Saturation {
+    let mut sat = Saturation::new();
+    sat.dl_data_no_probe = o.no_probe;
+    sat.dl_data_all_body = o.all_body;
+    sat.dl_data_cap = o.cap;
+    sat
+}
+
+fn limits(o: Opts) -> Limits {
+    Limits {
+        threads: o.threads.max(1),
+        ..Limits::default()
+    }
+}
+
+/// What a run answers: its consistency, the named classes that are unsatisfiable, the
+/// subsumptions among the named classes, and the axioms it leaves out with their gaps.
+#[derive(Debug, PartialEq, Eq)]
+struct Answer {
+    consistent: bool,
+    unsat: BTreeSet<String>,
+    subs: BTreeSet<(String, String)>,
+    excluded: BTreeSet<String>,
+}
+
+/// The named classes of a test body, those written `:Upper…`.
+fn classes(body: &str) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    let b = body.as_bytes();
+    for (i, _) in body.match_indices(':') {
+        if b.get(i + 1).is_some_and(|c| c.is_ascii_uppercase()) {
+            let end = body[i + 1..]
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .map_or(body.len(), |e| i + 1 + e);
+            out.insert(body[i + 1..end].to_string());
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn answer(sat: &Saturation, consistent: bool, names: &[String]) -> Answer {
+    let mut unsat = BTreeSet::new();
+    let mut subs = BTreeSet::new();
+    if consistent {
+        for a in names {
+            // a class that an edit removed from the signature has no description
+            let Some(d) = sat.describe(&Class::new(format!("urn:dt:{a}"))) else {
+                continue;
+            };
+            if !d.satisfiable {
+                unsat.insert(a.clone());
+                continue;
+            }
+            for b in names {
+                if a != b
+                    && d.superclasses
+                        .iter()
+                        .any(|c| c.as_str() == format!("urn:dt:{b}"))
+                {
+                    subs.insert((a.clone(), b.clone()));
+                }
+            }
+        }
+    }
+    let excluded = sat
+        .excluded()
+        .iter()
+        .map(|e| format!("{:?} {:?}", e.axiom, e.gap))
+        .collect();
+    Answer {
+        consistent,
+        unsat,
+        subs,
+        excluded,
+    }
+}
+
+/// One run of `body` from nothing.
+fn run(body: &str, o: Opts) -> (Saturation, Answer, Stats) {
+    let ax = axioms(body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let mut sat = fresh(o);
+    let out = sat.saturate(&all, None, &limits(o)).unwrap();
+    let a = answer(&sat, out.consistent, &classes(body));
+    (sat, a, out.stats)
+}
+
+/// The answer of a run before data attempts.
+fn baseline(body: &str) -> Answer {
+    run(
+        body,
+        Opts {
+            no_probe: true,
+            ..Opts::default()
+        },
+    )
+    .1
+}
+
+fn holds(a: &Answer, sub: &str, sup: &str) -> bool {
+    a.unsat.contains(sub) || a.subs.contains(&(sub.to_string(), sup.to_string()))
+}
+
+const UNION: &str = "SubClassOf(:X ObjectUnionOf(:Y :Z))";
+
+#[test]
+fn functional_data_properties_no_longer_keep_tier_d_from_object_unions() {
+    let body = "FunctionalDataProperty(:d)\n\
+         SubClassOf(:A ObjectUnionOf(:B :C))\n\
+         SubClassOf(:B :D)\n\
+         SubClassOf(:C :D)";
+    let (sat, a, stats) = run(body, Opts::default());
+    assert!(sat.dl_data_last, "the answer comes from the data attempt");
+    assert!(sat.dl_data_why.is_none());
+    assert_eq!(stats.tier, Tier::Disjunctive);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    assert!(holds(&a, "A", "D"));
+    // before data attempts the Horn rules took the run and left the union out
+    let b = baseline(body);
+    assert!(!holds(&b, "A", "D"));
+    assert!(!b.excluded.is_empty());
+}
+
+#[test]
+fn two_values_of_a_functional_property_in_disjunctions_give_the_other_disjuncts() {
+    // A ⊑ B ⊔ d=1, A ⊑ C ⊔ d=2 and d functional give A ⊑ B ⊔ C, so A ⊑ E
+    let premises = "SubClassOf(:A ObjectUnionOf(:B DataHasValue(:d \"1\"^^xsd:integer)))\n\
+         SubClassOf(:A ObjectUnionOf(:C DataHasValue(:d \"2\"^^xsd:integer)))\n\
+         SubClassOf(:B :E)\n\
+         SubClassOf(:C :E)";
+    let body = format!("FunctionalDataProperty(:d)\n{premises}");
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    assert!(holds(&a, "A", "E"));
+    // without the functionality there is a model of A with both values and neither B nor C
+    let (sat, a, _) = run(premises, Opts::default());
+    assert!(sat.dl_data_last);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    assert!(!holds(&a, "A", "E"));
+    assert!(!a.unsat.contains("A"));
+}
+
+#[test]
+fn a_universal_meets_the_value_of_a_successor() {
+    // the spec's first example: the successor of A holds d=1 and d=2 with d functional
+    let body = format!(
+        "FunctionalDataProperty(:d)\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r :B))\n\
+         SubClassOf(:A ObjectAllValuesFrom(:r DataHasValue(:d \"1\"^^xsd:integer)))\n\
+         SubClassOf(:B DataHasValue(:d \"2\"^^xsd:integer))\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    assert!(a.unsat.contains("A"));
+    assert!(!a.unsat.contains("B"));
+}
+
+#[test]
+fn a_boolean_value_is_true_or_false() {
+    let body = format!(
+        "SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n\
+         SubClassOf(DataHasValue(:d \"true\"^^xsd:boolean) :B)\n\
+         SubClassOf(DataHasValue(:d \"false\"^^xsd:boolean) :B)\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    assert!(holds(&a, "A", "B"));
+    // one value alone covers nothing
+    let body = format!(
+        "SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n\
+         SubClassOf(DataHasValue(:d \"true\"^^xsd:boolean) :B)\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last);
+    assert!(!holds(&a, "A", "B"));
+}
+
+#[test]
+fn a_cover_inside_a_negative_existential_reaches_its_filler() {
+    // the atoms occur only in the fillers of existential restrictions on the left, which
+    // the registered body atoms must reach as the run with every atom a body atom does
+    let body = format!(
+        "SubClassOf(:A ObjectSomeValuesFrom(:r DataSomeValuesFrom(:d xsd:boolean)))\n\
+         SubClassOf(ObjectSomeValuesFrom(:r DataHasValue(:d \"true\"^^xsd:boolean)) :B)\n\
+         SubClassOf(ObjectSomeValuesFrom(:r DataHasValue(:d \"false\"^^xsd:boolean)) :B)\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last);
+    assert!(holds(&a, "A", "B"));
+    let (sat, all, _) = run(
+        &body,
+        Opts {
+            all_body: true,
+            ..Opts::default()
+        },
+    );
+    assert!(sat.dl_data_last);
+    assert_eq!(a, all);
+}
+
+#[test]
+fn the_registered_body_atoms_answer_as_every_atom_does() {
+    let bodies = [
+        format!(
+            "SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n\
+             SubClassOf(DataHasValue(:d \"true\"^^xsd:boolean) :B)\n\
+             SubClassOf(DataHasValue(:d \"false\"^^xsd:boolean) :B)\n{UNION}"
+        ),
+        "FunctionalDataProperty(:d)\n\
+         SubClassOf(:A ObjectUnionOf(:B DataHasValue(:d \"1\"^^xsd:integer)))\n\
+         SubClassOf(:A ObjectUnionOf(:C DataHasValue(:d \"2\"^^xsd:integer)))\n\
+         SubClassOf(:B :E)\n\
+         SubClassOf(:C :E)"
+            .to_string(),
+        format!(
+            "DataPropertyRange(:d DatatypeRestriction(xsd:integer xsd:minInclusive \"0\"^^xsd:integer xsd:maxInclusive \"1\"^^xsd:integer))\n\
+             SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n\
+             SubClassOf(DataHasValue(:d \"0\"^^xsd:integer) :B)\n\
+             SubClassOf(DataHasValue(:d \"1\"^^xsd:integer) :C)\n\
+             SubClassOf(:B :E)\n\
+             SubClassOf(:C :E)\n{UNION}"
+        ),
+        format!(
+            "SubClassOf(:A DataAllValuesFrom(:d xsd:boolean))\n\
+             SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n\
+             SubClassOf(DataSomeValuesFrom(:d rdfs:Literal) :B)\n{UNION}"
+        ),
+    ];
+    for body in &bodies {
+        let (sat, reg, _) = run(body, Opts::default());
+        assert!(sat.dl_data_last, "{body}");
+        let (_, all, _) = run(
+            body,
+            Opts {
+                all_body: true,
+                ..Opts::default()
+            },
+        );
+        assert_eq!(reg, all, "{body}");
+        let (_, four, _) = run(
+            body,
+            Opts {
+                threads: 4,
+                ..Opts::default()
+            },
+        );
+        assert_eq!(reg, four, "{body}");
+    }
+}
+
+#[test]
+fn a_range_and_a_cover_of_its_values() {
+    let body = format!(
+        "DataPropertyRange(:d DatatypeRestriction(xsd:integer xsd:minInclusive \"0\"^^xsd:integer xsd:maxInclusive \"1\"^^xsd:integer))\n\
+         SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n\
+         SubClassOf(DataHasValue(:d \"0\"^^xsd:integer) :B)\n\
+         SubClassOf(DataHasValue(:d \"1\"^^xsd:integer) :C)\n\
+         SubClassOf(:B :E)\n\
+         SubClassOf(:C :E)\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    assert!(holds(&a, "A", "E"));
+    assert!(!holds(&a, "A", "B"));
+}
+
+#[test]
+fn a_minimum_past_the_values_of_its_range_is_empty() {
+    let body = format!(
+        "SubClassOf(:A DataMinCardinality(3 :d DatatypeRestriction(xsd:integer xsd:minInclusive \"1\"^^xsd:integer xsd:maxInclusive \"2\"^^xsd:integer)))\n\
+         SubClassOf(:B DataMinCardinality(2 :d DatatypeRestriction(xsd:integer xsd:minInclusive \"1\"^^xsd:integer xsd:maxInclusive \"2\"^^xsd:integer)))\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    assert!(a.unsat.contains("A"));
+    assert!(!a.unsat.contains("B"));
+}
+
+#[test]
+fn a_value_counts_for_the_properties_above_it() {
+    let body = format!(
+        "SubDataPropertyOf(:d :e)\n\
+         FunctionalDataProperty(:e)\n\
+         SubClassOf(:A DataHasValue(:d \"1\"^^xsd:integer))\n\
+         SubClassOf(:A DataHasValue(:e \"2\"^^xsd:integer))\n\
+         SubClassOf(:B DataHasValue(:d \"1\"^^xsd:integer))\n\
+         SubClassOf(:B DataHasValue(:e \"1\"^^xsd:integer))\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    assert!(a.unsat.contains("A"));
+    assert!(!a.unsat.contains("B"));
+}
+
+#[test]
+fn a_data_property_domain_with_a_union_is_taken() {
+    let body = "DataPropertyDomain(:d ObjectUnionOf(:B :C))\n\
+         DataPropertyRange(:d xsd:boolean)\n\
+         SubClassOf(:A DataHasValue(:d \"true\"^^xsd:boolean))\n\
+         SubClassOf(:B :E)\n\
+         SubClassOf(:C :E)";
+    let (sat, a, stats) = run(body, Opts::default());
+    assert!(sat.dl_data_last);
+    assert_eq!(stats.tier, Tier::Disjunctive);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    assert!(holds(&a, "A", "E"));
+}
+
+#[test]
+fn a_universal_on_the_left_declines_to_the_run_without_the_attempt() {
+    let body = format!(
+        "SubClassOf(DataAllValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive \"5\"^^xsd:integer)) :C)\n\
+         SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(!sat.dl_data_last);
+    assert!(sat.dl_data_why.is_some(), "the attempt ran and declined");
+    assert_eq!(a, baseline(&body));
+}
+
+#[test]
+fn an_exact_cardinality_on_the_left_keeps_the_horn_rules() {
+    let body = format!("SubClassOf(DataExactCardinality(1 :d) :C)\n{UNION}");
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(!sat.dl_data_last);
+    assert_eq!(a, baseline(&body));
+}
+
+#[test]
+fn counting_object_axioms_keep_the_horn_rules() {
+    // a functional object property, which Tier D without counting leaves out
+    let body = format!(
+        "FunctionalObjectProperty(:r)\n\
+         SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(!sat.dl_data_last);
+    assert!(sat.dl_data_why.is_none(), "the probe asks for no attempt");
+    assert_eq!(a, baseline(&body));
+    // a nested data restriction beside a maximum in a positive position: the Horn rules
+    // take the axiom, so the accepted axioms are those of the run without the attempt
+    let body = format!(
+        "SubClassOf(DataHasValue(:d \"1\"^^xsd:integer) ObjectMaxCardinality(1 :r))\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(!sat.dl_data_last);
+    assert!(sat.dl_data_why.is_none());
+    assert_eq!(a, baseline(&body));
+}
+
+/// Runs `body`, then each edit in turn on the same saturation, and compares every answer
+/// with a fresh run of the same axioms, with the attempt and without it.
+fn edits(body: &str, o: Opts, steps: &[(&[&str], &[&str])]) -> Vec<(bool, Option<String>)> {
+    let mut held = axioms(body);
+    let mut sat = fresh(o);
+    let all: Vec<&AxiomKind> = held.iter().collect();
+    let out = sat.saturate(&all, None, &limits(o)).unwrap();
+    let mut text = body.to_string();
+    let names = classes(body);
+    let first = answer(&sat, out.consistent, &names);
+    if !sat.dl_data_last {
+        assert_eq!(first, baseline(&text), "first run, as the baseline");
+    }
+    let mut seen = vec![(sat.dl_data_last, sat.dl_data_why.clone())];
+    for (added, removed) in steps {
+        let add: Vec<AxiomKind> = added.iter().flat_map(|a| axioms(a)).collect();
+        let rem: Vec<AxiomKind> = removed.iter().flat_map(|a| axioms(a)).collect();
+        for r in &rem {
+            let i = held.iter().position(|k| k == r).expect("a held axiom");
+            held.remove(i);
+        }
+        held.extend(add.iter().cloned());
+        for r in *removed {
+            text = text.replacen(r, "", 1);
+        }
+        for a in *added {
+            text.push('\n');
+            text.push_str(a);
+        }
+        let all: Vec<&AxiomKind> = held.iter().collect();
+        let add_refs: Vec<&AxiomKind> = add.iter().collect();
+        let rem_refs: Vec<&AxiomKind> = rem.iter().collect();
+        sat.dl_data_why = None;
+        let out = sat
+            .saturate(
+                &all,
+                Some(Changes {
+                    added: &add_refs,
+                    removed: &rem_refs,
+                }),
+                &limits(o),
+            )
+            .unwrap();
+        let got = answer(&sat, out.consistent, &names);
+        let (_, again, _) = run(&text, o);
+        assert_eq!(got, again, "after an edit, as a fresh run: {text}");
+        // a run whose attempt declines answers as a run without it
+        if !sat.dl_data_last {
+            assert_eq!(
+                got,
+                baseline(&text),
+                "after an edit, as the baseline: {text}"
+            );
+        }
+        seen.push((sat.dl_data_last, sat.dl_data_why.clone()));
+    }
+    seen
+}
+
+#[test]
+fn a_decline_at_the_cap_after_a_valid_clause_answers_as_the_run_without_the_attempt() {
+    // the component of :d has one atom, whose conflict is a clause, and the one of :e has
+    // four, whose sets pass the cap before its clauses are in
+    let empty = "SubClassOf(:A DataMinCardinality(3 :d DatatypeRestriction(xsd:integer xsd:minInclusive \"1\"^^xsd:integer xsd:maxInclusive \"2\"^^xsd:integer)))";
+    let body = format!(
+        "{empty}\n\
+         SubClassOf(:B1 DataHasValue(:e \"1\"^^xsd:integer))\n\
+         SubClassOf(:B2 DataHasValue(:e \"2\"^^xsd:integer))\n\
+         SubClassOf(:B3 DataHasValue(:e \"3\"^^xsd:integer))\n\
+         SubClassOf(:B4 DataHasValue(:e \"4\"^^xsd:integer))\n{UNION}"
+    );
+    let o = Opts {
+        cap: Some(8),
+        ..Opts::default()
+    };
+    let seen = edits(
+        &body,
+        o,
+        &[
+            // two atoms of :e stay under the cap, so the attempt takes the run
+            (
+                &[],
+                &[
+                    "SubClassOf(:B3 DataHasValue(:e \"3\"^^xsd:integer))",
+                    "SubClassOf(:B4 DataHasValue(:e \"4\"^^xsd:integer))",
+                ],
+            ),
+            // the datatype axiom goes, and the attempt takes the rest
+            (&[], &[empty]),
+            // a fourth atom of :e again passes the cap
+            (
+                &[
+                    "SubClassOf(:B3 DataHasValue(:e \"3\"^^xsd:integer))",
+                    "SubClassOf(:B4 DataHasValue(:e \"4\"^^xsd:integer))",
+                ],
+                &[],
+            ),
+        ],
+    );
+    assert!(!seen[0].0);
+    assert!(
+        seen[0].1.as_deref().is_some_and(|w| w.contains("Cap")),
+        "{seen:?}"
+    );
+    assert!(seen[1].0, "{seen:?}");
+    assert!(seen[2].0, "{seen:?}");
+    assert!(!seen[3].0, "{seen:?}");
+}
+
+#[test]
+fn a_range_the_checker_refuses_declines_and_its_removal_lets_the_attempt_take_the_run() {
+    let refused =
+        "SubClassOf(:P DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern \"a*\")))";
+    let body = format!(
+        "{refused}\n\
+         FunctionalDataProperty(:d)\n\
+         SubClassOf(:A ObjectUnionOf(:B DataHasValue(:d \"1\"^^xsd:integer)))\n\
+         SubClassOf(:A ObjectUnionOf(:C DataHasValue(:d \"2\"^^xsd:integer)))\n\
+         SubClassOf(:B :E)\n\
+         SubClassOf(:C :E)"
+    );
+    let seen = edits(&body, Opts::default(), &[(&[], &[refused])]);
+    assert!(!seen[0].0, "{seen:?}");
+    assert!(
+        seen[0].1.is_some(),
+        "the attempt ran and declined: {seen:?}"
+    );
+    assert!(seen[1].0, "{seen:?}");
+}
+
+#[test]
+fn a_universal_on_the_left_added_and_removed() {
+    let universal = "SubClassOf(DataAllValuesFrom(:d xsd:boolean) :C)";
+    let body = format!(
+        "SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n\
+         SubClassOf(DataHasValue(:d \"true\"^^xsd:boolean) :B)\n\
+         SubClassOf(DataHasValue(:d \"false\"^^xsd:boolean) :B)\n{UNION}"
+    );
+    let seen = edits(
+        &body,
+        Opts::default(),
+        &[(&[universal], &[]), (&[], &[universal])],
+    );
+    assert!(seen[0].0, "{seen:?}");
+    assert!(!seen[1].0 && seen[1].1.is_some(), "{seen:?}");
+    assert!(seen[2].0, "{seen:?}");
+}
+
+#[test]
+fn a_data_attempt_takes_the_data_and_the_next_edit_runs_from_nothing() {
+    // the run that `dt_wiring_tests` keeps incremental without the attempt; with it the
+    // data axiom is taken, and the attempt keeps no contexts for the next run
+    let base = axioms(
+        "SubClassOf(:X ObjectUnionOf(:Y :Z))\n\
+         SubClassOf(:Y :U)\n\
+         SubClassOf(:Z :U)\n\
+         SubClassOf(:A DataHasValue(:d \"1\"^^xsd:int))",
+    );
+    let add = axioms("SubClassOf(:W :V)");
+    let mut all = base.clone();
+    all.extend(add.clone());
+    let base_refs: Vec<&AxiomKind> = base.iter().collect();
+    let all_refs: Vec<&AxiomKind> = all.iter().collect();
+    let add_refs: Vec<&AxiomKind> = add.iter().collect();
+    let limits = limits(Opts::default());
+    let mut sat = Saturation::new();
+    sat.saturate(&base_refs, None, &limits).unwrap();
+    assert!(sat.dl_data_last);
+    assert!(sat.excluded().is_empty(), "{:?}", sat.excluded());
+    let out = sat
+        .saturate(
+            &all_refs,
+            Some(Changes {
+                added: &add_refs,
+                removed: &[],
+            }),
+            &limits,
+        )
+        .unwrap();
+    assert!(sat.dl_data_last);
+    assert!(!out.stats.incremental);
+    assert!(sat.excluded().is_empty(), "{:?}", sat.excluded());
+}

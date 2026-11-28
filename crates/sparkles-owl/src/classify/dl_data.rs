@@ -17,17 +17,28 @@
 //! `S` with a smaller `Q`, are both kept. The body atoms equal to an atom of `S` are no
 //! candidates for `Q`, since such a pair holds whatever the theory says. Before it visits
 //! the sets `Q` of one `S`, it asks whether `S` refutes the negation of every candidate
-//! together, and skips them when it does not, since no subset is unsatisfiable then.
+//! together, and skips them when it does not, since no subset is unsatisfiable then. An
+//! answer past the checker's bounds on that check visits them anyway.
 //!
 //! Every answer is exact or the enumeration declines as a whole. It declines past its
 //! cap on visited sets and checks, on an answer past the checker's bounds or turning on a
 //! value space the checker does not count, and on a body atom without a negation. A stop
 //! of the caller, its deadline, cancellation or memory budget, is [`Outcome::Stopped`],
 //! which the caller reads from its own stop and never takes for a decline.
-#![cfg_attr(not(test), allow(dead_code))]
+//!
+//! [`wire`] gives a Tier D run its clauses. It takes every checker atom of the run as a
+//! head atom, since a disjunct of a clause may hold of a context without a positive
+//! occurrence, and the atoms in the negative positions that the index registers, the left
+//! sides of inclusions, disjointness, clause bodies and qualifiers with the fillers of
+//! their existential restrictions, as the body atoms. A clause with at most one body atom
+//! is an inclusion, and one with more is a clause of Tier D.
 
+use super::dtcheck::atoms::Halted;
 use super::dtcheck::range::{Ranges, Rid};
 use super::dtcheck::solve::{self, Answer, Atom, Bounds, Problem, Prop, Why};
+use super::index::{Axioms, BOTTOM, Ex, Interner, Node, Role as IxRole, RoleName};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::Cell;
 
 /// A data property of a component: the properties above it, closed and without itself,
 /// its ranges and whether it is functional.
@@ -183,7 +194,8 @@ impl Run<'_, '_> {
             }
         }
         let est = problem_bytes(roles, &used, self.c.disjoint.len(), s.len() + q.len());
-        if !(self.l.mem)(est as isize) {
+        let est = isize::try_from(est).unwrap_or(isize::MAX);
+        if !(self.l.mem)(est) {
             return Err(End::Stopped);
         }
         let mut p = Problem {
@@ -217,7 +229,7 @@ impl Run<'_, '_> {
             self.l.mem,
         );
         drop(p);
-        (self.l.mem)(-(est as isize));
+        (self.l.mem)(-est);
         match answer {
             Answer::Unsat => Ok(true),
             Answer::Sat => Ok(false),
@@ -230,12 +242,19 @@ impl Run<'_, '_> {
     fn emit(&mut self, s: &[usize], q: &[usize]) -> Result<(), End> {
         let sm = Mask::of(self.c.heads.len(), s);
         let qm = Mask::of(self.c.body.len(), q);
-        let found = sm.bytes() + qm.bytes() + std::mem::size_of::<(Mask, Mask)>();
-        let kept = (s.len() + q.len()) * 4 + std::mem::size_of::<Clause>();
-        if !(self.l.mem)(found as isize) {
+        let found = sm
+            .bytes()
+            .saturating_add(qm.bytes())
+            .saturating_add(std::mem::size_of::<(Mask, Mask)>());
+        let kept = s
+            .len()
+            .saturating_add(q.len())
+            .saturating_mul(4)
+            .saturating_add(std::mem::size_of::<Clause>());
+        if !(self.l.mem)(isize::try_from(found).unwrap_or(isize::MAX)) {
             return Err(End::Stopped);
         }
-        self.temp += found;
+        self.temp = self.temp.saturating_add(found);
         if !(self.l.keep)(kept) {
             return Err(End::Stopped);
         }
@@ -276,8 +295,15 @@ impl Run<'_, '_> {
         let cand: Vec<usize> = (0..nb)
             .filter(|&j| !s.iter().any(|&i| self.c.heads[i] == self.c.body[j]))
             .collect();
-        if cand.is_empty() || !self.unsat(r, s, &cand)? {
+        if cand.is_empty() {
             return Ok(());
+        }
+        // the check of every candidate together puts all their properties in one problem,
+        // so an answer past the checker's bounds there leaves the smaller sets to decide
+        match self.unsat(r, s, &cand) {
+            Ok(false) => return Ok(()),
+            Ok(true) | Err(End::Declined(Declined::Bound | Declined::Uncounted)) => {}
+            Err(e) => return Err(e),
         }
         for k in 1..=cand.len() {
             let mut pick: Vec<usize> = (0..k).collect();
@@ -320,7 +346,7 @@ pub fn clauses(r: &mut Ranges, c: &Component<'_>, l: &Limits<'_>) -> Outcome {
         temp: 0,
     };
     let end = run.all(r);
-    (l.mem)(-(run.temp as isize));
+    (l.mem)(-isize::try_from(run.temp).unwrap_or(isize::MAX));
     match end {
         Ok(()) => Outcome::Clauses(run.out),
         Err(End::Declined(d)) => Outcome::Declined(d),
@@ -328,21 +354,339 @@ pub fn clauses(r: &mut Ranges, c: &Component<'_>, l: &Limits<'_>) -> Outcome {
     }
 }
 
+/// What [`wire`] did for a run.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Wired {
+    /// the clauses are in the axioms: the components with atoms, the most head and body
+    /// atoms of one of them, the clauses and the run's atoms, which no later step of the
+    /// run may add to
+    Added {
+        comps: usize,
+        heads: usize,
+        body: usize,
+        clauses: usize,
+        atoms: usize,
+    },
+    /// the run leaves Tier D to the run without its data, and why
+    Declined(String),
+    /// the run's deadline, cancellation or memory budget stopped it, which the run's
+    /// [`super::dtcheck::atoms::DtRun`] holds
+    Stopped,
+}
+
+/// The atoms in the negative positions that the index registers, by atom id.
+fn body_atoms(it: &Interner, ax: &Axioms) -> FxHashSet<u32> {
+    let mut roots: Vec<Ex> = ax.subs.iter().map(|&(a, _)| a).collect();
+    roots.extend(ax.disjoint.iter().flatten().copied());
+    roots.extend(ax.keys.iter().map(|k| k.class));
+    if let Some(h) = &ax.horn {
+        roots.extend(h.premises.iter().copied());
+    }
+    if let Some(d) = &ax.dl {
+        roots.extend(d.clauses.iter().flat_map(|(b, _)| b.iter().copied()));
+        roots.extend(d.atmost.iter().map(|&(_, _, _, b)| b));
+        for (guard, _, _, b, _) in &d.lazy {
+            roots.extend(*guard);
+            roots.push(*b);
+        }
+    }
+    let mut seen: FxHashSet<Ex> = FxHashSet::default();
+    let mut out = FxHashSet::default();
+    while let Some(e) = roots.pop() {
+        if !seen.insert(e) {
+            continue;
+        }
+        match it.nodes[e as usize] {
+            Node::Conj(a, b) => {
+                roots.push(a);
+                roots.push(b);
+            }
+            Node::Exist(_, f) => roots.push(f),
+            Node::DtAtom(id) => {
+                out.insert(id);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Adds the valid clauses of every checker component of a Tier D run whose data
+/// properties are all the checker's to `ax`, after its normalization. `all_body` takes
+/// every atom as a body atom, which tests compare with the registered ones. A stop
+/// latches in the run's `DtRun`, which the caller reads.
+pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> Wired {
+    let Some(run) = it.dt_run.as_deref() else {
+        return Wired::Declined("no checker components".into());
+    };
+    let stop = run.stop.clone();
+    let budget = run.budget.clone();
+    // the expression of each atom
+    let mut node_of: Vec<Option<Ex>> = vec![None; it.dt.atoms.len()];
+    for (e, n) in it.nodes.iter().enumerate() {
+        if let Node::DtAtom(id) = n
+            && let Some(slot) = node_of.get_mut(*id as usize)
+        {
+            *slot = Some(e as Ex);
+        }
+    }
+    let comp_of_role = |r: u32| -> Option<u32> {
+        match it.roles.get(r as usize) {
+            Some(RoleName::Data(d)) if run.comps.checker(d) => run.comps.component(d),
+            _ => None,
+        }
+    };
+    // the atoms of each component, in id order
+    let mut atoms_of: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    for (id, k) in it.dt.atoms.iter().enumerate() {
+        if node_of[id].is_none() {
+            continue;
+        }
+        let Some(c) = comp_of_role(k.role) else {
+            return Wired::Declined(format!(
+                "a data atom of role {} outside the checker",
+                k.role
+            ));
+        };
+        atoms_of.entry(c).or_default().push(id as u32);
+    }
+    let body = if all_body {
+        None
+    } else {
+        Some(body_atoms(it, ax))
+    };
+    // the data roles of each component, with their numbers there
+    let mut roles_of: FxHashMap<u32, Vec<IxRole>> = FxHashMap::default();
+    for r in 0..it.roles.len() as IxRole {
+        if let Some(c) = comp_of_role(r) {
+            roles_of.entry(c).or_default().push(r);
+        }
+    }
+    let mut sup: FxHashMap<IxRole, Vec<IxRole>> = FxHashMap::default();
+    for &(a, b) in &ax.role_subs {
+        if a != b && comp_of_role(a).is_some() && comp_of_role(b).is_some() {
+            sup.entry(a).or_default().push(b);
+        }
+    }
+    struct Job {
+        roles: Vec<IxRole>,
+        local: Vec<Role>,
+        disjoint: Vec<(usize, usize)>,
+        heads: Vec<u32>,
+        body: Vec<u32>,
+    }
+    let mut comps: Vec<u32> = atoms_of.keys().copied().collect();
+    comps.sort_unstable();
+    let mut jobs = Vec::with_capacity(comps.len());
+    for c in comps {
+        let roles = roles_of.remove(&c).unwrap_or_default();
+        let at: FxHashMap<IxRole, usize> = roles.iter().enumerate().map(|(i, &r)| (r, i)).collect();
+        let mut local = Vec::with_capacity(roles.len());
+        for &r in &roles {
+            // the properties above r, closed
+            let mut seen: FxHashSet<IxRole> = FxHashSet::default();
+            let mut todo = vec![r];
+            while let Some(x) = todo.pop() {
+                for &y in sup.get(&x).map_or(&[][..], |v| v.as_slice()) {
+                    if y != r && seen.insert(y) {
+                        todo.push(y);
+                    }
+                }
+            }
+            let mut supers: Vec<usize> = seen.iter().filter_map(|y| at.get(y).copied()).collect();
+            supers.sort_unstable();
+            local.push(Role {
+                supers,
+                ranges: ax
+                    .dt_ranges
+                    .iter()
+                    .filter(|&&(x, _)| x == r)
+                    .map(|&(_, x)| x)
+                    .collect(),
+                functional: ax.functional.contains(&r),
+            });
+        }
+        let mut disjoint: Vec<(usize, usize)> = ax
+            .dt_disjoint
+            .iter()
+            .filter_map(|(a, b)| Some((*at.get(a)?, *at.get(b)?)))
+            .collect();
+        disjoint.sort_unstable();
+        disjoint.dedup();
+        let heads = atoms_of.remove(&c).unwrap_or_default();
+        let body_c: Vec<u32> = heads
+            .iter()
+            .copied()
+            .filter(|id| body.as_ref().is_none_or(|b| b.contains(id)))
+            .collect();
+        jobs.push(Job {
+            roles,
+            local,
+            disjoint,
+            heads,
+            body: body_c,
+        });
+    }
+    let atom = |id: u32, at: &FxHashMap<IxRole, usize>| {
+        let k = it.dt.atoms[id as usize];
+        let i = at[&k.role];
+        if k.at_least {
+            Atom::AtLeast(i, k.n, k.range)
+        } else {
+            Atom::AtMost(i, k.n, k.range)
+        }
+    };
+    let mut prepared = Vec::with_capacity(jobs.len());
+    for j in &jobs {
+        let at: FxHashMap<IxRole, usize> =
+            j.roles.iter().enumerate().map(|(i, &r)| (r, i)).collect();
+        let heads: Vec<Atom> = j.heads.iter().map(|&id| atom(id, &at)).collect();
+        let body: Vec<Atom> = j.body.iter().map(|&id| atom(id, &at)).collect();
+        prepared.push((heads, body));
+    }
+    let n_atoms = it.dt.atoms.len();
+    let latched: Cell<Option<Halted>> = Cell::new(None);
+    let guard = std::cell::RefCell::new(budget.as_ref().map(|b| b.scratch_guard()));
+    let grow = |bytes: usize| -> bool {
+        let mut g = guard.borrow_mut();
+        match g.as_mut().map(|g| g.grow(bytes)) {
+            None | Some(Ok(())) => true,
+            Some(Err(super::Error::Memory { used, .. })) => {
+                latched.set(Some(Halted::Memory(used.max(1))));
+                false
+            }
+            Some(Err(_)) => {
+                latched.set(Some(Halted::Cancelled));
+                false
+            }
+        }
+    };
+    let mem = |bytes: isize| -> bool {
+        if bytes >= 0 {
+            grow(bytes.unsigned_abs())
+        } else {
+            if let Some(g) = guard.borrow_mut().as_mut() {
+                g.release(bytes.unsigned_abs());
+            }
+            true
+        }
+    };
+    let stopper = || {
+        if latched.get().is_some() {
+            return true;
+        }
+        let h = stop.check();
+        if h.is_some() {
+            latched.set(h);
+        }
+        h.is_some()
+    };
+    let limits = Limits {
+        cap,
+        bounds: Bounds::default(),
+        stop: &stopper,
+        admit_ranges: &grow,
+        mem: &mem,
+        keep: &grow,
+    };
+    let ranges = it.dt.ranges_mut();
+    let mut found: Vec<Vec<Clause>> = Vec::with_capacity(prepared.len());
+    let (mut max_heads, mut max_body) = (0, 0);
+    for (j, (heads, body)) in jobs.iter().zip(&prepared) {
+        max_heads = max_heads.max(heads.len());
+        max_body = max_body.max(body.len());
+        let c = Component {
+            roles: &j.local,
+            disjoint: &j.disjoint,
+            heads,
+            body,
+        };
+        match clauses(ranges, &c, &limits) {
+            Outcome::Clauses(cs) => found.push(cs),
+            Outcome::Declined(d) => {
+                return Wired::Declined(format!(
+                    "{d:?} in a component of {} properties, {} heads and {} body atoms",
+                    j.roles.len(),
+                    heads.len(),
+                    body.len()
+                ));
+            }
+            Outcome::Stopped => {
+                let h = latched.get().unwrap_or(Halted::Cancelled);
+                if let Some(run) = it.dt_run.as_deref_mut() {
+                    run.stopped.get_or_insert(h);
+                }
+                return Wired::Stopped;
+            }
+        }
+    }
+    // the clauses in the axioms, whose bytes the run's baseline counts from here on
+    let mut n_clauses = 0;
+    for (j, cs) in jobs.iter().zip(found) {
+        for cl in cs {
+            n_clauses += 1;
+            let s: Vec<Ex> =
+                cl.s.iter()
+                    .map(|&i| node_of[j.heads[i as usize] as usize].expect("an atom's node"))
+                    .collect();
+            let q: Vec<Ex> =
+                cl.q.iter()
+                    .map(|&i| node_of[j.body[i as usize] as usize].expect("an atom's node"))
+                    .collect();
+            match q.len() {
+                0 | 1 => {
+                    let lhs = super::dl_norm::conj_in(it, s);
+                    ax.subs.push((lhs, q.first().copied().unwrap_or(BOTTOM)));
+                }
+                _ => ax
+                    .dl
+                    .as_mut()
+                    .expect("a Tier D run's clauses")
+                    .clauses
+                    .push((s, q)),
+            }
+        }
+    }
+    drop(guard);
+    Wired::Added {
+        comps: jobs.len(),
+        heads: max_heads,
+        body: max_body,
+        clauses: n_clauses,
+        atoms: n_atoms,
+    }
+}
+
 /// The bytes of one check's problem beside the checker's own accounting.
 fn problem_bytes(roles: &[Role], used: &[usize], disjoint: usize, atoms: usize) -> usize {
-    let props: usize = used
-        .iter()
-        .map(|&r| {
-            std::mem::size_of::<Prop>()
-                + roles[r].supers.len() * std::mem::size_of::<usize>()
-                + roles[r].ranges.len() * std::mem::size_of::<Rid>()
-        })
-        .sum();
+    let props = used.iter().fold(0usize, |acc, &r| {
+        acc.saturating_add(std::mem::size_of::<Prop>())
+            .saturating_add(
+                roles[r]
+                    .supers
+                    .len()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(
+                roles[r]
+                    .ranges
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Rid>()),
+            )
+    });
     props
-        + disjoint * std::mem::size_of::<(usize, usize)>()
-        + (atoms + used.len()) * std::mem::size_of::<Atom>()
-        + roles.len() * std::mem::size_of::<Option<usize>>()
-        + std::mem::size_of_val(used)
+        .saturating_add(disjoint.saturating_mul(std::mem::size_of::<(usize, usize)>()))
+        .saturating_add(
+            atoms
+                .saturating_add(used.len())
+                .saturating_mul(std::mem::size_of::<Atom>()),
+        )
+        .saturating_add(
+            roles
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<usize>>()),
+        )
+        .saturating_add(std::mem::size_of_val(used))
 }
 
 fn role_of(a: Atom) -> usize {

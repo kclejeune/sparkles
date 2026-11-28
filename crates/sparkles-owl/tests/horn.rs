@@ -24,6 +24,14 @@ fn axioms(body: &str) -> Vec<Axiom> {
 /// Classifies at one and at eight threads, checks that the answers are the same, and
 /// returns one with the axioms left out.
 fn run(body: &str) -> (Classification, Vec<sparkles_owl::classify::Excluded>) {
+    run_with(body, true)
+}
+
+/// [`run`], with or without Tier D's data attempt (roadmap item 768).
+fn run_with(
+    body: &str,
+    tierd_data: bool,
+) -> (Classification, Vec<sparkles_owl::classify::Excluded>) {
     let ax = axioms(body);
     let mut outs = Vec::new();
     for threads in [1, 8] {
@@ -31,6 +39,7 @@ fn run(body: &str) -> (Classification, Vec<sparkles_owl::classify::Excluded>) {
         let out = k
             .classify(&Limits {
                 threads,
+                tierd_data,
                 ..Limits::default()
             })
             .unwrap();
@@ -647,11 +656,17 @@ fn disjoint_roles_are_disjoint_on_their_inverses() {
 
 #[test]
 fn a_maximum_whose_dual_overflows_is_left_out() {
-    // a data property keeps Tier D out, so the Horn normalization meets the maximum
-    let (out, ex) = run("SubClassOf(ObjectMaxCardinality(4294967295 :r :B) :A)
+    // a data property keeps Tier D out without its data attempt, so the Horn
+    // normalization meets the maximum
+    let body = "SubClassOf(ObjectMaxCardinality(4294967295 :r :B) :A)
          SubClassOf(:C :A)
-         SubClassOf(:E DataSomeValuesFrom(:d owl:real))");
+         SubClassOf(:E DataSomeValuesFrom(:d owl:real))";
+    let (out, ex) = run_with(body, false);
     assert_eq!(ex.len(), 1, "{ex:#?}");
+    assert!(!out.taxonomy.is_subclass(&c("B"), &c("A")));
+    // the data attempt takes the run, as Tier D does without the data property
+    let (out, ex) = run(body);
+    assert!(ex.is_empty(), "{ex:#?}");
     assert!(!out.taxonomy.is_subclass(&c("B"), &c("A")));
     // Tier D reads it as ⊤ ⊑ A ⊔ ∃r.B, which no count changes without counting elsewhere
     let (out, ex) = run("SubClassOf(ObjectMaxCardinality(4294967295 :r :B) :A)

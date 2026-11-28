@@ -172,6 +172,44 @@ and misses only the SWRL rule and enumeration probes. Item 1303 records that one
 axiom needing case analysis sends an otherwise eligible ontology whose data properties
 occur only outside OWL 2 EL to Tier D. Tier D leaves those data axioms out.
 
+Item 768 delivers phase 3 of [the datatype checker](#the-datatype-checker) for unrooted
+runs without counting. A run whose Tier D gate fails only for its data properties, or
+whose Tier D would leave axioms out for their data restrictions, builds as before and then
+starts again with every data component on the checker, when Tier D would take every axiom
+outside OWL 2 EL that the Horn rules take. The new pass reads the data restrictions,
+domains, ranges and functional data properties as checker atoms. Before the index is
+built, it adds for each component the valid clauses `⊓S ⊑ ⊔Q` that no other emitted
+clause subsumes, where `S` ranges over every atom of the component and `Q` over the atoms
+that occur in negative positions. A clause with at most one disjunct becomes an inclusion,
+and Tier D's saturation needs no theory rule. The enumeration visits `S` by size and then
+`Q` by size, and it stops at 65,536 visited sets and checks per component. The pass
+declines as a whole, and the run builds as before data attempts, when the EL
+normalization uses an axiom in part, when Tier D leaves out any axiom outside OWL 2 EL,
+when an enumeration passes its cap or a checker bound, or when it meets a value space the
+checker does not count. A deadline, cancellation or memory stop during the enumeration
+stops the run as it would stop any other Tier D run. A data attempt keeps no contexts for
+the next run, so the next edit classifies from nothing. Item 1387 follows that cost
+together with the probe pass. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0` turns
+off, compares the two paths.
+Universal, maximum and exact data restrictions on the left, `DisjointDataProperties`,
+datatype definitions and data assertions decline the attempt, as item 1388 records. The
+rooted run's data and keys over data properties are item 1385, and runs that count are
+item 1386.
+Among the twelve development files of the ORE 2015 DL sample that the item's design
+selected, two move to Tier D and become complete. On a Boat worker with four threads,
+ore_ont_11401 leaves no axiom out where it left 15 out in about 0.9 ms, and classifies in
+about 4.1 ms. On the same worker ore_ont_7525 leaves none out where it left 12 out in
+about 1.0 ms, and classifies in about 3.2 ms. Both times match those of the files without
+their data axioms, since their only data is three functional data properties each. Both
+taxonomies equal those of the data-free copies at one and four threads. The other ten
+files keep their tier and their count of axioms left out. ore_ont_3260 and ore_ont_6855
+are Horn and already complete. Six files, ore_ont_1445, ore_ont_3231, ore_ont_7584,
+ore_ont_7639, ore_ont_13306 and ore_ont_15273, have functional or inverse functional
+object properties or maximum cardinalities, which Tier D without counting leaves out, so
+the Horn rules keep them. ore_ont_9904 and ore_ont_10321 have individuals, which only the
+rooted run takes. The thirteen Kepler16b OML probes are rooted
+and so stay with the Horn tier, as item 1385 follows.
+
 Item 1256 changes the invalidation of a run kept by the EL rules. It recomputed what
 every kept context takes from the index and read every subsumer of every context with
 hash sets, which on `ore_ont_13482` on `wally` took about 105 ms of a 433 ms index stage
@@ -3026,8 +3064,10 @@ existential restriction they imply, which keeps ALCHI's models. The rules run wh
 axiom needs case analysis and the ontology has no individuals, data properties, self
 restrictions, reflexive properties or top and bottom properties. Otherwise the Horn rules
 take what they can, and the axioms that need case analysis stay left out and reported, as
-do nominals and property hierarchies that are not regular. Data properties wait on a
-datatype checker with data cardinalities, item 768. `Stats::tier` is `Disjunctive` for such a run, and
+do nominals and property hierarchies that are not regular. A run without individuals or
+counting whose only obstacle is its data properties takes them as the datatype checker's
+atoms, with the valid clauses of each checker component, as the
+[Outcome](#outcome) describes for item 768. `Stats::tier` is `Disjunctive` for such a run, and
 `Stats::clauses`, `dl_contexts`, `dl_stored`, `dl_tests` and `dl_testing` count its
 clauses, the contexts that held them, the clauses they stored, the candidate subsumers it
 tested and the time the tests took.
@@ -5374,7 +5414,7 @@ read as `{a} ⊑ C`, `r(a, b)` as `{a} ⊑ ∃r.{b}`, `¬r(a, b)` as `{a} ⊑ �
 and different individuals as equalities and inequalities of constants. The ABox adds little
 to the calculus once the root exists, since a nominal in a class axiom already gives the
 root ground clauses, such as `⊤ → B(o)` for `{o} ⊑ B`. The run also takes keys over object
-properties and the universal property, as below. Data properties wait on item 768, and self
+properties and the universal property, as below. Data properties wait on item 1385, and self
 restrictions and reflexive properties stay refused. An irreflexive property is left out and
 reported, and the run takes the other axioms. The property is left out because a nominal or
 an equality of constants can close a loop, as `r(a, a)` does, and the rules above check
@@ -5478,7 +5518,7 @@ property make every marker hold. The reduction has about m·n³/2 axioms for n n
 individuals. When the keys' reductions pass the smaller of 131,072 axioms and one axiom
 per 2 KiB of the memory budget, the ontology is not rewritten at all and takes its default
 answer, which is about 60 individuals for a key with one property. Keys over data
-properties wait on item 768.
+properties wait on item 1385.
 
 The first reduction gave each named individual b a fresh property `W_b` with `⊤ ⊑
 ∃W_b.{b}`, so that any element could see b, and marked shared values through

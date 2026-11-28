@@ -217,6 +217,89 @@ pub fn may_accept(ax: &AxiomKind) -> bool {
     }
 }
 
+/// [`may_accept`] for a run whose data properties are all the datatype checker's (roadmap
+/// item 768): data restrictions over one property are atoms too, and so are the domains,
+/// ranges and functionality of data properties. A universal or maximum data restriction
+/// in a negative position, which [`Norm::neg`] leaves out, is accepted here, since the
+/// answer only selects the axioms whose tier the run reports.
+pub fn may_accept_data(ax: &AxiomKind) -> bool {
+    use AxiomKind as K;
+    use ClassExpression as C;
+    fn expr_ok(c: &C) -> bool {
+        match c {
+            C::Class(_) | C::ObjectMinCardinality(0, ..) => true,
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => cs.iter().all(expr_ok),
+            C::ObjectComplementOf(f)
+            | C::ObjectSomeValuesFrom(_, f)
+            | C::ObjectAllValuesFrom(_, f) => expr_ok(f),
+            C::ObjectMinCardinality(_, _, f)
+            | C::ObjectMaxCardinality(_, _, f)
+            | C::ObjectExactCardinality(_, _, f) => f.as_deref().is_none_or(expr_ok),
+            C::ObjectOneOf(_) | C::ObjectHasValue(..) => true,
+            C::ObjectHasSelf(_) => false,
+            C::DataSomeValuesFrom(ps, _) | C::DataAllValuesFrom(ps, _) => ps.len() == 1,
+            C::DataHasValue(..)
+            | C::DataMinCardinality(..)
+            | C::DataMaxCardinality(..)
+            | C::DataExactCardinality(..) => true,
+        }
+    }
+    match ax {
+        K::SubClassOf(a, b) => expr_ok(a) && expr_ok(b),
+        K::EquivalentClasses(cs) => cs.len() <= 1 || cs.iter().all(expr_ok),
+        K::DisjointClasses(cs) => {
+            let (unique, repeated) = super::dl::split_multiset(cs);
+            repeated.iter().all(|c| expr_ok(c))
+                && (unique.len() < 2 || unique.iter().all(|c| expr_ok(c)))
+        }
+        K::DisjointUnion(_, cs) => cs.iter().all(expr_ok),
+        K::ObjectPropertyDomain(_, c)
+        | K::ObjectPropertyRange(_, c)
+        | K::ClassAssertion(c, _)
+        | K::DataPropertyDomain(_, c) => expr_ok(c),
+        K::ObjectPropertyAssertion(..)
+        | K::NegativeObjectPropertyAssertion(..)
+        | K::DataPropertyRange(..)
+        | K::FunctionalDataProperty(..) => true,
+        _ => false,
+    }
+}
+
+/// [`eligible`] for an unrooted run without counting whose data properties are all the
+/// datatype checker's (roadmap item 768). The data properties, their functionality and
+/// the checker atoms are allowed, and the top and bottom data properties are not. With
+/// `probe`, the run's data properties may still be the EL lattice's, as in the run that
+/// asks whether to start again with every component on the checker, so the lattice's
+/// data restrictions, ranges and values are allowed too.
+pub fn eligible_data(it: &Interner, ax: &Axioms, probe: bool) -> bool {
+    let checker = |d: &DataProperty| probe || it.dt_checker(d);
+    it.individuals.is_empty()
+        && ax
+            .functional
+            .iter()
+            .all(|&r| matches!(&it.roles[r as usize], RoleName::Data(d) if checker(d)))
+        && ax.reflexive.is_empty()
+        && (probe || (ax.data_ranges.is_empty() && it.vals.is_empty()))
+        && !it.roles.iter().any(|r| match r {
+            RoleName::Data(d) => {
+                matches!(
+                    d.as_str(),
+                    vocab::OWL_TOP_DATA_PROPERTY | vocab::OWL_BOTTOM_DATA_PROPERTY
+                ) || !checker(d)
+            }
+            RoleName::Object(p) => matches!(
+                p.as_str(),
+                vocab::OWL_TOP_OBJECT_PROPERTY | vocab::OWL_BOTTOM_OBJECT_PROPERTY
+            ),
+            _ => false,
+        })
+        && !it.nodes.iter().any(|n| match n {
+            Node::Nominal(_) | Node::SelfLoop(_) | Node::DtFire(_) | Node::AtMost1(..) => true,
+            Node::DataSome(..) => !probe,
+            _ => false,
+        })
+}
+
 /// Whether the EL part of a run lets Tier D take the axioms outside OWL 2 EL: no top or
 /// bottom properties, data properties, self restrictions or reflexive roles, whose rules
 /// this phase does not have, and no individuals or nominals unless `rooted` lets the run
@@ -271,6 +354,10 @@ struct Out {
     /// whether an inverse property occurs, which a symmetric or inverse functional
     /// property also makes
     inverse: bool,
+    /// the checker ranges and functional data properties of a run that takes its data
+    /// restrictions as checker atoms (roadmap item 768)
+    dt_ranges: Vec<(Role, super::dtcheck::range::Rid)>,
+    functional: Vec<Role>,
 }
 
 #[derive(Clone, Copy)]
@@ -289,6 +376,8 @@ struct OutMark {
     low: usize,
     least: usize,
     inverse: bool,
+    dt_ranges: usize,
+    functional: usize,
 }
 
 impl Out {
@@ -308,6 +397,8 @@ impl Out {
             low: self.low.len(),
             least: self.least.len(),
             inverse: self.inverse,
+            dt_ranges: self.dt_ranges.len(),
+            functional: self.functional.len(),
         }
     }
 
@@ -326,6 +417,8 @@ impl Out {
         self.low.truncate(m.low);
         self.least.truncate(m.least);
         self.inverse = m.inverse;
+        self.dt_ranges.truncate(m.dt_ranges);
+        self.functional.truncate(m.functional);
     }
 
     fn bytes(&self) -> usize {
@@ -367,6 +460,8 @@ impl Out {
             + self.lazy.capacity() * std::mem::size_of::<LazyAx>()
             + self.low.capacity() * 4
             + self.least.capacity() * 20
+            + self.dt_ranges.capacity() * 8
+            + self.functional.capacity() * 4
     }
 
     fn extend(&mut self, o: Out) {
@@ -388,6 +483,8 @@ impl Out {
         self.low.extend(o.low);
         self.least.extend(o.least);
         self.inverse |= o.inverse;
+        self.dt_ranges.extend(o.dt_ranges);
+        self.functional.extend(o.functional);
     }
 }
 
@@ -403,6 +500,9 @@ struct Norm<'a, 'b> {
     /// whether a minimum gets a name of its own, for [`number_order`]: a run that counts
     /// without the root and was asked for the order
     order: bool,
+    /// whether the run's data properties are all the checker's, whose restrictions are
+    /// atoms of the clauses (roadmap item 768)
+    data: bool,
     budget: Option<&'a mut super::horn::PairBudget<'b>>,
     stop: &'a dyn Fn() -> bool,
     halt: Option<Halt>,
@@ -699,7 +799,66 @@ impl Norm<'_, '_> {
             }
             C::ObjectOneOf(_) | C::ObjectHasValue(..) => return Err("individuals"),
             C::ObjectHasSelf(_) => return Err("self restrictions"),
+            C::DataSomeValuesFrom(..) | C::DataHasValue(..) if self.data => self.el(c)?,
+            C::DataAllValuesFrom(..)
+            | C::DataMinCardinality(..)
+            | C::DataMaxCardinality(..)
+            | C::DataExactCardinality(..)
+                if self.data =>
+            {
+                self.dt(c, true)?
+            }
             _ => return Err("data restrictions"),
+        })
+    }
+
+    /// The checker atom of a data existential or value restriction, as the EL
+    /// normalization makes it (roadmap item 768).
+    fn el(&mut self, c: &ClassExpression) -> Result<Ex, Why> {
+        match super::index::class_expression(c, self.it, 0)? {
+            (e, None) => Ok(e),
+            (_, Some(why)) => Err(why),
+        }
+    }
+
+    /// The checker atom of a universal or cardinality data restriction over one property,
+    /// in a positive position or, for a minimum, in a negative one, as the Horn
+    /// normalization makes it. A universal, a maximum or an exact cardinality in a
+    /// negative position is left out with its axiom.
+    fn dt(&mut self, c: &ClassExpression, positive: bool) -> Result<Ex, Why> {
+        use super::dtcheck::range::Ranges;
+        use ClassExpression as C;
+        let checker = match c {
+            C::DataAllValuesFrom(ps, _) => ps.len() == 1 && self.it.dt_checker(&ps[0]),
+            C::DataMinCardinality(_, d, _)
+            | C::DataMaxCardinality(_, d, _)
+            | C::DataExactCardinality(_, d, _) => self.it.dt_checker(d),
+            _ => false,
+        };
+        if !checker {
+            return Err("a data restriction outside the datatype checker");
+        }
+        let range = |it: &mut Interner, r: &Option<DataRange>| match r {
+            Some(r) => it.dt_range(r),
+            None => Ok(Ranges::FULL),
+        };
+        Ok(match c {
+            C::DataAllValuesFrom(ps, r) if positive => self.it.dt_universal(&ps[0], r)?,
+            C::DataMinCardinality(n, d, r) => {
+                let x = range(self.it, r)?;
+                self.it.dt_node(d, true, u64::from(*n), x)
+            }
+            C::DataMaxCardinality(n, d, r) if positive => {
+                let x = range(self.it, r)?;
+                self.it.dt_node(d, false, u64::from(*n), x)
+            }
+            C::DataExactCardinality(n, d, r) if positive => {
+                let x = range(self.it, r)?;
+                let a = self.it.dt_node(d, true, u64::from(*n), x);
+                let b = self.it.dt_node(d, false, u64::from(*n), x);
+                self.conj(vec![a, b])
+            }
+            _ => return Err("a universal or maximum data restriction in a negative position"),
         })
     }
 
@@ -1047,6 +1206,8 @@ impl Norm<'_, '_> {
             }
             C::ObjectOneOf(_) | C::ObjectHasValue(..) => return Err("individuals"),
             C::ObjectHasSelf(_) => return Err("self restrictions"),
+            C::DataSomeValuesFrom(..) | C::DataHasValue(..) if self.data => self.el(c)?,
+            C::DataMinCardinality(..) if self.data => self.dt(c, false)?,
             _ => return Err("data restrictions"),
         })
     }
@@ -1624,6 +1785,26 @@ impl Norm<'_, '_> {
                 ],
                 vec![C::Class(Class::nothing())],
             ),
+            // the data axioms of a run whose data properties are all the checker's, as the
+            // Horn normalization takes them (roadmap item 768)
+            K::DataPropertyDomain(d, c) if self.data => self.sub(
+                vec![C::DataSomeValuesFrom(
+                    vec![d.clone()],
+                    DataRange::Datatype(Datatype::new(vocab::RDFS_LITERAL)),
+                )],
+                vec![c.clone()],
+            ),
+            K::DataPropertyRange(d, r) if self.data && self.it.dt_checker(d) => {
+                let x = self.it.dt_range(r)?;
+                let r = self.it.role(RoleName::Data(d.clone()));
+                self.out.dt_ranges.push((r, x));
+                Ok(())
+            }
+            K::FunctionalDataProperty(d) if self.data && self.it.dt_checker(d) => {
+                let r = self.it.role(RoleName::Data(d.clone()));
+                self.out.functional.push(r);
+                Ok(())
+            }
             _ => Err("an axiom Tier D does not take"),
         }
     }
@@ -1659,6 +1840,9 @@ pub struct Allowed {
     /// how far the automata that unfold the universals are reduced, as
     /// [`super::horn::dl_reduction`] reads the levels
     pub automata: u8,
+    /// the data restrictions and data axioms of a run whose data properties are all the
+    /// datatype checker's, as atoms that [`super::dl_data`] relates (roadmap item 768)
+    pub data: bool,
 }
 
 impl Default for Allowed {
@@ -1668,6 +1852,7 @@ impl Default for Allowed {
             rooted: false,
             order: false,
             automata: 2,
+            data: false,
         }
     }
 }
@@ -1736,6 +1921,7 @@ fn normalize_within(
             counting,
             rooted,
             order,
+            data: allowed.data,
             budget: Some(&mut budget),
             stop,
             halt: None,
@@ -1796,6 +1982,7 @@ fn normalize_within(
             counting,
             rooted,
             order,
+            data: allowed.data,
             budget: None,
             stop,
             halt: None,
@@ -1864,6 +2051,8 @@ fn normalize_within(
     ax.subs.extend(all.subs);
     ax.disjoint.extend(all.disjoint);
     ax.ranges.extend(all.ranges);
+    ax.dt_ranges.extend(all.dt_ranges);
+    ax.functional.extend(all.functional);
     // a domain of r is a range of r⁻, which the successors of r⁻ take at once
     let domains: Vec<(Role, Ex)> = ax
         .subs
@@ -1980,7 +2169,7 @@ fn has_guarded_card(cs: &std::collections::BTreeSet<ClassExpression>) -> bool {
 }
 
 /// Canonical conjunction over `it`, sorting and deduplicating conjuncts and folding `⊤`/`⊥`.
-fn conj_in(it: &mut Interner, mut es: Vec<Ex>) -> Ex {
+pub(super) fn conj_in(it: &mut Interner, mut es: Vec<Ex>) -> Ex {
     es.sort_unstable();
     es.dedup();
     es.retain(|&e| e != TOP);

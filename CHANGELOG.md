@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Data restrictions in Tier D (item 768)
+
+An unrooted classification without counting whose disjunctive rules were closed only by
+its data properties, or whose disjunctive rules left axioms out for their data
+restrictions, now starts again with every data component on the datatype checker. Tier D
+then takes the data restrictions, domains, ranges and functional data properties as
+checker atoms, with the valid clauses that relate each component's atoms. The pass
+declines as a whole, and the run answers as it did before, when anything would be left
+out, when the clause enumeration of a component passes its cap of 65,536 sets and checks
+or a checker bound, or when the Horn rules would take an axiom that Tier D leaves out. On
+the ORE 2015 DL development files that the item selected, ore_ont_11401 and ore_ont_7525
+now leave no axiom out where they left 15 and 12 out. On a Boat worker they took about
+0.9 and 1.0 ms before and about 4.1 and 3.2 ms after, which are the times of the same files
+without their data axioms. The ten other files keep their tier and their axioms left out.
+A data attempt keeps no contexts, so the next edit of such an ontology classifies from
+nothing. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0` turns off, keeps runs on the
+previous path. The rooted run's data, runs that count and the left-side data universals
+and maximums remain open as items 1385, 1386 and 1388.
+
 ### SERVICE enhancer cache slices, disk tier, management functions and parallel requests
 
 The cache of remote SERVICE results keys an entry without the outermost LIMIT and OFFSET

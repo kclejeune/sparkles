@@ -1469,6 +1469,8 @@ fn tier_d_with_excluded_data_keeps_incremental_reuse() {
         ..Limits::default()
     };
     let mut sat = Saturation::new();
+    // the Tier D run that leaves its data out, as before data attempts (roadmap item 768)
+    sat.dl_data_no_probe = true;
     let before = sat.classify(&base_refs, None, &limits).unwrap();
     assert!(before.complete_for_taken && !before.complete);
     assert!(sub(&sat, "X", "U"));
@@ -1886,7 +1888,9 @@ fn dt_index_copy_admits_memory_before_cloning() {
     }
     let ax = axioms(&body);
     let refs: Vec<&AxiomKind> = ax.iter().collect();
+    // the Horn tier's checker index, as before data attempts (roadmap item 768)
     let mut uncap = Saturation::new();
+    uncap.dl_data_no_probe = true;
     let full = uncap
         .saturate(
             &refs,
@@ -1918,6 +1922,7 @@ fn dt_index_copy_admits_memory_before_cloning() {
         ..Limits::default()
     };
     let mut sat = Saturation::new();
+    sat.dl_data_no_probe = true;
     let res = sat.saturate(&refs, None, &limits);
     assert!(
         matches!(res, Err(Error::Memory { .. }))
@@ -2320,6 +2325,8 @@ fn dtix_align_ignores_reordered_unchanged_body_axioms() {
         ..Limits::default()
     };
     let mut sat = Saturation::new();
+    // the Horn tier's checker index, as before data attempts (roadmap item 768)
+    sat.dl_data_no_probe = true;
     let first = sat.classify(&refs1, None, &limits).unwrap();
     assert!(!first.stats.incremental);
 
@@ -2355,6 +2362,7 @@ fn dtix_align_ignores_reordered_unchanged_body_axioms() {
     );
 
     let mut fresh = Saturation::new();
+    fresh.dl_data_no_probe = true;
     let want = fresh.classify(&refs2, None, &limits).unwrap();
     assert_eq!(second.taxonomy, want.taxonomy);
     assert_eq!(sat.excluded(), fresh.excluded());

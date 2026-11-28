@@ -82,8 +82,6 @@ pub fn refuses(
 /// among them, and its Horn half reads a data restriction as one that the Horn rules take.
 /// Both answers err towards refusing, which keeps the run on the Horn rules as a run
 /// without the data attempt is.
-// The data attempt that reads it is wired in a later change of the item.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn refuses_unrooted(
     candidates: &[&AxiomKind],
     it: &Interner,

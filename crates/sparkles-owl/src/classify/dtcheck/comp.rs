@@ -131,6 +131,12 @@ impl Comps {
         Ok(Comps { comp, checker })
     }
 
+    /// Puts every component on the checker, as a Tier D run that takes its data
+    /// restrictions as atoms of its clauses does (roadmap item 768).
+    pub fn set_all_checker(&mut self) {
+        self.checker.iter_mut().for_each(|c| *c = true);
+    }
+
     /// The component of a data property, when the axioms name it.
     pub fn component(&self, d: &DataProperty) -> Option<u32> {
         self.comp.get(d).copied()
