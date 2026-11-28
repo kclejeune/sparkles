@@ -103,38 +103,54 @@ enum Run {
     Stopped,
 }
 
-/// How many search nodes pass between two reads of the stop flag.
-const POLL: u64 = 1024;
+/// How many visits to search nodes, pairs, constraints and their counts pass between
+/// polls, including comparisons inside membership tests.
+const SEARCH_POLL: usize = 1024;
 
-/// How many index comparisons pass between two reads of the stop flag while the solver
-/// relates its counts to its constraints before the search.
+/// How many index comparisons pass between polls while the solver relates its counts
+/// to its constraints before the search.
 const SCAN_POLL: usize = 1 << 16;
 
-/// The stop flag over the membership tests that precede the search, read once each
-/// [`SCAN_POLL`] index comparisons.
 struct Scan<'a> {
     stop: &'a dyn Fn() -> bool,
-    work: usize,
+    interval: usize,
+    remaining: usize,
 }
 
-impl Scan<'_> {
-    /// Counts `n` comparisons, at least one, and whether the flag is set once they pass
-    /// the interval.
+impl<'a> Scan<'a> {
+    fn new(stop: &'a dyn Fn() -> bool, interval: usize) -> Self {
+        Self {
+            stop,
+            interval,
+            remaining: interval,
+        }
+    }
+
+    /// Charges up to the remaining work before the next poll.
     fn step(&mut self, n: usize) -> bool {
-        self.work = self.work.saturating_add(n.max(1));
-        if self.work < SCAN_POLL {
+        self.remaining -= n;
+        if self.remaining != 0 {
             return false;
         }
-        self.work = 0;
+        self.remaining = self.interval;
         (self.stop)()
     }
 
     /// Whether `v` is among `vars`, or `None` once the flag is set.
-    fn has(&mut self, vars: &[usize], v: usize) -> Option<bool> {
-        if self.step(vars.len()) {
-            return None;
+    fn has(&mut self, mut vars: &[usize], v: usize) -> Option<bool> {
+        while !vars.is_empty() {
+            // Limit even a single membership test to the work left before the next poll.
+            let (chunk, rest) = vars.split_at(vars.len().min(self.remaining));
+            let found = chunk.contains(&v);
+            if self.step(chunk.len()) {
+                return None;
+            }
+            if found {
+                return Some(true);
+            }
+            vars = rest;
         }
-        Some(vars.contains(&v))
+        Some(false)
     }
 
     /// Whether every count of `a` is among those of `b`, or `None` once the flag is set.
@@ -263,7 +279,7 @@ fn solve(
     vars.extend((0..nvars).filter(|&v| live[v]));
     // the membership tests below read the stop flag at intervals of their comparisons,
     // since the search's polling starts only after them
-    let mut scan = Scan { stop, work: 0 };
+    let mut scan = Scan::new(stop, SCAN_POLL);
     for &v in &vars {
         let mut most = 0;
         for c in cons.iter().filter(|c| c.at_least) {
@@ -301,9 +317,11 @@ fn solve(
     }
     let mut val = vec![0u128; nvars];
     let mut assigned = vec![false; nvars];
+    if nodes != 0 && stop() {
+        return Run::Stopped;
+    }
     let mut budget = nodes;
-    let mut stopped = false;
-    match search(
+    search(
         &vars,
         0,
         &cons,
@@ -312,50 +330,62 @@ fn solve(
         &mut val,
         &mut assigned,
         &mut budget,
-        &mut stopped,
-        stop,
-    ) {
-        Some(true) => Run::Sat,
-        Some(false) => Run::Unsat,
-        None if stopped => Run::Stopped,
-        None => Run::Bound,
-    }
+        &mut Scan::new(stop, SEARCH_POLL),
+    )
 }
 
 /// Whether a partial assignment can still satisfy every constraint, each alone and each
-/// minimum together with a maximum over a superset of its counts.
+/// minimum together with a maximum over a superset of its counts. A stop gives `None`.
 fn feasible(
     cons: &[Lin],
     pairs: &[(usize, usize)],
     ub: &[u128],
     val: &[u128],
     assigned: &[bool],
-) -> bool {
+    scan: &mut Scan<'_>,
+) -> Option<bool> {
     // a minimum `a` within a maximum `b`: `a`'s sum is at most `b`'s bound less the
     // assigned counts of `b` outside `a`
-    let paired = pairs.iter().all(|&(a, b)| {
-        let outside: u128 = cons[b]
-            .vars
-            .iter()
-            .filter(|&&v| assigned[v] && !cons[a].vars.contains(&v))
-            .map(|&v| val[v])
-            .sum();
-        cons[a].n <= cons[b].n.saturating_sub(outside)
-    });
-    paired
-        && cons.iter().all(|c| {
-            let mut sum: u128 = 0;
-            let mut most: u128 = 0;
-            for &v in &c.vars {
-                if assigned[v] {
-                    sum += val[v];
-                    most += val[v];
-                } else {
-                    most = most.saturating_add(ub[v]);
-                }
+    for &(a, b) in pairs {
+        if scan.step(1) {
+            return None;
+        }
+        let mut outside = 0;
+        for &v in &cons[b].vars {
+            if scan.step(1) {
+                return None;
             }
-            if c.at_least { most >= c.n } else { sum <= c.n }
-        })
+            if assigned[v] && !scan.has(&cons[a].vars, v)? {
+                outside += val[v];
+            }
+        }
+        if cons[a].n > cons[b].n.saturating_sub(outside) {
+            return Some(false);
+        }
+    }
+    for c in cons {
+        if scan.step(1) {
+            return None;
+        }
+        let mut sum: u128 = 0;
+        let mut most: u128 = 0;
+        for &v in &c.vars {
+            if scan.step(1) {
+                return None;
+            }
+            if assigned[v] {
+                sum += val[v];
+                most += val[v];
+            } else {
+                most = most.saturating_add(ub[v]);
+            }
+        }
+        let satisfies = if c.at_least { most >= c.n } else { sum <= c.n };
+        if !satisfies {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -368,32 +398,46 @@ fn search(
     val: &mut [u128],
     assigned: &mut [bool],
     budget: &mut u64,
-    stopped: &mut bool,
-    stop: &dyn Fn() -> bool,
-) -> Option<bool> {
+    scan: &mut Scan<'_>,
+) -> Run {
     if *budget == 0 {
-        return None;
+        return Run::Bound;
     }
-    if budget.is_multiple_of(POLL) && stop() {
-        *stopped = true;
-        return None;
+    if scan.step(1) {
+        return Run::Stopped;
     }
     *budget -= 1;
-    if !feasible(cons, pairs, ub, val, assigned) {
-        return Some(false);
+    match feasible(cons, pairs, ub, val, assigned, scan) {
+        Some(true) => {}
+        Some(false) => return Run::Unsat,
+        None => return Run::Stopped,
     }
     let Some(&v) = vars.get(i) else {
-        return Some(true);
+        return Run::Sat;
     };
     // the counts of `v` that the constraints allow given the others: at most what each
     // maximum has left, and at least what each minimum still needs beyond the most the
     // other unassigned counts give
     let mut hi = ub[v];
     let mut lo: u128 = 0;
-    for c in cons.iter().filter(|c| c.vars.contains(&v)) {
+    for c in cons {
+        if scan.step(1) {
+            return Run::Stopped;
+        }
+        match scan.has(&c.vars, v) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => return Run::Stopped,
+        }
         let mut sum: u128 = 0;
         let mut rest: u128 = 0;
-        for &w in c.vars.iter().filter(|&&w| w != v) {
+        for &w in &c.vars {
+            if scan.step(1) {
+                return Run::Stopped;
+            }
+            if w == v {
+                continue;
+            }
             if assigned[w] {
                 sum += val[w];
             } else {
@@ -408,34 +452,13 @@ fn search(
     }
     let last = i + 1 == vars.len();
     assigned[v] = true;
-    let mut out = Some(false);
+    let mut out = Run::Unsat;
     let mut x = hi;
     while x >= lo && hi >= lo {
         val[v] = x;
-        match search(
-            vars,
-            i + 1,
-            cons,
-            pairs,
-            ub,
-            val,
-            assigned,
-            budget,
-            stopped,
-            stop,
-        ) {
-            Some(true) => {
-                out = Some(true);
-                break;
-            }
-            None => {
-                out = None;
-                break;
-            }
-            Some(false) => {}
-        }
+        out = search(vars, i + 1, cons, pairs, ub, val, assigned, budget, scan);
         // with every other count fixed, the bounds above are exact, so one value decides
-        if last || x == 0 {
+        if !matches!(out, Run::Unsat) || last || x == 0 {
             break;
         }
         x -= 1;
@@ -451,7 +474,7 @@ pub fn check(r: &mut Ranges, p: &Problem, b: &Bounds) -> Answer {
 }
 
 /// Decides the problem, answering [`Why::Stopped`] once `stop` returns true. The flag is
-/// read between cells and every [`POLL`] search nodes.
+/// read between cells and at intervals of [`SEARCH_POLL`] visits during search.
 pub fn check_stopping(r: &mut Ranges, p: &Problem, b: &Bounds, stop: &dyn Fn() -> bool) -> Answer {
     check_bounded(r, p, b, stop, &|_| true, &|_| true)
 }
@@ -755,7 +778,7 @@ pub fn check_bounded(
 
 #[cfg(test)]
 mod tests {
-    use super::{Lin, Run, solve};
+    use super::{Lin, Run, SEARCH_POLL, Scan, solve};
     use proptest::prelude::*;
 
     fn brute(nvars: usize, cons: &[Lin], most: u128) -> bool {
@@ -817,6 +840,121 @@ mod tests {
         }
     }
 
+    const WIDE: usize = 2 * 1024 - 1;
+
+    fn stop_during_feasibility(
+        cons: &[Lin],
+        pairs: &[(usize, usize)],
+        limits: &crate::classify::Limits,
+        stop_at: usize,
+        trip: impl Fn(),
+        expected: crate::classify::Error,
+    ) {
+        use crate::classify::poll;
+        use std::cell::Cell;
+
+        let polls = Cell::new(0);
+        let error = Cell::new(None);
+        let stop = || {
+            let result = poll(limits);
+            let count = polls.get() + 1;
+            polls.set(count);
+            if count + 1 == stop_at {
+                assert_eq!(result, Ok(()));
+                trip();
+            }
+            let stopped = result.is_err();
+            error.set(result.err());
+            stopped
+        };
+
+        let mut val = vec![0; WIDE + 1];
+        let mut assigned = vec![false; WIDE + 1];
+        // This assigned count is the last term of the maximum in the paired fixture.
+        val[WIDE] = 1;
+        assigned[WIDE] = true;
+        let mut budget = 1;
+        let result = super::search(
+            &[],
+            0,
+            cons,
+            pairs,
+            &vec![1; WIDE + 1],
+            &mut val,
+            &mut assigned,
+            &mut budget,
+            &mut Scan::new(&stop, SEARCH_POLL),
+        );
+        assert!(
+            matches!(result, Run::Stopped),
+            "the feasibility scan must stop the search"
+        );
+        assert_eq!(budget, 0, "the stop occurs inside the only search node");
+        assert_eq!(
+            polls.get(),
+            stop_at,
+            "the search stops at the requested poll"
+        );
+        assert_eq!(error.into_inner(), Some(expected));
+    }
+
+    #[test]
+    fn feasibility_polls_cancellation_inside_one_membership_scan() {
+        use crate::classify::{Error, Limits};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let reader = flag.clone();
+        let limits = Limits {
+            cancelled: Some(Arc::new(move || reader.load(Ordering::Relaxed))),
+            ..Limits::default()
+        };
+        let cons = [
+            Lin {
+                vars: (0..WIDE).collect(),
+                at_least: true,
+                n: 2,
+            },
+            Lin {
+                vars: (0..=WIDE).collect(),
+                at_least: false,
+                n: 2,
+            },
+        ];
+        // Two polls occur while visiting the maximum's counts. Two more must occur
+        // inside the last count's membership test before the pair can fail feasibility.
+        stop_during_feasibility(
+            &cons,
+            &[(0, 1)],
+            &limits,
+            4,
+            || flag.store(true, Ordering::Relaxed),
+            Error::Cancelled,
+        );
+    }
+
+    #[test]
+    fn feasibility_polls_deadline_inside_one_constraint_scan() {
+        use crate::classify::{Error, Limits, admission_test::TestDeadline};
+
+        let clock = TestDeadline::future();
+        let limits = Limits {
+            deadline: Some(clock.instant()),
+            ..Limits::default()
+        };
+        // The node, constraint and its counts give exactly 2,048 visits. The second
+        // poll must observe the expiry before the constraint can pass.
+        let cons = [Lin {
+            vars: (0..WIDE - 1).collect(),
+            at_least: true,
+            n: 1,
+        }];
+        stop_during_feasibility(&cons, &[], &limits, 2, || clock.expire(), Error::Timeout);
+    }
+
     /// The solver admits every buffer it makes before it makes it: a minimum and a
     /// maximum over the same 64 counts, and three of each over nested sets, whose pairs
     /// fill the pair list.
@@ -862,8 +1000,8 @@ mod tests {
     /// The solver reads the stop flag while it counts its pairs and while it fills them,
     /// before the search polls. Four minimums and 64 maximums over the same 64 counts
     /// leave the bounding of the counts under one interval of the flag, about 16,000
-    /// comparisons, and give each pair pass about a million. A budget of one node keeps
-    /// the search from reading the flag, and the pair list's admission tells the count
+    /// comparisons, and charge each pair pass about a million. A budget of zero nodes
+    /// keeps the search from reading the flag, and the pair list's admission tells the count
     /// from the fill, so the polls before it are the count's and those after it the
     /// fill's. The two passes test the same pairs and poll about as often.
     #[test]
@@ -895,8 +1033,8 @@ mod tests {
             }
             true
         };
-        let run = solve(N, cons.clone(), 1, &never, &mem);
-        assert!(matches!(run, Run::Bound), "one node bounds the search");
+        let run = solve(N, cons.clone(), 0, &never, &mem);
+        assert!(matches!(run, Run::Bound), "zero nodes bound the search");
         let at_poll = at_poll.into_inner();
         // before the pair list's reservation the scratch is the only one, after it two
         let before = at_poll.iter().filter(|&&t| t == 1).count();
@@ -918,7 +1056,7 @@ mod tests {
                 held.set(held.get() + d);
                 true
             };
-            let run = solve(N, cons.clone(), 1, &stop, &mem);
+            let run = solve(N, cons.clone(), 0, &stop, &mem);
             assert!(
                 matches!(run, Run::Stopped),
                 "a stop at poll {at} propagates"

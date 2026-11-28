@@ -233,6 +233,12 @@ and misses only the SWRL rule and enumeration probes. Item 1303 records that one
 axiom needing case analysis sends an otherwise eligible ontology whose data properties
 occur only outside OWL 2 EL to Tier D. Tier D leaves those data axioms out.
 
+Item 1529 polls the classifier's stop check during the datatype solver's search.
+The search shares a 1,024-visit interval across nodes, constraint pairs, individual
+constraints and their counts, including comparisons within a single membership scan.
+Cancellation and deadline expiry end the search with a stopped outcome and release its
+temporary reservations.
+
 Item 768 delivers phase 3 of [the datatype checker](#the-datatype-checker) for unrooted
 runs without counting. A run whose Tier D gate fails only for its data properties, or
 whose Tier D would leave axioms out for their data restrictions, builds as before and then
@@ -6161,6 +6167,9 @@ The counts make no assumption about which witnesses are the same value, so two
 existentials under a functional property are satisfiable with one value in the meet of
 their ranges, and large minimums need no enumeration of witnesses. A search past its
 bound answers that the bound was passed, which the callers treat as their work bounds.
+The search polls for cancellation and deadline expiry at entry and after at most 1,024
+visits, with one interval across nodes and the scans within each node. A stop uses the
+classifier's cancellation or deadline handling.
 
 **The theory rule.** A context's clauses hold data atoms like any other atoms over x, and
 the context's units held in the EL index count as clauses with an empty body. The rule
