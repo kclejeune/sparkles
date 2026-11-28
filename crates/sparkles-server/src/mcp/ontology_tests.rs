@@ -289,3 +289,320 @@ async fn a_small_listing_fits_the_least_budget() {
     assert_eq!(out["axioms"].as_array().unwrap().len(), 1, "{out}");
     assert!(serde_json::to_vec(&out).unwrap().len() <= 1024);
 }
+
+const HIERARCHY: &str = "@prefix ex: <http://ex.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:onto a owl:Ontology .
+ex:Professor a owl:Class ; rdfs:label \"Professor\"@en .
+ex:Person a owl:Class .
+ex:Agent a owl:Class .
+ex:Course a owl:Class .
+ex:teaches a owl:ObjectProperty ; rdfs:domain ex:Professor ; rdfs:range ex:Course .
+ex:Professor rdfs:subClassOf ex:Person .
+ex:Person rdfs:subClassOf ex:Agent .
+ex:alice a ex:Professor ; ex:teaches ex:cs101 .
+ex:cs101 a ex:Course .
+";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ontology_entities_and_entity_reports() {
+    let server = writable(McpConfig::default());
+    let ds = server.state.get("t").unwrap();
+    ds.dataset.clear().unwrap();
+    load(&ds, HIERARCHY);
+    let mut c = Client::start(server);
+
+    // List all entities and filter by kind with pagination
+    let out = c
+        .structured("ontology_entities", json!({"kind": "Class"}))
+        .await;
+    assert_eq!(out["total"], 4, "{out}");
+    assert_eq!(out["next"], Value::Null, "{out}");
+    let iris: Vec<&str> = out["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["iri"].as_str().unwrap())
+        .collect();
+    assert!(iris.contains(&"http://ex.org/Professor"), "{iris:?}");
+    assert!(iris.contains(&"http://ex.org/Agent"), "{iris:?}");
+
+    let page1 = c
+        .structured(
+            "ontology_entities",
+            json!({"kind": "Class", "limit": 2, "offset": 0}),
+        )
+        .await;
+    assert_eq!(page1["entities"].as_array().unwrap().len(), 2, "{page1}");
+    assert_eq!(page1["next"], 2, "{page1}");
+    let page2 = c
+        .structured(
+            "ontology_entities",
+            json!({"kind": "Class", "limit": 2, "offset": 2}),
+        )
+        .await;
+    assert_eq!(page2["entities"].as_array().unwrap().len(), 2, "{page2}");
+    assert_eq!(page2["next"], Value::Null, "{page2}");
+
+    // Single entity report with prefixed name, labels, and assertions
+    let prof = c
+        .structured(
+            "ontology_entity",
+            json!({"iri": "ex:Professor", "assertions": true}),
+        )
+        .await;
+    assert_eq!(prof["iri"], "http://ex.org/Professor", "{prof}");
+    assert_eq!(prof["kinds"], json!(["Class"]), "{prof}");
+    assert_eq!(prof["labels"][0]["@value"], "Professor", "{prof}");
+    assert_eq!(prof["assertions"], true, "{prof}");
+    assert_eq!(
+        prof["class"]["superClasses"][0]["ofn"], "ex:Person",
+        "{prof}"
+    );
+    assert_eq!(prof["class"]["instances"][0]["ofn"], "ex:alice", "{prof}");
+
+    // ObjectProperty entity report with kind filter
+    let prop = c
+        .structured(
+            "ontology_entity",
+            json!({"iri": "http://ex.org/teaches", "kind": "ObjectProperty"}),
+        )
+        .await;
+    assert_eq!(prop["kinds"], json!(["ObjectProperty"]), "{prop}");
+    assert_eq!(
+        prop["objectProperty"]["domains"][0]["ofn"], "ex:Professor",
+        "{prop}"
+    );
+    assert_eq!(
+        prop["objectProperty"]["ranges"][0]["ofn"], "ex:Course",
+        "{prop}"
+    );
+
+    // Individual report with assertions
+    let alice = c
+        .structured(
+            "ontology_entity",
+            json!({"iri": "ex:alice", "assertions": true}),
+        )
+        .await;
+    assert_eq!(alice["kinds"], json!(["NamedIndividual"]), "{alice}");
+    assert!(
+        alice["namedIndividual"]["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["ofn"] == "ex:Professor"),
+        "{alice}"
+    );
+    assert!(
+        alice["namedIndividual"]["assertions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["type"] == "ObjectPropertyAssertion"),
+        "{alice}"
+    );
+
+    // Absent entity returns not-found
+    let (_, err) = c
+        .error("ontology_entity", json!({"iri": "http://ex.org/Missing"}))
+        .await;
+    assert_eq!(err["code"], "not-found", "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ontology_entities_and_entity_respect_byte_budget() {
+    let mut data = String::from(ONTO);
+    for i in 0..40 {
+        data.push_str(&format!(
+            "ex:LongClassNameNumber{i:02} a owl:Class ; rdfs:comment \"{}\" .\n",
+            "x".repeat(60)
+        ));
+    }
+    let cfg = McpConfig {
+        max_bytes: 1024,
+        ..McpConfig::default()
+    };
+    let mut c = Client::start(server_with(&[("t", &[data.as_str()])], cfg));
+    let out = c
+        .structured("ontology_entities", json!({"kind": "Class"}))
+        .await;
+    assert!(serde_json::to_vec(&out).unwrap().len() <= 1024, "{out}");
+    assert!(out["next"].is_u64(), "{out}");
+    assert!(out["entities"].as_array().unwrap().len() < 40, "{out}");
+
+    // Single entity report exceeding byte budget returns budget-result-bytes
+    let big = format!(
+        "{ONTO}\nex:Professor rdfs:comment \"{}\" .",
+        "y".repeat(2000)
+    );
+    let cfg = McpConfig {
+        max_bytes: 1024,
+        ..McpConfig::default()
+    };
+    let mut c = Client::start(server_with(&[("t", &[big.as_str()])], cfg));
+    let (_, err) = c
+        .error("ontology_entity", json!({"iri": "http://ex.org/Professor"}))
+        .await;
+    assert_eq!(err["code"], "budget-result-bytes", "{err}");
+}
+
+#[cfg(feature = "reasoning")]
+#[tokio::test(flavor = "multi_thread")]
+async fn ontology_tools_read_inferences_and_freshness() {
+    let cfg = McpConfig {
+        allow_update: true,
+        ..McpConfig::default()
+    };
+    let server = writable(cfg);
+    let ds = server.state.get("t").unwrap();
+    ds.dataset.clear().unwrap();
+    load(&ds, HIERARCHY);
+    let mut c = Client::start(server.clone());
+
+    // Before materialization: inferences reports included=false
+    let out = c
+        .structured(
+            "ontology_axioms",
+            json!({"type": "SubClassOf", "inferences": true}),
+        )
+        .await;
+    assert_eq!(out["inferences"]["included"], false, "{out}");
+    assert!(
+        !out["axioms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["ofn"] == "SubClassOf(ex:Professor ex:Agent)"),
+        "{out}"
+    );
+
+    // Edit refuses inferences
+    let (_, err) = c
+        .error(
+            "ontology_axioms",
+            json!({"add": ["SubClassOf(ex:Course owl:Thing)"], "inferences": true}),
+        )
+        .await;
+    assert_eq!(err["code"], "bad-argument", "{err}");
+
+    // Materialize RDFS inferences
+    ds.dataset
+        .reasoning()
+        .run(&sparkles::reasoning::ReasonRequest {
+            profile: sparkles_reasoner::Profile::Rdfs,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Fresh materialized inferences appear in axioms, entities, and entity reports
+    let out = c
+        .structured(
+            "ontology_axioms",
+            json!({"type": "SubClassOf", "about": "ex:Professor", "inferences": true}),
+        )
+        .await;
+    assert_eq!(out["inferences"]["included"], true, "{out}");
+    assert_eq!(out["inferences"]["profile"], "rdfs", "{out}");
+    assert_eq!(out["inferences"]["stale"], false, "{out}");
+    assert!(
+        out["axioms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["ofn"] == "SubClassOf(ex:Professor ex:Agent)"),
+        "{out}"
+    );
+
+    let ents = c
+        .structured("ontology_entities", json!({"inferences": true}))
+        .await;
+    assert_eq!(ents["inferences"]["included"], true, "{ents}");
+    assert_eq!(ents["inferences"]["stale"], false, "{ents}");
+
+    let prof = c
+        .structured(
+            "ontology_entity",
+            json!({"iri": "ex:Professor", "inferences": true}),
+        )
+        .await;
+    assert_eq!(prof["inferences"]["included"], true, "{prof}");
+    assert_eq!(prof["inferences"]["stale"], false, "{prof}");
+    assert!(
+        prof["class"]["superClasses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["ofn"] == "ex:Agent"),
+        "{prof}"
+    );
+
+    // A new commit makes the materialization stale
+    load(
+        &ds,
+        "<http://ex.org/NewClass> a <http://www.w3.org/2002/07/owl#Class> .",
+    );
+    let stale = c
+        .structured(
+            "ontology_entity",
+            json!({"iri": "ex:Professor", "inferences": true}),
+        )
+        .await;
+    assert_eq!(stale["inferences"]["included"], true, "{stale}");
+    assert_eq!(stale["inferences"]["stale"], true, "{stale}");
+    assert!(
+        stale["inferences"]["commitsSince"].as_u64().unwrap_or(0) >= 1,
+        "{stale}"
+    );
+
+    // A caller whose graph grants hide urn:x-sparkles:inferred sees no inferences
+    let hidden =
+        Principal::local().hiding_graphs(&[sparkles::handles::ontology::INFERRED_GRAPH.into()]);
+    let call_as = |tool: &str, args: Value| -> Value {
+        let mut map = serde_json::Map::new();
+        for (k, v) in args.as_object().unwrap() {
+            map.insert(k.clone(), v.clone());
+        }
+        let mut call = super::super::Call {
+            arrived: Instant::now(),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            request_id: "visibility".into(),
+            principal: hidden.clone(),
+            headers: None,
+            held: None,
+            grant: None,
+            preparation: None,
+        };
+        match server.run_now(tool, map, &mut call).unwrap() {
+            super::super::Outcome::Structured(v) => v,
+            _ => panic!("expected structured output"),
+        }
+    };
+    let hidden_ent = call_as(
+        "ontology_entity",
+        json!({"iri": "ex:Professor", "inferences": true}),
+    );
+    assert_eq!(hidden_ent["inferences"]["included"], false, "{hidden_ent}");
+    assert!(
+        !hidden_ent["class"]["superClasses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["ofn"] == "ex:Agent"),
+        "{hidden_ent}"
+    );
+    let hidden_ax = call_as(
+        "ontology_axioms",
+        json!({"type": "SubClassOf", "about": "ex:Professor", "inferences": true}),
+    );
+    assert_eq!(hidden_ax["inferences"]["included"], false, "{hidden_ax}");
+    assert!(
+        !hidden_ax["axioms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["ofn"] == "SubClassOf(ex:Professor ex:Agent)"),
+        "{hidden_ax}"
+    );
+}

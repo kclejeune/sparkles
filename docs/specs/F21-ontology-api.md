@@ -716,15 +716,18 @@ writes before it commits. `SparklesOnt` also runs the native operations over one
 **Reads with inferences.** A read with `inferences` adds the graph
 `urn:x-sparkles:inferred` to the graphs read while the dataset records a
 materialization. The flag is `OntologyRequest::inferences` in Rust, `inferences=true` on
-the summary, axioms and check routes, and an argument of that name in the bindings. An
-axiom listing about an entity then includes the materialized closure, such as the
+the summary, axioms, entities, entity and check routes, `--inferences` on
+`sparkles ontology summary`, `axioms`, `entities`, `entity` and `check`, `inferences` on
+the MCP tools `ontology_axioms`, `ontology_entities` and `ontology_entity`, and an
+argument of that name in the bindings. An
+axiom listing or entity report then includes the materialized closure, such as the
 transitive superclasses of a class. `Opened::inferences` and the answers' `inferences`
 member give the materialization's profile and the freshness at the state read, which is
 the staleness that the `Sparkles-Inferences` header gives a query. Without a
 materialization the read covers the asserted axioms and says that it included no
 inferences. It never runs the reasoner. An axiom that the inferred graph holds names that
-graph among its origins. Edits and diffs refuse the flag, since they change and compare
-the asserted axioms.
+graph among its origins. Edits, classifications, offline file checks and diffs refuse the
+flag, since they change, classify or compare the asserted axioms.
 
 **The OWL 2 RL warning.** A materialization under `owl-rl` reads the terminology of its
 input graphs and their dataset imports in the state it reads, once it holds the writer
@@ -860,10 +863,12 @@ annotations and, for each kind, the accessors of that kind, with each expression
 functional-style syntax and in its JSON form. With `assertions`, it streams the
 instances of a class and the types, equalities, inequalities and property assertions of
 an individual from the store, at most `limit` of each. Each stream reports an assertion
-once for every graph that holds it. Python's `Dataset.ontology`, Node.js's `dataset.ontology`
-and the JVM's `SparklesOnt` and `DatasetGraphSparkles.ontology()` have both operations.
+once for every graph that holds it. Python's `Dataset.ontology`, Node.js's `dataset.ontology`,
+the JVM's `SparklesOnt` and `DatasetGraphSparkles.ontology()`, the CLI commands
+`sparkles ontology entities` and `sparkles ontology entity`, and the read-only MCP tools
+`ontology_entities` and `ontology_entity` have both operations, with caller-scoped graph
+visibility, result byte budgets on MCP and optional materialized `inferences` reads.
 The JVM's `SparklesOnt` also gains `removeEntity`, which the bindings table now lists.
-The CLI and the MCP tool do not have the two operations, roadmap item 578.
 
 Python's `sparkles.owl` and Node.js's `owl` namespace hold typed constructors named
 after the functional-style forms, one for each of the 37 axiom types and each class

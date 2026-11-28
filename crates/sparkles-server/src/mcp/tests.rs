@@ -733,6 +733,10 @@ async fn a03_tool_list() {
             "find_evidence_dependents",
             #[cfg(feature = "ontology")]
             "ontology_axioms",
+            #[cfg(feature = "ontology")]
+            "ontology_entities",
+            #[cfg(feature = "ontology")]
+            "ontology_entity",
             "read_chunks",
             "list_sources",
             "ingest_profile",
@@ -757,20 +761,19 @@ async fn a03_tool_list() {
     {
         expected.insert(at + offset, (def.name, def.input));
     }
-    // the listing-only ontology tool (its own tests check the schema's content)
+    // the ontology tools (their own tests check the schemas' content)
     #[cfg(feature = "ontology")]
     {
         let at = expected
             .iter()
             .position(|(n, _)| *n == "read_chunks")
             .unwrap();
-        expected.insert(
-            at,
-            (
-                "ontology_axioms",
-                super::ontology::tool_def(&McpConfig::default()).input,
-            ),
-        );
+        for (offset, def) in super::ontology::tool_defs(&McpConfig::default())
+            .into_iter()
+            .enumerate()
+        {
+            expected.insert(at + offset, (def.name, def.input));
+        }
     }
     // every tool that reads a dataset also takes `branch` (C17 §5.7)
     let br = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$","description":"Work on this branch of the dataset instead of main (see list_branches). Your grants apply on the branch as they do on main."});

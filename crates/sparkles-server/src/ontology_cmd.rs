@@ -13,7 +13,10 @@ use clap::{Args, Subcommand};
 use serde_json::{Value as J, json};
 use sparkles::handles::ontology::classify::ClassifyRequest;
 use sparkles::handles::ontology::file::OntologyFile;
-use sparkles::handles::ontology::wire::{ClassificationView, classification_body, reports_body};
+use sparkles::handles::ontology::wire::{
+    ClassificationView, EntityQuery, classification_body, entities_body, entity_body,
+    parse_entity_kinds, reports_body,
+};
 use sparkles::handles::ontology::{
     self as onto, CheckRequest, EditRequest, OntologyRequest, check_opened,
 };
@@ -31,6 +34,9 @@ pub enum OntologyCmd {
         at: Target,
         #[command(flatten)]
         read: Read,
+        /// Also read the materialized inferences in urn:x-sparkles:inferred
+        #[arg(long)]
+        inferences: bool,
         /// text or json
         #[arg(long, default_value = "text")]
         format: String,
@@ -41,6 +47,9 @@ pub enum OntologyCmd {
         at: Target,
         #[command(flatten)]
         read: Read,
+        /// Also read the materialized inferences in urn:x-sparkles:inferred
+        #[arg(long)]
+        inferences: bool,
         /// Axiom types, comma separated (SubClassOf,EquivalentClasses,…)
         #[arg(long = "type", value_name = "TYPES")]
         types: Option<String>,
@@ -59,6 +68,52 @@ pub enum OntologyCmd {
         #[arg(long, default_value = "ofn")]
         format: String,
     },
+    /// The entities declared or, in a lenient read, typed by use
+    Entities {
+        #[command(flatten)]
+        at: Target,
+        #[command(flatten)]
+        read: Read,
+        /// Also read the materialized inferences in urn:x-sparkles:inferred
+        #[arg(long)]
+        inferences: bool,
+        /// Entity kinds, comma separated (Class,ObjectProperty,DataProperty,AnnotationProperty,Datatype,NamedIndividual)
+        #[arg(long)]
+        kind: Option<String>,
+        /// The most entities listed
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Skip this many entities
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// text or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// What the ontology says about one entity IRI
+    Entity {
+        /// The entity IRI (or prefixed name with the dataset's prefixes)
+        iri: String,
+        #[command(flatten)]
+        at: Target,
+        #[command(flatten)]
+        read: Read,
+        /// Also read the materialized inferences in urn:x-sparkles:inferred
+        #[arg(long)]
+        inferences: bool,
+        /// Answer one entity kind only (Class, ObjectProperty, DataProperty, AnnotationProperty, Datatype or NamedIndividual)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Also stream the assertions the store holds (instances, types, equalities, property assertions)
+        #[arg(long)]
+        assertions: bool,
+        /// The most entries each streamed assertion list holds
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// text or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
     /// Check the OWL 2 profiles; exits with status 1 when the ontology is outside one
     Check {
         /// An ontology file to check without a database (Turtle, RDF/XML, OWL
@@ -72,6 +127,9 @@ pub enum OntologyCmd {
         at: Target,
         #[command(flatten)]
         read: Read,
+        /// Also read the materialized inferences in urn:x-sparkles:inferred
+        #[arg(long)]
+        inferences: bool,
         /// The profiles: el, ql, rl, dl or all, comma separated
         #[arg(long, default_value = "dl")]
         profile: String,
@@ -273,21 +331,34 @@ impl Read {
 /// Run a command; the exit status of `check` is 1 when a report does not conform.
 pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
     match cmd {
-        OntologyCmd::Summary { at, read, format } => {
+        OntologyCmd::Summary {
+            at,
+            read,
+            inferences,
+            format,
+        } => {
             let j = match local(&at)? {
                 Some(loc) => {
                     let ds = crate::open_dataset(loc, opts)?;
-                    let req = read.request()?;
+                    let mut req = read.request()?;
+                    req.inferences = inferences;
                     let o = ds.ontology().open(&req, &Default::default())?;
                     summary_body(&name_of(loc), &o, &req, &renderer(&ds))
                 }
-                None => remote_get(&at, "", &read.query())?,
+                None => {
+                    let mut q = read.query();
+                    if inferences {
+                        q.push(("inferences".into(), "true".into()));
+                    }
+                    remote_get(&at, "", &q)?
+                }
             };
             print_summary(&j, &format)
         }
         OntologyCmd::Axioms {
             at,
             read,
+            inferences,
             types,
             about,
             assertions,
@@ -301,7 +372,8 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             match local(&at)? {
                 Some(loc) => {
                     let ds = crate::open_dataset(loc, opts)?;
-                    let req = read.request()?;
+                    let mut req = read.request()?;
+                    req.inferences = inferences;
                     let o = ds.ontology().open(&req, &Default::default())?;
                     let q = AxiomQuery {
                         types: types.as_deref().map(onto::parse_axiom_types).transpose()?,
@@ -341,6 +413,9 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 }
                 None => {
                     let mut q = read.query();
+                    if inferences {
+                        q.push(("inferences".into(), "true".into()));
+                    }
                     if let Some(t) = types {
                         q.push(("type".into(), t));
                     }
@@ -371,17 +446,136 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             }
             Ok(())
         }
+        OntologyCmd::Entities {
+            at,
+            read,
+            inferences,
+            kind,
+            limit,
+            offset,
+            format,
+        } => {
+            if !["text", "json"].contains(&format.as_str()) {
+                bail!("unknown --format {format}: text or json");
+            }
+            if limit == 0 || limit > MAX_LIMIT {
+                bail!("--limit must be an integer from 1 to {MAX_LIMIT}");
+            }
+            let j = match local(&at)? {
+                Some(loc) => {
+                    let ds = crate::open_dataset(loc, opts)?;
+                    let mut req = read.request()?;
+                    req.inferences = inferences;
+                    let kinds = kind.as_deref().map(parse_entity_kinds).transpose()?;
+                    let o = ds.ontology().open(&req, &Default::default())?;
+                    entities_body(&name_of(loc), &o, &req, kinds.as_ref(), limit, offset)
+                }
+                None => {
+                    let mut q = read.query();
+                    if inferences {
+                        q.push(("inferences".into(), "true".into()));
+                    }
+                    if let Some(k) = kind {
+                        q.push(("kind".into(), k));
+                    }
+                    q.push(("limit".into(), limit.to_string()));
+                    q.push(("offset".into(), offset.to_string()));
+                    remote_get(&at, "/entities", &q)?
+                }
+            };
+            print_entities(&j, &format)
+        }
+        OntologyCmd::Entity {
+            iri,
+            at,
+            read,
+            inferences,
+            kind,
+            assertions,
+            limit,
+            format,
+        } => {
+            if !["text", "json"].contains(&format.as_str()) {
+                bail!("unknown --format {format}: text or json");
+            }
+            if limit == 0 || limit > MAX_LIMIT {
+                bail!("--limit must be an integer from 1 to {MAX_LIMIT}");
+            }
+            let parsed_kind = match &kind {
+                None => None,
+                Some(k) => Some(owl::EntityKind::parse(k).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--kind must be one of {}, not '{k}'",
+                        owl::EntityKind::ALL.map(|k| k.name()).join(", ")
+                    )
+                })?),
+            };
+            let trimmed = iri.trim_start_matches('<').trim_end_matches('>');
+            if trimmed.is_empty() {
+                bail!("entity IRI must not be empty");
+            }
+            let j = match local(&at)? {
+                Some(loc) => {
+                    let ds = crate::open_dataset(loc, opts)?;
+                    let prefixes = ds.prefixes();
+                    let expanded = trimmed
+                        .split_once(':')
+                        .and_then(|(p, l)| prefixes.get(p).map(|ns| format!("{ns}{l}")))
+                        .filter(|_| !trimmed.contains("://"))
+                        .unwrap_or_else(|| trimmed.to_string());
+                    let mut req = read.request()?;
+                    req.inferences = inferences;
+                    let o = ds.ontology().open(&req, &Default::default())?;
+                    let q = EntityQuery {
+                        iri: expanded,
+                        kind: parsed_kind,
+                        assertions,
+                        limit,
+                    };
+                    entity_body(
+                        &name_of(loc),
+                        &o,
+                        &req,
+                        &renderer(&ds),
+                        &q,
+                        &Default::default(),
+                    )?
+                }
+                None => {
+                    let mut q = read.query();
+                    if inferences {
+                        q.push(("inferences".into(), "true".into()));
+                    }
+                    q.push(("iri".into(), trimmed.to_string()));
+                    if let Some(k) = kind {
+                        q.push(("kind".into(), k));
+                    }
+                    if assertions {
+                        q.push(("assertions".into(), "true".into()));
+                    }
+                    q.push(("limit".into(), limit.to_string()));
+                    remote_get(&at, "/entity", &q)?
+                }
+            };
+            print_entity(&j, &format)
+        }
         OntologyCmd::Check {
             file,
             output,
             at,
             read,
+            inferences,
             profile,
             no_assertions,
             max_violations,
             format,
             rest,
         } => {
+            if file.is_some() && inferences {
+                bail!(
+                    "--inferences reads a database's materialized inferences: name --loc or --server, not a FILE"
+                );
+            }
             let chain = chain_head(&file, &at, &rest, &output)?;
             let profiles = onto::parse_profiles(&profile)?;
             if profiles.is_empty() {
@@ -408,7 +602,8 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 (Some(f), None) => check_file(&f, &read, &check)?,
                 (None, Some(loc)) => {
                     let ds = crate::open_dataset(loc, opts.clone())?;
-                    let req = read.request()?;
+                    let mut req = read.request()?;
+                    req.inferences = inferences;
                     let o = ds.ontology().open(&req, &Default::default())?;
                     let reports = check_opened(&o, &check, &Default::default())?;
                     check_body(
@@ -422,6 +617,9 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 }
                 (None, None) => {
                     let mut body = read.body();
+                    if inferences {
+                        body["inferences"] = json!(true);
+                    }
                     body["profiles"] =
                         json!(profiles.iter().map(|p| p.as_str()).collect::<Vec<_>>());
                     body["assertions"] = json!(!no_assertions);
@@ -1059,6 +1257,39 @@ fn remote_post(_: &Target, _: &str, _: &J) -> Result<J> {
     bail!("--server: built without the remote client (cargo feature \"auth\")")
 }
 
+fn format_inferences(j: &J) -> Option<String> {
+    let inf = j.get("inferences")?.as_object()?;
+    if inf.get("included").and_then(J::as_bool) != Some(true) {
+        return Some("none (no materialization)".to_string());
+    }
+    let profile = inf.get("profile").and_then(J::as_str).unwrap_or("unknown");
+    let graph = inf
+        .get("graph")
+        .and_then(J::as_str)
+        .unwrap_or("urn:x-sparkles:inferred");
+    let reason = inf
+        .get("reason")
+        .and_then(J::as_str)
+        .filter(|r| !r.is_empty());
+    let freshness = match inf.get("stale").and_then(J::as_bool) {
+        Some(false) => "fresh".to_string(),
+        Some(true) => {
+            let commits = inf.get("commitsSince").and_then(J::as_u64);
+            match (commits, reason) {
+                (Some(n), Some(r)) => format!("stale, {n} commits since ({r})"),
+                (Some(n), None) => format!("stale, {n} commits since"),
+                (None, Some(r)) => format!("stale ({r})"),
+                (None, None) => "stale".to_string(),
+            }
+        }
+        None => match reason {
+            Some(r) => format!("freshness unknown ({r})"),
+            None => "freshness unknown".to_string(),
+        },
+    };
+    Some(format!("{profile} ({freshness}, {graph})"))
+}
+
 fn print_summary(j: &J, format: &str) -> Result<()> {
     match format {
         "json" => println!("{}", serde_json::to_string_pretty(j)?),
@@ -1078,6 +1309,9 @@ fn print_summary(j: &J, format: &str) -> Result<()> {
                 .filter_map(J::as_str)
                 .collect();
             println!("graphs:    {}", graphs.join(" "));
+            if let Some(inf) = format_inferences(j) {
+                println!("inferences: {inf}");
+            }
             println!("axioms:    {}", j["axiomCount"]);
             for (t, n) in j["axioms"].as_object().into_iter().flatten() {
                 println!("  {t:<32} {n}");
@@ -1112,10 +1346,188 @@ fn print_summary(j: &J, format: &str) -> Result<()> {
     Ok(())
 }
 
+fn print_entities(j: &J, format: &str) -> Result<()> {
+    match format {
+        "json" => println!("{}", serde_json::to_string_pretty(j)?),
+        "text" => {
+            if let Some(inf) = format_inferences(j) {
+                println!("inferences: {inf}");
+            }
+            let list = j["entities"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            for e in list {
+                println!(
+                    "{:<20} {}",
+                    e["kind"].as_str().unwrap_or(""),
+                    e["iri"].as_str().unwrap_or("")
+                );
+            }
+            if let Some(next) = j["next"].as_u64() {
+                println!(
+                    "({} of {} shown; next --offset {})",
+                    list.len(),
+                    j["total"].as_u64().unwrap_or(list.len() as u64),
+                    next
+                );
+            }
+        }
+        f => bail!("unknown --format {f}: text or json"),
+    }
+    Ok(())
+}
+
+fn format_literal(l: &J) -> String {
+    let val = l["@value"].as_str().unwrap_or("");
+    if let Some(lang) = l["@language"].as_str() {
+        format!("\"{val}\"@{lang}")
+    } else if let Some(ty) = l["@type"].as_str() {
+        format!("\"{val}\"^^<{ty}>")
+    } else {
+        format!("\"{val}\"")
+    }
+}
+
+fn print_ofn_list(heading: &str, arr: &J) {
+    let items: Vec<&str> = arr
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x["ofn"].as_str().or_else(|| x.as_str()))
+        .collect();
+    if !items.is_empty() {
+        println!("  {heading}:");
+        for item in items {
+            println!("    {item}");
+        }
+    }
+}
+
+fn print_entity(j: &J, format: &str) -> Result<()> {
+    match format {
+        "json" => println!("{}", serde_json::to_string_pretty(j)?),
+        "text" => {
+            println!("entity:     {}", j["iri"].as_str().unwrap_or(""));
+            let kinds: Vec<&str> = j["kinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(J::as_str)
+                .collect();
+            println!("kinds:      {}", kinds.join(", "));
+            if let Some(inf) = format_inferences(j) {
+                println!("inferences: {inf}");
+            }
+            let labels = j["labels"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if !labels.is_empty() {
+                println!("labels:");
+                for l in labels {
+                    println!("  {}", format_literal(l));
+                }
+            }
+            let anns = j["annotations"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !anns.is_empty() {
+                println!("annotations:");
+                for a in anns {
+                    println!("  {}", a["ofn"].as_str().unwrap_or(""));
+                }
+            }
+            if let Some(c) = j.get("class").filter(|v| v.is_object()) {
+                println!("class:");
+                print_ofn_list("superClasses", &c["superClasses"]);
+                print_ofn_list("subClasses", &c["subClasses"]);
+                print_ofn_list("equivalentClasses", &c["equivalentClasses"]);
+                print_ofn_list("disjointClasses", &c["disjointClasses"]);
+                if let Some(dus) = c["disjointUnions"].as_array().filter(|a| !a.is_empty()) {
+                    println!("  disjointUnions:");
+                    for du in dus {
+                        let members: Vec<&str> = du
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x["ofn"].as_str())
+                            .collect();
+                        println!("    {}", members.join(", "));
+                    }
+                }
+                if let Some(keys) = c["keys"].as_array().filter(|a| !a.is_empty()) {
+                    println!("  keys:");
+                    for k in keys {
+                        let ops: Vec<&str> = k["objectProperties"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x["ofn"].as_str())
+                            .collect();
+                        let dps: Vec<&str> = k["dataProperties"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(J::as_str)
+                            .collect();
+                        println!("    object=[{}] data=[{}]", ops.join(", "), dps.join(", "));
+                    }
+                }
+                print_ofn_list("instances", &c["instances"]);
+            }
+            if let Some(p) = j.get("objectProperty").filter(|v| v.is_object()) {
+                println!("objectProperty:");
+                print_ofn_list("domains", &p["domains"]);
+                print_ofn_list("ranges", &p["ranges"]);
+                print_ofn_list("superProperties", &p["superProperties"]);
+                print_ofn_list("subProperties", &p["subProperties"]);
+                print_ofn_list("equivalentProperties", &p["equivalentProperties"]);
+                print_ofn_list("disjointProperties", &p["disjointProperties"]);
+                print_ofn_list("inverseProperties", &p["inverseProperties"]);
+                print_ofn_list("characteristics", &p["characteristics"]);
+            }
+            if let Some(p) = j.get("dataProperty").filter(|v| v.is_object()) {
+                println!("dataProperty:");
+                print_ofn_list("domains", &p["domains"]);
+                print_ofn_list("ranges", &p["ranges"]);
+                print_ofn_list("superProperties", &p["superProperties"]);
+                print_ofn_list("subProperties", &p["subProperties"]);
+                print_ofn_list("equivalentProperties", &p["equivalentProperties"]);
+                print_ofn_list("disjointProperties", &p["disjointProperties"]);
+                if p["functional"].as_bool() == Some(true) {
+                    println!("  functional: true");
+                }
+            }
+            if let Some(p) = j.get("annotationProperty").filter(|v| v.is_object()) {
+                println!("annotationProperty:");
+                print_ofn_list("superProperties", &p["superProperties"]);
+                print_ofn_list("subProperties", &p["subProperties"]);
+                print_ofn_list("domains", &p["domains"]);
+                print_ofn_list("ranges", &p["ranges"]);
+            }
+            if let Some(d) = j.get("datatype").filter(|v| v.is_object()) {
+                println!("datatype:");
+                print_ofn_list("definitions", &d["definitions"]);
+            }
+            if let Some(i) = j.get("namedIndividual").filter(|v| v.is_object()) {
+                println!("namedIndividual:");
+                print_ofn_list("types", &i["types"]);
+                print_ofn_list("sameIndividuals", &i["sameIndividuals"]);
+                print_ofn_list("differentIndividuals", &i["differentIndividuals"]);
+                print_ofn_list("assertions", &i["assertions"]);
+            }
+            if j["truncated"].as_bool() == Some(true) {
+                println!("truncated:  yes");
+            }
+        }
+        f => bail!("unknown --format {f}: text or json"),
+    }
+    Ok(())
+}
+
 fn print_check(j: &J, format: &str) -> Result<()> {
     match format {
         "json" => println!("{}", serde_json::to_string_pretty(j)?),
         "text" => {
+            if let Some(inf) = format_inferences(j) {
+                println!("inferences: {inf}");
+            }
             for r in j["reports"].as_array().into_iter().flatten() {
                 let title = r["title"].as_str().unwrap_or("");
                 if r["conforms"].as_bool() == Some(true) {

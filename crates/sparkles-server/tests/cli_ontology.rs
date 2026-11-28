@@ -2093,3 +2093,257 @@ fn ontology_writers_remote_server_stdout_formats() {
         }
     }
 }
+
+const INFER_DATA: &str = r#"@prefix : <http://ex.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:o a owl:Ontology .
+:Professor a owl:Class ; rdfs:label "Professor"@en .
+:Person a owl:Class .
+:Agent a owl:Class .
+:Course a owl:Class .
+:teaches a owl:ObjectProperty ; rdfs:domain :Professor ; rdfs:range :Course .
+:Professor rdfs:subClassOf :Person .
+:Person rdfs:subClassOf :Agent .
+:alice a :Professor ; :teaches :cs101 .
+:cs101 a :Course .
+"#;
+
+#[test]
+fn entities_entity_and_inferences_over_cli() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::write(dir.join("onto.ttl"), INFER_DATA).unwrap();
+    let o = sparkles(dir, &["load", "--loc", "db", "onto.ttl"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+
+    // Entities listing (text & json, kind filter, pagination)
+    let o = sparkles(
+        dir,
+        &["ontology", "entities", "--loc", "db", "--kind", "Class"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(
+        s.contains("Class") && s.contains("http://ex.org/Professor"),
+        "{s}"
+    );
+    assert!(!s.contains("http://ex.org/teaches"), "{s}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology", "entities", "--loc", "db", "--kind", "Class", "--limit", "2", "--offset",
+            "0", "--format", "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["total"], 4, "{j}");
+    assert_eq!(j["entities"].as_array().unwrap().len(), 2, "{j}");
+    assert_eq!(j["next"], 2, "{j}");
+
+    // Entity report (text & json, assertions)
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "http://ex.org/Professor",
+            "--loc",
+            "db",
+            "--assertions",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("entity:     http://ex.org/Professor"), "{s}");
+    assert!(s.contains("kinds:      Class"), "{s}");
+    assert!(s.contains("superClasses:"), "{s}");
+    assert!(s.contains(":Person"), "{s}");
+    assert!(s.contains("instances:"), "{s}");
+    assert!(s.contains(":alice"), "{s}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "http://ex.org/Professor",
+            "--loc",
+            "db",
+            "--assertions",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["iri"], "http://ex.org/Professor", "{j}");
+    assert_eq!(j["assertions"], true, "{j}");
+    assert_eq!(j["class"]["instances"][0]["ofn"], ":alice", "{j}");
+
+    // Missing entity fails
+    let o = sparkles(
+        dir,
+        &["ontology", "entity", "http://ex.org/Missing", "--loc", "db"],
+    );
+    assert_ne!(o.status.code(), Some(0));
+
+    // Offline file check refuses --inferences
+    let o = sparkles(dir, &["ontology", "check", "onto.ttl", "--inferences"]);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(err(&o).contains("--inferences"), "{}", err(&o));
+
+    // Before materialization: --inferences reports included=false
+    let o = sparkles(dir, &["ontology", "summary", "--loc", "db", "--inferences"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(out(&o).contains("inferences: none"), "{}", out(&o));
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "summary",
+            "--loc",
+            "db",
+            "--inferences",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], false, "{j}");
+
+    // Materialize RDFS inferences via `sparkles infer`
+    let o = sparkles(dir, &["infer", "--loc", "db", "--profile", "rdfs"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+
+    // Fresh inferences in summary, axioms, entities, entity, and check
+    let o = sparkles(dir, &["ontology", "summary", "--loc", "db", "--inferences"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("inferences: rdfs (fresh,"), "{s}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "axioms",
+            "--loc",
+            "db",
+            "--inferences",
+            "--type",
+            "SubClassOf",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+    assert!(
+        j["axioms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["ofn"] == "SubClassOf(:Professor :Agent)"),
+        "{j}"
+    );
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "http://ex.org/Professor",
+            "--loc",
+            "db",
+            "--inferences",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+    assert!(
+        j["class"]["superClasses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["ofn"] == ":Agent"),
+        "{j}"
+    );
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "check",
+            "--loc",
+            "db",
+            "--inferences",
+            "--profile",
+            "el",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        matches!(o.status.code(), Some(0 | 1)),
+        "{} {}",
+        out(&o),
+        err(&o)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "check",
+            "--loc",
+            "db",
+            "--inferences",
+            "--profile",
+            "el",
+        ],
+    );
+    assert!(
+        matches!(o.status.code(), Some(0 | 1)),
+        "{} {}",
+        out(&o),
+        err(&o)
+    );
+    assert!(out(&o).contains("inferences: rdfs (fresh,"), "{}", out(&o));
+
+    // Write another triple so inferences become stale
+    std::fs::write(
+        dir.join("extra.ttl"),
+        "@prefix : <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n:Extra a owl:Class .\n",
+    )
+    .unwrap();
+    let o = sparkles(dir, &["load", "--loc", "db", "extra.ttl"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "http://ex.org/Professor",
+            "--loc",
+            "db",
+            "--inferences",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("inferences: rdfs (stale,"), "{s}");
+}
