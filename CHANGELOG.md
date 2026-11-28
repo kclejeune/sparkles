@@ -54,6 +54,13 @@ asserted property. Runs that need to count a loop still fall back and report
 excluded axioms. `ore_ont_12107` gives HermiT's taxonomy with no excluded axioms
 with counting and a raised work limit.
 
+### Factored object keys in rooted classification
+
+Set `SPARKLES_ROOTED_FACTORED_KEYS=1` to try a rooted object-key reduction that
+generates one family of class axioms per named subject. A two-property key over
+64 names generates 256 inclusions. Pair enumeration remains the default because
+factoring can increase saturation work and cause a rooted run to fall back.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in

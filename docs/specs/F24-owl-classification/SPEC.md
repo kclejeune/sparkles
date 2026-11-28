@@ -95,6 +95,35 @@ The equality cut preserves the conclusions of the implemented calculus and polls
 for stops while scanning redundant partners. It remains opt-in while routing
 and work-bound failures leave development taxonomies incomplete.
 
+Item 1522 adds `SPARKLES_ROOTED_FACTORED_KEYS=1` for the factored reduction of
+object keys in a rooted run. For each key, a fresh class `N` marks the canonical
+representatives of the original named signature through `{i} ⊑ N`. For each named
+subject `b` and property `r_j`, `{b} ⊓ C ⊑ ∀r_j.V_jb` marks its values when
+`b` belongs to the key class `C`. The inclusion
+`N ⊓ C ⊓ ⋂_j ∃r_j.(N ⊓ V_jb) ⊑ {b}` identifies named instances that share a
+named value on each property. Each property can have its own witness. Only the
+original named signature supplies the markers. The generated hub and elements
+denoted solely by anonymous individuals supply none.
+
+An original model extends by taking `N` to contain exactly the original named
+denotations and taking each `V_jb` to contain the forced values, or to be empty
+when `b` falls outside `C`. A model of the new inclusions satisfies the original
+key because its shared named values belong to both `N` and the corresponding
+`V_jb`. The proof allows aliases. For at least two names, the factored reduction
+generates `n(m + 2)` inclusions per key over `n` names and `m` properties, subject
+to the memory and axiom limits. Each generated inclusion retains the source
+key's provenance.
+
+The default remains pair enumeration. The factored run agrees with HermiT on
+the completed generated cases, including sparse keys newly admitted at 64
+names. It derives more conclusions even where the reduction in the input
+makes classification faster. On the paired two-property case with nine names,
+it reaches the rooted work bound while the pair encoding finishes. The
+[comparison](../../benchmarks/el-classification/RESULTS.md#factored-object-keys-in-rooted-classification)
+records the approximate crossover and controls.
+[Item 1545](../../ROADMAP.md#tier-3-big-bets) follows encoding selection for dense
+keys and integration with item 1227's nominal subject bound.
+
 Item 719 adds partial-classification controls and display to the Ontology Workbench. Both the explicit inferred-tree run and the class frame accept a partial-answer toggle, a microsecond-precision bounded deadline in seconds sent as the `timeout` query parameter (blank omits the override and uses the server default) and the `cautious` or `eager` expansion strategy on `POST /$/ontology/{ds}/classify`. When a partial answer returns, the Workbench displays the partial status with its tier, open-class count and any excluded-axiom or unmapped-triple gaps, marks classes in the `incomplete` set as open in the inferred class tree (including accessible row names) and marks the selected class from `entity.incomplete` or `frame.incomplete` in the class frame, while rendering `unknown` consistency distinctly from `consistent` and `inconsistent` verdicts. Partial tree responses keep only their first page with a single-page partial truncation notice distinct from the 50,000-node browser cap, and open-class list sample caps are reported on both partial and finished incomplete runs. Both the explicit tree and the class frame reject unrequested partial answers, and the class frame also rejects any partial projection that advertises shared retention.
 
 Integer, decimal and rational literals use exact arbitrary-precision canonical values,
@@ -6513,8 +6542,9 @@ axioms satisfies the key, since two named instances of C that share a named valu
 property make every marker hold. The reduction has about m·n³/2 axioms for n named
 individuals. When the keys' reductions pass the smaller of 131,072 axioms and one axiom
 per 2 KiB of the memory budget, the ontology is not rewritten at all and takes its default
-answer, which is about 60 individuals for a key with one property. Keys over data
-properties wait on item 1385.
+answer, which is about 60 individuals for a key with one property. This is the default
+encoding. [Item 1522](#outcome) describes the diagnostic factored encoding. Keys over
+data properties wait on item 1385.
 
 The first reduction gave each named individual b a fresh property `W_b` with `⊤ ⊑
 ∃W_b.{b}`, so that any element could see b, and marked shared values through

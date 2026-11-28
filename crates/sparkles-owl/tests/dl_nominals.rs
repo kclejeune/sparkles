@@ -573,6 +573,150 @@ fn a_key_with_a_disjunction_of_its_class_still_merges_the_individuals() {
     );
 }
 
+/// Test the diagnostic switch in an isolated process so parallel tests keep their own
+/// configuration and use the same entry point as callers.
+fn with_factored_keys(test_name: &str, test: impl FnOnce()) {
+    const SWITCH: &str = "SPARKLES_ROOTED_FACTORED_KEYS";
+    if std::env::var_os(SWITCH).is_some_and(|value| value == "1") {
+        test();
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name])
+        .env(SWITCH, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn an_object_key_uses_distinct_witnesses_for_forward_and_inverse_roles() {
+    with_factored_keys(
+        "an_object_key_uses_distinct_witnesses_for_forward_and_inverse_roles",
+        || {
+            let body = "HasKey(:K (:p ObjectInverseOf(:q)) ())
+                    ClassAssertion(:K :a)
+                    ClassAssertion(:K :b)
+                    ObjectPropertyAssertion(:p :a :v)
+                    ObjectPropertyAssertion(:p :b :vAlias)
+                    SameIndividual(:v :vAlias)
+                    ObjectPropertyAssertion(:q :w :a)
+                    ObjectPropertyAssertion(:q :w :b)
+                    DifferentIndividuals(:v :w)
+                    ClassAssertion(:G :a)
+                    EquivalentClasses(:B ObjectOneOf(:b))";
+            check(body, &[("B", "G")], &[("G", "B")]);
+            let out = rooted(&format!("{body} DifferentIndividuals(:a :b)"), false, &[]);
+            assert_eq!(out.consistency, Consistency::Inconsistent);
+
+            let input = axioms(body);
+            let alias = input
+                .iter()
+                .find(|ax| matches!(ax.kind, AxiomKind::SameIndividual(_)))
+                .unwrap();
+            let mut classifier = Classifier::of(&input);
+            let limits = Limits {
+                rooted_merge: true,
+                ..rooted_limits()
+            };
+            let merged = classifier.classify(&limits).unwrap();
+            assert!(merged.complete);
+            assert!(merged.taxonomy.is_subclass(&c("B"), &c("G")));
+
+            classifier.remove([alias]);
+            let split = classifier.classify(&limits).unwrap();
+            assert!(split.complete);
+            assert!(!split.taxonomy.is_subclass(&c("B"), &c("G")));
+            let fresh = Classifier::of(input.iter().filter(|ax| *ax != alias))
+                .classify(&limits)
+                .unwrap();
+            assert_eq!(split.taxonomy, fresh.taxonomy);
+
+            classifier.add([alias]);
+            let remerged = classifier.classify(&limits).unwrap();
+            assert!(remerged.complete);
+            assert_eq!(remerged.taxonomy, merged.taxonomy);
+        },
+    );
+}
+
+#[test]
+fn a_shared_object_key_value_must_denote_a_named_individual() {
+    with_factored_keys(
+        "a_shared_object_key_value_must_denote_a_named_individual",
+        || {
+            let body = "HasKey(:K (:p :q) ())
+                    ClassAssertion(:K :a)
+                    ClassAssertion(:K :b)
+                    ObjectPropertyAssertion(:p :a :v)
+                    ObjectPropertyAssertion(:p :b :v)
+                    ObjectPropertyAssertion(:q :a _:shared)
+                    ObjectPropertyAssertion(:q :b _:shared)
+                    ClassAssertion(:G :a)
+                    EquivalentClasses(:B ObjectOneOf(:b))
+                    Declaration(NamedIndividual(:w))";
+            check(body, &[], &[("B", "G")]);
+            check(
+                &format!("{body} SubClassOf(ObjectOneOf(_:shared) ObjectOneOf(:w))"),
+                &[("B", "G")],
+                &[("G", "B")],
+            );
+        },
+    );
+}
+
+#[test]
+fn a_key_with_the_universal_property_only_identifies_named_subjects() {
+    with_factored_keys(
+        "a_key_with_the_universal_property_only_identifies_named_subjects",
+        || {
+            // The top-property hub and the input anonymous individual are outside the
+            // key's named subject set. The anonymous instance is disjoint from the class of :a.
+            let body = "HasKey(:K (owl:topObjectProperty) ())
+                    ClassAssertion(:K :a)
+                    ClassAssertion(:K :b)
+                    ClassAssertion(:K _:w)
+                    ClassAssertion(:NamedSide :a)
+                    ClassAssertion(:AnonymousSide _:w)
+                    DisjointClasses(:NamedSide :AnonymousSide)
+                    EquivalentClasses(:B ObjectOneOf(:b))";
+            check(body, &[("B", "NamedSide")], &[("NamedSide", "B")]);
+        },
+    );
+}
+
+#[test]
+fn at_most_one_can_join_the_named_values_of_an_object_key() {
+    with_factored_keys(
+        "at_most_one_can_join_the_named_values_of_an_object_key",
+        || {
+            let body = "HasKey(:K (:p :q) ())
+                    ClassAssertion(:K :a)
+                    ClassAssertion(:K :b)
+                    ObjectPropertyAssertion(:p :a :v)
+                    ObjectPropertyAssertion(:p :b :v)
+                    ObjectPropertyAssertion(:q :a :wa)
+                    ObjectPropertyAssertion(:q :b :wb)
+                    ObjectPropertyAssertion(:q :holder :wa)
+                    ObjectPropertyAssertion(:q :holder :wb)
+                    ClassAssertion(:G :a)
+                    EquivalentClasses(:B ObjectOneOf(:b))";
+            check_subsumptions(body, true, &[], &[("B", "G")]);
+            check_subsumptions(
+                &format!("{body} ClassAssertion(ObjectMaxCardinality(1 :q) :holder)"),
+                true,
+                &[("B", "G")],
+                &[("G", "B")],
+            );
+        },
+    );
+}
+
 #[test]
 fn keys_are_a_taxonomy_with_no_class_of_the_reduction() {
     let out = rooted(
@@ -1098,17 +1242,38 @@ fn a_functional_property_above_the_universal_property_goes_to_the_horn_rules() {
 }
 
 #[test]
-fn a_key_past_the_budget_of_its_reduction_is_left_as_it_is() {
-    // seventy individuals make about 170,000 axioms of one key, past the bound of 131,072
+fn a_key_past_the_budget_of_the_default_reduction_is_left_as_it_is() {
+    if std::env::var_os("SPARKLES_ROOTED_FACTORED_KEYS").is_some_and(|value| value == "1") {
+        return;
+    }
     let mut body = String::from("HasKey(:K (:p) ())\n");
     for i in 0..70 {
         body.push_str(&format!("ClassAssertion(:K :i{i})\n"));
     }
-    // the key keeps the rooted run away, and the EL rules take it as they do without the
-    // option and leave the union out
     let left = declined(&body, true);
     assert_eq!(left.len(), 1, "{left:?}");
     assert!(left[0].contains("ObjectUnionOf"), "{left:?}");
+}
+
+#[test]
+fn an_object_key_over_sixty_four_names_completes() {
+    with_factored_keys("an_object_key_over_sixty_four_names_completes", || {
+        let mut body = String::from(
+            "HasKey(:K (:p :q) ())
+             ClassAssertion(:K :a)
+             ClassAssertion(:K :b)
+             ObjectPropertyAssertion(:p :a :v)
+             ObjectPropertyAssertion(:p :b :v)
+             ObjectPropertyAssertion(:q :a :w)
+             ObjectPropertyAssertion(:q :b :w)
+             ClassAssertion(:G :a)
+             EquivalentClasses(:B ObjectOneOf(:b))",
+        );
+        for i in 0..60 {
+            body.push_str(&format!("\nDeclaration(NamedIndividual(:spare{i}))"));
+        }
+        check(&body, &[("B", "G")], &[("G", "B")]);
+    });
 }
 
 #[test]
@@ -2572,9 +2737,13 @@ fn a_key_beside_an_assertion_outside_owl_2_el_keeps_the_run_from_being_rooted() 
 
 #[test]
 fn a_key_past_the_budget_of_its_reduction_keeps_the_run_from_being_rooted() {
-    // seventy-one individuals put the key's reduction past its bound, and none of them is
-    // in the EL part
-    let mut body = format!("{KEYED}\nHasKey(:B (:r) ())\n");
+    // Both encodings exceed the axiom cap. The default pair reduction declines
+    // before emitting any inclusions.
+    let mut body = format!("{KEYED}\nHasKey(:B (");
+    for i in 0..1850 {
+        body.push_str(&format!(" :r{i}"));
+    }
+    body.push_str(") ())\n");
     for i in 0..70 {
         body.push_str(&format!(
             "ClassAssertion(ObjectAllValuesFrom(:s :N) :i{i})\n"

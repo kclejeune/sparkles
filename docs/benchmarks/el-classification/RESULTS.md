@@ -163,6 +163,55 @@ The separate `ore_ont_7192` probe reaches a 120-second external deadline
 with either switch setting. It returns no taxonomy or internal-bound
 status.
 
+## Factored object keys in rooted classification
+
+The pair arm used base `dcdf472673` and the factored arm used prototype tree
+`8504c01e`. Its emitter matches the opt-in factored path. Both release
+builds ran on Boat worker `bx_6924hp6p` with one and four workers and the
+same rooted limits. Generated ontologies vary the number of original names and
+key properties. In the sparse family two individuals belong to the key
+class. In the paired family all individuals belong to it and nearby pairs
+share their key values. HermiT 1.4.5.519 checked the named signature,
+consistency, bottom classes, equivalences and subsumptions in both directions.
+
+Both encodings returned HermiT's exact taxonomy on every completed generated
+run. In two Boat rounds per configuration, sparse timings crossed over
+around 19–20 names. This band is approximate. The small sparse keys took
+longer with factoring, and the timing advantage for larger sparse keys was
+clearer at 24 names. The paired family had higher saturation costs with
+factoring in the cases that both encodings finished. Derived conclusions
+and completion at the work bound determine the default.
+
+The following approximate timings span two one-worker rounds on Boat. The work column
+counts every derived conclusion, including conclusions the store discards.
+The stored column counts clauses the store accepted, including later
+deletions. Peak RSS includes the input and process baseline.
+
+| Case | Generated inclusions, pair and factored | Derived conclusions, pair and factored | Stored clauses, pair and factored | Classification time, pair and factored | Peak RSS, pair and factored |
+| --- | ---: | ---: | ---: | --- | --- |
+| Sparse, 2 names and 1 property | 4 and 6 | 1,198 and 4,909 | 276 and 721 | 0.48–0.74 ms and 1.57 ms | 13.8 MiB and 13.7–13.9 MiB |
+| Sparse, 32 names and 2 properties | 32,302 and 128 | 1,843 and 28,276 | 507 and 3,153 | 65–121 ms and 9.7–11.5 ms | 140 MiB and 17.8 MiB |
+| Paired, 8 names and 2 properties | 490 and 32 | 53,008 and 501,052 | 11,009 and 24,134 | 28–31 ms and 139–145 ms | 41.9 MiB and 81.7–81.9 MiB |
+
+The factored sparse case with 64 names and two properties generates 256
+inclusions and finishes with HermiT's taxonomy after 41,364 conclusions in
+16–18 ms, at 23.7–23.8 MiB peak RSS. The pair encoding would generate 260,190
+inclusions and is refused by its size gate. The paired case with 64 names also
+passes the factored size gate and reaches the saturation work bound. In all
+measured paired cases from nine through 16 names, the pair encoding finishes
+within the work bound while the factored encoding starts again without the
+rooted rules. Fallback times are outside the completed-run comparison.
+
+The two builds return the same complete or fallback outcome on every
+unmodified control. With merging and equality splitting enabled for
+`shoi-022` and `shoi-042`, the 50 `shoi` and nine `dl1061` fixtures all give
+HermiT's exact taxonomies on both worker counts. The ORE 2015 DL development
+sample contains no object-key axioms. Both builds classify
+`ore_ont_15803` with HermiT's exact taxonomy after 3,779,775 conclusions and
+303,372 stored clauses on each worker count. The 12 smaller files with
+nominals or named individual declarations used as controls give the same
+incomplete outcomes in both builds.
+
 ## Agreement
 
 <a id="agreement"></a>
