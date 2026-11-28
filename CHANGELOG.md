@@ -164,6 +164,7 @@ for schema imports.
 Dataset quotas now exclude unused write-ahead log, delta vocabulary and change-log
 segment space independently for each branch. Change records and sealed segment indexes
 count toward the shared quota.
+
 ### Ordinary counting rule dispatch
 
 Role premises in ordinary counting look up maximum, lazy cardinality and

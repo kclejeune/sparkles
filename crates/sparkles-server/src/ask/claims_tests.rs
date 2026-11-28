@@ -2207,8 +2207,15 @@ async fn policy_scoped_text_search_ignores_excluded_hits_across_pushdown_thresho
     )
     .unwrap();
 
-    let below = mcp_tool(
+    // The debug build loads 4,102 subjects, so parallel CI load can pass the 30 s default.
+    let slow_mcp = crate::mcp::McpConfig {
+        default_timeout: std::time::Duration::from_secs(120),
+        max_timeout: std::time::Duration::from_secs(120),
+        ..crate::mcp::McpConfig::default()
+    };
+    let below = mcp_tool_with_cfg(
         &st,
+        slow_mcp.clone(),
         "community_reports",
         json!({ "query": "zephyr", "reviewPolicy": "main", "level": 0, "limit": 5 }),
     )
@@ -2233,8 +2240,9 @@ async fn policy_scoped_text_search_ignores_excluded_hits_across_pushdown_thresho
         .load(&[Source::from_bytes(bulk.into_bytes(), RdfFormat::TriG, None)])
         .unwrap();
 
-    let above = mcp_tool(
+    let above = mcp_tool_with_cfg(
         &st,
+        slow_mcp.clone(),
         "community_reports",
         json!({ "query": "zephyr", "reviewPolicy": "main", "level": 0, "limit": 5 }),
     )
@@ -2244,8 +2252,9 @@ async fn policy_scoped_text_search_ignores_excluded_hits_across_pushdown_thresho
 
     // Phase 3 (broad query matching > maxHits = 100 eligible reports): succeeds on both
     // policied and unpolicied paths without `507 budget-rows`.
-    let broad_policied = mcp_tool(
+    let broad_policied = mcp_tool_with_cfg(
         &st,
+        slow_mcp.clone(),
         "community_reports",
         json!({ "query": "overview", "reviewPolicy": "main", "level": 0, "limit": 5 }),
     )
@@ -2253,8 +2262,9 @@ async fn policy_scoped_text_search_ignores_excluded_hits_across_pushdown_thresho
     assert_eq!(broad_policied["ranking"], "search", "{broad_policied}");
     assert_eq!(broad_policied["reports"].as_array().unwrap().len(), 5);
 
-    let broad_unpolicied = mcp_tool(
+    let broad_unpolicied = mcp_tool_with_cfg(
         &st,
+        slow_mcp,
         "community_reports",
         json!({ "query": "overview", "level": 0, "limit": 5 }),
     )

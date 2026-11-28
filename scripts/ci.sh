@@ -41,6 +41,16 @@ set -euo pipefail
 main() {
   cd "$(dirname "$0")/.."
 
+  # .artifacts holds local evidence, logs and leases, which git must never track.
+  if git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+    tracked_artifacts=$(git ls-files .artifacts)
+    if [ -n "$tracked_artifacts" ]; then
+      echo "git tracks files under .artifacts; untrack them with git rm --cached:" >&2
+      printf '%s\n' "$tracked_artifacts" | head -20 >&2
+      exit 1
+    fi
+  fi
+
   full=(
     fmt:check ui:fmt:check node:fmt:check lint:shell lint:doc-paths api:check test:bench-scripts
     lint ui:check fmt:wasm py:lint jvm:lint node:lint
