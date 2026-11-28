@@ -374,7 +374,12 @@ impl<'a> Read<'a> {
                 use sparkles::sparql::ctx::DEFAULT_GRAPH_IRI;
                 use std::fmt::Write as _;
                 let mut opts = opts.clone();
-                let mut query = "SELECT ?g WHERE { ".to_owned();
+                let binding = |iri: &str| {
+                    oxrdf::NamedNode::new(iri)
+                        .map(oxrdf::Term::from)
+                        .map_err(|e| sparkles::Error::invalid(e.to_string()))
+                };
+                let mut query = "SELECT DISTINCT ?g WHERE { ".to_owned();
                 match graphs {
                     Graphs::Named(DEFAULT_GRAPH_IRI) if named.is_some() => return Ok(false),
                     Graphs::Named(DEFAULT_GRAPH_IRI) => query.push_str("?s ?p ?o . "),
@@ -385,17 +390,13 @@ impl<'a> Read<'a> {
                         {
                             return Ok(false);
                         }
-                        write!(query, "GRAPH <{graph}> {{ ?s ?p ?o }} ").expect("write to String");
+                        opts.initial_bindings.push(("g".into(), binding(graph)?));
+                        query.push_str("GRAPH ?g { ?s ?p ?o } ");
                     }
-                    _ if named.is_some() => query.push_str("GRAPH ?g { ?s ?p ?o } "),
-                    _ => query.push_str("{ ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } "),
+                    Graphs::Any if named.is_some() => query.push_str("GRAPH ?g { ?s ?p ?o } "),
+                    Graphs::Any => query.push_str("{ ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } "),
                 }
                 if let Some(iri) = focus {
-                    let binding = |iri: &str| {
-                        oxrdf::NamedNode::new(iri)
-                            .map(oxrdf::Term::from)
-                            .map_err(|e| sparkles::Error::invalid(e.to_string()))
-                    };
                     opts.initial_bindings.push(("focus".into(), binding(iri)?));
                     query.push_str("FILTER(isIRI(?s) && (?s = ?focus");
                     if let Some(ontology) = terms.ontology_iri.as_deref() {
@@ -410,10 +411,7 @@ impl<'a> Read<'a> {
                     }
                     query.push_str(" } ");
                 }
-                query.push('}');
-                if !matches!(graphs, Graphs::Unresolved(_)) {
-                    query.push_str(" LIMIT 1");
-                }
+                query.push_str("} LIMIT 1");
                 let mut cursor = sparkles::sparql::select_cursor(
                     snapshot.clone(),
                     &query,
@@ -421,13 +419,7 @@ impl<'a> Read<'a> {
                     &Default::default(),
                 )?;
                 while let Some(batch) = cursor.next_batch()? {
-                    for row in 0..batch.len() {
-                        if let Graphs::Unresolved(known) = graphs
-                            && let Some(TermRef::NamedNode(graph)) = batch.row(row)?.get(0)?
-                            && known.contains(graph.as_str())
-                        {
-                            continue;
-                        }
+                    if !batch.is_empty() {
                         return Ok(true);
                     }
                 }

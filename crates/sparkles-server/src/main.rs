@@ -4548,8 +4548,12 @@ fn run() -> Result<()> {
             };
             license.check(cut.blocked(
                 &resources,
-                catalog.as_ref(),
-                &mut resources::export::snapshot_coverage(&snap, None, |_| true),
+                catalog.as_deref(),
+                &mut resources::export::snapshot_coverage(
+                    &snap,
+                    None,
+                    resources::export::GraphSelection::All,
+                ),
             )?)?;
             let name = loc
                 .file_name()

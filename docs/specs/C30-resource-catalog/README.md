@@ -19,5 +19,6 @@ vocabulary graph bundles and IRI reservations. The
 Read the [design](SPEC.md), its [candidate phases](SPEC.md#candidate-phases), the
 [Phase 1 plan](SPEC.md#phase-1-catalog-model-licences-and-vocabularies) and its
 [acceptance gates](SPEC.md#acceptance-gates). The [Outcome](SPEC.md#outcome) records the
-delivery and its [Provenance](SPEC.md#provenance) the design sources. The export gates
-and the Croissant export are 525 and 526.
+delivery and its [Provenance](SPEC.md#provenance) the design sources. Item 526 tracks
+Croissant export. Items 1470 and 1471 track licence gates for discovery routes and
+offline repository copies.

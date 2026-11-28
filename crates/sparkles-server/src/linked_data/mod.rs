@@ -1446,17 +1446,6 @@ fn describe_blocked(
     let mut includes = |graphs: Graphs<'_>| match graphs {
         Graphs::Any => Ok(true), // a successful DESCRIBE already established visibility
         Graphs::Named(graph) => probe(graph),
-        Graphs::Unresolved(known) => {
-            if opts.default_graph_uris.is_empty() {
-                return Ok(true);
-            }
-            for graph in &opts.default_graph_uris {
-                if !known.contains(graph) && probe(graph)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
     };
     cut.blocked(&st.resources, Some(catalog), &mut includes)
 }

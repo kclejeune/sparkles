@@ -5412,6 +5412,11 @@ impl Store {
         self.annotations.lock().get(seq).cloned()
     }
 
+    /// Whether a retained source manifest annotation exists at or before the cut.
+    pub fn has_source_manifest(&self, through: u64) -> bool {
+        self.annotations.lock().has_source_manifest(through)
+    }
+
     /// Commit numbers with source manifests, newest first, through the given commit.
     #[doc(hidden)]
     pub fn source_manifest_commits(&self, through: u64, limit: usize) -> Vec<u64> {
@@ -5578,6 +5583,12 @@ impl Store {
     /// counts as a change.
     pub fn default_graph_changed(&self, after: u64, at: u64) -> bool {
         self.catalog.lock().default_graph_changed(after, at)
+    }
+
+    /// The most recent merge, replay or gap in retained commit provenance in
+    /// `(after, through]`. A pruned prefix ends immediately before the first record.
+    pub fn latest_provenance_break(&self, after: u64, through: u64) -> Option<u64> {
+        self.catalog.lock().latest_provenance_break(after, through)
     }
 
     /// A page of the commit catalog.

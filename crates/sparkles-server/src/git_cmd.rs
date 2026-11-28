@@ -171,21 +171,32 @@ pub fn run(cmd: GitCmd, opts: StoreOptions) -> Result<()> {
                 &out,
                 &export_opts,
                 |main, selected, commits| {
-                    if !export::applies(catalog.as_ref(), &name, main) {
+                    let head = *commits.end();
+                    if !export::applies(catalog.as_deref(), &name, main, head) {
                         return Ok(());
                     }
-                    let head = *commits.end();
                     let historical = *commits.start() != head || to_commit.is_some();
                     for commit in commits {
-                        let snap = if selected.head_commit().seq == commit {
-                            selected.snapshot()
-                        } else {
-                            main.snapshot_at_with_branch(
-                                selected,
-                                &At::Commit(commit),
-                                &HistoryOptions::default(),
-                            )?
-                            .0
+                        let mut snapshot = None;
+                        let mut includes = |graphs: export::Graphs<'_>| {
+                            let snap = if let Some(snap) = &snapshot {
+                                snap
+                            } else {
+                                let snap = if selected.head_commit().seq == commit {
+                                    selected.snapshot()
+                                } else {
+                                    main.snapshot_at_with_branch(
+                                        selected,
+                                        &At::Commit(commit),
+                                        &HistoryOptions::default(),
+                                    )?
+                                    .0
+                                };
+                                snapshot.insert(snap)
+                            };
+                            export::snapshot_coverage(snap, None, export::GraphSelection::All)(
+                                graphs,
+                            )
                         };
                         let cut = DatasetCut {
                             name: &name,
@@ -198,11 +209,7 @@ pub fn run(cmd: GitCmd, opts: StoreOptions) -> Result<()> {
                                 Versions::Current
                             },
                         };
-                        if cut.blocked(
-                            &resources,
-                            catalog.as_ref(),
-                            &mut export::snapshot_coverage(&snap, None, |_| true),
-                        )? {
+                        if cut.blocked(&resources, catalog.as_deref(), &mut includes)? {
                             return license.check(true);
                         }
                     }
@@ -264,8 +271,8 @@ pub fn run(cmd: GitCmd, opts: StoreOptions) -> Result<()> {
             };
             license.check(cut.blocked(
                 &resources,
-                catalog.as_ref(),
-                &mut export::snapshot_coverage(&snap, None, |_| true),
+                catalog.as_deref(),
+                &mut export::snapshot_coverage(&snap, None, export::GraphSelection::All),
             )?)?;
             let prefixes = selected.prefixes();
             let manifest = write_snapshot_git_tree(

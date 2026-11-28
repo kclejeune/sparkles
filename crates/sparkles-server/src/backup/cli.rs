@@ -1837,7 +1837,7 @@ fn create(
                 commit,
                 versions: Versions::Historical,
             };
-            let blocked = cut.backup(&resources, catalog.as_ref())?;
+            let blocked = cut.backup(&resources, catalog.as_deref())?;
             if blocked && license.license_policy == crate::resources::license::Policy::Enforce {
                 return Err(sparkles_backup::BackupError::new(
                     sparkles_backup::Code::LicensePolicyRefused,
@@ -2228,7 +2228,7 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
                                 commit,
                                 versions: export::Versions::Historical,
                             };
-                            if !cut.backup(&resources, license_catalog.as_ref())? {
+                            if !cut.backup(&resources, license_catalog.as_deref())? {
                                 return Ok(());
                             }
                             if license_policy == Policy::Enforce {

@@ -184,17 +184,24 @@ fn open_local(
             Versions::Current
         },
     };
-    let mut includes = export::snapshot_coverage(&snap, None, |id| {
-        if plan.graphs.is_empty() {
-            return plan.syntax.quads() || plan.merge || id == Id::DEFAULT_GRAPH;
-        }
-        plan.graphs.iter().any(|graph| match graph {
-            GraphSel::Default => id == Id::DEFAULT_GRAPH,
-            GraphSel::Named(iri) => snap.lookup_iri(iri) == Some(id),
+    let selected_ids: Vec<Id> = plan
+        .graphs
+        .iter()
+        .filter_map(|graph| match graph {
+            GraphSel::Default => Some(Id::DEFAULT_GRAPH),
+            GraphSel::Named(iri) => snap.lookup_iri(iri),
         })
-    });
+        .collect();
+    let selected = if !plan.graphs.is_empty() {
+        export::GraphSelection::Only(&selected_ids)
+    } else if plan.syntax.quads() || plan.merge {
+        export::GraphSelection::All
+    } else {
+        export::GraphSelection::Only(&[Id::DEFAULT_GRAPH])
+    };
+    let mut includes = export::snapshot_coverage(&snap, None, selected);
     a.license
-        .check(cut.blocked(&resources, catalog.as_ref(), &mut includes)?)?;
+        .check(cut.blocked(&resources, catalog.as_deref(), &mut includes)?)?;
     drop(includes);
     Ok((store, snap))
 }

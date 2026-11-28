@@ -270,6 +270,12 @@ impl Annotations {
         self.map.get(&seq)
     }
 
+    pub(crate) fn has_source_manifest(&self, through: u64) -> bool {
+        self.source_manifests
+            .first()
+            .is_some_and(|&seq| seq <= through)
+    }
+
     pub(crate) fn source_manifest_commits(&self, through: u64, limit: usize) -> Vec<u64> {
         self.source_manifests
             .range(..=through)

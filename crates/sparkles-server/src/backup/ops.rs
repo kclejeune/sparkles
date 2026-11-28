@@ -277,7 +277,7 @@ pub(super) fn backup_blocked(st: &AppState, ds: &Dataset, commit: u64) -> sparkl
         versions: Versions::Historical,
     };
     let catalog = export::read(&st.resources);
-    cut.backup(&st.resources, catalog.as_ref())
+    cut.backup(&st.resources, catalog.as_deref())
 }
 
 // ---------------------------------------------------------------- restore ------

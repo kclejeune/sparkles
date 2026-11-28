@@ -124,7 +124,8 @@ route.
 
 Obligations propagate through references. The obligations of a version are its own
 licence and, transitively, the licences of the versions it imports. Each graph of a
-dataset version adds the obligations of its source versions. The class of a graph is the
+dataset version adds the obligations of its source versions. The dataset's own
+obligations apply to every graph, including the default graph. The class of a graph is the
 most restrictive class among its obligations, in the order open, attribution,
 share-alike, restricted and unknown. `GET /$/resources/{id}/license` reports the
 obligations of a version for each graph, whether the data is redistributable and the
@@ -151,8 +152,11 @@ Backup policy runs apply the verdict to each dataset they capture.
 Read routes apply permissions before checking the data they can send. They combine
 matching catalog declarations with pins from the latest verified whole-graph source
 replacement at the selected snapshot. A later load of another graph leaves those pins
-in force. A fork uses its ancestor cut from main. Missing provenance after a merge,
-replay or pruning is unknown when it can affect the export. Item 1391 tracks retaining
+in force. A fork uses its ancestor cut from main. At a merge or replay, any graph
+with a retained source manifest at or before the break has unknown provenance until a
+new verified replacement settles it. Read routes need a verified manifest to
+attribute source terms to a graph. If pruning or sidecar damage removes that
+evidence, the gate can still apply catalog declarations. Item 1391 tracks retaining
 source provenance past pruning. Per-commit Git exports check the selected range.
 Repository backup creation also checks older source manifests because a backup can
 carry earlier data and source records.
@@ -361,9 +365,12 @@ The model, the licences, the propagation of obligations, the NOTICE, the DCAT
 description, the vocabulary header read and the prefix install follow the plan above.
 The header read runs through `CallerContext::read_options`, so it meets the server's
 query timeout and budgets. The install writes through the prefixes settings kind. The
-catalog reads its file on each request under one lock, which keeps it current after an
-operator edits the file and costs one parse of at most 16 MiB per request. That is
-small for an administrative catalog of at most 4,096 resources.
+administrative routes read the file under one lock and parse at most 16 MiB per
+request. Export checks on Unix reuse one parsed catalog while the file's identity
+and timestamps match, so they also pick up operator edits. Commit catalogs index
+the sequence numbers of retained merges and replays in memory. The index adds
+one sequence number per break and lets source checks find a break without paging
+through ordinary commits.
 
 A version of a dataset resource can record its graphs and their sources by hand.
 Phase 2 can also load that record as a recipe and record its provenance automatically.

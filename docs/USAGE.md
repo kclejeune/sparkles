@@ -915,8 +915,10 @@ written as one graph. `--at` dumps a past state. With `--server URL --dataset NA
 dump comes from the server's Graph Store endpoint in the syntax asked for. When the
 endpoint cannot give that subset in that syntax, the command reads selected graphs
 from one commit as N-Triples or reads the entire dataset as N-Quads, and converts locally.
-The `--out` file is written to a temporary
-file in its directory and replaces an existing file only when the dump completes.
+For separate graph requests, the pinned commit must remain readable until the dump
+finishes. Concurrent writes can expire it when history retention is short, and the
+server then returns `410 Gone`. The `--out` file is written to a temporary file in its
+directory and replaces an existing file only when the dump completes.
 
 Dumps, backup creation, `sparkles git export` and `sparkles git write-tree` accept
 `--license-policy warn|enforce`. Warn is the default and writes a warning to standard

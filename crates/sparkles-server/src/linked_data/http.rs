@@ -720,7 +720,7 @@ async fn ontology_document(
             return Err(not_found());
         }
         let catalog = super::export::read(&read.st.resources);
-        let warning = read.documentation_license(catalog.as_ref(), None, focus, &terms)?;
+        let warning = read.documentation_license(catalog.as_deref(), None, focus, &terms)?;
         let title = terms
             .ontology_iri
             .as_deref()

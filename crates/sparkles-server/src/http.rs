@@ -3796,14 +3796,16 @@ async fn gsp_on(
                             Versions::Current
                         },
                     };
-                    let mut includes =
-                        export::snapshot_coverage(&snap, view.as_deref(), |id| match what {
-                            Export::Graph(target) => id == target,
-                            Export::Union => id != Id::DEFAULT_GRAPH,
-                            Export::Dataset => true,
-                        });
+                    let selected = match &what {
+                        Export::Graph(target) => {
+                            export::GraphSelection::Only(std::slice::from_ref(target))
+                        }
+                        Export::Union => export::GraphSelection::Named,
+                        Export::Dataset => export::GraphSelection::All,
+                    };
+                    let mut includes = export::snapshot_coverage(&snap, view.as_deref(), selected);
                     let catalog = export::read(&st.resources);
-                    let blocked = cut.blocked(&st.resources, catalog.as_ref(), &mut includes)?;
+                    let blocked = cut.blocked(&st.resources, catalog.as_deref(), &mut includes)?;
                     let warning = export::http(policy, blocked, "graph-store")?;
                     drop(includes);
                     Ok((snap, what, resolved, view, warning))
@@ -5342,8 +5344,8 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
             let catalog = export::read(&st.resources);
             let blocked = cut.blocked(
                 &st.resources,
-                catalog.as_ref(),
-                &mut export::snapshot_coverage(&snap, None, |_| true),
+                catalog.as_deref(),
+                &mut export::snapshot_coverage(&snap, None, export::GraphSelection::All),
             )?;
             Ok((
                 snap,

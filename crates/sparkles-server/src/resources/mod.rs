@@ -31,7 +31,9 @@ use license::Class;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 /// The catalog's file in the data directory.
 pub const FILE: &str = "resources.json";
@@ -803,6 +805,27 @@ fn uses_format_2(c: &CatalogFile) -> bool {
     })
 }
 
+// Atomic replacements have a new inode. The change time also detects edits in
+// place and replacements that preserve the original modification time.
+fn same_catalog_file(a: &Metadata, b: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev()
+            && a.ino() == b.ino()
+            && a.len() == b.len()
+            && a.mtime() == b.mtime()
+            && a.mtime_nsec() == b.mtime_nsec()
+            && a.ctime() == b.ctime()
+            && a.ctime_nsec() == b.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 /// The catalog of a server: its file, or memory for a server without a data directory.
 pub struct Resources {
     loads: load::MemoryManifests,
@@ -810,6 +833,7 @@ pub struct Resources {
     path: Option<PathBuf>,
     /// the catalog in memory without a file; with one, the lock of read-modify-write
     mem: Mutex<CatalogFile>,
+    export_cache: Mutex<Option<(Metadata, Arc<CatalogFile>)>>,
 }
 
 impl Resources {
@@ -830,6 +854,7 @@ impl Resources {
             stop: Default::default(),
             path: (!dir.as_os_str().is_empty()).then(|| dir.join(FILE)),
             mem: Mutex::new(CatalogFile::default()),
+            export_cache: Mutex::new(None),
         }
     }
 
@@ -837,6 +862,10 @@ impl Resources {
         let Some(path) = &self.path else {
             return Ok(mem.clone());
         };
+        Self::load_file(path)
+    }
+
+    fn load_file(path: &Path) -> Result<CatalogFile> {
         let file = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -899,6 +928,35 @@ impl Resources {
     pub fn read(&self) -> Result<CatalogFile> {
         let mem = self.mem.lock();
         self.load(&mem)
+    }
+
+    pub(super) fn read_for_export(&self) -> Result<Arc<CatalogFile>> {
+        static EMPTY: LazyLock<Arc<CatalogFile>> = LazyLock::new(Arc::default);
+        let Some(path) = &self.path else {
+            let mem = self.mem.lock();
+            return if mem.resources.is_empty() {
+                Ok(EMPTY.clone())
+            } else {
+                Ok(Arc::new(mem.clone()))
+            };
+        };
+        let mut cache = self.export_cache.lock();
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *cache = None;
+                return Ok(EMPTY.clone());
+            }
+            Err(e) => return Err(Error::Unreadable(format!("{}: {e}", path.display()))),
+        };
+        if let Some((previous, catalog)) = &*cache
+            && same_catalog_file(previous, &metadata)
+        {
+            return Ok(catalog.clone());
+        }
+        let catalog = Arc::new(Self::load_file(path)?);
+        *cache = Some((metadata, catalog.clone()));
+        Ok(catalog)
     }
 
     /// Change the catalog: `f` changes a copy, which is checked whole and written.
