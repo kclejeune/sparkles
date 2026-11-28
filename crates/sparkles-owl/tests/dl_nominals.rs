@@ -3926,45 +3926,45 @@ fn a_rooted_run_that_merges_equal_individuals_finishes_shoi_022() {
         "merge OFF control should still exceed rooted bound on shoi-022"
     );
 
-    // Merge ON finishes original shoi-022 across all 4 configs × dl_steps {true, false}
-    // and matches HermiT's full taxonomy exactly.
-    for dl_steps in [true, false] {
-        for (threads, expansion) in CONFIGS {
-            let at = format!("shoi-022 {threads}t {expansion:?} dl_steps={dl_steps}");
-            let mut k = Classifier::of(&doc.axioms);
-            let out = k
-                .classify(&Limits {
-                    threads,
-                    expansion,
-                    rooted: true,
-                    rooted_merge: true,
-                    // the merge finishes shoi-022 within the bound with item 1231's repair
-                    // off, which item 1338 follows
-                    rooted_marker_repair: false,
-                    rooted_decline: true,
-                    dl_steps,
-                    ..Limits::default()
-                })
-                .unwrap();
-            assert!(out.complete, "{at}: expected complete: {:?}", out.stats);
-            assert!(
-                !out.stats.dl_rooted_over && !out.stats.dl_rooted_declined,
-                "{at}: unexpected fallback: {:?}",
-                out.stats
-            );
-            assert!(k.excluded().is_empty(), "{at}: {:?}", k.excluded());
-            assert_eq!(out.consistency, Consistency::Consistent, "{at}");
-            assert_eq!(out.stats.dl_rooted_restarts, 1, "{at}: {:?}", out.stats);
-            assert_eq!(out.stats.dl_rooted_merged, 2, "{at}: {:?}", out.stats);
-            assert!(out.stats.dl_rooted_spent > 0, "{at}: {:?}", out.stats);
-            assert!(
-                out.stats.dl_rooted_spent + out.stats.dl_work <= (1 << 19),
-                "{at}: total work exceeded bound: {:?}",
-                out.stats
-            );
-            let got = taxonomy_subsumptions(&out, &classes);
-            assert_eq!(got, want, "{at}: taxonomy differs from HermiT");
-        }
+    // Keep the full repair-off control and check the default stepped cautious
+    // configuration with the repair on.
+    let configs = [true, false]
+        .into_iter()
+        .flat_map(|steps| CONFIGS.map(|(threads, expansion)| (steps, threads, expansion, false)))
+        .chain([(true, 1, Expansion::Cautious, true)]);
+    for (dl_steps, threads, expansion, repair) in configs {
+        let at = format!("shoi-022 {threads}t {expansion:?} dl_steps={dl_steps} repair={repair}");
+        let mut k = Classifier::of(&doc.axioms);
+        let out = k
+            .classify(&Limits {
+                threads,
+                expansion,
+                rooted: true,
+                rooted_merge: true,
+                rooted_marker_repair: repair,
+                rooted_decline: !repair,
+                dl_steps,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert!(out.complete, "{at}: expected complete: {:?}", out.stats);
+        assert!(
+            !out.stats.dl_rooted_over && !out.stats.dl_rooted_declined,
+            "{at}: unexpected fallback: {:?}",
+            out.stats
+        );
+        assert!(k.excluded().is_empty(), "{at}: {:?}", k.excluded());
+        assert_eq!(out.consistency, Consistency::Consistent, "{at}");
+        assert_eq!(out.stats.dl_rooted_restarts, 1, "{at}: {:?}", out.stats);
+        assert_eq!(out.stats.dl_rooted_merged, 2, "{at}: {:?}", out.stats);
+        assert!(out.stats.dl_rooted_spent > 0, "{at}: {:?}", out.stats);
+        assert!(
+            out.stats.dl_rooted_spent + out.stats.dl_work <= (1 << 19),
+            "{at}: total work exceeded bound: {:?}",
+            out.stats
+        );
+        let got = taxonomy_subsumptions(&out, &classes);
+        assert_eq!(got, want, "{at}: taxonomy differs from HermiT");
     }
 }
 
@@ -5377,8 +5377,7 @@ fn all_50_shoi_fixtures_complete_within_bound_and_match_hermit_with_rooted_eq_sp
                     rooted: true,
                     rooted_merge: true,
                     rooted_eq_split: true,
-                    // shoi-022 finishes within the bound with item 1231's repair off, which
-                    // item 1338 follows
+                    // This sweep is the repair-off control for the split prototype.
                     rooted_marker_repair: false,
                     rooted_decline: true,
                     ..Limits::default()

@@ -705,13 +705,63 @@ all sets, with 1.20 times on `av`, 1.26 times on the fixtures and 4.4 times on i
 family. On `p2`, `g2` and `g6`, 93 to 98% of the added conclusions are the conclusion that
 each notice of a held literal charges, and most of those notices send no marker and return
 no clause. On `av` and `ps` the products of returned clauses and their consequences make up
-about half. Item 1337 follows the cost of the notices. Three repeated runs with
+about half. Three repeated runs with
 `--no-dl-steps` on four threads, whose saturation does run four workers, on six sets, among
 them `av`, `ps` and the fixtures, and a run through `Classifier` on nine sets give no
 answer that differs from HermiT. On the forest set a run through `Classifier` claims the
 same 976 answers with and without the repair. The 18 forest answers that it does not claim
 against the saturation's pass the rooted bound without the repair too. The repair's
 completeness is not proved, which item 823 records for the rooted run as a whole.
+
+Item 1337 defers a holder notice when its literal is already a processed live root unit and
+the root has yet to index a return body containing it. A ground trigger eligible for the
+deferral is an extended atom, role atom or equality over constants. It is published only
+after the root processes and offers the ordinary fact. A newly registered context receives
+the fact through the root's registration replay. A clause that subsumes a root unit has an
+empty body and a subset of its singleton head. Duplicate units are rejected and the empty
+clause makes the root bottom. The rules that invalidate packed local heads do not touch
+these extended literals. Thus the unit supplies every marker destination for which the
+repair would suppress the marker. Ordinary successor markers still follow their own edges.
+
+The holder records its first occurrence before trying to append to the deferred vector.
+The append and the root's detachment of that vector use the same lock. Before matching a
+root clause whose entire body consists of ground triggers, including a denial, the root
+closes deferral for each literal of the body and indexes every detached holder. The match
+therefore sees every holder whose append preceded the detachment. A holder that sees the
+closed entry sends its ordinary notice, and that notice finds the newly indexed body when
+the root processes it. A return body that arrived before the unit keeps the literal out of
+the deferred set from the start. A later eligible premise in a holder still replays clauses
+that have already returned there. These arrival cases preserve the marker and return
+obligations of item 1231.
+
+Deferred notices occupy only their holder vectors until a return asks for them. They
+avoid an outbox entry, a root activation for that message and the root's holder indexing
+and scans. The repair charges the vector capacity, admits holder indexes before restoring
+a vector and polls as it restores them. The vector stays charged until it is dropped.
+The table belongs to the same attempt as the root clauses, so a merge restart or split
+starts with its own notice state.
+
+On the 33 generated sets used for item 1231, the deferral keeps every rooted answer that
+the baseline claims and adds the four-thread eager result for s2-g2-061. The two existing
+s2-g2-150 disagreements with HermiT remain. Over the 34,810 claims in both builds, work
+falls from 138,971,723 to 137,083,052 conclusions, and the median change in peak estimated
+memory per claim is a decrease of 0.10%. With shared facts and merging, the one-thread
+borrowed-input run of ore_ont_14924 finishes after 325,143 conclusions, against 587,367
+under a raised bound before the change. The owned classifier gives the same HermiT
+taxonomy in 325,926 conclusions when asked for one cautious or four eager threads.
+
+Item 1338 checks the prototypes with the repair enabled. The cautious merge-only run of
+shoi-022 finishes after 510,508 conclusions. With shared facts and merging the stepped
+eager run finishes after 503,918. The fixture with 300 different individuals finishes
+after 471,887, including the work before its merge restart. HermiT refuses anonymous
+individuals in the two singleton class expressions in that fixture. Giving those
+individuals fresh names preserves its class entailments, since a model supplies the two
+witnesses and no axiom tests whether they have names. Its taxonomy agrees with the
+classifier's on the original fixture. All 50 shoi fixtures also finish with HermiT's
+taxonomies with shared facts, merging and equality splitting enabled. The eager
+merge-only run of shoi-022 still exceeds the default bound. It finishes after 532,653
+conclusions under a raised bound, and item 1425 follows its roughly 16,000 returned
+products.
 
 Item 1247 moved the repair's state out of the contexts. A run that uses the repair makes
 one table with the repair's first use and charges it to the memory budget. Each context

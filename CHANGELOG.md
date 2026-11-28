@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Deferred marker notices in rooted classification
+
+The marker repair defers notices of processed root units until a ground return body
+needs them. With shared facts and merging, the borrowed-input run of ore_ont_14924
+finishes after 325,143 conclusions and gives HermiT's taxonomy. The cautious merge-only
+run of shoi-022 and the 300-different-individuals fixture finish within the rooted bound
+with repair enabled. Item 1425 tracks the returned products that still take the eager
+merge-only run of shoi-022 past the bound.
+
 ### Rooted OWL cardinality counting
 
 A rooted run with counting enabled includes role atoms from the local element
