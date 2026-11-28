@@ -2606,3 +2606,8 @@ The [F24 outcome](../../specs/F24-owl-classification/SPEC.md#outcome) records th
 conclusion counts and HermiT agreement checks for item 1250's ground-body cut across 104
 generated input files with the selection off. Those figures are synthetic conclusion
 counts rather than benchmark-host timings.
+
+Item 1251's [F24 outcome](../../specs/F24-owl-classification/SPEC.md#outcome) records the
+nested-condition subset with the marker repair off, with only its sends, and with its
+default returns. All 144 classifications agree exactly with HermiT 1.4.5. The maximum
+with the default repair is 147,952 conclusions against the default bound of 524,288.

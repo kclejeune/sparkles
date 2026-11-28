@@ -6209,3 +6209,105 @@ fn local_maximum_keeps_the_alternative_of_a_disjunctive_qualifier() {
         &[("Ans", "A")],
     );
 }
+
+/// HermiT entails Demand ⊑ Answer through both branches of a ground disjunction.
+/// Reversing the class declarations exercises both orders of its residual ground atoms.
+#[test]
+fn a_deferred_ground_holder_preserves_disjunctive_residues() {
+    let source = include_str!("fixtures/rooted-1251-residue.ofn");
+    let forward = "Declaration(Class(:G0))\nDeclaration(Class(:L))\nDeclaration(Class(:H1))";
+    let reverse = "Declaration(Class(:H1))\nDeclaration(Class(:L))\nDeclaration(Class(:G0))";
+    let demand = Class::new("http://example.org/n#Demand");
+    let answer = Class::new("http://example.org/n#Answer");
+    assert!(source.contains(forward));
+    for input in [
+        source.to_string(),
+        source.replace(forward, reverse).replace(
+            "SubClassOf(:G0 owl:Thing)\nSubClassOf(:L owl:Thing)\nSubClassOf(:H1 owl:Thing)",
+            "SubClassOf(:H1 owl:Thing)\nSubClassOf(:L owl:Thing)\nSubClassOf(:G0 owl:Thing)",
+        ),
+    ] {
+        let ax = ofn_read::parse(&input).unwrap().axioms;
+        for (threads, expansion) in [(1, Expansion::Cautious), (4, Expansion::Eager)] {
+            let mut classifier = Classifier::of(&ax);
+            let out = classifier
+                .classify(&Limits {
+                    threads,
+                    expansion,
+                    rooted: true,
+                    ..Limits::default()
+                })
+                .unwrap();
+            assert!(rooted_claim(&classifier, &out));
+            assert_eq!(out.consistency, Consistency::Consistent);
+            assert!(out.taxonomy.is_subclass(&demand, &answer));
+            assert!(!out.taxonomy.is_unsatisfiable(&demand));
+        }
+    }
+}
+
+/// Four independent conditions each have three producers at each of two depths. HermiT
+/// finds a consistent taxonomy with no proper named-class subsumptions.
+#[test]
+fn nested_ground_alternatives_fit_the_rooted_work_bound() {
+    use std::fmt::Write as _;
+    let mut body = String::from(
+        "ClassAssertion(ObjectSomeValuesFrom(:p :D) :u)
+         SubClassOf(:D ObjectSomeValuesFrom(:r :E))
+         SubClassOf(ObjectIntersectionOf(:X0 :X1 :X2 :X3) :C3)
+         SubClassOf(:C3 ObjectHasValue(:s :v))
+         SubClassOf(:C3 ObjectAllValuesFrom(:s :End))
+         ClassAssertion(ObjectSomeValuesFrom(:p2 :D2) :u2)
+         SubClassOf(:D2 ObjectSomeValuesFrom(:r :F))\n",
+    );
+    let mut layer = Vec::new();
+    for i in 0..4 {
+        writeln!(
+            body,
+            "SubClassOf(:E ObjectHasValue(:e{i} :w{i}))
+             SubClassOf(ObjectSomeValuesFrom(:e{i} :G{i}) :X{i})"
+        )
+        .unwrap();
+        layer.push((format!("G{i}"), format!("w{i}")));
+    }
+    let mut n = 0;
+    for depth in 0..2 {
+        let mut next = Vec::new();
+        for (class, individual) in layer {
+            for _ in 0..3 {
+                n += 1;
+                if depth == 1 {
+                    writeln!(
+                        body,
+                        "SubClassOf(:K{n} ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:c{n}) :H{n})))"
+                    )
+                    .unwrap();
+                }
+                writeln!(
+                    body,
+                    "SubClassOf(:F ObjectHasValue(:a{n} :c{n}))
+                     SubClassOf(ObjectSomeValuesFrom(:a{n} :H{n}) :Y{n})
+                     SubClassOf(:Y{n} ObjectHasValue(:b{n} :{individual}))
+                     SubClassOf(:Y{n} ObjectAllValuesFrom(:b{n} :{class}))"
+                )
+                .unwrap();
+                next.push((format!("H{n}"), format!("c{n}")));
+            }
+        }
+        layer = next;
+    }
+    let ax = axioms(&body);
+    let mut classifier = Classifier::of(&ax);
+    let out = classifier
+        .classify(&Limits {
+            threads: 1,
+            rooted: true,
+            ..Limits::default()
+        })
+        .unwrap();
+    assert!(rooted_claim(&classifier, &out), "{:?}", out.stats);
+    assert_eq!(out.consistency, Consistency::Consistent);
+    assert!(out.stats.dl_work < 524_288);
+    assert!(!out.taxonomy.is_subclass(&c("E"), &c("C3")));
+    assert!(!out.taxonomy.is_unsatisfiable(&c("C3")));
+}
