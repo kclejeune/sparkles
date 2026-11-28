@@ -3845,6 +3845,8 @@ impl<'a> Run<'a> {
         }
         #[cfg(test)]
         let late = super::dl_rules::late_unit_mode_test();
+        #[cfg(test)]
+        let edged = super::dl_rules::late_edged_mode_test();
         std::thread::scope(|s| {
             let start = || {
                 // counted while the first worker is busy, so that the count cannot reach 0
@@ -3858,6 +3860,7 @@ impl<'a> Run<'a> {
                             self.helper_ran.store(true, Ordering::Relaxed);
                             WORKER.with(|w| w.set(HELPER));
                             super::dl_rules::set_late_unit_mode_test(late);
+                            super::dl_rules::set_late_edged_mode_test(edged);
                         }
                         self.worker::<R>(None)
                     });
@@ -4123,6 +4126,8 @@ impl<'a> Run<'a> {
         let mut root = 0;
         #[cfg(test)]
         let late = super::dl_rules::late_unit_mode_test();
+        #[cfg(test)]
+        let edged = super::dl_rules::late_edged_mode_test();
         std::thread::scope(|s| {
             // dropped last, so that the helpers end however this thread leaves
             let _helpers = Helpers::new(self, &sh);
@@ -4165,7 +4170,10 @@ impl<'a> Run<'a> {
                         let sh = &sh;
                         s.spawn(move || {
                             #[cfg(test)]
-                            super::dl_rules::set_late_unit_mode_test(late);
+                            {
+                                super::dl_rules::set_late_unit_mode_test(late);
+                                super::dl_rules::set_late_edged_mode_test(edged);
+                            }
                             let mut seen = 0;
                             loop {
                                 let phase = {

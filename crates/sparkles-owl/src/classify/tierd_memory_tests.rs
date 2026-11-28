@@ -4283,6 +4283,7 @@ fn pred_product_vector_growth_from_full_prods_with_singleton_lists_covers_reallo
                 exist_e,
                 c_cls,
                 "realloc-test",
+                false,
                 &mut found,
                 &mut guard,
             );

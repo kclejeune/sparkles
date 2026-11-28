@@ -3206,6 +3206,15 @@ fn late_rules(dx: &DlIx) -> bool {
 /// context replays on the edge only Pred with the literal that made it. The answer is
 /// whether the rule replayed the clauses, which then include the products with that
 /// literal.
+///
+/// `edged` says that `e` is a new unit that already had its edge to v, which is not its EL
+/// successor, item 1232. Pred
+/// with e and each clause v sent was then made when the later of the clause and the edge
+/// came, and with each premise over `f_e(x)` that came after both, as for any restriction
+/// that reaches v. The unit adds premises only for the needs of a clause that now hold of
+/// `f_e(x)`, a core atom of e or a role above e's, whose premise lists become the unit
+/// alone. A clause none of whose needs holds gives the products it gave before, so the
+/// replay leaves it out, and [`unit_need`] tells which clauses keep their replay.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn late<S: Sink>(
     ix: &Index,
@@ -3214,6 +3223,7 @@ pub(super) fn late<S: Sink>(
     e: Ex,
     v: Ex,
     kind: &str,
+    edged: bool,
     found: &mut Found,
     out: &mut Guard<'_, S>,
 ) -> bool {
@@ -3289,6 +3299,17 @@ pub(super) fn late<S: Sink>(
                     if share && constants_only(ix, dx, &out.dl().lits, out.dl().table.get(cid)) {
                         continue;
                     }
+                    if edged
+                        && match late_edged_mode() {
+                            0 => false,
+                            1 => !unit_need(ix, dx, st, e, out.dl().table.get(cid)),
+                            _ => true,
+                        }
+                    {
+                        #[cfg(test)]
+                        EDGED_SKIPS.with(|c| c.set(c.get() + 1));
+                        continue;
+                    }
                     if !pred(ix, st, e, cid, None, found, out) {
                         mark_interrupted(st);
                         return false;
@@ -3298,6 +3319,81 @@ pub(super) fn late<S: Sink>(
             true
         }
     }
+}
+
+/// What the replay of a new unit over the successor of its earlier edge leaves out, item
+/// 1232: the clauses none of whose needs holds of the unit's successor term, as [`late`]
+/// says. `SPARKLES_COUNTING_LATE_EDGED=0` replays every clause, for measurement, and `=2`
+/// replays none, a control that is not sound and that the tests use to show that the
+/// replay is needed.
+pub fn late_edged_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(m) = LATE_EDGED_TEST.with(|c| c.get()) {
+        return m;
+    }
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SPARKLES_COUNTING_LATE_EDGED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static LATE_EDGED_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// The clauses that the replay of [`late_edged_mode`] left out on this thread.
+    static EDGED_SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The clauses that the replay of [`late_edged_mode`] left out on this thread since the
+/// last call, which clears the count.
+#[cfg(test)]
+pub(super) fn take_edged_skips() -> usize {
+    EDGED_SKIPS.with(|c| c.replace(0))
+}
+
+/// The test override of [`late_edged_mode`] on this thread, which a saturation hands to its
+/// helper threads with [`set_late_edged_mode_test`].
+#[cfg(test)]
+pub(super) fn late_edged_mode_test() -> Option<u8> {
+    LATE_EDGED_TEST.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(super) fn set_late_edged_mode_test(mode: Option<u8>) {
+    LATE_EDGED_TEST.with(|c| c.set(mode));
+}
+
+#[cfg(test)]
+pub(super) fn with_late_edged_mode_override<R>(mode: u8, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u8>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LATE_EDGED_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = LATE_EDGED_TEST.with(|c| c.replace(Some(mode)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether a need of the clause `c` in [`pred`] with the restriction `e` holds of `f_e(x)`
+/// as a premise in place: a body atom `A(x)` whose `A` is in the core of a unit e, or a
+/// body role atom over y whose role is above e's, or with counting off any such role atom,
+/// whose single need is e's own role. Its premise list is then the unit alone, item 1232.
+fn unit_need(ix: &Index, dx: &DlIx, st: &State, e: Ex, c: &Clause) -> bool {
+    if !st.subs.contains(&e) {
+        return false;
+    }
+    let r = role_of(ix, e);
+    c.body().iter().any(|&l| match l.kind() {
+        X => dx.in_core(e, l.atom()),
+        RY if dx.counting => r.is_some_and(|r| dx.sub(ix, r, l.atom())),
+        RY => true,
+        _ => false,
+    })
 }
 
 /// Whether a context other than the root selects the ground literals in its bodies, item
@@ -4558,6 +4654,12 @@ fn drain_with_covered<S: Sink, D: Deriver>(
         let mut seen: FxHashSet<(Vec<Lit>, Vec<Lit>)> = FxHashSet::default();
         let key_size = std::mem::size_of::<(Vec<Lit>, Vec<Lit>)>();
         let mut seen_lits = 0usize;
+        // item 1232: up to GROUND_PRUNE fresh choices wait here, so that a choice that
+        // contains another is not derived, and their payload stays charged until then
+        let mut held: Vec<Side> = Vec::new();
+        let mut held_lits = 0usize;
+        let mut streamed = !ground_prune();
+        let side_size = std::mem::size_of::<Side>();
         'choices: loop {
             if guard.stopped() {
                 mark_interrupted(st);
@@ -4580,9 +4682,11 @@ fn drain_with_covered<S: Sink, D: Deriver>(
                 return;
             };
             let seen_table = hash_table_bytes(seen.capacity(), key_size);
+            let held_live = held.capacity() * side_size + held_lits;
             let Some(cand_need) = at_bytes
                 .checked_add(seen_table)
                 .and_then(|n| n.checked_add(seen_lits))
+                .and_then(|n| n.checked_add(held_live))
                 .and_then(|n| n.checked_add(cand_bytes))
             else {
                 guard.speculative_overflow();
@@ -4627,6 +4731,7 @@ fn drain_with_covered<S: Sink, D: Deriver>(
                         .checked_add(seen_table)
                         .and_then(|n| n.checked_add(next_table))
                         .and_then(|n| n.checked_add(seen_lits))
+                        .and_then(|n| n.checked_add(held_live))
                         .and_then(|n| n.checked_add(s_lits))
                         .and_then(|n| n.checked_add(key_lits))
                     else {
@@ -4647,7 +4752,66 @@ fn drain_with_covered<S: Sink, D: Deriver>(
                     fresh = false;
                 }
             }
-            if fresh {
+            if fresh && !streamed && held.len() < GROUND_PRUNE {
+                let s_lits = (s.0.capacity() + s.1.capacity()) * std::mem::size_of::<Lit>();
+                if held.len() == held.capacity() {
+                    let Some(cap) = next_vec_cap(held.capacity(), side_size) else {
+                        guard.speculative_overflow();
+                        mark_interrupted(st);
+                        return;
+                    };
+                    // the old and new buffers overlap while the vector moves
+                    let Some(peak) = cap
+                        .checked_mul(side_size)
+                        .and_then(|n| n.checked_add(at_bytes))
+                        .and_then(|n| n.checked_add(hash_table_bytes(seen.capacity(), key_size)))
+                        .and_then(|n| n.checked_add(seen_lits))
+                        .and_then(|n| n.checked_add(held.capacity() * side_size + held_lits))
+                        .and_then(|n| n.checked_add(s_lits))
+                    else {
+                        guard.speculative_overflow();
+                        mark_interrupted(st);
+                        return;
+                    };
+                    if !guard.ensure_admitted(peak) {
+                        mark_interrupted(st);
+                        return;
+                    }
+                    held.reserve_exact(cap - held.len());
+                }
+                held.push(s);
+                held_lits += s_lits;
+            } else if fresh {
+                if !streamed {
+                    // past GROUND_PRUNE choices the product derives the rest as it makes
+                    // them, as fold does, after the least of those that waited
+                    streamed = true;
+                    // the choice in hand stays live beside the record while the least derive
+                    let s_bytes = (s.0.capacity() + s.1.capacity()) * std::mem::size_of::<Lit>();
+                    let Some(live) = at_bytes
+                        .checked_add(hash_table_bytes(seen.capacity(), key_size))
+                        .and_then(|n| n.checked_add(seen_lits))
+                        .and_then(|n| n.checked_add(s_bytes))
+                    else {
+                        guard.speculative_overflow();
+                        mark_interrupted(st);
+                        return;
+                    };
+                    if !derive_least(
+                        ix,
+                        st,
+                        &mut held,
+                        &mut held_lits,
+                        live,
+                        root,
+                        rule,
+                        trace,
+                        &mut guard,
+                        deriver,
+                    ) {
+                        return;
+                    }
+                }
                 if trace {
                     let lits = &guard.dl().lits;
                     eprintln!(
@@ -4666,7 +4830,11 @@ fn drain_with_covered<S: Sink, D: Deriver>(
             st.dl_choices += 1;
             if st.dl_choices as usize >= PRODUCT_POLL {
                 st.dl_choices = 0;
-                let live = at_bytes + hash_table_bytes(seen.capacity(), key_size) + seen_lits;
+                let live = at_bytes
+                    .saturating_add(hash_table_bytes(seen.capacity(), key_size))
+                    .saturating_add(seen_lits)
+                    .saturating_add(held.capacity() * side_size)
+                    .saturating_add(held_lits);
                 let go = if live > guard.bytes() {
                     guard.ensure_reserved(live)
                 } else {
@@ -4692,6 +4860,31 @@ fn drain_with_covered<S: Sink, D: Deriver>(
                 at[k] = 0;
             }
         }
+        if !held.is_empty() {
+            let Some(live) = at_bytes
+                .checked_add(hash_table_bytes(seen.capacity(), key_size))
+                .and_then(|n| n.checked_add(seen_lits))
+            else {
+                guard.speculative_overflow();
+                mark_interrupted(st);
+                return;
+            };
+            if !derive_least(
+                ix,
+                st,
+                &mut held,
+                &mut held_lits,
+                live,
+                root,
+                rule,
+                trace,
+                &mut guard,
+                deriver,
+            ) {
+                return;
+            }
+        }
+        drop(held);
         let live = at_bytes + hash_table_bytes(seen.capacity(), key_size) + seen_lits;
         if live.saturating_sub(guard.bytes()) >= RECORD_SLACK && !guard.ensure_reserved(live) {
             mark_interrupted(st);
@@ -4699,6 +4892,182 @@ fn drain_with_covered<S: Sink, D: Deriver>(
         }
         // `seen` and `at` drop here, before `guard` drops and releases its reservation.
     }
+}
+
+/// The most fresh choices of a ground product that wait for [`derive_least`], item 1232.
+const GROUND_PRUNE: usize = FOLD_PRUNE;
+
+/// Whether a ground product derives only the least of its fresh choices, item 1232. It is
+/// on unless `SPARKLES_ROOTED_GROUND_PRUNE=0`, which derives every fresh choice, for
+/// measurement.
+pub(super) fn ground_prune() -> bool {
+    #[cfg(test)]
+    if let Some(on) = GROUND_PRUNE_TEST.with(|c| c.get()) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_GROUND_PRUNE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static GROUND_PRUNE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_ground_prune_override<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GROUND_PRUNE_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = GROUND_PRUNE_TEST.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Derives the fresh choices of a ground product that wait in `held`, item 1232, leaving
+/// out each that contains another with fewer literals. The choices are sorted without
+/// repeats, none is left out by the restriction on ground inferences, and the least of
+/// them are derived, so a choice left out contains a conclusion that the context derives
+/// in the same batch. Whatever makes that conclusion redundant in [`derive`], a literal
+/// that holds, a tautology or a stored clause that subsumes it, makes the larger choice
+/// redundant too, and a stored conclusion subsumes it. A hypothetical successor with an
+/// empty core sends a conclusion to the root instead of storing it when simplification
+/// leaves it an empty body and constants alone, so in such a context every choice is
+/// derived. `live` is what the product holds beside `held`. The order and the flags of
+/// the comparison are charged before they are made, and the comparisons poll the run's
+/// bounds. The answer is whether the run goes on.
+#[allow(clippy::too_many_arguments)]
+fn derive_least<S: Sink, D: Deriver>(
+    ix: &Index,
+    st: &mut State,
+    held: &mut Vec<Side>,
+    held_lits: &mut usize,
+    live: usize,
+    root: bool,
+    rule: &'static str,
+    trace: bool,
+    guard: &mut Guard<'_, S>,
+    deriver: &D,
+) -> bool {
+    const KEEP: usize = std::mem::size_of::<(usize, u64, u64)>();
+    let n = held.len();
+    let promoting = !root
+        && ix.dl.as_deref().is_some_and(|dx| dx.root.is_some())
+        && promote()
+        && dl(st).is_some_and(|x| x.empty_core && !x.taking_fact && x.neg.is_empty());
+    if n >= 2 && !promoting {
+        // the order of the sides and the stable sort's buffer, which is at most as long,
+        // and a flag of each side for whether it is left out
+        let Some(need) = n
+            .checked_mul(2 * KEEP)
+            .and_then(|b| b.checked_add(n))
+            .and_then(|b| b.checked_add(live))
+            .and_then(|b| b.checked_add(held.capacity().checked_mul(std::mem::size_of::<Side>())?))
+            .and_then(|b| b.checked_add(*held_lits))
+        else {
+            guard.speculative_overflow();
+            mark_interrupted(st);
+            return false;
+        };
+        if !guard.ensure_admitted(need) {
+            mark_interrupted(st);
+            return false;
+        }
+        let mut reads = 0usize;
+        let kept = least(held, &mut |k| {
+            reads += k;
+            if reads >= PRODUCT_POLL * WORK_READS {
+                reads = 0;
+                if !guard.go_on() {
+                    return false;
+                }
+            }
+            !guard.stopped()
+        });
+        if !kept {
+            mark_interrupted(st);
+            return false;
+        }
+    }
+    for s in held.drain(..) {
+        if trace {
+            let lits = &guard.dl().lits;
+            eprintln!(
+                "TR {} {rule} {} -> {}",
+                tr_ctx(st, root),
+                tr(ix, lits, &s.0),
+                tr(ix, lits, &s.1)
+            );
+        }
+        deriver.derive(ix, st, s, guard);
+        if guard.stopped() {
+            mark_interrupted(st);
+            return false;
+        }
+        st.dl_choices += 1;
+        if st.dl_choices as usize >= PRODUCT_POLL {
+            st.dl_choices = 0;
+            if !guard.go_on() {
+                mark_interrupted(st);
+                return false;
+            }
+        }
+    }
+    *held_lits = 0;
+    true
+}
+
+/// Keeps in `l` the sides that contain no side with fewer literals, item 1232, in their
+/// order. Every side is sorted without repeats. `read` hears of each comparison and of
+/// each literal a comparison steps over, and false from it leaves `l` unchanged and
+/// answers false.
+pub(super) fn least<F: FnMut(usize) -> bool>(l: &mut Vec<Side>, read: &mut F) -> bool {
+    let sig = |x: &[Lit]| x.iter().fold(0u64, |s, l| s | l.sig_bit());
+    let mut order: Vec<(usize, u64, u64)> = l
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, sig(&s.0), sig(&s.1)))
+        .collect();
+    order.sort_by_key(|&(i, ..)| l[i].0.len() + l[i].1.len());
+    let mut out = vec![false; l.len()];
+    for a in 0..order.len() {
+        let (i, bs, hs) = order[a];
+        let size = l[i].0.len() + l[i].1.len();
+        for &(j, cbs, chs) in &order[..a] {
+            if !read(1) {
+                return false;
+            }
+            let other = &l[j];
+            if out[j] || other.0.len() + other.1.len() >= size {
+                continue;
+            }
+            if cbs & !bs != 0 || chs & !hs != 0 {
+                continue;
+            }
+            let Some(b) = super::dl_clause::subset_with(&other.0, &l[i].0, read) else {
+                return false;
+            };
+            if !b {
+                continue;
+            }
+            let Some(h) = super::dl_clause::subset_with(&other.1, &l[i].1, read) else {
+                return false;
+            };
+            if h {
+                out[i] = true;
+                break;
+            }
+        }
+    }
+    let mut k = 0;
+    l.retain(|_| {
+        k += 1;
+        !out[k - 1]
+    });
+    true
 }
 
 struct FmtTerm(RTerm);
@@ -6725,7 +7094,17 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
             return;
         }
         if late_rules(dx) {
-            late(ix, me, st, d, h.succ, "unit", &mut found, &mut found_guard);
+            late(
+                ix,
+                me,
+                st,
+                d,
+                h.succ,
+                "unit",
+                false,
+                &mut found,
+                &mut found_guard,
+            );
             if found_guard.stopped() {
                 mark_interrupted(st);
                 return;
@@ -6734,7 +7113,17 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
             // successor too, now with the unit's premises
             let w = dl(st).and_then(|x| x.edge_target(d));
             if let Some(w) = w.filter(|&w| w != h.succ) {
-                late(ix, me, st, d, w, "unit-edge", &mut found, &mut found_guard);
+                late(
+                    ix,
+                    me,
+                    st,
+                    d,
+                    w,
+                    "unit-edge",
+                    true,
+                    &mut found,
+                    &mut found_guard,
+                );
                 if found_guard.stopped() {
                     mark_interrupted(st);
                     return;
@@ -8408,7 +8797,17 @@ fn process<S: Sink>(
                 let replayed = late_rules(dx)
                     && !had
                     && dl(st).is_some_and(|x| x.edge_target(e).is_some())
-                    && late(ix, me, st, e, v, "edge", &mut found, &mut found_guard);
+                    && late(
+                        ix,
+                        me,
+                        st,
+                        e,
+                        v,
+                        "edge",
+                        false,
+                        &mut found,
+                        &mut found_guard,
+                    );
                 if found_guard.stopped() {
                     mark_interrupted(st);
                     return;
@@ -8677,6 +9076,210 @@ mod tests {
         let mut got = derive.0.into_inner();
         got.sort();
         got
+    }
+
+    /// A sink with the run that the ground branch of [`drain`] reads, a bound on the
+    /// reservations and a switch for the run's bounds, item 1232.
+    struct GroundSink<'a> {
+        run: &'a DlRun,
+        cap: usize,
+        live: usize,
+        go: bool,
+    }
+
+    impl Sink for GroundSink<'_> {
+        fn send(&mut self, _: Ex, _: Concl) {}
+        fn me(&mut self, _: Concl) {}
+        fn dl(&self) -> &DlRun {
+            self.run
+        }
+        fn reserve_data(&mut self, bytes: usize) -> bool {
+            if self.live.saturating_add(bytes) > self.cap {
+                return false;
+            }
+            self.live += bytes;
+            true
+        }
+        fn release_data(&mut self, bytes: usize) {
+            self.live = self.live.saturating_sub(bytes);
+        }
+        fn admit_dl(&mut self, bytes: usize) -> bool {
+            self.reserve_data(bytes)
+        }
+        fn commit_dl(&mut self, admitted: usize, kept: usize) {
+            self.live = self.live.saturating_sub(admitted.saturating_sub(kept));
+        }
+        fn worked(&mut self, _: usize) {}
+        fn go_on(&self) -> bool {
+            self.go
+        }
+    }
+
+    impl GroundSink<'_> {
+        fn new(run: &DlRun) -> GroundSink<'_> {
+            GroundSink {
+                run,
+                cap: usize::MAX,
+                live: 0,
+                go: true,
+            }
+        }
+    }
+
+    /// Collects the sides a product derives, in order.
+    struct Collect(std::cell::RefCell<Vec<Side>>);
+
+    impl Deriver for Collect {
+        fn derive<S: Sink>(&self, _: &Index, _: &mut State, s: Side, _: &mut S) {
+            self.0.borrow_mut().push(s);
+        }
+    }
+
+    /// [`least`] keeps the sides that contain no side with fewer literals, in their order,
+    /// and keeps two sides of one length that differ (item 1232).
+    #[test]
+    fn least_keeps_the_sides_that_contain_no_smaller_side() {
+        let mut l = vec![
+            side(&[1, 3]),
+            side(&[1]),
+            side(&[2, 3]),
+            side(&[1, 2]),
+            side(&[2, 4]),
+        ];
+        assert!(least(&mut l, &mut |_| true));
+        assert_eq!(l, vec![side(&[1]), side(&[2, 3]), side(&[2, 4])]);
+        // a body literal counts as a literal of the side
+        let mut l = vec![(vec![Lit::x(5)], vec![Lit::x(1)]), side(&[1])];
+        assert!(least(&mut l, &mut |_| true));
+        assert_eq!(l, vec![side(&[1])]);
+    }
+
+    /// A read that answers false stops [`least`], which leaves the list as it was.
+    #[test]
+    fn least_stops_on_a_false_read_and_keeps_the_list() {
+        let mut l = vec![side(&[1, 3]), side(&[1])];
+        let before = l.clone();
+        let mut reads = 0;
+        assert!(!least(&mut l, &mut |_| {
+            reads += 1;
+            false
+        }));
+        assert_eq!(reads, 1);
+        assert_eq!(l, before);
+    }
+
+    /// Drains one ground product of `lists` through a [`Collect`] and gives what it derived.
+    fn drained(lists: Vec<Vec<Side>>, prune: bool) -> Vec<Side> {
+        let ix = index();
+        let run = DlRun::new(false, Default::default());
+        let mut sink = GroundSink::new(&run);
+        let mut st = State::default();
+        let mut found = Found::default();
+        found.ground_products(lists, side(&[]));
+        let derive = Collect(std::cell::RefCell::new(Vec::new()));
+        with_ground_prune_override(prune, || {
+            drain_with(&ix, &mut st, found, &mut sink, &derive)
+        });
+        assert!(!st.interrupted);
+        derive.0.into_inner()
+    }
+
+    /// A ground product derives only its fresh choices that contain no other, and with
+    /// `SPARKLES_ROOTED_GROUND_PRUNE=0` every fresh choice (item 1232).
+    #[test]
+    fn a_ground_product_derives_only_its_least_choices() {
+        let lists = || vec![vec![side(&[1]), side(&[2])], vec![side(&[1]), side(&[3])]];
+        assert_eq!(drained(lists(), true), vec![side(&[1]), side(&[2, 3])]);
+        assert_eq!(
+            drained(lists(), false),
+            vec![side(&[1]), side(&[1, 3]), side(&[1, 2]), side(&[2, 3])]
+        );
+    }
+
+    /// Sides `{i}` for `i` in `from..to`, none of which contains another.
+    fn singles(from: Ex, to: Ex) -> Vec<Side> {
+        (from..to).map(|a| side(&[a])).collect()
+    }
+
+    /// The comparisons of [`derive_least`] poll the run's bounds, and a run past them
+    /// derives none of the choices and leaves the context open.
+    #[test]
+    fn the_least_choices_stop_at_the_bounds() {
+        let ix = index();
+        let run = DlRun::new(false, Default::default());
+        let mut sink = GroundSink::new(&run);
+        sink.go = false;
+        let mut st = State::default();
+        let _ = ds(&mut st);
+        // 400 sides make 79,800 comparisons, past the reads between two polls
+        let mut held = singles(1, 401);
+        let mut lits = held
+            .iter()
+            .map(|s| s.1.capacity() * std::mem::size_of::<Lit>())
+            .sum();
+        let derive = Collect(std::cell::RefCell::new(Vec::new()));
+        let mut guard = Guard::new(&mut sink);
+        assert!(!derive_least(
+            &ix, &mut st, &mut held, &mut lits, 0, false, "test", false, &mut guard, &derive
+        ));
+        drop(guard);
+        assert!(derive.0.borrow().is_empty());
+        assert!(st.interrupted);
+        assert!(dl(&st).is_some_and(|x| x.store.interrupted));
+        // the same sides within the bounds are all derived
+        let mut sink = GroundSink::new(&run);
+        let mut st = State::default();
+        let mut held = singles(1, 401);
+        let mut lits = 0;
+        let derive = Collect(std::cell::RefCell::new(Vec::new()));
+        let mut guard = Guard::new(&mut sink);
+        assert!(derive_least(
+            &ix, &mut st, &mut held, &mut lits, 0, false, "test", false, &mut guard, &derive
+        ));
+        drop(guard);
+        assert_eq!(derive.0.borrow().len(), 400);
+        assert_eq!(sink.live, 0);
+    }
+
+    /// The order and flags of [`derive_least`]'s comparison are charged before they are
+    /// made, so a budget that cannot hold them derives none of the choices and leaves the
+    /// context open, while one that holds them derives the least.
+    #[test]
+    fn the_least_choices_charge_their_comparison_first() {
+        let ix = index();
+        let run = DlRun::new(false, Default::default());
+        let held = || vec![side(&[1, 2]), side(&[1]), side(&[3])];
+        // the order and the stable sort's buffer, and a flag of each side
+        let scratch = 3 * 2 * std::mem::size_of::<(usize, u64, u64)>() + 3;
+        for (cap, ok) in [(scratch - 1, false), (scratch, true)] {
+            let mut sink = GroundSink::new(&run);
+            let mut st = State::default();
+            let _ = ds(&mut st);
+            let mut h = held();
+            h.shrink_to_fit();
+            // the sides' vectors are held by the caller's charge, which `live` gives, so the
+            // test charges only the comparison against the cap
+            let held_bytes = h.capacity() * std::mem::size_of::<Side>();
+            sink.cap = cap + held_bytes;
+            let mut lits = 0;
+            let derive = Collect(std::cell::RefCell::new(Vec::new()));
+            let mut guard = Guard::new(&mut sink);
+            assert_eq!(
+                derive_least(
+                    &ix, &mut st, &mut h, &mut lits, 0, false, "test", false, &mut guard, &derive
+                ),
+                ok,
+                "cap {cap}"
+            );
+            drop(guard);
+            let got = derive.0.into_inner();
+            if ok {
+                assert_eq!(got, vec![side(&[1]), side(&[3])]);
+            } else {
+                assert!(got.is_empty());
+                assert!(st.interrupted);
+            }
+        }
     }
 
     /// A product derives only the least unions of one premise from each list (item 969).

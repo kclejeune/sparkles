@@ -13477,6 +13477,7 @@ pub(super) mod tests {
                 e1,
                 w,
                 "edge",
+                false,
                 &mut fl1,
                 &mut gl1
             ));
@@ -13498,6 +13499,7 @@ pub(super) mod tests {
                 e2,
                 w,
                 "edge",
+                false,
                 &mut fl2,
                 &mut gl2
             ));
@@ -13533,7 +13535,7 @@ pub(super) mod tests {
             let mut gu1 = Guard::new(&mut out_u);
             let mut fu1 = Found::default();
             assert!(super::super::dl_rules::late(
-                &ix, z, &mut st_u, e1, succ_a, "unit", &mut fu1, &mut gu1
+                &ix, z, &mut st_u, e1, succ_a, "unit", false, &mut fu1, &mut gu1
             ));
             drain_admitted(&ix, &mut st_u, fu1, &mut gu1);
             drop(gu1);
@@ -13546,7 +13548,7 @@ pub(super) mod tests {
             let mut gu2 = Guard::new(&mut out_u);
             let mut fu2 = Found::default();
             assert!(super::super::dl_rules::late(
-                &ix, z, &mut st_u, e2, succ_a, "unit", &mut fu2, &mut gu2
+                &ix, z, &mut st_u, e2, succ_a, "unit", false, &mut fu2, &mut gu2
             ));
             drain_admitted(&ix, &mut st_u, fu2, &mut gu2);
             drop(gu2);
@@ -13589,7 +13591,7 @@ pub(super) mod tests {
             let mut gro2 = Guard::new(&mut out_ro);
             let mut fro2 = Found::default();
             assert!(super::super::dl_rules::late(
-                &ix, z, &mut st_ro, e1, w, "edge", &mut fro2, &mut gro2
+                &ix, z, &mut st_ro, e1, w, "edge", false, &mut fro2, &mut gro2
             ));
             drain_admitted(&ix, &mut st_ro, fro2, &mut gro2);
             drop(gro2);
@@ -14252,6 +14254,7 @@ Ontology(<http://example.org/g6>
                     e1,
                     w,
                     "edge",
+                    false,
                     &mut f_late,
                     &mut gl,
                 );
@@ -14312,6 +14315,7 @@ Ontology(<http://example.org/g6>
                     e1,
                     w,
                     "edge",
+                    false,
                     &mut fe_late,
                     &mut gel
                 ));
@@ -14354,7 +14358,7 @@ Ontology(<http://example.org/g6>
             let mut glm = Guard::new(&mut out_m);
             let mut flm = Found::default();
             assert!(!super::super::dl_rules::late(
-                &ix, z, &mut st_m, e1, w, "edge", &mut flm, &mut glm
+                &ix, z, &mut st_m, e1, w, "edge", false, &mut flm, &mut glm
             ));
             drain_admitted(&ix, &mut st_m, flm, &mut glm);
             drop(glm);
@@ -15173,7 +15177,9 @@ Ontology(<http://example.org/g6>
                 ds(&mut st).insert_edge(e1, w);
                 let mut g = Guard::new(&mut out);
                 let mut found = Found::default();
-                super::super::dl_rules::late(&ix, z, &mut st, e1, w, "edge", &mut found, &mut g);
+                super::super::dl_rules::late(
+                    &ix, z, &mut st, e1, w, "edge", false, &mut found, &mut g,
+                );
                 drain_admitted(&ix, &mut st, found, &mut g);
                 drop(g);
                 let held = dl(&st).unwrap().promoted.contains(&[lb][..]);
