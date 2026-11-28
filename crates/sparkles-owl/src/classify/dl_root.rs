@@ -13096,9 +13096,10 @@ pub(super) mod tests {
 
     /// Item 1396, round 1 of review: in a rooted run that counts, a shared ground clause
     /// that no rooted pair carries asks whether an ordinary edge reaches the successor. That
-    /// probe is charged as Pred's scan is and checks the deadline as it reads, so a context
-    /// that holds none of the candidates neither reads them all uncharged nor runs past a
-    /// deadline that passes after the check that follows the charge.
+    /// probe checks the deadline before it reads, charges each entry it reads as Pred's
+    /// scan does and checks again after every 256, so a context that holds none of the
+    /// candidates neither reads them all uncharged nor runs past a deadline that passes
+    /// after the first check.
     #[test]
     fn a_counting_rooted_runs_shared_ground_probe_is_charged_and_polled() {
         use super::super::dl_rules::WORK_READS;
@@ -13157,9 +13158,12 @@ pub(super) mod tests {
                 ..State::default()
             };
             let done = super::super::dl_rules::pred_c(&ix, z, &mut st, y, cid, &mut out);
+            // the probe is charged for the entries it read, all of them when nothing
+            // stops it and the first poll period of 256 when the deadline refuses there
+            let read = if allow == usize::MAX { n } else { 256 };
             assert_eq!(
                 out.work,
-                n / WORK_READS,
+                read / WORK_READS,
                 "the probe is charged, allow {allow}"
             );
             if allow == usize::MAX {
@@ -13174,6 +13178,88 @@ pub(super) mod tests {
                 assert!(out.checks.get() >= 2, "the probe checks the deadline");
                 assert!(st.interrupted, "the deadline interrupts the context");
             }
+        }
+    }
+
+    /// Item 1396, round 2 of review: the rooted shared ground probe charges only the
+    /// entries it reads and keeps the order of explicit edges first, so an eligible edge
+    /// found early is not charged for the long tail behind it. Under a counting bound
+    /// tighter than that tail's charge, an early hit still answers.
+    #[test]
+    fn a_counting_rooted_probe_that_hits_early_is_charged_only_for_what_it_reads() {
+        use std::cell::Cell;
+
+        struct Capped<'a> {
+            run: &'a DlRun,
+            work: usize,
+            cap: usize,
+            checks: Cell<usize>,
+        }
+        impl Sink for Capped<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+            }
+            fn go_on(&self) -> bool {
+                self.checks.set(self.checks.get() + 1);
+                self.work < self.cap
+            }
+        }
+
+        // a tail of 1,024 candidates, whose full charge of 64 passes the cap of 1
+        let n = 1_024usize;
+        // the first unit candidate held, or an explicit edge beside unheld candidates
+        // that all sort before it
+        for explicit in [false, true] {
+            let mut s = Sig::new();
+            s.dl.counting = true;
+            let nb = s.ind("b");
+            let [b, y, z] = ["B", "Y", "Z"].map(|n| s.class(n));
+            let (mut ix, _) = probe_ix(s);
+            {
+                let dx = ix.dl.as_deref_mut().unwrap();
+                assert!(dx.counting && dx.root.is_some());
+                assert!(!dx.of_hyp.contains_key(&y));
+                let cands = (100_000..100_000 + n as Ex).collect();
+                dx.by_succ_mut().insert(y, cands);
+            }
+            let run = DlRun::new(false, Default::default()).with_shared_facts(true);
+            let mut out = Capped {
+                run: &run,
+                work: 0,
+                cap: 1,
+                checks: Cell::new(0),
+            };
+            let RTerm::C(ub) = c(nb, &ix) else {
+                unreachable!()
+            };
+            let lb = atom(&ix, &out, b, ub);
+            let cid = run.table.push(Clause::new(Vec::new(), vec![lb]));
+            let mut st = State {
+                init: true,
+                ..State::default()
+            };
+            if explicit {
+                ds(&mut st).insert_edge(200_000, y);
+            } else {
+                st.subs.insert(100_000);
+            }
+            let done = super::super::dl_rules::pred_c(&ix, z, &mut st, y, cid, &mut out);
+            assert!(done, "the early hit takes the clause, explicit {explicit}");
+            assert!(!st.interrupted, "explicit {explicit}");
+            // the probe read one entry, which charges nothing, and `derive` charges the
+            // clause it takes as one conclusion, where a charge of the tail would add 64
+            assert_eq!(out.work, 1, "explicit {explicit}");
+            assert_eq!(
+                dl(&st).map(|x| x.scan_reads()),
+                Some(1),
+                "the one read is carried, explicit {explicit}"
+            );
+            assert!(out.checks.get() >= 1, "the probe checks before it reads");
         }
     }
 

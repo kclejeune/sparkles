@@ -196,7 +196,10 @@ impl DlIx {
                 let mut core = Vec::new();
                 flatten(ix, h.succ, &mut core);
                 d.cores.insert(e, core.into_boxed_slice());
-                d.by_succ.entry(h.succ).or_default().push(e);
+                let es = d.by_succ.entry(h.succ).or_default();
+                // the scans of `reaching` merge these lists in ascending order
+                debug_assert!(es.last().is_none_or(|&l| l < e));
+                es.push(e);
                 roles.push(r);
                 for &s in ix
                     .roles
@@ -1884,6 +1887,12 @@ const _: () = {
 };
 
 impl DlSt {
+    /// The carried remainder of the charged reads, for tests in other modules.
+    #[cfg(test)]
+    pub(super) fn scan_reads(&self) -> u8 {
+        self.scan_reads
+    }
+
     pub fn bytes(&self) -> usize {
         std::mem::size_of::<DlSt>()
             + self.store.bytes()
@@ -3201,10 +3210,13 @@ pub(super) fn has_eligible_ordinary_edge(ix: &Index, dx: &DlIx, st: &State, v: E
     })
 }
 
-/// [`has_eligible_ordinary_edge`] for [`pred_c`]. A run that counts charges the probe's
-/// candidate reads as Pred's scan does, checks its bounds after the charge and every
-/// [`PRODUCT_POLL`] entries the probe reads, and answers `None` on a refusal (item 1396).
-/// A run that does not count probes as before, uncharged.
+/// [`has_eligible_ordinary_edge`] for [`pred_c`], in the same order, the context's
+/// explicit edges before the restrictions whose successor is `v`. A run that counts
+/// checks its bounds before the probe, charges the entries the probe reads as Pred's scan
+/// does, with the context's remainder carried, and charges and checks again after every
+/// [`PRODUCT_POLL`] of them, so a probe that stops at its first eligible edge is charged
+/// for the entries up to that edge and not for those behind it. It answers `None` on a refusal (item 1396). A run that does not
+/// count probes as before, uncharged.
 fn eligible_ordinary_edge_metered<S: Sink>(
     ix: &Index,
     dx: &DlIx,
@@ -3215,22 +3227,49 @@ fn eligible_ordinary_edge_metered<S: Sink>(
     if !dx.counting {
         return Some(has_eligible_ordinary_edge(ix, dx, st, v));
     }
-    charge_reaching_reads(dx, st, v, out);
     if !out.go_on() {
         return None;
     }
+    let mut rem = dl(st).map_or(0, |x| x.scan_reads as usize);
+    let mut read = 0usize;
+    // reads one entry, charging and checking the bounds after every `PRODUCT_POLL`, and
+    // answers whether the probe goes on
+    let mut step = |out: &mut S| {
+        rem += 1;
+        read += 1;
+        if read < PRODUCT_POLL {
+            return true;
+        }
+        read = 0;
+        out.worked(rem / WORK_READS);
+        rem %= WORK_READS;
+        out.go_on()
+    };
     let mut has = false;
     let mut refused = false;
-    for_each_reaching_polled(dx, st, v, PRODUCT_POLL, |e| match e {
-        None => {
-            refused = !out.go_on();
-            !refused
+    let explicit = dl(st).map_or(&[][..], |x| x.edges_to(v));
+    for &(e, _) in explicit {
+        has = into_nominal(ix, e).is_none();
+        refused = !step(out);
+        if refused || has {
+            break;
         }
-        Some(e) => {
-            has = into_nominal(ix, e).is_none();
-            !has
+    }
+    if !has && !refused && !dx.of_hyp.contains_key(&v) {
+        for &e in dx.by_succ.get(&v).map_or(&[][..], Vec::as_slice) {
+            has = st.subs.contains(&e) && into_nominal(ix, e).is_none();
+            refused = !step(out);
+            if refused || has {
+                break;
+            }
         }
-    });
+    }
+    if rem >= WORK_READS {
+        out.worked(rem / WORK_READS);
+    }
+    if let Some(x) = st.extra.as_mut().and_then(|e| e.dl.as_deref_mut()) {
+        x.scan_reads = (rem % WORK_READS) as u8;
+    }
     if refused { None } else { Some(has) }
 }
 
@@ -7296,8 +7335,8 @@ fn reaching<const POLL: bool>(
         }
         return true;
     }
+    // strictly ascending, as `DlIx::new` asserts when it builds the lists
     let unit_candidates = dx.by_succ.get(&v).map_or(&[][..], Vec::as_slice);
-    debug_assert!(unit_candidates.windows(2).all(|w| w[0] < w[1]));
     let mut ei = 0usize;
     let mut ui = 0usize;
     loop {
@@ -7337,7 +7376,11 @@ fn reaching<const POLL: bool>(
         if !cb(Some(next)) {
             return false;
         }
-        tick!(n);
+        // one entry at a time, so that a duplicate read from both streams cannot carry
+        // the count past `every`
+        for _ in 0..n {
+            tick!(1);
+        }
     }
 }
 
@@ -9340,6 +9383,33 @@ mod tests {
             true
         }));
         assert_eq!(ticks, 0);
+    }
+
+    /// Item 1396, round 2 of review: an entry that both streams hold counts as two reads
+    /// one at a time, so the scan checks its bounds after exactly every `every` reads and
+    /// does not carry the count one past a period.
+    #[test]
+    fn a_polled_scan_checks_exactly_every_period_across_a_duplicate() {
+        let mut dx = DlIx::default();
+        dx.by_succ.insert(30, (1..=20).collect());
+        let mut st = State::default();
+        for e in 1..=20 {
+            st.subs.insert(e);
+        }
+        // the tenth read is the first half of the duplicate 10
+        ds(&mut st).insert_edge(10, 30);
+        let (mut seen, mut polls) = (0usize, Vec::new());
+        assert!(for_each_reaching_polled(&dx, &st, 30, 10, |e| {
+            match e {
+                None => polls.push(seen),
+                Some(_) => seen += 1,
+            }
+            true
+        }));
+        // 21 reads of 20 entries, with checks after reads 10 and 20, which follow the
+        // entries 10 and 19
+        assert_eq!(seen, 20);
+        assert_eq!(polls, vec![10, 19]);
     }
 
     #[test]

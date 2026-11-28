@@ -1116,7 +1116,8 @@ against 13.5 to 15.7 s and 11.6 to 16.1 s without counting, where they took 7.8 
 These figures are Boat measurements of commit c82f2030 against its base, and no quiet
 Intel comparison has run, which item 1415 asks for. A later change of the same items
 moved the probe for an ordinary edge out of Pred's scans in a run without the root and
-made the scans check their bounds on every entry they read, and it has not been timed.
+made the scans count every entry they read toward the check of their bounds after
+every 256 entries, and it has not been timed.
 ore_ont_6485 still takes 4.0 to 4.2 times its run without counting in the same rounds,
 and its classification with counting takes 29.7 to 32.5 ms against 26.9 to 30.0 ms before
 these items, which item 1415 also follows. Only the run with counting answers that file
@@ -3205,6 +3206,8 @@ that counts also charges the candidate entries that its Pred rule reads for a su
 one conclusion for every 16, with the remainder carried in the context, as it charges the
 reads of its scans for blockers. A rooted run that counts charges in the same way the
 entries it reads when a shared ground clause looks for an ordinary edge to its successor.
+That probe reads the context's explicit edges first and stops at the first eligible edge,
+so it is charged only for the entries it read.
 Such a run checks its bounds before each of these scans and again after every 256
 entries the scan reads, whether they match or not. Pred can read millions of entries in such a run and derive nothing from them,
 and without the charge the bound would not see that work. The entries an activation reads
