@@ -9579,9 +9579,10 @@ impl Saturation {
         // the Horn rules without individuals, universal roles or keys (including EL data
         // lattice, functional data properties and datatype-checker components), whose
         // contexts depend on one another only along their links, or Tier D (cautious or
-        // eager) without a bound on its conclusions, which a run that counts, a rooted
-        // run and the run after a passed bound have, and whose count of conclusions a
-        // kept context would change
+        // eager) when it neither counts nor is rooted, since the bound of a run that
+        // counts or is rooted decides its rules and counts derivations in an order that
+        // a kept context would change. The run that starts again without counting after
+        // a passed counting bound keeps no contexts either
         let tier = match (horn, disj) {
             (false, false) => Some(KeptTier::El),
             // also a run whose Horn normalization gave the index no rule that can fire,

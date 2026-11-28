@@ -127,6 +127,12 @@ pub struct DlIx {
 }
 
 impl DlIx {
+    /// The restrictions whose successor is each context, for tests in other modules.
+    #[cfg(test)]
+    pub(super) fn by_succ_mut(&mut self) -> &mut FxHashMap<Ex, Vec<Ex>> {
+        &mut self.by_succ
+    }
+
     pub fn new(dl: &super::dl_norm::DlAx, sets: &[Vec<Ex>], ix: &Index, nodes: usize) -> DlIx {
         let mut d = DlIx {
             sets: sets.to_vec(),
@@ -3193,6 +3199,39 @@ pub(super) fn has_eligible_ordinary_edge(ix: &Index, dx: &DlIx, st: &State, v: E
         es.iter()
             .any(|&e| st.subs.contains(&e) && into_nominal(ix, e).is_none())
     })
+}
+
+/// [`has_eligible_ordinary_edge`] for [`pred_c`]. A run that counts charges the probe's
+/// candidate reads as Pred's scan does, checks its bounds after the charge and every
+/// [`PRODUCT_POLL`] entries the probe reads, and answers `None` on a refusal (item 1396).
+/// A run that does not count probes as before, uncharged.
+fn eligible_ordinary_edge_metered<S: Sink>(
+    ix: &Index,
+    dx: &DlIx,
+    st: &mut State,
+    v: Ex,
+    out: &mut S,
+) -> Option<bool> {
+    if !dx.counting {
+        return Some(has_eligible_ordinary_edge(ix, dx, st, v));
+    }
+    charge_reaching_reads(dx, st, v, out);
+    if !out.go_on() {
+        return None;
+    }
+    let mut has = false;
+    let mut refused = false;
+    for_each_reaching_polled(dx, st, v, PRODUCT_POLL, |e| match e {
+        None => {
+            refused = !out.go_on();
+            !refused
+        }
+        Some(e) => {
+            has = into_nominal(ix, e).is_none();
+            !has
+        }
+    });
+    if refused { None } else { Some(has) }
 }
 
 /// Whether a run takes the rule of [`late_unit_mode`]: one that counts or has the root,
@@ -7208,9 +7247,9 @@ fn for_each_reaching(dx: &DlIx, st: &State, v: Ex, mut cb: impl FnMut(Ex) -> boo
 }
 
 /// [`for_each_reaching`], which also calls `cb(None)` after every `every` candidate
-/// entries that the scan of `by_succ[v]` passes over without a match, so that a long scan
-/// that visits nothing still checks the run's bounds, and stops when that call returns
-/// `false` (item 1396).
+/// entries that the scan reads, from the context's explicit edges and from `by_succ[v]`,
+/// whether they match or not, so that a long scan checks the run's bounds however much or
+/// little each visit does, and stops when that call returns `false` (item 1396).
 fn for_each_reaching_polled(
     dx: &DlIx,
     st: &State,
@@ -7222,8 +7261,8 @@ fn for_each_reaching_polled(
 }
 
 /// The scan of [`for_each_reaching`] and [`for_each_reaching_polled`]. Without `POLL` the
-/// count of the candidates passed over is compiled out and `cb` never sees `None`, so a
-/// run that does not count scans as it did before item 1396.
+/// count of the entries read is compiled out and `cb` never sees `None`, so a run that
+/// does not count scans as it did before item 1396.
 #[inline(always)]
 fn reaching<const POLL: bool>(
     dx: &DlIx,
@@ -7232,12 +7271,28 @@ fn reaching<const POLL: bool>(
     every: usize,
     mut cb: impl FnMut(Option<Ex>) -> bool,
 ) -> bool {
+    let mut read = 0usize;
+    // counts `n` entries read and checks the bounds once `every` have been
+    macro_rules! tick {
+        ($n:expr) => {
+            if POLL {
+                read += $n;
+                if read >= every {
+                    read = 0;
+                    if !cb(None) {
+                        return false;
+                    }
+                }
+            }
+        };
+    }
     let explicit = dl(st).map_or(&[][..], |x| x.edges_to(v));
     if dx.of_hyp.contains_key(&v) {
         for &(e, _) in explicit {
             if !cb(Some(e)) {
                 return false;
             }
+            tick!(1);
         }
         return true;
     }
@@ -7245,58 +7300,44 @@ fn reaching<const POLL: bool>(
     debug_assert!(unit_candidates.windows(2).all(|w| w[0] < w[1]));
     let mut ei = 0usize;
     let mut ui = 0usize;
-    let mut passed = 0usize;
     loop {
         while ui < unit_candidates.len() && !st.subs.contains(&unit_candidates[ui]) {
             ui += 1;
-            if POLL {
-                passed += 1;
-                if passed >= every {
-                    passed = 0;
-                    if !cb(None) {
-                        return false;
-                    }
-                }
-            }
+            tick!(1);
         }
-        match (
+        let (next, n) = match (
             explicit.get(ei).map(|&(e, _)| e),
             unit_candidates.get(ui).copied(),
         ) {
-            (Some(ee), Some(ue)) => {
-                let next = match ee.cmp(&ue) {
-                    std::cmp::Ordering::Less => {
-                        ei += 1;
-                        ee
-                    }
-                    std::cmp::Ordering::Greater => {
-                        ui += 1;
-                        ue
-                    }
-                    std::cmp::Ordering::Equal => {
-                        ei += 1;
-                        ui += 1;
-                        ee
-                    }
-                };
-                if !cb(Some(next)) {
-                    return false;
+            (Some(ee), Some(ue)) => match ee.cmp(&ue) {
+                std::cmp::Ordering::Less => {
+                    ei += 1;
+                    (ee, 1)
                 }
-            }
+                std::cmp::Ordering::Greater => {
+                    ui += 1;
+                    (ue, 1)
+                }
+                std::cmp::Ordering::Equal => {
+                    ei += 1;
+                    ui += 1;
+                    (ee, 2)
+                }
+            },
             (Some(ee), None) => {
                 ei += 1;
-                if !cb(Some(ee)) {
-                    return false;
-                }
+                (ee, 1)
             }
             (None, Some(ue)) => {
                 ui += 1;
-                if !cb(Some(ue)) {
-                    return false;
-                }
+                (ue, 1)
             }
             (None, None) => return true,
+        };
+        if !cb(Some(next)) {
+            return false;
         }
+        tick!(n);
     }
 }
 
@@ -7320,7 +7361,7 @@ fn reaching_reads(dx: &DlIx, st: &State, v: Ex) -> usize {
 /// million on one thread in 4.6 s before its first thousand conclusions. The count of an
 /// activation's reads depends on its premises alone, so a run in steps still passes or
 /// keeps its bound in the same way on every schedule.
-fn charge_reaching_reads<S: Sink>(dx: &DlIx, st: &mut State, v: Ex, out: &mut Guard<'_, S>) {
+fn charge_reaching_reads<S: Sink>(dx: &DlIx, st: &mut State, v: Ex, out: &mut S) {
     let reads = reaching_reads(dx, st, v);
     let Some(x) = st.extra.as_mut().and_then(|e| e.dl.as_deref_mut()) else {
         return;
@@ -7341,7 +7382,6 @@ pub fn pred_c<S: Sink>(ix: &Index, me: Ex, st: &mut State, v: Ex, cid: u32, out:
     }
     let dx = dix(ix);
     let root = dx.is_root(me);
-    let has_ord = !root && has_eligible_ordinary_edge(ix, dx, st, v);
     let Some(x) = ds_admit(st, out) else {
         return false;
     };
@@ -7355,6 +7395,20 @@ pub fn pred_c<S: Sink>(ix: &Index, me: Ex, st: &mut State, v: Ex, cid: u32, out:
         (cs, cs && super::dl_root::is_marker(c))
     };
     let pairs_nonempty = x.root.as_deref().is_some_and(|r| !r.edges_to(v).is_empty());
+    // only a shared ground clause that is no marker asks whether an ordinary edge reaches
+    // v, and only when no rooted pair does
+    let has_ord = is_const_shared
+        && !is_mark
+        && !pairs_nonempty
+        && !root
+        && match eligible_ordinary_edge_metered(ix, dx, st, v, out) {
+            Some(has) => has,
+            None => {
+                mark_interrupted(st);
+                return false;
+            }
+        };
+    let x = ds(st);
     let has_edge = pairs_nonempty || has_ord;
     let queue_pending = is_const_shared && !has_edge && !is_mark;
     if queue_pending && super::dl_root::root_admit(x, out).is_none() {
@@ -9123,8 +9177,105 @@ mod tests {
         }
     }
 
-    /// Item 1396: the scan of `by_succ[v]` checks the bounds after every `every`
-    /// candidates it passes over without a match, and a refusal stops it.
+    /// Item 1396, round 1 of review: a deadline that passes after the check that follows
+    /// the charge still stops Pred's scan through `pred_c`, whether the candidates are all
+    /// filtered out, all held by the context, or explicit edges. Each matching candidate
+    /// finds no partner and returns at once, so before the fix only the filtered entries
+    /// polled and the other two scans ran to the end.
+    #[test]
+    fn pred_c_stops_its_scan_when_the_deadline_passes_during_it() {
+        use super::super::dl_norm::DlAx;
+        use super::super::index::{Axioms, Interner};
+        use crate::model::Class;
+        use std::cell::Cell;
+
+        // the deadline passes after the first check
+        struct Deadline<'a> {
+            run: &'a DlRun,
+            checks: Cell<usize>,
+            out: usize,
+        }
+        impl Sink for Deadline<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {
+                self.out += 1;
+            }
+            fn me(&mut self, _: Concl) {
+                self.out += 1;
+            }
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn worked(&mut self, _: usize) {}
+            fn go_on(&self) -> bool {
+                self.checks.set(self.checks.get() + 1);
+                self.checks.get() <= 1
+            }
+        }
+
+        let mut it = Interner::new();
+        let a = it.class(&Class::new("http://ex.org/A"));
+        let b = it.class(&Class::new("http://ex.org/B"));
+        let mut ax = Axioms::default();
+        ax.subs.push((a, b));
+        ax.dl = Some(Box::new(DlAx {
+            counting: true,
+            order: true,
+            ..DlAx::default()
+        }));
+        let mut ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let n = 4 * PRODUCT_POLL;
+        let cands: Vec<Ex> = (10_000..10_000 + n as Ex).collect();
+        let run = DlRun::new(false, Default::default());
+        // A(x) → B(y): Pred needs a premise with F(f, A), which no candidate has
+        let cid = run
+            .table
+            .push(Clause::new(vec![Lit::x(a)], vec![Lit::y(b)]));
+        for case in ["filtered", "held", "explicit"] {
+            {
+                let dx = ix.dl.as_deref_mut().unwrap();
+                assert!(dx.counting && dx.root.is_none());
+                if case == "explicit" {
+                    dx.by_succ.remove(&b);
+                } else {
+                    dx.by_succ.insert(b, cands.clone());
+                }
+            }
+            let mut st = State {
+                init: true,
+                ..State::default()
+            };
+            let x = ds(&mut st);
+            if case == "explicit" {
+                for &e in &cands {
+                    x.insert_edge(e, b);
+                }
+            }
+            if case == "held" {
+                for &e in &cands {
+                    st.subs.insert(e);
+                }
+            }
+            let mut out = Deadline {
+                run: &run,
+                checks: Cell::new(0),
+                out: 0,
+            };
+            assert!(pred_c(&ix, a, &mut st, b, cid, &mut out), "{case}");
+            assert_eq!(out.out, 0, "no conclusion, {case}");
+            assert!(
+                out.checks.get() >= 2,
+                "the scan checks the deadline, {case}"
+            );
+            assert!(
+                st.interrupted,
+                "the deadline interrupts the context, {case}"
+            );
+            assert!(dl(&st).unwrap().store.interrupted, "{case}");
+        }
+    }
+
+    /// Item 1396: the scan checks the bounds after every `every` candidate entries it
+    /// reads, matching or not, and a refusal stops it.
     #[test]
     fn a_polled_scan_ticks_over_filtered_candidates_and_stops_on_refusal() {
         let mut dx = DlIx::default();
@@ -9144,11 +9295,34 @@ mod tests {
             true
         }));
         assert_eq!(seen, vec![5, 10]);
-        assert_eq!(
-            ticks,
-            8 / 3,
-            "one tick for every three candidates passed over"
-        );
+        assert_eq!(ticks, 10 / 3, "one tick for every three candidates read");
+        // the candidates that match tick as well: with all ten held, three ticks
+        let mut all = State::default();
+        for e in 1..=10 {
+            all.subs.insert(e);
+        }
+        let x = ds(&mut all);
+        // and so do explicit edges, read once each where they meet a held candidate
+        x.insert_edge(10, 10);
+        x.insert_edge(11, 10);
+        let (mut ticks, mut seen) = (0, 0);
+        assert!(for_each_reaching_polled(&dx, &all, 10, 3, |e| {
+            match e {
+                None => ticks += 1,
+                Some(_) => seen += 1,
+            }
+            true
+        }));
+        assert_eq!((seen, ticks), (11, 12 / 3));
+        // a hypothetical successor ticks over its explicit edges
+        dx.of_hyp.insert(10, 7);
+        let mut ticks = 0;
+        assert!(for_each_reaching_polled(&dx, &all, 10, 1, |e| {
+            ticks += usize::from(e.is_none());
+            true
+        }));
+        assert_eq!(ticks, 2);
+        dx.of_hyp.remove(&10);
         // a refusal at the first tick stops the scan before the first match
         let mut seen = Vec::new();
         assert!(!for_each_reaching_polled(&dx, &st, 10, 3, |e| match e {

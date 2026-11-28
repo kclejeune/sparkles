@@ -13094,6 +13094,89 @@ pub(super) mod tests {
         }
     }
 
+    /// Item 1396, round 1 of review: in a rooted run that counts, a shared ground clause
+    /// that no rooted pair carries asks whether an ordinary edge reaches the successor. That
+    /// probe is charged as Pred's scan is and checks the deadline as it reads, so a context
+    /// that holds none of the candidates neither reads them all uncharged nor runs past a
+    /// deadline that passes after the check that follows the charge.
+    #[test]
+    fn a_counting_rooted_runs_shared_ground_probe_is_charged_and_polled() {
+        use super::super::dl_rules::WORK_READS;
+        use std::cell::Cell;
+
+        struct Deadline<'a> {
+            run: &'a DlRun,
+            work: usize,
+            checks: Cell<usize>,
+            allow: usize,
+        }
+        impl Sink for Deadline<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+            }
+            fn go_on(&self) -> bool {
+                self.checks.set(self.checks.get() + 1);
+                self.checks.get() <= self.allow
+            }
+        }
+
+        // four times the poll period of 256 entries
+        let n = 1_024usize;
+        for allow in [usize::MAX, 1] {
+            let mut s = Sig::new();
+            s.dl.counting = true;
+            let nb = s.ind("b");
+            let [b, y, z] = ["B", "Y", "Z"].map(|n| s.class(n));
+            let (mut ix, _) = probe_ix(s);
+            {
+                let dx = ix.dl.as_deref_mut().unwrap();
+                assert!(dx.counting && dx.root.is_some());
+                assert!(!dx.of_hyp.contains_key(&y));
+                let cands = (100_000..100_000 + n as Ex).collect();
+                dx.by_succ_mut().insert(y, cands);
+            }
+            let run = DlRun::new(false, Default::default()).with_shared_facts(true);
+            let mut out = Deadline {
+                run: &run,
+                work: 0,
+                checks: Cell::new(0),
+                allow,
+            };
+            let RTerm::C(ub) = c(nb, &ix) else {
+                unreachable!()
+            };
+            let lb = atom(&ix, &out, b, ub);
+            let cid = run.table.push(Clause::new(Vec::new(), vec![lb]));
+            let mut st = State {
+                init: true,
+                ..State::default()
+            };
+            let done = super::super::dl_rules::pred_c(&ix, z, &mut st, y, cid, &mut out);
+            assert_eq!(
+                out.work,
+                n / WORK_READS,
+                "the probe is charged, allow {allow}"
+            );
+            if allow == usize::MAX {
+                assert!(done);
+                assert!(!st.interrupted);
+                assert!(
+                    out.checks.get() > n / 256,
+                    "the probe checks the bounds as it reads"
+                );
+            } else {
+                assert!(!done, "a refused probe takes no clause");
+                assert!(out.checks.get() >= 2, "the probe checks the deadline");
+                assert!(st.interrupted, "the deadline interrupts the context");
+            }
+        }
+    }
+
     #[test]
     fn constants_only_clauses_emit_once_and_honor_edge_eligibility_and_bottom() {
         // D4: constants-only clauses emit at most once per successor across multiple rooted
