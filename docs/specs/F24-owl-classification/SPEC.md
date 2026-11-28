@@ -115,7 +115,9 @@ names. It derives more conclusions even where the reduction in the input
 makes classification faster. On the paired two-property case with nine names,
 it reaches the rooted work bound while the pair encoding finishes. The
 [comparison](../../benchmarks/el-classification/RESULTS.md#factored-object-keys-in-rooted-classification)
-records the crossover and controls.
+records the approximate crossover and controls.
+[Item 1545](../../ROADMAP.md#tier-3-big-bets) follows encoding selection for dense
+keys and integration with item 1227's nominal subject bound.
 
 Item 719 adds partial-classification controls and display to the Ontology Workbench. Both the explicit inferred-tree run and the class frame accept a partial-answer toggle, a microsecond-precision bounded deadline in seconds sent as the `timeout` query parameter (blank omits the override and uses the server default) and the `cautious` or `eager` expansion strategy on `POST /$/ontology/{ds}/classify`. When a partial answer returns, the Workbench displays the partial status with its tier, open-class count and any excluded-axiom or unmapped-triple gaps, marks classes in the `incomplete` set as open in the inferred class tree (including accessible row names) and marks the selected class from `entity.incomplete` or `frame.incomplete` in the class frame, while rendering `unknown` consistency distinctly from `consistent` and `inconsistent` verdicts. Partial tree responses keep only their first page with a single-page partial truncation notice distinct from the 50,000-node browser cap, and open-class list sample caps are reported on both partial and finished incomplete runs. Both the explicit tree and the class frame reject unrequested partial answers, and the class frame also rejects any partial projection that advertises shared retention.
 

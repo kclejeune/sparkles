@@ -116,22 +116,24 @@ status.
 
 ## Factored object keys in rooted classification
 
-The item 1522 prototype and its base `dcdf472673` were built in release mode
-on Boat worker `bx_6924hp6p` and run with one and four workers and the same
-rooted limits. Generated ontologies vary the number of original names and
+The pair arm used base `dcdf472673` and the factored arm used prototype tree
+`8504c01e`. Its emitter matches the opt-in factored path. Both release
+builds ran on Boat worker `bx_6924hp6p` with one and four workers and the
+same rooted limits. Generated ontologies vary the number of original names and
 key properties. In the sparse family two individuals belong to the key
 class. In the paired family all individuals belong to it and nearby pairs
 share their key values. HermiT 1.4.5.519 checked the named signature,
 consistency, bottom classes, equivalences and subsumptions in both directions.
 
 Both encodings returned HermiT's exact taxonomy on every completed generated
-run. In the sparse family the factored run was slower below 19 names. At 19
-names it was faster for one property and slower for two. From 20 through 24
-names its two-round median was lower for both property counts and both worker
-counts. The paired family had greater saturation costs and no crossover
-among the cases that both encodings finished.
+run. In two Boat rounds per configuration, sparse timings crossed over
+around 19–20 names. This band is approximate. The small sparse keys took
+longer with factoring, and the timing advantage for larger sparse keys was
+clearer at 24 names. The paired family had higher saturation costs with
+factoring in the cases that both encodings finished. Derived conclusions
+and completion at the work bound determine the default.
 
-The following intervals span two one-worker rounds on Boat. The work column
+The following approximate timings span two one-worker rounds on Boat. The work column
 counts every derived conclusion, including conclusions the store discards.
 The stored column counts clauses the store accepted, including later
 deletions. Peak RSS includes the input and process baseline.

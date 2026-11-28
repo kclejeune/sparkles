@@ -19,10 +19,14 @@
 //! different witness. A model of the original ontology extends to these axioms by taking
 //! `N` to be exactly the denotations of the original named individuals and each `V_jb` to
 //! be the values forced by the corresponding universal restriction. The generated axioms
-//! also entail the original key. A nontrivial key with `m` properties and `n` names uses
-//! `n(m + 2)` class inclusions, subject to the reduction's admission limits. Set
-//! `SPARKLES_ROOTED_FACTORED_KEYS=1` to select it. The default pair encoding anchors
-//! each match to two named subjects and tests each possible named value separately.
+//! also entail the original key. For `m ≥ 1` object properties and `n ≥ 2` names, the
+//! factored encoding uses `n(m + 2)` class inclusions, subject to admission limits. Set
+//! `SPARKLES_ROOTED_FACTORED_KEYS=1` to select it.
+//!
+//! The default pair encoding anchors each match to two named subjects. It marks a
+//! match per property when both subjects share a value denoted by one of the names,
+//! then joins those marks to force equality. It emits
+//! `m(n−1) + (mn+1)n(n−1)/2` class inclusions for the same key.
 //!
 //! Every fresh name has the IRI prefix [`PREFIX`], and an ontology that names anything with
 //! it is left to the run without the reductions. The run hides the classes among them from
@@ -3005,6 +3009,120 @@ mod tests {
             true,
         )
         .unwrap()
+    }
+
+    fn wide_object_key() -> Vec<Axiom> {
+        use std::fmt::Write;
+        let mut input = String::from(
+            "Prefix(:=<urn:test:>) Ontology(
+             SubClassOf(:Z ObjectUnionOf(:X :Y))
+             ClassAssertion(:K :a)
+             ClassAssertion(:K :b)
+             HasKey(:K (",
+        );
+        let suffix = "r".repeat(512);
+        for i in 0..160 {
+            write!(input, " :role{i:03}_{suffix}").unwrap();
+        }
+        input.push_str(") ()))");
+        crate::ofn_read::parse(&input).unwrap().axioms
+    }
+
+    #[test]
+    fn factored_key_admits_wide_body_before_allocating() {
+        use super::super::numeric::tests::measure;
+
+        let input = wide_object_key();
+        let axioms: Vec<_> = input.iter().map(|ax| &ax.kind).collect();
+        let mut admitted_peak = 0;
+        let (plan, sample) = measure(|| {
+            plan_with_keys(
+                &axioms,
+                None,
+                None,
+                0,
+                &mut || Ok::<(), Error>(()),
+                &mut |bytes| {
+                    admitted_peak = admitted_peak.max(bytes);
+                    true
+                },
+                true,
+            )
+            .unwrap()
+        });
+        let Plan::Ready(red) = plan else {
+            panic!("the wide factored key must be admitted");
+        };
+        assert!(sample.live > 128 * 1024, "expected a wide retained body");
+        assert!(
+            admitted_peak >= sample.peak,
+            "admitted peak {admitted_peak} is below measured peak {}",
+            sample.peak
+        );
+        assert!(
+            red.retained_bytes() >= sample.live,
+            "retained estimate {} is below measured live bytes {}",
+            red.retained_bytes(),
+            sample.live
+        );
+        drop(red);
+
+        let cap = sample.live / 2;
+        let (plan, refused) = measure(|| {
+            plan_with_keys(
+                &axioms,
+                None,
+                None,
+                0,
+                &mut || Ok::<(), Error>(()),
+                &mut |bytes| bytes <= cap,
+                true,
+            )
+            .unwrap()
+        });
+        assert!(matches!(plan, Plan::Declined));
+        assert!(refused.peak <= cap, "refusal allocated past the cap");
+        assert_eq!(refused.live, 0, "refusal retained a partial reduction");
+    }
+
+    #[test]
+    fn factored_key_polls_inside_wide_body() {
+        use super::super::admission_test::{MergePhase, with_merge_probe};
+        use std::{cell::Cell, rc::Rc};
+
+        let input = wide_object_key();
+        let axioms: Vec<_> = input.iter().map(|ax| &ax.kind).collect();
+        let entered = Rc::new(Cell::new(false));
+        let finished = Rc::new(Cell::new(false));
+        let entered_at_probe = Rc::clone(&entered);
+        let finished_at_probe = Rc::clone(&finished);
+        let result = with_merge_probe(
+            move |phase| match phase {
+                MergePhase::PlanKeyBody { .. } => entered_at_probe.set(true),
+                MergePhase::PlanKeyBodyDone { .. } => finished_at_probe.set(true),
+                _ => {}
+            },
+            || {
+                plan_with_keys(
+                    &axioms,
+                    None,
+                    None,
+                    0,
+                    &mut || {
+                        if entered.get() {
+                            Err(Error::Cancelled)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    &mut |_| true,
+                    true,
+                )
+            },
+        );
+        assert!(entered.get(), "the factored body must start");
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(!finished.get(), "cancellation must stop inside the body");
     }
 
     #[test]
