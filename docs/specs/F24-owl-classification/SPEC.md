@@ -80,12 +80,17 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 Item 1325 checks the written arity of functional-style class unions and intersections
 independently of operand deduplication. A construct with fewer than two written operands
 is invalid. When the set has one distinct operand, the reader returns that
-expression. The resulting ontology classifies as its simplified form.
+expression. The resulting ontology classifies as its simplified form. Item 1476 follows
+data ranges and the OWL/XML and RDF readers.
 
 Item 1326 keeps simple irreflexive roles in the rooted index. The index marks each declared
-role, its inverse and their subroles. It admits one flag per role when an irreflexivity
-axiom is taken. The two rooted derive paths remove a loop from a clause head in place and
-discard a clause with a loop in its body before ordering or storage. The rules poll the
+role, its inverse and their subroles. Tier D interns the inverse of every named object
+property before it closes the role hierarchy under inverses, so the subroles of an inverse
+are marked too. It admits one flag per role when an irreflexivity axiom is taken. When self
+restrictions or reflexive roles activate the diagonal rules of item 1285, those rules check
+irreflexivity instead and the rooted index keeps no flags. The two rooted derive paths
+remove a loop from a clause head in place and discard a clause with a loop in its body
+before ordering or storage. The rules poll the
 run's bounds while building the role table, matching equality premises and simplifying
 clauses.
 

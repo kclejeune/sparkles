@@ -739,6 +739,49 @@ fn rooted_irreflexivity_clashes_only_when_an_edge_closes() {
     );
 }
 
+/// The intermediate role `:m` appears only in role inclusions, and the edge to `:a` is
+/// written with the inverse of `:s`. The clash needs the irreflexive table to mark the
+/// roles below `:r` and `:r⁻`. Tier D interns the inverse of every named object property,
+/// so the role hierarchy also holds the inverse edges.
+#[test]
+fn rooted_irreflexivity_reaches_an_inverse_subrole_through_an_intermediate() {
+    use sparkles_owl::classify::Consistency;
+
+    let edge = "SubClassOf(:A ObjectHasValue(ObjectInverseOf(:s) :a))";
+    let equality = "SubClassOf(:A ObjectOneOf(:a))";
+    for (first, second) in [(edge, equality), (equality, edge)] {
+        let text = format!(
+            "Prefix(:=<urn:test:>) Ontology(
+               SubClassOf(:D ObjectUnionOf(:E :F))
+               SubObjectPropertyOf(:s :m)
+               SubObjectPropertyOf(:m :r)
+               IrreflexiveObjectProperty(:r)
+               {first}
+               {second})"
+        );
+        let doc = ofn_read::parse(&text).unwrap();
+        for (threads, expansion) in [(1, Expansion::Cautious), (4, Expansion::Eager)] {
+            let mut k = Classifier::of(&doc.axioms);
+            let out = k
+                .classify(&Limits {
+                    rooted: true,
+                    threads,
+                    expansion,
+                    ..Limits::default()
+                })
+                .unwrap();
+            let case = format!("{first} then {second}, {threads} {expansion:?}");
+            assert!(out.complete, "{case}: {:?}", k.excluded());
+            assert_eq!(out.consistency, Consistency::Consistent, "{case}");
+            assert!(
+                out.taxonomy
+                    .is_subclass(&Class::new("urn:test:A"), &Class::new(NOTHING)),
+                "{case}: A is not unsatisfiable"
+            );
+        }
+    }
+}
+
 /// Check the public dl603 ontologies with individuals and an irreflexive role.
 #[test]
 fn rooted_irreflexivity_agrees_with_hermit_on_dl603() {

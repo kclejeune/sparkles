@@ -3759,9 +3759,8 @@ impl Index {
                     super::Error::Memory { used, .. } => Halt::Memory(used),
                     _ => Halt::Stopped,
                 };
-                let mut index_bytes = 0;
                 if charge.is_some() || limit.is_some() {
-                    index_bytes = ix.bytes_poll(&mut tick)?.saturating_add(count);
+                    let index_bytes = ix.bytes_poll(&mut tick)?.saturating_add(count);
                     if let Some(g) = &mut charge {
                         g.grow(index_bytes).map_err(halt)?;
                     } else {
@@ -3792,7 +3791,7 @@ impl Index {
                     }
                 }
                 if let Some(g) = charge {
-                    g.commit_retained(index_bytes).map_err(halt)?;
+                    g.commit_retained(count).map_err(halt)?;
                 }
                 ix.dl.as_mut().expect("Tier D index").irreflexive = irreflexive;
             }
