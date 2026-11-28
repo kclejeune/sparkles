@@ -13,10 +13,14 @@ a run without kept axioms normalizes every axiom and keeps them at the end of th
 the memory budget and the pool's grant cover them, and later edits patch them. An edit that
 names an individual, a key, a data property or a datatype, that changes a role or that is
 outside OWL 2 EL normalizes every axiom as before. So does an edit of more than an eighth
-of the axioms and more than 64 of them, and a run over a list that holds an axiom twice or
-that leaves out interchangeable class assertions. A kept run whose memory cap covers the
-run without the kept axioms but not with them starts again as a fresh run. The whole index is still
-built after each edit, which item 1365 follows.
+of the axioms and more than 64 of them, a run over a list that holds an axiom twice or
+that leaves out interchangeable class assertions, and a run over a list that defines one
+datatype twice with different ranges. A caller other than a `Classifier`, such as the
+server's ontology handle, has its list checked for a repeated axiom before each patch. A
+kept run whose memory cap covers the run without the kept axioms but not with them starts
+again as a fresh run, also when partial answers are allowed. The patch admits the
+normalized edit, what it allocates and the growth of the kept axioms before it allocates
+them. The whole index is still built after each edit, which item 1365 follows.
 
 On a 52,668-axiom synthetic EL ontology with 20,000 classes on a Boat worker, a kept edit
 fell from 25.4 to 17.5 ms with one thread and from 18.6 to 12.4 ms with four, and the

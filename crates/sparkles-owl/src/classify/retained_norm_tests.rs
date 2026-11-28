@@ -278,21 +278,65 @@ fn disjointness_and_declaration_edits_patch() {
 
 #[test]
 fn a_parallel_normalization_keeps_what_a_serial_one_does() {
-    // more axioms than the test's parallel threshold, on two threads
+    // More axioms than two of the test's chunks, on two threads. The last axioms name
+    // classes that the first chunk interns, in a disjointness set and an intersection.
+    let n = MIN_AXIOMS + 64;
     let mut base = String::new();
-    for i in 0..(2 * PARALLEL_AXIOMS) {
+    for i in 0..n {
         base.push_str(&format!(
             "SubClassOf(:C{i} :C{})\nSubClassOf(:D{i} ObjectSomeValuesFrom(:r :C{i}))\n",
             i / 2
         ));
     }
+    base.push_str(&format!(
+        "DisjointClasses(:C1 :D{} :C{})\nEquivalentClasses(:Q ObjectIntersectionOf(:C2 :D{}))\n",
+        n - 1,
+        n - 2,
+        n - 3
+    ));
+    let held = kinds(&base);
+    assert!(held.len() > 2 * MIN_AXIOMS);
     let steps = [
         format!("{base}SubClassOf(:X :C3)"),
         format!("{base}SubClassOf(:X :C3)\nSubClassOf(:Y :X)"),
+        format!("{base}SubClassOf(:Y :X)\nDisjointClasses(:X :D5)"),
         base.clone(),
     ];
-    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
-    assert_eq!(sequence(&base, &steps, 2), steps.len() - 1);
+    // the run that keeps the state normalizes every axiom in more than one chunk
+    let mut sat = Saturation::new();
+    let refs: Vec<&AxiomKind> = held.iter().collect();
+    sat.classify(&refs, None, &lim(2)).unwrap();
+    let first = kinds(&steps[0]);
+    let _chunks = retained_norm::Scoped::set(&retained_norm::CHUNKS, 0);
+    let then: FxHashSet<&AxiomKind> = held.iter().collect();
+    let added: Vec<&AxiomKind> = first.iter().filter(|k| !then.contains(k)).collect();
+    let refs: Vec<&AxiomKind> = first.iter().collect();
+    sat.classify(
+        &refs,
+        Some(Changes {
+            added: &added,
+            removed: &[],
+        }),
+        &lim(2),
+    )
+    .unwrap();
+    assert!(
+        retained_norm::CHUNKS.with(|c| c.get()) >= 2,
+        "the kept state comes from a normalization in chunks"
+    );
+    assert!(sat.retained_norm.is_some());
+    oracle(&mut sat, &first);
+    let mut held = first;
+    let start = patches();
+    for step in &steps[1..] {
+        let now = kinds(step);
+        edit(&mut sat, &held, &now, 2);
+        let after = patches();
+        oracle(&mut sat, &now);
+        retained_norm::PATCHES.with(|c| c.set(after));
+        held = now;
+    }
+    assert_eq!(patches() - start, steps.len() - 1);
 }
 
 #[test]
@@ -393,7 +437,7 @@ fn an_axiom_held_twice_is_not_kept() {
 #[test]
 fn a_budget_that_refuses_the_state_keeps_none() {
     let run = |extra: usize| {
-        retained_norm::EXTRA_ESTIMATE.with(|c| c.set(extra));
+        let _extra = retained_norm::Scoped::set(&retained_norm::EXTRA_ESTIMATE, extra);
         let limits = Limits {
             threads: 1,
             max_memory: Some(1 << 30),
@@ -414,7 +458,6 @@ fn a_budget_that_refuses_the_state_keeps_none() {
             }),
             &limits,
         );
-        retained_norm::EXTRA_ESTIMATE.with(|c| c.set(0));
         (
             out.expect("the run itself fits"),
             sat.retained_norm.is_some(),
@@ -465,6 +508,18 @@ fn kept_memory_counts_the_state() {
 /// without the state stays incremental under that cap.
 #[test]
 fn a_cap_at_the_peak_without_the_state_answers_as_a_fresh_run() {
+    cap_at_the_peak_without_the_state(false);
+}
+
+/// With partial answers allowed, the memory stop of a patched run under such a cap
+/// still starts again as a fresh run, which answers in full, instead of answering in
+/// part.
+#[test]
+fn a_partial_memory_stop_of_a_patched_run_retries_fresh() {
+    cap_at_the_peak_without_the_state(true);
+}
+
+fn cap_at_the_peak_without_the_state(partial: bool) {
     fn refs(v: &[AxiomKind]) -> Vec<&AxiomKind> {
         v.iter().collect()
     }
@@ -481,7 +536,7 @@ fn a_cap_at_the_peak_without_the_state_answers_as_a_fresh_run() {
     let now = kinds(&format!("{body}\nSubClassOf(:W :A)\nSubClassOf(:V :K7)"));
     // the kept state from a warm-up edit, then the edit under the limits
     let run = |off: bool, limits: &Limits| {
-        retained_norm::OFF.with(|c| c.set(off));
+        let _off = retained_norm::Scoped::set(&retained_norm::OFF, off);
         let mut sat = Saturation::new();
         sat.classify(&refs(&base), None, &lim(1)).unwrap();
         let w = refs(&warm);
@@ -504,7 +559,6 @@ fn a_cap_at_the_peak_without_the_state_answers_as_a_fresh_run() {
             }),
             limits,
         );
-        retained_norm::OFF.with(|c| c.set(false));
         (out, kept)
     };
     let (off, kept_off) = run(true, &lim(1));
@@ -521,6 +575,7 @@ fn a_cap_at_the_peak_without_the_state_answers_as_a_fresh_run() {
     let cap = off.stats.peak_memory;
     let capped = Limits {
         max_memory: Some(cap),
+        partial,
         ..lim(1)
     };
     let pooled = || {
@@ -533,6 +588,7 @@ fn a_cap_at_the_peak_without_the_state_answers_as_a_fresh_run() {
                     true
                 }
             })),
+            partial,
             ..lim(1)
         }
     };
@@ -542,6 +598,7 @@ fn a_cap_at_the_peak_without_the_state_answers_as_a_fresh_run() {
     for (name, limits) in [("cap", capped.clone()), ("pool", pooled())] {
         let (out, _) = run(false, &limits);
         let out = out.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(out.complete, "{name}: the answer is complete");
         assert_eq!(out.taxonomy, fresh.taxonomy, "{name}");
         assert_eq!(out.consistent, fresh.consistent, "{name}");
         assert!(!out.stats.incremental, "{name}: the kept run starts again");
@@ -639,4 +696,210 @@ fn class_edits_patch_beside_a_data_key_and_different_individuals() {
         let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
         assert_eq!(sequence(&base, &steps, 1), steps.len() - 1, "{second}");
     }
+}
+
+#[test]
+fn scoped_flags_restore_on_panic() {
+    let r = std::panic::catch_unwind(|| {
+        let _off = retained_norm::Scoped::set(&retained_norm::OFF, true);
+        let _extra = retained_norm::Scoped::set(&retained_norm::EXTRA_ESTIMATE, 7);
+        panic!("a failing assertion");
+    });
+    assert!(r.is_err());
+    assert!(!retained_norm::OFF.with(|c| c.get()));
+    assert_eq!(retained_norm::EXTRA_ESTIMATE.with(|c| c.get()), 0);
+}
+
+/// A raw caller whose list comes to hold an axiom twice after the state is kept,
+/// first reported as an addition and then left out of the edit, and which then removes
+/// the axiom, answers as a fresh run. The counts would hold the repeated axiom twice
+/// and keep its inclusion after the removal.
+#[test]
+fn a_repeat_after_warm_up_normalizes_every_axiom() {
+    let base = kinds(BASE);
+    let extra = kinds("SubClassOf(:X :A)\nSubClassOf(:Y :B)\nSubClassOf(:W :C)");
+    let (x, y, w) = (&extra[0], &extra[1], &extra[2]);
+    fn join<'a>(base: &'a [AxiomKind], tail: &[&'a AxiomKind]) -> Vec<&'a AxiomKind> {
+        base.iter().chain(tail.iter().copied()).collect()
+    }
+    fn check(
+        sat: &mut Saturation,
+        now: &[&AxiomKind],
+        added: &[&AxiomKind],
+        removed: &[&AxiomKind],
+    ) {
+        let out = sat
+            .classify(now, Some(Changes { added, removed }), &lim(1))
+            .expect("kept run");
+        let fresh = Saturation::new().classify(now, None, &lim(1)).unwrap();
+        assert_eq!(out.taxonomy, fresh.taxonomy, "taxonomy parity");
+    }
+    let mut sat = Saturation::new();
+    sat.classify(&join(&base, &[x, y]), None, &lim(1)).unwrap();
+    check(&mut sat, &join(&base, &[x, y, w]), &[w], &[]);
+    assert!(
+        sat.retained_norm.is_some(),
+        "the warm-up edit keeps the state"
+    );
+    let before = patches();
+    check(&mut sat, &join(&base, &[x, x, y, w]), &[x], &[]);
+    assert_eq!(patches(), before, "a list with a repeat does not patch");
+    assert!(sat.retained_norm.is_none(), "nor keeps the state");
+    check(&mut sat, &join(&base, &[x, y, y, w]), &[], &[]);
+    check(&mut sat, &join(&base, &[y, y, w]), &[], &[x]);
+    assert_eq!(patches(), before);
+}
+
+/// Under `el_only`, two definitions of one datatype resolve to the later one, so a list
+/// that swaps them changes what the data restrictions stand for without an edit that
+/// names a datatype. Such a run neither patches nor keeps the state.
+#[test]
+fn reordered_datatype_definitions_do_not_patch() {
+    let el = Limits {
+        el_only: true,
+        ..lim(1)
+    };
+    let defs = kinds(
+        "DatatypeDefinition(:D xsd:string)\nDatatypeDefinition(:D xsd:decimal)\n\
+         SubClassOf(:A DataSomeValuesFrom(:d :D))\n\
+         SubClassOf(DataSomeValuesFrom(:d xsd:decimal) :B)\n\
+         SubClassOf(:W :E)\nSubClassOf(:A :C)",
+    );
+    let (string, decimal, w, ac) = (&defs[0], &defs[1], &defs[4], &defs[5]);
+    let rest = [&defs[2], &defs[3]];
+    let mut sat = Saturation::new();
+    let first: Vec<&AxiomKind> = [string, decimal].into_iter().chain(rest).collect();
+    sat.classify(&first, None, &el).unwrap();
+    let warm: Vec<&AxiomKind> = first.iter().copied().chain([w]).collect();
+    sat.classify(
+        &warm,
+        Some(Changes {
+            added: &[w],
+            removed: &[],
+        }),
+        &el,
+    )
+    .unwrap();
+    assert!(
+        sat.retained_norm.is_none(),
+        "a superseded definition keeps no state"
+    );
+    let before = patches();
+    let swapped: Vec<&AxiomKind> = [decimal, string]
+        .into_iter()
+        .chain(rest)
+        .chain([w, ac])
+        .collect();
+    let out = sat
+        .classify(
+            &swapped,
+            Some(Changes {
+                added: &[ac],
+                removed: &[],
+            }),
+            &el,
+        )
+        .unwrap();
+    assert_eq!(patches(), before, "the swapped list does not patch");
+    let fresh = Saturation::new().classify(&swapped, None, &el).unwrap();
+    assert_eq!(out.taxonomy, fresh.taxonomy, "taxonomy parity");
+}
+
+/// Removals that leave tombstones in the table of inclusions keep its bytes at the
+/// table's size, which removals do not shrink.
+#[test]
+fn removals_keep_the_bytes_of_the_inclusion_table() {
+    let n = 400;
+    let mut body = String::from(BASE);
+    for i in 0..n {
+        body.push_str(&format!("\nSubClassOf(:T{i} :T{})", i + 1));
+    }
+    let mut sat = Saturation::new();
+    let mut held = kinds(&body);
+    let refs: Vec<&AxiomKind> = held.iter().collect();
+    sat.classify(&refs, None, &lim(1)).unwrap();
+    let warm = kinds(&format!("{body}\nSubClassOf(:H :A)"));
+    edit(&mut sat, &held, &warm, 1);
+    held = warm;
+    let (len, bytes) = sat.retained_norm.as_ref().unwrap().subs_table();
+    assert!(len > n);
+    // remove the chain 60 axioms at a time, and add a few back, without a resize
+    let mut low = 0;
+    while low + 60 < n {
+        low += 60;
+        let mut now = String::from(BASE);
+        for i in low..n {
+            now.push_str(&format!("\nSubClassOf(:T{i} :T{})", i + 1));
+        }
+        now.push_str("\nSubClassOf(:H :A)");
+        let now = kinds(&now);
+        edit(&mut sat, &held, &now, 1);
+        held = now;
+        let (left, b) = sat.retained_norm.as_ref().unwrap().subs_table();
+        assert!(left < len);
+        assert_eq!(b, bytes, "{left} entries keep the table's bytes");
+    }
+}
+
+/// One wide equivalence that adds many inclusions grows the table of inclusions, and
+/// the patch admits that growth before it allocates.
+#[test]
+fn a_wide_edit_admits_the_growth_of_the_state() {
+    let mut sat = Saturation::new();
+    let held = kinds(&with(&["SubClassOf(:H :A)"]));
+    let base = kinds(BASE);
+    let refs: Vec<&AxiomKind> = base.iter().collect();
+    sat.classify(&refs, None, &lim(1)).unwrap();
+    edit(&mut sat, &base, &held, 1);
+    assert!(sat.retained_norm.is_some());
+    let wide: Vec<String> = (0..200).map(|i| format!(":E{i}")).collect();
+    let now = kinds(&with(&[
+        "SubClassOf(:H :A)",
+        &format!("EquivalentClasses({})", wide.join(" ")),
+    ]));
+    let before = patches();
+    let _growth = retained_norm::Scoped::set(&retained_norm::GROWTH, (0, 0));
+    edit(&mut sat, &held, &now, 1);
+    assert_eq!(patches(), before + 1, "the wide edit patches");
+    let (bound, grown) = retained_norm::GROWTH.with(|g| g.get());
+    assert!(grown > 0, "the state grows");
+    assert!(
+        bound >= grown,
+        "the admitted bound {bound} covers the growth {grown}"
+    );
+    oracle(&mut sat, &now);
+}
+
+#[test]
+fn a_wide_axiom_polls_inside_the_walk() {
+    let wide: Vec<String> = (0..5000).map(|i| format!(":E{i}")).collect();
+    let k = kinds(&format!("EquivalentClasses({})", wide.join(" ")));
+    let mut it = Interner::default();
+    for c in &wide {
+        let iri = format!("urn:norm:{}", &c[1..]);
+        it.class(&crate::model::Class::new(iri));
+    }
+    let stop = Limits {
+        cancelled: Some(std::sync::Arc::new(|| true)),
+        ..lim(1)
+    };
+    let mut n = 0usize;
+    let r = retained_norm::each_class(&k[0], &it, &stop, &mut |_| n += 1);
+    assert!(matches!(r, Err(Error::Cancelled)));
+    assert!(n < 5000, "the walk stops inside the axiom");
+}
+
+#[test]
+fn removing_the_last_occurrences_keeps_the_order() {
+    let mut v: Vec<u32> = (0..10_000).map(|i| i % 7).collect();
+    let mut want = v.clone();
+    // the last 3 and the last 5 go
+    let last = |w: &Vec<u32>, x: u32| w.iter().rposition(|&e| e == x).unwrap();
+    let i = last(&want, 3);
+    want.remove(i);
+    let i = last(&want, 5);
+    want.remove(i);
+    assert!(retained_norm::remove_last(&mut v, &[3, 5], &lim(1)).unwrap());
+    assert_eq!(v, want);
+    assert!(!retained_norm::remove_last(&mut v, &[99], &lim(1)).unwrap());
 }

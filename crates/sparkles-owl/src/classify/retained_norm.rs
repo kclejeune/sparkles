@@ -10,8 +10,9 @@
 //! by a run that came with an edit and normalized every axiom, and it is checked once
 //! against that run's own signature before it is kept.
 
+use super::dl_clause::hash_table_bytes;
 use super::index::{Axioms, Ex, Interner};
-use super::{Error, Limits, poll};
+use super::{Error, Limits, PhysHashMap, poll};
 use crate::model::AxiomKind;
 use crate::vocab;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -25,21 +26,61 @@ thread_local! {
     /// Set by tests whose memory calibration does not take the kept state into account,
     /// so that their runs keep none.
     pub(super) static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The chunks of the last parallel normalization on this thread.
+    pub(super) static CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bound that the last patch admitted for what it allocates, and how much the
+    /// kept state grew.
+    pub(super) static GROWTH: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Sets one of the test flags above for the life of the guard and gives back the value
+/// it had when the guard drops, also when a test panics, so that later tests on the
+/// same thread see the default.
+#[cfg(test)]
+pub(super) struct Scoped<T: Copy + 'static> {
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    was: T,
+}
+
+#[cfg(test)]
+impl<T: Copy + 'static> Scoped<T> {
+    pub(super) fn set(key: &'static std::thread::LocalKey<std::cell::Cell<T>>, v: T) -> Self {
+        let was = key.with(|c| c.replace(v));
+        Scoped { key, was }
+    }
+}
+
+#[cfg(test)]
+impl<T: Copy + 'static> Drop for Scoped<T> {
+    fn drop(&mut self) {
+        let was = self.was;
+        self.key.with(|c| c.set(was));
+    }
 }
 
 /// The number of entries between polls in the loops over every retained entry.
 const POLL_STEP: usize = 4096;
 
+/// The bytes of one entry of the table of inclusions.
+const SUB_ENTRY: usize = std::mem::size_of::<((Ex, Ex), u32)>();
+
 pub(super) struct RetainedNorm {
     /// how many held axioms gave each inclusion
-    subs: FxHashMap<(Ex, Ex), u32>,
+    subs: PhysHashMap<(Ex, Ex), u32>,
+    /// the sum of the counts in `subs`, the inclusions a flattening gives
+    sub_count: usize,
     /// the disjointness sets in the order the runs gave them, once for each axiom
     disjoint: Vec<Vec<Ex>>,
+    /// the classes of the sets in `disjoint`, each a copy without spare capacity
+    disjoint_elems: usize,
     /// the classes of declarations, once for each declaration
     declared: Vec<Ex>,
     /// what no class axiom changes: the role, data, key and individual parts, as the
     /// normalization of every axiom gave them
     rest: Axioms,
+    /// the bytes of `rest`, which no edit changes
+    rest_bytes: usize,
     /// for each class id, how many held axioms name the class in their signature
     mentions: Vec<u32>,
     /// the individuals the normalization met, which no class axiom changes
@@ -63,34 +104,104 @@ pub(super) fn class_only(ax: &Axioms) -> bool {
         && ax.dl.is_none()
 }
 
-/// The class ids that the signature of `k` names, each once, without the top and
-/// bottom classes, which the interner never marks as met. `None` when the interner lacks
-/// one of them. The walk allocates nothing beyond `out`.
-fn class_ids(k: &AxiomKind, it: &Interner, out: &mut Vec<u32>) -> Option<()> {
-    out.clear();
+/// Calls `f` with the class id of each class that the signature of `k` names, once for
+/// each occurrence, without the top and bottom classes, which the interner never marks
+/// as met. `Ok(false)` when the interner lacks one of them. The walk allocates nothing
+/// and polls every [`POLL_STEP`] occurrences, so that a wide axiom does not run past a
+/// deadline or a cancellation.
+pub(super) fn each_class(
+    k: &AxiomKind,
+    it: &Interner,
+    limits: &Limits,
+    f: &mut impl FnMut(u32),
+) -> Result<bool, Error> {
     let mut missing = false;
+    let mut stopped = None;
+    let mut seen = 0usize;
     crate::model::Signature::visit_classes_and_individuals(
         k,
-        &mut |c| match c.as_str() {
-            vocab::OWL_THING | vocab::OWL_NOTHING => {}
-            _ => match it.classes.get(c) {
-                Some(id) => out.push(id),
-                None => missing = true,
-            },
+        &mut |c| {
+            if missing || stopped.is_some() {
+                return;
+            }
+            seen += 1;
+            if seen.is_multiple_of(POLL_STEP)
+                && let Err(e) = poll(limits)
+            {
+                stopped = Some(e);
+                return;
+            }
+            match c.as_str() {
+                vocab::OWL_THING | vocab::OWL_NOTHING => {}
+                _ => match it.classes.get(c) {
+                    Some(id) => f(id),
+                    None => missing = true,
+                },
+            }
         },
         &mut |_| {},
     );
-    if missing {
-        return None;
+    if let Some(e) = stopped {
+        return Err(e);
+    }
+    Ok(!missing)
+}
+
+/// The number of class occurrences in the signature of `k`, counting repeats, which
+/// bounds the scratch that [`class_ids`] takes for it.
+fn occurrences(k: &AxiomKind) -> usize {
+    let mut n = 0usize;
+    crate::model::Signature::visit_classes_and_individuals(k, &mut |_| n += 1, &mut |_| {});
+    n
+}
+
+/// The class ids that the signature of `k` names, each once, in `out`, whose capacity
+/// the caller has sized with [`occurrences`]. `Ok(false)` when the interner lacks one.
+fn class_ids(
+    k: &AxiomKind,
+    it: &Interner,
+    limits: &Limits,
+    out: &mut Vec<u32>,
+) -> Result<bool, Error> {
+    out.clear();
+    if !each_class(k, it, limits, &mut |id| out.push(id))? {
+        return Ok(false);
+    }
+    if out.len() > POLL_STEP {
+        poll(limits)?;
     }
     out.sort_unstable();
     out.dedup();
-    Some(())
+    Ok(true)
+}
+
+/// The bytes that growing a vector of `len` entries of `size` bytes with capacity `cap`
+/// by `add` entries allocates, at most: the new buffer of a doubling, which the old one
+/// overlaps until it is copied.
+fn vec_growth(len: usize, cap: usize, add: usize, size: usize) -> usize {
+    let need = len.saturating_add(add);
+    if need <= cap {
+        0
+    } else {
+        need.max(cap.saturating_mul(2)).saturating_mul(size)
+    }
+}
+
+/// The scratch of [`remove_last`] for `n` entries: the table of wanted entries, which
+/// overlaps its last rehash, and the positions.
+fn remove_scratch(n: usize, key: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    hash_table_bytes(n, key + 4)
+        .saturating_mul(2)
+        .saturating_add(n.saturating_mul(std::mem::size_of::<usize>()))
 }
 
 /// Removes from `v` the last occurrence of each entry of `gone`, counting repeats, in one
-/// pass from the end that keeps the order of the rest. `false` when `v` lacks one.
-fn remove_last<T: Eq + std::hash::Hash>(
+/// pass from the end that keeps the order of the rest, and moves only the entries after
+/// the first one it removes. `false` when `v` lacks one.
+pub(super) fn remove_last<T: Eq + std::hash::Hash>(
     v: &mut Vec<T>,
     gone: &[T],
     limits: &Limits,
@@ -99,7 +210,10 @@ fn remove_last<T: Eq + std::hash::Hash>(
         return Ok(true);
     }
     let mut want: FxHashMap<&T, u32> = FxHashMap::default();
-    for g in gone {
+    for (i, g) in gone.iter().enumerate() {
+        if i.is_multiple_of(POLL_STEP) {
+            poll(limits)?;
+        }
         *want.entry(g).or_insert(0) += 1;
     }
     let mut left = gone.len();
@@ -120,37 +234,36 @@ fn remove_last<T: Eq + std::hash::Hash>(
             at.push(i);
         }
     }
+    drop(want);
     if left > 0 {
         return Ok(false);
     }
-    let mut i = 0;
-    v.retain(|_| {
-        let keep = at.last() != Some(&i);
-        if !keep {
-            at.pop();
+    // the entries before the first removed one stay where they are
+    let first = *at.last().expect("an entry to remove");
+    let mut write = first;
+    for read in first..v.len() {
+        if (read - first).is_multiple_of(POLL_STEP) {
+            poll(limits)?;
         }
-        i += 1;
-        keep
-    });
-    Ok(true)
-}
-
-/// The capacity a hash table takes for `n` entries.
-fn table_slots(n: usize) -> usize {
-    if n == 0 {
-        0
-    } else {
-        n.saturating_mul(8).div_ceil(7).next_power_of_two()
+        if at.last() == Some(&read) {
+            at.pop();
+            continue;
+        }
+        v.swap(write, read);
+        write += 1;
     }
+    v.truncate(write);
+    Ok(true)
 }
 
 impl RetainedNorm {
     /// An upper estimate of the most bytes [`RetainedNorm::retain`] holds at once for
     /// the state and its scratch, from the normalized axioms `ax`, the run's
     /// disjointness sets, the number of the run's axioms that the check for repeats
-    /// reads, 0 when it does not run, and the interner's classes and individuals. The table of seen axioms is freed before the table of inclusions and
-    /// the copies are made, so only the larger of the two counts beside the mention
-    /// counts.
+    /// reads, 0 when it does not run, and the interner's classes and individuals. The
+    /// table of seen axioms and the per-class stamps are freed before the table of
+    /// inclusions and the copies are made, so only the larger of the two phases counts
+    /// beside the mention counts.
     pub fn retain_estimate(
         ax: &Axioms,
         disjoint: &[Vec<Ex>],
@@ -158,21 +271,30 @@ impl RetainedNorm {
         classes: usize,
         individuals: usize,
     ) -> usize {
-        let entry = std::mem::size_of::<((Ex, Ex), u32)>() + 1;
-        let seen = table_slots(axioms).saturating_mul(std::mem::size_of::<usize>() + 1);
-        let subs = table_slots(ax.subs.len()).saturating_mul(entry);
+        let seen = if axioms == 0 {
+            0
+        } else {
+            hash_table_bytes(axioms, std::mem::size_of::<usize>())
+        };
+        let stamps = classes.saturating_mul(4);
+        let subs = hash_table_bytes(ax.subs.len(), SUB_ENTRY);
         let rest = ax
             .bytes()
             .saturating_sub(ax.subs.capacity().saturating_mul(8))
             .saturating_sub(ax.classes.capacity().saturating_mul(4));
         let copies = rest
             .saturating_add(disjoint.len().saturating_mul(24))
-            .saturating_add(disjoint.iter().map(|d| d.len() * 4).sum::<usize>())
+            .saturating_add(
+                disjoint
+                    .iter()
+                    .map(|d| d.len().saturating_mul(4))
+                    .fold(0usize, usize::saturating_add),
+            )
             .saturating_add(ax.classes.len().saturating_mul(4))
             .saturating_add(individuals);
         classes
             .saturating_mul(4)
-            .saturating_add(seen.max(subs.saturating_add(copies)))
+            .saturating_add(seen.saturating_add(stamps).max(subs.saturating_add(copies)))
             .saturating_add(256)
     }
 
@@ -197,8 +319,12 @@ impl RetainedNorm {
         } else {
             FxHashSet::default()
         };
-        let mut mentions = vec![0u32; it.classes.len()];
-        let mut ids = Vec::new();
+        let classes = it.classes.len();
+        let mut mentions = vec![0u32; classes];
+        // the ordinal of the last logical axiom that named each class, so that an axiom
+        // counts a class once however often it names it
+        let mut stamps = vec![0u32; classes];
+        let mut ordinal = 0u32;
         for (i, &k) in axioms.iter().enumerate() {
             if i.is_multiple_of(POLL_STEP) {
                 poll(limits)?;
@@ -209,14 +335,23 @@ impl RetainedNorm {
             if repeats && !seen.insert(k) {
                 return Ok(None);
             }
-            if class_ids(k, it, &mut ids).is_none() {
+            let Some(next) = ordinal.checked_add(1) else {
                 return Ok(None);
-            }
-            for &id in &ids {
-                mentions[id as usize] += 1;
+            };
+            ordinal = next;
+            let named = each_class(k, it, limits, &mut |id| {
+                let id = id as usize;
+                if stamps[id] != ordinal {
+                    stamps[id] = ordinal;
+                    mentions[id] += 1;
+                }
+            })?;
+            if !named {
+                return Ok(None);
             }
         }
         drop(seen);
+        drop(stamps);
         // the classes the counts name are exactly those the normalization met
         let n = it.met.len().max(mentions.len());
         for id in 0..n {
@@ -228,14 +363,34 @@ impl RetainedNorm {
                 return Ok(None);
             }
         }
-        let mut subs: FxHashMap<(Ex, Ex), u32> =
-            FxHashMap::with_capacity_and_hasher(ax.subs.len(), Default::default());
+        let mut subs: PhysHashMap<(Ex, Ex), u32> = PhysHashMap::default();
+        if subs.try_reserve(ax.subs.len()).is_err() {
+            return Err(Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used: usize::MAX,
+            });
+        }
         for (i, &pair) in ax.subs.iter().enumerate() {
             if i.is_multiple_of(POLL_STEP) {
                 poll(limits)?;
             }
-            *subs.entry(pair).or_insert(0) += 1;
+            match subs.get_mut(&pair) {
+                Some(c) => *c += 1,
+                None => {
+                    subs.insert(pair, 1);
+                }
+            }
         }
+        let mut copied = Vec::with_capacity(disjoint.len());
+        let mut disjoint_elems = 0usize;
+        for (i, d) in disjoint.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            disjoint_elems += d.len();
+            copied.push(d.clone());
+        }
+        poll(limits)?;
         let rest = Axioms {
             role_subs: ax.role_subs.clone(),
             chains: ax.chains.clone(),
@@ -249,22 +404,83 @@ impl RetainedNorm {
             individuals: ax.individuals.clone(),
             ..Axioms::default()
         };
+        poll(limits)?;
+        let rest_bytes = rest.bytes();
         Ok(Some(RetainedNorm {
             subs,
-            disjoint: disjoint.to_vec(),
+            sub_count: ax.subs.len(),
+            disjoint: copied,
+            disjoint_elems,
             declared: ax.classes[..declared].to_vec(),
             rest,
+            rest_bytes,
             mentions,
             met_individuals: it.met_individuals.clone(),
         }))
+    }
+
+    /// An upper bound of the bytes that [`RetainedNorm::apply`] allocates for the edit
+    /// whose removed axioms `removed` normalize to `gone` and whose added axioms `added`
+    /// normalize to `new`, over an interner with `classes` classes: the growth of the
+    /// table of inclusions, of the lists of disjointness sets, declared classes and
+    /// mention counts, the copied sets, and the scratch of the removal and of the class
+    /// ids of the edit's axioms. The caller admits it before the patch allocates.
+    pub fn apply_bound(
+        &self,
+        gone: &Axioms,
+        removed: &[&AxiomKind],
+        new: &Axioms,
+        added: &[&AxiomKind],
+        classes: usize,
+    ) -> usize {
+        let subs = self.subs.grow_bound(new.subs.len()).unwrap_or(usize::MAX);
+        let disjoint = vec_growth(
+            self.disjoint.len(),
+            self.disjoint.capacity(),
+            new.disjoint.len(),
+            24,
+        )
+        .saturating_add(
+            new.disjoint
+                .iter()
+                .map(|d| d.len().saturating_mul(4))
+                .fold(0usize, usize::saturating_add),
+        );
+        let declared = vec_growth(
+            self.declared.len(),
+            self.declared.capacity(),
+            new.classes.len(),
+            4,
+        );
+        let mentions = vec_growth(
+            self.mentions.len(),
+            self.mentions.capacity(),
+            classes.saturating_sub(self.mentions.len()),
+            4,
+        );
+        let removal = remove_scratch(gone.disjoint.len(), std::mem::size_of::<&Vec<Ex>>()).max(
+            remove_scratch(gone.classes.len(), std::mem::size_of::<&Ex>()),
+        );
+        let ids = removed
+            .iter()
+            .chain(added)
+            .map(|k| occurrences(k))
+            .max()
+            .unwrap_or(0)
+            .saturating_mul(4);
+        subs.saturating_add(disjoint)
+            .saturating_add(declared)
+            .saturating_add(mentions)
+            .saturating_add(removal)
+            .saturating_add(ids)
     }
 
     /// Takes the normalization `gone` of the removed axioms `removed` out of the
     /// state and adds the normalization `new` of the added axioms `added`. `false`
     /// when the state does not hold what the edit removes, or the interner lacks a
     /// class of the edit, after which the state is dropped. The work is linear in the
-    /// edit, and in the kept disjointness sets and declared classes when the edit
-    /// removes some of them.
+    /// edit, and in the kept disjointness sets and declared classes after the first one
+    /// the edit removes. What it allocates is bounded by [`RetainedNorm::apply_bound`].
     pub fn apply(
         &mut self,
         gone: &Axioms,
@@ -275,7 +491,10 @@ impl RetainedNorm {
         limits: &Limits,
     ) -> Result<bool, Error> {
         debug_assert!(class_only(gone) && class_only(new));
-        for pair in &gone.subs {
+        for (i, pair) in gone.subs.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
             match self.subs.get_mut(pair) {
                 Some(c) if *c > 1 => *c -= 1,
                 Some(_) => {
@@ -283,18 +502,28 @@ impl RetainedNorm {
                 }
                 None => return Ok(false),
             }
+            self.sub_count -= 1;
         }
         if !remove_last(&mut self.disjoint, &gone.disjoint, limits)?
             || !remove_last(&mut self.declared, &gone.classes, limits)?
         {
             return Ok(false);
         }
-        let mut ids = Vec::new();
+        for d in &gone.disjoint {
+            self.disjoint_elems -= d.len();
+        }
+        let widest = removed
+            .iter()
+            .chain(added)
+            .map(|k| occurrences(k))
+            .max()
+            .unwrap_or(0);
+        let mut ids = Vec::with_capacity(widest);
         for &k in removed {
             if !super::logical(k) {
                 continue;
             }
-            if class_ids(k, it, &mut ids).is_none() {
+            if !class_ids(k, it, limits, &mut ids)? {
                 return Ok(false);
             }
             for &id in &ids {
@@ -304,24 +533,43 @@ impl RetainedNorm {
                 }
             }
         }
-        for &pair in &new.subs {
-            *self.subs.entry(pair).or_insert(0) += 1;
+        for (i, &pair) in new.subs.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            match self.subs.get_mut(&pair) {
+                Some(c) => *c += 1,
+                None => {
+                    self.subs.insert(pair, 1);
+                }
+            }
+            self.sub_count += 1;
         }
-        self.disjoint.extend(new.disjoint.iter().cloned());
+        self.disjoint.reserve(new.disjoint.len());
+        for (i, d) in new.disjoint.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            self.disjoint_elems += d.len();
+            self.disjoint.push(d.clone());
+        }
         self.declared.extend(new.classes.iter().copied());
+        // one growth to the interner's classes, which bounds every id of the edit
+        if self.mentions.len() < it.classes.len() {
+            self.mentions.resize(it.classes.len(), 0);
+        }
         for &k in added {
             if !super::logical(k) {
                 continue;
             }
-            if class_ids(k, it, &mut ids).is_none() {
+            if !class_ids(k, it, limits, &mut ids)? {
                 return Ok(false);
             }
             for &id in &ids {
-                let id = id as usize;
-                if self.mentions.len() <= id {
-                    self.mentions.resize(id + 1, 0);
+                match self.mentions.get_mut(id as usize) {
+                    Some(c) => *c += 1,
+                    None => return Ok(false),
                 }
-                self.mentions[id] += 1;
             }
         }
         Ok(true)
@@ -330,17 +578,11 @@ impl RetainedNorm {
     /// An upper estimate of the bytes of the [`Axioms`] that
     /// [`RetainedNorm::flatten`] gives, before the met classes are added.
     pub fn flat_bytes(&self) -> usize {
-        let count: usize = self.subs.values().map(|&c| c as usize).sum();
-        count
+        self.sub_count
             .saturating_mul(8)
-            .saturating_add(self.rest.bytes())
-            .saturating_add(self.disjoint.len().saturating_mul(24))
-            .saturating_add(
-                self.disjoint
-                    .iter()
-                    .map(|d| 24 + d.len() * 4)
-                    .sum::<usize>(),
-            )
+            .saturating_add(self.rest_bytes)
+            .saturating_add(self.disjoint.len().saturating_mul(48))
+            .saturating_add(self.disjoint_elems.saturating_mul(4))
             .saturating_add(self.declared.len().saturating_mul(4))
     }
 
@@ -348,20 +590,27 @@ impl RetainedNorm {
     /// interner's met classes and individuals, which it marks as a normalization of
     /// every held axiom does. The interner's met flags are cleared before.
     pub fn flatten(&self, it: &mut Interner, limits: &Limits) -> Result<Axioms, Error> {
-        let count: usize = self.subs.values().map(|&c| c as usize).sum();
-        let mut subs = Vec::with_capacity(count);
-        for (i, (&pair, &c)) in self.subs.iter().enumerate() {
-            if i.is_multiple_of(POLL_STEP) {
-                poll(limits)?;
-            }
+        let mut subs = Vec::with_capacity(self.sub_count);
+        for (&pair, &c) in self.subs.iter() {
             for _ in 0..c {
+                if subs.len().is_multiple_of(POLL_STEP) {
+                    poll(limits)?;
+                }
                 subs.push(pair);
             }
         }
+        let mut disjoint = Vec::with_capacity(self.disjoint.len());
+        for (i, d) in self.disjoint.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            disjoint.push(d.clone());
+        }
+        poll(limits)?;
         let r = &self.rest;
         let ax = Axioms {
             subs,
-            disjoint: self.disjoint.clone(),
+            disjoint,
             role_subs: r.role_subs.clone(),
             chains: r.chains.clone(),
             reflexive: r.reflexive.clone(),
@@ -378,6 +627,9 @@ impl RetainedNorm {
         };
         poll(limits)?;
         for (id, &c) in self.mentions.iter().enumerate() {
+            if id.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
             if c > 0 {
                 it.mark_met(id as u32);
             }
@@ -386,23 +638,14 @@ impl RetainedNorm {
         Ok(ax)
     }
 
-    /// The bytes the state holds.
+    /// The bytes the state holds, in constant time.
     pub fn bytes(&self) -> usize {
-        let entry = std::mem::size_of::<((Ex, Ex), u32)>() + 1;
-        let subs = if self.subs.capacity() == 0 {
-            0
-        } else {
-            table_slots(self.subs.capacity()).saturating_mul(entry)
-        };
-        subs.saturating_add(self.disjoint.capacity().saturating_mul(24))
-            .saturating_add(
-                self.disjoint
-                    .iter()
-                    .map(|d| d.capacity() * 4)
-                    .sum::<usize>(),
-            )
+        self.subs
+            .table_bytes()
+            .saturating_add(self.disjoint.capacity().saturating_mul(24))
+            .saturating_add(self.disjoint_elems.saturating_mul(4))
             .saturating_add(self.declared.capacity().saturating_mul(4))
-            .saturating_add(self.rest.bytes())
+            .saturating_add(self.rest_bytes)
             .saturating_add(self.mentions.capacity().saturating_mul(4))
             .saturating_add(self.met_individuals.capacity())
     }
@@ -411,5 +654,11 @@ impl RetainedNorm {
     #[cfg(test)]
     pub fn mentions(&self) -> &[u32] {
         &self.mentions
+    }
+
+    /// The table of inclusions, for tests of its byte count.
+    #[cfg(test)]
+    pub fn subs_table(&self) -> (usize, usize) {
+        (self.subs.len(), self.subs.table_bytes())
     }
 }

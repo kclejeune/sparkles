@@ -185,8 +185,8 @@ before any context changes, and an unsatisfiable context keeps no map. On `wally
 threads, in alternating runs of 7885a660 against 3afa8c52 that each passed the check against
 a fresh run, the kept index stage of `ore_ont_13482` fell from 423.5 to 347.6 ms and its edit
 from 485.9 to 408.1 ms, 0.68 of a run that starts again, and the edit of `ore_ont_9499` fell
-from 146.6 to 138.6 ms. Item 590 still waits for item 1254, since on `ore_ont_13482`
-the index build and the checks before it are 0.47 of a run
+from 146.6 to 138.6 ms. Item 590 then waited for item 1254, since on `ore_ont_13482`
+the index build and the checks before it were 0.47 of a run
 that starts again, while item 664 shipped ahead of item 1254 over the index-comparison path.
 
 Item 1254 normalizes only the edit in a run kept by the EL rules. Such a run normalized
@@ -226,11 +226,31 @@ classification that is never edited holds no extra state and reports the same me
 fresh one. Once an edit has kept the state, later runs hold it beside the kept contexts. A
 kept run whose memory cap or pool grant covers the run without the state but not with it
 starts again as a fresh run, as a kept run does when its contexts do not fit, and answers
-as that fresh run does. Only kept runs keep the state, so every run that holds it has that
-fresh run to fall back to. A patched run also leaves out the scratch of a normalization of
-every axiom. On the `integer-decimal` precision fixture that scratch is most of the 4.59 MB
-peak of a run over every axiom, and a patched edit peaked at 8,465 bytes with the pool
-granting what it reported, so a pool that refuses a fresh run can admit a patched edit. Item 1365 sheds the state in that case instead.
+as that fresh run does. Item 1365 sheds the state in that case instead. With partial
+answers allowed, a memory stop of a patched run also starts again as a fresh run rather
+than answering in part, and a run that answers in part or drops its tracked EL dependencies
+keeps no state, since the next run starts again. Only kept runs keep the state, so every
+run that holds it has that fresh run to fall back to. A patched run also leaves out the
+scratch of a normalization of every axiom. On the `integer-decimal` precision fixture that
+scratch is most of the 4.59 MB peak of a run over every axiom, and a patched edit peaked at
+8,465 bytes with the pool granting what it reported, so a pool that refuses a fresh run can
+admit a patched edit.
+
+The patch admits the normalization of the edit, a bound of what it allocates and the
+growth of the kept state on the build's budget before it allocates them. The growth stays
+counted until the run stores the state, since the build's floor counts the state at its
+size before the edit. Retention counts the classes that each axiom names with one stamp per
+class, whose size the estimate holds before the walk starts. The normalized axioms that a
+run keeps count in the assembly of the tracked EL dependencies, which sheds them before the
+dependencies. The table of inclusion counts tracks the size of its live table, so removals
+that leave tombstones do not lower its bytes. A caller other than a `Classifier`, whose list
+may repeat an axiom, has its list checked for a repeat before every patch, admitted as
+scratch, and a list with a repeat normalizes every axiom and keeps nothing. The server's
+ontology handle is such a caller. A list that defines one datatype twice with different
+ranges neither patches nor keeps the state, since the later definition wins and a list that
+swaps the two changes what the data restrictions stand for without an edit that names a
+datatype. The loops over the state and over a wide axiom's classes poll for cancellation
+and the deadline every 4,096 entries.
 
 A structural oracle in the unit tests compares the patched state after every edit with a
 normalization of every held axiom over the same interner. The two give the same multisets of
@@ -244,9 +264,14 @@ different individuals, and data assertions. Other tests check
 that edits the patch does not cover normalize every axiom, that an edit at the size bound
 patches and one axiom more does not, that a list with a repeated axiom keeps nothing, that a
 budget that refuses the state leaves the run as it was, that a cap at the peak of a run
-without the state gives the fresh run's answer, and that `Stats::memory` counts the state. Two tests that calibrate memory caps
+without the state gives the fresh run's answer with and without partial answers, and that
+`Stats::memory` counts the state. Further tests cover a repeat that appears after the state
+is kept, swapped datatype definitions under `el_only`, removals that leave tombstones, the
+admitted bound of a wide edit, a poll inside a wide axiom, and a parallel normalization
+whose kept state comes from more than one chunk. Two tests that calibrate memory caps
 on the peaks of EL Phase 2 run with the state turned off, since its bytes raise the later
-stages' peaks.
+stages' peaks. So does the test of the Phase 3 join over a worlds table with tombstones,
+whose calibration run drops its tracked EL dependencies and so keeps no state.
 
 On that ontology on a Boat worker, in three rounds of alternating runs of the base and the
 change that each passed the check against a fresh classifier, a kept edit fell from 25.4 to
