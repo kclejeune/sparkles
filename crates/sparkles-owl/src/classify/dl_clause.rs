@@ -269,19 +269,24 @@ pub const X: u64 = 2;
 pub const F: u64 = 3;
 /// `s(x, f(x))`, read through the hierarchy when it is a premise
 pub const RL: u64 = 4;
-/// `f(x) ≈ t`, with t a smaller successor term or y
+/// `f(x) ≈ t`, with t a smaller successor term, x or y
 pub const EQ: u64 = 5;
-/// `f(x) ≉ t`, with t a smaller successor term or y
+/// `f(x) ≉ t`, with t a smaller successor term, x or y
 pub const NE: u64 = 6;
 /// A literal of a rooted run that the six forms above cannot hold, by its id in the run's
 /// [`Lits`]: one that mentions a constant, a loop `s(x, x)`, or an equality of x and y.
 pub const XL: u64 = 7;
 
-/// A term an equality relates to a successor term: the predecessor y or a successor
-/// term `g(x)`, coded as 0 for y and `g + 1`, so that the code orders the terms.
+/// A term an equality relates to a successor term: the predecessor y, the context's own
+/// element x, or a successor term `g(x)`, coded as 0 for y, 1 for x and `g + 1`, so that
+/// the code orders the terms `y < x < g(x)`. No existential restriction has the id of
+/// `owl:Thing`, 0, so `g + 1` is never 1. A run without the root packs `f(x) ≈ x` this
+/// way when it counts the current element as its own neighbour (item 1450). A rooted run
+/// keeps that equality in the general form, and `x ≈ y` is never packed.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Term {
     Y,
+    X,
     Fun(Ex),
 }
 
@@ -290,15 +295,19 @@ impl Term {
     fn code(self) -> u32 {
         match self {
             Term::Y => 0,
-            Term::Fun(g) => g + 1,
+            Term::X => 1,
+            Term::Fun(g) => {
+                debug_assert_ne!(g, super::index::TOP, "a successor term of owl:Thing");
+                g + 1
+            }
         }
     }
     #[inline]
     fn of(code: u32) -> Term {
-        if code == 0 {
-            Term::Y
-        } else {
-            Term::Fun(code - 1)
+        match code {
+            0 => Term::Y,
+            1 => Term::X,
+            _ => Term::Fun(code - 1),
         }
     }
 }
@@ -360,7 +369,14 @@ impl Lit {
             }
             // both y
             Term::Y => unreachable!("two different terms of which y is the greater"),
+            Term::X => unreachable!("x and y have no packed equality"),
         }
+    }
+    /// Whether the equality or inequality of `a` and `b` has a packed form: one of the
+    /// terms is a successor term, or they are the same term.
+    #[inline]
+    pub fn packs(a: Term, b: Term) -> bool {
+        a == b || matches!(a, Term::Fun(_)) || matches!(b, Term::Fun(_))
     }
     /// `a ≈ b`, oriented with the greater term first
     #[inline]
@@ -769,6 +785,7 @@ impl Lits {
         use RTerm::Fx;
         let fun = |t: Term| match t {
             Term::Y => RTerm::Y,
+            Term::X => RTerm::X,
             Term::Fun(g) => Fx(g),
         };
         match l.kind() {
