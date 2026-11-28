@@ -1893,12 +1893,26 @@ pub fn holds_individual(ax: &AxiomKind) -> bool {
 
 /// Interns the classes of an axiom's signature, in the order of the classes and once
 /// each. The classes are collected as borrowed names, so a class the axiom repeats costs
-/// one pointer and no copy of its IRI (roadmap item 1254).
+/// no copy of its IRI. A full collection is sorted and deduplicated in place before the
+/// vector grows, and it grows only while more than half of it holds distinct classes, so
+/// the collection stays within four times the axiom's distinct classes, and never above
+/// one entry for each time the axiom names a class (roadmap item 1254).
 pub fn intern_signature(ax: &AxiomKind, it: &mut Interner) {
     let mut classes: Vec<&Class> = Vec::new();
     crate::model::Signature::visit_classes_and_individuals(
         ax,
-        &mut |c| classes.push(c),
+        &mut |c| {
+            let cap = classes.capacity();
+            if classes.len() == cap && cap > 0 {
+                classes.sort_unstable();
+                classes.dedup();
+                if classes.len() > cap / 2 {
+                    // the doubling that a push into the full vector takes
+                    classes.reserve(cap + 1 - classes.len());
+                }
+            }
+            classes.push(c);
+        },
         &mut |_| {},
     );
     classes.sort_unstable();

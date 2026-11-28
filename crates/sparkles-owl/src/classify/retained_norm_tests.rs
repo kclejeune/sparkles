@@ -1536,9 +1536,10 @@ fn a_wide_premise_edit_is_refused_before_it_allocates() {
 }
 
 /// A kept OWL 2 EL edit of annotations alone has no premises to normalize, so that it
-/// reserves nothing for them. An annotation with a long property IRI is then refused
-/// neither by a cap just above the build's budget at the premises nor by a pool that
-/// refuses every charge while the premises normalize.
+/// admits no bound for them. An annotation with a long property IRI is then refused
+/// neither by a cap just above the build's budget at the premises, below the smallest
+/// bound of an admitted axiom, nor by a pool that refuses every charge while the premises
+/// normalize.
 #[test]
 fn an_annotation_edit_reserves_no_premises() {
     let long = "L".repeat(100_000);
@@ -1550,6 +1551,7 @@ fn an_annotation_edit_reserves_no_premises() {
         let mut now: Vec<&AxiomKind> = warm.iter().collect();
         now.push(&edit[0]);
         let _armed = retained_norm::Scoped::set(&retained_norm::PREMISE, Some(Default::default()));
+        let _bound = retained_norm::Scoped::set(&retained_norm::DELTA_BOUND, 0);
         let out = sat.classify(
             &now,
             Some(Changes {
@@ -1559,12 +1561,15 @@ fn an_annotation_edit_reserves_no_premises() {
             limits,
         );
         let probe = retained_norm::PREMISE.with(|c| c.get()).unwrap();
+        let bound = retained_norm::DELTA_BOUND.with(|c| c.get());
+        assert_eq!(bound, 0, "no annotation is admitted, {probe:?}");
         (out.map(|_| ()), probe)
     };
     let (open, need) = run(&lim(1));
     open.unwrap();
     assert!(need.ran && need.done && !need.refused, "{need:?}");
-    const ROOM: usize = 4096;
+    // below the smallest bound of an admitted axiom, its entry for a partial use
+    const ROOM: usize = 256;
     for pool in [false, true] {
         let limits = if pool {
             Limits {
@@ -1724,17 +1729,21 @@ fn a_deep_axiom_admits_its_signature() {
     it.ranges.end();
     assert!(out.partial.is_empty(), "an axiom at the limit normalizes");
     assert_eq!(out.ax.subs.len(), 1);
-    let bound = retained_norm::DELTA_BOUND.with(|c| c.get());
-    assert!(
-        bound < 100_000,
-        "the bound {bound} of an axiom at the limit holds no signature"
+    let at_limit = retained_norm::DELTA_BOUND.with(|c| c.get());
+    // the two axioms add the same inclusion and walk no lists, so their bounds differ by
+    // the over-depth axiom's signature of two classes alone
+    let signature = retained_norm::push_peak(0, 0, 2, std::mem::size_of::<&Class>());
+    assert_eq!(
+        bound - at_limit,
+        signature,
+        "the bound {at_limit} of an axiom at the limit holds no signature, beside {bound}"
     );
 }
 
 /// A disjointness that repeats a long class name the interner holds, beside an
-/// expression nested past the depth limit, interns its signature with one borrowed entry
-/// for each repeat and no copy of the name. A cap of a few times what it allocates admits
-/// it, and its bound stays below one copy of the name.
+/// expression nested past the depth limit, interns its signature with about one
+/// borrowed entry for each distinct class and no copy of the name. A cap of 16 times what
+/// it allocates admits it, and its bound stays below one copy of the name.
 #[test]
 fn a_deep_axiom_with_repeated_names_admits_near_its_need() {
     use crate::model::{Class, ClassExpression as C, ObjectProperty};
@@ -1776,12 +1785,14 @@ fn a_deep_axiom_with_repeated_names_admits_near_its_need() {
         need <= bound,
         "the bound {bound} covers the {need} bytes allocated"
     );
-    let room = 4 * need;
+    // the bound charges a reference for each repeat and an entry for the partial use,
+    // which the measured need of a few hundred bytes leaves out (roadmap item 1365)
+    let room = 16 * need;
     assert!(room < COPIES * LEN, "the copies of the name would not fit");
     let (capped, _, _) = run(Some(room));
     assert_eq!(
         capped.unwrap_or_else(|e| panic!(
-            "a cap of 4 x {need} bytes above the interner admits the axiom, bound {bound}: {e:?}"
+            "a cap of 16 x {need} bytes above the interner admits the axiom, bound {bound}: {e:?}"
         )),
         1
     );
@@ -1789,6 +1800,44 @@ fn a_deep_axiom_with_repeated_names_admits_near_its_need() {
         bound < LEN,
         "the bound {bound} holds no copy of the repeated name"
     );
+}
+
+/// The full normalization of an axiom outside OWL 2 EL interns the axiom's signature,
+/// whose collection of borrowed classes stays near the axiom's few distinct classes
+/// however often it repeats them, whether the repeats follow each other or alternate.
+#[test]
+fn full_normalization_collects_repeated_classes_near_the_distinct_ones() {
+    use crate::model::{Class, ClassExpression as C};
+    const N: usize = 1 << 18;
+    let (a, b, h) = (
+        Class::new("urn:norm:A"),
+        Class::new("urn:norm:B"),
+        Class::new("urn:norm:H"),
+    );
+    let same = AxiomKind::DisjointUnion(h.clone(), vec![C::Class(a.clone()); N].into());
+    let union = C::ObjectUnionOf([C::Class(a.clone()), C::Class(b.clone())].into());
+    let alternate = AxiomKind::DisjointUnion(h.clone(), vec![union; N / 2].into());
+    for (name, k) in [("same", &same), ("alternating", &alternate)] {
+        let mut it = Interner::default();
+        it.ensure_top_bottom();
+        for c in [&a, &b, &h] {
+            it.class(c);
+        }
+        let limits = lim(1);
+        let budget = numeric::Budget::new(&limits, 0, None);
+        it.ranges.begin(budget.clone());
+        let mut out = Normalized::default();
+        let (r, sample) = numeric::tests::measure(|| {
+            normalize_axioms(&[k], 0, &[true], &mut it, &mut out, &limits, None)
+        });
+        it.ranges.end();
+        r.unwrap();
+        assert!(
+            sample.peak < 4096,
+            "{name}: the signature of {N} repeats of 3 classes allocates {} bytes",
+            sample.peak
+        );
+    }
 }
 
 /// One disjointness set wider than several poll intervals polls inside its copy, and a

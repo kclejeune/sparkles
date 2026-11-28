@@ -370,9 +370,10 @@ impl Shape {
 }
 
 /// An upper bound of the bytes that [`index::intern_signature`](super::index::intern_signature)
-/// allocates for `k`: the vector of borrowed classes, one entry for each time the axiom
-/// names a class, which the call sorts and deduplicates in place before it interns them.
-/// The walk polls every [`POLL_STEP`] classes and allocates nothing.
+/// allocates for `k`: the vector of borrowed classes, which the call compacts in place as
+/// it fills and which grows no further than one entry for each time the axiom names a
+/// class. The bound charges that many entries, although a repeated class takes one
+/// (roadmap item 1365). The walk polls every [`POLL_STEP`] classes and allocates nothing.
 fn signature_bound(k: &AxiomKind, limits: &Limits) -> Result<usize, Error> {
     let mut classes = 0usize;
     crate::model::Signature::try_visit_classes_and_individuals(

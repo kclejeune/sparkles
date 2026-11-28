@@ -245,7 +245,8 @@ operand vectors along one path into the axiom's expressions, and the inclusions 
 from the axiom's kind and the length of its top-level list. An axiom that may fail its
 normalization, such as one nested past the depth limit, then interns its signature, and its
 bound also counts the classes of that signature, which it borrows without copying their
-IRIs. A kept run also normalizes the premises of its changed axioms with logical content,
+IRIs. The collection compacts itself as it fills, so it keeps about one reference for each
+distinct class, and the bound counts one for each time the axiom names a class. A kept run also normalizes the premises of its changed axioms with logical content,
 which its invalidation reads, before it builds the index, and an annotation reserves nothing.
 They normalize under the build's budget with the same bound before each axiom, stay
 reserved on it through the build, and count in the invalidation's own scratch after it. The interner's growth for the edit's new names and
