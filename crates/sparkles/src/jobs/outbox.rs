@@ -565,9 +565,36 @@ impl Jobs {
         let recovery = ledger.recovery()?;
         let rt = self.runtime();
         let mut streams = BTreeMap::<_, Record>::new();
-        let mut candidates = Vec::new();
+        let mut candidate: Option<Record> = None;
         let mut interrupted = Vec::new();
         let mut changed = 0;
+        let consider = |t: &mut WriteTxn<'_>,
+                        mut record: Record,
+                        candidate: &mut Option<Record>,
+                        changed: &mut usize|
+         -> Result<()> {
+            if !delivery_ready(&record, recovery.as_ref(), now)
+                || candidate
+                    .as_ref()
+                    .is_some_and(|old| old.order() < record.order())
+            {
+                return Ok(());
+            }
+            let destination_current = record.destination_current(&settings);
+            if destination_current && record.horizon_ms > now {
+                *candidate = Some(record);
+            } else if *changed < MAX_EVENTS {
+                let outcome = if destination_current {
+                    DeliveryOutcome::PermanentFailure
+                } else {
+                    DeliveryOutcome::Pause
+                };
+                record.finish(now, outcome);
+                put(t, &record, true)?;
+                *changed += 1;
+            }
+            Ok(())
+        };
         for record in active(&base) {
             let mut record = record?;
             // Recover expired leases in the same bounded frame as a new claim.
@@ -593,38 +620,12 @@ impl Jobs {
                         }
                     }
                 }
-            } else if delivery_ready(&record, recovery.as_ref(), now) {
-                candidates.push(record);
+            } else {
+                consider(&mut t, record, &mut candidate, &mut changed)?;
             }
         }
-        candidates.extend(
-            streams
-                .into_values()
-                .filter(|r| delivery_ready(r, recovery.as_ref(), now)),
-        );
-        let mut candidate: Option<Record> = None;
-        for mut record in candidates {
-            if candidate
-                .as_ref()
-                .is_some_and(|old| old.order() < record.order())
-            {
-                continue;
-            }
-            let destination_current = record.destination_current(&settings);
-            if !destination_current || record.horizon_ms <= now {
-                if changed < MAX_EVENTS {
-                    let outcome = if destination_current {
-                        DeliveryOutcome::PermanentFailure
-                    } else {
-                        DeliveryOutcome::Pause
-                    };
-                    record.finish(now, outcome);
-                    put(&mut t, &record, true)?;
-                    changed += 1;
-                }
-                continue;
-            }
-            candidate = Some(record);
+        for record in streams.into_values() {
+            consider(&mut t, record, &mut candidate, &mut changed)?;
         }
         let Some(mut record) = candidate else {
             if changed != 0 {
