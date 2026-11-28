@@ -472,7 +472,7 @@ fn clone_origin_refuses_tampering_missing_closure_and_unknown_versions() {
     copy_dir_recursive(&good, &low_reader);
     let mut ds: serde_json::Value =
         serde_json::from_slice(&std::fs::read(low_reader.join("dataset.json")).unwrap()).unwrap();
-    ds["minimumReader"] = (sparkles_core::commit::DATASET_READER - 1).into();
+    ds["minimumReader"] = 10.into();
     std::fs::write(
         low_reader.join("dataset.json"),
         serde_json::to_vec_pretty(&ds).unwrap(),
@@ -889,7 +889,7 @@ fn migrate_plan_reports_unsupported_and_under_reader_origin_json() {
     copy_dir_recursive(&good, &low_reader);
     let mut ds: serde_json::Value =
         serde_json::from_slice(&std::fs::read(low_reader.join("dataset.json")).unwrap()).unwrap();
-    ds["minimumReader"] = (sparkles_core::commit::DATASET_READER - 1).into();
+    ds["minimumReader"] = 10.into();
     std::fs::write(
         low_reader.join("dataset.json"),
         serde_json::to_vec_pretty(&ds).unwrap(),

@@ -534,6 +534,24 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("recoverJobs", "jobs.resume", |ds| {
             let _ = ds.jobs().resume(&[], &any());
         }),
+        op!("listJobDeliveries", "jobs.deliveries", |ds| {
+            let _ = ds.jobs().deliveries(None, 100, &any());
+        }),
+        op!("resolveJobDelivery", "jobs.resolve_delivery", |ds| {
+            let _ = ds.jobs().resolve_delivery(any(), false, &any());
+        }),
+        op!("listRecurringJobs", "jobs.recurring", |ds| {
+            let _ = ds.jobs().recurring(&any());
+        }),
+        op!("putRecurringJob", "jobs.put_recurring", |ds| {
+            let _ = ds.jobs().put_recurring("daily", &any(), &any());
+        }),
+        op!("pauseRecurringJob", "jobs.pause_recurring", |ds| {
+            let _ = ds.jobs().pause_recurring("daily", false, &any());
+        }),
+        op!("deleteRecurringJob", "jobs.delete_recurring", |ds| {
+            let _ = ds.jobs().delete_recurring("daily", &any());
+        }),
         op!("withdrawClaims", "evidence.withdraw", |ds| {
             let _ = sparkles::evidence::withdraw(ds, ds, &[], &any(), &mut |_, _| None, &any());
         }),

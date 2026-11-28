@@ -14,6 +14,7 @@ fn malformed(field: &str) -> (tempfile::TempDir, Vec<u8>) {
     let mut value = serde_json::json!({
         "format": sparkles_core::commit::DATASET_FORMAT,
         "minimumReader": sparkles_core::commit::DATASET_READER,
+        "configurationRequirement": "none",
         "id": uuid::Uuid::new_v4(), "created": "2020-01-01T00:00:00Z", "origin": "create"
     });
     value[field] = if field == "forkedFrom" {
