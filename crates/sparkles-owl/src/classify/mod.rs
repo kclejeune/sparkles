@@ -2147,6 +2147,9 @@ pub struct Saturation {
     /// in tests, the probe never asks for a data attempt, as a run before them
     #[cfg(test)]
     dl_data_no_probe: bool,
+    /// in tests, the calls of [`Saturation::wire_data`], which a declined attempt skips
+    #[cfg(test)]
+    dl_data_wired: usize,
     /// in tests, the cap on the enumeration of one component
     #[cfg(test)]
     dl_data_cap: Option<usize>,
@@ -4353,6 +4356,8 @@ impl Saturation {
             dl_data_no_probe: false,
             #[cfg(test)]
             dl_data_cap: None,
+            #[cfg(test)]
+            dl_data_wired: 0,
             skip_dl: false,
             no_counting: false,
             no_rooted: false,
@@ -8764,6 +8769,7 @@ impl Saturation {
                 "the tier decision".to_string()
             };
             self.decline_data(why);
+            return self.declined_build(limits);
         }
         // A run whose tier decision fails only for its data properties, or whose Tier D
         // would leave out axioms outside OWL 2 EL for their data restrictions, starts again
@@ -8878,6 +8884,7 @@ impl Saturation {
                         "Tier D leaves out axiom {i} of the {} outside OWL 2 EL",
                         candidates.len()
                     ));
+                    return self.declined_build(limits);
                 }
                 taken.extend(
                     candidates
@@ -8893,6 +8900,9 @@ impl Saturation {
                     // the clauses of the checker components read the atoms
                     self.interner.check_dt_stop(limits)?;
                     self.wire_data(&mut ax, limits)?;
+                    if self.dl_data_next.is_some() {
+                        return self.declined_build(limits);
+                    }
                 }
                 // Tier D builds no checker index, whose rule its clauses stand for in a
                 // data attempt; drop dt_run so Index::build keeps ix.dt = None and
@@ -8900,6 +8910,7 @@ impl Saturation {
                 self.interner.dt_run = None;
             } else if data_attempt {
                 self.decline_data("Tier D takes no axiom with case analysis".to_string());
+                return self.declined_build(limits);
             }
         }
         if !dl_taken && !candidates.is_empty() && !limits.el_only {
@@ -9196,8 +9207,33 @@ impl Saturation {
         self.dl_data_why = Some(why);
     }
 
+    /// The empty build of a data attempt that declined, which ends the pass at once so
+    /// that no work past the decline can stop it, after the stops that the work so far
+    /// latched. [`Saturation::run_once`] reads the restart and the peak comes from the
+    /// build's budget.
+    fn declined_build(
+        &mut self,
+        limits: &Limits,
+    ) -> Result<(Axioms, Index, usize, OutsideEl, usize), Error> {
+        debug_assert_eq!(self.dl_data_next, Some(DataMode::Off));
+        self.dl_data_atoms = None;
+        self.interner.check_dt_stop(limits)?;
+        self.interner.ranges.check()?;
+        Ok((
+            Axioms::default(),
+            Index::default(),
+            0,
+            OutsideEl::default(),
+            0,
+        ))
+    }
+
     /// The clauses of the checker components of a data attempt, after its normalization.
     fn wire_data(&mut self, ax: &mut Axioms, limits: &Limits) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            self.dl_data_wired += 1;
+        }
         #[cfg(test)]
         let (all_body, cap) = (
             self.dl_data_all_body,
@@ -9525,12 +9561,19 @@ impl Saturation {
         // at most four passes, and the last cannot ask for another.
         let mut discarded_peak = 0usize;
         self.dl_data_last = false;
-        // an edit after a declined attempt that cannot change the tier would decline again,
-        // so it runs as the pass without the attempt and keeps that pass's contexts
+        // An edit after a declined attempt whose axioms are neutral to the tier and inside
+        // OWL 2 EL would decline again, so it runs as the pass without the attempt and keeps
+        // that pass's contexts. Such an axiom holds no data restriction, so it adds or
+        // removes no part of the EL normalization that an attempt declines on, and it is
+        // no candidate of Tier D. An axiom outside OWL 2 EL, such as an object maximum
+        // that Tier D without counting leaves out, may be the reason for the decline.
         if std::mem::take(&mut self.dl_data_declined)
-            && changes
-                .as_ref()
-                .is_some_and(|c| c.added.iter().chain(c.removed).all(|k| tier_neutral(k)))
+            && changes.as_ref().is_some_and(|c| {
+                c.added
+                    .iter()
+                    .chain(c.removed)
+                    .all(|k| tier_neutral(k) && el_break(k).is_none())
+            })
         {
             self.dl_data = DataMode::Off;
         }

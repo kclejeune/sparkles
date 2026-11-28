@@ -14,6 +14,8 @@ schema_version = 1
 #   now returns Result<u64>, ServiceCache::clear, svcdisk::DiskTier::remove and clear
 #   return io::Result<()>, DiskTier::remove_in_scope is crate-private, DiskTier::resize
 #   and retire are new, and svccache exports CACHE_LS, CACHE_RM and UNLISTED_ENDPOINT.
+# - sparkles_owl::classify::Limits::tierd_data, a new hidden public field of a struct that
+#   callers may build with a literal, which turns Tier D data attempts off (item 768).
 enforced = ["http", "cli"]
 pending = ["rust", "bindings", "mcp", "metrics", "cli-json-exit", "deprecation", "release-install"]
 

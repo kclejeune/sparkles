@@ -698,3 +698,175 @@ fn a_cancellation_during_the_attempt_stops_the_run() {
     }
     assert!(stopped > 0);
 }
+
+#[test]
+fn a_restriction_over_the_bottom_data_property_is_empty_in_the_attempt() {
+    // the bottom data property is no checker property, so the normalization of the
+    // attempt keeps the restriction over it as a lattice restriction, and the index's
+    // roles under the bottom property relate nothing, so the disjunct is empty
+    for disjunct in [
+        "DataHasValue(owl:bottomDataProperty \"1\"^^xsd:integer)",
+        "DataSomeValuesFrom(owl:bottomDataProperty xsd:integer)",
+    ] {
+        let body = format!(
+            "SubClassOf(:X DataHasValue(:d \"1\"^^xsd:integer))\n\
+             SubClassOf(:A ObjectUnionOf(:B {disjunct}))\n{UNION}"
+        );
+        let (sat, a, _) = run(&body, Opts::default());
+        assert!(sat.dl_data_last, "{body}");
+        assert!(holds(&a, "A", "B"), "{a:?}");
+        assert!(a.excluded.is_empty(), "{a:?}");
+    }
+}
+
+#[test]
+fn removing_an_object_maximum_after_a_decline_lets_the_attempt_take_the_run() {
+    for (body, max) in [
+        (
+            "FunctionalDataProperty(:d)\n\
+             SubClassOf(:X ObjectUnionOf(:Y :Z))\n\
+             SubClassOf(:Y :W)\n\
+             SubClassOf(:Z :W)",
+            "SubClassOf(:U ObjectMaxCardinality(2 :r))",
+        ),
+        (
+            "SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n\
+             SubClassOf(:X ObjectUnionOf(:Y :Z))\n\
+             SubClassOf(:Y :W)\n\
+             SubClassOf(:Z :W)",
+            "SubClassOf(:P ObjectMaxCardinality(2 :r :Q))",
+        ),
+    ] {
+        let body = format!("{body}\n{max}");
+        let seen = edits(&body, Opts::default(), &[(&[], &[max])]);
+        assert!(!seen[0].0 && seen[0].1.is_some(), "{seen:?}");
+        assert!(seen[1].0, "{seen:?}");
+    }
+}
+
+#[test]
+fn a_union_added_after_a_decline_answers_as_a_fresh_run() {
+    let universal = "SubClassOf(DataAllValuesFrom(:d xsd:boolean) :C)";
+    let body = format!(
+        "{universal}\n\
+         SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n{UNION}"
+    );
+    let seen = edits(
+        &body,
+        Opts::default(),
+        &[
+            (&["SubClassOf(:P ObjectUnionOf(:Q :R))"], &[]),
+            (&[], &[universal]),
+        ],
+    );
+    assert!(!seen[0].0 && seen[0].1.is_some(), "{seen:?}");
+    assert!(!seen[1].0, "{seen:?}");
+    assert!(seen[2].0, "{seen:?}");
+}
+
+#[test]
+fn a_declined_attempt_ends_its_pass_before_the_clauses() {
+    // a key over a checker property is used in part by the EL normalization, and a
+    // universal on the left is left out by Tier D; either ends the attempt's pass at once
+    let mut why = Vec::new();
+    for body in [
+        format!(
+            "HasKey(:K () (:d))\n\
+             SubClassOf(:A ObjectUnionOf(:B DataHasValue(:d \"1\"^^xsd:integer)))\n\
+             SubClassOf(:A ObjectUnionOf(:C DataHasValue(:d \"2\"^^xsd:integer)))\n{UNION}"
+        ),
+        format!(
+            "SubClassOf(DataAllValuesFrom(:d xsd:boolean) :C)\n\
+             SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n{UNION}"
+        ),
+    ] {
+        let (sat, a, _) = run(&body, Opts::default());
+        assert!(!sat.dl_data_last, "{body}");
+        assert_eq!(sat.dl_data_wired, 0, "{body}: {:?}", sat.dl_data_why);
+        assert_eq!(a, baseline(&body), "{body}");
+        why.push(sat.dl_data_why.clone().unwrap_or_default());
+    }
+    assert!(why[0].contains("used in part"), "{why:?}");
+    assert!(why[1].contains("leaves out axiom"), "{why:?}");
+}
+
+#[test]
+fn a_cancellation_seen_once_during_the_attempt_stops_the_run() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // many independent properties, so the preparation and the publication of the clauses
+    // poll as well as the enumeration
+    let mut body = String::from(UNION);
+    for i in 0..40 {
+        body.push_str(&format!(
+            "\nFunctionalDataProperty(:d{i})\n\
+             SubClassOf(:A{i} ObjectUnionOf(:B{i} DataHasValue(:d{i} \"1\"^^xsd:integer)))\n\
+             SubClassOf(:A{i} ObjectUnionOf(:C{i} DataHasValue(:d{i} \"2\"^^xsd:integer)))"
+        ));
+    }
+    let (_, full, _) = run(&body, Opts::default());
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let names = classes(&body);
+    let mut stopped = 0;
+    for k in (0..4000).step_by(7) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let l = Limits {
+            threads: 1,
+            // it answers true once, as a caller's one-shot signal does
+            cancelled: Some(Arc::new(move || c.fetch_add(1, Ordering::Relaxed) == k)),
+            ..Limits::default()
+        };
+        let mut sat = fresh(Opts::default());
+        match sat.saturate(&all, None, &l) {
+            Err(Error::Cancelled) => stopped += 1,
+            Ok(out) => {
+                assert!(sat.dl_data_last, "k = {k}");
+                assert_eq!(answer(&sat, out.consistent, &names), full, "k = {k}");
+            }
+            Err(e) => panic!("k = {k}: {e:?}"),
+        }
+    }
+    assert!(stopped > 0);
+}
+
+#[test]
+fn a_memory_cap_stops_or_admits_the_attempt_within_it() {
+    let mut body = String::from(UNION);
+    for i in 0..40 {
+        body.push_str(&format!(
+            "\nFunctionalDataProperty(:d{i})\n\
+             SubClassOf(:A{i} ObjectUnionOf(:B{i} DataHasValue(:d{i} \"1\"^^xsd:integer)))\n\
+             SubClassOf(:A{i} ObjectUnionOf(:C{i} DataHasValue(:d{i} \"2\"^^xsd:integer)))"
+        ));
+    }
+    let (_, _, stats) = run(&body, Opts::default());
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let (mut refused, mut taken) = (0, 0);
+    for i in 1..=24 {
+        let cap = stats.peak_memory.saturating_mul(i) / 20;
+        let l = Limits {
+            threads: 1,
+            max_memory: Some(cap),
+            ..Limits::default()
+        };
+        let mut sat = fresh(Opts::default());
+        match sat.saturate(&all, None, &l) {
+            // a run whose Tier D passed the cap answers with the Horn rules and reports the
+            // refused request as its peak, as every such run does
+            Ok(out) => {
+                assert!(
+                    out.stats.dl_over_budget || out.stats.peak_memory <= cap,
+                    "{} past the cap of {cap}",
+                    out.stats.peak_memory
+                );
+                taken += usize::from(sat.dl_data_last);
+            }
+            Err(Error::Memory { .. }) => refused += 1,
+            Err(e) => panic!("cap {cap}: {e:?}"),
+        }
+    }
+    assert!(refused > 0 && taken > 0, "{refused} refused, {taken} taken");
+}

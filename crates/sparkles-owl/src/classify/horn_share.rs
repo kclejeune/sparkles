@@ -677,8 +677,11 @@ impl<'a> Scan<'a> {
                 }
             }
             C::ObjectHasValue(p, _) => self.td_role(p, f),
-            // the unrooted normalization of a data attempt refuses an exact cardinality in a
-            // negative position and makes every other data restriction one checker atom
+            // The unrooted normalization of a data attempt refuses an exact cardinality in a
+            // negative position. It also refuses a universal or a maximum in a negative
+            // position and a restriction over several properties, which this scan takes as
+            // checker atoms, so such an axiom costs an attempt that declines and never an
+            // answer (roadmap item 1387).
             C::DataExactCardinality(..) if self.data && pol.neg => f.other = true,
             C::DataSomeValuesFrom(..)
             | C::DataAllValuesFrom(..)

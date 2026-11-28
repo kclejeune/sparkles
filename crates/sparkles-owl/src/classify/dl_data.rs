@@ -126,9 +126,25 @@ impl Mask {
     fn within(&self, other: &Mask) -> bool {
         self.0.iter().zip(&other.0).all(|(a, b)| a & !b == 0)
     }
-    fn bytes(&self) -> usize {
-        self.0.len() * 8
+    /// The bytes of a mask over `n` atoms, before it is made.
+    fn bytes_of(n: usize) -> usize {
+        n.div_ceil(64).saturating_mul(8)
     }
+}
+
+/// The bytes of the tables that number the properties of one check.
+fn numbering_bytes(roles: usize) -> usize {
+    roles.saturating_mul(std::mem::size_of::<Option<usize>>() + std::mem::size_of::<usize>())
+}
+
+/// The scratch of the enumeration of a component with `nh` heads and `nb` body atoms: the
+/// set of heads, and for one visit the masks, the candidates, the combination and its set.
+fn visit_bytes(nh: usize, nb: usize) -> usize {
+    let usize_ = std::mem::size_of::<usize>();
+    nh.saturating_mul(usize_)
+        .saturating_add(Mask::bytes_of(nh))
+        .saturating_add(Mask::bytes_of(nb).saturating_mul(3))
+        .saturating_add(nb.saturating_mul(usize_).saturating_mul(3))
 }
 
 struct Run<'c, 'l> {
@@ -177,9 +193,14 @@ impl Run<'_, '_> {
             .iter()
             .map(|&i| self.c.heads[i])
             .chain(q.iter().map(|&j| self.neg[j]));
-        // the properties of the atoms and those above them, numbered for the problem
+        // the properties of the atoms and those above them, numbered for the problem, in
+        // tables admitted before they are made
+        let tables = isize::try_from(numbering_bytes(roles.len())).unwrap_or(isize::MAX);
+        if !(self.l.mem)(tables) {
+            return Err(End::Stopped);
+        }
         let mut at: Vec<Option<usize>> = vec![None; roles.len()];
-        let mut used: Vec<usize> = Vec::new();
+        let mut used: Vec<usize> = Vec::with_capacity(roles.len());
         let add = |p: usize, at: &mut Vec<Option<usize>>, used: &mut Vec<usize>| {
             if at[p].is_none() {
                 at[p] = Some(used.len());
@@ -196,6 +217,7 @@ impl Run<'_, '_> {
         let est = problem_bytes(roles, &used, self.c.disjoint.len(), s.len() + q.len());
         let est = isize::try_from(est).unwrap_or(isize::MAX);
         if !(self.l.mem)(est) {
+            (self.l.mem)(-tables);
             return Err(End::Stopped);
         }
         let mut p = Problem {
@@ -229,7 +251,9 @@ impl Run<'_, '_> {
             self.l.mem,
         );
         drop(p);
+        drop((at, used));
         (self.l.mem)(-est);
+        (self.l.mem)(-tables);
         match answer {
             Answer::Unsat => Ok(true),
             Answer::Sat => Ok(false),
@@ -240,11 +264,8 @@ impl Run<'_, '_> {
     }
 
     fn emit(&mut self, s: &[usize], q: &[usize]) -> Result<(), End> {
-        let sm = Mask::of(self.c.heads.len(), s);
-        let qm = Mask::of(self.c.body.len(), q);
-        let found = sm
-            .bytes()
-            .saturating_add(qm.bytes())
+        let found = Mask::bytes_of(self.c.heads.len())
+            .saturating_add(Mask::bytes_of(self.c.body.len()))
             .saturating_add(std::mem::size_of::<(Mask, Mask)>());
         let kept = s
             .len()
@@ -258,6 +279,8 @@ impl Run<'_, '_> {
         if !(self.l.keep)(kept) {
             return Err(End::Stopped);
         }
+        let sm = Mask::of(self.c.heads.len(), s);
+        let qm = Mask::of(self.c.body.len(), q);
         self.found.push((sm, qm));
         self.out.push(Clause {
             s: s.iter().map(|&i| i as u32).collect(),
@@ -268,6 +291,17 @@ impl Run<'_, '_> {
 
     fn all(&mut self, r: &mut Ranges) -> Result<(), End> {
         let nh = self.c.heads.len();
+        let scratch = isize::try_from(visit_bytes(nh, self.c.body.len())).unwrap_or(isize::MAX);
+        if !(self.l.mem)(scratch) {
+            return Err(End::Stopped);
+        }
+        let end = self.sets(r, nh);
+        (self.l.mem)(-scratch);
+        end
+    }
+
+    /// The sets of heads by size, whose scratch and that of one visit [`Run::all`] admits.
+    fn sets(&mut self, r: &mut Ranges, nh: usize) -> Result<(), End> {
         for k in 0..=nh {
             let mut s: Vec<usize> = (0..k).collect();
             loop {
@@ -281,6 +315,8 @@ impl Run<'_, '_> {
         Ok(())
     }
 
+    /// The sets `Q` of one set of heads, whose scratch, the masks, the candidates, the
+    /// combination and its set, [`Run::all`] admitted.
     fn visit(&mut self, r: &mut Ranges, s: &[usize]) -> Result<(), End> {
         let nb = self.c.body.len();
         let sm = Mask::of(self.c.heads.len(), s);
@@ -292,9 +328,8 @@ impl Run<'_, '_> {
             return self.emit(s, &[]);
         }
         // the body atoms that are no atom of `s`
-        let cand: Vec<usize> = (0..nb)
-            .filter(|&j| !s.iter().any(|&i| self.c.heads[i] == self.c.body[j]))
-            .collect();
+        let mut cand: Vec<usize> = Vec::with_capacity(nb);
+        cand.extend((0..nb).filter(|&j| !s.iter().any(|&i| self.c.heads[i] == self.c.body[j])));
         if cand.is_empty() {
             return Ok(());
         }
@@ -305,11 +340,15 @@ impl Run<'_, '_> {
             Ok(true) | Err(End::Declined(Declined::Bound | Declined::Uncounted)) => {}
             Err(e) => return Err(e),
         }
+        let mut pick: Vec<usize> = Vec::with_capacity(cand.len());
+        let mut q: Vec<usize> = Vec::with_capacity(cand.len());
         for k in 1..=cand.len() {
-            let mut pick: Vec<usize> = (0..k).collect();
+            pick.clear();
+            pick.extend(0..k);
             loop {
                 self.step()?;
-                let q: Vec<usize> = pick.iter().map(|&x| cand[x]).collect();
+                q.clear();
+                q.extend(pick.iter().map(|&x| cand[x]));
                 let qm = Mask::of(nb, &q);
                 if !self.subsumed(&sm, &qm) && self.unsat(r, s, &q)? {
                     self.emit(s, &q)?;
@@ -328,21 +367,28 @@ pub fn clauses(r: &mut Ranges, c: &Component<'_>, l: &Limits<'_>) -> Outcome {
     if (l.stop)() {
         return Outcome::Stopped;
     }
-    let Some(neg) = c
-        .body
-        .iter()
-        .map(|a| a.negate())
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Outcome::Declined(Declined::Negation);
-    };
-    // every set of heads is visited, so 2^heads visits past the cap decline before any check
+    // Every set of heads is visited, and every single head is checked as a conflict, so
+    // 2^heads visits and heads checks past the cap decline before any check.
     if u32::try_from(c.heads.len())
         .ok()
         .and_then(|n| 1usize.checked_shl(n))
-        .is_none_or(|sets| sets > l.cap)
+        .and_then(|sets| sets.checked_add(c.heads.len()))
+        .is_none_or(|work| work > l.cap)
     {
         return Outcome::Declined(Declined::Cap);
+    }
+    let neg_bytes = c.body.len().saturating_mul(std::mem::size_of::<Atom>());
+    let neg_bytes = isize::try_from(neg_bytes).unwrap_or(isize::MAX);
+    if !(l.mem)(neg_bytes) {
+        return Outcome::Stopped;
+    }
+    let mut neg = Vec::with_capacity(c.body.len());
+    for a in c.body {
+        let Some(n) = a.negate() else {
+            (l.mem)(-neg_bytes);
+            return Outcome::Declined(Declined::Negation);
+        };
+        neg.push(n);
     }
     let mut run = Run {
         c,
@@ -355,6 +401,8 @@ pub fn clauses(r: &mut Ranges, c: &Component<'_>, l: &Limits<'_>) -> Outcome {
     };
     let end = run.all(r);
     (l.mem)(-isize::try_from(run.temp).unwrap_or(isize::MAX));
+    drop(run.neg);
+    (l.mem)(-neg_bytes);
     match end {
         Ok(()) => Outcome::Clauses(run.out),
         Err(End::Declined(d)) => Outcome::Declined(d),
@@ -382,151 +430,399 @@ pub enum Wired {
     Stopped,
 }
 
-/// The atoms in the negative positions that the index registers, by atom id.
-fn body_atoms(it: &Interner, ax: &Axioms) -> FxHashSet<u32> {
-    let mut roots: Vec<Ex> = ax.subs.iter().map(|&(a, _)| a).collect();
-    roots.extend(ax.disjoint.iter().flatten().copied());
-    roots.extend(ax.keys.iter().map(|k| k.class));
-    if let Some(h) = &ax.horn {
-        roots.extend(h.premises.iter().copied());
-    }
-    if let Some(d) = &ax.dl {
-        roots.extend(d.clauses.iter().flat_map(|(b, _)| b.iter().copied()));
-        roots.extend(d.atmost.iter().map(|&(_, _, _, b)| b));
-        for (guard, _, _, b, _) in &d.lazy {
-            roots.extend(*guard);
-            roots.push(*b);
+/// The admission and the stop of [`wire`]: a scratch guard on the run's budget, which
+/// latches a refusal as [`Halted::Memory`], and the run's stop, which latches the stop it
+/// sees once, since a caller's cancellation may answer true only once.
+struct Meter<'a> {
+    guard: std::cell::RefCell<Option<super::numeric::ScratchGuard>>,
+    stop: &'a super::dtcheck::atoms::Stop,
+    latched: Cell<Option<Halted>>,
+    ticks: Cell<usize>,
+}
+
+impl Meter<'_> {
+    fn grow(&self, bytes: usize) -> bool {
+        if self.latched.get().is_some() {
+            return false;
+        }
+        let mut g = self.guard.borrow_mut();
+        match g.as_mut().map(|g| g.grow(bytes)) {
+            None | Some(Ok(())) => true,
+            Some(Err(super::Error::Memory { used, .. })) => {
+                self.latched.set(Some(Halted::Memory(used.max(1))));
+                false
+            }
+            Some(Err(_)) => {
+                self.latched.set(Some(Halted::Cancelled));
+                false
+            }
         }
     }
-    let mut seen: FxHashSet<Ex> = FxHashSet::default();
-    let mut out = FxHashSet::default();
-    while let Some(e) = roots.pop() {
-        if !seen.insert(e) {
-            continue;
+
+    fn release(&self, bytes: usize) {
+        if let Some(g) = self.guard.borrow_mut().as_mut() {
+            g.release(bytes);
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        if self.latched.get().is_some() {
+            return true;
+        }
+        let h = self.stop.check();
+        if h.is_some() {
+            self.latched.set(h);
+        }
+        h.is_some()
+    }
+
+    /// One step of a loop of the preparation or the publication, which reads the stop
+    /// every [`POLL`] steps.
+    fn tick(&self) -> bool {
+        let t = self.ticks.get().wrapping_add(1);
+        self.ticks.set(t);
+        t.is_multiple_of(POLL) && self.stopped()
+    }
+}
+
+/// The bytes that a hash map or set of `n` entries of `entry` bytes holds at most.
+fn table_bytes(n: usize, entry: usize) -> usize {
+    n.saturating_mul(entry.saturating_add(1)).saturating_mul(2)
+}
+
+/// The atoms in the negative positions that the index registers, by atom id, or `None`
+/// once the meter stops. The walk marks a node when it is pushed, so the stack holds
+/// each node at most once.
+fn body_atoms(it: &Interner, ax: &Axioms, m: &Meter<'_>) -> Option<Vec<bool>> {
+    let n = it.nodes.len();
+    let marks = n.saturating_add(it.dt.atoms.len());
+    if !m.grow(marks) {
+        return None;
+    }
+    let mut seen = vec![false; n];
+    let mut out = vec![false; it.dt.atoms.len()];
+    let mut roots: Vec<Ex> = Vec::new();
+    let mut held = 0usize;
+    let mut push = |roots: &mut Vec<Ex>, seen: &mut [bool], e: Ex| -> bool {
+        let Some(s) = seen.get_mut(e as usize) else {
+            return true;
+        };
+        if *s {
+            return true;
+        }
+        *s = true;
+        if roots.len() == roots.capacity() {
+            let more = roots.capacity().max(8);
+            let bytes = more.saturating_mul(std::mem::size_of::<Ex>());
+            if !m.grow(bytes) {
+                return false;
+            }
+            held = held.saturating_add(bytes);
+            roots.reserve_exact(more);
+        }
+        roots.push(e);
+        true
+    };
+    let mut ok = true;
+    {
+        let mut add = |e: Ex| {
+            ok = ok && !m.tick() && push(&mut roots, &mut seen, e);
+        };
+        ax.subs.iter().for_each(|&(a, _)| add(a));
+        ax.disjoint.iter().flatten().for_each(|&e| add(e));
+        ax.keys.iter().for_each(|k| add(k.class));
+        if let Some(h) = &ax.horn {
+            h.premises.iter().for_each(|&e| add(e));
+        }
+        if let Some(d) = &ax.dl {
+            d.clauses
+                .iter()
+                .flat_map(|(b, _)| b.iter())
+                .for_each(|&e| add(e));
+            d.atmost.iter().for_each(|&(_, _, _, b)| add(b));
+            for (guard, _, _, b, _) in &d.lazy {
+                if let Some(g) = *guard {
+                    add(g);
+                }
+                add(*b);
+            }
+        }
+    }
+    while ok && let Some(e) = roots.pop() {
+        if m.tick() {
+            ok = false;
+            break;
         }
         match it.nodes[e as usize] {
             Node::Conj(a, b) => {
-                roots.push(a);
-                roots.push(b);
+                ok = push(&mut roots, &mut seen, a) && push(&mut roots, &mut seen, b);
             }
-            Node::Exist(_, f) => roots.push(f),
+            Node::Exist(_, f) => ok = push(&mut roots, &mut seen, f),
             Node::DtAtom(id) => {
-                out.insert(id);
+                if let Some(slot) = out.get_mut(id as usize) {
+                    *slot = true;
+                }
             }
             _ => {}
         }
     }
-    out
+    drop(roots);
+    drop(seen);
+    m.release(held.saturating_add(n));
+    ok.then_some(out)
 }
 
-/// Adds the valid clauses of every checker component of a Tier D run whose data
-/// properties are all the checker's to `ax`, after its normalization. `all_body` takes
-/// every atom as a body atom, which tests compare with the registered ones. A stop
-/// latches in the run's `DtRun`, which the caller reads.
-pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> Wired {
+/// One component's job: its roles, their local properties and disjoint pairs, and its
+/// head and body atoms by atom id.
+struct Job {
+    roles: Vec<IxRole>,
+    local: Vec<Role>,
+    disjoint: Vec<(usize, usize)>,
+    heads: Vec<u32>,
+    body: Vec<u32>,
+}
+
+/// What [`prepare`] makes: the expression of each atom, and the jobs with their atoms.
+struct Prepared {
+    node_of: Vec<Option<Ex>>,
+    jobs: Vec<Job>,
+    atoms: Vec<(Vec<Atom>, Vec<Atom>)>,
+}
+
+/// The jobs of the components with atoms, with every table admitted before it is made
+/// and the stop read in every loop. The inputs that each role reads, its ranges, its
+/// functionality and its disjoint pairs, are grouped by role and component in one pass,
+/// so the preparation is linear in the axioms beside the closures of the properties.
+fn prepare(it: &Interner, ax: &Axioms, all_body: bool, m: &Meter<'_>) -> Result<Prepared, Wired> {
     let Some(run) = it.dt_run.as_deref() else {
-        return Wired::Declined("no checker components".into());
+        return Err(Wired::Declined("no checker components".into()));
     };
-    let stop = run.stop.clone();
-    let budget = run.budget.clone();
+    let ex = std::mem::size_of::<Option<Ex>>();
+    let atoms_n = it.dt.atoms.len();
+    let roles_n = it.roles.len();
+    if !m.grow(atoms_n.saturating_mul(ex)) {
+        return Err(Wired::Stopped);
+    }
     // the expression of each atom
-    let mut node_of: Vec<Option<Ex>> = vec![None; it.dt.atoms.len()];
+    let mut node_of: Vec<Option<Ex>> = vec![None; atoms_n];
     for (e, n) in it.nodes.iter().enumerate() {
+        if m.tick() {
+            return Err(Wired::Stopped);
+        }
         if let Node::DtAtom(id) = n
             && let Some(slot) = node_of.get_mut(*id as usize)
         {
             *slot = Some(e as Ex);
         }
     }
+    // the component of each data role on the checker
     let comp_of_role = |r: u32| -> Option<u32> {
         match it.roles.get(r as usize) {
             Some(RoleName::Data(d)) if run.comps.checker(d) => run.comps.component(d),
             _ => None,
         }
     };
-    // the atoms of each component, in id order
+    let u32_ = std::mem::size_of::<u32>();
+    let groups = std::mem::size_of::<(u32, Vec<u32>)>();
+    // the atoms and the roles of each component, in id order
+    let grouped = table_bytes(atoms_n.saturating_add(roles_n), groups)
+        .saturating_add(atoms_n.saturating_add(roles_n).saturating_mul(u32_));
+    if !m.grow(grouped) {
+        return Err(Wired::Stopped);
+    }
     let mut atoms_of: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     for (id, k) in it.dt.atoms.iter().enumerate() {
+        if m.tick() {
+            return Err(Wired::Stopped);
+        }
         if node_of[id].is_none() {
             continue;
         }
         let Some(c) = comp_of_role(k.role) else {
-            return Wired::Declined(format!(
+            return Err(Wired::Declined(format!(
                 "a data atom of role {} outside the checker",
                 k.role
-            ));
+            )));
         };
         atoms_of.entry(c).or_default().push(id as u32);
     }
-    let body = if all_body {
-        None
-    } else {
-        Some(body_atoms(it, ax))
-    };
-    // the data roles of each component, with their numbers there
     let mut roles_of: FxHashMap<u32, Vec<IxRole>> = FxHashMap::default();
-    for r in 0..it.roles.len() as IxRole {
+    for r in 0..roles_n as IxRole {
+        if m.tick() {
+            return Err(Wired::Stopped);
+        }
         if let Some(c) = comp_of_role(r) {
             roles_of.entry(c).or_default().push(r);
         }
     }
+    let body = if all_body {
+        None
+    } else {
+        match body_atoms(it, ax, m) {
+            Some(b) => Some(b),
+            None => return Err(Wired::Stopped),
+        }
+    };
+    // the inputs of each role, grouped once
+    let by_role = table_bytes(
+        ax.dt_ranges
+            .len()
+            .saturating_add(ax.functional.len())
+            .saturating_add(ax.role_subs.len()),
+        std::mem::size_of::<(IxRole, Vec<Rid>)>(),
+    )
+    .saturating_add(
+        ax.dt_ranges
+            .len()
+            .saturating_add(ax.role_subs.len())
+            .saturating_mul(std::mem::size_of::<Rid>().max(u32_)),
+    )
+    .saturating_add(table_bytes(
+        ax.dt_disjoint.len(),
+        std::mem::size_of::<(u32, Vec<(IxRole, IxRole)>)>(),
+    ))
+    .saturating_add(
+        ax.dt_disjoint
+            .len()
+            .saturating_mul(std::mem::size_of::<(IxRole, IxRole)>()),
+    );
+    if !m.grow(by_role) {
+        return Err(Wired::Stopped);
+    }
+    let mut ranges_of: FxHashMap<IxRole, Vec<Rid>> = FxHashMap::default();
+    for &(r, x) in &ax.dt_ranges {
+        if m.tick() {
+            return Err(Wired::Stopped);
+        }
+        ranges_of.entry(r).or_default().push(x);
+    }
+    let mut functional: FxHashSet<IxRole> = FxHashSet::default();
+    for &r in &ax.functional {
+        if m.tick() {
+            return Err(Wired::Stopped);
+        }
+        functional.insert(r);
+    }
+    let mut disjoint_of: FxHashMap<u32, Vec<(IxRole, IxRole)>> = FxHashMap::default();
+    for &(a, b) in &ax.dt_disjoint {
+        if m.tick() {
+            return Err(Wired::Stopped);
+        }
+        if let (Some(c), Some(d)) = (comp_of_role(a), comp_of_role(b))
+            && c == d
+        {
+            disjoint_of.entry(c).or_default().push((a, b));
+        }
+    }
     let mut sup: FxHashMap<IxRole, Vec<IxRole>> = FxHashMap::default();
     for &(a, b) in &ax.role_subs {
+        if m.tick() {
+            return Err(Wired::Stopped);
+        }
         if a != b && comp_of_role(a).is_some() && comp_of_role(b).is_some() {
             sup.entry(a).or_default().push(b);
         }
     }
-    struct Job {
-        roles: Vec<IxRole>,
-        local: Vec<Role>,
-        disjoint: Vec<(usize, usize)>,
-        heads: Vec<u32>,
-        body: Vec<u32>,
-    }
     let mut comps: Vec<u32> = atoms_of.keys().copied().collect();
     comps.sort_unstable();
+    let usize_ = std::mem::size_of::<usize>();
     let mut jobs = Vec::with_capacity(comps.len());
+    let mut atoms = Vec::with_capacity(comps.len());
+    if !m.grow(comps.len().saturating_mul(
+        std::mem::size_of::<Job>().saturating_add(std::mem::size_of::<(Vec<Atom>, Vec<Atom>)>()),
+    )) {
+        return Err(Wired::Stopped);
+    }
     for c in comps {
         let roles = roles_of.remove(&c).unwrap_or_default();
+        let nr = roles.len();
+        // the numbering of the component's roles, the closure of one role, at most every
+        // role of the run, and the component's properties without their supers
+        let numbering = table_bytes(nr, std::mem::size_of::<(IxRole, usize)>());
+        let closure = table_bytes(roles_n, u32_).saturating_add(roles_n.saturating_mul(u32_));
+        let local_bytes = nr.saturating_mul(std::mem::size_of::<Role>());
+        if !m.grow(
+            numbering
+                .saturating_add(closure)
+                .saturating_add(local_bytes),
+        ) {
+            return Err(Wired::Stopped);
+        }
         let at: FxHashMap<IxRole, usize> = roles.iter().enumerate().map(|(i, &r)| (r, i)).collect();
-        let mut local = Vec::with_capacity(roles.len());
+        let mut local = Vec::with_capacity(nr);
         for &r in &roles {
+            if m.tick() {
+                return Err(Wired::Stopped);
+            }
             // the properties above r, closed
             let mut seen: FxHashSet<IxRole> = FxHashSet::default();
             let mut todo = vec![r];
             while let Some(x) = todo.pop() {
+                if m.tick() {
+                    return Err(Wired::Stopped);
+                }
                 for &y in sup.get(&x).map_or(&[][..], |v| v.as_slice()) {
                     if y != r && seen.insert(y) {
                         todo.push(y);
                     }
                 }
             }
+            let ranges = ranges_of.get(&r).map_or(&[][..], |v| v.as_slice());
+            let kept = seen
+                .len()
+                .saturating_mul(usize_)
+                .saturating_add(ranges.len().saturating_mul(std::mem::size_of::<Rid>()));
+            if !m.grow(kept) {
+                return Err(Wired::Stopped);
+            }
             let mut supers: Vec<usize> = seen.iter().filter_map(|y| at.get(y).copied()).collect();
             supers.sort_unstable();
             local.push(Role {
                 supers,
-                ranges: ax
-                    .dt_ranges
-                    .iter()
-                    .filter(|&&(x, _)| x == r)
-                    .map(|&(_, x)| x)
-                    .collect(),
-                functional: ax.functional.contains(&r),
+                ranges: ranges.to_vec(),
+                functional: functional.contains(&r),
             });
         }
-        let mut disjoint: Vec<(usize, usize)> = ax
-            .dt_disjoint
+        m.release(closure);
+        let pairs = disjoint_of.remove(&c).unwrap_or_default();
+        if !m.grow(
+            pairs
+                .len()
+                .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+        ) {
+            return Err(Wired::Stopped);
+        }
+        let mut disjoint: Vec<(usize, usize)> = pairs
             .iter()
             .filter_map(|(a, b)| Some((*at.get(a)?, *at.get(b)?)))
             .collect();
         disjoint.sort_unstable();
         disjoint.dedup();
         let heads = atoms_of.remove(&c).unwrap_or_default();
+        let atom_bytes = heads.len().saturating_mul(
+            u32_.saturating_add(std::mem::size_of::<Atom>())
+                .saturating_mul(2),
+        );
+        if !m.grow(atom_bytes) {
+            return Err(Wired::Stopped);
+        }
         let body_c: Vec<u32> = heads
             .iter()
             .copied()
-            .filter(|id| body.as_ref().is_none_or(|b| b.contains(id)))
+            .filter(|&id| body.as_ref().is_none_or(|b| b[id as usize]))
             .collect();
+        let atom = |id: u32| {
+            let k = it.dt.atoms[id as usize];
+            let i = at[&k.role];
+            if k.at_least {
+                Atom::AtLeast(i, k.n, k.range)
+            } else {
+                Atom::AtMost(i, k.n, k.range)
+            }
+        };
+        let h: Vec<Atom> = heads.iter().map(|&id| atom(id)).collect();
+        let b: Vec<Atom> = body_c.iter().map(|&id| atom(id)).collect();
+        atoms.push((h, b));
         jobs.push(Job {
             roles,
             local,
@@ -534,61 +830,67 @@ pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> W
             heads,
             body: body_c,
         });
+        m.release(numbering);
     }
-    let atom = |id: u32, at: &FxHashMap<IxRole, usize>| {
-        let k = it.dt.atoms[id as usize];
-        let i = at[&k.role];
-        if k.at_least {
-            Atom::AtLeast(i, k.n, k.range)
-        } else {
-            Atom::AtMost(i, k.n, k.range)
-        }
+    // the tables grouped by role and component end here
+    m.release(by_role);
+    Ok(Prepared {
+        node_of,
+        jobs,
+        atoms,
+    })
+}
+
+/// Latches the meter's stop, or a cancellation, in the run's `DtRun`.
+fn latch(run: &mut Option<Box<super::dtcheck::atoms::DtRun>>, m: &Meter<'_>) -> Wired {
+    let h = m.latched.get().unwrap_or(Halted::Cancelled);
+    if let Some(run) = run.as_deref_mut() {
+        run.stopped.get_or_insert(h);
+    }
+    Wired::Stopped
+}
+
+/// Adds the valid clauses of every checker component of a Tier D run whose data
+/// properties are all the checker's to `ax`, after its normalization. `all_body` takes
+/// every atom as a body atom, which tests compare with the registered ones. A stop
+/// latches in the run's `DtRun`, which the caller reads. The preparation, the
+/// enumeration and the clauses that enter the axioms draw on one scratch guard, which
+/// hands the bytes the axioms and the interner keep to the build's baseline at the end.
+pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> Wired {
+    let Some(run) = it.dt_run.as_deref() else {
+        return Wired::Declined("no checker components".into());
     };
-    let mut prepared = Vec::with_capacity(jobs.len());
-    for j in &jobs {
-        let at: FxHashMap<IxRole, usize> =
-            j.roles.iter().enumerate().map(|(i, &r)| (r, i)).collect();
-        let heads: Vec<Atom> = j.heads.iter().map(|&id| atom(id, &at)).collect();
-        let body: Vec<Atom> = j.body.iter().map(|&id| atom(id, &at)).collect();
-        prepared.push((heads, body));
+    let stop_src = run.stop.clone();
+    let guard = run.budget.as_ref().map(|b| b.scratch_guard());
+    let m = Meter {
+        guard: std::cell::RefCell::new(guard),
+        stop: &stop_src,
+        latched: Cell::new(None),
+        ticks: Cell::new(0),
+    };
+    if m.stopped() {
+        return latch(&mut it.dt_run, &m);
     }
+    let Prepared {
+        node_of,
+        jobs,
+        atoms: prepared,
+    } = match prepare(it, ax, all_body, &m) {
+        Ok(p) => p,
+        Err(Wired::Stopped) => return latch(&mut it.dt_run, &m),
+        Err(w) => return w,
+    };
     let n_atoms = it.dt.atoms.len();
-    let latched: Cell<Option<Halted>> = Cell::new(None);
-    let guard = std::cell::RefCell::new(budget.as_ref().map(|b| b.scratch_guard()));
-    let grow = |bytes: usize| -> bool {
-        let mut g = guard.borrow_mut();
-        match g.as_mut().map(|g| g.grow(bytes)) {
-            None | Some(Ok(())) => true,
-            Some(Err(super::Error::Memory { used, .. })) => {
-                latched.set(Some(Halted::Memory(used.max(1))));
-                false
-            }
-            Some(Err(_)) => {
-                latched.set(Some(Halted::Cancelled));
-                false
-            }
-        }
-    };
     let mem = |bytes: isize| -> bool {
         if bytes >= 0 {
-            grow(bytes.unsigned_abs())
+            m.grow(bytes.unsigned_abs())
         } else {
-            if let Some(g) = guard.borrow_mut().as_mut() {
-                g.release(bytes.unsigned_abs());
-            }
+            m.release(bytes.unsigned_abs());
             true
         }
     };
-    let stopper = || {
-        if latched.get().is_some() {
-            return true;
-        }
-        let h = stop.check();
-        if h.is_some() {
-            latched.set(h);
-        }
-        h.is_some()
-    };
+    let grow = |bytes: usize| m.grow(bytes);
+    let stopper = || m.stopped();
     let limits = Limits {
         cap,
         bounds: Bounds::default(),
@@ -597,7 +899,18 @@ pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> W
         mem: &mem,
         keep: &grow,
     };
+    // the shared ranges, whose first table the guard admits as the conversions do
+    if it.dt.ranges().is_none() && !m.grow(4096) {
+        return latch(&mut it.dt_run, &m);
+    }
     let ranges = it.dt.ranges_mut();
+    if !m.grow(
+        prepared
+            .len()
+            .saturating_mul(std::mem::size_of::<Vec<Clause>>()),
+    ) {
+        return latch(&mut it.dt_run, &m);
+    }
     let mut found: Vec<Vec<Clause>> = Vec::with_capacity(prepared.len());
     let (mut max_heads, mut max_body) = (0, 0);
     for (j, (heads, body)) in jobs.iter().zip(&prepared) {
@@ -619,19 +932,46 @@ pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> W
                     body.len()
                 ));
             }
-            Outcome::Stopped => {
-                let h = latched.get().unwrap_or(Halted::Cancelled);
-                if let Some(run) = it.dt_run.as_deref_mut() {
-                    run.stopped.get_or_insert(h);
-                }
-                return Wired::Stopped;
-            }
+            Outcome::Stopped => return latch(&mut it.dt_run, &m),
         }
     }
-    // the clauses in the axioms, whose bytes the run's baseline counts from here on
+    drop(prepared);
+    // The clauses enter the axioms while the enumeration's output is live, so their
+    // rows and the conjunctions of their heads are admitted first, with the growth of the
+    // interner's node table they may cause, and the bytes they keep then pass to the
+    // baseline in one step.
+    let ex = std::mem::size_of::<Ex>();
+    let node = std::mem::size_of::<Node>();
+    let (mut rows, mut conjs) = (0usize, 0usize);
+    for cl in found.iter().flatten() {
+        rows = rows.saturating_add(cl.s.len().saturating_add(cl.q.len()).saturating_mul(ex));
+        conjs = conjs.saturating_add(cl.s.len().saturating_sub(1));
+    }
+    let nodes_growth = if it.nodes.len().saturating_add(conjs) > it.nodes.capacity() {
+        it.nodes.capacity().max(conjs).saturating_mul(node)
+    } else {
+        0
+    };
+    let publish = rows
+        .saturating_add(conjs.saturating_mul(node.saturating_mul(3).saturating_add(16)))
+        .saturating_add(nodes_growth)
+        .saturating_add(
+            found
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>()
+                .saturating_mul(std::mem::size_of::<(Vec<Ex>, Vec<Ex>)>()),
+        );
+    if !m.grow(publish) {
+        return latch(&mut it.dt_run, &m);
+    }
+    let before = it.bytes().saturating_add(ax.bytes());
     let mut n_clauses = 0;
     for (j, cs) in jobs.iter().zip(found) {
         for cl in cs {
+            if m.tick() {
+                return latch(&mut it.dt_run, &m);
+            }
             n_clauses += 1;
             let s: Vec<Ex> =
                 cl.s.iter()
@@ -655,7 +995,19 @@ pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> W
             }
         }
     }
-    drop(guard);
+    let kept = it.bytes().saturating_add(ax.bytes()).saturating_sub(before);
+    if let Some(g) = m.guard.into_inner()
+        && let Err(e) = g.commit_retained(kept)
+    {
+        let h = match e {
+            super::Error::Memory { used, .. } => Halted::Memory(used.max(1)),
+            _ => Halted::Cancelled,
+        };
+        if let Some(run) = it.dt_run.as_deref_mut() {
+            run.stopped.get_or_insert(h);
+        }
+        return Wired::Stopped;
+    }
     Wired::Added {
         comps: jobs.len(),
         heads: max_heads,
@@ -665,7 +1017,8 @@ pub fn wire(it: &mut Interner, ax: &mut Axioms, all_body: bool, cap: usize) -> W
     }
 }
 
-/// The bytes of one check's problem beside the checker's own accounting.
+/// The bytes of one check's problem beside the checker's own accounting and the tables
+/// that number its properties, which [`numbering_bytes`] counts.
 fn problem_bytes(roles: &[Role], used: &[usize], disjoint: usize, atoms: usize) -> usize {
     let props = used.iter().fold(0usize, |acc, &r| {
         acc.saturating_add(std::mem::size_of::<Prop>())
@@ -689,12 +1042,6 @@ fn problem_bytes(roles: &[Role], used: &[usize], disjoint: usize, atoms: usize) 
                 .saturating_add(used.len())
                 .saturating_mul(std::mem::size_of::<Atom>()),
         )
-        .saturating_add(
-            roles
-                .len()
-                .saturating_mul(std::mem::size_of::<Option<usize>>()),
-        )
-        .saturating_add(std::mem::size_of_val(used))
 }
 
 fn role_of(a: Atom) -> usize {
@@ -922,6 +1269,25 @@ mod tests {
             out.insert(t);
         }
         out
+    }
+
+    /// The most distinct values that an element of a case needs: for each role the largest
+    /// count that an atom asks of it when it holds, `n` for a minimum and `n + 1` for a
+    /// maximum that fails, summed over the roles. An element that realizes a truth vector
+    /// keeps a witness for each count and nothing else, so a universe with that many fresh
+    /// values of each kind realizes every vector that some element realizes.
+    fn demand(c: &Case) -> u64 {
+        (0..c.roles.len())
+            .map(|r| {
+                c.heads
+                    .iter()
+                    .chain(&c.body)
+                    .filter(|a| a.role == r)
+                    .map(|a| if a.at_least { a.n } else { a.n + 1 })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .sum()
     }
 
     /// Asserts that the clauses reject every and only the unrealizable pairs of a set of
@@ -1284,6 +1650,46 @@ mod tests {
         assert_eq!(held.get(), 0);
     }
 
+    /// `n` heads need `2^n` visits and `n` checks, so sixteen heads pass the default cap
+    /// and decline before any visit or check, and a cap one below that work declines four
+    /// heads at once while the cap of that work starts the enumeration.
+    #[test]
+    fn a_component_whose_least_work_passes_the_cap_declines_at_once() {
+        for (n, cap, at_once) in [(16, CAP, true), (4, 19, true), (4, 20, false)] {
+            let heads: Vec<A> = (0..n).map(|i| value(0, V::Int(i))).collect();
+            let c = Case {
+                roles: plain(1),
+                ranges: vec![vec![]],
+                disjoint: vec![],
+                heads,
+                body: vec![],
+            };
+            let polls = Cell::new(0usize);
+            let stop = || {
+                polls.set(polls.get() + 1);
+                false
+            };
+            let admitted = Cell::new(0usize);
+            let mem = |_: isize| {
+                admitted.set(admitted.get() + 1);
+                true
+            };
+            let l = Limits {
+                cap,
+                stop: &stop,
+                mem: &mem,
+                ..free()
+            };
+            let out = run_case(&c, &l);
+            if at_once {
+                assert_eq!(out, Outcome::Declined(Declined::Cap), "{n} heads");
+                assert_eq!((polls.get(), admitted.get()), (1, 0), "{n} heads");
+            } else {
+                assert!(admitted.get() > 0, "{n} heads: {out:?}");
+            }
+        }
+    }
+
     /// Random small components against the brute-force oracle.
     #[test]
     fn random_components_match_the_oracle() {
@@ -1296,6 +1702,7 @@ mod tests {
         };
         let vals = [V::Bool(true), V::Bool(false), V::Int(1), V::Int(2)];
         let mut kinds = [0usize; 4];
+        let mut skipped = 0;
         for _ in 0..200 {
             let nr = 1 + next(2) as usize;
             let mut roles = plain(nr);
@@ -1329,7 +1736,8 @@ mod tests {
             let atom = |next: &mut dyn FnMut(u64) -> u64| {
                 let role = next(nr as u64) as usize;
                 let at_least = next(3) != 0;
-                // two roles that may be disjoint need at most two fresh values of a kind
+                // the counts stay small, and [`demand`] skips the cases that need more
+                // fresh values than the oracle has
                 let n = match (at_least, nr) {
                     (true, 1) => 1 + next(2),
                     (true, _) => 1,
@@ -1362,6 +1770,12 @@ mod tests {
                 heads,
                 body,
             };
+            // the oracle's two fresh values of each kind decide only the cases that need no
+            // more of them
+            if demand(&c) > 2 {
+                skipped += 1;
+                continue;
+            }
             if let Outcome::Clauses(cl) = run_case(&c, &free()) {
                 for k in &cl {
                     match (k.s.len(), k.q.len()) {
@@ -1374,7 +1788,9 @@ mod tests {
             }
             differential(&c);
         }
-        // the cases reach conflicts, clauses without heads, units and covers
+        // the cases reach conflicts, clauses without heads, units and covers, and most
+        // cases are decided
         assert!(kinds.iter().all(|&n| n > 0), "{kinds:?}");
+        assert!(skipped < 100, "{skipped} of 200 cases skipped");
     }
 }

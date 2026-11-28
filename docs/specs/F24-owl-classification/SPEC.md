@@ -153,7 +153,9 @@ only axioms outside the Horn rules are data unions, enumerations of several valu
 complements on the left or higher data cardinalities, which the Horn tier now decides. A
 cover over the values of a property that gives different classes and a key over a checker
 property are reported as used in part, while a universal or maximum data restriction on
-the left is reported as left out. Item 768 takes them in Tier D and the rooted run.
+the left is reported as left out. Item 768's data attempt takes the covers in unrooted
+Tier D runs without counting. The universals and maxima on the left are item 1388, and
+keys over checker properties and the rooted run are item 1385.
 On 26 of the wiring tests' ontologies HermiT 1.4.5
 gives 37 of the 38 answers that the tests pin, and it derives the subsumption whose cover
 a world reports as used in part. The other answer is a
@@ -190,11 +192,13 @@ when an enumeration passes its cap or a checker bound, or when it meets a value 
 checker does not count. A deadline, cancellation or memory stop during the enumeration
 stops the run as it would stop any other Tier D run. A data attempt keeps no contexts for
 the next run, so the next edit classifies from nothing. After a declined attempt, an edit
-that cannot change the tier runs as the pass without the attempt and keeps its contexts. Item 1387 follows that cost
+whose axioms are all inside OWL 2 EL and neutral to the tier runs as the pass without the
+attempt and keeps its contexts, and any other edit asks the probe again. Item 1387 follows that cost
 together with the probe pass. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0` turns
 off, compares the two paths.
 Universal, maximum and exact data restrictions on the left, `DisjointDataProperties`,
-datatype definitions and data assertions decline the attempt, as item 1388 records. The
+datatype definitions outside OWL 2 EL and data assertions decline the attempt, as item 1388
+records. The
 rooted run's data and keys over data properties are item 1385, and runs that count are
 item 1386.
 Among the twelve development files of the ORE 2015 DL sample that the item's design
@@ -3045,7 +3049,7 @@ analysis and stay with the rooted run. Chains through the top property stay in i
 witness criterion is not built. Item 1281 later took anonymous individuals, as
 [Anonymous individuals and top-property inclusions](#anonymous-individuals-and-top-property-inclusions)
 describes. Data cardinalities
-and keys over data properties beside the disjunctive rules stay with item 768, counting
+beside the disjunctive rules are item 768, keys over data properties item 1385, counting
 with item 728 and incremental runs after a change with item 753.
 
 ### The disjunctive rules
@@ -5252,7 +5256,7 @@ the worlds take today. A hash of the constants by their key values finds the pai
 Every other key is reported as used in part, since a range such as `xsd:int[5, 6]` on
 one side could need the cover `∃d.{5} ⊔ ∃d.{6}` to decide the pair. The worlds of
 the Horn rules with individuals report every key over a property of a checker component
-as used in part, and the singleton case waits for the rooted run of item 768.
+as used in part, and the singleton case waits for the rooted run of item 1385.
 
 **The rooted run.** A data assertion `DataPropertyAssertion(d a v)` is the atom
 `∃d.{v}` on the constant a, and its negative form is the atom `∀d.¬{v}` on a, as the
@@ -5306,8 +5310,9 @@ with a brute-force model finder over small finite stand-ins for the value spaces
 second one does the same for the theory rule's clauses. Phase 2 is item 972 with the
 Horn tier's data atoms, checked against HermiT on the thirteen OML probes and compared
 before and after on the 222 non-held-out census files whose default run left out data
-axioms, with HermiT checking the consistency changes, as the Outcome above records. Phase 3 is item 768, data atoms in Tier D and the rooted run, with the census
-tool run on the 61 files before and after.
+axioms, with HermiT checking the consistency changes, as the Outcome above records. Phase 3 is item 768 for data atoms in unrooted Tier D runs
+without counting, with the census tool run on the 61 files before and after, and item 1385
+for the rooted run.
 
 #### Reduced automata of the disjunctive rules
 
@@ -6457,8 +6462,8 @@ well as the two closed-world probes that HermiT finds consistent. It misses a re
 fact that a SWRL rule derives and an individual of an enumeration that differs from its
 members, and it has no closed-world cardinality check. The rooted run creates no contexts
 on the sample, because it refuses keys and functional data properties, and the sample's
-base vocabulary and the metrology library declare both. Item 768 takes the keys and
-functional data properties, and items 970, 971 and 973 to 977 record the other gaps, the
+base vocabulary and the metrology library declare both. Item 1385 takes the keys and
+functional data properties into the rooted run, and items 970, 971 and 973 to 977 record the other gaps, the
 SWRL reader, the lenient read that drops an `AllDisjointClasses` axiom with an undeclared
 member, the `all-disjoint-classes` check that passes its row limit on the sample,
 owl-reason's entailment outputs and an OML importer.
