@@ -2565,6 +2565,33 @@ fn role_of(ix: &Index, e: Ex) -> Option<Role> {
     }
 }
 
+/// The registered unary atom for a role's diagonal, shared with its inverse.
+pub(super) fn diagonal(ix: &Index, r: Role) -> Option<Ex> {
+    let find = |r| {
+        ix.selfs
+            .binary_search_by_key(&r, |&(role, _)| role)
+            .ok()
+            .map(|i| ix.selfs[i].1)
+    };
+    find(r).or_else(|| ix.roles.inv(r).and_then(find))
+}
+
+/// Normalize diagonal role atoms before they enter the literal store.
+pub(super) fn diagonal_literal(
+    ix: &Index,
+    literal: super::dl_clause::XLit,
+) -> super::dl_clause::XLit {
+    use super::dl_clause::XLit;
+    if let XLit::Role(r, a, b) = literal
+        && a == b
+        && let Some(d) = diagonal(ix, r)
+    {
+        XLit::Atom(d, a)
+    } else {
+        literal
+    }
+}
+
 /// A premise's side: its body, and its head without the literal resolved on.
 pub(super) type Side = (Vec<Lit>, Vec<Lit>);
 
@@ -7728,7 +7755,9 @@ fn pred<S: Sink>(
                     match mapped {
                         None => head.push(l),
                         Some(w) => {
-                            let Some(made) = super::dl_clause::admit_lit(w, inv, guard) else {
+                            let Some(made) =
+                                super::dl_clause::admit_lit(diagonal_literal(ix, w), inv, guard)
+                            else {
                                 drop(ground);
                                 drop(head);
                                 guard.release_to(found.held_bytes());

@@ -16,8 +16,9 @@
 //! item 804's third departure, behind `SPARKLES_ROOTED_EQ_BLOCK`): it rewrites `x` to `u`
 //! only in the unit of a core atom of the context of a named class, and `u` to `x` only
 //! in a named-class atom over `u` in such a context or that of `owl:Thing` (item 1070), the two forms the journal's Lemmas 21
-//! and 22 use. The equality is still a rewritten literal, so `u ≈ v` turns `x ≈ u` into
-//! `x ≈ v`, and Factor takes it as any equality.
+//! and 22 use. A diagonal role atom can also cross this equality. A mixed edge between
+//! x and u can use it to yield the diagonal at either endpoint. The equality is still a
+//! rewritten literal, so `u ≈ v` turns `x ≈ u` into `x ≈ v`, and Factor takes it as any equality.
 //!
 //! An Eq or Factor whose equality and rewritten literal hold neither `x` nor `y` is a ground
 //! inference, and the restriction on ground inferences (F24, item 804's first departure)
@@ -32,7 +33,7 @@ use super::dl_rules::{
     DlIx, Found, Meter, Side, dl, local, merge_parts, no_xy, side_exact_bytes, side_parts_bytes,
     unit,
 };
-use super::index::{BOTTOM, Ex, Index, Role, TOP};
+use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
 use super::saturate::{Guard, Sink, State};
 use std::sync::OnceLock;
 
@@ -114,7 +115,11 @@ impl Eqs<'_> {
     }
 
     fn lit<S: Sink>(&self, out: &mut Guard<'_, S>, l: XLit) -> Option<Made> {
-        admit_lit(l, self.inv(), out)
+        admit_lit(
+            super::dl_rules::diagonal_literal(self.ix, l),
+            self.inv(),
+            out,
+        )
     }
 
     /// Whether `s₁ ≈ t₁` may rewrite `s₁`: `t₁` is not above it, and it is not `x ≈ y` or
@@ -138,6 +143,24 @@ impl Eqs<'_> {
         without: Option<Lit>,
     ) -> bool {
         use RTerm::*;
+        if matches!((s1, t1), (X, C(_)) | (C(_), X)) {
+            // A mixed edge becomes a diagonal under this equality. Unary
+            // diagonals can likewise be carried across the same equality.
+            match v {
+                XLit::Role(r, a, b)
+                    if ((a, b) == (s1, t1) || (b, a) == (s1, t1))
+                        && super::dl_rules::diagonal(self.ix, r).is_some() =>
+                {
+                    return true;
+                }
+                XLit::Atom(d, t)
+                    if t == s1 && matches!(self.ix.head(d).node, Node::SelfLoop(_)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match (s1, t1) {
             (X, C(_)) => {
                 !eq_block()
@@ -273,6 +296,7 @@ impl Eqs<'_> {
     ) -> bool {
         found.rule = "eqmax";
         let v = self.view(&guard.dl().lits, l);
+        let diagonals = !self.ix.selfs.is_empty();
         let mut made = Vec::new();
         if let XLit::Eq(a, b) = v {
             for (s1, t1) in [(a, b), (b, a)] {
@@ -294,7 +318,12 @@ impl Eqs<'_> {
                     match s1 {
                         RTerm::X => {
                             let mut ok = true;
+                            let scan = Meter::checks();
                             for &a in &st.subs {
+                                if diagonals && !scan.read(1, guard) {
+                                    ok = false;
+                                    break;
+                                }
                                 if a != TOP {
                                     let v2 = XLit::Atom(a, RTerm::X);
                                     if (v2 == v && prem.0.is_empty() && prem.1.is_empty())
@@ -380,11 +409,12 @@ impl Eqs<'_> {
                     // Known pairs do not reach literal admission, so poll their scan
                     // even when it produces no conclusions.
                     let scan = Meter::checks();
-                    if skip_known && guard.stopped() {
+                    let poll_scan = skip_known || diagonals;
+                    if poll_scan && guard.stopped() {
                         return false;
                     }
                     for &i in by.any.get(&s1).into_iter().flatten() {
-                        if skip_known && !scan.read(1, guard) {
+                        if poll_scan && !scan.read(1, guard) {
                             return false;
                         }
                         let s = &d.store.clauses[i as usize];
@@ -392,7 +422,7 @@ impl Eqs<'_> {
                             continue;
                         }
                         for &l2 in d.store.maxima(i) {
-                            if skip_known && !scan.read(1, guard) {
+                            if poll_scan && !scan.read(1, guard) {
                                 return false;
                             }
                             let v2 = self.view(&guard.dl().lits, l2);
@@ -471,7 +501,8 @@ impl Eqs<'_> {
             None
         };
         let scan = Meter::checks();
-        if known.is_some() && guard.stopped() {
+        let poll_scan = known.is_some() || !self.ix.selfs.is_empty();
+        if poll_scan && guard.stopped() {
             return false;
         }
         let (ts, n) = terms_of(v);
@@ -492,7 +523,7 @@ impl Eqs<'_> {
                 seen[seen_len] = s1;
                 seen_len += 1;
                 for &i in by.eqs.get(&s1).into_iter().flatten() {
-                    if known.is_some() && !scan.read(1, guard) {
+                    if poll_scan && !scan.read(1, guard) {
                         return false;
                     }
                     let s = &d.store.clauses[i as usize];
@@ -500,7 +531,7 @@ impl Eqs<'_> {
                         continue;
                     }
                     for &e in d.store.maxima(i) {
-                        if known.is_some() && !scan.read(1, guard) {
+                        if poll_scan && !scan.read(1, guard) {
                             return false;
                         }
                         let ve = self.view(&guard.dl().lits, e);

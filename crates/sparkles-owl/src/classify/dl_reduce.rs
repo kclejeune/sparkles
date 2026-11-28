@@ -2214,7 +2214,7 @@ enum SigRef<'a> {
 }
 
 /// Whether the axioms hold something that keeps a rooted run of Tier D from them whatever
-/// the rewriting does, data, the bottom property or a reflexive property, or a name with
+/// the rewriting does, data, the bottom property or a name with
 /// the prefix of the made-up names, admitting each newly added canonical individual
 /// reference into `inds` against `budget` without cloning IRIs and with per-entity
 /// cooperative polling.
@@ -2225,9 +2225,7 @@ fn blocked<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     budget: &mut PlanBudget<'_, F>,
     poller: &mut Poller<'_, E, P>,
 ) -> Result<Blocked, E> {
-    if matches!(k, AxiomKind::ReflexiveObjectProperty(p) if !is_top(p))
-        || matches!(k, AxiomKind::HasKey(_, _, dps) if !dps.is_empty())
-    {
+    if matches!(k, AxiomKind::HasKey(_, _, dps) if !dps.is_empty()) {
         return Ok(Blocked::Ineligible);
     }
     // Pass A: zero-allocation eligibility check + per-entity polling before admitting

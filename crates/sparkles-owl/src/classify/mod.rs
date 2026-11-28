@@ -3656,7 +3656,7 @@ impl TierMark {
     }
 
     /// Whether the interner has gained, since the mark, an individual, a data value, a
-    /// data role, the top or bottom object property, or a nominal, self, data or
+    /// data role, the top or bottom object property, or a nominal, data or
     /// at-most-one restriction, which [`dl_norm::eligible`] and
     /// [`Saturation::disj_allowed`] read.
     fn passed(&self, it: &Interner) -> bool {
@@ -3673,7 +3673,6 @@ impl TierMark {
                 matches!(
                     n,
                     Node::Nominal(_)
-                        | Node::SelfLoop(_)
                         | Node::DataSome(..)
                         | Node::DtAtom(_)
                         | Node::DtFire(_)
@@ -9370,8 +9369,8 @@ impl Saturation {
         // removed axioms, those that the premises below intern for added axioms
         // outside OWL 2 EL, and what an earlier normalization outside OWL 2 EL
         // interned ([`TierMark::passed`]), none of which a fresh run holds when it
-        // decides. One of them that the decision reads, such as a self restriction or
-        // the top property, could keep Tier D from the axioms outside OWL 2 EL.
+        // decides. One of them that the decision reads, such as the top property,
+        // could keep Tier D from the axioms outside OWL 2 EL.
         let stale = self.stale_tier
             || changes.is_some_and(|c| {
                 c.removed.iter().any(|k| !tier_neutral(k))

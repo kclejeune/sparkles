@@ -600,8 +600,8 @@ a memory refusal of its Horn build is the Horn rules' own and does not set
 `Stats::dl_over_budget`, and it sets neither `Stats::dl_rooted_over` nor
 `Stats::dl_rooted_declined`. A run asked to count that passes its bound starts again without
 counting and leaves those axioms out, as before counting was built, which item 1324
-follows. Items 1323, 1285 and 768 follow the irreflexive properties, self restrictions and
-data axioms that the rooted rules still leave out.
+follows. Items 1326 and 768 follow the remaining irreflexive properties and data axioms
+that the rooted rules leave out.
 
 At b47b582b, `mixed-031`, `sroiq-017`, `sroiq-030` and `sroiq-032` left out 1, 1, 1 and 4
 more axioms in a rooted run than by default, and `sroiq-032` was consistent where the
@@ -1630,6 +1630,29 @@ authentication and pool-admission refusals, strict selectors, and pool admission
 covers pinned views and read transactions after a later commit and the refusal in a write
 transaction without a flush. The Python and Node.js bindings do not take the selector
 and are item 1339.
+
+### Diagonal role atoms in Tier D
+
+Item 1285 adds positive and negative self restrictions and reflexive roles to the
+disjunctive and rooted rules. The diagonal has one representation at each term, so
+equality, the clause order and successor transport share its identity. The preflight
+reads active axioms only, and edits that change self restrictions still rebuild their
+contexts under item 1258.
+
+Of the 44 fixtures whose self restrictions triggered the original refusal, the
+classifier returns HermiT's taxonomy on 26 with default limits, 27 with the rooted
+option, 31 with counting, and 32 with both options. All 176 runs keep the same
+named-class signatures as HermiT and return only entailed subsumptions. They keep
+every subsumption the baseline returned. Runs with incomplete coverage report the
+excluded axioms. The fixture `sriq-029` leaves none out with counting, with
+or without the rooted option.
+
+On the ORE 2015 DL development and final inputs, `ore_ont_12107` takes all axioms and
+gives HermiT's taxonomy with counting and an explicit work limit of 8,388,608. It derives
+1,434,960 conclusions on one thread. With stock limits it falls back with 14 excluded
+axioms, which item 1451 follows. The data gate on `ore_ont_4827` leaves 12 axioms out and
+its taxonomy misses seven HermiT edges. Every reported subsumption of that file is
+entailed.
 
 ### The OWL 2 EL classifier
 
@@ -3125,14 +3148,36 @@ ranges on the properties they reach, after the reductions that
 describes. A run that does not count reads an at-least
 restriction in a positive position and an at-most restriction in a negative one as the
 existential restriction they imply, which keeps ALCHI's models. The rules run when an
-axiom needs case analysis and the ontology has no individuals, data properties, self
-restrictions, reflexive properties or top and bottom properties. Otherwise the Horn rules
+axiom needs case analysis and the ontology has no individuals, data properties, or top
+and bottom properties. Otherwise the Horn rules
 take what they can, and the axioms that need case analysis stay left out and reported, as
 do nominals and property hierarchies that are not regular. Data properties wait on a
 datatype checker with data cardinalities, item 768. `Stats::tier` is `Disjunctive` for such a run, and
 `Stats::clauses`, `dl_contexts`, `dl_stored`, `dl_tests` and `dl_testing` count its
 clauses, the contexts that held them, the clauses they stored, the candidate subsumers it
 tested and the time the tests took.
+
+Both positions of `ObjectHasSelf(r)` use the unary atom for the diagonal of `r`.
+The property of a self restriction must be simple, including a restriction normalized
+by OWL 2 EL. The same atom represents the diagonal of its inverse. A reflexive property supplies
+the atom at every element. Role inclusions connect the diagonal atoms, and a universal
+or negative existential meets a diagonal with both endpoints bound to the same element.
+The unfolded transitions of role chains use the same rule, so a loop can be the first
+or last edge of a chain. An irreflexive property makes its diagonal unsatisfiable.
+Asymmetry and disjoint roles use the ordinary role-clash conditions with the endpoints
+identified. A successor stored in the same context as its predecessor remains a
+separate term. Only a diagonal atom establishes that the endpoints coincide.
+
+The ordinary counted rules take a diagonal ontology when its diagonal sources cannot
+reach a simple counted role in either direction. A chain cannot produce a loop on a
+simple role. Rooted equality can create loops from assertions, so a rooted run also
+checks for the interaction before it takes both counting and diagonals. If the
+interaction is possible, Tier D retries without the self or reflexive axioms outside
+OWL 2 EL. A diagonal already taken by OWL 2 EL sends the run to the Horn rules. Both
+paths report any excluded axioms. The uncounted run uses the same fallback when its
+new eligibility would leave out a counting axiom that the Horn rules take.
+A counted restriction in which the current element is a neighbour needs equalities
+to that element. Item 1450 follows these cases.
 
 The axioms with two or more disjuncts become clauses, and the others stay told subsumers
 of the EL index, so the EL rules still derive every unit. Each context keeps its clauses in
@@ -5794,12 +5839,14 @@ read as `{a} ⊑ C`, `r(a, b)` as `{a} ⊑ ∃r.{b}`, `¬r(a, b)` as `{a} ⊑ �
 and different individuals as equalities and inequalities of constants. The ABox adds little
 to the calculus once the root exists, since a nominal in a class axiom already gives the
 root ground clauses, such as `⊤ → B(o)` for `{o} ⊑ B`. The run also takes keys over object
-properties and the universal property, as below. Data properties wait on item 768, and self
-restrictions and reflexive properties stay refused. An irreflexive property is left out and
-reported, and the run takes the other axioms. The property is left out because a nominal or
-an equality of constants can close a loop, as `r(a, a)` does, and the rules above check
-irreflexivity only on simple properties without loops. Item 1323 follows the Horn rules'
-share of it. Without counting, the run leaves out the functional, inverse-functional,
+properties and the universal property, as below. A run with self restrictions or
+reflexive properties uses the same diagonal atoms as a run without a root. Equality
+that collapses an edge yields the diagonal at its common endpoint. A mixed `x ≈ u`
+and `r(x, u)` can yield the diagonal at either endpoint, with both premises' bodies and
+head alternatives preserved. The atom travels through Succ and Pred as a unary marker.
+The run checks simple irreflexive properties when diagonal rules are active. Item 1326
+follows irreflexive properties in other rooted runs, and item 768 follows data
+properties. Without counting, the run leaves out the functional, inverse-functional,
 asymmetric and disjoint properties and the number restrictions that need counting, as the
 rules above do. When one of them is Horn, the Horn rules take it in a run without the
 option, so a rooted run does not trade that share for its disjunctive axioms. Every axiom

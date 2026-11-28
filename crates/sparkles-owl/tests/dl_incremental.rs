@@ -499,20 +499,20 @@ fn changes_the_invalidation_does_not_follow_start_again() {
 }
 
 #[test]
-fn a_tier_decided_over_removed_expressions_is_decided_again() {
-    // The self restriction keeps Tier D from the union, so the run is one of the EL
-    // rules with the union left out. Once it is removed, a run that starts again takes
-    // the union with Tier D.
+fn a_removed_self_restriction_clears_its_diagonal_in_tier_d() {
     let (mut k, mut held) = started(
         "SubClassOf(:A ObjectHasSelf(:r))
+         SubClassOf(ObjectHasSelf(:r) :F)
          SubClassOf(:B ObjectUnionOf(:C :D))
          SubClassOf(:C :E)
          SubClassOf(:D :E)",
         1,
     );
-    assert!(!k.excluded().is_empty());
+    let before = same_as_fresh(&mut k, &held, 1, "before the self restriction left");
+    assert!(before.taxonomy.is_subclass(&c("A"), &c("F")));
     remove(&mut k, &mut held, "SubClassOf(:A ObjectHasSelf(:r))");
     let out = same_as_fresh(&mut k, &held, 1, "after the self restriction left");
+    assert!(!out.taxonomy.is_subclass(&c("A"), &c("F")));
     assert!(out.taxonomy.is_subclass(&c("B"), &c("E")));
 }
 

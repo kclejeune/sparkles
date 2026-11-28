@@ -789,6 +789,21 @@ impl Interner {
         self.nodes.len()
     }
 
+    /// Peak additional storage to intern a generic node that has no direct ID table.
+    pub(super) fn generic_node_growth(&self, node: &Node) -> Option<usize> {
+        use super::dl_clause::{next_hash_table_bytes, vec_grow_bound};
+        if self.map.contains_key(node) {
+            return Some(0);
+        }
+        let nodes = vec_grow_bound(&self.nodes)?;
+        let map = if self.map.len() == self.map.capacity() {
+            next_hash_table_bytes(self.map.capacity(), std::mem::size_of::<(Node, Ex)>())?
+        } else {
+            0
+        };
+        nodes.checked_add(map)
+    }
+
     pub fn node(&mut self, n: Node) -> Ex {
         let slot = match n {
             Node::Class(id) => Some((&mut self.class_nodes, id)),
