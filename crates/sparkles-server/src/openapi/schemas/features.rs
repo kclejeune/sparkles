@@ -63,6 +63,43 @@ fn reasoning(put: &mut dyn FnMut(&str, J)) {
         ),
     );
     put(
+        "AutoClassifyRequest",
+        doc(
+            obj(
+                &["enabled"],
+                json!({
+                    "enabled": boolean(),
+                    "definition": { "type": "string", "description": "The `classify` definition whose runs the worker submits, `classify` by default." },
+                    "payload": { "type": "object", "description": "The payload of each run: `graph`, `imports`, `mode`, `elOnly`, `expansion` and `threads`." },
+                    "debounceSeconds": { "type": "number", "minimum": 0 },
+                    "maxDelaySeconds": { "type": "number", "minimum": 0 },
+                }),
+            ),
+            "The dataset's automatic classification. A disabled one takes no other member.",
+            "automatic-classification",
+        ),
+    );
+    put(
+        "AutoClassifyStatus",
+        doc(
+            obj(
+                &["enabled"],
+                json!({
+                    "enabled": boolean(),
+                    "definition": { "type": "string" },
+                    "payload": { "type": "object" },
+                    "debounceSeconds": { "type": "number" },
+                    "maxDelaySeconds": { "type": "number" },
+                    "active": { "type": "boolean", "description": "False on a read-only server, which runs no automatic classification." },
+                    "classified": { "type": "object", "description": "The checkpoint of the latest successful run: `commit`, `elOnly`, `complete`, `consistency`, `classes`, `unsatisfiable`, `retained`, `reused` and `graph`." },
+                    "stale": { "type": "boolean", "description": "Whether the head moved past the classified commit." },
+                }),
+            ),
+            "The dataset's automatic classification and the commit its latest run classified.",
+            "automatic-classification",
+        ),
+    );
+    put(
         "QueryReasoningSetting",
         doc(
             obj(

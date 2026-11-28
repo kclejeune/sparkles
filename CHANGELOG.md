@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Durable and automatic classification (item 589)
+
+A classification can run as a durable job of the built-in `classify` kind, which the
+server's own worker claims and runs without a request deadline. The run renews its lease,
+stops when it is cancelled or the server drains, and is classified again after a restart
+interrupts it. Its publication replaces the definition's graph with the taxonomy and its
+PROV-O provenance, and its checkpoint records the classified commit. A run of the whole
+dataset becomes the dataset's kept classification of that commit. `GET`, `PUT` and
+`DELETE /$/ontology/{ds}/auto` configure automatic classification after commits, with a
+debounce and a maximum delay as `/$/reason/{ds}/auto` has. Commits that arrive while a run
+waits are classified together, and the taxonomy's own commit is not classified again.
+
+#### Format
+
+`jobs.json` stays at format 1 and may define the `classify` kind, which earlier releases
+refuse. The automatic classification is kept in `ontology-classify.json`, format 1.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in

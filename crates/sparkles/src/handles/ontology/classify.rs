@@ -178,7 +178,8 @@ fn incomplete(message: String, excluded: &[Excluded]) -> Error {
 
 /// The opening of the comment the classifier writes on a taxonomy graph's header, by
 /// which a later write knows the comment it replaces.
-const COMMENT: &str = "The OWL 2 EL taxonomy that the Sparkles classifier computed from commit ";
+pub(crate) const COMMENT: &str =
+    "The OWL 2 EL taxonomy that the Sparkles classifier computed from commit ";
 
 /// A classification.
 #[derive(Clone)]
@@ -244,6 +245,12 @@ impl Classified {
     /// not stopped part way ([`ClassifyRequest::partial`]).
     pub fn complete(&self) -> bool {
         self.excluded.is_empty() && self.classification.complete
+    }
+
+    /// Whether the dataset keeps this classification as its kept classification, so
+    /// that later reads at the same commit answer from it.
+    pub fn retained(&self) -> bool {
+        self.retained
     }
 }
 

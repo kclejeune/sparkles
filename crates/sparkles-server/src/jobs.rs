@@ -45,7 +45,7 @@ pub const LEASE_HEADER: &str = "sparkles-job-lease";
 const MAX_BODY_BYTES: usize = 16 << 20;
 
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new()
+    classify_routes(Router::new())
         .route("/$/jobs/{ds}/settings", get(get_settings).put(put_settings))
         .route("/$/jobs/{ds}", get(list).post(submit))
         .route("/$/jobs/{ds}/claim", post(claim))
@@ -67,12 +67,25 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/$/jobs/{ds}/{id}/retry", post(retry))
 }
 
+/// The routes of the automatic classification, which needs the `ontology` feature.
+fn classify_routes(r: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
+    #[cfg(feature = "ontology")]
+    let r = r.route(
+        "/$/ontology/{ds}/auto",
+        get(classify::get_auto)
+            .put(classify::put_auto)
+            .delete(classify::delete_auto),
+    );
+    r
+}
+
 fn caller(st: &AppState, name: &str, p: &Principal) -> Caller {
     let _ = st;
     Caller {
         principal: crate::evidence::principal_iri(p),
         admin: p.can(name, Level::Admin),
         write: p.view(name, Endpoint::Update),
+        read: p.view(name, Endpoint::Query),
     }
 }
 
@@ -209,6 +222,17 @@ async fn submit(
     let r: SubmitRequest = parse(&bytes, "submission")?;
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
+    #[cfg(feature = "ontology")]
+    {
+        let (st, ds, name, p, definition) = (
+            st.clone(),
+            ds.clone(),
+            name.clone(),
+            p.clone(),
+            r.definition.clone(),
+        );
+        blocking(move || classify::check_submission(&st, &ds, &name, &definition, &p)).await?;
+    }
     let submission = Submission {
         definition: r.definition,
         payload: r.payload,
@@ -557,7 +581,13 @@ async fn retry(
     let r: RetryRequest = parse(&bytes, "retry")?;
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
+    let (st2, name2) = (st.clone(), name.clone());
     let s = blocking(move || {
+        #[cfg(feature = "ontology")]
+        if let Some(run) = ds.dataset.jobs().get(id, &c)? {
+            classify::check_submission(&st2, &ds, &name2, &run.definition, &p)?;
+        }
+        let _ = (&st2, &name2);
         Ok(ds.dataset.jobs().retry_with_delivery_authority(
             id,
             &r.idempotency_key,
@@ -878,6 +908,8 @@ pub fn spawn(st: &Arc<AppState>) {
     if st.read_only {
         return;
     }
+    #[cfg(feature = "ontology")]
+    classify::spawn(st);
     let weak = Arc::downgrade(st);
     let scheduler = weak.clone();
     tokio::spawn(async move {
@@ -951,6 +983,9 @@ pub fn spawn(st: &Arc<AppState>) {
         }
     });
 }
+
+#[cfg(feature = "ontology")]
+pub(crate) mod classify;
 
 #[cfg(test)]
 mod tests;

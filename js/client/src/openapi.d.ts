@@ -2617,6 +2617,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/ontology/{ds}/auto": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The automatic classification
+         * @description The dataset's automatic classification and the checkpoint of the latest successful run of its definition.
+         */
+        get: operations["getAutoClassification"];
+        /**
+         * Set the automatic classification
+         * @description Turns the automatic classification on or off. While it is on, the server's worker submits a run of the named `classify` definition once the head has not changed for the debounce, or the maximum delay after the classified commit went stale while writes continue. A definition that is not an enabled `classify` definition, or whose submitters leave out the built-in worker, is `409`.
+         */
+        put: operations["setAutoClassification"];
+        post?: never;
+        /** Turn the automatic classification off */
+        delete: operations["clearAutoClassification"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/ontology/{ds}/axioms": {
         parameters: {
             query?: never;
@@ -6497,6 +6522,30 @@ export interface components {
             };
         } & {
             [key: string]: unknown;
+        };
+        /** @description The dataset's automatic classification. A disabled one takes no other member. */
+        AutoClassifyRequest: {
+            debounceSeconds?: number;
+            /** @description The `classify` definition whose runs the worker submits, `classify` by default. */
+            definition?: string;
+            enabled: boolean;
+            maxDelaySeconds?: number;
+            /** @description The payload of each run: `graph`, `imports`, `mode`, `elOnly`, `expansion` and `threads`. */
+            payload?: Record<string, never>;
+        };
+        /** @description The dataset's automatic classification and the commit its latest run classified. */
+        AutoClassifyStatus: {
+            /** @description False on a read-only server, which runs no automatic classification. */
+            active?: boolean;
+            /** @description The checkpoint of the latest successful run: `commit`, `elOnly`, `complete`, `consistency`, `classes`, `unsatisfiable`, `retained`, `reused` and `graph`. */
+            classified?: Record<string, never>;
+            debounceSeconds?: number;
+            definition?: string;
+            enabled: boolean;
+            maxDelaySeconds?: number;
+            payload?: Record<string, never>;
+            /** @description Whether the head moved past the classified commit. */
+            stale?: boolean;
         };
         /** @description The dataset's own setting for automatic re-runs. */
         AutoReasonRequest: {
@@ -22116,6 +22165,102 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getAutoClassification: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
+                graph?: string;
+                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
+                imports?: boolean;
+                /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
+                mode?: "lenient" | "strict";
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The setting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoClassifyStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    setAutoClassification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutoClassifyRequest"];
+            };
+        };
+        responses: {
+            /** @description The setting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoClassifyStatus"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    clearAutoClassification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The setting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoClassifyStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             default: components["responses"]["Error"];
         };
     };

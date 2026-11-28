@@ -1010,6 +1010,14 @@ impl Jobs {
             Error::NotFound(format!("definition {:?} is not registered", s.definition))
         })?;
         Self::may_submit(def, &s.definition, caller)?;
+        if def.kind == sparkles_core::jobs::KIND_CLASSIFY {
+            #[cfg(feature = "ontology")]
+            super::ClassifyPayload::parse(&s.payload)?.check_graphs(def)?;
+            #[cfg(not(feature = "ontology"))]
+            return Err(Error::unsupported(
+                "a classify run needs a build with the `ontology` feature",
+            ));
+        }
         let payload = canonical_json(&s.payload);
         if payload.len() as u64 > def.max_input_bytes {
             return Err(Error::invalid(format!(
@@ -1148,6 +1156,15 @@ impl Jobs {
         {
             return Err(Error::NotPermitted(format!(
                 "{} may not submit runs of {:?}",
+                caller.principal.as_str(),
+                name
+            )));
+        }
+        // A built-in run that reads the dataset reads it with the server's authority, so
+        // its submitter reads every graph (spec F24, item 589).
+        if def.kind == sparkles_core::jobs::KIND_CLASSIFY && caller.read.is_some() {
+            return Err(Error::NotPermitted(format!(
+                "{} does not read every graph, so it may not submit runs of {:?}, which classify the whole dataset",
                 caller.principal.as_str(),
                 name
             )));
@@ -1337,7 +1354,31 @@ impl Jobs {
     /// policy, like an interrupted attempt (spec C26 §4.2), and is claimed with a later
     /// generation once it is due. A waiting run whose horizon passed, and one whose
     /// attempts ran out, fails instead. Every such change commits with the claim.
+    ///
+    /// Runs of a built-in kind ([`builtin_kind`](sparkles_core::jobs::builtin_kind)) are
+    /// never claimed here: only the server's own worker takes them, through
+    /// [`claim_builtin`](Self::claim_builtin), so no external worker can publish their
+    /// result.
     pub fn claim(&self, definitions: &[String], caller: &Caller) -> Result<Option<Claimed>> {
+        self.claim_as(definitions, caller, false)
+    }
+
+    /// Claim one eligible run of a built-in kind for the server's own worker, `caller`,
+    /// as [`claim`](Self::claim) claims the other kinds.
+    pub fn claim_builtin(
+        &self,
+        definitions: &[String],
+        caller: &Caller,
+    ) -> Result<Option<Claimed>> {
+        self.claim_as(definitions, caller, true)
+    }
+
+    fn claim_as(
+        &self,
+        definitions: &[String],
+        caller: &Caller,
+        builtin: bool,
+    ) -> Result<Option<Claimed>> {
         let ds = self.main()?;
         self.ensure_epoch()?;
         let rt = self.runtime();
@@ -1351,6 +1392,7 @@ impl Jobs {
         let now = now_ms();
         let permitted = |def: &Definition, name: &str| {
             def.enabled
+                && sparkles_core::jobs::builtin_kind(&def.kind) == builtin
                 && (definitions.is_empty() || definitions.iter().any(|d| d == name))
                 && (def.workers.is_empty()
                     || def.workers.iter().any(|w| w == caller.principal.as_str()))

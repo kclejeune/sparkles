@@ -2060,14 +2060,64 @@ incremental runs that follow merges, keys and worlds were item 664. Reads that
 answer from the kept classification were item 588. DL queries answer from the kept classifier
 through `Classifier::saturate` and `Classifier::describe`, as
 [U12's DL Query outcome](../U12-ontology-workbench/SPEC.md#dl-query) describes.
-Durable and automatic classification is item
-589, after item 339. A kept classification with assertions is item 590,
+Durable and automatic classification was item 589, as
+[Durable and automatic classification](#durable-and-automatic-classification) describes,
+and a kept classification that survives a restart is item 1495. A kept classification with assertions is item 590,
 the comparison and measurements against ELK were item 591, the speed and memory work
 against ELK were items 602 and 592, and normalization on several threads, the
 saturation's scaling and the cost of item 587 on GO were items 644, 645 and 665.
 Cheaper contexts remain item 648, integer class ids in the taxonomy item 647, the
 saturation's sensitivity to axiom order item 683 and the rest of the index stage
 on several threads item 684.
+
+### Durable and automatic classification
+
+Item 589 runs a classification as a durable job of [C26](../C26-durable-jobs-and-delivery.md)
+and schedules one after commits, for ontologies whose classification takes longer than one
+request's deadline. The built-in `classify` kind is registered beside `quads`, so a release
+that does not know it refuses a `jobs.json` that defines it. A definition of the kind names
+at most one graph, has concurrency 1 and is claimed only by the server's own worker,
+`urn:x-sparkles:principal:builtin-worker`, through `Jobs::claim_builtin`. `Jobs::claim`
+skips built-in kinds, so an external worker cannot publish a result for them. A payload
+names the ontology read and the classifier's options and is checked at submission, and a
+payload that reads the definition's graph is refused. A submitter must read every graph,
+since the run reads the whole ontology with the server's authority, and over HTTP it must
+also have a durable identity, whose grants the worker checks again when it claims the run.
+
+`Jobs::run_classify` classifies the head it reads when the run starts, with no deadline. A
+side thread renews the lease at a third of its length and reads the run's state every
+200 ms, and it stops the classifier when the run is cancelled, its lease is taken or the
+worker stops. A worker that stops records a transient failure without delay, so the next
+start classifies again at once, and a lease that a restart interrupts follows the retry
+policy. The publication replaces the definition's graph with the taxonomy, a header that
+carries `prov:wasGeneratedBy` the run, `prov:generatedAtTime`, `prov:wasDerivedFrom` the
+graphs read and the classified commit, all in the commit that completes the run. Its
+checkpoint records the classified commit, the mode, completeness, consistency and the
+counts. A run of the whole dataset becomes the dataset's kept classification of that commit
+when it fits the 1 GiB retention bound, as an interactive run does.
+
+The automatic classification is a setting of the main dataset in `ontology-classify.json`,
+format 1, that names a `classify` definition, a payload and the debounce and maximum delay
+of `/$/reason/{ds}/auto`. The server's tick submits a run under an idempotency key of the
+head and the payload's digest once the head is quiet or the delay passes, and only while
+no run of the definition is queued, leased or waiting. A run classifies the head when it
+starts, so the commits that arrive while it waits are coalesced. A successful run marks its
+checkpoint's commit as classified, and also the commit of its own publication when no other
+commit came between, so the worker does not classify its taxonomy's commit. A failed run is
+not repeated until the head changes. The classification reads a snapshot and the
+publication takes the writer for one commit, so writers never wait for a run.
+
+A run of several hours holds the dataset's classification flight, so an interactive
+classification of the same mode waits for it under its own deadline and times out, while
+reads of the kept classification of an earlier commit go on. The kept classification
+lives in memory and a restart loses it, so the first automatic run after a restart
+classifies again. Item 1495 keeps it across a restart. The run uses the server's per-query
+memory budget, and item 1496 gives durable runs a budget of their own.
+Library tests in `jobs/tests.rs` cover definition checks, payload and submitter checks, the
+claim fence, publication and replacement of the taxonomy with the kept classification of
+its commit, a run without a graph, cancellation, a stopped run and a run that a restart
+interrupted. Server tests cover submission over HTTP, the built-in worker and the
+automatic classification's debounce, coalescing, maximum delay and settings routes.
 
 ### The Horn rules
 

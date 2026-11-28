@@ -2716,6 +2716,68 @@ Graph Store writes and `/{ds}/upload` read an OWL 2 functional-style document se
 `text/owl-functional` or in a `.ofn` file. It is loaded as the triples its axioms map
 to by the OWL 2 Mapping to RDF Graphs.
 
+### Automatic classification
+
+A classification through `POST /$/ontology/{ds}/classify` runs within the request's
+deadline. An ontology whose classification takes longer, such as SNOMED CT, is classified
+as a [durable job](#durable-jobs) of the built-in `classify` kind. A definition of that
+kind names at most one graph, which receives the taxonomy, and has concurrency 1. Only the
+server's own worker, `urn:x-sparkles:principal:builtin-worker`, claims its runs, so a
+definition's `workers` list is empty or names that principal alone, and
+`POST /$/jobs/{ds}/claim` never returns such a run.
+
+```json
+{
+  "format": 1, "profile": 1, "enabled": true,
+  "definitions": {
+    "classify": {"kind": "classify", "graphs": ["https://example.org/taxonomy"],
+                 "maxOutputQuads": 2000000}
+  }
+}
+```
+
+A submission's payload takes `graph`, `imports`, `mode`, `elOnly`, `expansion` and
+`threads` with the meaning they have on `POST /$/ontology/{ds}/classify`, and refuses
+other members, `at` and `inferences`. A payload that reads the definition's graph is
+refused. The submitter must write the dataset, read every graph and have a durable
+identity, such as a user or a configured token, because the worker checks those grants
+again when it starts the run. The run then reads the whole ontology with the server's
+authority.
+
+The worker classifies the head it reads when the run starts, with the server's memory
+budget, no request deadline and its lease renewed meanwhile. A cancellation of the run
+stops the classifier within about 200 ms. A drain of the server stops the run and
+records a transient failure, so the next start classifies again at once. A run whose
+lease a restart interrupted waits for its retry and then classifies again. The
+publication replaces the content of the definition's graph with the taxonomy and its
+PROV-O provenance in the commit that completes the run, and a definition without a graph
+publishes the checkpoint alone and makes no commit. The run's checkpoint is JSON with the
+classified `commit`, `elOnly`, `complete`, `consistency`, the counts of `classes` and
+`unsatisfiable` classes, `retained`, `reused` and `graph`. A classification of the whole
+dataset becomes the dataset's kept classification of that commit when it fits the kept
+classification's bound, as an interactive one does, so later reads of that commit answer
+from it. The kept classification lives in memory, and a restart loses it.
+
+`GET`, `PUT` and `DELETE /$/ontology/{ds}/auto` read and change the dataset's automatic
+classification, which `<db>/ontology-classify.json` keeps as format 1. The body of `PUT`
+is `{"enabled": true, "definition": "classify", "payload": {...}, "debounceSeconds": 5,
+"maxDelaySeconds": 60}`, with every member but `enabled` optional, or `{"enabled": false}`.
+The definition must be an enabled `classify` definition whose `submitters` are empty or
+include the built-in worker, or the request is `409` with code `auto-unavailable`. Reading
+needs `read`, and changing needs `admin`.
+
+While it is on, the worker submits a run once the head has not changed for the debounce,
+5 seconds by default, or once the maximum delay, 12 times the debounce by default, has
+passed since the classified commit went stale while writes continue. It submits no run
+while another run of the definition is queued, leased or waiting to retry. A run
+classifies the head it reads when it starts, so the commits that arrive while it waits are
+classified together. A head that a successful run classified is not classified again, and
+neither is the commit of the run's own taxonomy. A failed run is not repeated until the
+head changes. The worker never blocks a writer, since a classification reads a snapshot
+and only its publication takes the writer briefly. The answer reports the setting,
+`active`, the checkpoint of the latest successful run as `classified`, and `stale` when the
+head has moved past it.
+
 ### Import resolution
 
 A read with imports resolves each `owl:imports` IRI of the graphs it reads to the graph
@@ -14616,9 +14678,10 @@ the log and the commit tail in
 
 The settings are kept in `<db>/jobs.json` as format 1. Profiles 1 and 2 register the
 definitions, each with a kind, the graphs its publications may change, the principals
-that may submit and claim it, and its retry and lease policy. The only kind in this build
-is `quads`, whose typed result is bounded insert and delete quads in the definition's
-graphs with an opaque source checkpoint. The first configuration raises the dataset reader
+that may submit and claim it, and its retry and lease policy. The `quads` kind's typed
+result is bounded insert and delete quads in the definition's graphs with an opaque source
+checkpoint. The built-in `classify` kind classifies the dataset's OWL ontology on the
+server's own worker, as [automatic classification](#automatic-classification) describes. The first configuration raises the dataset reader
 to 9 durably, enables the control keyspace and upgrades the write-ahead log to version 3,
 so a release that does not know the ledger refuses to open the dataset. The settings
 status reports `control: true` once the keyspace is enabled. Profile 2 settings and
