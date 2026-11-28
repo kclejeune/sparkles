@@ -16,6 +16,19 @@ operations. The Sources page registers URLs, builds recipes and shows provenance
 plans, import locks and commit-bound load manifests start at format 1. Persistent
 backups include source manifests through the captured commit.
 
+### Rooted runs leave out equality rewrites into held units (item 1406)
+
+A rooted run without counting now leaves out an Eq rewriting whose rewritten literal a
+context already holds as a live unit of its store. The unit subsumes every conclusion of
+such a rewriting, so the stored clauses of every context stay the same and the bound
+counts fewer conclusions. s1-g1-112 of item 805's generated ontologies finishes within
+the rooted bound with HermiT's taxonomy after 300,911 conclusions, where it needed
+531,154 and passed the bound. On the generated ontologies that finish on one thread, with
+and without shared facts and merging, the live clauses of every context are the same
+with the rule on and off.
+`SPARKLES_ROOTED_EQ_UNITS=0` turns the rule off, and rooted runs stay off by default.
+Item 1435 follows the repeated conclusions that remain.
+
 ### The rooted bound scales with the named classes (item 1061)
 
 The bound of a rooted run without counting is now 32 derived conclusions for each visible

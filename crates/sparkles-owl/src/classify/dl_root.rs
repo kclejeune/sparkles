@@ -11135,6 +11135,230 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_equality_rewrite_into_a_held_unit_is_left_out_and_the_store_stays_the_same() {
+        // item 1406: Eq rewrites a literal over big by big ≈ small into one over small,
+        // which a unit of the root holds in the first two cases, so the rewriting is left
+        // out, and in the third the unit is missing and the rewriting is made with the
+        // lever on as off
+        let run = |case: usize, lever: bool| {
+            let mut s = Sig::new();
+            let [nu, nv] = ["u", "v"].map(|n| s.ind(n));
+            let [a, cc] = ["A", "C"].map(|n| s.class(n));
+            let mut run = DlRun::new(false, Default::default());
+            run.eq_units = lever;
+            let d = saturate_after_with_run(s, &[], None, run, |ix, _| {
+                let (u, v) = (c(nu, ix), c(nv, ix));
+                let (big, small) = if Rooted::a_gt(u, v) { (u, v) } else { (v, u) };
+                let unit = (vec![], vec![XLit::Atom(a, small)]);
+                match case {
+                    0 => vec![
+                        unit,
+                        (vec![], vec![XLit::Atom(a, big)]),
+                        (vec![], vec![XLit::Eq(big, small)]),
+                    ],
+                    // whichever of A(big) and C(big) is maximal rewrites into a held unit
+                    1 => vec![
+                        unit,
+                        (vec![], vec![XLit::Atom(cc, small)]),
+                        (vec![], vec![XLit::Atom(a, big), XLit::Atom(cc, big)]),
+                        (vec![], vec![XLit::Eq(big, small)]),
+                    ],
+                    _ => vec![
+                        (vec![], vec![XLit::Atom(a, big), XLit::Atom(cc, big)]),
+                        (vec![], vec![XLit::Eq(big, small)]),
+                    ],
+                }
+            });
+            assert!(!d.bottom());
+            let mut clauses: Vec<String> = d.clauses().iter().map(|c| format!("{c:?}")).collect();
+            clauses.sort();
+            (d.run.work(), clauses)
+        };
+        for case in 0..3 {
+            let (on, on_clauses) = run(case, true);
+            let (off, off_clauses) = run(case, false);
+            assert_eq!(on_clauses, off_clauses, "case {case}: the stored clauses");
+            if case < 2 {
+                assert!(on < off, "case {case}: on {on}, off {off}");
+            } else {
+                assert_eq!(on, off, "case {case}: no unit, nothing left out");
+            }
+        }
+    }
+
+    /// The conclusions that Eq makes in a context other than the root when it rewrites the
+    /// stored unit A(big) by the given big ≈ small while the store holds the unit A(small),
+    /// a fact the root delivered when `fact` is set (item 1406).
+    fn eq_units_gate(
+        lever: bool,
+        promotes: bool,
+        fact: bool,
+        taking: bool,
+        counting: bool,
+    ) -> usize {
+        use super::super::dl_eq::Eqs;
+
+        let mut sig = Sig::new();
+        let a = sig.class("A");
+        let [nu, nv] = ["u", "v"].map(|n| sig.ind(n));
+        sig.dl.counting = counting;
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let mut run = DlRun::new(false, Default::default());
+        run.eq_units = lever;
+        let (cu, cv) = (c(nu, &ix), c(nv, &ix));
+        let (big, small) = if Rooted::a_gt(cu, cv) {
+            (cu, cv)
+        } else {
+            (cv, cu)
+        };
+        let l = |v: XLit| match run.lits.lit(v, inv) {
+            Made::Lit(l) => l,
+            _ => panic!("a literal"),
+        };
+        let (eq, a_big, a_small) = (
+            l(XLit::Eq(big, small)),
+            l(XLit::Atom(a, big)),
+            l(XLit::Atom(a, small)),
+        );
+        let order = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: true,
+        };
+        let mut st = State::default();
+        let x = ds(&mut st);
+        x.empty_core = promotes;
+        assert!(x.store.add(Clause::new(vec![], vec![a_small])).is_some());
+        x.store.clauses.last_mut().unwrap().fact = fact;
+        assert!(x.store.add(Clause::new(vec![], vec![a_big])).is_some());
+        let mut maxima = Vec::new();
+        while x.store.next(&ix, Some(&order), &mut maxima).is_some() {}
+        x.taking_fact = taking;
+        let eqs = Eqs {
+            ix: &ix,
+            dx,
+            root: false,
+            query: None,
+        };
+        let mut out = Stops::new(&run);
+        let mut guard = Guard::new(&mut out);
+        let mut found = Found::default();
+        assert!(eqs.on_max(&st, eq, &unit(), &mut found, &mut guard, false, false));
+        drop(guard);
+        found.one_sides().len()
+    }
+
+    #[test]
+    fn an_equality_rewrite_into_a_held_unit_respects_the_gates_of_the_rule() {
+        let made = eq_units_gate(false, false, false, false, false);
+        assert!(made > 0, "the control rewrites A(big) into A(small)");
+        assert_eq!(
+            eq_units_gate(true, false, false, false, false),
+            0,
+            "a held unit"
+        );
+        // a context that promotes its ground facts to the root takes only a root fact
+        assert_eq!(
+            eq_units_gate(true, true, false, false, false),
+            made,
+            "a local unit"
+        );
+        assert_eq!(
+            eq_units_gate(true, true, true, false, false),
+            0,
+            "a root fact"
+        );
+        // a context taking a root fact and a counting run keep every rewriting
+        assert_eq!(
+            eq_units_gate(true, false, false, true, false),
+            made,
+            "taking a fact"
+        );
+        let counting = eq_units_gate(false, false, false, false, true);
+        assert_eq!(
+            eq_units_gate(true, false, false, false, true),
+            counting,
+            "counting"
+        );
+    }
+
+    #[test]
+    fn left_out_equality_rewrites_into_held_units_poll_the_bounds() {
+        use super::super::dl_eq::Eqs;
+
+        let mut sig = Sig::new();
+        let n = 3 * METER_CHECK;
+        let classes: Vec<Ex> = (0..n).map(|i| sig.class(&format!("A{i}"))).collect();
+        let [nu, nv] = ["u", "v"].map(|n| sig.ind(n));
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let mut run = DlRun::new(false, Default::default());
+        run.eq_units = true;
+        let (cu, cv) = (c(nu, &ix), c(nv, &ix));
+        let (big, small) = if Rooted::a_gt(cu, cv) {
+            (cu, cv)
+        } else {
+            (cv, cu)
+        };
+        let l = |v: XLit| match run.lits.lit(v, inv) {
+            Made::Lit(l) => l,
+            _ => panic!("a literal"),
+        };
+        let eq = l(XLit::Eq(big, small));
+        let order = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: true,
+        };
+        let mut st = State::default();
+        let store = &mut ds(&mut st).store;
+        for &a in &classes {
+            assert!(
+                store
+                    .add(Clause::new(vec![], vec![l(XLit::Atom(a, small))]))
+                    .is_some()
+            );
+            assert!(
+                store
+                    .add(Clause::new(vec![], vec![l(XLit::Atom(a, big))]))
+                    .is_some()
+            );
+        }
+        let mut maxima = Vec::new();
+        while store.next(&ix, Some(&order), &mut maxima).is_some() {}
+        let eqs = Eqs {
+            ix: &ix,
+            dx,
+            root: true,
+            query: None,
+        };
+        for refuse in [false, true] {
+            let mut out = Stops::new(&run);
+            out.cadence = Some(Default::default());
+            out.refuse = refuse;
+            out.after = 1;
+            let mut found = Found::default();
+            let mut guard = Guard::new(&mut out);
+            assert_eq!(
+                eqs.on_max(&st, eq, &unit(), &mut found, &mut guard, false, false),
+                !refuse
+            );
+            drop(guard);
+            assert!(
+                found.one_sides().is_empty(),
+                "every rewriting is into a held unit"
+            );
+            assert_eq!(out.stop.get(), refuse);
+            assert_eq!(out.polls.get(), if refuse { 2 } else { 3 });
+        }
+    }
+
+    #[test]
     fn known_query_equality_pruning_preserves_both_orders_and_late_units() {
         use super::super::dl_eq::Eqs;
 

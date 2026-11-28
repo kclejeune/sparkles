@@ -1703,6 +1703,17 @@ impl Store {
         self.queue.len()
     }
 
+    /// Whether a live clause of the store is the unit `→ l`, and one the root delivered when
+    /// `fact` is set (item 1406).
+    pub(super) fn holds_unit(&self, l: Lit, fact: bool) -> bool {
+        self.by_last.get(&l).is_some_and(|ids| {
+            ids.iter().any(|&i| {
+                let s = &self.clauses[i as usize];
+                !s.dead && s.c.body().is_empty() && s.c.head() == [l] && (!fact || s.fact)
+            })
+        })
+    }
+
     /// Whether a clause of the store that is not dead subsumes `(body, head)`, whose
     /// signature is `sig`: a clause that does has its last head literal in `head`.
     fn subsumed_parts(&self, body: &[Lit], head: &[Lit], sig: u64) -> bool {
