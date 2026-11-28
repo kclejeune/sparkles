@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Conditional contradictions under a body literal (item 1525)
+
+A context's store of the disjunctive rules keeps each clause with an empty head and a
+nonempty body under one literal of its body. The search for a stored clause that
+subsumes a new one reads only the buckets of the new clause's body literals, so a new
+clause with an empty body reads none, and the answers are those of the scan of every such
+clause. In the ORE 2015 DL development runs that finished, the searches read 2.9 to 4.6 times
+fewer of these clauses, without a time difference that Boat could measure. Each context's store
+takes 32 bytes more. `SPARKLES_DL_ANCHOR_CONTRADICTIONS=0` restores the single list, and
+item 1565 follows the backward pass, which still reads every stored clause.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body
