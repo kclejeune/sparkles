@@ -132,6 +132,18 @@ separate slots so neither mode clobbers or mis-serves the other across classific
 incremental updates, kept reads and DL queries, while evicting the other slot if combined
 retained bytes exceed the one-gigabyte retention cap.
 
+Item 586 exposes ontology classification over MCP as `ontology_classify`. The tool accepts
+the ontology read selectors (`graph`, `imports`, `mode`), `assertions`, `elOnly`, `about`,
+`nodes`, `limit`, `offset`, `threads`, `partial`, `strict`, `expansion`, `projection` and
+`lang`, and returns the same structured JSON body as `POST /$/ontology/{ds}/classify` under
+the caller's graph visibility, memory budget, deadline, cancellation and result byte cap.
+When MCP updates are enabled, `ontology_classify` also accepts `target`, `message`,
+`dryRun`, `changes` and `ifHead` to preview or commit the inferred taxonomy to a named
+graph, enforces read-only server, `--allow-update`, dataset write and `Update` endpoint
+grants, and registers calls with a non-empty `target` as writes for MCP admission and OAuth
+scope checks. Without `--allow-update`, the tool schema omits the write arguments and marks
+the tool read-only.
+
 Item 867 enables at-least restrictions above one beside individuals in the Horn rules,
 using Kazakov's Lemma 2 unfolding into fresh, pairwise disjoint subclasses of the filler
 up to `MAX_AT_LEAST`. For Horn ontologies with individuals, nominals, at-most-one

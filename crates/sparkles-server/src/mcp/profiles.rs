@@ -40,6 +40,9 @@ pub const PROFILES: &[Profile] = &[
             "share_query",
             "explain_inference",
             "graphql_query",
+            "ontology_classify",
+            "ontology_dl_query",
+            "ontology_parse",
         ],
     },
     Profile {
@@ -84,6 +87,9 @@ pub const PROFILES: &[Profile] = &[
             "format",
             "lint",
             "ontology_axioms",
+            "ontology_classify",
+            "ontology_dl_query",
+            "ontology_parse",
             "entailment_diff",
             "review_claims",
             "resolve_identities",
@@ -183,6 +189,9 @@ mod tests {
             "lint",
             "graphql_query",
             "ontology_axioms",
+            "ontology_classify",
+            "ontology_dl_query",
+            "ontology_parse",
         ];
         let known = super::super::schemas::all_tools();
         for p in PROFILES {

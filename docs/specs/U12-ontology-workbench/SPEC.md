@@ -801,6 +801,15 @@ The instances need a classification with the assertions, which the dataset does 
 keep, so an instance query classifies the ontology again. Item 588 answers the named-class
 entity accessors from the kept classification, and instance answers wait for item 590.
 
+Item 661 adds DL queries and Manchester parsing to MCP and the CLI. Over MCP, read-only
+`ontology_dl_query` and `ontology_parse` evaluate class expressions (Manchester,
+functional-style or JSON) and parse Manchester text (`classExpression`, `dataRange`,
+`individual`, `literal` or `axiom`) against the caller's visible graphs under MCP memory,
+deadline, cancellation and result-byte bounds, returning `invalid-manchester` with UTF-16
+spans and ambiguous candidates on parse failure. In the CLI, `sparkles ontology dl-query`
+and `sparkles ontology parse` answer the same operations against a local database (`--loc`),
+an ontology file (`--file`) or a remote server (`--server` with `--dataset`).
+
 ### Thesaurus editor
 
 The SKOS and SKOS-XL thesaurus editor phase is built as the UI's **Thesaurus** page,

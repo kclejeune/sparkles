@@ -57,6 +57,9 @@ pub fn all_tools() -> Vec<&'static str> {
     }
     if cfg!(feature = "ontology") {
         v.push("ontology_axioms");
+        v.push("ontology_classify");
+        v.push("ontology_dl_query");
+        v.push("ontology_parse");
     }
     v.extend(super::evidence::NAMES);
     v.extend(super::catalog::READ);
@@ -181,13 +184,13 @@ pub(super) fn prefixes() -> Value {
 }
 
 #[cfg(feature = "ontology")]
-fn ontology_tool(cfg: &McpConfig) -> Option<ToolDef> {
-    Some(super::ontology::tool_def(cfg))
+fn ontology_tools(cfg: &McpConfig) -> Vec<ToolDef> {
+    super::ontology::tool_defs(cfg)
 }
 
 #[cfg(not(feature = "ontology"))]
-fn ontology_tool(_: &McpConfig) -> Option<ToolDef> {
-    None
+fn ontology_tools(_: &McpConfig) -> Vec<ToolDef> {
+    Vec::new()
 }
 
 pub fn tools(cfg: &McpConfig) -> Vec<ToolDef> {
@@ -960,7 +963,7 @@ pub fn tools(cfg: &McpConfig) -> Vec<ToolDef> {
     ]
     .into_iter()
     .chain(super::evidence::tool_defs(cfg))
-    .chain(ontology_tool(cfg))
+    .chain(ontology_tools(cfg))
     .chain(super::memory::assert_tool(cfg))
     .chain(super::memory::ingest_tools(cfg))
     .chain(super::branches::tool_defs(cfg))
