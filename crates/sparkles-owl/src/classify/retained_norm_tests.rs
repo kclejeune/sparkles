@@ -1287,6 +1287,11 @@ fn the_bound_of_a_wide_axiom_covers_its_normalization() {
                 "{wide}, full {full}: the bound {bound} covers the {} bytes allocated",
                 sample.peak
             );
+            assert!(
+                bound <= 4 * sample.peak,
+                "{wide}, full {full}: the bound {bound} stays near the {} bytes allocated",
+                sample.peak
+            );
         }
     }
     it.ranges.end();
@@ -1407,4 +1412,55 @@ fn a_taxonomy_retry_sheds_the_kept_state() {
         out.stats.memory,
         plain.stats.memory
     );
+}
+
+/// A wide edit under a cap of three times what its patch allocates still patches, so the
+/// admitted bounds stay near what the patch holds.
+#[test]
+fn a_wide_edit_under_a_cap_near_its_need_patches() {
+    const N: usize = 10_000;
+    let names: Vec<String> = (0..N).map(|i| format!(":W{i}")).collect();
+    let mut held = String::from(BASE);
+    for n in &names {
+        held.push_str(&format!("\nDeclaration(Class({n}))"));
+    }
+    for wide in ["EquivalentClasses", "DisjointClasses"] {
+        let run = |cap: Option<usize>| {
+            let (mut sat, warm) = kept(&held);
+            sat.distinct_axioms = true;
+            let edit = kinds(&format!("{wide}({})", names.join(" ")));
+            let added: Vec<&AxiomKind> = edit.iter().collect();
+            let mut now: Vec<&AxiomKind> = warm.iter().collect();
+            now.extend(added.iter().copied());
+            let r = sat.retained_norm.take().unwrap();
+            let pre = r.bytes() + sat.interner.bytes();
+            let limits = Limits {
+                max_memory: cap.map(|c| pre + c),
+                ..lim(1)
+            };
+            let budget = numeric::Budget::new(&limits, r.bytes(), None);
+            budget.baseline(sat.interner.bytes()).unwrap();
+            sat.interner.ranges.begin(budget.clone());
+            let (out, sample) = numeric::tests::measure(|| {
+                sat.patch_norm(
+                    r,
+                    &now,
+                    Changes {
+                        added: &added,
+                        removed: &[],
+                    },
+                    &limits,
+                )
+            });
+            sat.interner.ranges.end();
+            (out.map(|o| o.is_some()), sample.peak)
+        };
+        let (open, need) = run(None);
+        assert!(open.unwrap(), "{wide}: the edit patches");
+        let (capped, _) = run(Some(3 * need));
+        assert!(
+            matches!(capped, Ok(true)),
+            "{wide}: a cap of 3 x {need} bytes above the held state patches"
+        );
+    }
 }

@@ -232,8 +232,8 @@ than answering in part, and a run that answers in part or drops its tracked EL d
 keeps no state, since the next run starts again. Only kept runs keep the state, so every
 run that holds it has that fresh run to fall back to. A patched run also leaves out the
 scratch of a normalization of every axiom. On the `integer-decimal` precision fixture that
-scratch is most of the 4.59 MB peak of a run over every axiom, and a patched edit peaked at
-8,465 bytes with the pool granting what it reported, so a pool that refuses a fresh run can
+scratch is most of the 4.59 MB peak of a run over every axiom, and a patched edit of the
+first version of the patch peaked at 8,465 bytes with the pool granting what it reported, so a pool that refuses a fresh run can
 admit a patched edit.
 
 The patch admits the normalization of the edit, a bound of what it allocates and the

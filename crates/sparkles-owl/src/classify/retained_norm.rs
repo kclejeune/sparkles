@@ -259,12 +259,16 @@ impl Shape {
 }
 
 /// An upper bound of the bytes that the normalization of `k` allocates beside the
-/// interner, when it adds to `out`: the growth of the lists of `out`, each by at most one
-/// entry for each entry of a list of the axiom's class expressions and two more, and the
-/// vectors into which it collects the operands of each list, at the capacity that their
-/// growth reaches and with the buffer before it. The disjointness set of a
-/// `DisjointClasses` is one of those vectors, which moves into `out` as it is. An axiom
-/// of a kind that the patch does not take is bounded by the names it mentions. The walk
+/// interner, when it adds to `out`: the vectors into which it collects the operands of
+/// each list of the axiom's class expressions, at the capacity that their growth reaches
+/// and with the buffer before it, and the growth of the lists of `out` that the axiom's
+/// kind adds to. A class axiom of a kind that the patch takes adds to the inclusions at
+/// most one entry for each entry of its lists and two more, and at most one disjointness
+/// set and one declared class. The disjointness set of a `DisjointClasses` is one of the
+/// operand vectors, which moves into `out` as it is. An axiom of another kind may add that
+/// many entries to every list of `out`, counting the names it mentions as list entries.
+/// An axiom whose normalization fails, such as one nested past the depth limit, also
+/// interns its signature, which the bound leaves out with the interner's growth. The walk
 /// polls every [`POLL_STEP`] expressions and allocates nothing. The caller admits the
 /// bound before it normalizes `k` (roadmap item 1254).
 pub(super) fn normalize_bound(
@@ -274,25 +278,38 @@ pub(super) fn normalize_bound(
 ) -> Result<usize, Error> {
     use AxiomKind as K;
     let mut s = Shape::default();
-    match k {
-        K::Declaration(_) => {}
+    let class_kind = match k {
+        K::Declaration(_) => true,
         K::SubClassOf(a, b) => {
             s.ce(a, limits)?;
             s.ce(b, limits)?;
+            true
         }
         K::EquivalentClasses(cs) => {
             s.list(cs.len());
             for c in cs.iter() {
                 s.ce(c, limits)?;
             }
+            true
         }
-        K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
+        K::DisjointClasses(cs) => {
             s.list(cs.len());
             for c in cs.iter() {
                 s.ce(c, limits)?;
             }
+            true
         }
-        K::ObjectPropertyDomain(_, c) => s.ce(c, limits)?,
+        K::ObjectPropertyDomain(_, c) => {
+            s.ce(c, limits)?;
+            true
+        }
+        K::DisjointUnion(_, cs) => {
+            s.list(cs.len());
+            for c in cs.iter() {
+                s.ce(c, limits)?;
+            }
+            false
+        }
         _ => {
             let mut n = 0usize;
             crate::model::visit_axiom_entities(k, &mut |_| {
@@ -304,35 +321,52 @@ pub(super) fn normalize_bound(
             })?;
             s.list(n);
             s.list(n);
+            false
         }
-    }
+    };
     let add = s.entries.saturating_add(2);
-    let grow = |len: usize, cap: usize, size: usize| push_peak(len, cap, add, size);
-    let lists = [
-        grow(out.subs.len(), out.subs.capacity(), 8),
-        grow(out.disjoint.len(), out.disjoint.capacity(), 24),
-        grow(out.classes.len(), out.classes.capacity(), 4),
-        grow(out.role_subs.len(), out.role_subs.capacity(), 8),
-        grow(
-            out.chains.len(),
-            out.chains.capacity(),
-            std::mem::size_of::<(Vec<super::index::Role>, super::index::Role)>(),
-        ),
-        grow(out.reflexive.len(), out.reflexive.capacity(), 4),
-        grow(out.ranges.len(), out.ranges.capacity(), 8),
-        grow(out.data_ranges.len(), out.data_ranges.capacity(), 8),
-        grow(out.functional.len(), out.functional.capacity(), 4),
-        grow(out.dt_ranges.len(), out.dt_ranges.capacity(), 8),
-        grow(out.dt_disjoint.len(), out.dt_disjoint.capacity(), 8),
-        grow(out.keys.len(), out.keys.capacity(), 72),
-        grow(out.individuals.len(), out.individuals.capacity(), 4),
-    ];
-    // and the entry of an axiom used in part
-    Ok(lists
+    let subs = push_peak(out.subs.len(), out.subs.capacity(), add, 8);
+    let lists = if class_kind {
+        subs.saturating_add(push_peak(
+            out.disjoint.len(),
+            out.disjoint.capacity(),
+            1,
+            24,
+        ))
+        .saturating_add(push_peak(out.classes.len(), out.classes.capacity(), 1, 4))
+    } else {
+        let grow = |len: usize, cap: usize, size: usize| push_peak(len, cap, add, size);
+        [
+            subs,
+            grow(out.disjoint.len(), out.disjoint.capacity(), 24),
+            grow(out.classes.len(), out.classes.capacity(), 4),
+            grow(out.role_subs.len(), out.role_subs.capacity(), 8),
+            grow(
+                out.chains.len(),
+                out.chains.capacity(),
+                std::mem::size_of::<(Vec<super::index::Role>, super::index::Role)>(),
+            ),
+            grow(out.reflexive.len(), out.reflexive.capacity(), 4),
+            grow(out.ranges.len(), out.ranges.capacity(), 8),
+            grow(out.data_ranges.len(), out.data_ranges.capacity(), 8),
+            grow(out.functional.len(), out.functional.capacity(), 4),
+            grow(out.dt_ranges.len(), out.dt_ranges.capacity(), 8),
+            grow(out.dt_disjoint.len(), out.dt_disjoint.capacity(), 8),
+            grow(out.keys.len(), out.keys.capacity(), 72),
+            grow(out.individuals.len(), out.individuals.capacity(), 4),
+        ]
         .into_iter()
-        .fold(s.scratch, usize::saturating_add)
-        .saturating_add(256))
+        .fold(0, usize::saturating_add)
+    };
+    // and the first leaf of the map of axioms used in part, with room to spare
+    Ok(lists
+        .saturating_add(s.scratch)
+        .saturating_add(PARTIAL_ENTRY))
 }
+
+/// The bytes that recording one axiom used in part can allocate: a leaf of the map that
+/// holds them, which is about 280 bytes.
+const PARTIAL_ENTRY: usize = 512;
 
 /// The scratch of [`remove_last`] for `n` entries of type `T`: the table of wanted
 /// entries, which overlaps its last rehash, and the positions.
