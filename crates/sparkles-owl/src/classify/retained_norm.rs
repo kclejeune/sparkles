@@ -88,6 +88,53 @@ fn class_ids(k: &AxiomKind, it: &Interner, out: &mut Vec<u32>) -> Option<()> {
     Some(())
 }
 
+/// Removes from `v` the last occurrence of each entry of `gone`, counting repeats, in one
+/// pass from the end that keeps the order of the rest. `false` when `v` lacks one.
+fn remove_last<T: Eq + std::hash::Hash>(
+    v: &mut Vec<T>,
+    gone: &[T],
+    limits: &Limits,
+) -> Result<bool, Error> {
+    if gone.is_empty() {
+        return Ok(true);
+    }
+    let mut want: FxHashMap<&T, u32> = FxHashMap::default();
+    for g in gone {
+        *want.entry(g).or_insert(0) += 1;
+    }
+    let mut left = gone.len();
+    // positions to remove, found from the end and so in descending order
+    let mut at = Vec::with_capacity(gone.len());
+    for (i, e) in v.iter().enumerate().rev() {
+        if left == 0 {
+            break;
+        }
+        if i.is_multiple_of(POLL_STEP) {
+            poll(limits)?;
+        }
+        if let Some(c) = want.get_mut(e)
+            && *c > 0
+        {
+            *c -= 1;
+            left -= 1;
+            at.push(i);
+        }
+    }
+    if left > 0 {
+        return Ok(false);
+    }
+    let mut i = 0;
+    v.retain(|_| {
+        let keep = at.last() != Some(&i);
+        if !keep {
+            at.pop();
+        }
+        i += 1;
+        keep
+    });
+    Ok(true)
+}
+
 /// The capacity a hash table takes for `n` entries.
 fn table_slots(n: usize) -> usize {
     if n == 0 {
@@ -215,7 +262,9 @@ impl RetainedNorm {
     /// Takes the normalization `gone` of the removed axioms `removed` out of the
     /// state and adds the normalization `new` of the added axioms `added`. `false`
     /// when the state does not hold what the edit removes, or the interner lacks a
-    /// class of the edit, after which the state is dropped.
+    /// class of the edit, after which the state is dropped. The work is linear in the
+    /// edit, and in the kept disjointness sets and declared classes when the edit
+    /// removes some of them.
     pub fn apply(
         &mut self,
         gone: &Axioms,
@@ -223,7 +272,8 @@ impl RetainedNorm {
         new: &Axioms,
         added: &[&AxiomKind],
         it: &Interner,
-    ) -> bool {
+        limits: &Limits,
+    ) -> Result<bool, Error> {
         debug_assert!(class_only(gone) && class_only(new));
         for pair in &gone.subs {
             match self.subs.get_mut(pair) {
@@ -231,24 +281,13 @@ impl RetainedNorm {
                 Some(_) => {
                     self.subs.remove(pair);
                 }
-                None => return false,
+                None => return Ok(false),
             }
         }
-        for set in &gone.disjoint {
-            match self.disjoint.iter().rposition(|s| s == set) {
-                Some(at) => {
-                    self.disjoint.remove(at);
-                }
-                None => return false,
-            }
-        }
-        for e in &gone.classes {
-            match self.declared.iter().rposition(|d| d == e) {
-                Some(at) => {
-                    self.declared.remove(at);
-                }
-                None => return false,
-            }
+        if !remove_last(&mut self.disjoint, &gone.disjoint, limits)?
+            || !remove_last(&mut self.declared, &gone.classes, limits)?
+        {
+            return Ok(false);
         }
         let mut ids = Vec::new();
         for &k in removed {
@@ -256,12 +295,12 @@ impl RetainedNorm {
                 continue;
             }
             if class_ids(k, it, &mut ids).is_none() {
-                return false;
+                return Ok(false);
             }
             for &id in &ids {
                 match self.mentions.get_mut(id as usize) {
                     Some(c) if *c > 0 => *c -= 1,
-                    _ => return false,
+                    _ => return Ok(false),
                 }
             }
         }
@@ -275,7 +314,7 @@ impl RetainedNorm {
                 continue;
             }
             if class_ids(k, it, &mut ids).is_none() {
-                return false;
+                return Ok(false);
             }
             for &id in &ids {
                 let id = id as usize;
@@ -285,7 +324,7 @@ impl RetainedNorm {
                 self.mentions[id] += 1;
             }
         }
-        true
+        Ok(true)
     }
 
     /// An upper estimate of the bytes of the [`Axioms`] that

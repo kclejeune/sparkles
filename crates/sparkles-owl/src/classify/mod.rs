@@ -3506,6 +3506,17 @@ struct Delta<'a> {
     patch: bool,
 }
 
+/// The most axioms that an edit of a run over `axioms` axioms may add and remove for
+/// the kept OWL 2 EL run to normalize the edit alone (roadmap item 1254). The patch
+/// normalizes the edit on one thread, while a run that normalizes every axiom does it on
+/// the run's threads, so a larger edit normalizes every axiom.
+fn patch_bound(axioms: usize) -> usize {
+    (axioms / 8).max(PATCH_FLOOR)
+}
+
+/// The edits that [`patch_bound`] lets an ontology patch whatever its size.
+const PATCH_FLOOR: usize = 64;
+
 /// Whether a kept OWL 2 EL run may normalize an edit of `ax` alone and patch the
 /// normalized axioms of the last run (roadmap item 1254): a class axiom inside OWL 2
 /// EL, or a declaration, that changes no role, names no individual or key and no data
@@ -8239,7 +8250,14 @@ impl Saturation {
             || !new.chains.is_empty()
             || !retained_norm::class_only(&gone.ax)
             || !retained_norm::class_only(&new.ax)
-            || !r.apply(&gone.ax, c.removed, &new.ax, c.added, &self.interner)
+            || !r.apply(
+                &gone.ax,
+                c.removed,
+                &new.ax,
+                c.added,
+                &self.interner,
+                limits,
+            )?
         {
             return Ok(None);
         }
@@ -8504,6 +8522,7 @@ impl Saturation {
             && reduction.is_none()
             && !self.hide_internal
             && self.source_len.is_none()
+            && d.changes.added.len() + d.changes.removed.len() <= patch_bound(axioms.len())
             && d.changes
                 .added
                 .iter()
@@ -9016,9 +9035,11 @@ impl Saturation {
         if let Some((r, _)) = patched {
             self.retained_norm = Some(r);
         } else {
-            self.norm_retainable = delta
-                .is_some_and(|d| !d.changes.added.is_empty() || !d.changes.removed.is_empty())
-                && dt_free
+            // only a kept run keeps the state, since a kept run that the state's bytes
+            // push past its memory budget starts again as a fresh run, which keeps none
+            self.norm_retainable = delta.is_some_and(|d| {
+                d.patch && (!d.changes.added.is_empty() || !d.changes.removed.is_empty())
+            }) && dt_free
                 && partial.is_empty()
                 && candidates.is_empty()
                 && chain_ranges.is_empty()
@@ -9732,8 +9753,8 @@ impl Saturation {
         let premises_bytes = premises.as_ref().map_or(0, |p| p.bytes());
         let partial = limits.partial && with_taxonomy;
         // A kept EL run patches the normalized axioms of the last run with those of its
-        // edit, and a run with an edit that normalizes every axiom keeps them for the
-        // next one (roadmap item 1254).
+        // edit, and a kept EL run with an edit that normalizes every axiom keeps them for
+        // the next one (roadmap item 1254).
         let delta = changes.map(|c| Delta {
             changes: c,
             patch: kept.as_ref().is_some_and(|k| k.tier == KeptTier::El),

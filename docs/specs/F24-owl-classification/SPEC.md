@@ -207,9 +207,13 @@ saturation read the inclusions as sets, and the disjointness sets keep their ord
 kept contexts number them as before. Any other edit, a run with a datatype checker component,
 a reduction or a list shortened by interchangeable class assertions normalizes every axiom
 as before, as does a patch that finds the kept state without an axiom that the edit removes.
+An edit that adds and removes more than an eighth of the run's axioms, and more than 64,
+also normalizes every axiom, since the patch normalizes the edit on one thread while a run
+over every axiom uses the run's threads. The patch takes the removed disjointness sets and
+declared classes out of the kept lists in one pass over each list.
 
-A run with an edit that normalizes every axiom of a pure OWL 2 EL ontology keeps its
-normalized axioms at its end, after the tracked EL dependencies, when the memory budget and
+A kept EL run with an edit that normalizes every axiom of a pure OWL 2 EL ontology keeps
+its normalized axioms at its end, after the tracked EL dependencies, when the memory budget and
 the pool's grant cover the state and the scratch that builds it. The scratch is admitted
 before it is allocated, and a run that they do not cover keeps none and answers as before.
 The state counts in `Stats::memory` and in the floor of the next run's build. A patched
@@ -218,8 +222,15 @@ checks that the classes the counts name are exactly those its normalization met,
 none when they differ. It also keeps none over a list that holds an axiom twice, since an
 edit removes such an axiom once and the counts would hold it twice. A `Classifier` holds
 each axiom once and skips that check. A run without an edit keeps nothing, so a
-classification that is never edited holds no extra state and a repeated run without
-changes reports the same memory as a fresh one.
+classification that is never edited holds no extra state and reports the same memory as a
+fresh one. Once an edit has kept the state, later runs hold it beside the kept contexts. A
+kept run whose memory cap or pool grant covers the run without the state but not with it
+starts again as a fresh run, as a kept run does when its contexts do not fit, and answers
+as that fresh run does. Only kept runs keep the state, so every run that holds it has that
+fresh run to fall back to. A patched run also leaves out the scratch of a normalization of
+every axiom. On the `integer-decimal` precision fixture that scratch is most of the 4.59 MB
+peak of a run over every axiom, and a patched edit peaked at 8,465 bytes with the pool
+granting what it reported, so a pool that refuses a fresh run can admit a patched edit. Item 1365 sheds the state in that case instead.
 
 A structural oracle in the unit tests compares the patched state after every edit with a
 normalization of every held axiom over the same interner. The two give the same multisets of
@@ -228,9 +239,12 @@ individuals, and indexes whose tables agree and whose `Index::changed` reports n
 in either direction. The sequences cover additions, removals and returns, an inclusion that
 two axioms give, a class whose only axiom normalizes to nothing or to an inclusion in
 `owl:Thing`, disjointness and declaration edits, and a parallel normalization on two
-threads. Other tests check that edits the patch does not cover normalize every axiom, that a
-list with a repeated axiom keeps nothing, that a budget that refuses the state leaves the run
-as it was, and that `Stats::memory` counts the state. Two tests that calibrate memory caps
+threads, and class edits beside nominals, keys on object and data properties, equal and
+different individuals, and data assertions. Other tests check
+that edits the patch does not cover normalize every axiom, that an edit at the size bound
+patches and one axiom more does not, that a list with a repeated axiom keeps nothing, that a
+budget that refuses the state leaves the run as it was, that a cap at the peak of a run
+without the state gives the fresh run's answer, and that `Stats::memory` counts the state. Two tests that calibrate memory caps
 on the peaks of EL Phase 2 run with the state turned off, since its bytes raise the later
 stages' peaks.
 

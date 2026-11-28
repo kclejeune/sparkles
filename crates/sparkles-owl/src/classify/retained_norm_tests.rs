@@ -7,7 +7,7 @@ use super::*;
 
 fn kinds(body: &str) -> Vec<AxiomKind> {
     crate::ofn_read::parse(&format!(
-        "Prefix(:=<urn:norm:>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nPrefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)\nOntology(\n{body}\n)"
+        "Prefix(:=<urn:norm:>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nPrefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)\nPrefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)\nOntology(\n{body}\n)"
     ))
     .expect("test ontology")
     .axioms
@@ -456,4 +456,187 @@ fn kept_memory_counts_the_state() {
     sat.index = Some(ix);
     assert_eq!(with_state, without + held);
     assert!(out.stats.memory >= without + held);
+}
+
+/// A kept edit under a cap at the peak it reaches without the kept state, set as a
+/// memory budget and as a pool's grant, answers with the fresh taxonomy. The state counts
+/// as the kept contexts do, so the kept run passes the cap and starts again in full, as
+/// a kept run does when its contexts do not fit (roadmap item 1263), while the same edit
+/// without the state stays incremental under that cap.
+#[test]
+fn a_cap_at_the_peak_without_the_state_answers_as_a_fresh_run() {
+    fn refs(v: &[AxiomKind]) -> Vec<&AxiomKind> {
+        v.iter().collect()
+    }
+    let mut body = String::from(BASE);
+    for i in 0..300 {
+        body.push_str(&format!(
+            "\nSubClassOf(:K{i} :K{})\nSubClassOf(:K{i} ObjectSomeValuesFrom(:r :K{}))",
+            i / 2,
+            i / 3
+        ));
+    }
+    let base = kinds(&body);
+    let warm = kinds(&format!("{body}\nSubClassOf(:W :A)"));
+    let now = kinds(&format!("{body}\nSubClassOf(:W :A)\nSubClassOf(:V :K7)"));
+    // the kept state from a warm-up edit, then the edit under the limits
+    let run = |off: bool, limits: &Limits| {
+        retained_norm::OFF.with(|c| c.set(off));
+        let mut sat = Saturation::new();
+        sat.classify(&refs(&base), None, &lim(1)).unwrap();
+        let w = refs(&warm);
+        sat.classify(
+            &w,
+            Some(Changes {
+                added: &[w[w.len() - 1]],
+                removed: &[],
+            }),
+            &lim(1),
+        )
+        .unwrap();
+        let kept = sat.retained_norm.is_some();
+        let n = refs(&now);
+        let out = sat.classify(
+            &n,
+            Some(Changes {
+                added: &[n[n.len() - 1]],
+                removed: &[],
+            }),
+            limits,
+        );
+        retained_norm::OFF.with(|c| c.set(false));
+        (out, kept)
+    };
+    let (off, kept_off) = run(true, &lim(1));
+    let off = off.unwrap();
+    assert!(!kept_off && off.stats.incremental);
+    let (on, kept_on) = run(false, &lim(1));
+    let on = on.unwrap();
+    assert!(kept_on && on.stats.incremental);
+    assert!(on.stats.peak_memory > off.stats.peak_memory);
+    let fresh = Saturation::new()
+        .classify(&refs(&now), None, &lim(1))
+        .unwrap();
+    assert_eq!(on.taxonomy, fresh.taxonomy);
+    let cap = off.stats.peak_memory;
+    let capped = Limits {
+        max_memory: Some(cap),
+        ..lim(1)
+    };
+    let pooled = || {
+        let paid = std::sync::Arc::new(AtomicUsize::new(0));
+        Limits {
+            charge: Some(std::sync::Arc::new(move |n: usize| {
+                let was = paid.load(Ordering::SeqCst);
+                was + n <= cap && {
+                    paid.fetch_add(n, Ordering::SeqCst);
+                    true
+                }
+            })),
+            ..lim(1)
+        }
+    };
+    // without the state the edit fits the cap and stays incremental
+    let (out, _) = run(true, &capped);
+    assert!(out.unwrap().stats.incremental);
+    for (name, limits) in [("cap", capped.clone()), ("pool", pooled())] {
+        let (out, _) = run(false, &limits);
+        let out = out.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(out.taxonomy, fresh.taxonomy, "{name}");
+        assert_eq!(out.consistent, fresh.consistent, "{name}");
+        assert!(!out.stats.incremental, "{name}: the kept run starts again");
+    }
+}
+
+#[test]
+fn an_edit_at_the_bound_patches_and_a_larger_one_normalizes_every_axiom() {
+    let floor = patch_bound(0);
+    let lines = |p: &str, n: usize| -> Vec<String> {
+        (0..n).map(|i| format!("SubClassOf(:{p}{i} :A)")).collect()
+    };
+    let at: Vec<String> = lines("X", floor);
+    let over: Vec<String> = lines("Y", floor + 1);
+    let mut held = vec!["SubClassOf(:H :A)"];
+    let warm = with(&held);
+    held.extend(at.iter().map(String::as_str));
+    let at_bound = with(&held);
+    let mut held = vec!["SubClassOf(:H :A)"];
+    held.extend(over.iter().map(String::as_str));
+    let over_bound = with(&held);
+    // the first step keeps the state, the second adds `floor` axioms and the third
+    // removes them, and the last adds one axiom more than the bound
+    let steps = [warm.clone(), at_bound, warm, over_bound];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    assert_eq!(sequence(BASE, &steps, 1), 2);
+}
+
+#[test]
+fn a_bound_grows_with_the_ontology() {
+    assert_eq!(patch_bound(0), PATCH_FLOOR);
+    assert_eq!(patch_bound(8 * PATCH_FLOOR), PATCH_FLOOR);
+    assert_eq!(patch_bound(8 * PATCH_FLOOR + 8), PATCH_FLOOR + 1);
+}
+
+#[test]
+fn class_edits_patch_beside_nominals_keys_and_equal_individuals() {
+    let base = "SubClassOf(:A :B)\n\
+        ClassAssertion(:A :a)\n\
+        SubClassOf(:N ObjectOneOf(:a))\n\
+        SameIndividual(:a :b)\n\
+        HasKey(:A (:p) ())\n\
+        ObjectPropertyAssertion(:p :a :c)\n\
+        SubClassOf(:B ObjectSomeValuesFrom(:p ObjectOneOf(:c)))";
+    let add = |lines: &[&str]| -> String {
+        let mut s = base.to_string();
+        for l in lines {
+            s.push('\n');
+            s.push_str(l);
+        }
+        s
+    };
+    let steps = [
+        add(&["SubClassOf(:H :A)"]),
+        add(&["SubClassOf(:H :A)", "SubClassOf(:I :N)"]),
+        add(&["SubClassOf(:I :N)", "DisjointClasses(:H :N)"]),
+        add(&[
+            "SubClassOf(:I :N)",
+            "EquivalentClasses(:J ObjectSomeValuesFrom(:p :N))",
+        ]),
+        base.to_string(),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    assert_eq!(sequence(base, &steps, 1), steps.len() - 1);
+}
+
+#[test]
+fn class_edits_patch_beside_a_data_key_and_different_individuals() {
+    // with the values 1 and 1.0 the key makes :a and :b equal against
+    // `DifferentIndividuals`, and with 1 and 2 it does not
+    for second in ["\"1.0\"^^xsd:decimal", "\"2\"^^xsd:integer"] {
+        let base = format!(
+            "HasKey(:K () (:d))\n\
+             ClassAssertion(:K :a)\n\
+             ClassAssertion(:K :b)\n\
+             DataPropertyAssertion(:d :a \"1\"^^xsd:integer)\n\
+             DataPropertyAssertion(:d :b {second})\n\
+             DifferentIndividuals(:a :b)\n\
+             SubClassOf(:K :L)"
+        );
+        let add = |lines: &[&str]| -> String {
+            let mut s = base.clone();
+            for l in lines {
+                s.push('\n');
+                s.push_str(l);
+            }
+            s
+        };
+        let steps = [
+            add(&["SubClassOf(:H :K)"]),
+            add(&["SubClassOf(:H :K)", "SubClassOf(:L :M)"]),
+            add(&["SubClassOf(:L :M)", "DisjointClasses(:H :M)"]),
+            base.clone(),
+        ];
+        let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+        assert_eq!(sequence(&base, &steps, 1), steps.len() - 1, "{second}");
+    }
 }
