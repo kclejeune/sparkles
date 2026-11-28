@@ -5632,6 +5632,58 @@ fn excluded_copy_bytes_is_allocation_free_and_covers_anonymous_and_repeated_ast(
     );
 }
 
+#[test]
+fn the_data_key_plan_admits_literal_and_connector_storage() {
+    let value = "x".repeat(2048);
+    let a = format!(":a{}", "a".repeat(1024));
+    let b = format!(":b{}", "b".repeat(1024));
+    let ax = axioms(&format!(
+        r#"SubClassOf(:X ObjectUnionOf(:Y :Z))
+           HasKey(:K () (:d))
+           ClassAssertion(:K {a})
+           ClassAssertion(:K {b})
+           DataPropertyAssertion(:d {a} "{value}")
+           DataPropertyAssertion(:d {b} "{value}")"#
+    ));
+    let refs: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+    let mut admitted = 0usize;
+    let (plan, sample) = measure(|| {
+        dl_reduce::plan_budgeted_for_data(
+            &refs,
+            None,
+            None,
+            0,
+            &mut || Ok::<(), ()>(()),
+            &mut |n| {
+                admitted = admitted.max(n);
+                true
+            },
+            true,
+        )
+        .unwrap()
+    });
+    let dl_reduce::Plan::Ready(red) = plan else {
+        panic!("data key plan declined");
+    };
+    assert!(red.data && red.axioms.len() >= 3);
+    assert!(red.retained_bytes() >= sample.live, "{sample:?}");
+    assert!(admitted >= sample.peak, "{sample:?}");
+    let (declined, refused) = measure(|| {
+        dl_reduce::plan_budgeted_for_data(
+            &refs,
+            None,
+            None,
+            0,
+            &mut || Ok::<(), ()>(()),
+            &mut |n| n <= 4096,
+            true,
+        )
+        .unwrap()
+    });
+    assert!(matches!(declined, dl_reduce::Plan::Declined));
+    assert!(refused.peak <= 4096, "{refused:?}");
+}
+
 /// Sol P2 #1/#3 & P3 #4 (r2): Item 805 `dl_reduce::plan_budgeted` must pre-admit actual
 /// mapped-signature, key-expansion, and retarget payloads without uncharged scratch clones
 /// (keeping `Reduction` alive through live-bytes sampling), decline cleanly on post-merge

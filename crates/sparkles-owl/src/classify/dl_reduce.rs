@@ -33,6 +33,7 @@
 //! the run's report.
 
 use super::dl;
+use super::dtcheck::value::{self, DVal};
 use super::index::Gap;
 use super::{Error, Excluded, ScratchBudget};
 use crate::model::*;
@@ -45,6 +46,7 @@ use std::hash::{Hash, Hasher};
 pub const PREFIX: &str = "urn:sparkles:internal:";
 const U_IRI: &str = "urn:sparkles:internal:u";
 const HUB_IRI: &str = "urn:sparkles:internal:hub";
+const KEY_LINK_IRI: &str = "urn:sparkles:internal:data-key-link";
 
 /// The most axioms that the keys' reductions make, whatever the memory budget.
 const KEY_AXIOMS: usize = 1 << 17;
@@ -77,6 +79,8 @@ pub struct Reduction {
     /// the generated hub individual if this reduction introduced `owl:topObjectProperty`
     /// via `⊤ ⊑ ∃U.{hub}`, identifying the generated hub by provenance rather than prefix
     pub hub: Option<NamedIndividual>,
+    /// The rewrite needs the rooted datatype checker attempt.
+    pub data: bool,
     /// A restricted key's original index and the original axiom that bounds its subjects.
     key_bounds: BTreeMap<usize, usize>,
     /// accumulated heap bytes owned inside `self.axioms` elements (strings, `BTreeSet`s,
@@ -2238,7 +2242,7 @@ enum SigRef<'a> {
 }
 
 /// Whether the axioms hold something that keeps a rooted run of Tier D from them whatever
-/// the rewriting does, data, the bottom property or a name with
+/// the rewriting does, unsupported data, the bottom property or a name with
 /// the prefix of the made-up names, admitting each newly added canonical individual
 /// reference into `inds` against `budget` without cloning IRIs and with per-entity
 /// cooperative polling.
@@ -2246,12 +2250,10 @@ fn blocked<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     k: &'a AxiomKind,
     inds: &mut BTreeSet<&'a NamedIndividual>,
     canon: Option<&'a super::index::CanonMap>,
+    data: &mut Option<bool>,
     budget: &mut PlanBudget<'_, F>,
     poller: &mut Poller<'_, E, P>,
 ) -> Result<Blocked, E> {
-    if matches!(k, AxiomKind::HasKey(_, _, dps) if !dps.is_empty()) {
-        return Ok(Blocked::Ineligible);
-    }
     // Pass A: zero-allocation eligibility check + per-entity polling before admitting
     // any individual reference, so ineligible axioms always report `Ineligible`.
     #[cfg(test)]
@@ -2272,7 +2274,21 @@ fn blocked<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
             return Err(VisitStop::Ineligible);
         }
         match e {
-            EntityRef::DataProperty(_) | EntityRef::Datatype(_) => Err(VisitStop::Ineligible),
+            EntityRef::DataProperty(d)
+                if matches!(
+                    d.as_str(),
+                    vocab::OWL_TOP_DATA_PROPERTY | vocab::OWL_BOTTOM_DATA_PROPERTY
+                ) =>
+            {
+                Err(VisitStop::Ineligible)
+            }
+            EntityRef::DataProperty(_) | EntityRef::Datatype(_) => match data {
+                Some(used) => {
+                    *used = true;
+                    Ok(())
+                }
+                None => Err(VisitStop::Ineligible),
+            },
             EntityRef::ObjectProperty(p) if p.as_str() == vocab::OWL_BOTTOM_OBJECT_PROPERTY => {
                 Err(VisitStop::Ineligible)
             }
@@ -2473,15 +2489,451 @@ fn key_subjects<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     Ok(Some((sorted, bytes)))
 }
 
-fn key_axiom_count(subjects: usize, values: usize, roles: usize) -> Option<usize> {
+type KeyColumn<'a> = BTreeMap<DVal, KeyValue<'a>>;
+type KeyColumns<'a> = BTreeMap<&'a DataProperty, KeyColumn<'a>>;
+
+struct KeyValue<'a> {
+    literal: &'a Literal,
+    holders: BTreeSet<&'a NamedIndividual>,
+    /// Class restrictions and anonymous individuals can give the value to a name
+    /// without a told assertion over that name.
+    unrestricted: bool,
+}
+
+impl KeyValue<'_> {
+    fn matches(&self, a: &NamedIndividual, b: &NamedIndividual, all_pairs: bool) -> bool {
+        self.unrestricted
+            || if all_pairs {
+                self.holders.len() >= 2
+            } else {
+                self.holders.contains(a) && self.holders.contains(b)
+            }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeyPolarity {
+    positive: bool,
+    negative: bool,
+}
+
+impl KeyPolarity {
+    const POSITIVE: Self = Self {
+        positive: true,
+        negative: false,
+    };
+    const NEGATIVE: Self = Self {
+        positive: false,
+        negative: true,
+    };
+    const BOTH: Self = Self {
+        positive: true,
+        negative: true,
+    };
+
+    fn flip(self) -> Self {
+        Self {
+            positive: self.negative,
+            negative: self.positive,
+        }
+    }
+}
+
+fn insert_key_ref<'a, T: Ord, F: FnMut(usize) -> bool>(
+    set: &mut BTreeSet<&'a T>,
+    value: &'a T,
+    budget: &mut PlanBudget<'_, F>,
+) -> bool {
+    set.contains(value)
+        || (budget.try_add(
+            btree_set_bytes::<&T>(set.len() + 1).saturating_sub(btree_set_bytes::<&T>(set.len())),
+        ) && set.insert(value))
+}
+
+/// The finite alphabet of one key property. Restricting it and its subproperties
+/// to those values preserves positive existential and minimum restrictions, and
+/// can only weaken conditions on the left that test for general existentials.
+/// Deletion also preserves ranges, domains, functionality and negative assertions.
+fn key_column<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    property: &'a DataProperty,
+    axioms: &[&'a AxiomKind],
+    canon: Option<&'a super::index::CanonMap>,
+    work: &mut usize,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<Option<KeyColumn<'a>>, E> {
+    use AxiomKind as K;
+    use KeyPolarity as Pol;
+
+    let mut props = BTreeSet::new();
+    if !insert_key_ref(&mut props, property, budget) {
+        return Ok(None);
+    }
+    loop {
+        let old = props.len();
+        for &k in axioms {
+            poller.tick()?;
+            *work += 1;
+            if *work > KEY_AXIOMS {
+                return Ok(None);
+            }
+            match k {
+                K::SubDataPropertyOf(sub, sup) if props.contains(sup) => {
+                    if !insert_key_ref(&mut props, sub, budget) {
+                        return Ok(None);
+                    }
+                }
+                K::EquivalentDataProperties(ds) => {
+                    let mut reaches_key = false;
+                    for d in ds {
+                        poller.tick()?;
+                        if props.contains(d) {
+                            reaches_key = true;
+                            break;
+                        }
+                    }
+                    if reaches_key {
+                        for d in ds {
+                            poller.tick()?;
+                            if !insert_key_ref(&mut props, d, budget) {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if props.len() == old {
+            break;
+        }
+    }
+
+    let mut values = KeyColumn::new();
+    for &k in axioms {
+        poller.tick()?;
+        *work += 1;
+        if *work > KEY_AXIOMS {
+            return Ok(None);
+        }
+        let mut visit = |c, pol| key_ce_values(c, pol, &props, &mut values, budget, poller);
+        let fits = match k {
+            K::SubClassOf(a, b) => visit(a, Pol::NEGATIVE)? && visit(b, Pol::POSITIVE)?,
+            K::EquivalentClasses(cs) => {
+                let mut fits = true;
+                for c in cs {
+                    if !visit(c, Pol::BOTH)? {
+                        fits = false;
+                        break;
+                    }
+                }
+                fits
+            }
+            K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
+                let pol = if matches!(k, K::DisjointUnion(..)) {
+                    Pol::BOTH
+                } else {
+                    Pol::NEGATIVE
+                };
+                let mut fits = true;
+                for c in cs {
+                    if !visit(c, pol)? {
+                        fits = false;
+                        break;
+                    }
+                }
+                fits
+            }
+            K::ObjectPropertyDomain(_, c)
+            | K::ObjectPropertyRange(_, c)
+            | K::DataPropertyDomain(_, c)
+            | K::ClassAssertion(c, _) => visit(c, Pol::POSITIVE)?,
+            K::HasKey(c, _, _) => visit(c, Pol::NEGATIVE)?,
+            K::DataPropertyAssertion(d, a, v) if props.contains(d) => {
+                let holder = match a {
+                    Individual::Named(a) => Some(canon.and_then(|m| m.get(a)).unwrap_or(a)),
+                    Individual::Anonymous(_) => None,
+                };
+                add_key_value(&mut values, v, holder, budget)
+            }
+            _ => true,
+        };
+        if !fits {
+            return Ok(None);
+        }
+    }
+    let props_bytes = btree_set_bytes::<&DataProperty>(props.len());
+    drop(props);
+    budget.release(props_bytes);
+    Ok(Some(values))
+}
+
+fn add_key_value<'a, F: FnMut(usize) -> bool>(
+    values: &mut KeyColumn<'a>,
+    literal: &'a Literal,
+    holder: Option<&'a NamedIndividual>,
+    budget: &mut PlanBudget<'_, F>,
+) -> bool {
+    // Parsing a rational or time also holds intermediate integers and strings.
+    let Some(scratch) = lit_retained_bytes(literal)
+        .checked_mul(64)
+        .and_then(|n| n.checked_add(4096))
+    else {
+        return false;
+    };
+    if !budget.try_add(scratch) {
+        return false;
+    }
+    let Ok(value) = value::of_literal(literal) else {
+        return false;
+    };
+    if let Some(group) = values.get_mut(&value) {
+        drop(value);
+        budget.release(scratch);
+        if let Some(holder) = holder {
+            return insert_key_ref(&mut group.holders, holder, budget);
+        }
+        group.unrestricted = true;
+    } else {
+        let tree = btree_map_bytes::<DVal, KeyValue<'_>>(values.len() + 1)
+            .saturating_sub(btree_map_bytes::<DVal, KeyValue<'_>>(values.len()));
+        if !budget.try_add(tree) {
+            return false;
+        }
+        let mut group = KeyValue {
+            literal,
+            unrestricted: holder.is_none(),
+            holders: BTreeSet::new(),
+        };
+        if let Some(holder) = holder
+            && !insert_key_ref(&mut group.holders, holder, budget)
+        {
+            return false;
+        }
+        let kept = value.bytes().saturating_mul(2).min(scratch);
+        values.insert(value, group);
+        budget.release(scratch - kept);
+    }
+    true
+}
+
+fn key_ce_values<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    c: &'a ClassExpression,
+    pol: KeyPolarity,
+    props: &BTreeSet<&DataProperty>,
+    values: &mut KeyColumn<'a>,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<bool, E> {
+    use ClassExpression as C;
+
+    poller.tick()?;
+    let qualifier = match c {
+        C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+            for child in cs {
+                if !key_ce_values(child, pol, props, values, budget, poller)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        C::ObjectComplementOf(child) | C::ObjectMaxCardinality(_, _, Some(child)) => {
+            return key_ce_values(child, pol.flip(), props, values, budget, poller);
+        }
+        C::ObjectSomeValuesFrom(_, child)
+        | C::ObjectAllValuesFrom(_, child)
+        | C::ObjectMinCardinality(1.., _, Some(child)) => {
+            return key_ce_values(child, pol, props, values, budget, poller);
+        }
+        C::ObjectExactCardinality(_, _, Some(child)) => {
+            return key_ce_values(child, KeyPolarity::BOTH, props, values, budget, poller);
+        }
+        C::DataSomeValuesFrom(ds, r) | C::DataAllValuesFrom(ds, r) => {
+            let mut relevant = false;
+            for d in ds {
+                poller.tick()?;
+                if props.contains(d) {
+                    relevant = true;
+                    break;
+                }
+            }
+            if !relevant {
+                return Ok(true);
+            }
+            if ds.len() != 1 {
+                return Ok(false);
+            }
+            if matches!(c, C::DataAllValuesFrom(..)) {
+                return Ok(!pol.negative);
+            }
+            if !pol.positive {
+                return Ok(true);
+            }
+            Some(r)
+        }
+        C::DataMinCardinality(1.., d, r) if pol.positive && props.contains(d) => r.as_ref(),
+        C::DataMaxCardinality(_, d, _) | C::DataExactCardinality(0, d, _) if props.contains(d) => {
+            return Ok(!pol.negative);
+        }
+        C::DataExactCardinality(1.., d, _) if props.contains(d) => return Ok(false),
+        C::DataHasValue(d, v) if pol.positive && props.contains(d) => {
+            return Ok(add_key_value(values, v, None, budget));
+        }
+        _ => return Ok(true),
+    };
+    Ok(matches!(qualifier, Some(DataRange::OneOf(vs))
+        if vs.len() == 1 && add_key_value(values, vs.first().expect("singleton"), None, budget)))
+}
+
+struct KeyExpansion<'a, 'b> {
+    properties: &'a BTreeSet<DataProperty>,
+    columns: &'b KeyColumns<'a>,
+    /// The pairs for a told-only data key, or all pairs for a general reduction.
+    pairs: Option<BTreeSet<(usize, usize)>>,
+    data_rows: usize,
+}
+
+impl<'a, 'b> KeyExpansion<'a, 'b> {
+    fn plan<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+        properties: &'a BTreeSet<DataProperty>,
+        columns: &'b KeyColumns<'a>,
+        subjects: &[&NamedIndividual],
+        no_object_roles: bool,
+        cap: usize,
+        budget: &mut PlanBudget<'_, F>,
+        poller: &mut Poller<'_, E, P>,
+    ) -> Result<Option<Self>, E> {
+        let mut plan = Self {
+            properties,
+            columns,
+            pairs: None,
+            data_rows: 0,
+        };
+        if properties.is_empty() || subjects.len() < 2 {
+            return Ok(Some(plan));
+        }
+
+        let mut marks_per_pair = 0usize;
+        let mut told_only = no_object_roles && properties.len() == 1;
+        for d in properties {
+            poller.tick()?;
+            let mut count = 0usize;
+            for v in columns[d].values() {
+                poller.tick()?;
+                told_only &= !v.unrestricted;
+                if v.unrestricted || v.holders.len() >= 2 {
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                // This property can have no shared value on distinct elements.
+                plan.pairs = Some(BTreeSet::new());
+                return Ok(Some(plan));
+            }
+            let Some(total) = marks_per_pair.checked_add(count) else {
+                return Ok(None);
+            };
+            marks_per_pair = total;
+        }
+        if !told_only {
+            let Some(rows) = pair_count(subjects.len())
+                .and_then(|pairs| marks_per_pair.checked_add(1)?.checked_mul(pairs))
+                .filter(|rows| *rows <= cap)
+            else {
+                return Ok(None);
+            };
+            plan.data_rows = rows;
+            return Ok(Some(plan));
+        }
+
+        // A one-property data key can compare the original named holders. In
+        // the model restricted to told edges, an equal name inherits its told
+        // holder's membership in the key class. Mixed and multi-property keys
+        // need all pairs because different aliases can supply different columns.
+        let d = properties.first().expect("one property");
+        let mut pairs = BTreeSet::new();
+        let mut reads = 0usize;
+        for v in columns[d].values() {
+            poller.tick()?;
+            if v.holders.len() < 2 {
+                continue;
+            }
+            for &a in &v.holders {
+                poller.tick()?;
+                let Ok(i) = subjects.binary_search(&a) else {
+                    // A name outside a finite key bound can equal one inside it.
+                    // Use all bounded pairs when a told holder is outside the bound.
+                    let Some(rows) = pair_count(subjects.len())
+                        .and_then(|n| marks_per_pair.checked_add(1)?.checked_mul(n))
+                        .filter(|rows| *rows <= cap)
+                    else {
+                        return Ok(None);
+                    };
+                    budget.release(btree_set_bytes::<(usize, usize)>(pairs.len()));
+                    plan.data_rows = rows;
+                    return Ok(Some(plan));
+                };
+                for &b in v.holders.range::<NamedIndividual, _>((
+                    std::ops::Bound::Excluded(a),
+                    std::ops::Bound::Unbounded,
+                )) {
+                    poller.tick()?;
+                    reads += 1;
+                    if reads > KEY_AXIOMS {
+                        return Ok(None);
+                    }
+                    let Ok(j) = subjects.binary_search(&b) else {
+                        // The outer loop handles holders outside the bound.
+                        continue;
+                    };
+                    let mut rows = 1;
+                    if !pairs.contains(&(i, j)) {
+                        let n = pairs.len();
+                        if !budget.try_add(
+                            btree_set_bytes::<(usize, usize)>(n + 1)
+                                .saturating_sub(btree_set_bytes::<(usize, usize)>(n)),
+                        ) {
+                            return Ok(None);
+                        }
+                        pairs.insert((i, j));
+                        rows += 1;
+                    }
+                    let Some(total) = plan.data_rows.checked_add(rows).filter(|&x| x <= cap) else {
+                        return Ok(None);
+                    };
+                    plan.data_rows = total;
+                }
+            }
+        }
+        plan.pairs = Some(pairs);
+        Ok(Some(plan))
+    }
+}
+
+fn pair_count(n: usize) -> Option<usize> {
+    Some(n.checked_mul(n.saturating_sub(1))? / 2)
+}
+
+fn key_axiom_count(
+    subjects: usize,
+    values: usize,
+    roles: usize,
+    data: &KeyExpansion<'_, '_>,
+) -> Option<usize> {
     if subjects < 2 {
         return Some(0);
     }
-    let previous = subjects - 1;
-    let pairs = subjects.checked_mul(previous)? / 2;
+    let pairs = match &data.pairs {
+        Some(pairs) => pairs.len(),
+        None => pair_count(subjects)?,
+    };
+    if pairs == 0 {
+        return Some(0);
+    }
     roles
-        .checked_mul(previous)?
-        .checked_add(pairs.checked_mul(roles.checked_mul(values)?.checked_add(1)?)?)
+        .checked_mul(subjects - 1)?
+        .checked_add(pairs.checked_mul(roles.checked_mul(values)?.checked_add(1)?)?)?
+        .checked_add(data.data_rows)
 }
 
 /// The rewriting of the axioms for a rooted run, or `None` when no axiom needs it, when
@@ -2490,7 +2942,7 @@ fn key_axiom_count(subjects: usize, values: usize, roles: usize) -> Option<usize
 /// reductions pass the bound. `memory` is the run's memory budget. When `canon` is given,
 /// key subjects and object-key values range over the distinct canonical images of the
 /// original named signature.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn plan(
     axioms: &[&AxiomKind],
     memory: Option<usize>,
@@ -2513,6 +2965,7 @@ pub fn plan(
 /// memory pre-admission against `live_base` (including any live merge partition and
 /// canonical map) without allocating uncharged scratch signatures or intermediate
 /// rewritten buffers.
+#[cfg(test)]
 pub fn plan_budgeted<'a, E>(
     axioms: &[&'a AxiomKind],
     memory: Option<usize>,
@@ -2521,6 +2974,18 @@ pub fn plan_budgeted<'a, E>(
     poll: &mut impl FnMut() -> Result<(), E>,
     admit: &mut impl FnMut(usize) -> bool,
 ) -> Result<Plan, E> {
+    plan_budgeted_for_data(axioms, memory, canon, live_base, poll, admit, false)
+}
+
+pub fn plan_budgeted_for_data<'a, E>(
+    axioms: &[&'a AxiomKind],
+    memory: Option<usize>,
+    canon: Option<&'a super::index::CanonMap>,
+    live_base: usize,
+    poll: &mut impl FnMut() -> Result<(), E>,
+    admit: &mut impl FnMut(usize) -> bool,
+    allow_data: bool,
+) -> Result<Plan, E> {
     let mut poller = Poller { steps: 0, poll };
     // an inclusion in the top property alone needs no rewriting, since the run takes it
     // as an axiom that adds nothing (roadmap item 1282)
@@ -2528,8 +2993,8 @@ pub fn plan_budgeted<'a, E>(
     let mut has_keys = false;
     for &k in axioms {
         poller.tick()?;
-        has_keys |=
-            matches!(k, AxiomKind::HasKey(_, ops, dps) if !ops.is_empty() && dps.is_empty());
+        has_keys |= matches!(k, AxiomKind::HasKey(_, ops, ds)
+            if (!ops.is_empty() && ds.is_empty()) || (allow_data && !ds.is_empty()));
         if has_keys {
             needed = true;
             break;
@@ -2546,6 +3011,7 @@ pub fn plan_budgeted<'a, E>(
         held: 0,
         admit,
     };
+    let mut data = allow_data.then_some(false);
     let mut inds: BTreeSet<&'a NamedIndividual> = BTreeSet::new();
     let mut bounds = KeyBounds::new();
     for (i, &k) in axioms.iter().enumerate() {
@@ -2555,7 +3021,7 @@ pub fn plan_budgeted<'a, E>(
         if super::index::top_inclusion(k) {
             continue;
         }
-        match blocked(k, &mut inds, canon, &mut budget, &mut poller)? {
+        match blocked(k, &mut inds, canon, &mut data, &mut budget, &mut poller)? {
             Blocked::Ok => {}
             Blocked::Ineligible => return Ok(Plan::NotNeeded),
             Blocked::BudgetDeclined => return Ok(Plan::Declined),
@@ -2594,6 +3060,40 @@ pub fn plan_budgeted<'a, E>(
     if !has_disj {
         return Ok(Plan::NotNeeded);
     }
+    // Data on a rewrite is useful only when there are named subjects or values.
+    // A data-only unrooted run still uses its ordinary probe.
+    if data == Some(true) && inds.is_empty() {
+        return Ok(Plan::NotNeeded);
+    }
+    let columns_base = budget.held;
+    let mut columns = KeyColumns::new();
+    if data == Some(true) && has_keys {
+        let mut work = 0;
+        for &k in axioms {
+            poller.tick()?;
+            if let AxiomKind::HasKey(_, _, ds) = k {
+                for d in ds {
+                    poller.tick()?;
+                    if columns.contains_key(d) {
+                        continue;
+                    }
+                    let len = columns.len();
+                    let bytes = btree_map_bytes::<&DataProperty, KeyColumn<'_>>(len + 1)
+                        .saturating_sub(btree_map_bytes::<&DataProperty, KeyColumn<'_>>(len));
+                    if !budget.try_add(bytes) {
+                        return Ok(Plan::Declined);
+                    }
+                    let Some(col) =
+                        key_column(d, axioms, canon, &mut work, &mut budget, &mut poller)?
+                    else {
+                        return Ok(Plan::Declined);
+                    };
+                    columns.insert(d, col);
+                }
+            }
+        }
+    }
+    let columns_bytes = budget.held - columns_base;
     let inds_tree_bytes = btree_set_bytes::<&NamedIndividual>(inds.len());
     let Some(inds_vec_bytes) = inds
         .len()
@@ -2636,6 +3136,7 @@ pub fn plan_budgeted<'a, E>(
         origin: Vec::new(),
         replaced: vec![false; axioms.len()],
         hub: None,
+        data: data == Some(true),
         key_bounds: BTreeMap::new(),
         axiom_heap_bytes: 0,
     };
@@ -2645,8 +3146,8 @@ pub fn plan_budgeted<'a, E>(
     let mut total = 0usize;
     for (i, &k) in axioms.iter().enumerate() {
         poller.tick()?;
-        if let AxiomKind::HasKey(c, ops, _) = k
-            && !ops.is_empty()
+        if let AxiomKind::HasKey(c, ops, ds) = k
+            && (!ops.is_empty() || !ds.is_empty())
         {
             let mut subject_storage = Vec::new();
             let mut subject_bytes = 0;
@@ -2672,7 +3173,21 @@ pub fn plan_budgeted<'a, E>(
                     }
                 }
             }
-            let Some(count) = key_axiom_count(subjects.len(), n, ops.len()) else {
+            let pair_base = budget.held;
+            let Some(data_key) = KeyExpansion::plan(
+                ds,
+                &columns,
+                subjects,
+                ops.is_empty(),
+                limit,
+                &mut budget,
+                &mut poller,
+            )?
+            else {
+                return Ok(Plan::Declined);
+            };
+            let pairs_bytes = budget.held - pair_base;
+            let Some(count) = key_axiom_count(subjects.len(), n, ops.len(), &data_key) else {
                 return Ok(Plan::Declined);
             };
             let Some(next) = total.checked_add(count).filter(|&n| n <= limit) else {
@@ -2767,6 +3282,7 @@ pub fn plan_budgeted<'a, E>(
                 keys,
                 key_c,
                 ops,
+                &data_key,
                 &inds,
                 subjects,
                 i,
@@ -2774,6 +3290,8 @@ pub fn plan_budgeted<'a, E>(
                 &mut budget,
                 &mut poller,
             )?;
+            drop(data_key);
+            budget.release(pairs_bytes);
             drop(owned_name);
             budget.release(owned_name_len);
             drop(subject_storage);
@@ -2802,6 +3320,8 @@ pub fn plan_budgeted<'a, E>(
         out.replaced[i] = true;
         any_replaced = true;
     }
+    drop(columns);
+    budget.release(columns_bytes);
     drop(inds);
     budget.release(inds_vec_bytes);
     let bounds_bytes = btree_map_bytes::<(u64, usize), KeyBound<'_>>(bounds.len());
@@ -2922,6 +3442,7 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     k: usize,
     c: &ClassExpression,
     ops: &BTreeSet<ObjectPropertyExpression>,
+    data: &KeyExpansion<'_, '_>,
     inds: &[&NamedIndividual],
     subjects: &[&NamedIndividual],
     origin_i: usize,
@@ -2930,7 +3451,7 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     poller: &mut Poller<'_, E, P>,
 ) -> Result<bool, E> {
     use ClassExpression as C;
-    if subjects.len() < 2 {
+    if subjects.len() < 2 || data.pairs.as_ref().is_some_and(BTreeSet::is_empty) {
         return Ok(true);
     }
     let one = |i: &NamedIndividual| {
@@ -2981,90 +3502,170 @@ fn key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
             }
         }
     }
-    let body_node = btree_set_bytes::<ClassExpression>(2usize.saturating_add(ops.len()));
-    for (a, &ia) in subjects.iter().enumerate() {
+    let body_node = btree_set_bytes::<ClassExpression>(
+        2usize
+            .saturating_add(ops.len())
+            .saturating_add(data.properties.len()),
+    );
+    let mut selected = data.pairs.iter().flatten().copied();
+    let mut all = (0..subjects.len()).flat_map(|a| ((a + 1)..subjects.len()).map(move |b| (a, b)));
+    let pairs = std::iter::from_fn(|| {
+        if data.pairs.is_some() {
+            selected.next()
+        } else {
+            all.next()
+        }
+    });
+    let mut data_reads = 0usize;
+    for (a, b) in pairs {
+        let (ia, ib) = (subjects[a], subjects[b]);
         let ia_len = ia.as_str().len();
-        for (b, &ib) in subjects.iter().enumerate().skip(a + 1) {
-            let mut m_total_len = 0usize;
-            for (j, r) in ops.iter().enumerate() {
-                let r_len = ope_rewritten_bytes(r);
-                let vj_len = v_len(j, b);
-                let mj_len = m_len(j, a, b);
-                m_total_len = m_total_len.saturating_add(mj_len);
-                let tmp_len = mj_len.saturating_add(vj_len);
-                if !budget.try_add(tmp_len) {
+        let ib_len = ib.as_str().len();
+        let mut m_total_len = 0usize;
+        for (j, r) in ops.iter().enumerate() {
+            let r_len = ope_rewritten_bytes(r);
+            let vj_len = v_len(j, b);
+            let mj_len = m_len(j, a, b);
+            m_total_len = m_total_len.saturating_add(mj_len);
+            let tmp_len = mj_len.saturating_add(vj_len);
+            if !budget.try_add(tmp_len) {
+                return Ok(false);
+            }
+            // M_jab: a has a named r_j-value that b, a C, has too
+            let m = m_cls(j, a, b);
+            let vj = v(j, b);
+            for &ic in inds {
+                poller.tick()?;
+                let ax_heap = inter2_node
+                    .saturating_add(one_node)
+                    .saturating_add(ia_len)
+                    .saturating_add(r_len)
+                    .saturating_add(box_ce)
+                    .saturating_add(inter2_node)
+                    .saturating_add(one_node)
+                    .saturating_add(ic.as_str().len())
+                    .saturating_add(vj_len)
+                    .saturating_add(mj_len);
+                if !push_axiom_polled(out, budget, origin_i, ax_heap, 0, || {
+                    Ok(AxiomKind::SubClassOf(
+                        C::ObjectIntersectionOf(btree_set_2(
+                            one(ia),
+                            C::ObjectSomeValuesFrom(
+                                make_ope(r),
+                                Box::new(C::ObjectIntersectionOf(btree_set_2(
+                                    one(ic),
+                                    C::Class(vj.clone()),
+                                ))),
+                            ),
+                        )),
+                        C::Class(m.clone()),
+                    ))
+                })? {
                     return Ok(false);
                 }
-                // M_jab: a has a named r_j-value that b, a C, has too
-                let m = m_cls(j, a, b);
-                let vj = v(j, b);
-                for &ic in inds {
+            }
+            drop((m, vj));
+            budget.release(tmp_len);
+        }
+        if !data.properties.is_empty() {
+            poller.tick()?;
+            let link = || ObjectPropertyExpression::Property(ObjectProperty::new(KEY_LINK_IRI));
+            let link_heap = KEY_LINK_IRI
+                .len()
+                .saturating_add(ia_len)
+                .saturating_add(ib_len);
+            let named = |i| Individual::Named(super::index::exact_individual(i));
+            if !push_axiom_polled(out, budget, origin_i, link_heap, 0, || {
+                Ok(AxiomKind::ObjectPropertyAssertion(
+                    link(),
+                    named(ia),
+                    named(ib),
+                ))
+            })? {
+                return Ok(false);
+            }
+            let and3 = |a, b, c| {
+                let mut items = btree_set_2(a, b);
+                items.insert(c);
+                C::ObjectIntersectionOf(items)
+            };
+            let inter3 = btree_set_bytes::<ClassExpression>(3);
+            for (column, d) in data.properties.iter().enumerate() {
+                poller.tick()?;
+                let j = ops.len() + column;
+                let mark_len = m_len(j, a, b);
+                m_total_len = m_total_len.saturating_add(mark_len);
+                for value in data.columns[d].values() {
                     poller.tick()?;
-                    let ax_heap = inter2_node
-                        .saturating_add(one_node)
+                    data_reads += 1;
+                    if data_reads > KEY_AXIOMS {
+                        return Ok(false);
+                    }
+                    if !value.matches(ia, ib, data.pairs.is_none()) {
+                        continue;
+                    }
+                    let v = value.literal;
+                    let value_heap = d.as_str().len().saturating_add(lit_retained_bytes(v));
+                    let ax_heap = inter3
+                        .saturating_mul(2)
+                        .saturating_add(one_node.saturating_mul(2))
                         .saturating_add(ia_len)
-                        .saturating_add(r_len)
+                        .saturating_add(ib_len)
+                        .saturating_add(c_heap)
+                        .saturating_add(value_heap.saturating_mul(2))
                         .saturating_add(box_ce)
-                        .saturating_add(inter2_node)
-                        .saturating_add(one_node)
-                        .saturating_add(ic.as_str().len())
-                        .saturating_add(vj_len)
-                        .saturating_add(mj_len);
+                        .saturating_add(KEY_LINK_IRI.len())
+                        .saturating_add(mark_len);
                     if !push_axiom_polled(out, budget, origin_i, ax_heap, 0, || {
+                        let has_value = || C::DataHasValue(d.clone(), v.clone());
+                        let filler = and3(one(ib), c.clone(), has_value());
                         Ok(AxiomKind::SubClassOf(
-                            C::ObjectIntersectionOf(btree_set_2(
+                            and3(
                                 one(ia),
-                                C::ObjectSomeValuesFrom(
-                                    make_ope(r),
-                                    Box::new(C::ObjectIntersectionOf(btree_set_2(
-                                        one(ic),
-                                        C::Class(vj.clone()),
-                                    ))),
-                                ),
-                            )),
-                            C::Class(m.clone()),
+                                has_value(),
+                                C::ObjectSomeValuesFrom(link(), Box::new(filler)),
+                            ),
+                            C::Class(m_cls(j, a, b)),
                         ))
                     })? {
                         return Ok(false);
                     }
                 }
-                drop((m, vj));
-                budget.release(tmp_len);
             }
-            poller.tick()?;
-            let final_heap = body_node
-                .saturating_add(one_node)
-                .saturating_add(ia_len)
-                .saturating_add(c_heap)
-                .saturating_add(m_total_len)
-                .saturating_add(one_node)
-                .saturating_add(ib.as_str().len());
-            if !push_axiom_polled(out, budget, origin_i, final_heap, 0, || {
-                let mut body = BTreeSet::new();
-                body.insert(one(ia));
-                body.insert(c.clone());
+        }
+        poller.tick()?;
+        let final_heap = body_node
+            .saturating_add(one_node)
+            .saturating_add(ia_len)
+            .saturating_add(c_heap)
+            .saturating_add(m_total_len)
+            .saturating_add(one_node)
+            .saturating_add(ib.as_str().len());
+        if !push_axiom_polled(out, budget, origin_i, final_heap, 0, || {
+            let mut body = BTreeSet::new();
+            body.insert(one(ia));
+            body.insert(c.clone());
+            #[cfg(test)]
+            let mut probed = false;
+            for j in 0..ops.len().saturating_add(data.properties.len()) {
                 #[cfg(test)]
-                let mut probed = false;
-                for j in 0..ops.len() {
-                    #[cfg(test)]
-                    if j == 1 {
-                        super::admission_test::merge_phase_key_body();
-                        probed = true;
-                    }
-                    poller.tick()?;
-                    body.insert(C::Class(m_cls(j, a, b)));
+                if j == 1 {
+                    super::admission_test::merge_phase_key_body();
+                    probed = true;
                 }
-                #[cfg(test)]
-                if probed {
-                    super::admission_test::merge_phase_key_body_done();
-                }
-                Ok(AxiomKind::SubClassOf(
-                    C::ObjectIntersectionOf(body),
-                    one(ib),
-                ))
-            })? {
-                return Ok(false);
+                poller.tick()?;
+                body.insert(C::Class(m_cls(j, a, b)));
             }
+            #[cfg(test)]
+            if probed {
+                super::admission_test::merge_phase_key_body_done();
+            }
+            Ok(AxiomKind::SubClassOf(
+                C::ObjectIntersectionOf(body),
+                one(ib),
+            ))
+        })? {
+            return Ok(false);
         }
     }
     Ok(true)
