@@ -1282,6 +1282,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/git-sync/{ds}/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get git sync configuration
+         * @description Needs `admin` on the dataset. Returns the dataset's versioned `git-sync.json` configuration (`formatVersion: 1`) with secret references only.
+         */
+        get: operations["getGitSyncConfig"];
+        /**
+         * Set git sync configuration
+         * @description Needs `admin` on the dataset. Validates and atomically persists `git-sync.json` (`formatVersion: 1`, refusing unknown versions and inline secrets) and registers the `git-import` durable job definition on the dataset.
+         */
+        put: operations["putGitSyncConfig"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/git-sync/{ds}/remotes/{remote}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enqueue a git ref import
+         * @description Needs `write` on the dataset through the update endpoint. Enqueues a durable `git-import` job to import the configured git ref onto `git/<remote>/<ref>` and apply the remote's F09 merge policy without blocking the HTTP request.
+         */
+        post: operations["triggerGitSync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/git-sync/{ds}/webhook/{remote}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inbound git sync webhook
+         * @description Authenticated by constant-time HMAC-SHA256 (`X-Hub-Signature-256` for GitHub or Standard Webhooks `webhook-id`, `webhook-timestamp`, and `webhook-signature`). Validates the ref against the remote's allowlist, deduplicates deliveries by durable job idempotency key, and enqueues an asynchronous `git-import` durable job.
+         */
+        post: operations["gitSyncWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/graph/{ds}/facets": {
         parameters: {
             query?: never;
@@ -15783,6 +15847,8 @@ export interface components {
         reference: string;
         /** @description The asserted hierarchy traversal. */
         relation: "parents" | "children" | "ancestors" | "descendants";
+        /** @description The configured git sync remote name. */
+        remote: string;
         /** @description The backup repository. */
         repo: string;
         /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
@@ -18945,6 +19011,168 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getGitSyncConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The git sync configuration. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putGitSyncConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description The git sync configuration. */
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description The saved git sync configuration. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    triggerGitSync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The configured git sync remote name. */
+                remote: components["parameters"]["remote"];
+            };
+            cookie?: never;
+        };
+        /** @description Optional ref, merge policy, and idempotency key. */
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description An existing run for a replayed idempotency key. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description The durable job receipt. */
+            202: {
+                headers: {
+                    /** @description The durable job run route. */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    gitSyncWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The configured git sync remote name. */
+                remote: components["parameters"]["remote"];
+            };
+            cookie?: never;
+        };
+        /** @description The GitHub or Standard Webhooks push payload. */
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Ping, ignored event/ref, or replayed delivery. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description The durable job receipt. */
+            202: {
+                headers: {
+                    /** @description The durable job run route. */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };

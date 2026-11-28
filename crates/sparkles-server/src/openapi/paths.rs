@@ -4630,6 +4630,43 @@ fn assist(p: &mut Paths) {
         .errors(&[400, 404, 503]),
     );
     p.add(
+        op(GET, "/$/git-sync/{ds}/config", "getGitSyncConfig", "Datasets", "Get git sync configuration")
+            .doc("Needs `admin` on the dataset. Returns the dataset's versioned `git-sync.json` configuration (`formatVersion: 1`) with secret references only.")
+            .see("git-sync")
+            .json_inline("200", "The git sync configuration.", json!({ "type": "object" }))
+            .errors(&[403, 404, 503]),
+    );
+    p.add(
+        op(PUT, "/$/git-sync/{ds}/config", "putGitSyncConfig", "Datasets", "Set git sync configuration")
+            .doc("Needs `admin` on the dataset. Validates and atomically persists `git-sync.json` (`formatVersion: 1`, refusing unknown versions and inline secrets) and registers the `git-import` durable job definition on the dataset.")
+            .see("git-sync")
+            .body(true, "The git sync configuration.", json!({ "application/json": { "schema": { "type": "object" } } }))
+            .json_inline("200", "The saved git sync configuration.", json!({ "type": "object" }))
+            .errors(&[400, 403, 404, 409, 413, 503]),
+    );
+    p.add(
+        op(POST, "/$/git-sync/{ds}/remotes/{remote}/sync", "triggerGitSync", "Datasets", "Enqueue a git ref import")
+            .doc("Needs `write` on the dataset through the update endpoint. Enqueues a durable `git-import` job to import the configured git ref onto `git/<remote>/<ref>` and apply the remote's F09 merge policy without blocking the HTTP request.")
+            .see("git-sync")
+            .body(false, "Optional ref, merge policy, and idempotency key.", json!({ "application/json": { "schema": { "type": "object" } } }))
+            .resp_h("202", "The durable job receipt.", Some(json!({ "application/json": { "schema": { "type": "object" } } })), json!({
+                "Location": { "description": "The durable job run route.", "schema": s() },
+            }))
+            .json_inline("200", "An existing run for a replayed idempotency key.", json!({ "type": "object" }))
+            .errors(&[400, 403, 404, 409, 429, 503]),
+    );
+    p.add(
+        op(POST, "/$/git-sync/{ds}/webhook/{remote}", "gitSyncWebhook", "Datasets", "Inbound git sync webhook")
+            .doc("Authenticated by constant-time HMAC-SHA256 (`X-Hub-Signature-256` for GitHub or Standard Webhooks `webhook-id`, `webhook-timestamp`, and `webhook-signature`). Validates the ref against the remote's allowlist, deduplicates deliveries by durable job idempotency key, and enqueues an asynchronous `git-import` durable job.")
+            .see("git-sync")
+            .body(true, "The GitHub or Standard Webhooks push payload.", json!({ "application/json": { "schema": { "type": "object" } } }))
+            .resp_h("202", "The durable job receipt.", Some(json!({ "application/json": { "schema": { "type": "object" } } })), json!({
+                "Location": { "description": "The durable job run route.", "schema": s() },
+            }))
+            .json_inline("200", "Ping, ignored event/ref, or replayed delivery.", json!({ "type": "object" }))
+            .errors(&[400, 401, 403, 404, 413, 429, 503]),
+    );
+    p.add(
         op(GET, "/$/jobs/{ds}/settings", "getJobsSettings", "Datasets", "Get the jobs settings")
             .doc("Needs `admin` on the dataset. Answers the disabled defaults before the first configuration.")
             .see("durable-jobs")

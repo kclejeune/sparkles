@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Git ref import and inbound webhooks (F25 Phase 3, item 460)
+
+Sparkles now imports canonical Git trees from a Git ref onto hierarchical
+`git/<remote>/<ref>` tracking branches as net-change commits via `Dataset::import_git_ref`
+and `sparkles git import`, without modifying the Git working tree or index. Imports
+preserve cross-graph blank-node isomorphism, refuse unknown manifest format versions and
+non-regular Git tree entries, and apply configurable F09 `none`, `fast-forward`, or
+three-way `merge` policies onto a target branch. On the server, `/$/git-sync/{ds}/config`
+stores a versioned `git-sync.json` (`formatVersion: 1`) using secret references, and
+`/$/git-sync/{ds}/webhook/{remote}` and `/$/git-sync/{ds}/remotes/{remote}/sync`
+authenticate GitHub and Standard Webhooks deliveries with constant-time HMAC-SHA256
+verification, deduplicate replays through durable job idempotency keys, and execute
+imports asynchronously through the `git-import` durable job kind.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body

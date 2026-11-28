@@ -140,6 +140,10 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/jobs/{ds}/{id}/fail", &["POST"]),
     ("/$/jobs/{ds}/{id}/cancel", &["POST"]),
     ("/$/jobs/{ds}/{id}/retry", &["POST"]),
+    // git ref sync and inbound webhooks (F25 Phase 3)
+    ("/$/git-sync/{ds}/config", &["GET", "PUT"]),
+    ("/$/git-sync/{ds}/remotes/{remote}/sync", &["POST"]),
+    ("/$/git-sync/{ds}/webhook/{remote}", &["POST"]),
     ("/$/queries/{ds}", &["GET"]),
     // suggested examples (C18 §4.6): readers suggest, admins list and remove
     ("/$/queries/{ds}/suggestions", &["GET", "POST", "DELETE"]),
@@ -428,6 +432,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/$/mcp" => {
             Public
         }
+        // inbound git sync webhooks authenticate via HMAC-SHA256 signature headers
+        "/$/git-sync/{ds}/webhook/{remote}" => Public,
         "/$/auth/config"
         | "/$/auth/login"
         | "/$/auth/oidc/login"
@@ -702,6 +708,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/geo/{ds}/rebuild"
         // the definitions name the graphs workers publish into
         | "/$/jobs/{ds}/settings"
+        | "/$/git-sync/{ds}/config"
         // resuming restored work decides which uncertain effects may happen again
         | "/$/jobs/{ds}/recover"
         | "/$/jobs/{ds}/deliveries"
@@ -776,7 +783,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/jobs/{ds}/{id}/publish"
         | "/$/jobs/{ds}/{id}/fail"
         | "/$/jobs/{ds}/{id}/cancel"
-        | "/$/jobs/{ds}/{id}/retry" => Dataset(Write),
+        | "/$/jobs/{ds}/{id}/retry"
+        | "/$/git-sync/{ds}/remotes/{remote}/sync" => Dataset(Write),
         "/{ds}/sources" if get => Dataset(Read),
         "/{ds}/sources" => Dataset(Write),
         // a method that is refused anyway needs only read, so a reader learns the 405
@@ -869,7 +877,8 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/$/jobs/{ds}/{id}/publish"
         | "/$/jobs/{ds}/{id}/fail"
         | "/$/jobs/{ds}/{id}/cancel"
-        | "/$/jobs/{ds}/{id}/retry" => Endpoint::Update,
+        | "/$/jobs/{ds}/{id}/retry"
+        | "/$/git-sync/{ds}/remotes/{remote}/sync" => Endpoint::Update,
         "/{ds}/get" => Endpoint::GspR,
         "/{ds}/data" | "/{ds}/{*graph}" if get => Endpoint::GspR,
         "/{ds}/data" | "/{ds}/{*graph}" => Endpoint::GspRw,

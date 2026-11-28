@@ -12,12 +12,17 @@
 //! mapping.
 
 pub mod export;
+pub mod import;
 pub mod profile;
 
 pub use export::{
     CommitMapping, CommitMappingEntry, DEFAULT_MAX_MAPPING_BYTES, GitExportMode, GitExportOptions,
     GitExportReport, MAPPING_FORMAT_VERSION, MAPPING_PROFILE_NAME, default_mapping_path,
     export_branch_to_git,
+};
+pub use import::{
+    GitImportMergeSummary, GitImportOptions, GitImportReport, GitMergePolicy, import_git_ref,
+    tracking_branch_name, validate_git_ref,
 };
 pub use profile::{
     CANONICALIZATION_ALGORITHM, CanonicalGraphEntry, CanonicalGraphKind, CanonicalManifest,
@@ -65,6 +70,12 @@ pub enum GitError {
     },
     /// A commit's historical state could not be reconstructed for per-commit export.
     HistoryUnavailable(String),
+    /// Invalid remote, ref, or merge policy configuration for git import/sync.
+    InvalidConfig(String),
+    /// A fast-forward-only merge was refused because the target branch diverged.
+    NotFastForward(String),
+    /// An F09 merge stopped with unresolved conflicts.
+    MergeConflict(Box<crate::branch::ConflictReport>),
     /// An error from the underlying Sparkles store or dataset.
     Store(Error),
     /// A filesystem I/O error.
@@ -86,6 +97,9 @@ impl GitError {
             GitError::Format(_) => "format-error",
             GitError::GitCommand { .. } => "git-command-failed",
             GitError::HistoryUnavailable(_) => "history-unavailable",
+            GitError::InvalidConfig(_) => "invalid-config",
+            GitError::NotFastForward(_) => "not-fast-forward",
+            GitError::MergeConflict(_) => "merge-conflict",
             GitError::Store(_) => "store",
             GitError::Io { .. } => "io",
         }
@@ -135,6 +149,13 @@ impl fmt::Display for GitError {
                 }
             }
             GitError::HistoryUnavailable(msg) => write!(f, "commit history unavailable: {msg}"),
+            GitError::InvalidConfig(msg) => write!(f, "invalid git sync configuration: {msg}"),
+            GitError::NotFastForward(msg) => write!(f, "merge is not a fast-forward: {msg}"),
+            GitError::MergeConflict(report) => write!(
+                f,
+                "merge conflict ({} conflict(s) in scope {:?}): {}",
+                report.conflicts, report.scope, report.error
+            ),
             GitError::Store(e) => write!(f, "{e}"),
             GitError::Io {
                 path: Some(p),
@@ -215,5 +236,15 @@ impl Dataset {
         options: &GitExportOptions,
     ) -> crate::Result<GitExportReport> {
         export_branch_to_git(self, repo_dir.as_ref(), options).map_err(Error::from)
+    }
+
+    /// Import a Git ref from `repo_dir` onto `git/<remote>/<ref>` as a net-change commit,
+    /// optionally merging it into a target Sparkles branch via F09.
+    pub fn import_git_ref(
+        &self,
+        repo_dir: impl AsRef<Path>,
+        options: &GitImportOptions,
+    ) -> crate::Result<GitImportReport> {
+        import_git_ref(self, repo_dir.as_ref(), options).map_err(Error::from)
     }
 }

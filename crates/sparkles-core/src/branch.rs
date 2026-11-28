@@ -45,9 +45,36 @@ pub fn bnode_ordinal(payload: u64) -> u64 {
     payload >> BNODE_COUNTER_BITS
 }
 
-/// Whether `name` is a valid branch name: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, with at
-/// least one letter, and not `head`.
+/// Maximum byte length of a hierarchical `git/<remote>/<ref>` tracking branch name.
+pub const MAX_GIT_TRACKING_BRANCH_BYTES: usize = 128;
+
+/// Whether `name` is a valid branch name:
+/// - a single segment matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, with at least one letter
+///   and not `head`, or
+/// - a hierarchical git-tracking branch `git/<remote>/<ref>` (with one or more `/`-separated
+///   ref segments) up to [`MAX_GIT_TRACKING_BRANCH_BYTES`] bytes where every segment after
+///   `git` matches `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
 pub fn valid_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("git/") {
+        if name.len() > MAX_GIT_TRACKING_BRANCH_BYTES || rest.is_empty() {
+            return false;
+        }
+        let mut parts = rest.split('/');
+        let Some(remote) = parts.next() else {
+            return false;
+        };
+        if !crate::history::valid_name(remote) {
+            return false;
+        }
+        let mut ref_segments = 0usize;
+        for seg in parts {
+            if !crate::history::valid_name(seg) {
+                return false;
+            }
+            ref_segments += 1;
+        }
+        return ref_segments >= 1;
+    }
     crate::history::valid_name(name)
         && name.bytes().any(|b| b.is_ascii_alphabetic())
         && name != "head"
@@ -516,7 +543,7 @@ pub(crate) fn check_name(name: &str) -> Result<()> {
     }
     if !valid_name(name) {
         return Err(invalid_branch(format!(
-            "invalid branch name {name:?}: letters, digits, '.', '_' and '-', 1 to 64, starting with a letter or digit, with at least one letter, and not 'head'"
+            "invalid branch name {name:?}: letters, digits, '.', '_' and '-', 1 to 64, starting with a letter or digit, with at least one letter, and not 'head' (or a git/<remote>/<ref> tracking branch up to {MAX_GIT_TRACKING_BRANCH_BYTES} bytes)"
         )));
     }
     Ok(())

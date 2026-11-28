@@ -47,8 +47,9 @@ pub use outbox::{
 };
 pub use schedule::{Overlap, RecurringDefinition, RecurringJob, Schedule};
 pub use sparkles_core::jobs::{
-    DELIVERY_PROFILE, Definition, Destination, KIND_QUADS, MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE,
-    PROFILE, READER, Settings, canonical_json, operation_id,
+    DELIVERY_PROFILE, Definition, Destination, KIND_GIT_IMPORT, KIND_QUADS,
+    MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE, PROFILE, READER, Settings, canonical_json, operation_id,
+    valid_name,
 };
 
 use crate::managed::{ManagedError, ManagedErrorKind, OwnerEntry, OwnerKind};

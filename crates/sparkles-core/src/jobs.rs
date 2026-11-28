@@ -123,8 +123,12 @@ pub const MAX_INPUTS: usize = 4096;
 /// external collector.
 pub const KIND_QUADS: &str = "quads";
 
+/// The registered kind for asynchronous Git ref imports onto `git/<remote>/<ref>` tracking
+/// branches with optional F09 merges (spec F25 Phase 3).
+pub const KIND_GIT_IMPORT: &str = "git-import";
+
 /// The kinds this build registers, with the versions it accepts.
-pub const KINDS: &[(&str, &[u32])] = &[(KIND_QUADS, &[1])];
+pub const KINDS: &[(&str, &[u32])] = &[(KIND_QUADS, &[1]), (KIND_GIT_IMPORT, &[1])];
 
 /// Whether this build runs `kind` at `version`.
 pub fn supports_kind(kind: &str, version: u32) -> bool {
@@ -281,6 +285,25 @@ impl Definition {
             version: 1,
             enabled: true,
             graphs,
+            workers: Vec::new(),
+            submitters: Vec::new(),
+            attempts: default_attempts(),
+            retry_horizon_ms: default_retry_horizon_ms(),
+            lease_ms: default_lease_ms(),
+            max_lease_extension_ms: default_max_lease_extension_ms(),
+            max_input_bytes: default_max_input_bytes(),
+            max_output_quads: default_max_output_quads(),
+            concurrency: 1,
+        }
+    }
+
+    /// A definition of the `git-import` kind for asynchronous Git ref imports (F25 Phase 3).
+    pub fn git_import() -> Definition {
+        Definition {
+            kind: KIND_GIT_IMPORT.into(),
+            version: 1,
+            enabled: true,
+            graphs: Vec::new(),
             workers: Vec::new(),
             submitters: Vec::new(),
             attempts: default_attempts(),

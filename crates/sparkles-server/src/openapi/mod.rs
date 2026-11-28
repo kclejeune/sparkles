@@ -562,6 +562,10 @@ fn parameters() -> Map<String, J> {
     relation["schema"]["enum"] = json!(["parents", "children", "ancestors", "descendants"]);
     put("relation", relation);
     put("repo", path("repo", "The backup repository."));
+    put(
+        "remote",
+        path("remote", "The configured git sync remote name."),
+    );
     put("backup", path("backup", "The backup's id."));
     put("policy", path("policy", "The backup policy."));
     put(

@@ -16022,3 +16022,19 @@ write over such a file.
 Feedback also counts in the routing counters, so `GET /$/models/usage` shows how often
 each pair's answers were kept. It works for the recent asks of the process when history
 is off.
+
+## Git sync
+
+A dataset can import a canonical Git tree onto a `git/<remote>/<ref>` tracking branch as
+a net-change commit and merge it into a target branch with F09 fast-forward or three-way
+merge policies. Configuration is stored per persistent dataset in `git-sync.json`
+(`formatVersion: 1`), and unknown format versions are refused. Webhook signing credentials
+use secret references (`{"secret": "NAME"}`) rather than inline values, and asynchronous
+imports run through the dataset's durable job ledger under the `git-import` job kind.
+
+| Method and path | Needs | Effect |
+|---|---|---|
+| `GET /$/git-sync/{ds}/config` | `admin` | Returns the dataset's versioned `git-sync.json` configuration (`formatVersion: 1`) with secret references only. |
+| `PUT /$/git-sync/{ds}/config` | `admin` | Validates and atomically persists `git-sync.json` (`formatVersion: 1`), refusing unknown versions and inline secrets, and registers the `git-import` durable job definition on the dataset. |
+| `POST /$/git-sync/{ds}/remotes/{remote}/sync` | `write` | Enqueues a durable `git-import` job for the remote without blocking the HTTP request. Answers `202` with `Location: /$/jobs/{ds}/{run}`, or `200` with `replayed: true` for a repeated `idempotencyKey`. |
+| `POST /$/git-sync/{ds}/webhook/{remote}` | HMAC signature | Authenticates an inbound GitHub (`X-Hub-Signature-256`) or Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`) delivery in constant time, enforces body size and timestamp replay bounds, deduplicates deliveries by durable job idempotency key, and enqueues an asynchronous `git-import` job. |
