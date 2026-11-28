@@ -2677,10 +2677,10 @@ fn for_each_partner_rl(
 
 /// The successor terms with a role below `t`, each with its premises: the unit existential
 /// restrictions, and the stored clauses whose maximal literal is a role below t.
-fn partners_rf(ix: &Index, st: &State, t: Role) -> Vec<(Ex, Vec<Side>)> {
+fn partners_rf(ix: &Index, st: &State, t: Role, allow_uncarried: bool) -> Vec<(Ex, Vec<Side>)> {
     let dx = dix(ix);
     let mut out: Vec<(Ex, Vec<Side>)> = Vec::new();
-    if t < dx.base && !dx.reaches(t) && !dx.counting || !dx.carries(t) {
+    if !allow_uncarried && (t < dx.base && !dx.reaches(t) && !dx.counting || !dx.carries(t)) {
         return out;
     }
     let mut units: Vec<Ex> = Vec::new();
@@ -5667,12 +5667,22 @@ fn for_each_holder(
     }
 }
 
+#[derive(Clone, Copy)]
+enum AtMostFixed<'a> {
+    Edge(RTerm, &'a Side),
+    Predecessor,
+}
+
+fn has_predecessor(st: &State) -> bool {
+    !st.back.is_empty() || dl(st).is_some_and(|d| !d.dpreds.is_empty())
+}
+
 /// The at-most restriction `≤n q` of a holder: each choice of n+1 different neighbour
 /// terms that x reaches by a role below q, including rooted edges to ground terms,
 /// with a premise for each and for the holder, gives the equalities of every pair (DL4).
-/// The predecessor is a neighbour through the body atom `q(x, y)`. `fixed` is a new premise
-/// of one successor term, which the inference must use, and `holder` the holder's borrowed
-/// premise source. Compact candidate metadata buffers (`refs`, `cands`) are pre-admitted
+/// The predecessor is a neighbour through the body atom `q(x, y)`. A fixed candidate is
+/// the neighbour whose premise arrived last, and `holder` is the holder's borrowed premise
+/// source. Compact candidate metadata buffers (`refs`, `cands`) are pre-admitted
 /// before allocation and remain covered for their full lifetime across product reservations
 /// and prune.
 #[allow(clippy::too_many_arguments)]
@@ -5682,7 +5692,7 @@ fn at_most<S: Sink>(
     n: u32,
     q: Role,
     holder: Holder<'_>,
-    fixed: Option<(RTerm, &Side)>,
+    fixed: Option<AtMostFixed<'_>>,
     extra: &[Ex],
     found: &mut Found,
     guard: &mut Guard<'_, S>,
@@ -5739,6 +5749,11 @@ fn at_most<S: Sink>(
         return false;
     };
 
+    let predecessor_only = matches!(fixed, Some(AtMostFixed::Predecessor));
+    let fixed = match fixed {
+        Some(AtMostFixed::Edge(t, p)) => Some((t, p)),
+        _ => None,
+    };
     let fixed_bytes = if let Some((_, p)) = fixed {
         let Some(b) =
             side_exact_bytes(p.0.len(), p.1.len()).and_then(|sb| sb.checked_add(size_of::<Side>()))
@@ -5752,7 +5767,12 @@ fn at_most<S: Sink>(
     };
 
     // 2. Count unit successor terms and non-unit stored role clause references (0 allocs).
-    let has_y = dx.inv(ix, q).filter(|&i| dx.carries(i));
+    let mixed = dx.root.is_some() && super::dl_root::count::enabled();
+    // Pred checks this body atom against the predecessor's actual role premises.
+    let has_y = dx
+        .inv(ix, q)
+        .filter(|&i| dx.carries(i) || mixed && has_predecessor(st));
+    debug_assert!(!predecessor_only || has_y.is_some());
     let rf_possible = !((q < dx.base && !dx.reaches(q) && !dx.counting) || !dx.carries(q));
     let is_unit_rf = |e: Ex| -> bool {
         q < dx.base
@@ -5788,7 +5808,6 @@ fn at_most<S: Sink>(
         }
     }
 
-    let mixed = dx.root.is_some() && super::dl_root::count::enabled();
     let mut refs_len = 0usize;
     // The carried-role estimate describes ordinary existential witnesses. A
     // rooted store can also hold an actual role premise from a rewrite.
@@ -5885,6 +5904,8 @@ fn at_most<S: Sink>(
             true
         })
     {
+        drop(refs);
+        guard.release_to(found.held_bytes());
         return false;
     }
     debug_assert_eq!(refs.len(), refs_len);
@@ -5908,9 +5929,10 @@ fn at_most<S: Sink>(
         guard.release_to(found.held_bytes());
         return true;
     }
-    let subsets = match fixed {
-        Some(_) => choose(cand_len - 1, k - 1),
-        None => choose(cand_len, k),
+    let subsets = if predecessor_only || fixed.is_some() {
+        choose(cand_len - 1, k - 1)
+    } else {
+        choose(cand_len, k)
     };
     let payload = subsets.saturating_mul(k * (k - 1) / 2 + k + 1);
     if k > AT_MOST_WIDEST || subsets > AT_MOST_SUBSETS || payload > AT_MOST_PAYLOAD {
@@ -6068,6 +6090,8 @@ fn at_most<S: Sink>(
     for (idx, slot) in pick[..k].iter_mut().enumerate() {
         *slot = idx;
     }
+    // In a predecessor replay, leave the y candidate at position zero.
+    let first_movable = usize::from(predecessor_only);
     let mut ok = true;
     'subsets: loop {
         if guard.stopped() {
@@ -6115,7 +6139,12 @@ fn at_most<S: Sink>(
             for (a, &i) in cur.iter().enumerate() {
                 for &j in &cur[a + 1..] {
                     let v = XLit::Eq(cands[i].term, cands[j].term);
-                    let Some(Made::Lit(l)) = admit_lit(v, |s| dx.inv(ix, s), guard) else {
+                    let made = admit_lit(v, |s| dx.inv(ix, s), guard);
+                    let Some(Made::Lit(l)) = made else {
+                        debug_assert!(
+                            made.is_none(),
+                            "distinct neighbours give an equality literal"
+                        );
                         ok = false;
                         break 'subsets;
                     };
@@ -6170,7 +6199,7 @@ fn at_most<S: Sink>(
         let mut i = k;
         let mut done = false;
         loop {
-            if i == 0 {
+            if i == first_movable {
                 done = true;
                 break;
             }
@@ -6298,7 +6327,7 @@ fn at_most_edge<S: Sink>(
                 n,
                 q,
                 Holder::Class(m),
-                Some((term, prem)),
+                Some(AtMostFixed::Edge(term, prem)),
                 &[],
                 found,
                 guard,
@@ -6320,7 +6349,7 @@ fn at_most_edge<S: Sink>(
                 *n,
                 *q,
                 holder,
-                Some((term, prem)),
+                Some(AtMostFixed::Edge(term, prem)),
                 head,
                 found,
                 guard,
@@ -6348,9 +6377,11 @@ fn on_filler<S: Sink>(
     let Some(qs) = dx.quals_of.get(&b) else {
         return true;
     };
+    // Rooted Eq can supply role premises outside the implicit witness estimate.
+    let mixed = dx.root.is_some() && super::dl_root::count::enabled();
     for &q in qs {
         let r = dx.quals[((q - dx.base) / 2) as usize].0;
-        if dx.carries(r) {
+        if dx.carries(r) || mixed {
             let Some(bytes) = side_exact_bytes(prem.0.len() + 1, prem.1.len() + 1) else {
                 guard.speculative_overflow();
                 return false;
@@ -6372,7 +6403,7 @@ fn on_filler<S: Sink>(
             }
         }
         if let Some(i) = dx.inv(ix, r) {
-            for (f, ps) in partners_rf(ix, st, i) {
+            for (f, ps) in partners_rf(ix, st, i, mixed) {
                 for p in ps {
                     let add = Lit::rl(f, q ^ 1);
                     let Some(bytes) = side_parts_bytes(prem, &p.0, &p.1, None, Some(add)) else {
@@ -6387,6 +6418,44 @@ fn on_filler<S: Sink>(
         }
     }
     true
+}
+
+/// The first predecessor makes the guarded counting cases outside `carries` relevant.
+/// Replay the stored maxima, making only products that need the predecessor.
+fn replay_counting_predecessor<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+    let dx = dix(ix);
+    if !super::dl_root::count::enabled() {
+        return;
+    }
+    let maxima =
+        dx.atmosts
+            .iter()
+            .map(|&(m, n, q)| (Holder::Class(m), n, q, &[][..]))
+            .chain(dx.lazy.iter().map(|(m, n, q, head)| {
+                (m.map_or(Holder::Unit, Holder::Class), *n, *q, head.as_ref())
+            }));
+    let mut guard = Guard::new(out);
+    let mut found = Found::default();
+    for (holder, n, q, head) in maxima {
+        if guard.stopped()
+            || dx.inv(ix, q).is_some_and(|i| !dx.carries(i))
+                && !at_most(
+                    ix,
+                    st,
+                    n,
+                    q,
+                    holder,
+                    Some(AtMostFixed::Predecessor),
+                    head,
+                    &mut found,
+                    &mut guard,
+                )
+        {
+            mark_interrupted(st);
+            return;
+        }
+    }
+    drain_admitted(ix, st, found, &mut guard);
 }
 
 /// `l` with its successor term f(x) replaced by t, the Eq rule's conclusion literal.
@@ -6656,7 +6725,7 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
     alls(ix, d, &mut ps);
     for &(t, c) in &ps {
         // over the successors
-        for (e, prems) in partners_rf(ix, st, t) {
+        for (e, prems) in partners_rf(ix, st, t, false) {
             for p in prems {
                 let add = Lit::f(e, c);
                 let Some(bytes) = side_parts_bytes(&p, &[], &[], None, Some(add)) else {
@@ -7134,7 +7203,8 @@ pub(super) fn pred_id<S: Sink>(x: &mut DlSt, i: u32, out: &mut S) -> Option<u32>
 /// A new backward link from `e` by `r`: the source takes the clauses over the predecessor
 /// that the role meets, and with counting the propagations whose role is not above r.
 pub fn back<S: Sink>(ix: &Index, me: Ex, st: &mut State, e: Ex, r: Role, out: &mut S) {
-    if dix(ix).counting {
+    let dx = dix(ix);
+    if dx.counting {
         let props: Vec<(Role, Ex)> = st
             .props
             .iter()
@@ -7150,6 +7220,14 @@ pub fn back<S: Sink>(ix: &Index, me: Ex, st: &mut State, e: Ex, r: Role, out: &m
                 out.send(e, Concl::PredC(me, id));
             }
         }
+    }
+    // The Back handler has already inserted this link.
+    if dx.counting
+        && dx.root.is_some()
+        && matches!(st.back.as_slice(), [(_, srcs)] if srcs.list.as_slice() == [e])
+        && dl(st).is_none_or(|d| d.dpreds.is_empty())
+    {
+        replay_counting_predecessor(ix, st, out);
     }
     let Some(x) = st.extra.as_mut().and_then(|x| x.dl.as_deref_mut()) else {
         return;
@@ -7197,11 +7275,13 @@ pub fn hyp<S: Sink>(st: &mut State, a: Ex, out: &mut S) -> bool {
 /// A predecessor registers by its existential restriction e: it takes the clauses over the
 /// predecessor that e's role meets, the propagations, and unsatisfiability.
 pub fn dedge<S: Sink>(ix: &Index, me: Ex, st: &mut State, u: Ex, e: Ex, out: &mut S) -> bool {
+    let dx = dix(ix);
     let bottom = st.bottom;
+    let first = dx.counting && dx.root.is_some() && !has_predecessor(st);
     let props: Vec<(Role, Ex)> = st.props.clone();
     // a predecessor of a rooted run may reach the context over f_e(u) and finds the role
     // premises itself, with every role over f_e(u)
-    let any = dix(ix).counting || dix(ix).root.is_some();
+    let any = dx.counting || dx.root.is_some();
     if tracing() {
         eprintln!(
             "TR REG {} me={me} hyp={:?} u={u} e={e}",
@@ -7252,6 +7332,9 @@ pub fn dedge<S: Sink>(ix: &Index, me: Ex, st: &mut State, u: Ex, e: Ex, out: &mu
             };
             out.send(u, Concl::PredC(me, id));
         }
+    }
+    if first {
+        replay_counting_predecessor(ix, st, out);
     }
     true
 }
@@ -8142,7 +8225,7 @@ fn process<S: Sink>(
                 found.rule = "all";
                 alls(ix, d, &mut ps);
                 for &(t, x) in &ps {
-                    for (e, qs) in partners_rf(ix, st, t) {
+                    for (e, qs) in partners_rf(ix, st, t, false) {
                         for q in qs {
                             let add = Lit::f(e, x);
                             let Some(bytes) = side_parts_bytes(&prem, &q.0, &q.1, None, Some(add))
@@ -8344,7 +8427,7 @@ fn process<S: Sink>(
                             return;
                         }
                     }
-                    for (e, qs) in partners_rf(ix, st, t) {
+                    for (e, qs) in partners_rf(ix, st, t, false) {
                         for q in qs {
                             let add = Lit::f(e, x);
                             let Some(bytes) = side_parts_bytes(&prem, &q.0, &q.1, None, Some(add))

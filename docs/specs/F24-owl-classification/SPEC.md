@@ -474,10 +474,19 @@ short index scans to the work bound. Tests exercise conditional counting in a su
 the bounds on counting products and the propagation of an equality between two
 successors of one individual. A maximum at the local element also reads role atoms
 to individuals and their successor terms. The [counting argument](#closure-of-counting)
-covers these premises and preserves the ground-body cut. The staged tests put
-the qualifier before and after the role, and the holder before and after a
-role outside the static carried-role estimate. A maximum of two checks the
-predecessor, a local witness and a ground neighbour in the same product. Two
+covers these premises and preserves the ground-body cut. Separate staged tests
+put the filler and role last for each form of ground neighbour. When the holder
+arrives last, the stored-role lookup also finds witness roles outside the
+carried-role estimate. When the witness role arrives last, it supplies the
+fixed premise and the lookup finds the stored ground neighbour. A separate
+test rewrites a role onto a local witness and checks that Pred resolves the
+successor's conditional predecessor merge with that role. When the first link
+arrives after the other premises, replay supplies the predecessor product.
+Tests cover both backward links and explicit registrations and keep the
+residual disjunct of a lazy maximum. Further tests put the filler last in
+both directions of an uncarried role over a witness. A maximum of two checks
+the predecessor, a local witness and a ground neighbour in the same product
+after the ground neighbour arrives. Two
 classification fixtures recover `A ⊑ Ans` against HermiT 1.4.5.519 through a
 query-conditional qualifier and through a disjunctive qualifier. Removing the
 axiom that excludes the other disjunct leaves the subsumption open.
@@ -5945,9 +5954,9 @@ For a maximum at `x`, counting disables the nominal-successor shortcut in
 `into_nominal`. An existential into a singleton therefore supplies a successor term
 `f(x)` to the ordinary `at_most` rule. The nominal and equality rules then identify the
 term with the named value and rewrite the consequences of the merge. This covers
-two named existential values and a named value beside an anonymous one. An edge
-to a constant or its successor term with no corresponding existential witness is
-outside this argument.
+two named existential values and a named value beside an anonymous one.
+Counting and qualification also read maximal role atoms from `x` to constants
+and their successor terms directly, alongside existential witnesses.
 
 Qualification combines a matching edge, including one on a subrole, with a premise
 for the filler at its other end. Either arrival can complete the inference. Likewise
@@ -5962,6 +5971,7 @@ The rule draws its terms from the premises and creates neither individuals nor n
 successor terms. It uses the existing limits on group width, subset count and product
 payload. Scratch space and stored products count against the memory budget. The
 diagnostic switch `SPARKLES_ROOTED_ATMOST=0` disables these additional inferences.
+
 ##### When Pred replays a restriction
 
 With replay enabled, consider a context that reaches a successor over a term
@@ -6025,16 +6035,27 @@ it. For a local edge, one term is `x`, so the ground-body cut does not
 exclude the product. In particular, the filler of `r(x,u)` can have a
 ground body in either arrival order.
 
-For a ground holder, the term index at the holder supplies stored role
-premises. For a local holder, the predecessor marker supplies the `y`
-candidate for carried roles. The existential index and stored roles over
-`f(x)` supply the local successors. The term index at `x` supplies both forms
-of ground neighbour. The carried-role estimate applies to implicit witnesses.
-The rooted store lookup checks actual role premises independently. The stores
-index processed maximal premises, and the lookups discard dead clauses. A unit role can replace a stored side for the same term and role
-requirement. Role inclusion and canonicalisation can give more than one
-premise for one term. The product has one group per distinct term and chooses
-one premise from each of `n+1` groups. If the holder arrives last it takes all
+For a ground holder, the constant role index supplies stored role premises
+at a constant and the term index supplies those at a constant's successor.
+For a local holder, the predecessor marker supplies a conditional `y`
+candidate for a carried inverse role, or for an inverse role outside the
+estimate once a predecessor has registered. The first backward link or
+explicit registration replays the products that include `y` with the
+stored premises and units already present. This includes guarded and
+unguarded lazy restrictions, with any residual head. Later registrations
+take the same clauses through the ordinary predecessor delivery. Pred
+discharges the role marker against a premise in the receiving context.
+The existential index and stored roles over `f(x)` supply the local
+successors. The term index at `x` supplies both forms of ground neighbour. The carried-role
+estimate describes implicit existential witnesses. Rooted Eq can rewrite
+`r(x,g(u))` with `g(u) ≈ f(x)` when the term order allows it, leaving a role
+over `f(x)` outside the estimate. Counting and qualification read these
+stored role premises and leave predecessor role checks to Pred. The stores
+index processed maximal premises, and the lookups discard dead clauses.
+A unit role can replace a stored side for the same term and role requirement.
+Role inclusion and canonicalisation can give more than one premise for one
+term. The product has one group per distinct term and chooses one premise
+from each of `n+1` groups. If the holder arrives last it takes all
 groups. If an edge arrives last, its premise supplies its own group and the
 product chooses `n` other groups and a holder. The same conclusion therefore
 appears in either order, up to subsumption. Its head includes all pairwise
