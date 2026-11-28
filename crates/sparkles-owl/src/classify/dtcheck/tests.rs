@@ -1624,26 +1624,21 @@ mod units_rule {
 
     #[test]
     fn one_shot_stop_in_search_returns_stopped_not_bound() {
-        // A one-shot stop firing once during search must still report Why::Stopped,
-        // never Why::Bound after a second poll returns false. Using `nodes = 1024` makes
-        // `budget.is_multiple_of(1024)` fire deterministically on the first search node.
+        // A one-shot stop at the search entry must still report Why::Stopped when
+        // another poll would return false.
         let mut p = P::new(4);
         for d in 0..4 {
             p.min(d, 5, &dt("integer"));
             p.max(d, 5, &dt("integer"));
         }
-        // Poll 1: check_bounded entry; poll 2: cell loop; poll 3: first search node.
+        // The first two polls are at entry and at the cell loop. The third starts the search.
         let polls = std::cell::Cell::new(0u32);
         let one_shot = || {
             let k = polls.get() + 1;
             polls.set(k);
             k == 3
         };
-        let bounds = Bounds {
-            nodes: 1024,
-            ..Bounds::default()
-        };
-        let got = check_stopping(&mut p.t.r, &p.p, &bounds, &one_shot);
+        let got = check_stopping(&mut p.t.r, &p.p, &Bounds::default(), &one_shot);
         assert_eq!(got, Answer::Unknown(Why::Stopped));
         assert_eq!(polls.get(), 3);
     }

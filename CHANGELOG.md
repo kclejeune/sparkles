@@ -162,6 +162,12 @@ classification availability and read matching fresh RDFS or OWL RL materializati
 Kept property and individual entailments and explanation links remain in items 1380
 and 1381.
 
+### Cancellation and deadlines in datatype search
+
+The OWL datatype solver checks for cancellation and deadline expiry during each search
+node's feasibility and count-bound scans, with at most 1,024 visits between checks.
+An interrupted solve reports a stopped classification.
+
 ### Data restrictions in Tier D (item 768)
 
 An unrooted classification without counting whose disjunctive rules were closed only by
