@@ -79,6 +79,7 @@ mod coverage_memory_tests;
 mod data;
 mod dl;
 mod dl_clause;
+mod dl_data;
 mod dl_eq;
 mod dl_norm;
 mod dl_reduce;
