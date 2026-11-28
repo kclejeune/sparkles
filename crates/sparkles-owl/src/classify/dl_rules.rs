@@ -994,6 +994,8 @@ pub(super) enum SplitMode {
     /// Always populate `best`; stop eagerly on Priority-2 pure positive constant-equality
     /// disjunctions, and at post-activation probe for Priority-1 mixed clauses.
     EagerPureThenProbe = 2,
+    /// Probe the original rooted ontology before trying universal-property cases.
+    TopOnProbe = 3,
 }
 
 impl SplitMode {
@@ -1002,6 +1004,7 @@ impl SplitMode {
         match v {
             1 => Self::ProbeOnly,
             2 => Self::EagerPureThenProbe,
+            3 => Self::TopOnProbe,
             _ => Self::Disabled,
         }
     }
@@ -1316,6 +1319,9 @@ impl DlRun {
         let mode = self.split_mode();
         if mode == SplitMode::Disabled {
             return false;
+        }
+        if mode == SplitMode::TopOnProbe {
+            return self.work_total() >= self.split_probe;
         }
         if !self.has_split_cand.load(Ordering::Acquire) {
             return false;

@@ -820,7 +820,10 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
             break;
         }
         let split_mode = max_guard.dl().split_mode();
-        if split_mode != super::dl_rules::SplitMode::Disabled {
+        if matches!(
+            split_mode,
+            super::dl_rules::SplitMode::ProbeOnly | super::dl_rules::SplitMode::EagerPureThenProbe
+        ) {
             let mut scan = Scan(0);
             let cand = disj_const_eq_sink(
                 &x.store.clauses[id as usize].c,

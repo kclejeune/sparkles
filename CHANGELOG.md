@@ -29,6 +29,15 @@ shoi-022 finishing within the bound under shared facts and merging. Items 1405 a
 follow the 33 generated ontologies that still pass the bound, and item 1337 follows
 ore_ont_14924, which now passes it because of the marker repair's charges.
 
+### Universal-property cases in rooted classification
+
+Small rooted runs can replace the universal-property hub with cases over class
+nonemptiness under `SPARKLES_ROOTED_TOP_CASES=1`. The probe, cases, constant merges
+and named equality splits share the original work bound. Completed consistent leaves
+contribute closed classification and instance answers over the input signature.
+All 36 generated ontologies in the work-bound cohort match HermiT within
+524,288 conclusions on one thread and four eager threads.
+
 ### Combined SHACL and ShEx write-time validation
 
 A dataset can enforce both languages with independent modes, data graphs and baseline

@@ -86,6 +86,10 @@ pub(crate) use dl_clause::{hash_table_bytes as hash_table_size, next_hash_table_
 pub(crate) use dl_reduce::{axiom_retained_heap_bytes, btree_map_bytes, btree_set_bytes};
 mod dl_root;
 mod dl_rules;
+mod dl_top_cases;
+#[cfg(test)]
+mod dl_top_cases_tests;
+mod dl_top_rewrite;
 mod dt_sat;
 #[cfg(test)]
 mod dt_wiring_tests;
@@ -245,6 +249,7 @@ thread_local! {
     static LAST_ROOTED_WORK_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROOTED_MERGE_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    static ROOTED_TOP_CASES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static ROOTED_EQ_SPLIT_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
     static ROOTED_EQ_SPLIT_PROBE_TEST: std::cell::Cell<Option<usize>> =
@@ -524,6 +529,16 @@ fn rooted_eq_split_switch() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_SPLIT").is_some_and(|v| v == "1"))
+}
+
+/// Opt in to OWL class-expression cases over the universal object property.
+fn rooted_top_cases_switch() -> bool {
+    #[cfg(test)]
+    if let Some(on) = ROOTED_TOP_CASES_TEST.with(|c| c.get()) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_TOP_CASES").is_some_and(|v| v == "1"))
 }
 
 const DEFAULT_SPLIT_PROBE: usize = 16_384;
@@ -2209,12 +2224,15 @@ struct MergeStop {
 /// Payload transferred from a winning `Stop::Split` out of `run_once` into `run_splitting`.
 /// Carries only interner individual IDs so no IRI string is cloned while the branch is live.
 struct SplitStop {
-    u_id: u32,
-    v_id: u32,
+    choice: SplitChoice,
     spent: usize,
     bound: usize,
     peak: usize,
-    prio: u8,
+}
+
+enum SplitChoice {
+    Equality { u_id: u32, v_id: u32, prio: u8 },
+    TopProperty,
 }
 
 /// Per-branch configuration passed from `run_splitting` into `run` / `run_once`.
@@ -2223,6 +2241,7 @@ struct SplitBranchCfg {
     probe: usize,
     epoch: u32,
     forked: bool,
+    top_case: bool,
     orig_individuals: std::sync::Arc<[NamedIndividual]>,
     neq: Vec<(NamedIndividual, NamedIndividual)>,
 }
@@ -2390,8 +2409,84 @@ impl SplitLedger<'_> {
     }
 }
 
+impl ScratchBudget for &SplitLedger<'_> {
+    fn poll(&self) -> Result<(), Error> {
+        poll(self.limits)
+    }
+
+    fn grow(&mut self, more: usize) -> Result<(), Error> {
+        self.add(more).map_err(|used| Error::Memory {
+            limit: self.limits.max_memory.unwrap_or(usize::MAX),
+            used,
+        })
+    }
+
+    fn release(&mut self, less: usize) {
+        self.sub(less);
+    }
+
+    fn overflow(&self) -> Error {
+        Error::Memory {
+            limit: self.limits.max_memory.unwrap_or(usize::MAX),
+            used: usize::MAX,
+        }
+    }
+}
+
+/// A named equality proved before the universal-property fork holds in every
+/// leaf. Project the prefix partition to original names before reusing it.
+fn project_top_partition(
+    from: &Merge,
+    names: &[NamedIndividual],
+    ledger: &SplitLedger<'_>,
+) -> Result<Merge, Error> {
+    let mut projected = Merge::default();
+    let base = ledger.add_checked(0).unwrap_or(usize::MAX);
+    let memory = |used| Error::Memory {
+        limit: ledger.limits.max_memory.unwrap_or(usize::MAX),
+        used,
+    };
+    let mut admit = |used| ledger.cover(used);
+    for (i, a) in names.iter().enumerate() {
+        poll(ledger.limits)?;
+        let rep = from.rep_of_named_ref(a);
+        if let Some(b) = names[..i].iter().find(|b| from.rep_of_named_ref(b) == rep) {
+            projected
+                .union_named(b, a, base, &mut admit)
+                .map_err(memory)?;
+        }
+    }
+    projected
+        .build_canon(base, ledger.limits, &mut admit)
+        .map_err(|e| match e {
+            BuildCanonErr::Poll(e) => e,
+            BuildCanonErr::Memory(used) => memory(used),
+        })?;
+    ledger.add_already_paid(projected.uf_bytes());
+    Ok(projected)
+}
+
+fn build_top_case<'a>(
+    plan: &dl_top_cases::Plan<'a>,
+    axioms: &[&'a AxiomKind],
+    names: &[NamedIndividual],
+    classes: &[Class],
+    assignment: usize,
+    limits: &Limits,
+) -> Result<Vec<std::borrow::Cow<'a, AxiomKind>>, Error> {
+    let base = plan.branch(axioms, names, classes, assignment, limits)?;
+    let simplified = dl_top_rewrite::simplify(&base, limits)?;
+    if dl_top_cases::needs_key_reduction(&simplified) && !dl_top_cases::needs_key_reduction(&base) {
+        Ok(base)
+    } else {
+        Ok(simplified)
+    }
+}
+
 struct SplitFrame {
     depth: usize,
+    eq_child: bool,
+    top_case: Option<(usize, Option<usize>)>,
     merge: Merge,
     uf_bytes: usize,
     neq: Vec<(NamedIndividual, NamedIndividual)>,
@@ -4681,13 +4776,32 @@ impl Saturation {
         attempt: AttemptProvenance,
     ) -> Result<(bool, Option<Taxonomy>, Stats), Error> {
         let eligible = limits.rooted
-            && limits.rooted_eq_split
+            && (limits.rooted_eq_split || rooted_top_cases_switch())
             && !limits.el_only
             && !limits.partial
             && with_taxonomy
             && !self.no_rooted
             && !self.skip_dl;
         if !eligible {
+            return self.run_merging(
+                axioms,
+                changes,
+                held_bytes,
+                limits,
+                admitted,
+                call_peak,
+                with_taxonomy,
+                attempt,
+            );
+        }
+
+        let top_cases = if rooted_top_cases_switch() && !limits.counting {
+            dl_top_cases::Plan::prepare(axioms, limits)?
+                .filter(|p| p.depth() <= split_max_depth() && p.leaves() <= split_max_leaves())
+        } else {
+            None
+        };
+        if !limits.rooted_eq_split && top_cases.is_none() {
             return self.run_merging(
                 axioms,
                 changes,
@@ -5127,6 +5241,8 @@ impl Saturation {
         let root_merge = std::mem::take(&mut self.merge);
         stack.push(SplitFrame {
             depth: 0,
+            eq_child: false,
+            top_case: None,
             merge: root_merge,
             uf_bytes: root_uf_bytes,
             neq: Vec::new(),
@@ -5176,14 +5292,64 @@ impl Saturation {
                     break 'dfs;
                 }
                 epoch_counter = epoch_counter.wrapping_add(1).max(1);
-                let can_split =
-                    !force_no_split && frame.depth < max_depth && planned_leaves < max_leaves;
-                let mode = if !can_split {
+                let can_split = limits.rooted_eq_split
+                    && !force_no_split
+                    && frame.depth < max_depth
+                    && planned_leaves < max_leaves;
+                let mode = if !forked && top_cases.is_some() && !force_no_split {
+                    dl_rules::SplitMode::TopOnProbe
+                } else if !can_split {
                     dl_rules::SplitMode::Disabled
-                } else if (frame.depth >= 1 && child_eager) || probe == 0 {
+                } else if (frame.eq_child && child_eager) || probe == 0 {
                     dl_rules::SplitMode::EagerPureThenProbe
                 } else {
                     dl_rules::SplitMode::ProbeOnly
+                };
+
+                let top_debit = if frame.top_case.is_some() {
+                    top_cases.as_ref().expect("top case has plan").scratch()
+                } else {
+                    0
+                };
+                let expanded = if let Some((assignment, members)) = frame.top_case {
+                    let plan = top_cases.as_ref().expect("top case has plan");
+                    if let Err(used) = ledger.add_checked(top_debit) {
+                        exit = LoopExit::Error(Error::Memory {
+                            limit: limits.max_memory.unwrap_or(usize::MAX),
+                            used,
+                        });
+                        break 'dfs;
+                    }
+                    let branch = build_top_case(
+                        plan,
+                        axioms,
+                        &orig_ind_names_arc,
+                        &orig_classes,
+                        assignment,
+                        limits,
+                    )
+                    .and_then(|branch| match members {
+                        Some(mask) => dl_top_rewrite::assign(&branch, mask, limits),
+                        None => Ok(branch),
+                    });
+                    match branch {
+                        Ok(branch) => branch,
+                        Err(error) => {
+                            ledger.sub(top_debit);
+                            exit = LoopExit::Error(error);
+                            break 'dfs;
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                let mut expanded_refs: Vec<_> = expanded.iter().map(|k| k.as_ref()).collect();
+                expanded_refs.sort_unstable();
+                expanded_refs.dedup();
+                let case_axioms = if frame.top_case.is_some() {
+                    expanded_refs.as_slice()
+                } else {
+                    axioms
                 };
 
                 // Build synthetic `DifferentIndividuals` axioms for branch disequalities.
@@ -5203,7 +5369,7 @@ impl Saturation {
                         })
                         .and_then(|b| {
                             b.checked_add(
-                                axioms
+                                case_axioms
                                     .len()
                                     .checked_add(frame.neq.len())?
                                     .checked_mul(std::mem::size_of::<&AxiomKind>())?,
@@ -5244,17 +5410,40 @@ impl Saturation {
                             .collect(),
                         ));
                     }
-                    branch_refs.reserve_exact(axioms.len() + synth_axioms.len());
-                    branch_refs.extend_from_slice(axioms);
+                    branch_refs.reserve_exact(case_axioms.len() + synth_axioms.len());
+                    branch_refs.extend_from_slice(case_axioms);
                     for a in &synth_axioms {
                         branch_refs.push(a);
                     }
                 }
                 let run_axioms: &[&AxiomKind] = if synth_axioms.is_empty() {
-                    axioms
+                    case_axioms
                 } else {
                     &branch_refs
                 };
+
+                // A substitution can erase the only logical occurrence of an input name.
+                // Declarations keep it in the key signature. A name with no remaining
+                // occurrence or real nominal context can still inherit owl:Thing's types.
+                let mut mentioned = 0u64;
+                if frame.top_case.is_some() {
+                    for k in run_axioms
+                        .iter()
+                        .copied()
+                        .filter(|k| !matches!(k, AxiomKind::Declaration(_)))
+                    {
+                        crate::model::Signature::visit_classes_and_individuals(
+                            k,
+                            &mut |_| {},
+                            &mut |n| {
+                                if let Ok(rank) = orig_ind_names_arc.binary_search(n) {
+                                    mentioned |= 1 << rank;
+                                }
+                            },
+                        );
+                    }
+                }
+                let case_mentions = frame.top_case.is_some().then_some(mentioned);
 
                 // Hand off any pre-existing `self` state (or still-live `self.excluded`
                 // carried across a `STOP_MERGE` / `STOP_SPLIT` handoff) to `self.run`,
@@ -5275,6 +5464,7 @@ impl Saturation {
                     probe,
                     epoch: epoch_counter,
                     forked,
+                    top_case: frame.top_case.is_some(),
                     orig_individuals: orig_ind_names_arc.clone(),
                     neq: frame.neq.clone(),
                 });
@@ -5310,7 +5500,9 @@ impl Saturation {
                 self.split_cfg = None;
                 drop(branch_refs);
                 drop(synth_axioms);
-                ledger.sub(synth_bytes);
+                drop(expanded_refs);
+                drop(expanded);
+                ledger.sub(synth_bytes.saturating_add(top_debit));
                 frame.merge = std::mem::take(&mut self.merge);
                 ledger.set_canon(distinct_canon_bytes(
                     &stack,
@@ -5411,6 +5603,7 @@ impl Saturation {
                         let exported = self.export_split_leaf(
                             &orig_classes,
                             &orig_individuals,
+                            case_mentions,
                             limits,
                             &stop,
                             &budget,
@@ -5782,6 +5975,141 @@ impl Saturation {
                         }
 
                         if let Some(stop) = self.split_stop.take() {
+                            let SplitChoice::Equality { u_id, v_id, prio } = stop.choice else {
+                                let plan = top_cases.as_ref().expect("top split has plan");
+                                ledger.note_peak(stop.peak);
+                                dl_rooted_spent = stop.spent;
+                                attempt_bound = Some(stop.bound);
+                                self.reset_empty();
+                                self.reduced = false;
+                                self.canon_want = None;
+                                ledger.set_canon(distinct_canon_bytes(
+                                    &stack,
+                                    &[frame.merge.shared.as_ref()],
+                                ));
+                                let projected = match project_top_partition(
+                                    &frame.merge,
+                                    &orig_ind_names_arc,
+                                    &ledger,
+                                ) {
+                                    Ok(merge) => merge,
+                                    Err(error) => {
+                                        exit = LoopExit::Error(error);
+                                        break 'dfs;
+                                    }
+                                };
+                                let old_uf = frame.uf_bytes;
+                                frame.merge = Merge::default();
+                                frame.uf_bytes = 0;
+                                ledger.sub(old_uf);
+                                ledger.set_canon(distinct_canon_bytes(
+                                    &stack,
+                                    &[projected.shared.as_ref()],
+                                ));
+                                let scratch = plan.scratch();
+                                if let Err(used) = ledger.add_checked(scratch) {
+                                    exit = LoopExit::Error(Error::Memory {
+                                        limit: limits.max_memory.unwrap_or(usize::MAX),
+                                        used,
+                                    });
+                                    break 'dfs;
+                                }
+                                let mut roots = [(0, None, 0); 128];
+                                let mut nroots = 0;
+                                for assignment in 0..plan.leaves() {
+                                    let count = build_top_case(
+                                        plan,
+                                        axioms,
+                                        &orig_ind_names_arc,
+                                        &orig_classes,
+                                        assignment,
+                                        limits,
+                                    )
+                                    .and_then(|branch| dl_top_rewrite::members(&branch, limits));
+                                    let count = match count {
+                                        Ok(count) => count,
+                                        Err(error) => {
+                                            ledger.sub(scratch);
+                                            exit = LoopExit::Error(error);
+                                            break 'dfs;
+                                        }
+                                    };
+                                    let unplanned = plan.leaves() - assignment - 1;
+                                    let extra_depth = count.ilog2() as usize;
+                                    if count > 1
+                                        && plan.depth() + extra_depth <= max_depth
+                                        && nroots + count + unplanned <= max_leaves.min(roots.len())
+                                    {
+                                        for mask in 0..count {
+                                            roots[nroots] = (assignment, Some(mask), extra_depth);
+                                            nroots += 1;
+                                        }
+                                    } else {
+                                        roots[nroots] = (assignment, None, 0);
+                                        nroots += 1;
+                                    }
+                                }
+                                ledger.sub(scratch);
+                                if let Err(used) =
+                                    ensure_stack_cap(&mut stack, &mut stack_debit, nroots, &ledger)
+                                {
+                                    exit = LoopExit::Error(Error::Memory {
+                                        limit: limits.max_memory.unwrap_or(usize::MAX),
+                                        used,
+                                    });
+                                    break 'dfs;
+                                }
+                                let needed = projected.uf_bytes();
+                                let mut projected = Some(projected);
+                                for (idx, &(assignment, members, member_depth)) in
+                                    roots[..nroots].iter().rev().enumerate()
+                                {
+                                    let merge = if idx + 1 == nroots {
+                                        projected.take().expect("last case takes partition")
+                                    } else {
+                                        let base = ledger.add_checked(0).unwrap_or(usize::MAX);
+                                        let mut admit = |_| ledger.add_checked(needed).is_ok();
+                                        match projected
+                                            .as_ref()
+                                            .expect("partition retained")
+                                            .clone_admitted(base, &mut admit)
+                                        {
+                                            Ok(merge) => {
+                                                ledger.sub(needed.saturating_sub(merge.uf_bytes()));
+                                                merge
+                                            }
+                                            Err(used) => {
+                                                exit = LoopExit::Error(Error::Memory {
+                                                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                                                    used,
+                                                });
+                                                break 'dfs;
+                                            }
+                                        }
+                                    };
+                                    let uf_bytes = merge.uf_bytes();
+                                    stack.push(SplitFrame {
+                                        depth: plan.depth() + member_depth,
+                                        eq_child: false,
+                                        top_case: Some((assignment, members)),
+                                        merge,
+                                        uf_bytes,
+                                        neq: Vec::new(),
+                                        neq_bytes: 0,
+                                    });
+                                }
+                                ledger.set_canon(distinct_canon_bytes(&stack, &[]));
+                                forked = true;
+                                planned_leaves = nroots;
+                                splits = nroots - 1;
+                                if split_trace() {
+                                    eprintln!(
+                                        "SPLIT universal-property cases={nroots} spent={}",
+                                        stop.spent
+                                    );
+                                }
+                                break 'branch;
+                            };
                             // Item 1075 STOP_SPLIT! Fork binary children B_eq (u == v) and B_ne (u != v).
                             ledger.note_peak(stop.peak);
                             if let Err(pe) = poll(limits) {
@@ -5793,16 +6121,16 @@ impl Saturation {
                             let mut old_inds = std::mem::take(&mut self.interner.individuals);
                             let (mut old_items, old_hashes) = old_inds.take();
                             drop((old_inds, old_hashes));
-                            let extracted = if stop.u_id != stop.v_id
-                                && (stop.u_id as usize) < old_items.len()
-                                && (stop.v_id as usize) < old_items.len()
+                            let extracted = if u_id != v_id
+                                && (u_id as usize) < old_items.len()
+                                && (v_id as usize) < old_items.len()
                             {
                                 let u = std::mem::replace(
-                                    &mut old_items[stop.u_id as usize],
+                                    &mut old_items[u_id as usize],
                                     NamedIndividual::new(String::new()),
                                 );
                                 let v = std::mem::replace(
-                                    &mut old_items[stop.v_id as usize],
+                                    &mut old_items[v_id as usize],
                                     NamedIndividual::new(String::new()),
                                 );
                                 Some((u, v))
@@ -5914,7 +6242,7 @@ impl Saturation {
                                 admission_test::emit_split_pair(
                                     splits,
                                     next_depth,
-                                    stop.prio,
+                                    prio,
                                     lo.as_str(),
                                     hi.as_str(),
                                 );
@@ -5922,7 +6250,7 @@ impl Saturation {
                                     admission_test::MergePhase::SplitFork {
                                         splits,
                                         depth: next_depth,
-                                        prio: stop.prio,
+                                        prio,
                                     },
                                 );
                             }
@@ -5938,7 +6266,7 @@ impl Saturation {
                                     "SPLIT fork={} depth={}->{next_depth} prio={} pair=({}, {}) spent={} bound={}",
                                     splits,
                                     frame.depth,
-                                    stop.prio,
+                                    prio,
                                     lo.as_str(),
                                     hi.as_str(),
                                     dl_rooted_spent,
@@ -6118,6 +6446,8 @@ impl Saturation {
                             frame_consumed = true;
                             stack.push(SplitFrame {
                                 depth: next_depth,
+                                eq_child: true,
+                                top_case: frame.top_case,
                                 merge: std::mem::take(&mut frame.merge),
                                 uf_bytes: frame.uf_bytes,
                                 neq: ne_neq,
@@ -6295,6 +6625,8 @@ impl Saturation {
                             }
                             stack.push(SplitFrame {
                                 depth: next_depth,
+                                eq_child: true,
+                                top_case: frame.top_case,
                                 merge: eq_merge,
                                 uf_bytes: eq_uf_bytes,
                                 neq: eq_neq,
@@ -6409,6 +6741,13 @@ impl Saturation {
                 drop(stack);
                 ledger.sub(stack_debit);
             }
+        }
+
+        if top_cases.is_some() {
+            let profile = dl_reduce::Reduction::outside_el(axioms, &[], &mut &ledger)
+                .inspect_err(|_| self.invalidate_for_error())?;
+            agg_stats.outside_el = profile;
+            agg_stats.tier = profile.tier();
         }
 
         // All DFS frames completed! Assemble final Taxonomy + SplitAnswer simultaneously.
@@ -6579,6 +6918,7 @@ impl Saturation {
         &self,
         orig_classes: &[Class],
         orig_individuals: &[(NamedIndividual, bool)],
+        case_mentions: Option<u64>,
         limits: &Limits,
         stop: &(dyn Fn() -> bool + Sync),
         budget: &(dyn Fn(isize) -> Result<(), usize> + Sync),
@@ -7104,6 +7444,7 @@ impl Saturation {
             if j.is_multiple_of(POLL_AXIOMS) {
                 poll(limits)?;
             }
+            let in_non_decl = case_mentions.map_or(*in_non_decl, |bits| bits & (1 << j) != 0);
             let j32 = u32::try_from(j).expect("checked orig_individuals len");
             let rep = self
                 .interner
@@ -7145,7 +7486,7 @@ impl Saturation {
                         for &v in &vis_top {
                             mark_vis(v);
                         }
-                    } else if *in_non_decl || required_noms.binary_search(&e_j).is_ok() {
+                    } else if in_non_decl || required_noms.binary_search(&e_j).is_ok() {
                         return Ok(LeafExportResult::ExcludedOrIncomplete);
                     } else {
                         // Unconstrained declared-only individual interned without a context.
@@ -7155,7 +7496,7 @@ impl Saturation {
                     }
                 }
                 None => {
-                    if *in_non_decl {
+                    if in_non_decl {
                         return Ok(LeafExportResult::ExcludedOrIncomplete);
                     }
                     // Truly unconstrained declared-only individual inherits `vis_top`.
@@ -9202,7 +9543,11 @@ impl Saturation {
                                 return Err(e);
                             }
                             _ => {
-                                if self.split_cfg.as_ref().is_some_and(|c| c.forked) {
+                                if self
+                                    .split_cfg
+                                    .as_ref()
+                                    .is_some_and(|c| c.forked && !c.top_case)
+                                {
                                     self.split_ineligible = true;
                                     self.reset_empty();
                                     return Err(Error::Memory {
@@ -9225,7 +9570,12 @@ impl Saturation {
                     }
                 }
             }
-            if declined && self.split_cfg.as_ref().is_some_and(|c| c.forked) {
+            if declined
+                && self
+                    .split_cfg
+                    .as_ref()
+                    .is_some_and(|c| c.forked && !c.top_case)
+            {
                 self.split_ineligible = true;
                 self.reset_empty();
                 return Err(Error::Memory {
@@ -9546,7 +9896,10 @@ impl Saturation {
         self.horn_tried = horn;
         let disj = ax.dl.is_some();
         self.dl_tried = disj;
-        if self.split_cfg.as_ref().is_some_and(|c| c.forked)
+        if self
+            .split_cfg
+            .as_ref()
+            .is_some_and(|c| c.forked && !c.top_case)
             && (!disj
                 || ix.dl.as_deref().and_then(|d| d.root).is_none()
                 || ax.dl.as_ref().is_some_and(|d| d.counting))
@@ -10665,6 +11018,7 @@ impl Saturation {
             }
             (_, Some(Stop::Split { used })) => {
                 if let Some(d) = &dl_run {
+                    let top_probe = d.split_mode() == dl_rules::SplitMode::TopOnProbe;
                     d.set_merge(false);
                     d.set_split_mode(dl_rules::SplitMode::Disabled);
                     let _ = d.take_merged();
@@ -10672,6 +11026,19 @@ impl Saturation {
                     let bound = d.work_limit();
                     let exhausted = d.over_work() || (bound != 0 && spent >= bound);
                     let winner = d.take_winning_split();
+                    if top_probe && !exhausted {
+                        self.dl_worked.store(false, Ordering::Relaxed);
+                        self.split_stop = Some(SplitStop {
+                            choice: SplitChoice::TopProperty,
+                            spent,
+                            bound,
+                            peak: used,
+                        });
+                        return Err(Error::Memory {
+                            limit: limits.max_memory.unwrap_or(usize::MAX),
+                            used,
+                        });
+                    }
                     let inds: &[NamedIndividual] = &self.interner.individuals;
                     if !exhausted
                         && let Some(cand) = winner
@@ -10685,12 +11052,14 @@ impl Saturation {
                     {
                         self.dl_worked.store(false, Ordering::Relaxed);
                         self.split_stop = Some(SplitStop {
-                            u_id: cand.u_id,
-                            v_id: cand.v_id,
+                            choice: SplitChoice::Equality {
+                                u_id: cand.u_id,
+                                v_id: cand.v_id,
+                                prio: cand.prio,
+                            },
                             spent,
                             bound,
                             peak: used,
-                            prio: cand.prio,
                         });
                         return Err(Error::Memory {
                             limit: limits.max_memory.unwrap_or(usize::MAX),
@@ -28233,7 +28602,14 @@ mod tests {
             sat.ctx = ctxs;
 
             match sat
-                .export_split_leaf(&orig_classes, &orig_individuals, &limits, &stop, &budget)
+                .export_split_leaf(
+                    &orig_classes,
+                    &orig_individuals,
+                    None,
+                    &limits,
+                    &stop,
+                    &budget,
+                )
                 .unwrap()
             {
                 LeafExportResult::Consistent {
@@ -28276,7 +28652,14 @@ mod tests {
             sat.ctx = ctxs;
 
             let res = sat
-                .export_split_leaf(&orig_classes, &orig_individuals, &limits, &stop, &budget)
+                .export_split_leaf(
+                    &orig_classes,
+                    &orig_individuals,
+                    None,
+                    &limits,
+                    &stop,
+                    &budget,
+                )
                 .unwrap();
             assert!(
                 matches!(res, LeafExportResult::Inconsistent),

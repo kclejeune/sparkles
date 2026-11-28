@@ -85,6 +85,10 @@ describe, and to ALCHI ontologies without individuals that need case analysis, a
 as the ROBOT-compatible commands of items 634, 635 and 637, and the existential
 superclasses as `materialize`, item 636. The other phases remain under [item 457](../../ROADMAP.md).
 
+Item 1405 adds [cases over the universal property](#item-1405-cases-over-the-universal-property)
+to small rooted runs. The cases simplify axioms before normalization and share the
+original run's work bound with constant merging and the named equality split.
+
 Item 1284 checks the [rooted work bound on development files](#the-rooted-work-bound-on-development-files).
 The equality cut preserves the conclusions of the implemented calculus and polls
 for stops while scanning redundant partners. It remains opt-in while routing
@@ -6545,10 +6549,10 @@ subsumed. In most of these files Pred makes most of the repeats, and in the thre
 repeats were traced to the products that made them, most repeated Pred conclusions repeat
 a clause that another edge and another successor clause made first. No rule that takes a
 successor's clause once per successor removes them, and sharing the ground conclusions that the root also derives
-removes only part of the work. No further restriction of Pred or Eq is built for these
-files, and disjunctive root facts are not given the shared-facts rule, which would need
-its own completeness argument. Item 1405 follows the growth of distinct clauses in these
-files and item 1406 the repeated conclusions, and item 823 follows both.
+removes only part of the work. Item 1405 addresses distinct clause growth through
+[cases over the universal property](#item-1405-cases-over-the-universal-property).
+Item 1406 follows the repeated conclusions. Sharing disjunctive root facts requires
+its own completeness argument.
 
 #### Item 1075: binary splitting over disjunctive equalities of constants
 
@@ -6606,6 +6610,64 @@ HermiT taxonomy oracle and the exact individual instances of `shoi-042` with zer
 axioms and no fallback. Across all 50 `shoi` fixtures with both switches on, all 50
 complete within the 524,288 bound with zero taxonomy differences against the checked-in
 HermiT oracles. Benchmark-host timings remain for default-on qualification under item 823.
+
+#### Item 1405: cases over the universal property
+
+A full rooted run without counting can try cases over class expressions that use the
+universal object property. `SPARKLES_ROOTED_TOP_CASES=1` enables the route. The
+classifier starts over the existing hub rewriting. When that run reaches the split
+probe, it can replace the hub with explicit cases. Ontologies outside the supported
+shape or case limits continue along the usual rooted route.
+
+The expression `∃top.C` denotes the whole domain when `C` has an instance and the
+empty class otherwise. The classifier uses the same decision for the dual
+`∀top.¬C`. It substitutes the class constants from the innermost expression
+outwards. The empty case requires `C ⊑ ⊥`. The nonempty case requires an existential
+assertion through a fresh role at an existing named individual, unless the other
+axioms of the case already entail that `C` has an instance. An assertion or
+inclusion from `owl:Thing` can fix a decision before enumeration. Its condition
+is carried into the rewritten case and uses the same entailment check. Each
+original model selects a case by these truth values and extends to it by choosing witnesses for the
+fresh role. Each case model satisfies the original expressions by the same induction
+on nesting. The fresh role leaves the named signature intact.
+
+An object-property key can omit a universal role because its named subjects already
+share a named value through that role. When every key role is universal, a fresh role
+links each original named individual to one original named anchor. All the key's
+candidate subjects share that value. The classifier also removes a key role if a
+remaining subproperty supplies its shared named value. It omits a key when another
+key over the same class or `owl:Thing` already makes its condition sufficient for
+equality. The key reduction uses every name of the original ontology.
+
+Case simplification keeps the equivalence of an original class with `owl:Thing`
+when the case proves that equivalence. A universal restriction into `owl:Thing`
+simplifies to `owl:Thing`. Repeated operands of disjointness remain repeated. For a
+role whose range is contained in `{u, v}`, a case can also decide whether each named
+target belongs to a class `C`. Then `∃r.¬C` is equivalent to the disjunction of
+has-value restrictions to the targets outside `C`. Its dual universal restriction
+uses the complement of that disjunction. The range certificate remains in each
+case. These equivalences apply through nested class expressions because they
+preserve the extension of each substituted expression.
+
+The probe, case tree, merge restarts and equality splits share one frozen work bound,
+deadline and memory ledger. Equalities the probe proves between original names
+hold in every case and initialize their partitions. The generated hub remains in
+the probe. The classifier intersects closed original-signature
+entailments across the consistent leaves. A completed Horn or OWL 2 EL leaf can
+contribute. An incomplete leaf prevents a complete split answer. Declarations
+preserve names erased from logical axioms by substitution. An individual that has
+no remaining occurrence or real nominal context receives the types entailed for
+`owl:Thing`. The model partition preserves the original entailments. The
+completeness of the implemented rooted calculus remains open under item 823.
+
+With shared facts, merging, named equality splitting and known-atom equality pruning
+enabled, all 36 item 805 inputs from the original work-bound cohort complete within
+524,288 conclusions on one thread and on four eager threads. They match HermiT's
+consistency, unsatisfiable classes and named subsumption pairs. Without the
+universal-property cases, 13 of these files complete with the other switches set.
+With only shared facts and merging set, three complete. The aggregate work includes
+the original probe and every branch and restart. Item 1500 follows the work
+cost on inputs that already have a cheap named equality split.
 
 ### Anonymous individuals and top-property inclusions
 
