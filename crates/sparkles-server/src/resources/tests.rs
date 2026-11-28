@@ -2378,3 +2378,110 @@ async fn export_manifest_check_honors_cancellation_and_deadline() {
     );
     assert!(matches!(timed_out, Err(sparkles::Error::Timeout)));
 }
+
+#[tokio::test]
+async fn in_memory_manifest_ring_eviction_forgets_annotation_and_missing_record_fails_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let restricted_body = b"<urn:r> <urn:p> <urn:secret> .\n";
+    let served = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            restricted_body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.write_all(restricted_body).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let opts = StoreOptions {
+        memory_commit_ring: 2,
+        ..StoreOptions::default()
+    };
+    let mut st = AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap();
+    st.outbound.allow_private = true;
+    st.license_policy = license::Policy::Enforce;
+    let ds = st.attach("ds", DbType::Memory, None).unwrap();
+    let st = Arc::new(st);
+    let app = crate::http::router(st.clone());
+
+    let created = send(
+        &app,
+        req(
+            "POST",
+            "/$/resources",
+            Some(json!({
+                "id": "restricted", "kind": "source", "title": "restricted", "license": "CC-BY-NC-4.0",
+                "versions": [{"version": "1", "distributions": [{
+                    "url": format!("http://{addr}/restricted.nt"), "sha256": recipe::hash(restricted_body)
+                }]}]
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let accepted = send(
+        &app,
+        req("POST", "/$/resources/restricted/acceptance", None),
+    )
+    .await;
+    assert!(accepted.status.is_success(), "{}", accepted.text());
+
+    let loaded = send(
+        &app,
+        req(
+            "POST",
+            "/$/sources/ds/load",
+            Some(json!({
+                "format": 1, "kind": "recipe",
+                "inputs": [{"source": {"resource": "restricted", "version": "1"}, "graph": "urn:r"}]
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(loaded.status, StatusCode::OK, "{}", loaded.text());
+    let load_seq = loaded.json()["receipt"]["commit"]["seq"].as_u64().unwrap();
+    served.await.unwrap();
+
+    // While retained in the ring, a missing in-memory manifest record fails closed.
+    let catalog = st.resources.read().unwrap();
+    let fresh_resources = Resources::at_dir(Path::new(""));
+    let snap = ds.store.snapshot();
+    let cut = export::DatasetCut {
+        name: "ds",
+        main: &ds.store,
+        selected: &ds.store,
+        commit: snap.commit,
+        versions: export::Versions::Current,
+    };
+    let mut includes = export::snapshot_coverage(&snap, None, export::GraphSelection::All);
+    assert!(
+        cut.blocked(&fresh_resources, Some(&catalog), &mut includes)
+            .unwrap()
+    );
+
+    // Advancing past memory_commit_ring=2 forgets the manifest annotation (same pruning boundary as item 1391).
+    for i in 0..3 {
+        let update = Request::builder()
+            .method("POST")
+            .uri("/ds/update")
+            .header(header::CONTENT_TYPE, "application/sparql-update")
+            .body(Body::from(format!(
+                "INSERT DATA {{ <urn:bump{i}> <urn:p> <urn:o> }}"
+            )))
+            .unwrap();
+        assert!(send(&app, update).await.status.is_success());
+    }
+    assert!(ds.store.commit(load_seq).is_none());
+    assert!(
+        !ds.store
+            .source_manifest_commits(ds.store.head_commit().seq, 10)
+            .contains(&load_seq)
+    );
+}

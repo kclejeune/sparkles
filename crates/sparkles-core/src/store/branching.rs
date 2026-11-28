@@ -510,6 +510,46 @@ impl MergeLog {
     }
 }
 
+#[cfg(test)]
+mod merge_log_tests {
+    use super::*;
+
+    fn rec(seq: u64) -> MergeRec {
+        MergeRec {
+            seq,
+            source: CommitRef {
+                branch_id: uuid::Uuid::nil(),
+                seq,
+            },
+            resolved: 0,
+            flags: MERGE_REPLAYED,
+        }
+    }
+
+    #[test]
+    fn merge_log_latest_in_respects_half_open_bounds() {
+        let mut log = MergeLog::default();
+        assert_eq!(log.latest_in(0, 0), None);
+        assert_eq!(log.latest_in(0, 10), None);
+
+        log.recs = vec![rec(3), rec(7), rec(12)];
+        // Empty or inverted half-open intervals always return None.
+        assert_eq!(log.latest_in(7, 7), None);
+        assert_eq!(log.latest_in(8, 7), None);
+        // Exact lower boundary `after` is excluded; exact upper boundary `through` is included.
+        assert_eq!(log.latest_in(3, 6), None);
+        assert_eq!(log.latest_in(3, 7), Some(7));
+        assert_eq!(log.latest_in(6, 7), Some(7));
+        assert_eq!(log.latest_in(7, 11), None);
+        // Before first entry, between entries, and past last entry.
+        assert_eq!(log.latest_in(0, 2), None);
+        assert_eq!(log.latest_in(0, 3), Some(3));
+        assert_eq!(log.latest_in(0, 10), Some(7));
+        assert_eq!(log.latest_in(0, 100), Some(12));
+        assert_eq!(log.latest_in(12, 100), None);
+    }
+}
+
 // ----------------------------------------------------------- store identity ------
 
 /// The identity of a branch store (not `main`).

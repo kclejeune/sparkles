@@ -156,9 +156,9 @@ in force. A fork uses its ancestor cut from main, and a branch that merges or re
 after its fork checks retained main manifests through main's head. At a merge or replay,
 any graph with a retained source manifest at or before the break has unknown provenance
 until a new verified replacement settles it. Read routes need a verified manifest to
-attribute source terms to a graph. If pruning removes the commit annotation, the gate can
-still apply catalog declarations, and item 1391 tracks retaining source provenance past
-pruning. If a retained manifest sidecar is unreadable before the selected graphs are
+attribute source terms to a graph. If pruning or in-memory commit-ring eviction removes the commit annotation, the gate
+can still apply catalog declarations, and item 1391 tracks retaining source provenance
+past pruning. If a retained manifest sidecar is unreadable before the selected graphs are
 settled, the server logs a warning and fails closed on unresolved visible data instead of
 falling back to an older manifest. Per-commit Git exports check the selected range.
 Repository backup creation also checks older source manifests because a backup can
@@ -370,10 +370,10 @@ The header read runs through `CallerContext::read_options`, so it meets the serv
 query timeout and budgets. The install writes through the prefixes settings kind. The
 administrative routes read the file under one lock and parse at most 16 MiB per
 request. Export checks on Unix reuse one parsed catalog while the file's identity
-and timestamps match, so they also pick up operator edits. Commit catalogs and merge
-logs index the sequence numbers of retained merges, cherry-picks, reverts and replays
-in memory. The index adds one sequence number per break and lets source checks find a
-break without paging through ordinary commits.
+and timestamps match, so they also pick up operator edits. Commit catalogs index the
+sequence numbers of retained merges, cherry-picks and reverts in memory, adding one
+sequence number per break. Replays are found through the merge records the store
+already keeps in memory.
 
 A version of a dataset resource can record its graphs and their sources by hand.
 Phase 2 can also load that record as a recipe and record its provenance automatically.

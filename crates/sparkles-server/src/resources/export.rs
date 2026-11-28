@@ -447,9 +447,10 @@ impl DatasetCut<'_> {
                 let next = seq.checked_sub(1);
                 let Ok(manifest) = load::read_manifest_for_export(resources, self.main, seq) else {
                     if !history && self.main.root().is_none() && self.main.commit(seq).is_none() {
-                        // In-memory commit ring eviction drops older manifests; the
-                        // pruned-prefix break already covers commits below the ring.
-                        return Ok(false);
+                        // Concurrent in-memory commit-ring eviction dropped the manifest
+                        // record between listing source manifests and reading it. Fail
+                        // closed on unresolved visible data without logging a warning.
+                        return includes(Graphs::Any);
                     }
                     tracing::warn!(
                         target: "sparkles::resources",
