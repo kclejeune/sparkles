@@ -4,6 +4,34 @@ This report is a manual import of the retained run records and includes
 working measurements where noted. Read the [methodology](README.md) with
 each result.
 
+## Rooted maximal literal selection
+
+The item 1524 development comparison uses the release `el_classify` example
+with Rust 1.99.1 and Boxington 1.29.1 on Boat worker `bx_pndjna7a`. The
+baseline is commit `bbec62eb2`. Both builds use one thread and the same
+rooted options per input. A selector diagnostic also compares the two
+algorithms in one release binary, with the selector from source blob
+`9801bb39` and the original pairwise loop. It reuses a warmed output vector,
+orders successor and ground keys in ascending order, and checks each head's
+selected literals before timing. The times are approximate development
+measurements.
+
+| Head of 128 atoms | Pairwise median per head | New selector median per head |
+|---|---:|---:|
+| Named classes over the local variable | 253.8 µs | 1.26 µs |
+| Atoms over successors | 166.0 µs | 2.87 µs |
+| Function-free ground atoms | 79.2 µs | 2.60 µs |
+
+The selector diagnostic also covers widths 1, 2, 4, 8, 32 and 512, with mixed
+and equality heads as controls. The direct two-literal path took 25.4 ns
+against 39.6 ns for a pairwise ground head. The whole-classification comparison
+uses generated disjunctions over 2 to 256 named classes at a local variable,
+an individual, or an existential filler. All 15 generated ontologies and five
+checked-in rooted fixtures give identical taxonomies, status and conclusion
+counts against the baseline. With 128 alternatives the median classification
+time fell from 88.8 to 79.0 ms at the local variable, from 99.6 to 90.7 ms at the
+individual, and from 96.0 to 80.6 ms in the existential filler.
+
 ## Rooted at-most agreement
 
 The release classifier on Boat `bx_9cw43z44` classified 3,000 generated ontologies in

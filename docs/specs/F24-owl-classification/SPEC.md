@@ -497,6 +497,15 @@ with four recorded departures from the journal's rules, a work bound past which 
 gives its default answer, and 45 of the 50 `shoi` fixtures exact against HermiT. The five
 fixtures that passed the bound were item 822, and the default is item 823.
 
+Item 1524 selects rooted head maxima in linear time for atoms over `x` alone, atom
+heads with a successor term, and function-free ground atom heads under the shared
+ground order. Atom comparisons cancel their common truth term. The remaining
+predicate order puts successor atoms above all other atoms, ties named classes over
+`x`, and compares ground atoms by canonical predicate and arguments. Selection
+retains every maximal literal in head order. Heads with an equality or a disequality
+and other mixed heads use the pairwise order. The [development comparison](../../benchmarks/el-classification/RESULTS.md#rooted-maximal-literal-selection)
+checks taxonomy, status and work counts on rooted fixtures.
+
 Item 805 delivers keys over object properties and the universal object property in rooted
 runs, as [nominals in the disjunctive rules](#nominals-in-the-disjunctive-rules) describes.
 A key becomes class axioms that mark the values of each named individual with a universal

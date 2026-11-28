@@ -938,7 +938,31 @@ impl Clause {
     pub fn maximal_rooted(&self, o: &Rooted, out: &mut Vec<Lit>) {
         out.clear();
         let head = self.head();
+        match head {
+            [] => return,
+            &[only] => {
+                if !Rooted::over_y(o.view(only)) {
+                    out.push(only);
+                }
+                return;
+            }
+            &[first, second] => {
+                let a = o.view(first);
+                let b = o.view(second);
+                if !Rooted::over_y(a) && !o.gt(b, a) {
+                    out.push(first);
+                }
+                if !Rooted::over_y(b) && !o.gt(a, b) {
+                    out.push(second);
+                }
+                return;
+            }
+            _ => {}
+        }
         let views: Vec<XLit> = head.iter().map(|&l| o.view(l)).collect();
+        if o.atom_maxima(head, &views, out) {
+            return;
+        }
         for (i, &v) in views.iter().enumerate() {
             if Rooted::over_y(v) {
                 continue;
@@ -1227,6 +1251,45 @@ impl Rooted<'_> {
         }
     }
 
+    /// Selects maxima when the atom order on this head reduces to comparing keys.
+    /// Atom literals share the truth term, so their comparison is the predicate order.
+    fn atom_maxima(&self, head: &[Lit], views: &[XLit], out: &mut Vec<Lit>) -> bool {
+        let mut has_succ = false;
+        let mut all_x = true;
+        let mut all_ground = self.ground_total;
+        for &p in views {
+            if matches!(p, XLit::Eq(..) | XLit::Ne(..)) {
+                return false;
+            }
+            if !has_succ {
+                let group = Self::group(p);
+                has_succ = group == Group::Succ;
+                all_x &= group == Group::X;
+                all_ground = all_ground && group == Group::Const && Self::plain_ground(p);
+            }
+        }
+
+        let atoms = head.iter().copied().zip(views.iter().copied());
+        if has_succ {
+            // The ground override cannot compare a successor atom to any other atom.
+            // The predicate order puts every successor atom above every other group.
+            maxima_by_key(
+                atoms
+                    .filter(|&(_, p)| Self::group(p) == Group::Succ)
+                    .map(|(l, p)| (l, Self::succ_key(p))),
+                out,
+            );
+        } else if all_x {
+            // The None key ties all named classes.
+            maxima_by_key(atoms.map(|(l, p)| (l, self.x_key(p))), out);
+        } else if all_ground {
+            maxima_by_key(atoms.map(|(l, p)| (l, self.ground_key(p))), out);
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// `a ≻ b` on literals: the multiset extension of the order on terms, and with
     /// `ground_total` the shared order on two ground literals.
     pub fn gt(&self, a: XLit, b: XLit) -> bool {
@@ -1268,6 +1331,17 @@ impl Rooted<'_> {
     /// selected, since Eq rewrites its x.
     pub fn over_y(l: XLit) -> bool {
         matches!(l, XLit::Atom(..) | XLit::Role(..)) && Rooted::group(l) == Group::Y
+    }
+}
+
+/// Finds the greatest key before writing any ties so the output only grows for maxima.
+fn maxima_by_key<K: Ord>(atoms: impl Iterator<Item = (Lit, K)> + Clone, out: &mut Vec<Lit>) {
+    if let Some(best) = atoms.clone().map(|(_, key)| key).max() {
+        for (lit, key) in atoms {
+            if key == best {
+                out.push(lit);
+            }
+        }
     }
 }
 
@@ -2334,10 +2408,10 @@ impl Store {
     }
 
     /// Upper bound on additional temporary scratch `(views_bytes, max_peak_add)` needed above
-    /// `max`'s current capacity to compute the maximal literals of clause `id` into `max`
-    /// (in a rooted run `maximal_rooted` allocates a `Vec<XLit>` of views and can grow `max`
-    /// up to `head.len()`, whose final reallocation holds consecutive capacities simultaneously
-    /// under the old/new overlap model).
+    /// `max`'s current capacity to compute the maximal literals of clause `id` into `max`.
+    /// In a rooted run `maximal_rooted` can allocate a `Vec<XLit>` of views and can grow `max`
+    /// up to `head.len()`. The final reallocation holds consecutive capacities simultaneously
+    /// under the old/new overlap model.
     pub fn next_scratch_bound(
         &self,
         id: u32,
@@ -3045,9 +3119,8 @@ mod tests {
         }
     }
 
-    /// An index with two named classes, a fresh class and an existential restriction, for
-    /// the rooted order's ranks.
-    fn ranked() -> (Index, [Ex; 4]) {
+    /// An index with expressions from different ranks of the rooted order.
+    fn ranked() -> (Index, [Ex; 6]) {
         use super::super::index::{Axioms, Interner, RoleName};
         use crate::model::{Class, ObjectProperty};
         let mut it = Interner::new();
@@ -3056,8 +3129,10 @@ mod tests {
         let fresh = it.node(Node::Fresh(0));
         let r = it.role(RoleName::Object(ObjectProperty::new("urn:t:r")));
         let e = it.node(Node::Exist(r, a));
+        let diagonal = it.node(Node::SelfLoop(r));
+        let datatype = it.node(Node::DtAtom(0));
         let ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
-        (ix, [a, b, fresh, e])
+        (ix, [a, b, fresh, e, diagonal, datatype])
     }
 
     /// Every literal of a small signature, by where it can occur: those of a context other
@@ -3141,7 +3216,7 @@ mod tests {
     }
 
     fn strict_order(ground_total: bool) {
-        let (ix, [a, b, fresh, e]) = ranked();
+        let (ix, [a, b, fresh, e, ..]) = ranked();
         let lits = Lits::default();
         let o = Rooted {
             ix: &ix,
@@ -3182,7 +3257,7 @@ mod tests {
     #[test]
     fn the_rooted_order_keeps_the_admissibility_conditions() {
         use RTerm::*;
-        let (ix, [a, b, fresh, e]) = ranked();
+        let (ix, [a, b, fresh, e, ..]) = ranked();
         let lits = Lits::default();
         let o = Rooted {
             ix: &ix,
@@ -3252,7 +3327,7 @@ mod tests {
     #[test]
     fn the_shared_ground_order_is_total_and_adds_only_ground_comparisons() {
         use RTerm::*;
-        let (ix, [a, b, fresh, e]) = ranked();
+        let (ix, [a, b, fresh, e, ..]) = ranked();
         let lits = Lits::default();
         let weak = Rooted {
             ix: &ix,
@@ -3299,7 +3374,7 @@ mod tests {
     #[test]
     fn a_rooted_clause_keeps_every_incomparable_maximal_literal() {
         use RTerm::*;
-        let (ix, [a, b, fresh, e]) = ranked();
+        let (ix, [a, b, fresh, e, ..]) = ranked();
         let lits = Lits::default();
         let o = Rooted {
             ix: &ix,
@@ -3351,6 +3426,108 @@ mod tests {
         let c = Clause::new(vec![], vec![Lit::y(a), Lit::ry(4), l(XLit::Eq(X, Y))]);
         c.maximal_rooted(&o, &mut max);
         assert!(max.is_empty(), "{max:?}");
+    }
+
+    #[test]
+    fn rooted_maxima_match_pairwise_selection() {
+        use RTerm::*;
+        let (ix, [a, b, fresh, e, diagonal, datatype]) = ranked();
+        let lits = Lits::default();
+        let local = [
+            XLit::Atom(a, X),
+            XLit::Atom(b, X),
+            XLit::Atom(fresh, X),
+            XLit::Atom(e, X),
+            XLit::Atom(diagonal, X),
+            XLit::Atom(datatype, X),
+            XLit::Role(4, X, X),
+        ];
+        let successor = [
+            XLit::Atom(a, Fx(1)),
+            XLit::Atom(datatype, Fx(1)),
+            XLit::Role(4, X, Fx(1)),
+            XLit::Role(5, Fx(2), Fx(2)),
+            XLit::Atom(a, Fc(1, 0)),
+            XLit::Role(5, Fc(1, 1), C(0)),
+        ];
+        let ground = [
+            XLit::Atom(a, C(0)),
+            XLit::Atom(a, C(1)),
+            XLit::Atom(b, C(0)),
+            XLit::Atom(datatype, C(0)),
+            XLit::Role(4, C(0), C(1)),
+            XLit::Role(5, C(1), C(0)),
+            XLit::Role(5, C(1), C(1)),
+        ];
+        let other = [
+            XLit::Atom(a, Y),
+            XLit::Role(5, X, Y),
+            XLit::Role(4, Y, Y),
+            XLit::Role(4, X, C(0)),
+            XLit::Role(4, Y, C(0)),
+            XLit::Eq(X, Y),
+            XLit::Eq(X, C(0)),
+            XLit::Eq(X, C(1)),
+            XLit::Eq(Fc(1, 0), C(1)),
+            XLit::Ne(C(0), C(1)),
+            XLit::Ne(Fx(1), Y),
+        ];
+        let encode = |p| match lits.lit(p, inv) {
+            Made::Lit(lit) => lit,
+            other => panic!("unexpected {other:?} for {p:?}"),
+        };
+        assert_eq!(
+            encode(XLit::Role(4, C(0), C(1))),
+            encode(XLit::Role(5, C(1), C(0))),
+            "the inverse spellings coalesce"
+        );
+        let small: Vec<_> = [&local[..], &successor, &ground, &other]
+            .into_iter()
+            .flatten()
+            .copied()
+            .map(encode)
+            .collect();
+
+        for ground_total in [false, true] {
+            let order = Rooted {
+                ix: &ix,
+                lits: &lits,
+                inv: &inv,
+                ground_total,
+            };
+            let mut actual = vec![Lit::x(b)];
+            let mut check = |head| {
+                let clause = Clause::new(vec![], head);
+                let head = clause.head();
+                let expected: Vec<_> = head
+                    .iter()
+                    .copied()
+                    .filter(|&lit| {
+                        let p = order.view(lit);
+                        !Rooted::over_y(p)
+                            && !head.iter().any(|&other| order.gt(order.view(other), p))
+                    })
+                    .collect();
+                clause.maximal_rooted(&order, &mut actual);
+                // Preserving the ordered literals also preserves every selection bit by head index.
+                assert_eq!(actual, expected, "ground_total={ground_total}, {head:?}");
+            };
+
+            check(vec![]);
+            for (i, &first) in small.iter().enumerate() {
+                check(vec![first]);
+                for (j, &second) in small.iter().enumerate().skip(i + 1) {
+                    check(vec![first, second]);
+                    for &third in &small[j + 1..] {
+                        check(vec![first, second, third]);
+                    }
+                }
+            }
+            for shape in [&local[..], &successor, &ground] {
+                check(shape.iter().copied().map(encode).collect());
+            }
+            check(small.clone());
+        }
     }
 
     #[test]
@@ -3419,7 +3596,7 @@ mod tests {
     #[test]
     fn a_rooted_store_indexes_every_maximal_literal() {
         use RTerm::*;
-        let (ix, [a, b, _, e]) = ranked();
+        let (ix, [a, b, _, e, ..]) = ranked();
         let lits = Lits::default();
         let o = Rooted {
             ix: &ix,
