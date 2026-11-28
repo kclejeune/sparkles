@@ -6497,10 +6497,10 @@ subsumptions on `ore_ont_12698` and 10 on `ore_ont_9540`, with the same named cl
 and zero extra subsumptions.
 
 At 8,388,608 on one thread `ore_ont_12698` still exhausted the bound. Before fallback
-the baseline charged 7,368,316 work units for the marker repair and the first prototype
-charged 7,896,373. The base trace also held 212,306 universal and 57,109 Pred
+the baseline charged 7,368,316 work units for the marker repair and the prototype
+charged 7,896,379. The base trace also held 212,306 universal and 57,109 Pred
 conclusions, including 49,863 conditional Pred conclusions. With the marker repair
-disabled as a diagnostic, the baseline finished after 1,735,622 charges and the first
+disabled as a diagnostic, the baseline finished after 1,735,622 charges and the
 prototype after 609,474. Both still missed four HermiT subsumptions. On `ore_ont_9540`,
 the wider run stopped at the DL memory budget with either representation, also with
 the marker repair disabled. The baseline trace contained 550,827 role-unit deliveries
