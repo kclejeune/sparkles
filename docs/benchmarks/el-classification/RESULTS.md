@@ -34,6 +34,44 @@ their conclusions. Total DL work increased by 7.2% and 17.5%. A maximum of two w
 three neighbours can introduce three alternative equalities into subsequent inferences.
 Item 1232 tracks the cost of repeated products.
 
+## Universal holder lookup on ORE 2015 DL development files
+
+Release builds used Rust 1.99.1, Boxington 1.29.1 and baseline `a5dfb7c4aa` on Boat worker
+`bx_6924hp6p` with one thread and a 524,288-conclusion bound. The census
+selected 22 development files with universal and union syntax or as controls.
+Every file ran in ordinary and counting mode, and four also ran in rooted
+mode. The counters cover ordinary successor edges with a clause store. They
+include work from disjunctive attempts that fell back to a lower tier.
+
+| Mode | Runs that reached the stored-holder lookup | Keys before filtering | Keys after filtering | Non-unit holders matching the edge role | Conditional conclusions emitted |
+|---|---:|---:|---:|---:|---:|
+| Ordinary | 2 of 22 | 373,949 | 163,256 | 13,219 | 401,691 |
+| Counting | 2 of 22 | 730,607 | 341,750 | 27,588 | 953,458 |
+| Rooted | 1 of 4 | 380 | 80 | 0 | 0 |
+
+The ordinary runs with activity were `ore_ont_541` and `ore_ont_12141`.
+`ore_ont_12698` did no stored-holder work at this call site on the ordinary,
+counting or rooted routes in this census.
+
+A prototype indexed holders by required role and probed the applicable postings
+when their cost estimate was at most half a local scan. On the 5,526 ordinary
+calls where it qualified, it visited 33,871 postings. The bit filter alone
+left 158,450 local keys to consider on those calls.
+
+Each timing group used six interleaved rounds of fresh processes. All 54
+runs agreed on taxonomy bytes, completion and fallback flags, and work
+counters. Both modes of `ore_ont_541` fell back at the work bound. The
+classification time includes the disjunctive attempts before fallback.
+
+| Input and mode | Baseline median, ms | Bit median, ms | Reverse index median, ms | Paired reverse index to bit median |
+|---|---:|---:|---:|---:|
+| `ore_ont_541`, ordinary | 1,593.406 | 1,594.201 | 1,569.306 | 1.004 |
+| `ore_ont_541`, counting | 6,134.967 | 5,901.545 | 5,950.612 | 0.998 |
+| `ore_ont_12141`, ordinary | 35.224 | 33.735 | 34.375 | 1.046 |
+
+These Boat timings are approximate. The paired ratios varied in direction on
+all three groups. The packed bit is the shipped lookup optimization.
+
 ## Rooted equality pruning on ORE 2015 DL development files
 
 This Boat census is a working measurement of derived work and taxonomy

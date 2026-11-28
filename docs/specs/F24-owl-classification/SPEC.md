@@ -91,6 +91,19 @@ The equality cut preserves the conclusions of the implemented calculus and polls
 for stops while scanning redundant partners. It remains opt-in while routing
 and work-bound failures leave development taxonomies incomplete.
 
+**Item 1523** filters ordinary-edge universal holders.
+
+The disjunctive classifier records one bit per indexed expression during the
+existing pass over universal consequences. An ordinary successor edge excludes
+holders with no consequences before copying and sorting the processed holder
+keys. The pass covers explicit universals, automaton transitions and
+propagations from negative existentials. The rule still expands the retained
+holders in ascending expression order and visits each matching consequence and
+each live clause in its original order. Expressions outside the bit table keep
+the ordinary lookup. Each index charges the bit table at eight bytes per group
+of up to 64 expressions. The [development census](../../benchmarks/el-classification/RESULTS.md#universal-holder-lookup-on-ore-2015-dl-development-files)
+records the remaining keys and the cost of a selective reverse index.
+
 Item 719 adds partial-classification controls and display to the Ontology Workbench. Both the explicit inferred-tree run and the class frame accept a partial-answer toggle, a microsecond-precision bounded deadline in seconds sent as the `timeout` query parameter (blank omits the override and uses the server default) and the `cautious` or `eager` expansion strategy on `POST /$/ontology/{ds}/classify`. When a partial answer returns, the Workbench displays the partial status with its tier, open-class count and any excluded-axiom or unmapped-triple gaps, marks classes in the `incomplete` set as open in the inferred class tree (including accessible row names) and marks the selected class from `entity.incomplete` or `frame.incomplete` in the class frame, while rendering `unknown` consistency distinctly from `consistent` and `inconsistent` verdicts. Partial tree responses keep only their first page with a single-page partial truncation notice distinct from the 50,000-node browser cap, and open-class list sample caps are reported on both partial and finished incomplete runs. Both the explicit tree and the class frame reject unrequested partial answers, and the class frame also rejects any partial projection that advertises shared retention.
 
 Integer, decimal and rational literals use exact arbitrary-precision canonical values,

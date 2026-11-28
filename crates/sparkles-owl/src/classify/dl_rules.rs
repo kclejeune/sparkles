@@ -79,6 +79,9 @@ pub struct DlIx {
     reach: Vec<bool>,
     /// for each role, the existential restrictions whose role is below it, by id
     below: Vec<Vec<Ex>>,
+    /// One bit per expression that can produce a row in `alls`. Unindexed ids
+    /// are kept by the lookup, including the padding bits in the last word.
+    has_universal: Box<[u64]>,
     /// whether the run takes a number restriction, so that successor terms can be equal
     pub counting: bool,
     /// the first qualified role; qualified role k is `base + 2k`, its inverse `base + 2k + 1`
@@ -161,8 +164,12 @@ impl DlIx {
         // get lists, so that a role with many superroles costs nothing for the others
         let mut wanted = vec![false; n];
         let mut ps = Vec::new();
+        d.has_universal = vec![!0; nodes.div_ceil(64)].into_boxed_slice();
         for e in 0..nodes as Ex {
             alls(ix, e, &mut ps);
+            if ps.is_empty() {
+                d.has_universal[e as usize / 64] &= !(1 << (e % 64));
+            }
             for &(r, _) in &ps {
                 if let Some(w) = wanted.get_mut(r as usize) {
                     *w = true;
@@ -445,9 +452,17 @@ impl DlIx {
         !self.counting || self.carry.get(t as usize).copied().unwrap_or(false)
     }
 
+    #[inline]
+    fn may_have_universal(&self, e: Ex) -> bool {
+        self.has_universal
+            .get(e as usize / 64)
+            .is_none_or(|word| word & (1 << (e % 64)) != 0)
+    }
+
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
         let mut total = table_bytes(self.hyp.capacity(), 8) * 2
             + self.reach.len()
+            + std::mem::size_of_val(self.has_universal.as_ref())
             + self.quals.capacity() * 8
             + table_bytes(self.quals_of.capacity(), 32)
             + table_bytes(self.atmost.capacity(), 12)
@@ -530,6 +545,7 @@ impl DlIx {
                 .map(|v| 32 + v.len() * 4)
                 .sum::<usize>()
             + self.reach.len()
+            + std::mem::size_of_val(self.has_universal.as_ref())
             + self.below.iter().map(|v| 24 + v.len() * 4).sum::<usize>()
             + self.quals.len() * 8
             + table_bytes(self.quals_of.len(), 32)
@@ -5659,7 +5675,13 @@ fn univ_over<S: Sink>(
         }
     }
     let Some(d) = dl(st) else { return true };
-    let mut holders: Vec<Ex> = d.store.by_x.keys().copied().collect();
+    let mut holders: Vec<Ex> = d
+        .store
+        .by_x
+        .keys()
+        .copied()
+        .filter(|&b| dx.may_have_universal(b))
+        .collect();
     holders.sort_unstable();
     let mut ps = Vec::new();
     for b in holders {
@@ -8791,6 +8813,242 @@ mod tests {
 
     fn side(head: &[Ex]) -> Side {
         (Vec::new(), head.iter().map(|&a| Lit::x(a)).collect())
+    }
+
+    /// The ordinary-edge rule before filtering the processed holder keys.
+    fn univ_over_scan(ix: &Index, st: &State, f: Ex, r: Role, prem: &Side) -> Vec<Side> {
+        let dx = dix(ix);
+        let mut out = Vec::new();
+        if r >= dx.base {
+            return out;
+        }
+        for &(s, x) in &st.props {
+            if let Some(t) = ix.roles.inv(s)
+                && (dx.counting || dx.reaches(t))
+                && dx.carries(t)
+                && ix.roles.sub(r, t)
+            {
+                out.push(with_exact(prem, Lit::f(f, x)));
+            }
+        }
+        let store = &dl(st).unwrap().store;
+        let mut holders: Vec<_> = store.by_x.keys().copied().collect();
+        holders.sort_unstable();
+        let mut ps = Vec::new();
+        for b in holders {
+            if st.subs.contains(&b) {
+                continue;
+            }
+            alls(ix, b, &mut ps);
+            for &(t, c) in &ps {
+                if ix.roles.sub(r, t) {
+                    for id in store.with_x(b) {
+                        let cl = &store.clauses[id as usize].c;
+                        out.push(merge_parts(
+                            prem,
+                            cl.body(),
+                            cl.head(),
+                            Some(Lit::x(b)),
+                            Some(Lit::f(f, c)),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ordinary_universals_match_the_unfiltered_holder_scan() {
+        use super::super::dl_clause::Rooted;
+        use super::super::dl_norm::{Allowed, normalize};
+        use super::super::index::{Axioms, Interner};
+        use crate::model::{Class, ObjectProperty};
+        use std::fmt::Write;
+
+        for dense in [false, true] {
+            let mut inclusions = String::new();
+            if dense {
+                for (i, sub) in ["p", "q", "r", "s"].into_iter().enumerate() {
+                    for sup in &["p", "q", "r", "s"][i + 1..] {
+                        writeln!(inclusions, "SubObjectPropertyOf(:{sub} :{sup})").unwrap();
+                    }
+                }
+            } else {
+                inclusions.push_str("SubObjectPropertyOf(:p :s)");
+            }
+            let doc = crate::ofn_read::parse(&format!(
+                "Prefix(:=<http://ex.org/>) Ontology(
+                    {inclusions}
+                    TransitiveObjectProperty(:t)
+                    SubClassOf(:A ObjectUnionOf(:B ObjectAllValuesFrom(:t :C)))
+                    SubClassOf(:A ObjectAllValuesFrom(:p :C))
+                    SubClassOf(:A ObjectAllValuesFrom(:s :C))
+                    SubClassOf(:A ObjectAllValuesFrom(:s :D))
+                    SubClassOf(:A ObjectSomeValuesFrom(:p :D))
+                    SubClassOf(ObjectSomeValuesFrom(ObjectInverseOf(:p) :N) :C)
+                    SubClassOf(ObjectSomeValuesFrom(ObjectInverseOf(:s) :N) :D)
+                )"
+            ))
+            .unwrap();
+            let mut it = Interner::new();
+            let mut ax = Axioms::default();
+            let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+            for kind in &kinds {
+                super::super::index::normalize(kind, &mut it, &mut ax);
+            }
+            let (_, dl_ax) = normalize(
+                &kinds,
+                &mut it,
+                &mut ax,
+                None,
+                &|| false,
+                Allowed::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let named = |name| Class::new(format!("http://ex.org/{name}"));
+            let [a, b, c, d, negative] =
+                ["A", "B", "C", "D", "N"].map(|name| it.class_ex(&named(name)).unwrap());
+            let property = |name| ObjectProperty::new(format!("http://ex.org/{name}"));
+            let p = it.object_role_id(&property("p")).unwrap();
+            let s = it.object_role_id(&property("s")).unwrap();
+            let plain = it.get(&Node::Forall(p, c)).unwrap();
+            let covering = it.get(&Node::Forall(s, c)).unwrap();
+            let unit = it.get(&Node::Forall(s, d)).unwrap();
+            let f = it.get(&Node::Exist(p, d)).unwrap();
+            let transition = ax
+                .subs
+                .iter()
+                .find_map(|&(source, universal)| {
+                    (matches!(it.nodes[source as usize], Node::Fresh(_))
+                        && matches!(
+                            it.nodes[universal as usize],
+                            Node::Forall(_, target) if matches!(it.nodes[target as usize], Node::Fresh(_))
+                        ))
+                    .then_some(universal)
+                })
+                .expect("normalization generates a transition between automaton states");
+
+            ax.dl = Some(Box::new(dl_ax));
+            for rooted in [false, true] {
+                if rooted {
+                    ax.dl.as_mut().unwrap().root = Some(it.fresh_class());
+                }
+                let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+                let dx = dix(&ix);
+                assert!(dx.may_have_universal(negative));
+                assert!(dx.may_have_universal(transition));
+                assert!(!dx.may_have_universal(b));
+                assert!(dx.may_have_universal(it.nodes.len() as Ex));
+                assert!(dx.may_have_universal(it.nodes.len().div_ceil(64) as Ex * 64));
+
+                let mut st = State::default();
+                let store = &mut ds(&mut st).store;
+                for (holder, condition) in [
+                    (transition, a),
+                    (plain, b),
+                    (covering, b),
+                    (negative, a),
+                    (unit, a),
+                    (b, a),
+                    (plain, d),
+                    (plain, c),
+                ] {
+                    let mut head = vec![Lit::x(holder)];
+                    if holder == plain && condition == c {
+                        head.push(Lit::x(b));
+                    }
+                    assert!(
+                        store
+                            .add(Clause::new(vec![Lit::x(condition)], head))
+                            .is_some()
+                    );
+                }
+                let lits = Lits::default();
+                let order = Rooted {
+                    ix: &ix,
+                    lits: &lits,
+                    inv: &|r| ix.roles.inv(r),
+                    ground_total: true,
+                };
+                let mut max = Vec::new();
+                while store
+                    .next(&ix, rooted.then_some(&order), &mut max)
+                    .is_some()
+                {}
+                assert_eq!(store.by_x.len(), 6);
+                let ids = &store.by_x[&plain];
+                assert_eq!(ids.len(), 3);
+                store.clauses[ids[0] as usize].sel = true;
+                store.clauses[ids[1] as usize].dead = true;
+                st.subs.insert(unit);
+
+                let prem = (vec![Lit::x(a)], vec![Lit::x(b)]);
+                let expected = univ_over_scan(&ix, &st, f, p, &prem);
+                assert_eq!(expected.len(), 5);
+                let repeated = (vec![Lit::x(a), Lit::x(b)], vec![Lit::x(b), Lit::f(f, c)]);
+                assert_eq!(expected.iter().filter(|&s| *s == repeated).count(), 2);
+                let residual = vec![Lit::x(b), Lit::x(b), Lit::f(f, c)];
+                assert!(expected.iter().any(|(_, head)| *head == residual));
+                let Node::Forall(transition_role, target) = ix.head(transition).node else {
+                    unreachable!();
+                };
+                assert!(
+                    univ_over_scan(&ix, &st, f, transition_role, &prem)
+                        .iter()
+                        .any(|(_, head)| head.contains(&Lit::f(f, target)))
+                );
+
+                for (budget, work, limit) in [(Some(0), 0, None), (None, 1, Some(0))] {
+                    let mut out = Charges {
+                        budget,
+                        work,
+                        limit,
+                        ..Charges::default()
+                    };
+                    let mut found = Found::default();
+                    assert!(!univ_over(
+                        &ix,
+                        &st,
+                        f,
+                        p,
+                        &prem,
+                        &mut found,
+                        &mut Guard::new(&mut out)
+                    ));
+                    assert!(found.one.is_empty());
+                    assert_eq!(out.reserved, out.released);
+                }
+
+                st.props.push((ix.roles.inv(s).unwrap(), d));
+                for r in 0..=dx.base {
+                    let expected = univ_over_scan(&ix, &st, f, r, &prem);
+                    if r == p {
+                        assert_eq!(expected.len(), 6);
+                        assert_eq!(expected[0], with_exact(&prem, Lit::f(f, d)));
+                    }
+                    let mut out = Charges::default();
+                    let mut found = Found::default();
+                    assert!(univ_over(
+                        &ix,
+                        &st,
+                        f,
+                        r,
+                        &prem,
+                        &mut found,
+                        &mut Guard::new(&mut out)
+                    ));
+                    assert_eq!(
+                        found.one_sides(),
+                        expected,
+                        "dense={dense} rooted={rooted} role={r}"
+                    );
+                    assert!(found.one.iter().all(|(_, rule)| *rule == "univ"));
+                    assert_eq!(out.reserved, out.released);
+                }
+            }
+        }
     }
 
     /// Runs [`fold`] over the lists and gives the heads it derived, sorted.
