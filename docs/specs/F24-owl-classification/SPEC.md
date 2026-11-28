@@ -86,6 +86,7 @@ as the ROBOT-compatible commands of items 634, 635 and 637, and the existential
 superclasses as `materialize`, item 636. The other phases remain under [item 457](../../ROADMAP.md).
 
 Item 1284 checks the [rooted work bound on development files](#the-rooted-work-bound-on-development-files).
+Item 1410 records the [shared root atom experiment](#the-shared-root-atom-experiment).
 The equality cut preserves the conclusions of the implemented calculus and polls
 for stops while scanning redundant partners. It remains opt-in while routing
 and work-bound failures leave development taxonomies incomplete.
@@ -6460,6 +6461,54 @@ events are Hyper at constants outside the root and deliveries from the
 root. The ablated `ore_ont_13545` spends much of its trace on disjointness
 and rewrites from successor terms to constants, outside the shape covered
 by the cut. Item 1410 follows the repeated use of root units across contexts.
+
+#### The shared root atom experiment
+
+Item 1410 tested storing each unconditional root atom `A(u)` once in the run's clause
+table. A receiving context kept a reference to the table entry and queued it at the
+same priority as the copied unit. Publication used the existing registrations and the
+root replayed processed entries when a context registered late. A forwarded copy used
+the same table ID, so the receiving context activated it once even when forwarding
+arrived before the root's replay. A local exact duplicate kept its queue position and
+acquired the root's ID. The context still marked clauses with the unit in their head as
+subsumed, and a marker or conditional clause could not acquire root provenance.
+
+The reference denotes the same empty-body singleton as a copied clause. At insertion
+it witnesses the same subsumptions, and on activation it populates the same literal,
+constant and term indexes. Thus the later of either premise sees the same partner
+whether the root atom arrives first or second. Its activation still registers its
+constant before testing shared conclusions, forwards to existing and late predecessors,
+sends successor markers and participates in marker returns. Given the same sequence
+of activations, each implementation makes the same inferences. The prototype keeps
+the existing test for omitting an inference whose conclusion the root provides. It
+derives private inferences and conclusions that the test does not omit. Role units,
+equalities and clauses involving successor terms of constants used the existing
+representation, as did all clauses in a run with counting. Tests exercised both orders for private Join, Hyper, equality and
+marker returns, along with late registration, predecessor replay and registration
+replay stopped by memory or a bounds check.
+
+The development runs used `a599af6a` and the prototype at `f8927843` on Boat worker
+`bx_7ghn4kdv`. They enabled root fact sharing, forwarding, constant merging and the
+known equality cut. The four-worker runs used eager expansion without deterministic
+steps. The ordinary route did no rooted work and preserved Horn coverage. A diagnostic
+build bypassed the Horn routing checks and reached 524,288 on both files in both
+builds, on one and four workers. Every fixed-bound answer missed 2,152 HermiT
+subsumptions on `ore_ont_12698` and 10 on `ore_ont_9540`, with the same named classes
+and zero extra subsumptions.
+
+At 8,388,608 on one thread `ore_ont_12698` still exhausted the bound. Before fallback
+the baseline charged 7,368,316 work units for the marker repair and the first prototype
+charged 7,896,373. The base trace also held 212,306 universal and 57,109 Pred
+conclusions, including 49,863 conditional Pred conclusions. With the marker repair
+disabled as a diagnostic, the baseline finished after 1,735,622 charges and the first
+prototype after 609,474. Both still missed four HermiT subsumptions. On `ore_ont_9540`,
+the wider run stopped at the DL memory budget with either representation, also with
+the marker repair disabled. The baseline trace contained 550,827 role-unit deliveries
+and 392,769 non-root Hyper conclusions at constants. Of their 5,611 distinct heads,
+5,194 also appeared in the root trace.
+
+The [experiment record](../../PERFORMANCE-EXPERIMENTS.md#reasoning) gives the
+disposition. Item 1410 keeps the exact-taxonomy gate for both development files.
 
 #### Item 1061: shared ground reasoning across contexts
 

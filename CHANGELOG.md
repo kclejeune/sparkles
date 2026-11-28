@@ -217,6 +217,13 @@ The partner scans check the run's bounds even when every candidate pair is skipp
 The development census still reaches the fixed cap on the historical bound cases
 when they take the rooted route.
 
+### Shared root atom experiment (item 1410)
+
+A prototype reused exact root atoms across contexts and kept their private inferences,
+late registration and predecessor replay. Both development files still exceeded
+524,288 conclusions on the diagnostic rooted route. The prototype was reverted and the
+[experiment record](docs/PERFORMANCE-EXPERIMENTS.md#reasoning) retains the findings.
+
 ### The marker repair on by default in rooted runs (items 1231 and 1247)
 
 A rooted run now repairs the delivery of conditional ground facts about individuals by

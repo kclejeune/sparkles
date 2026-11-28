@@ -21,9 +21,8 @@ use super::saturate::Sink;
 #[cfg(test)]
 use super::saturate::table_bytes;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// Bucket count of a hashbrown table with `capacity` usable slots.
 #[inline]
@@ -838,32 +837,10 @@ pub fn rank(ix: &Index, a: Ex) -> (u8, Ex) {
 }
 
 /// A context clause: its body, then its head, each sorted.
-#[derive(Clone, Debug)]
-pub struct Clause(ClauseStorage);
-
-#[derive(Clone, Debug)]
-enum ClauseStorage {
-    Owned {
-        lits: Box<[Lit]>,
-        body: u32,
-    },
-    /// The table owns the allocation. A receiving context holds a reference to it.
-    RootAtom(Arc<[Lit; 1]>),
-}
-
-impl PartialEq for Clause {
-    fn eq(&self, other: &Self) -> bool {
-        self.body_len() == other.body_len() && self.literals() == other.literals()
-    }
-}
-
-impl Eq for Clause {}
-
-impl Hash for Clause {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.literals().hash(state);
-        (self.body_len() as u32).hash(state);
-    }
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Clause {
+    lits: Box<[Lit]>,
+    body: u32,
 }
 
 impl Clause {
@@ -881,62 +858,34 @@ impl Clause {
     /// exact-capacity combined buffer otherwise.
     fn from_sorted(mut body: Vec<Lit>, head: Vec<Lit>) -> Clause {
         if body.is_empty() {
-            return Self::owned(head, 0);
+            return Clause {
+                lits: head.into_boxed_slice(),
+                body: 0,
+            };
         }
         let b = body.len() as u32;
         if head.is_empty() {
-            return Self::owned(body, b);
+            return Clause {
+                lits: body.into_boxed_slice(),
+                body: b,
+            };
         }
         let total = body.len() + head.len();
         if body.capacity() == total {
             body.extend(head);
-            return Self::owned(body, b);
+            return Clause {
+                lits: body.into_boxed_slice(),
+                body: b,
+            };
         }
         let mut lits = Vec::with_capacity(total);
         lits.extend_from_slice(&body);
         lits.extend_from_slice(&head);
         drop(body);
         drop(head);
-        Self::owned(lits, b)
-    }
-
-    fn owned(lits: Vec<Lit>, body: u32) -> Self {
-        Self(ClauseStorage::Owned {
+        Clause {
             lits: lits.into_boxed_slice(),
-            body,
-        })
-    }
-
-    /// The table admits one allocation for the atom and the two Arc reference counts.
-    pub(super) const ROOT_ATOM_BYTES: usize =
-        std::mem::size_of::<Self>() + std::mem::size_of::<(AtomicUsize, AtomicUsize, [Lit; 1])>();
-
-    pub(super) fn root_atom(l: Lit) -> Self {
-        Self(ClauseStorage::RootAtom(Arc::new([l])))
-    }
-
-    pub(super) fn is_root_atom(&self) -> bool {
-        matches!(self.0, ClauseStorage::RootAtom(_))
-    }
-
-    fn body_len(&self) -> usize {
-        match &self.0 {
-            ClauseStorage::Owned { body, .. } => *body as usize,
-            ClauseStorage::RootAtom(_) => 0,
-        }
-    }
-
-    fn literals(&self) -> &[Lit] {
-        match &self.0 {
-            ClauseStorage::Owned { lits, .. } => lits,
-            ClauseStorage::RootAtom(lits) => lits.as_slice(),
-        }
-    }
-
-    fn store_payload_bytes(&self) -> usize {
-        match &self.0 {
-            ClauseStorage::Owned { lits, .. } => std::mem::size_of_val(lits.as_ref()),
-            ClauseStorage::RootAtom(_) => 0,
+            body: b,
         }
     }
 
@@ -964,23 +913,19 @@ impl Clause {
     }
     #[inline]
     pub fn body(&self) -> &[Lit] {
-        &self.literals()[..self.body_len()]
+        &self.lits[..self.body as usize]
     }
     #[inline]
     pub fn head(&self) -> &[Lit] {
-        &self.literals()[self.body_len()..]
+        &self.lits[self.body as usize..]
     }
     pub fn bytes(&self) -> usize {
-        if self.is_root_atom() {
-            Self::ROOT_ATOM_BYTES
-        } else {
-            std::mem::size_of::<Self>() + self.store_payload_bytes()
-        }
+        std::mem::size_of::<Clause>() + self.lits.len() * 8
     }
     /// A signature of the literals: one bit for each, by a hash, so that a clause whose
     /// signature has a bit that another's lacks does not subsume it.
     pub fn sig(&self) -> u64 {
-        self.literals().iter().fold(0, |s, l| s | l.sig_bit())
+        self.lits.iter().fold(0, |s, l| s | l.sig_bit())
     }
     /// Whether this clause subsumes `other`: its body and its head are subsets of
     /// `other`'s.
@@ -1713,7 +1658,7 @@ impl Store {
             + self
                 .clauses
                 .iter()
-                .map(|s| s.c.store_payload_bytes())
+                .map(|s| s.c.lits.len() * std::mem::size_of::<Lit>())
                 .sum::<usize>()
             + self.queue.capacity() * std::mem::size_of::<std::cmp::Reverse<(u32, u32)>>()
             + self.preds.capacity() * std::mem::size_of::<u32>()
@@ -1880,7 +1825,7 @@ impl Store {
     /// Upper bound on peak allocation (including reallocation overlap) needed by
     /// [`Store::add_unchecked`] for `c`.
     fn add_growth_bound(&self, c: &Clause) -> Option<usize> {
-        let payload = c.store_payload_bytes();
+        let payload = c.lits.len().checked_mul(std::mem::size_of::<Lit>())?;
         payload.checked_add(self.add_index_growth_bound(c.head())?)
     }
 
@@ -1912,13 +1857,8 @@ impl Store {
                 }
             }
         }
-        self.push_unchecked(c, sig, fact)
-    }
-
-    /// Inserts a clause and queues its rules without comparing it to older clauses.
-    fn push_unchecked(&mut self, c: Clause, sig: u64, fact: bool) -> usize {
         let id = self.clauses.len() as u32;
-        let mut delta = c.store_payload_bytes();
+        let mut delta = c.lits.len() * std::mem::size_of::<Lit>();
         match c.head().last() {
             None => delta += vec_push_delta(&mut self.empty, id),
             Some(&l) => delta += map_vec_push(&mut self.by_last, l, id),
@@ -1986,75 +1926,6 @@ impl Store {
         let delta = self.add_unchecked(c, sig, false);
         out.commit_dl(bound, delta);
         out.dl().on_queue_push();
-        true
-    }
-
-    /// Takes the table's root atom as a premise. It enters the same queue and indexes as
-    /// an owned clause, so subsumption sees it immediately and rules see it after processing.
-    pub(super) fn add_root_atom<S: Sink>(&mut self, cid: u32, out: &mut S) -> bool {
-        let c = out.dl().table.get(cid).clone();
-        debug_assert!(c.is_root_atom());
-        let l = c.head()[0];
-        let sig = c.sig();
-        let meter = super::dl_rules::Meter::checks();
-        // A unit can only be subsumed by an empty clause or an exact duplicate. Check the
-        // exact duplicate separately to replace a local payload and attach the canonical ID.
-        if !out.go_on() {
-            self.interrupted = true;
-            return false;
-        }
-        for &i in self.by_last.get(&l).into_iter().flatten() {
-            if !meter.read(1, out) {
-                self.interrupted = true;
-                return false;
-            }
-            let s = &mut self.clauses[i as usize];
-            if !s.dead && s.c.body().is_empty() && s.c.head() == [l] {
-                let freed = s.c.store_payload_bytes();
-                s.c = c;
-                s.fact = true;
-                s.sent = Some(cid);
-                self.owned_bytes -= freed;
-                out.credit_dl(freed);
-                return true;
-            }
-        }
-        for &i in &self.empty {
-            if !meter.read(1, out) {
-                self.interrupted = true;
-                return false;
-            }
-            let s = &self.clauses[i as usize];
-            if !s.dead && s.c.body().is_empty() {
-                return true;
-            }
-        }
-        let Some(bound) = self.add_index_growth_bound(c.head()) else {
-            out.speculative_overflow();
-            self.interrupted = true;
-            return false;
-        };
-        if !out.admit_dl(bound) {
-            self.interrupted = true;
-            return false;
-        }
-        let id = self.clauses.len() as u32;
-        let delta = self.push_unchecked(c, sig, true);
-        self.clauses[id as usize].sent = Some(cid);
-        out.commit_dl(bound, delta);
-        out.dl().on_queue_push();
-        // Every older clause with this literal in its head is subsumed. Do the scan
-        // after inserting the premise so even an interrupted pass has a valid witness
-        // for every clause it marked dead.
-        if let Some((_, older)) = self.by_lit[&l].split_last() {
-            for &i in older {
-                if !meter.read(1, out) {
-                    self.interrupted = true;
-                    return false;
-                }
-                self.clauses[i as usize].dead = true;
-            }
-        }
         true
     }
 
@@ -2907,7 +2778,7 @@ pub fn terms_of(l: XLit) -> ([RTerm; 2], usize) {
 /// simplify others come early, and then the shorter.
 fn priority(c: &Clause) -> u32 {
     let horn = c.head().len() <= 1;
-    (!horn as u32) << 16 | c.literals().len() as u32
+    (!horn as u32) << 16 | c.lits.len() as u32
 }
 
 #[cfg(test)]
