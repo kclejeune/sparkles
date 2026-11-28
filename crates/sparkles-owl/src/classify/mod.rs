@@ -8525,6 +8525,10 @@ impl Saturation {
         let r = (|| {
             for &k in c.added.iter().chain(c.removed) {
                 poll(limits)?;
+                // an annotation normalizes to nothing, so it reserves nothing
+                if !logical(k) {
+                    continue;
+                }
                 normalize_admitted(k, &mut self.interner, &mut out, &mut sets, limits)?;
             }
             Ok(())

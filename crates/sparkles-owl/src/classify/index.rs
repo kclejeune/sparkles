@@ -1891,14 +1891,20 @@ pub fn holds_individual(ax: &AxiomKind) -> bool {
             .any(|i| matches!(i, Individual::Anonymous(_)))
 }
 
-/// Interns the classes of an axiom's signature.
+/// Interns the classes of an axiom's signature, in the order of the classes and once
+/// each. The classes are collected as borrowed names, so a class the axiom repeats costs
+/// one pointer and no copy of its IRI (roadmap item 1254).
 pub fn intern_signature(ax: &AxiomKind, it: &mut Interner) {
-    let mut sig = crate::model::Signature::default();
-    sig.axiom(ax);
-    for e in &sig.0 {
-        if let Entity::Class(c) = e {
-            it.class(c);
-        }
+    let mut classes: Vec<&Class> = Vec::new();
+    crate::model::Signature::visit_classes_and_individuals(
+        ax,
+        &mut |c| classes.push(c),
+        &mut |_| {},
+    );
+    classes.sort_unstable();
+    classes.dedup();
+    for c in classes {
+        it.class(c);
     }
 }
 

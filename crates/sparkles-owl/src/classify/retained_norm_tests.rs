@@ -1535,6 +1535,64 @@ fn a_wide_premise_edit_is_refused_before_it_allocates() {
     }
 }
 
+/// A kept OWL 2 EL edit of annotations alone has no premises to normalize, so that it
+/// reserves nothing for them. An annotation with a long property IRI is then refused
+/// neither by a cap just above the build's budget at the premises nor by a pool that
+/// refuses every charge while the premises normalize.
+#[test]
+fn an_annotation_edit_reserves_no_premises() {
+    let long = "L".repeat(100_000);
+    let edit = kinds(&format!(
+        "AnnotationAssertion(<urn:norm:{long}> :A <urn:norm:x>)"
+    ));
+    let run = |limits: &Limits| {
+        let (mut sat, warm) = kept(BASE);
+        let mut now: Vec<&AxiomKind> = warm.iter().collect();
+        now.push(&edit[0]);
+        let _armed = retained_norm::Scoped::set(&retained_norm::PREMISE, Some(Default::default()));
+        let out = sat.classify(
+            &now,
+            Some(Changes {
+                added: &[&edit[0]],
+                removed: &[],
+            }),
+            limits,
+        );
+        let probe = retained_norm::PREMISE.with(|c| c.get()).unwrap();
+        (out.map(|_| ()), probe)
+    };
+    let (open, need) = run(&lim(1));
+    open.unwrap();
+    assert!(need.ran && need.done && !need.refused, "{need:?}");
+    const ROOM: usize = 4096;
+    for pool in [false, true] {
+        let limits = if pool {
+            Limits {
+                charge: Some(std::sync::Arc::new(|_| {
+                    !retained_norm::PREMISE
+                        .with(|c| c.get())
+                        .is_some_and(|p| p.ran && !p.done)
+                })),
+                ..lim(1)
+            }
+        } else {
+            Limits {
+                max_memory: Some(need.entry + ROOM),
+                ..lim(1)
+            }
+        };
+        let (out, p) = run(&limits);
+        assert!(p.ran && p.done, "pool {pool}: the premises run, {p:?}");
+        assert!(
+            !p.refused,
+            "pool {pool}: the annotation reserves nothing, {p:?}"
+        );
+        if pool {
+            out.expect("pool true: the edit classifies");
+        }
+    }
+}
+
 /// The bound of a disjointness that repeats one wide intersection the interner holds
 /// counts one operand vector of the intersection beside the top-level one, and one
 /// inclusion for each repeat, so that it stays near what the normalization allocates
@@ -1616,9 +1674,9 @@ fn a_nested_wide_edit_patches_near_its_need() {
 }
 
 /// An axiom nested past the depth limit fails its normalization, which then interns the
-/// axiom's signature, and its bound covers that signature with the copy of a long IRI
-/// the interner already holds. An axiom at the limit normalizes and adds no signature to
-/// its bound.
+/// axiom's signature, and its bound covers that signature, which borrows the long IRI
+/// the interner already holds instead of copying it. An axiom at the limit normalizes
+/// and adds no signature to its bound.
 #[test]
 fn a_deep_axiom_admits_its_signature() {
     use crate::model::{Class, ClassExpression as C, ObjectProperty};
@@ -1646,14 +1704,18 @@ fn a_deep_axiom_admits_its_signature() {
     assert_eq!(out.partial.len(), 1, "the axiom nests too deeply");
     let bound = retained_norm::DELTA_BOUND.with(|c| c.get());
     assert!(
-        sample.peak >= 100_000,
-        "the signature copies the long IRI, {} bytes",
+        sample.peak < 100_000,
+        "the signature copies no IRI, {} bytes",
         sample.peak
     );
     assert!(
         sample.peak <= bound,
         "the bound {bound} covers the {} bytes allocated",
         sample.peak
+    );
+    assert!(
+        bound < 100_000,
+        "the bound {bound} holds no copy of the IRI"
     );
     let k = deep(index::MAX_DEPTH);
     let mut out = Normalized::default();
@@ -1666,6 +1728,64 @@ fn a_deep_axiom_admits_its_signature() {
     assert!(
         bound < 100_000,
         "the bound {bound} of an axiom at the limit holds no signature"
+    );
+}
+
+/// A disjointness that repeats a long class name the interner holds, beside an
+/// expression nested past the depth limit, interns its signature with one borrowed entry
+/// for each repeat and no copy of the name. Its bound stays below one copy of the name,
+/// and a cap far below the copies' total admits it.
+#[test]
+fn a_deep_axiom_with_repeated_names_admits_near_its_need() {
+    use crate::model::{Class, ClassExpression as C, ObjectProperty};
+    const COPIES: usize = 64;
+    const LEN: usize = 16_384;
+    const ROOM: usize = 65_536;
+    let long = Class::new(format!("urn:norm:{}", "L".repeat(LEN)));
+    let a = Class::new("urn:norm:A");
+    let r = ObjectProperty::new("urn:norm:r");
+    let mut deep = C::Class(a.clone());
+    for _ in 0..=index::MAX_DEPTH {
+        deep = C::some(r.clone(), deep);
+    }
+    let mut cs = vec![C::Class(long.clone()); COPIES];
+    cs.push(deep);
+    let k = AxiomKind::DisjointClasses(cs.into());
+    let run = |room: Option<usize>| {
+        let mut it = Interner::default();
+        it.ensure_top_bottom();
+        it.class(&long);
+        it.class(&a);
+        it.object_role(&r);
+        let limits = Limits {
+            max_memory: room.map(|room| it.bytes() + room),
+            ..lim(1)
+        };
+        let budget = numeric::Budget::new(&limits, 0, None);
+        it.ranges.begin(budget.clone());
+        let mut out = Normalized::default();
+        let _bound = retained_norm::Scoped::set(&retained_norm::DELTA_BOUND, 0);
+        let (r, sample) =
+            numeric::tests::measure(|| normalize_delta(&[&k], &mut it, &mut out, &limits));
+        it.ranges.end();
+        let bound = retained_norm::DELTA_BOUND.with(|c| c.get());
+        (r.map(|()| out.partial.len()), sample.peak, bound)
+    };
+    let (open, need, bound) = run(None);
+    assert_eq!(open.unwrap(), 1, "the axiom nests too deeply");
+    assert!(
+        need <= bound,
+        "the bound {bound} covers the {need} bytes allocated"
+    );
+    assert!(
+        bound < LEN,
+        "the bound {bound} holds no copy of the repeated name"
+    );
+    assert!(need < ROOM, "the axiom allocates {need} bytes");
+    let (capped, _, _) = run(Some(ROOM));
+    assert_eq!(
+        capped.expect("a cap of 64 KiB above the interner admits the axiom"),
+        1
     );
 }
 

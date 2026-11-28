@@ -370,28 +370,28 @@ impl Shape {
 }
 
 /// An upper bound of the bytes that [`index::intern_signature`](super::index::intern_signature)
-/// allocates for `k`: the B-tree of the axiom's [`Signature`](crate::model::Signature), with
-/// a copy of each entity's IRI for each time the axiom names it, since a repeat is copied
-/// before the set drops it. A node of the tree holds 11 entries and every node but the
-/// root at least 5, so there are at most twice as many nodes as a fifth of the entries,
-/// and one more. The walk polls every [`POLL_STEP`] entities and allocates nothing.
+/// allocates for `k`: the vector of borrowed classes, one entry for each time the axiom
+/// names a class, which the call sorts and deduplicates in place before it interns them.
+/// The walk polls every [`POLL_STEP`] classes and allocates nothing.
 fn signature_bound(k: &AxiomKind, limits: &Limits) -> Result<usize, Error> {
-    let (mut entries, mut text) = (0usize, 0usize);
-    crate::model::visit_axiom_entities(k, &mut |e| {
-        entries += 1;
-        text = text.saturating_add(e.iri_str().map_or(0, str::len));
-        if entries.is_multiple_of(POLL_STEP) {
-            poll(limits)?;
-        }
-        Ok::<(), Error>(())
-    })?;
-    let node =
-        11 * std::mem::size_of::<crate::model::Entity>() + 12 * std::mem::size_of::<usize>() + 16;
-    Ok((entries / 5)
-        .saturating_mul(2)
-        .saturating_add(1)
-        .saturating_mul(node)
-        .saturating_add(text))
+    let mut classes = 0usize;
+    crate::model::Signature::try_visit_classes_and_individuals(
+        k,
+        &mut |_| {
+            classes += 1;
+            if classes.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            Ok::<(), Error>(())
+        },
+        &mut |_| Ok(()),
+    )?;
+    Ok(push_peak(
+        0,
+        0,
+        classes,
+        std::mem::size_of::<&crate::model::Class>(),
+    ))
 }
 
 /// An upper bound of the bytes that the normalization of `k` allocates beside the
@@ -403,8 +403,8 @@ fn signature_bound(k: &AxiomKind, limits: &Limits) -> Result<usize, Error> {
 /// at most n inclusions, a disjointness at most n - 1 inclusions and one set, which is the
 /// top-level operand vector moved into `out`, and a declaration one class. An axiom whose
 /// normalization may fail, by an expression nested past the depth limit or one the
-/// classifier refuses, then interns its signature, whose temporary set the bound adds
-/// ([`signature_bound`]). An axiom of another kind may add an entry to every list of
+/// classifier refuses, then interns its signature, whose vector of borrowed classes the
+/// bound adds ([`signature_bound`]). An axiom of another kind may add an entry to every list of
 /// `out` for each name it mentions and two more, with two vectors of that many entries
 /// and its signature beside them. The interner's growth for new names and expressions is
 /// left out. The walk polls every [`POLL_STEP`] expressions and allocates nothing. The
