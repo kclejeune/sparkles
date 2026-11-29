@@ -95,6 +95,7 @@ mod dt_sat;
 #[cfg(test)]
 mod dt_wiring_tests;
 mod dtcheck;
+mod helpers;
 mod horn;
 #[cfg(test)]
 mod horn_range_tests;
@@ -21981,6 +21982,81 @@ mod tests {
                 a.stats.conclusions
             );
         }
+    }
+
+    /// Classifications on several threads at once share the threads that the process keeps
+    /// for the saturation's helpers, and each gets the answer of a run on one thread
+    /// (roadmap item 819).
+    #[test]
+    fn concurrent_classifications_share_the_kept_helpers() {
+        for seed in [5, 17] {
+            let axioms = mixed_axioms(1500, seed);
+            let kinds: Vec<&AxiomKind> = axioms.iter().collect();
+            let run = |threads: usize| {
+                Saturation::new()
+                    .classify(
+                        &kinds,
+                        None,
+                        &Limits {
+                            threads,
+                            ..Limits::default()
+                        },
+                    )
+                    .unwrap()
+            };
+            let one = run(1);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        for threads in [2, 4, 8, 4] {
+                            let o = run(threads);
+                            assert_eq!(
+                                o.consistent, one.consistent,
+                                "seed {seed}, {threads} threads"
+                            );
+                            assert_eq!(o.taxonomy, one.taxonomy, "seed {seed}, {threads} threads");
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// A parallel classification that a cancellation stops at any of its polls leaves the
+    /// kept helper threads free, so that the next one runs to the same answer.
+    #[test]
+    fn a_cancelled_parallel_classification_leaves_the_helpers_usable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let axioms = mixed_axioms(1500, 23);
+        let kinds: Vec<&AxiomKind> = axioms.iter().collect();
+        let run = |threads: usize, at: Option<usize>| {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let p = polls.clone();
+            Saturation::new().classify(
+                &kinds,
+                None,
+                &Limits {
+                    threads,
+                    cancelled: at.map(|at| {
+                        Arc::new(move || p.fetch_add(1, Ordering::Relaxed) >= at)
+                            as Arc<dyn Fn() -> bool + Send + Sync>
+                    }),
+                    ..Limits::default()
+                },
+            )
+        };
+        let one = run(1, None).unwrap();
+        let mut stopped = 0;
+        for at in [0, 1, 2, 4, 8, 16, 32, 64, 128, 256] {
+            match run(4, Some(at)) {
+                Err(Error::Cancelled) => stopped += 1,
+                Err(e) => panic!("poll {at}: {e:?}"),
+                Ok(o) => assert_eq!(o.taxonomy, one.taxonomy, "poll {at}"),
+            }
+            let o = run(4, None).unwrap();
+            assert_eq!(o.taxonomy, one.taxonomy, "after poll {at}");
+        }
+        assert!(stopped > 0);
     }
 
     #[test]

@@ -1032,6 +1032,123 @@ fn lazy_start(started: &AtomicU64) -> Duration {
     }
 }
 
+/// The most activations between two looks of the first worker at the clock before the
+/// helpers start.
+const LAZY_STRIDE: u32 = 16;
+
+/// The first worker's wait for [`lazy_start`]. A Horn or disjunctive activation can take
+/// tens of microseconds, so a look at the clock every [`LAZY_STRIDE`] activations could
+/// start the helpers hundreds of microseconds late (roadmap item 720), while a look after
+/// every activation costs a small saturation of fast ones a clock read each (roadmap item
+/// 819). The worker therefore looks again after about a quarter of the remaining wait at
+/// the rate of its activations so far, and after at most [`LAZY_STRIDE`] activations.
+struct LazyClock {
+    began: Instant,
+    wait: Duration,
+    /// the activations since `began`
+    done: u32,
+    /// the activation after which the worker looks at the clock
+    next: u32,
+}
+
+impl LazyClock {
+    fn new(wait: Duration) -> Self {
+        LazyClock {
+            began: Instant::now(),
+            wait,
+            done: 0,
+            next: 1,
+        }
+    }
+
+    /// Counts an activation and tells whether the wait is over.
+    fn due(&mut self) -> bool {
+        self.done = self.done.saturating_add(1);
+        if self.done < self.next {
+            return false;
+        }
+        let spent = self.began.elapsed();
+        if spent >= self.wait {
+            return true;
+        }
+        let each = spent.as_nanos() / u128::from(self.done);
+        let left = (self.wait - spent).as_nanos();
+        let stride = left
+            .checked_div(each.saturating_mul(4))
+            .map_or(LAZY_STRIDE, |n| n.clamp(1, u128::from(LAZY_STRIDE)) as u32);
+        self.next = self.done.saturating_add(stride);
+        false
+    }
+}
+
+#[cfg(test)]
+mod lazy_clock_tests {
+    use super::*;
+
+    /// Busy-waits for `d`, which stands for an activation.
+    fn spin(d: Duration) {
+        let t = Instant::now();
+        while t.elapsed() < d {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[test]
+    fn no_wait_is_due_after_the_first_activation() {
+        let mut c = LazyClock::new(Duration::ZERO);
+        assert!(c.due());
+    }
+
+    /// Fast activations make the worker look at the clock at most every [`LAZY_STRIDE`]
+    /// activations, and never more than that many activations after the wait ends.
+    #[test]
+    fn fast_activations_look_every_stride_and_end_soon_after_the_wait() {
+        let wait = Duration::from_millis(20);
+        let mut c = LazyClock::new(wait);
+        let mut acts = 0u32;
+        let mut over = None;
+        while !c.due() {
+            acts += 1;
+            assert!(c.next - c.done <= LAZY_STRIDE);
+            if over.is_none() && c.began.elapsed() >= wait {
+                over = Some(acts);
+            }
+            spin(Duration::from_micros(1));
+            assert!(acts < 1_000_000, "the clock never came due");
+        }
+        assert!(c.began.elapsed() >= wait);
+        if let Some(at) = over {
+            assert!(
+                acts - at <= LAZY_STRIDE,
+                "{} activations past the wait",
+                acts - at
+            );
+        }
+        // a microsecond per activation against a wait of 20 ms gives the longest stride
+        // for most of the wait
+        assert!(acts > 100);
+    }
+
+    /// Slow activations, such as those of the Horn and disjunctive rules, make the worker
+    /// look after every activation once little of the wait is left.
+    #[test]
+    fn slow_activations_look_after_each_one() {
+        let wait = Duration::from_millis(5);
+        let mut c = LazyClock::new(wait);
+        let mut acts = 0;
+        loop {
+            spin(Duration::from_micros(800));
+            acts += 1;
+            if c.due() {
+                break;
+            }
+            assert_eq!(c.next, c.done + 1, "a look after every activation");
+            assert!(acts < 100, "the clock never came due");
+        }
+        assert!(c.began.elapsed() < wait + Duration::from_millis(50));
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Makes the saturations this thread starts count as congested from the start, so
@@ -3841,7 +3958,9 @@ impl<'a> Run<'a> {
     /// The calling thread is the first worker. A run of many roots starts the others at
     /// once, and a smaller one when the first has run for [`lazy_start`], so that a
     /// small ontology, whose saturation takes less time than starting threads, runs on
-    /// one (roadmap items 709 and 720).
+    /// one (roadmap items 709 and 720). The helpers run on threads that the process keeps
+    /// between saturations, so that a later saturation wakes them rather than starting
+    /// new ones (roadmap item 819).
     fn workers<R: Rules>(&self, threads: usize) {
         #[cfg(test)]
         WORKER.with(|w| w.set(FIRST_WORKER));
@@ -3853,7 +3972,7 @@ impl<'a> Run<'a> {
         }
         #[cfg(test)]
         let late = super::dl_rules::late_unit_mode_test();
-        std::thread::scope(|s| {
+        super::helpers::scope(|s| {
             let start = || {
                 // counted while the first worker is busy, so that the count cannot reach 0
                 // before they start
@@ -3867,7 +3986,13 @@ impl<'a> Run<'a> {
                             WORKER.with(|w| w.set(HELPER));
                             super::dl_rules::set_late_unit_mode_test(late);
                         }
-                        self.worker::<R>(None)
+                        self.worker::<R>(None);
+                        // a kept thread runs the helpers of later saturations
+                        #[cfg(test)]
+                        {
+                            WORKER.with(|w| w.set(0));
+                            super::dl_rules::set_late_unit_mode_test(None);
+                        }
                     });
                 }
                 // the saturations that start after this one wait as long, also while
@@ -3920,7 +4045,7 @@ impl<'a> Run<'a> {
         {
             start();
         }
-        let began = others.map(|_| (Instant::now(), lazy_start(self.started)));
+        let mut clock = others.map(|_| LazyClock::new(lazy_start(self.started)));
         let mut mine: VecDeque<Ex> = VecDeque::new();
         let mut chunk: Vec<Ex> = Vec::new();
         let mut round = 0usize;
@@ -4036,10 +4161,8 @@ impl<'a> Run<'a> {
             {
                 self.probe_pending(next, probe.messages, &mut mine);
             }
-            // a Horn or disjunctive activation can take tens of microseconds, so the
-            // first worker looks at the clock after each
             if let Some(start) = others
-                && began.is_some_and(|(b, wait)| b.elapsed() >= wait)
+                && clock.as_mut().is_some_and(LazyClock::due)
             {
                 others = None;
                 start();

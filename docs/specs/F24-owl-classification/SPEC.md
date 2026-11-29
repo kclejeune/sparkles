@@ -3153,6 +3153,31 @@ Two more variants that measured no better are in
 deduplication of congested deliveries that slowed the one-thread run of `ore_ont_8737`
 to 119 s.
 
+Item 819 found that the warm runs that item 720 left slower lose time in two places. A
+saturation that starts its helpers spends the first worker's time on creating seven
+threads, 79 to 114 us on a Boat worker with eight virtual processors, against
+saturations of 0.5 to 2.2 ms on the files that start them. A saturation that never
+starts them, as on the smallest files, reads the clock after each of its activations.
+The helpers now run on threads that the process keeps between saturations, so a warm
+saturation wakes waiting threads, which takes the first worker 16 to 21 us on eight
+threads and 9 to 13 us on four. A kept thread waits on a condition variable and ends
+after two seconds without work. Each helper gets a thread of its own, so the helpers of
+concurrent saturations never wait for one another, and a saturation returns only once
+all of its helpers have ended, with the panic rules of `std::thread::scope`. A forked
+child starts a pool of its own. The kept threads hold their stacks and their allocator
+heaps for those two seconds, which is the memory this costs. The first worker now looks
+at the clock after about a quarter of the remaining wait at the rate of its activations
+so far, and after at most 16 activations, so a saturation of fast activations reads the
+clock about once every 16 while a Horn or disjunctive activation of tens of
+microseconds still gets a look after it. On the Boat worker, nine rounds of 100 warm
+classifications of each of the 12 small files put the largest saturation of every file
+at 0.80 to 0.97 of the base build's median on four and eight threads, with the
+smallest saturations, such as those of `ore_ont_2775`, `ore_ont_5940` and
+`ore_ont_7663`, at 0.83 to 0.89 from the clock alone. The taxonomies of the 12 files
+and `ore_ont_7914` are the same as the base build's on one, two, four, eight and 16
+threads. The Boat worker runs these files about twice as slowly as `atlas` and spreads
+by 10 to 30% between rounds, so the item stays open for its measurement on `atlas`.
+
 Item 818 measured where the time of `ore_ont_8737` on several threads goes before it
 changed anything. The ontology is 2.5 million axioms `C ⊑ ∃r.D` over one transitive
 symmetric role with no class hierarchy, so its saturation composes a transitive closure

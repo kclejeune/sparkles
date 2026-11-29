@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Kept helper threads for the OWL saturation
+
+A saturation on several threads runs its helpers on threads that the process keeps
+between saturations, so a later saturation wakes them instead of starting new ones. A
+kept thread ends after two seconds without work. On a Boat worker, waking seven helpers
+takes the first worker 16 to 21 us against 79 to 114 us for starting them. The first
+worker of a saturation that has not started its helpers looks at the clock after about a
+quarter of the remaining wait at the rate of its activations so far, and after at most 16
+activations, instead of after every activation. Item 819 stays open for the measurement on
+`atlas`.
+
 ### Universal restriction lookup on ordinary edges
 
 The disjunctive OWL classifier skips processed clause holders that cannot
