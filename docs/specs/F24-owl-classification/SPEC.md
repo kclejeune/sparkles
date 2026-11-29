@@ -723,6 +723,53 @@ without assertions measured 0.67 to 0.89 of the base's time with one thread and 
 timings, and the check on `atlas` of a fresh run beside a kept classifier stays with item
 1365.
 
+### Kept classification with assertions (item 590)
+
+Datasets now retain unrestricted assertion-inclusive classifications alongside
+terminology-only runs by expanding `KeptCache` to four independent slots indexed by
+`(assertions, el_only)` under the shared 1 GiB retention cap. When installing a newly
+classified slot pushes total retained bytes across all slots above the cap, other slots
+evict in least-recently-used order so no combination over-retains or starves active reads.
+An assertion-inclusive slot stores a memory-admitted multiplicity map (`KeptAssertions`)
+counting logical streamed assertion quads alongside the commit, generation, resolved graph
+IDs, `Inner` snapshot, `rdf:type` ID and unmapped assertion triples. On a subsequent
+commit, `Ontologies::prepare_assertions` first calls `Store::changed_ids_metered` to
+compute the exact assertion delta from the commit log, mapping removed quads with the
+previous ontology and added quads with the new ontology, and falls back to a full
+assertion scan whenever graph scopes, generations, `terminological`/`mains`/`class_nodes`
+tables, ontology or reification nodes, predicate typings, or unmapped assertion triples
+change, or when the log diff exceeds its row budget. `Ontologies::open_at` also checks the
+commit log against the previous cached terminology and reuses the `Arc<SharedOntology>`
+and `Arc<Inner>` in O(Δ) when every changed quad lies outside `read_store`'s terminology
+and reification selection. `CacheEntry::run_over_assertions` constructs a deduplicated
+axiom list and sets `Saturation::set_distinct_axioms(true)` around saturation calls so
+item 1365's in-place EL normalization and index patching skip the O(N) duplicate scan.
+Every memory allocation in preparation and staging is pre-admitted on the request grant
+before mutating the slot, so admission refusal, cancellation or deadline expiration before
+mutation preserves the prior kept entry and publication, and `KeptAssertions` bytes count
+against the slot's retention cap while remaining excluded from `Saturation`'s reused
+credit. EL DL-query instance retrieval reuses the `(true, el_only)` kept slot,
+`GET /$/ontology/{ds}/classification` accepts an `assertions` boolean selector, and
+durable and automatic `classify` jobs accept `assertions` in their payload and record it
+in their checkpoint.
+
+In approximate development measurements on Boat worker `bx_z8s55a5v` against the 60,668-axiom
+synthetic EL+ABox ontology (`bench_abox.ofn`: 52,668 TBox axioms, 5,000 `ClassAssertion`,
+3,000 `ObjectPropertyAssertion`, 112,665 triples loaded into a persistent `Dataset`, 11
+alternating rounds with exact taxonomy and consistency parity checked on every edit),
+kept 2-assertion insertions and deletions measured:
+
+| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh memory (MB) |
+|---|---|---|---|---|---|---|---|
+| Default | 1 | 42.61 (`idx=20.20`, `sat=0.30`, `tax=5.74`) | 394.66 (9.26×) | 40.66 | 479.01 (11.78×) | 103.24 / 402.69 (3.90×) | 26.41 / 22.41 |
+| Default | 4 | 31.43 (`idx=16.22`, `sat=0.34`, `tax=3.41`) | 349.57 (11.12×) | 33.03 | 423.75 (12.83×) | 80.39 / 368.26 (4.58×) | 24.47 / 23.64 |
+| EL-only | 1 | 28.85 (`idx=13.92`, `sat=0.17`, `tax=4.07`) | 334.42 (11.59×) | 29.19 | 378.17 (12.95×) | 72.13 / 332.09 (4.60×) | 26.41 / 22.41 |
+
+The memory tradeoff is +4.0 MB (+17.8%) on one thread for the retained normalization and
+index-patch state alongside `KeptAssertions` (peak 27.88 MB). These are approximate Boat
+development measurements on `bx_z8s55a5v`; confirmation on the benchmark host remains
+queued.
+
 Item 1277 charges the modules' pass of [completeness for the whole
 ontology](#completeness-for-the-whole-ontology) to the classifier's memory budget and the
 pool's grant, as the saturation is charged. The pass held its index, its extractions and

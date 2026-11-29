@@ -4778,6 +4778,15 @@ impl Saturation {
         self.classify_with_credit(axioms, changes, limits, 0)
     }
 
+    /// Tell the saturation that the caller guarantees every logical axiom passed to
+    /// subsequent runs is distinct (no repeated [`AxiomKind`]), so incremental EL
+    /// normalization patching does not need to re-hash the full input slice to check for
+    /// duplicates.
+    #[doc(hidden)]
+    pub fn set_distinct_axioms(&mut self, distinct: bool) {
+        self.distinct_axioms = distinct;
+    }
+
     /// Classify while a caller continues to back the existing saturation throughout
     /// this run. Draw only additional credit from the run's charge callback.
     #[doc(hidden)]

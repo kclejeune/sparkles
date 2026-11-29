@@ -1194,6 +1194,7 @@ fn ontology(p: &mut Paths) {
             .query("offset", json!({"type":"integer","minimum":0}), "The first row, zero by default. Nonzero offsets require an exact commit and resultId.")
             .query("limit", json!({"type":"integer","minimum":1,"maximum":1000}), "At most this many rows, 100 by default.")
             .query("lang", s(), "Comma-separated preferred label languages, otherwise Accept-Language.")
+            .query("assertions", boolean(), "Read the kept classification with assertions instead of the terminology-only classification (false by default).")
             .query("elOnly", boolean(), "Read the kept EL-only classification instead of the default classification (false by default).")
             .query("timeout", json!({"type":"number","minimum":0}), "The read deadline in milliseconds.")
             .resp("200", "Availability and an optional bounded page from one immutable result.", Some(json!({"application/json":{"schema":sref("KeptClassification")}})))
@@ -1215,7 +1216,7 @@ fn ontology(p: &mut Paths) {
                         "graph": selection["graph"],
                         "imports": selection["imports"],
                         "mode": selection["mode"],
-                        "assertions": { "type": "boolean", "description": "Also classify the assertions the store holds, so that they can make the ontology inconsistent. Such a run is not kept." },
+                        "assertions": { "type": "boolean", "description": "Also classify the assertions the store holds, so that they can make the ontology inconsistent. The dataset keeps assertion-inclusive classifications separately from terminology-only runs." },
                         "elOnly": { "type": "boolean", "description": "Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL. The dataset keeps EL-only classifications separately from default runs." },
                         "target": { "type": "string", "description": "A named graph outside the graphs read that takes the direct taxonomy." },
                         "message": { "type": "string", "description": "The commit message of the write, also kept as a comment on the header." },

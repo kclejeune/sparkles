@@ -5358,6 +5358,10 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
         },
         "properties": {
+          "assertions": {
+            "description": "Whether the run classified the assertions the store holds.",
+            "type": "boolean"
+          },
           "classes": {
             "minimum": 0,
             "type": "integer"
@@ -5418,6 +5422,10 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
         },
         "properties": {
+          "assertions": {
+            "description": "Whether the run also classifies the assertions the store holds.",
+            "type": "boolean"
+          },
           "elOnly": {
             "description": "Whether the run classifies the OWL 2 EL part only.",
             "type": "boolean"
@@ -48696,6 +48704,14 @@
             }
           },
           {
+            "description": "Read the kept classification with assertions instead of the terminology-only classification (false by default).",
+            "in": "query",
+            "name": "assertions",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Read the kept EL-only classification instead of the default classification (false by default).",
             "in": "query",
             "name": "elOnly",
@@ -48900,7 +48916,7 @@
                     "type": "string"
                   },
                   "assertions": {
-                    "description": "Also classify the assertions the store holds, so that they can make the ontology inconsistent. Such a run is not kept.",
+                    "description": "Also classify the assertions the store holds, so that they can make the ontology inconsistent. The dataset keeps assertion-inclusive classifications separately from terminology-only runs.",
                     "type": "boolean"
                   },
                   "elOnly": {

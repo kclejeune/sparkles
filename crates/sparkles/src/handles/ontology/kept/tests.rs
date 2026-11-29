@@ -39,7 +39,7 @@ fn result(ds: &Dataset) -> Option<Arc<KeptClassification>> {
     ds.state()
         .classify_cache
         .lock()
-        .slot(false)
+        .slot(false, false)
         .publication
         .clone()
 }
@@ -47,17 +47,27 @@ fn result_for(ds: &Dataset, el_only: bool) -> Option<Arc<KeptClassification>> {
     ds.state()
         .classify_cache
         .lock()
-        .slot(el_only)
+        .slot(false, el_only)
+        .publication
+        .clone()
+}
+fn result_slot(ds: &Dataset, assertions: bool, el_only: bool) -> Option<Arc<KeptClassification>> {
+    ds.state()
+        .classify_cache
+        .lock()
+        .slot(assertions, el_only)
         .publication
         .clone()
 }
 fn empty_slot(ds: &Dataset) {
     let cache = ds.state().classify_cache.lock();
-    for el_only in [false, true] {
-        let slot = cache.slot(el_only);
-        assert!(slot.entry.is_none());
-        assert!(slot.publication.is_none());
-        assert!(slot.active.is_none());
+    for assertions in [false, true] {
+        for el_only in [false, true] {
+            let slot = cache.slot(assertions, el_only);
+            assert!(slot.entry.is_none());
+            assert!(slot.publication.is_none());
+            assert!(slot.active.is_none());
+        }
     }
 }
 
@@ -219,7 +229,7 @@ fn an_old_pin_stays_available_while_a_new_exact_flight_is_running() {
     let (end_tx, end_rx) = mpsc::channel();
     std::thread::scope(|scope| {
         let worker = scope.spawn(move || {
-            h.with_kept(&o, &req(), false, &opts(), "dlQuery", |e| {
+            h.with_kept(&o, &req(), false, false, &opts(), "dlQuery", |e| {
                 start_tx.send(()).unwrap();
                 end_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                 e.run_over(&o, vec![], |_, _, _| Ok(()))?;
@@ -288,7 +298,7 @@ fn restricted_status_never_discloses_cache_or_flight() {
     assert_eq!(get(), before);
     let h = ds.ontology();
     let o = h.open(&req(), &opts()).unwrap();
-    h.with_kept(&o, &req(), false, &opts(), "classify", |_| {
+    h.with_kept(&o, &req(), false, false, &opts(), "classify", |_| {
         assert_eq!(get(), before);
         Ok(((), true))
     })
@@ -314,7 +324,7 @@ fn refusal_before_mutation_preserves_and_later_admission_works() {
         ds.state()
             .classify_cache
             .lock()
-            .slot(false)
+            .slot(false, false)
             .active
             .is_none()
     );
@@ -330,7 +340,7 @@ fn mutation_errors_and_unwinds_discard_both_owners_but_not_a_read_arc() {
         let h = ds.ontology();
         let o = h.open(&req(), &opts()).unwrap();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            h.with_kept(&o, &req(), false, &opts(), "dlQuery", |e| {
+            h.with_kept(&o, &req(), false, false, &opts(), "dlQuery", |e| {
                 e.run_over(&o, vec![], |s, axioms, changes| {
                     let par = super::super::classify::admit(1, &opts())?;
                     super::super::classify::saturate(
@@ -371,7 +381,7 @@ fn retention_counts_auxiliary_bytes_once_and_taxonomy_eviction_releases_owners()
     let p = classify(&ds);
     let h = ds.ontology();
     let o = h.open(&req(), &opts()).unwrap();
-    h.with_kept(&o, &req(), false, &opts(), "dlQuery", |e| {
+    h.with_kept(&o, &req(), false, false, &opts(), "dlQuery", |e| {
         let base = p
             .classification
             .stats
@@ -405,7 +415,14 @@ fn retention_counts_auxiliary_bytes_once_and_taxonomy_eviction_releases_owners()
     })
     .unwrap();
     assert!(result(&ds).is_none());
-    assert!(ds.state().classify_cache.lock().slot(false).entry.is_some());
+    assert!(
+        ds.state()
+            .classify_cache
+            .lock()
+            .slot(false, false)
+            .entry
+            .is_some()
+    );
     assert!(!classify(&ds).classification.taxonomy.nodes().is_empty());
 }
 
@@ -885,7 +902,9 @@ fn cancellation_while_waiting_for_flight_leaves_the_proven_pair_untouched() {
                 cancel: Some(flag),
                 ..opts()
             };
-            h.with_kept(&o, &req(), false, &options, "classify", |_| Ok(((), true)))
+            h.with_kept(&o, &req(), false, false, &options, "classify", |_| {
+                Ok(((), true))
+            })
         });
         let waiting = rx.recv_timeout(Duration::from_secs(5));
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -899,7 +918,7 @@ fn cancellation_while_waiting_for_flight_leaves_the_proven_pair_untouched() {
         ds.state()
             .classify_cache
             .lock()
-            .slot(false)
+            .slot(false, false)
             .active
             .is_none()
     );
@@ -1067,16 +1086,20 @@ fn wire_frame_rejects_invalid_selectors_before_admission_mapping_or_writes() {
 #[test]
 fn fingerprints_compare_actual_content_and_policies_without_run_ids_or_timing() {
     let ds = ds(":A a owl:Class . :B a owl:Class . :A rdfs:subClassOf :B .");
+    let no_cache = QueryOptions {
+        no_cache: true,
+        ..opts()
+    };
     let mut c = ClassifyRequest {
         assertions: true,
         threads: 1,
         ..Default::default()
     };
-    let a = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    let a = ds.ontology().classify(&req(), &c, &no_cache).unwrap();
     c.threads = 2;
     c.expansion = Expansion::Eager;
     c.partial = true;
-    let b = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    let b = ds.ontology().classify(&req(), &c, &no_cache).unwrap();
     assert!(!a.retained && !b.retained);
     assert_ne!(a.publication.id, b.publication.id);
     assert_eq!(
@@ -1122,42 +1145,88 @@ fn fingerprints_compare_actual_content_and_policies_without_run_ids_or_timing() 
 #[test]
 fn isolated_frame_records_actual_flags_and_never_advertises_a_shared_pin() {
     let ds = ds(":A a owl:Class ; rdfs:label \"Scoped\"@en .");
-    for (assertions, skip_coverage) in [(true, false), (false, true)] {
-        let c = ds
-            .ontology()
-            .classify(
-                &req(),
-                &ClassifyRequest {
-                    assertions,
-                    skip_coverage,
-                    ..Default::default()
-                },
-                &opts(),
-            )
-            .unwrap();
-        let q = super::super::wire::ClassifyQuery {
-            projection: Some(super::super::wire::ClassifyProjection::Frame),
-            about: Some("http://ex.org/A".into()),
-            limit: 1,
-            ..Default::default()
-        };
-        let frame = super::super::wire::classify_body(
-            "test",
-            &c,
+    let c = ds
+        .ontology()
+        .classify(
             &req(),
-            &super::super::wire::renderer(&ds),
-            &q,
+            &ClassifyRequest {
+                assertions: false,
+                skip_coverage: true,
+                ..Default::default()
+            },
+            &opts(),
         )
         .unwrap();
-        assert_eq!(frame["frame"]["result"]["assertions"], assertions);
-        assert_eq!(frame["frame"]["result"]["elOnly"], false);
-        assert_eq!(frame["frame"]["retention"]["kept"], false);
-        assert!(frame["frame"]["retention"]["resultId"].is_null());
-        assert_eq!(
-            read(&ds, &req(), &KeptQuery::default()).status,
-            Status::Unavailable
-        );
-    }
+    let q = super::super::wire::ClassifyQuery {
+        projection: Some(super::super::wire::ClassifyProjection::Frame),
+        about: Some("http://ex.org/A".into()),
+        limit: 1,
+        ..Default::default()
+    };
+    let frame = super::super::wire::classify_body(
+        "test",
+        &c,
+        &req(),
+        &super::super::wire::renderer(&ds),
+        &q,
+    )
+    .unwrap();
+    assert_eq!(frame["frame"]["result"]["assertions"], false);
+    assert_eq!(frame["frame"]["result"]["elOnly"], false);
+    assert_eq!(frame["frame"]["retention"]["kept"], false);
+    assert!(frame["frame"]["retention"]["resultId"].is_null());
+    assert_eq!(
+        read(&ds, &req(), &KeptQuery::default()).status,
+        Status::Unavailable
+    );
+    // Assertion-inclusive runs are kept under their own assertions slot and remain
+    // invisible to default terminology-only reads.
+    let abox = ds
+        .ontology()
+        .classify(
+            &req(),
+            &ClassifyRequest {
+                assertions: true,
+                ..Default::default()
+            },
+            &opts(),
+        )
+        .unwrap();
+    let q = super::super::wire::ClassifyQuery {
+        projection: Some(super::super::wire::ClassifyProjection::Frame),
+        about: Some("http://ex.org/A".into()),
+        limit: 1,
+        ..Default::default()
+    };
+    let frame = super::super::wire::classify_body(
+        "test",
+        &abox,
+        &req(),
+        &super::super::wire::renderer(&ds),
+        &q,
+    )
+    .unwrap();
+    assert_eq!(frame["frame"]["result"]["assertions"], true);
+    assert_eq!(frame["frame"]["result"]["elOnly"], false);
+    assert_eq!(frame["frame"]["retention"]["kept"], true);
+    assert_eq!(
+        frame["frame"]["retention"]["resultId"],
+        json!(abox.publication.id)
+    );
+    assert_eq!(
+        read(&ds, &req(), &KeptQuery::default()).status,
+        Status::Unavailable
+    );
+    let kept_abox = read(
+        &ds,
+        &req(),
+        &KeptQuery {
+            assertions: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(kept_abox.status, Status::Available);
+    assert!(kept_abox.result.unwrap().assertions);
     // EL-only runs are kept under their own el_only slot and remain invisible to default reads.
     let el = ds
         .ontology()
@@ -1791,7 +1860,7 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
         .state()
         .classify_cache
         .lock()
-        .slot(false)
+        .slot(false, false)
         .entry
         .as_ref()
         .unwrap()
@@ -1800,7 +1869,7 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
         .state()
         .classify_cache
         .lock()
-        .slot(true)
+        .slot(false, true)
         .entry
         .as_ref()
         .unwrap()
@@ -1819,12 +1888,12 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
         );
         let cache = ds.state().classify_cache.lock();
         assert!(
-            cache.slot(false).entry.is_none(),
+            cache.slot(false, false).entry.is_none(),
             "combined cap must release the other slot's saturation owner"
         );
-        assert!(cache.slot(false).publication.is_none());
+        assert!(cache.slot(false, false).publication.is_none());
         let surviving = cache
-            .slot(true)
+            .slot(false, true)
             .entry
             .as_ref()
             .expect("surviving slot must retain its entry");
@@ -1841,7 +1910,7 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
         .unwrap();
     let h = ds.ontology();
     let opened = h.open(&req(), &opts()).unwrap();
-    h.with_kept(&opened, &req(), true, &opts(), "classify", |_e| {
+    h.with_kept(&opened, &req(), false, true, &opts(), "classify", |_e| {
         let el_status = read(
             &ds,
             &req(),
@@ -1866,7 +1935,7 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
         .state()
         .classify_cache
         .lock()
-        .slot(false)
+        .slot(false, false)
         .entry
         .as_ref()
         .unwrap()
@@ -1878,7 +1947,7 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
     dl_q.answers.instances = false;
     {
         let mut cache = ds.state().classify_cache.lock();
-        let el_slot = cache.slot_mut(true);
+        let el_slot = cache.slot_mut(false, true);
         el_slot.entry = None;
         el_slot.publication = None;
     }
@@ -1887,7 +1956,7 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
         .state()
         .classify_cache
         .lock()
-        .slot(true)
+        .slot(false, true)
         .entry
         .as_ref()
         .expect("EL-only DL query must retain its slot")
@@ -1898,7 +1967,7 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
     );
     {
         let mut cache = ds.state().classify_cache.lock();
-        let el_slot = cache.slot_mut(true);
+        let el_slot = cache.slot_mut(false, true);
         el_slot.entry = None;
         el_slot.publication = None;
     }
@@ -1914,15 +1983,15 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
         assert!(answer.reasoning.el_only);
         let cache = ds.state().classify_cache.lock();
         assert!(
-            cache.slot(false).entry.is_none(),
+            cache.slot(false, false).entry.is_none(),
             "DL refill under combined cap must release the other slot's saturation owner"
         );
         assert!(
-            cache.slot(false).publication.is_none(),
+            cache.slot(false, false).publication.is_none(),
             "DL refill under combined cap must evict the other slot's publication"
         );
         let surviving = cache
-            .slot(true)
+            .slot(false, true)
             .entry
             .as_ref()
             .expect("EL-only slot must stay retained after DL refill");
@@ -2239,7 +2308,7 @@ fn a_waiter_reenters_only_after_classifier_flight_and_work_unlock() {
         );
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handle
-                .with_kept(&opened, &request, false, &opts(), "classify", |_| {
+                .with_kept(&opened, &request, false, false, &opts(), "classify", |_| {
                     work.lock().shrink_to(0);
                     assert!(!unwind, "injected flight unwind");
                     Ok(((), false))
@@ -3725,7 +3794,7 @@ fn edited_kept_ontology_charges_only_incremental_saturation_growth() {
             .state()
             .classify_cache
             .lock()
-            .slot(true)
+            .slot(false, true)
             .entry
             .as_ref()
             .unwrap()
@@ -3818,7 +3887,7 @@ fn signature_wide_incomplete_list_is_owned_by_oneshot_and_evicted_publications()
         if keep {
             let retired = {
                 let mut cache = ds.state().classify_cache.lock();
-                let slot = cache.slot_mut(false);
+                let slot = cache.slot_mut(false, false);
                 assert_eq!(
                     slot.entry.as_ref().unwrap().reused_credit() as usize,
                     classification.stats.memory
@@ -3839,3 +3908,6 @@ fn signature_wide_incomplete_list_is_owned_by_oneshot_and_evicted_publications()
         assert_eq!(pool.domain_stats().retained_reserved, 0);
     }
 }
+
+#[path = "assertions_tests.rs"]
+mod assertions_tests;

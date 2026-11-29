@@ -2844,6 +2844,7 @@ pub fn kept_axiom_query_of(a: &Map<String, J>) -> Result<super::kept::KeptAxiomQ
         offset: number(a, "offset", 0, usize::MAX)?.unwrap_or(0),
         limit: number(a, "limit", 1, 1000)?.unwrap_or(DEFAULT_LIMIT),
         result_id: result_id_of(a)?,
+        assertions: false,
         el_only: boolean(a, "elOnly")?.unwrap_or(false),
     })
 }
@@ -2863,6 +2864,7 @@ pub fn kept_entity_query_of(
         limit: q.limit,
         result_id: result_id_of(a)?,
         languages: languages_of(a)?,
+        assertions: false,
         el_only: boolean(a, "elOnly")?.unwrap_or(false),
     }))
 }
@@ -3093,6 +3095,7 @@ pub fn kept_query_of(a: &Map<String, J>) -> Result<super::kept::KeptQuery> {
         limit: number(a, "limit", 1, 1000)?.unwrap_or(100),
         result_id,
         languages: languages_of(a)?,
+        assertions: boolean(a, "assertions")?.unwrap_or(false),
         el_only: boolean(a, "elOnly")?.unwrap_or(false),
     })
 }
@@ -3116,6 +3119,8 @@ fn frame_body(name: &str, c: &Classified, req: &OntologyRequest, q: &ClassifyQue
         part: Part::Parents,
         limit: q.limit,
         languages: q.languages.clone(),
+        assertions: handle.source.assertions,
+        el_only: handle.source.el_only,
         ..Default::default()
     };
     let parents = super::Ontologies::kept_page(req, &query, &h, handle, &c.read_options)?;

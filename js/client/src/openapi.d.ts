@@ -7242,6 +7242,8 @@ export interface components {
         };
         /** @description The checkpoint of a `classify` run, which its record keeps. */
         ClassifyCheckpoint: {
+            /** @description Whether the run classified the assertions the store holds. */
+            assertions?: boolean;
             classes: number;
             /** @description The commit that was classified. */
             commit: number;
@@ -7260,6 +7262,8 @@ export interface components {
         };
         /** @description The payload of a `classify` run. Every member is optional, and the defaults are those of an interactive classification. */
         ClassifyPayload: {
+            /** @description Whether the run also classifies the assertions the store holds. */
+            assertions?: boolean;
             /** @description Whether the run classifies the OWL 2 EL part only. */
             elOnly?: boolean;
             /** @enum {string} */
@@ -22905,6 +22909,8 @@ export interface operations {
                 limit?: number;
                 /** @description Comma-separated preferred label languages, otherwise Accept-Language. */
                 lang?: string;
+                /** @description Read the kept classification with assertions instead of the terminology-only classification (false by default). */
+                assertions?: boolean;
                 /** @description Read the kept EL-only classification instead of the default classification (false by default). */
                 elOnly?: boolean;
                 /** @description The read deadline in milliseconds. */
@@ -22995,7 +23001,7 @@ export interface operations {
                 "application/json": {
                     /** @description A class IRI to describe. */
                     about?: string;
-                    /** @description Also classify the assertions the store holds, so that they can make the ontology inconsistent. Such a run is not kept. */
+                    /** @description Also classify the assertions the store holds, so that they can make the ontology inconsistent. The dataset keeps assertion-inclusive classifications separately from terminology-only runs. */
                     assertions?: boolean;
                     /** @description Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL. The dataset keeps EL-only classifications separately from default runs. */
                     elOnly?: boolean;

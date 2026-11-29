@@ -137,9 +137,9 @@ impl OntologyRequest {
         out
     }
 
-    fn key(&self, commit: u64, inferred: bool) -> String {
+    fn req_key(&self, inferred: bool) -> String {
         format!(
-            "{commit}|{:?}|{:?}|{}|{inferred}|{:016x}",
+            "{:?}|{:?}|{}|{inferred}|{:016x}",
             self.graphs(),
             self.imports,
             self.mode.as_str(),
@@ -254,15 +254,23 @@ struct Inner {
     /// the main triples of reified axioms whose predicate is not terminological, read
     /// eagerly with their `owl:Axiom` node and left out of the assertion stream
     mains: FxHashSet<[Id; 4]>,
+    /// the `[s, p, o]` triples named by reified `owl:Axiom` nodes whose predicate is not
+    /// terminological (whether or not the main triple existed at read time)
+    reification_triples: FxHashSet<[Id; 3]>,
     /// the blank nodes whose class assertions `x rdf:type _:c` were read eagerly, as
     /// the class expressions of the terminology
     class_nodes: FxHashSet<Id>,
+    /// the dictionary id of `rdf:type` in the snapshot when this terminology was read
+    rdf_type: Option<Id>,
     _memory: Option<Arc<sparkles_budget::MemoryLease>>,
 }
 
 /// One kept ontology.
 pub struct CacheEntry {
     key: String,
+    req_key: String,
+    commit: u64,
+    generation: String,
     ontology: Arc<SharedOntology>,
     graphs: Vec<GraphRef>,
     requested: usize,
@@ -1567,6 +1575,21 @@ impl Ontologies {
         self.open_unchecked(snap, req, opts)
     }
 
+    /// [`open_at`](Self::open_at) while the caller already holds the dataset writer lock
+    /// (for example inside `edit_from_head`, `edit_with`, or a `before_commit` hook). Skips
+    /// commit-log terminology reuse because `Store::changed_ids_metered` queries
+    /// `Store::head_commit`, which acquires the writer lock.
+    pub(super) fn open_at_in_txn(
+        &self,
+        snap: &Arc<Snapshot>,
+        req: &OntologyRequest,
+        opts: &QueryOptions,
+    ) -> Result<Opened> {
+        req.validate()?;
+        self.check_pinned_at(snap, req)?;
+        self.open_unchecked_with(snap, req, opts, false)
+    }
+
     /// [`open_at`](Self::open_at) without the pin's checks, for a view that a read
     /// through this handle derived from the snapshot [`state`](Self::state) gave it,
     /// such as one masked by the caller's grants.
@@ -1575,6 +1598,16 @@ impl Ontologies {
         snap: &Arc<Snapshot>,
         req: &OntologyRequest,
         opts: &QueryOptions,
+    ) -> Result<Opened> {
+        self.open_unchecked_with(snap, req, opts, true)
+    }
+
+    fn open_unchecked_with(
+        &self,
+        snap: &Arc<Snapshot>,
+        req: &OntologyRequest,
+        opts: &QueryOptions,
+        allow_log_reuse: bool,
     ) -> Result<Opened> {
         req.validate()?;
         // the dataset's caches key an open ontology by commit alone, so a state of
@@ -1604,7 +1637,8 @@ impl Ontologies {
         } else {
             None
         };
-        let key = req.key(snap.commit, record.is_some());
+        let req_key = req.req_key(record.is_some());
+        let key = format!("{}|{req_key}", snap.commit);
         if keep {
             let mut cache = self.ds.state().ontology_cache.lock();
             if let Some(i) = cache.iter().position(|e| e.key == key) {
@@ -1667,6 +1701,74 @@ impl Ontologies {
             .iter()
             .map(|g| g.id(&view).filter(|id| readable(*id)))
             .collect();
+        // When a newer commit only edits assertion quads (no structural predicates,
+        // structural types, declared annotation properties, blank-node class expressions,
+        // or reification main triples), reuse the cached terminology and Inner in O(delta).
+        if keep && allow_log_reuse {
+            let candidate = {
+                let cache = self.ds.state().ontology_cache.lock();
+                cache
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        e.req_key == req_key
+                            && e.generation == view.generation.name
+                            && e.commit < view.commit
+                            && e.graphs == graphs
+                            && e.requested == requested
+                            && e.inner.graph_ids == graph_ids
+                            && e.imports == resolved.imports
+                            && e.closure == closure
+                            && e.warnings == resolved.warnings
+                    })
+                    .map(|e| (e.commit, e.ontology.clone(), e.inner.clone()))
+            };
+            if let Some((prev_commit, prev_ontology, prev_inner)) = candidate
+                && self.try_reuse_terminology(&prev_inner, prev_commit, &view, opts, &mut memory)?
+            {
+                drop(memory);
+                let mut cache = self.ds.state().ontology_cache.lock();
+                let retired = cache
+                    .iter()
+                    .position(|entry| entry.key == key)
+                    .map(|index| cache.remove(index))
+                    .or_else(|| (cache.len() >= CACHE_ENTRIES).then(|| cache.remove(0)));
+                cache.push(CacheEntry {
+                    key,
+                    req_key,
+                    commit: view.commit,
+                    generation: view.generation.name.clone(),
+                    ontology: prev_ontology.clone(),
+                    graphs: graphs.clone(),
+                    requested,
+                    imports: resolved.imports.clone(),
+                    closure: closure.clone(),
+                    warnings: resolved.warnings.clone(),
+                    inner: prev_inner.clone(),
+                });
+                drop(cache);
+                drop(retired);
+                let origin_ontology = prev_ontology.clone();
+                let mut opened = Opened {
+                    ontology: prev_ontology,
+                    snapshot: view.clone(),
+                    graphs,
+                    requested,
+                    imports: resolved.imports,
+                    closure,
+                    warnings: resolved.warnings,
+                    cached: false,
+                    inferences: None,
+                    inner: prev_inner,
+                    origin_ontology,
+                    source: snap.clone(),
+                    view,
+                    request_bytes: 0,
+                };
+                opened.inferences = self.inferences(&opened, record.as_ref());
+                return Ok(opened);
+            }
+        }
         let (ontology, mut inner) = read_store(
             &view,
             &graph_ids,
@@ -1697,6 +1799,9 @@ impl Ontologies {
                 .or_else(|| (cache.len() >= CACHE_ENTRIES).then(|| cache.remove(0)));
             cache.push(CacheEntry {
                 key,
+                req_key,
+                commit: view.commit,
+                generation: view.generation.name.clone(),
                 ontology: ontology.clone(),
                 graphs: graphs.clone(),
                 requested,
@@ -1727,6 +1832,124 @@ impl Ontologies {
         };
         opened.inferences = self.inferences(&opened, record.as_ref());
         Ok(opened)
+    }
+
+    /// Checks via the store's commit log whether every quad changed between `prev_commit`
+    /// and `view` is guaranteed to lie outside `read_store`'s terminology selection.
+    fn try_reuse_terminology(
+        &self,
+        prev: &Inner,
+        prev_commit: u64,
+        view: &Snapshot,
+        opts: &QueryOptions,
+        memory: &mut crate::reasoning::memory::Memory,
+    ) -> Result<bool> {
+        let view_rdf_type = view.lookup_iri(vocab::RDF_TYPE);
+        if prev.rdf_type != view_rdf_type {
+            return Ok(false);
+        }
+        let live_graph_ids: Vec<Id> = prev.graph_ids.iter().flatten().copied().collect();
+        let diff_opts = crate::store::DiffOptions {
+            max_quads: 4096,
+            cancel: opts.cancel.clone(),
+            deadline: opts.deadline,
+            graphs: None,
+            ..Default::default()
+        };
+        let diff_base = memory.bytes();
+        let id_changes = {
+            let mem = std::cell::RefCell::new(&mut *memory);
+            let admit = |bytes: u64| mem.borrow_mut().grow(bytes);
+            let release = |bytes: u64| {
+                let mut m = mem.borrow_mut();
+                let target = m.bytes().saturating_sub(bytes);
+                m.shrink_to(target);
+            };
+            match self.ds.store().changed_ids_metered(
+                prev_commit,
+                view,
+                &live_graph_ids,
+                &diff_opts,
+                Some(&admit),
+                &release,
+            ) {
+                Ok(Some(changes)) => changes,
+                Ok(None) => {
+                    mem.borrow_mut().shrink_to(diff_base);
+                    return Ok(false);
+                }
+                Err(Error::BudgetExceeded(b)) if b.kind == crate::error::BudgetKind::Rows => {
+                    mem.borrow_mut().shrink_to(diff_base);
+                    return Ok(false);
+                }
+                Err(e) => {
+                    mem.borrow_mut().shrink_to(diff_base);
+                    return Err(e);
+                }
+            }
+        };
+        let mut non_eager_preds: FxHashSet<Id> = FxHashSet::default();
+        let mut non_structural_types: FxHashSet<Id> = FxHashSet::default();
+        let mut reusable = true;
+        for (i, (quad, _added)) in id_changes.iter().enumerate() {
+            if i.is_multiple_of(1024)
+                && let Err(e) = check(opts)
+            {
+                drop(id_changes);
+                memory.shrink_to(diff_base);
+                return Err(e);
+            }
+            if prev.terminological.contains(&quad[1])
+                || prev.mains.contains(quad)
+                || prev
+                    .reification_triples
+                    .contains(&[quad[0], quad[1], quad[2]])
+            {
+                reusable = false;
+                break;
+            }
+            if Some(quad[1]) == view_rdf_type {
+                if prev.class_nodes.contains(&quad[2]) {
+                    reusable = false;
+                    break;
+                }
+                if !non_structural_types.contains(&quad[2]) {
+                    let Some(term) = view.term(quad[2]) else {
+                        reusable = false;
+                        break;
+                    };
+                    if let Term::NamedNode(n) = &term
+                        && vocab::STRUCTURAL_TYPES.contains(&n.as_str())
+                    {
+                        reusable = false;
+                        break;
+                    }
+                    non_structural_types.insert(quad[2]);
+                }
+            } else if !non_eager_preds.contains(&quad[1]) {
+                let Some(term) = view.term(quad[1]) else {
+                    reusable = false;
+                    break;
+                };
+                if let Term::NamedNode(n) = &term {
+                    let p = n.as_str();
+                    if vocab::STRUCTURAL_PREDICATES.contains(&p)
+                        || vocab::FACETS.contains(&p)
+                        || vocab::BUILTIN_ANNOTATION_PROPERTIES.contains(&p)
+                    {
+                        reusable = false;
+                        break;
+                    }
+                } else {
+                    reusable = false;
+                    break;
+                }
+                non_eager_preds.insert(quad[1]);
+            }
+        }
+        drop(id_changes);
+        memory.shrink_to(diff_base);
+        Ok(reusable)
     }
 
     fn can_keep(&self, o: &Opened, opts: &QueryOptions) -> bool {
@@ -1901,7 +2124,7 @@ impl Ontologies {
         let mut req = base_req.clone();
         prepare_req(&head, &mut req);
         let o = self
-            .open_at(&head, &req, &opts)
+            .open_at_in_txn(&head, &req, &opts)
             .map_err(EditFromHeadError::Store)?;
         let (edit, extra_val) = build(&o).map_err(EditFromHeadError::Build)?;
         for ax in edit.add.iter().chain(&edit.remove) {
@@ -1966,7 +2189,7 @@ impl Ontologies {
         }
         let mut txn = store.try_write_with(CommitKind::Update, wopts)?;
         let head = txn.base().clone();
-        let o = self.open_at(&head, req, &opts)?;
+        let o = self.open_at_in_txn(&head, req, &opts)?;
         let target = edit
             .graph
             .clone()
@@ -2512,7 +2735,8 @@ fn read_store(
             c.prefix(&[id.0])?;
         }
     }
-    if let Some(rdf_type) = snap.lookup_iri(vocab::RDF_TYPE) {
+    let rdf_type = snap.lookup_iri(vocab::RDF_TYPE);
+    if let Some(rdf_type) = rdf_type {
         let before = c.quads.len();
         for t in vocab::STRUCTURAL_TYPES {
             if let Some(o) = snap.lookup_iri(t) {
@@ -2550,6 +2774,7 @@ fn read_store(
     // the main triples of reified axioms whose predicate was not read: an annotated
     // assertion keeps its main triple outside the terminology's predicates
     let mut mains: FxHashSet<[Id; 4]> = FxHashSet::default();
+    let mut reification_triples: FxHashSet<[Id; 3]> = FxHashSet::default();
     let ids = |p: &str| snap.lookup_iri(p);
     if let (Some(src), Some(prop), Some(tgt)) = (
         ids(vocab::OWL_ANNOTATED_SOURCE),
@@ -2575,10 +2800,13 @@ fn read_store(
                 continue;
             };
             check(opts)?;
-            for g in &graphs {
-                let q = [s, p, o, *g];
-                if !terminological.contains(&p) && snap.contains(&q)? && c.push(q)? {
-                    mains.insert(q);
+            if !terminological.contains(&p) {
+                reification_triples.insert([s, p, o]);
+                for g in &graphs {
+                    let q = [s, p, o, *g];
+                    if snap.contains(&q)? && c.push(q)? {
+                        mains.insert(q);
+                    }
                 }
             }
         }
@@ -2587,7 +2815,13 @@ fn read_store(
         graph_ids.len(),
         requested,
         mode,
-        (terminological, mains, class_nodes),
+        (
+            terminological,
+            mains,
+            reification_triples,
+            class_nodes,
+            rdf_type,
+        ),
     )?;
     drop(graph_of_id);
     if let Some(memory) = memory {
@@ -2598,6 +2832,7 @@ fn read_store(
             + inner.graph_ids.capacity() * size_of::<Option<Id>>()
             + table_bytes_for::<Id>(inner.terminological.capacity())
             + table_bytes_for::<[Id; 4]>(inner.mains.capacity())
+            + table_bytes_for::<[Id; 3]>(inner.reification_triples.capacity())
             + table_bytes_for::<Id>(inner.class_nodes.capacity());
         let target = base.saturating_add(retained as u64);
         memory.cover(target)?;
@@ -2654,12 +2889,19 @@ impl Collect<'_> {
             Ok(true)
         })
     }
+    #[allow(clippy::type_complexity)]
     fn finish(
         self,
         graph_count: usize,
         requested: usize,
         mode: Mode,
-        (terminological, mains, class_nodes): (FxHashSet<Id>, FxHashSet<[Id; 4]>, FxHashSet<Id>),
+        (terminological, mains, reification_triples, class_nodes, rdf_type): (
+            FxHashSet<Id>,
+            FxHashSet<[Id; 4]>,
+            FxHashSet<[Id; 3]>,
+            FxHashSet<Id>,
+            Option<Id>,
+        ),
     ) -> Result<(read::Ontology, Inner)> {
         let Self {
             snap,
@@ -2724,7 +2966,9 @@ impl Collect<'_> {
                 graph_ids,
                 terminological,
                 mains,
+                reification_triples,
                 class_nodes,
+                rdf_type,
                 _memory: None,
             },
         ))

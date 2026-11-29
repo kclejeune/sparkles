@@ -1515,8 +1515,20 @@ pub(super) async fn kept_classification(
         let ds = dataset(&st, &name)?;
         let params = Params::from_query(&uri);
         let allowed = [
-            "graph", "imports", "mode", "at", "part", "about", "offset", "limit", "resultId",
-            "lang", "timeout", "branch", "elOnly",
+            "graph",
+            "imports",
+            "mode",
+            "at",
+            "part",
+            "about",
+            "offset",
+            "limit",
+            "resultId",
+            "lang",
+            "timeout",
+            "branch",
+            "assertions",
+            "elOnly",
         ];
         for (key, _) in &params.0 {
             if !allowed.contains(&key.as_str()) {
@@ -1526,17 +1538,19 @@ pub(super) async fn kept_classification(
                 return Err(bad(format!("duplicate selector '{key}'")));
             }
         }
-        if let Some(value) = params.get("elOnly")
-            && !matches!(value, "true" | "false")
-        {
-            return Err(bad("elOnly: true or false"));
+        for key in ["assertions", "elOnly"] {
+            if let Some(value) = params.get(key)
+                && !matches!(value, "true" | "false")
+            {
+                return Err(bad(format!("{key}: true or false")));
+            }
         }
         let req = request_of(&st, &ds, &params)?;
         let mut a = browse_args(
             &params,
             &headers,
             &["part", "about", "offset", "limit", "resultId"],
-            &["elOnly"],
+            &["assertions", "elOnly"],
         );
         numbers(&mut a, &["offset", "limit"])?;
         let query = onto::wire::kept_query_of(&a).map_err(ontology_error)?;

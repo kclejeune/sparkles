@@ -42,12 +42,21 @@ use std::time::{Duration, Instant};
 const PROV: &str = "http://www.w3.org/ns/prov#";
 
 /// The payload members a `classify` run takes.
-const MEMBERS: [&str; 6] = ["graph", "imports", "mode", "elOnly", "expansion", "threads"];
+const MEMBERS: [&str; 7] = [
+    "graph",
+    "imports",
+    "mode",
+    "assertions",
+    "elOnly",
+    "expansion",
+    "threads",
+];
 
 /// The ontology a `classify` run reads and the classifier's options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassifyPayload {
     pub request: OntologyRequest,
+    pub assertions: bool,
     pub el_only: bool,
     pub expansion: Expansion,
     pub threads: usize,
@@ -91,6 +100,7 @@ impl ClassifyPayload {
         };
         Ok(ClassifyPayload {
             request,
+            assertions: flag("assertions")?,
             el_only: flag("elOnly")?,
             expansion: wire::expansion_of(expansion)?,
             threads,
@@ -114,6 +124,7 @@ impl ClassifyPayload {
     /// classification when the run reads the whole dataset.
     pub fn classify_request(&self) -> ClassifyRequest {
         ClassifyRequest {
+            assertions: self.assertions,
             el_only: self.el_only,
             expansion: self.expansion,
             threads: self.threads,
@@ -128,6 +139,8 @@ impl ClassifyPayload {
 pub struct Checkpoint {
     /// The commit that was classified.
     pub commit: u64,
+    #[serde(default)]
+    pub assertions: bool,
     pub el_only: bool,
     /// Whether no axiom was left out or used only in part.
     pub complete: bool,
@@ -429,6 +442,7 @@ fn prepare(
     let commit = classified.opened.snapshot.commit;
     let checkpoint = Checkpoint {
         commit,
+        assertions: payload.assertions,
         el_only: payload.el_only,
         complete: classified.complete(),
         consistency: match classified.classification.consistency {
