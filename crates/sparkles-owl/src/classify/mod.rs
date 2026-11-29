@@ -903,10 +903,11 @@ pub struct Limits {
     /// `SPARKLES_ROOTED_EQ_SPLIT=1` turns it on).
     #[doc(hidden)]
     pub rooted_eq_split: bool,
-    /// whether a run without counting that Tier D refuses only for its data
-    /// properties, or whose Tier D would leave out axioms for their data restrictions,
-    /// starts again with every data component on the datatype checker (roadmap item 768,
-    /// default on; `SPARKLES_TIERD_DATA=0` turns it off).
+    /// whether a run, rooted or not and with counting or without it, that Tier D refuses
+    /// only for its data properties, or whose Tier D would leave out axioms for their data
+    /// restrictions, starts again with every data component on the datatype checker
+    /// (roadmap items 768, 1385 and 1386, default on; `SPARKLES_TIERD_DATA=0` turns it
+    /// off).
     #[doc(hidden)]
     pub tierd_data: bool,
     /// whether a run that counts without the root orders its number restrictions by
@@ -2150,8 +2151,8 @@ pub struct Saturation {
     /// gives them too, until [`Saturation::run`] plans the rewriting again (roadmap
     /// item 1286)
     horn_share: bool,
-    /// how the current pass of [`Saturation::run`] treats the data of an unrooted run
-    /// without counting (roadmap item 768)
+    /// how the current pass of [`Saturation::run`] treats the data of a run, rooted or
+    /// not and with counting or without it (roadmap items 768, 1385 and 1386)
     dl_data: DataMode,
     /// the pass that a build asks [`Saturation::run`] to start: an attempt with every data
     /// component on the checker, or the run without it after an attempt declined
@@ -2172,6 +2173,10 @@ pub struct Saturation {
     /// whether the pass that [`Saturation::dl_data_declined`] records counted, since a
     /// decline without counting says nothing of an attempt that counts (roadmap item 1386)
     dl_data_declined_counting: bool,
+    /// whether the pass that [`Saturation::dl_data_declined`] records allowed rooted
+    /// classification, since an unrooted decline says nothing of a rooted attempt
+    /// (roadmap item 1386)
+    dl_data_declined_rooted: bool,
     /// in tests, the data attempt reads every atom as a body atom
     #[cfg(test)]
     dl_data_all_body: bool,
@@ -4512,6 +4517,7 @@ impl Saturation {
             dl_data_last: false,
             dl_data_declined: false,
             dl_data_declined_counting: false,
+            dl_data_declined_rooted: false,
             #[cfg(test)]
             dl_data_all_body: false,
             #[cfg(test)]
@@ -10392,8 +10398,10 @@ impl Saturation {
         // inside OWL 2 EL, which the normalization can use in part when it nests too
         // deeply, so an edit that removes any axiom probes again.
         let counts = limits.counting && !self.no_counting;
+        let allow_rooted = limits.rooted && !self.no_rooted;
         if std::mem::take(&mut self.dl_data_declined)
             && self.dl_data_declined_counting == counts
+            && self.dl_data_declined_rooted == allow_rooted
             && changes.as_ref().is_some_and(|c| {
                 c.removed.is_empty()
                     && c.added
@@ -10439,6 +10447,7 @@ impl Saturation {
                     }
                     self.dl_data_declined = self.dl_data == DataMode::Off;
                     self.dl_data_declined_counting = counts;
+                    self.dl_data_declined_rooted = allow_rooted;
                     self.dl_data = DataMode::Probe;
                     r.2.peak_memory = r.2.peak_memory.max(discarded_peak);
                     return Ok(r);

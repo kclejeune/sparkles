@@ -343,41 +343,51 @@ Item 1386 takes the data attempt into runs that count. The probe, the rooted att
 the rewriting of data keys no longer require a run without counting. A run that counts
 does not ask the filter that keeps uncounted runs on the Horn rules for functional and
 inverse functional object properties and maxima, since its Tier D takes them, and its
-attempt still declines as a whole when Tier D leaves any axiom out. A data atom holds of
-one element, so the valid clauses of each component apply wherever the rules bring an
-element's facts together, including the successor that two equal successors become and a
-constant that an anonymous successor meets. The registered body atoms already included
-the qualifiers of at-most restrictions and at-most clauses, and a rooted run, whose
-positive atoms the bounded generator of item 1385 reads, makes no at-most clauses. The run that starts again without counting after a counting run passes
-its bound takes the data policy of a run without counting, as it takes that run's
-attempt policy. An edit after a declined attempt keeps the pass without the attempt only
-when the declined pass counted as the new run does.
+attempt still declines as a whole when Tier D leaves any axiom out. When data attempts
+are active, counting detection also checks object cardinality restrictions in positive
+position inside `DataPropertyDomain` axioms. A data atom holds of one element, so the
+valid clauses of each component apply wherever the rules bring an element's facts
+together, including the successor that two equal successors become and a constant that an
+anonymous successor meets. The registered body atoms already included the qualifiers of
+at-most restrictions and at-most clauses, and a rooted run, whose positive atoms the
+bounded generator of item 1385 reads, makes no at-most clauses. The unrooted run that
+starts again without counting after a counting run passes its bound takes the data policy
+of a run without counting, as it takes that run's attempt policy. A rooted rerun without
+counting keeps the rooted Horn-share check tracked by item 1327, so its data attempt
+normalizes without counting and declines when Tier D leaves a counting axiom out,
+producing the same answer and coverage as an uncounted rooted run. An edit after a
+declined attempt keeps the pass without the attempt only when the declined pass matched
+the new run's effective counting and rooted permissions.
 
 With counting, the six ORE 2015 DL development files that item 768 named, ore_ont_1445,
 ore_ont_3231, ore_ont_7584, ore_ont_7639, ore_ont_13306 and ore_ont_15273, classify
 completely and give HermiT 1.4.5's taxonomies. Before the item they left 1, 5, 3, 2, 3
 and 63 axioms out, and ore_ont_13306 and ore_ont_15273 missed 15 and 5 of HermiT's
 subsumptions. With counting and the rooted option, ore_ont_10321 and ore_ont_9904
-classify completely and match HermiT. Across the 207 development files on four threads,
-counting changes the answers of nine files and of no other. Beside the six named files,
-ore_ont_11401, ore_ont_12536 and ore_ont_7525 become complete and match HermiT, where
-ore_ont_11401 and ore_ont_12536 missed 9 and 13 subsumptions. No answer holds a
-subsumption that HermiT lacks, and without counting every file gives the answer it gave
-before, byte for byte. ore_ont_9881 does not parse in either version.
+classify completely and match HermiT. Across the 207 development files on four threads in
+the four-mode sweep, counting changes the answers of nine files and of no other, and
+counting with the rooted option changes eleven files: those nine plus ore_ont_10321 and
+ore_ont_9904. Beside the six named files, ore_ont_11401, ore_ont_12536 and ore_ont_7525
+become complete and match HermiT, where ore_ont_11401 and ore_ont_12536 missed 9 and 13
+subsumptions. No answer holds a subsumption that HermiT lacks, and without counting, both
+unrooted and rooted, every parsable file gives the answer it gave before, byte for byte.
+ore_ont_9881 does not parse in either version.
 
 The complete answers cost more. On one thread on a Boat worker, ore_ont_1445 takes about
 50 ms against 2.1 ms before, ore_ont_3231 about 110 ms against 2.0 ms, ore_ont_7584 about
 87 ms against 1.7 ms, ore_ont_12536 about 163 ms against 32 ms and ore_ont_15273 about
 34 ms against 4.0 ms, while the other newly complete files stay under 5 ms. ore_ont_9904
-with counting and the rooted option takes about 25 ms, as it does without counting. Two
-files pay for an attempt that does not finish. The counting attempts of ore_ont_8273 and
-ore_ont_15993 pass the bound on the conclusions of a counting run at one thread and at
-four, and the runs then answer as before, in about 539 ms against 14 ms and 199 ms against
-0.7 ms. Items 1665 and 1666 follow these costs, and `Limits::tierd_data` turns the attempt
-off. On the Kepler16b closure and its thirteen probes, the rooted attempt with counting now
-starts and declines, because the closure's inverse properties beside its functional and
-inverse functional properties need the Nom rule of item 1283. Every probe keeps its
-answer, and the declined attempt adds a pass of about 1 to 3 ms.
+with counting and the rooted option takes about 25 ms, matching its uncounted rooted run
+of 25.68 ms. Two files pay for an attempt that does not finish. The counting attempts of
+ore_ont_8273 and ore_ont_15993 pass the bound on the conclusions of a counting run at one
+thread and at four, and the runs then answer as before, in about 539 ms against 14 ms and
+199 ms against 0.7 ms. Items 1665 and 1666 follow these costs, and setting
+`Limits::tierd_data` to `false` turns the attempt off. On the Kepler16b closure and its
+thirteen probes, the rooted attempt with counting now starts and declines, because the
+closure's inverse properties beside its functional and inverse functional properties need
+the Nom rule of item 1283. Every probe keeps its answer, and the declined attempt adds a
+pass of about 1 to 3 ms. See the
+[classification results](../../benchmarks/el-classification/RESULTS.md#data-attempts-in-counting-classification).
 
 Item 1256 changes the invalidation of a run kept by the EL rules. It recomputed what
 every kept context takes from the index and read every subsumer of every context with

@@ -274,12 +274,12 @@ pub fn may_accept_data(ax: &AxiomKind, rooted: bool) -> bool {
     }
 }
 
-/// [`eligible`] for a run without counting whose data properties are all the
-/// datatype checker's (roadmap item 768). The data properties, their functionality and
-/// the checker atoms are allowed, and the top and bottom data properties are not. With
-/// `probe`, the run's data properties may still be the EL lattice's, as in the run that
-/// asks whether to start again with every component on the checker, so the lattice's
-/// data restrictions, ranges and values are allowed too.
+/// [`eligible`] for a run, rooted or not and with counting or without it, whose data
+/// properties are all the datatype checker's (roadmap items 768, 1385 and 1386). The data
+/// properties, their functionality and the checker atoms are allowed, and the top and
+/// bottom data properties are not. With `probe`, the run's data properties may still be
+/// the EL lattice's, as in the run that asks whether to start again with every component
+/// on the checker, so the lattice's data restrictions, ranges and values are allowed too.
 pub fn eligible_data(it: &Interner, ax: &Axioms, rooted: bool, probe: bool) -> bool {
     let checker = |d: &DataProperty| probe || it.dt_checker(d);
     (rooted || it.individuals.is_empty())
@@ -550,8 +550,8 @@ fn needs_counting(c: &ClassExpression, pos: bool, rooted: bool) -> bool {
     }
 }
 
-/// Whether an axiom needs counting, in a `rooted` run or not.
-fn axiom_counts(ax: &AxiomKind, rooted: bool) -> bool {
+/// Whether an axiom needs counting, in a `rooted` or `data` run or not.
+fn axiom_counts(ax: &AxiomKind, rooted: bool, data: bool) -> bool {
     use AxiomKind as K;
     let either =
         |c: &ClassExpression| needs_counting(c, false, rooted) || needs_counting(c, true, rooted);
@@ -562,6 +562,7 @@ fn axiom_counts(ax: &AxiomKind, rooted: bool) -> bool {
         K::ObjectPropertyDomain(_, c) | K::ObjectPropertyRange(_, c) => {
             needs_counting(c, true, rooted)
         }
+        K::DataPropertyDomain(_, c) => data && needs_counting(c, true, rooted),
         K::ClassAssertion(c, _) => rooted && needs_counting(c, true, rooted),
         // disjoint and asymmetric roles read the role literals of successor terms (DL9)
         K::FunctionalObjectProperty(_)
@@ -1929,7 +1930,7 @@ fn normalize_within(
     // normalization, and those the axioms outside it hold, anonymous ones among them
     let rooted = allowed.rooted
         && (!it.individuals.is_empty() || axioms.iter().any(|k| super::index::holds_individual(k)));
-    let counting = allowed.counting && axioms.iter().any(|k| axiom_counts(k, rooted));
+    let counting = allowed.counting && axioms.iter().any(|k| axiom_counts(k, rooted, allowed.data));
     let order = allowed.order && counting && !rooted;
     // every object property has its inverse
     let named: Vec<ObjectProperty> = it

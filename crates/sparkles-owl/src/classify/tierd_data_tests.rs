@@ -1270,6 +1270,9 @@ fn attempt(body: &str, o: Opts) -> Answer {
         "ObjectMaxCardinality(",
         "ObjectExactCardinality(",
         "FunctionalObjectProperty(",
+        "InverseFunctionalObjectProperty(",
+        "DisjointObjectProperties(",
+        "AsymmetricObjectProperty(",
     ]
     .iter()
     .any(|c| body.contains(c));
@@ -1466,6 +1469,83 @@ fn a_decline_without_counting_does_not_keep_a_counting_run_from_its_attempt() {
 }
 
 #[test]
+fn a_counting_restriction_in_a_data_property_domain_activates_counting() {
+    // the only counting construct is inside DataPropertyDomain, in positive position
+    let body = format!(
+        "DataPropertyDomain(:d ObjectMaxCardinality(2 :r))\n\
+         SubClassOf(:A DataHasValue(:d \"1\"^^xsd:integer))\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r :B))\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r :C))\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r :D))\n\
+         DisjointClasses(:B :C :D)\n{UNION}"
+    );
+    let a = attempt(&body, counting());
+    assert!(a.unsat.contains("A"), "{a:?}");
+    assert!(!a.unsat.contains("B") && !a.unsat.contains("C") && !a.unsat.contains("D"));
+    let relaxed = body.replace("ObjectMaxCardinality(2 :r)", "ObjectMaxCardinality(3 :r)");
+    let a = attempt(&relaxed, counting());
+    assert!(!a.unsat.contains("A"), "{a:?}");
+
+    // rooted variant: a positive minimum >= 2 only requires counting in a rooted run
+    let rooted_body = format!(
+        "DataPropertyDomain(:d ObjectMinCardinality(2 :r :B))\n\
+         DataPropertyAssertion(:d :a \"1\"^^xsd:integer)\n\
+         EquivalentClasses(:B ObjectOneOf(:b))\n{UNION}"
+    );
+    let rooted_counting = Opts {
+        counting: true,
+        rooted: true,
+        ..Opts::default()
+    };
+    let a = attempt(&rooted_body, rooted_counting);
+    assert!(!a.consistent, "{a:?}");
+    let two_ok = rooted_body.replace("ObjectOneOf(:b)", "ObjectOneOf(:b :c)");
+    let a = attempt(&two_ok, rooted_counting);
+    assert!(a.consistent, "{a:?}");
+}
+
+#[test]
+fn a_decline_without_rooted_does_not_keep_a_rooted_run_from_its_attempt() {
+    // ObjectOneOf outside EL makes the unrooted counting attempt decline; enabling
+    // rooted alongside a neutral EL addition must probe again and take the attempt
+    let body = format!(
+        "FunctionalObjectProperty(:r)\n\
+         SubClassOf(:B DataSomeValuesFrom(:d xsd:integer))\n\
+         SubClassOf(:P ObjectOneOf(:a :b))\n{UNION}"
+    );
+    let mut held = axioms(&body);
+    let mut sat = fresh(counting());
+    let all: Vec<&AxiomKind> = held.iter().collect();
+    sat.saturate(&all, None, &limits(counting())).unwrap();
+    assert!(!sat.dl_data_last && sat.dl_data_why.is_some());
+    let add = axioms("SubClassOf(:W :V)");
+    let add_refs: Vec<&AxiomKind> = add.iter().collect();
+    held.extend(add.iter().cloned());
+    let all: Vec<&AxiomKind> = held.iter().collect();
+    sat.dl_data_why = None;
+    let rooted_counting = Opts {
+        counting: true,
+        rooted: true,
+        ..Opts::default()
+    };
+    let out = sat
+        .saturate(
+            &all,
+            Some(Changes {
+                added: &add_refs,
+                removed: &[],
+            }),
+            &limits(rooted_counting),
+        )
+        .unwrap();
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(sat.dl_counted);
+    let text = format!("{body}\nSubClassOf(:W :V)");
+    let a = answer(&sat, out.consistent, &classes(&text));
+    assert_eq!(a, attempt(&text, rooted_counting));
+}
+
+#[test]
 fn a_counting_attempt_past_its_bound_answers_as_the_run_without_counting() {
     use std::fmt::Write as _;
     let mut body = String::from(
@@ -1507,6 +1587,68 @@ fn a_counting_attempt_past_its_bound_answers_as_the_run_without_counting() {
 }
 
 #[test]
+fn a_rooted_counting_attempt_past_its_bound_answers_as_the_run_without_counting() {
+    use std::fmt::Write as _;
+    let mut body = String::from(
+        "FunctionalObjectProperty(:r)\n\
+         FunctionalDataProperty(:d)\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r DataHasValue(:d \"1\"^^xsd:int)))\n\
+         ClassAssertion(:A :a)\n\
+         ObjectPropertyAssertion(:r :a :b)\n\
+         DataPropertyAssertion(:d :b \"1\"^^xsd:int)\n\
+         SubClassOf(:Y :U)\n\
+         SubClassOf(:Z :U)\n",
+    );
+    for i in 0..24 {
+        writeln!(body, "SubClassOf(:X{i} ObjectUnionOf(:Y :Z))").unwrap();
+    }
+    let rooted_counting = Opts {
+        counting: true,
+        rooted: true,
+        ..Opts::default()
+    };
+    let rooted_plain = Opts {
+        counting: false,
+        rooted: true,
+        ..Opts::default()
+    };
+    // without the tight bound, the rooted counting run takes the data attempt completely
+    let full = attempt(&body, rooted_counting);
+    assert!(full.consistent && full.excluded.is_empty(), "{full:?}");
+
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let bounded = Limits {
+        dl_work: Some(1),
+        ..limits(rooted_counting)
+    };
+    let mut sat = fresh(rooted_counting);
+    let out = sat.saturate(&all, None, &bounded).unwrap();
+    assert!(out.stats.dl_counting_over, "{:?}", out.stats);
+    assert!(!sat.dl_counted);
+    assert!(!sat.dl_data_last);
+    let names = classes(&body);
+    let a = answer(&sat, out.consistent, &names);
+    // the rooted rerun without counting declines Tier D normalization when the counting
+    // axiom is left out, producing the same answer and coverage as an uncounted rooted run
+    let mut plain = fresh(rooted_plain);
+    let bounded_plain = plain
+        .saturate(
+            &all,
+            None,
+            &Limits {
+                dl_work: Some(1),
+                ..limits(rooted_plain)
+            },
+        )
+        .unwrap();
+    let plain_answer = answer(&plain, bounded_plain.consistent, &names);
+    assert_eq!(a, plain_answer);
+    assert_eq!(sat.dl_data_last, plain.dl_data_last);
+    assert!(!a.excluded.is_empty(), "the fallback leaves unions out");
+}
+
+#[test]
 fn a_cancellation_during_a_counting_attempt_stops_the_run() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1522,7 +1664,7 @@ fn a_cancellation_during_a_counting_attempt_stops_the_run() {
     let full = attempt(&body, counting());
     let ax = axioms(&body);
     let all: Vec<&AxiomKind> = ax.iter().collect();
-    let mut stopped = 0;
+    let (mut stopped, mut finished) = (0, 0);
     for k in 0..600 {
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
@@ -1534,7 +1676,8 @@ fn a_cancellation_during_a_counting_attempt_stops_the_run() {
         match sat.saturate(&all, None, &l) {
             Err(Error::Cancelled) => stopped += 1,
             Ok(out) => {
-                assert!(sat.dl_data_last, "k = {k}");
+                finished += 1;
+                assert!(sat.dl_data_last && sat.dl_counted, "k = {k}");
                 assert_eq!(
                     answer(&sat, out.consistent, &classes(&body)),
                     full,
@@ -1544,7 +1687,40 @@ fn a_cancellation_during_a_counting_attempt_stops_the_run() {
             Err(e) => panic!("k = {k}: {e:?}"),
         }
     }
-    assert!(stopped > 0);
+    assert!(
+        stopped > 0 && finished > 0,
+        "{stopped} stopped, {finished} finished"
+    );
+
+    // pin stops inside the counting data attempt's preparation and publication phases
+    let probed_body = format!("FunctionalObjectProperty(:r)\n{}", components(100, 300));
+    let (plain_sat, _, _) = run(&probed_body, Opts::default());
+    assert!(
+        !plain_sat.dl_data_last,
+        "without counting the functional object property keeps the run off the data attempt"
+    );
+    let pax = axioms(&probed_body);
+    let pall: Vec<&AxiomKind> = pax.iter().collect();
+    let polls = {
+        let p = Probe::on(false);
+        let mut sat = fresh(counting());
+        sat.saturate(&pall, None, &limits(counting())).unwrap();
+        assert!(sat.dl_data_last && sat.dl_counted, "{:?}", sat.dl_data_why);
+        p.report().polls
+    };
+    assert!(polls > 0);
+    let mut hit = [0usize; 4];
+    for n in 1..=polls {
+        let p = Probe::on(false);
+        super::dl_data::probe::STOP.with(|c| c.set(Some(n)));
+        let mut sat = fresh(counting());
+        let res = sat.saturate(&pall, None, &limits(counting()));
+        let r = p.report();
+        assert!(matches!(res, Err(Error::Cancelled)), "n = {n}: {res:?}");
+        hit[usize::from(r.stopped_in)] += 1;
+        assert!(r.after_latch <= 4, "n = {n}: {r:?}");
+    }
+    assert!(hit[1] > 0 && hit[3] > 0, "stops by phase {hit:?}");
 }
 
 #[test]
@@ -1558,8 +1734,15 @@ fn a_memory_cap_stops_or_admits_a_counting_attempt_within_it() {
              SubClassOf(:A{i} ObjectSomeValuesFrom(:r{i} ObjectUnionOf(:B{i} DataHasValue(:d{i} \"2\"^^xsd:integer))))"
         ));
     }
-    let (sat, _, stats) = run(&body, counting());
-    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    let (plain_sat, _, _) = run(&body, Opts::default());
+    assert!(
+        !plain_sat.dl_data_last,
+        "without counting the functional object properties keep the run off the data attempt"
+    );
+    let (sat, full, stats) = run(&body, counting());
+    assert!(sat.dl_data_last && sat.dl_counted, "{:?}", sat.dl_data_why);
+    assert!(full.excluded.is_empty(), "{:?}", full.excluded);
+    let names = classes(&body);
     let ax = axioms(&body);
     let all: Vec<&AxiomKind> = ax.iter().collect();
     let (mut refused, mut taken) = (0, 0);
@@ -1573,15 +1756,61 @@ fn a_memory_cap_stops_or_admits_a_counting_attempt_within_it() {
         match sat.saturate(&all, None, &l) {
             Ok(out) => {
                 assert!(
+                    !out.stats.dl_counting_over,
+                    "cap {cap}: memory cap must not report dl_counting_over"
+                );
+                assert!(
                     out.stats.dl_over_budget || out.stats.peak_memory <= cap,
                     "{} past the cap of {cap}",
                     out.stats.peak_memory
                 );
-                taken += usize::from(sat.dl_data_last);
+                if sat.dl_data_last {
+                    assert!(sat.dl_counted, "cap {cap}");
+                    assert_eq!(answer(&sat, out.consistent, &names), full, "cap {cap}");
+                    taken += 1;
+                }
             }
             Err(Error::Memory { .. }) => refused += 1,
             Err(e) => panic!("cap {cap}: {e:?}"),
         }
     }
     assert!(refused > 0 && taken > 0, "{refused} refused, {taken} taken");
+
+    // pin refused admissions inside the counting data attempt's preparation and publication
+    let grows = {
+        let p = Probe::on(true);
+        let mut sat = fresh(counting());
+        sat.saturate(&all, None, &limits(counting())).unwrap();
+        assert!(sat.dl_data_last && sat.dl_counted, "{:?}", sat.dl_data_why);
+        p.report().grows
+    };
+    assert!(grows > 0);
+    let mut hit = [0usize; 4];
+    for n in 1..=grows {
+        let p = Probe::on(true);
+        super::dl_data::probe::REFUSE.with(|c| c.set(Some(n)));
+        let mut sat = fresh(counting());
+        let res = sat.saturate(&all, None, &limits(counting()));
+        let r = p.report();
+        assert_eq!(r.grows, n, "n = {n}: {r:?}");
+        hit[usize::from(r.refused_in)] += 1;
+        match &res {
+            Ok(out) => {
+                assert!(!sat.dl_data_last, "n = {n}: a refused attempt took the run");
+                assert!(
+                    !out.stats.dl_counting_over,
+                    "n = {n}: memory refusal must not report dl_counting_over"
+                );
+            }
+            Err(Error::Memory { .. }) => {}
+            Err(e) => panic!("n = {n}: {e:?}"),
+        }
+        assert_eq!(
+            (r.prepare.after_refusal, r.publish.after_refusal),
+            (0, 0),
+            "n = {n}: {r:?}"
+        );
+        assert_eq!((r.prepare.over, r.publish.over), (0, 0), "n = {n}: {r:?}");
+    }
+    assert!(hit[1] > 0 && hit[3] > 0, "refusals by phase {hit:?}");
 }
