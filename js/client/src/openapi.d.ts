@@ -2716,7 +2716,7 @@ export interface paths {
         put?: never;
         /**
          * Join or refresh co-editing presence on an entity
-         * @description Registers or refreshes an editor presence session on one entity and broadcasts the update to connected co-editing streams. Setting `mode: "editing"` or `editingAxiom` requires write access to the dataset, branch and graph.
+         * @description Registers or refreshes an editor presence session on one entity and broadcasts the update to connected co-editing streams. Setting `mode: "editing"` requires write access to the dataset, branch and graph. Presence carries only viewing or editing mode and no axiom text.
          */
         post: operations["updateOntologyCoeditPresence"];
         /**
@@ -2738,7 +2738,7 @@ export interface paths {
         };
         /**
          * Stream live co-editing presence and entity deltas
-         * @description Opens a Server-Sent Events stream (`text/event-stream`) delivering `presence`, `delta`, `resync` and `error` events for one entity in a dataset, branch and graph. Enforces read grants, triple-protection masking, stream capacity limits, access revocation and clean shutdown drain.
+         * @description Opens a Server-Sent Events stream (`text/event-stream`) delivering `presence`, `delta`, `resync` and `error` events for one entity in a dataset, branch and graph. Enforces read grants, masked delta recomputation under graph, triple and evidence restrictions, global and per-principal capacity limits, access revocation and clean shutdown drain.
          */
         get: operations["streamOntologyCoedit"];
         put?: never;
@@ -22293,7 +22293,7 @@ export interface operations {
                     /** @description Base commit sequence for concurrent axiom-level merge when `merge` is true. */
                     ifHead?: number;
                     imports?: boolean;
-                    /** @description When true, rebase non-conflicting concurrent axiom edits from `ifHead` (or `If-Match`) onto the current head under the writer lock, or return `409` (`coedit-conflict`) if the same axiom or entity was concurrently modified or removed. */
+                    /** @description When true, plan a concurrent axiom-level rebase from `ifHead` (or `If-Match`) onto the published head, verify that the opened head still matches under the writer lock, and commit non-conflicting edits (`merged: true`) or return `409` (`coedit-conflict`) if the same axiom or entity was concurrently modified or removed. */
                     merge?: boolean;
                     message?: string;
                     /** @enum {string} */
@@ -22340,6 +22340,8 @@ export interface operations {
                             axiom?: unknown;
                             ofn?: string;
                         }[];
+                        /** @description Whether `remoteAdded` or `remoteRemoved` was capped. */
+                        remoteTruncated?: boolean;
                         removed?: number;
                         /** @description The axioms the edit wrote or removed, at most 10,000, each with its `type`, its functional-style form `ofn` and its JSON form `axiom`, so that a client can undo the edit. */
                         removedAxioms?: {
@@ -22355,7 +22357,36 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
-            409: components["responses"]["Conflict"];
+            /** @description Concurrent merge conflict (`coedit-conflict`), moved head (`head-moved`) or unavailable merge base (`merge-base-unavailable`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        baseCommit?: number;
+                        code: string;
+                        conflicts?: {
+                            axiom?: unknown;
+                            /** @enum {string} */
+                            kind: "axiom-removed-remotely" | "axiom-modified-remotely" | "entity-removed-remotely";
+                            message: string;
+                            ofn?: string;
+                        }[];
+                        error: string;
+                        headCommit?: number;
+                        remoteAdded?: {
+                            axiom?: unknown;
+                            ofn?: string;
+                        }[];
+                        remoteRemoved?: {
+                            axiom?: unknown;
+                            ofn?: string;
+                        }[];
+                        remoteTruncated?: boolean;
+                    };
+                };
+            };
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
@@ -22594,9 +22625,9 @@ export interface operations {
     };
     getOntologyCoeditPresence: {
         parameters: {
-            query?: {
+            query: {
                 /** @description The entity IRI. */
-                entity?: string;
+                entity: string;
                 /** @description Optional named graph IRI (defaults to the default graph). */
                 graph?: string;
             };
@@ -22620,7 +22651,6 @@ export interface operations {
                         dataset?: string;
                         editors?: {
                             displayName?: string;
-                            editingAxiom?: string;
                             joinedAt?: number;
                             lastSeen?: number;
                             /** @enum {string} */
@@ -22657,7 +22687,6 @@ export interface operations {
             content: {
                 "application/json": {
                     displayName?: string;
-                    editingAxiom?: string | null;
                     entity: string;
                     graph?: string | null;
                     /** @enum {string} */
@@ -22678,7 +22707,6 @@ export interface operations {
                         dataset?: string;
                         editors?: {
                             displayName?: string;
-                            editingAxiom?: string;
                             joinedAt?: number;
                             lastSeen?: number;
                             /** @enum {string} */
@@ -22703,11 +22731,11 @@ export interface operations {
     };
     leaveOntologyCoeditPresence: {
         parameters: {
-            query?: {
+            query: {
                 /** @description The entity IRI. */
-                entity?: string;
+                entity: string;
                 /** @description The session identifier to remove. */
-                sessionId?: string;
+                sessionId: string;
                 /** @description Optional named graph IRI. */
                 graph?: string;
             };
@@ -22729,7 +22757,6 @@ export interface operations {
                     "application/json": {
                         editors?: {
                             displayName?: string;
-                            editingAxiom?: string;
                             joinedAt?: number;
                             lastSeen?: number;
                             /** @enum {string} */
@@ -22750,9 +22777,9 @@ export interface operations {
     };
     streamOntologyCoedit: {
         parameters: {
-            query?: {
+            query: {
                 /** @description The entity IRI. */
-                entity?: string;
+                entity: string;
                 /** @description Optional named graph IRI. */
                 graph?: string;
                 /** @description Optional presence session identifier bound to this stream's lifetime. */

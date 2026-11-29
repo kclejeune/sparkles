@@ -47120,7 +47120,7 @@
                     "type": "boolean"
                   },
                   "merge": {
-                    "description": "When true, rebase non-conflicting concurrent axiom edits from `ifHead` (or `If-Match`) onto the current head under the writer lock, or return `409` (`coedit-conflict`) if the same axiom or entity was concurrently modified or removed.",
+                    "description": "When true, plan a concurrent axiom-level rebase from `ifHead` (or `If-Match`) onto the published head, verify that the opened head still matches under the writer lock, and commit non-conflicting edits (`merged: true`) or return `409` (`coedit-conflict`) if the same axiom or entity was concurrently modified or removed.",
                     "type": "boolean"
                   },
                   "message": {
@@ -47250,6 +47250,10 @@
                       },
                       "type": "array"
                     },
+                    "remoteTruncated": {
+                      "description": "Whether `remoteAdded` or `remoteRemoved` was capped.",
+                      "type": "boolean"
+                    },
                     "removed": {
                       "type": "integer"
                     },
@@ -47294,7 +47298,86 @@
             "$ref": "#/components/responses/Timeout"
           },
           "409": {
-            "$ref": "#/components/responses/Conflict"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "baseCommit": {
+                      "type": "integer"
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "conflicts": {
+                      "items": {
+                        "properties": {
+                          "axiom": {},
+                          "kind": {
+                            "enum": [
+                              "axiom-removed-remotely",
+                              "axiom-modified-remotely",
+                              "entity-removed-remotely"
+                            ],
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "ofn": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "message"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "error": {
+                      "type": "string"
+                    },
+                    "headCommit": {
+                      "type": "integer"
+                    },
+                    "remoteAdded": {
+                      "items": {
+                        "properties": {
+                          "axiom": {},
+                          "ofn": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "remoteRemoved": {
+                      "items": {
+                        "properties": {
+                          "axiom": {},
+                          "ofn": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "remoteTruncated": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "code"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Concurrent merge conflict (`coedit-conflict`), moved head (`head-moved`) or unavailable merge base (`merge-base-unavailable`)."
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -47969,6 +48052,7 @@
             "description": "The entity IRI.",
             "in": "query",
             "name": "entity",
+            "required": true,
             "schema": {
               "type": "string"
             }
@@ -47977,6 +48061,7 @@
             "description": "The session identifier to remove.",
             "in": "query",
             "name": "sessionId",
+            "required": true,
             "schema": {
               "type": "string"
             }
@@ -48000,9 +48085,6 @@
                       "items": {
                         "properties": {
                           "displayName": {
-                            "type": "string"
-                          },
-                          "editingAxiom": {
                             "type": "string"
                           },
                           "joinedAt": {
@@ -48093,6 +48175,7 @@
             "description": "The entity IRI.",
             "in": "query",
             "name": "entity",
+            "required": true,
             "schema": {
               "type": "string"
             }
@@ -48122,9 +48205,6 @@
                       "items": {
                         "properties": {
                           "displayName": {
-                            "type": "string"
-                          },
-                          "editingAxiom": {
                             "type": "string"
                           },
                           "joinedAt": {
@@ -48196,7 +48276,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "Registers or refreshes an editor presence session on one entity and broadcasts the update to connected co-editing streams. Setting `mode: \"editing\"` or `editingAxiom` requires write access to the dataset, branch and graph.",
+        "description": "Registers or refreshes an editor presence session on one entity and broadcasts the update to connected co-editing streams. Setting `mode: \"editing\"` requires write access to the dataset, branch and graph. Presence carries only viewing or editing mode and no axiom text.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
         },
@@ -48214,12 +48294,6 @@
                 "properties": {
                   "displayName": {
                     "type": "string"
-                  },
-                  "editingAxiom": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
                   },
                   "entity": {
                     "type": "string"
@@ -48268,9 +48342,6 @@
                       "items": {
                         "properties": {
                           "displayName": {
-                            "type": "string"
-                          },
-                          "editingAxiom": {
                             "type": "string"
                           },
                           "joinedAt": {
@@ -48365,7 +48436,7 @@
     },
     "/$/ontology/{ds}/coedit/stream": {
       "get": {
-        "description": "Opens a Server-Sent Events stream (`text/event-stream`) delivering `presence`, `delta`, `resync` and `error` events for one entity in a dataset, branch and graph. Enforces read grants, triple-protection masking, stream capacity limits, access revocation and clean shutdown drain.",
+        "description": "Opens a Server-Sent Events stream (`text/event-stream`) delivering `presence`, `delta`, `resync` and `error` events for one entity in a dataset, branch and graph. Enforces read grants, masked delta recomputation under graph, triple and evidence restrictions, global and per-principal capacity limits, access revocation and clean shutdown drain.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
         },
@@ -48378,6 +48449,7 @@
             "description": "The entity IRI.",
             "in": "query",
             "name": "entity",
+            "required": true,
             "schema": {
               "type": "string"
             }

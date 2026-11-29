@@ -1,7 +1,13 @@
 //! Real-time co-editing in the Ontology Workbench (spec U12, roadmap item 629):
-//! editor presence per `(dataset, branch, graph, entity)`, live SSE broadcast of presence
+//! editor presence per `(branch, graph, entity)`, live SSE broadcast of presence
 //! changes and committed entity-axiom deltas, and concurrent axiom-level merge on
 //! `POST /$/ontology/{ds}/axioms`.
+//!
+//! A room is keyed by the store's branch id, so a branch never shares a room with `main`
+//! or with an earlier branch of the same name. Presence carries no axiom text. A delta
+//! carries the writer's axiom lists only when the write's mutation scope is exactly the
+//! room's graph and the subscriber reads everything; every other subscriber recomputes
+//! the entity's change from history through its own view.
 
 use super::*;
 use crate::auth::{Endpoint, Kind, Level};
@@ -11,33 +17,48 @@ use sparkles::handles::ontology::{EditOutcome, EditRequest, OntologyRequest};
 use sparkles::history::At;
 use sparkles::owl::{Axiom, AxiomKind, ofn::Renderer};
 use sparkles_reasoner::inputs::{GraphRef, ImportMode};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 
 /// Default time before an editor session without a heartbeat expires.
 pub const DEFAULT_PRESENCE_TTL: Duration = Duration::from_secs(45);
-/// Maximum concurrent `(dataset, branch, graph, entity)` rooms tracked in memory.
+/// Maximum concurrent `(branch, graph, entity)` rooms tracked in memory.
 pub const DEFAULT_MAX_ROOMS: usize = 256;
 /// Maximum active editor sessions in one room.
 pub const DEFAULT_MAX_EDITORS_PER_ROOM: usize = 32;
 /// Maximum active editor sessions across the server.
 pub const DEFAULT_MAX_TOTAL_SESSIONS: usize = 1_024;
+/// Maximum active editor sessions of one authenticated principal.
+pub const DEFAULT_MAX_SESSIONS_PER_PRINCIPAL: usize = 64;
 /// Maximum concurrent co-editing SSE streams across the server.
 pub const DEFAULT_MAX_STREAMS: usize = 256;
 /// Maximum concurrent co-editing SSE streams in one room.
 pub const DEFAULT_MAX_STREAMS_PER_ROOM: usize = 32;
+/// Maximum concurrent co-editing SSE streams of one authenticated principal.
+pub const DEFAULT_MAX_STREAMS_PER_PRINCIPAL: usize = 16;
 /// Ring-buffer capacity per room broadcast channel.
-pub const DEFAULT_BROADCAST_CAPACITY: usize = 64;
+pub const DEFAULT_BROADCAST_CAPACITY: usize = 32;
 /// Maximum lifetime of one co-editing SSE stream before clean rotation.
 pub const DEFAULT_MAX_STREAM_DURATION: Duration = Duration::from_secs(300);
-/// Maximum axioms included in one broadcast delta event per side.
+/// Maximum axioms included in one delta event per side, and in a merge reply's lists.
 pub const DEFAULT_MAX_DELTA_AXIOMS: usize = 200;
+/// Maximum serialized bytes of the axioms one delta event carries.
+pub const DEFAULT_MAX_DELTA_BYTES: usize = 256 << 10;
+/// Maximum bytes of delta content retained across every room's ring buffer.
+pub const DEFAULT_MAX_RETAINED_BYTES: usize = 16 << 20;
+/// Maximum historical recomputations running at once across the server.
+pub const DEFAULT_MAX_RECOMPUTES: usize = 4;
+/// Time limit of one historical recomputation, including its wait for a slot.
+pub const DEFAULT_RECOMPUTE_TIMEOUT: Duration = Duration::from_secs(20);
 
 const MAX_ENTITY_IRI_BYTES: usize = 2_048;
 const MAX_SESSION_ID_BYTES: usize = 128;
 const MAX_DISPLAY_NAME_BYTES: usize = 128;
-const MAX_EDITING_AXIOM_BYTES: usize = 4_096;
+/// The identity of every caller when authentication is off, which no per-principal cap
+/// applies to.
+const LOCAL_ID: &str = "local";
 
 /// Runtime bounds of [`CoeditHub`].
 #[derive(Clone, Debug)]
@@ -46,11 +67,16 @@ pub struct CoeditLimits {
     pub max_rooms: usize,
     pub max_editors_per_room: usize,
     pub max_total_sessions: usize,
+    pub max_sessions_per_principal: usize,
     pub max_streams: usize,
     pub max_streams_per_room: usize,
+    pub max_streams_per_principal: usize,
     pub broadcast_capacity: usize,
     pub max_stream_duration: Duration,
     pub max_delta_axioms: usize,
+    pub max_delta_bytes: usize,
+    pub max_retained_bytes: usize,
+    pub recompute_timeout: Duration,
 }
 
 impl Default for CoeditLimits {
@@ -60,41 +86,49 @@ impl Default for CoeditLimits {
             max_rooms: DEFAULT_MAX_ROOMS,
             max_editors_per_room: DEFAULT_MAX_EDITORS_PER_ROOM,
             max_total_sessions: DEFAULT_MAX_TOTAL_SESSIONS,
+            max_sessions_per_principal: DEFAULT_MAX_SESSIONS_PER_PRINCIPAL,
             max_streams: DEFAULT_MAX_STREAMS,
             max_streams_per_room: DEFAULT_MAX_STREAMS_PER_ROOM,
+            max_streams_per_principal: DEFAULT_MAX_STREAMS_PER_PRINCIPAL,
             broadcast_capacity: DEFAULT_BROADCAST_CAPACITY,
             max_stream_duration: DEFAULT_MAX_STREAM_DURATION,
             max_delta_axioms: DEFAULT_MAX_DELTA_AXIOMS,
+            max_delta_bytes: DEFAULT_MAX_DELTA_BYTES,
+            max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
+            recompute_timeout: DEFAULT_RECOMPUTE_TIMEOUT,
         }
     }
 }
 
-/// Identifies one co-editing room: dataset, branch, graph (empty for default), and entity IRI.
+/// Identifies one co-editing room: the store's branch id (the dataset id for `main`),
+/// the graph (empty for the default graph) and the entity IRI. Names stay out of the key,
+/// since a branch rename keeps its id and a branch made again under an old name gets a
+/// new one.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct RoomKey {
-    pub dataset: String,
-    pub branch: String,
+    pub branch_id: uuid::Uuid,
     pub graph: String,
     pub entity: String,
 }
 
 impl RoomKey {
-    pub(crate) fn new(ds_name: &str, graph: &GraphRef, entity: &str) -> Self {
-        let (dataset, branch) = crate::auth::split_branch(ds_name);
-        let graph = match graph {
-            GraphRef::Default => String::new(),
-            GraphRef::Named(g) => g.clone(),
-        };
+    pub(crate) fn new(ds: &Dataset, graph: &GraphRef, entity: &str) -> Self {
         Self {
-            dataset: dataset.to_string(),
-            branch: branch.to_string(),
-            graph,
+            branch_id: ds.store.branch_id(),
+            graph: graph_str(graph),
             entity: entity.to_string(),
         }
     }
 
     fn graph_json(&self) -> Option<&str> {
         (!self.graph.is_empty()).then_some(self.graph.as_str())
+    }
+}
+
+fn graph_str(graph: &GraphRef) -> String {
+    match graph {
+        GraphRef::Default => String::new(),
+        GraphRef::Named(g) => g.clone(),
     }
 }
 
@@ -124,7 +158,6 @@ struct EditorPresence {
     user: String,
     display_name: String,
     mode: PresenceMode,
-    editing_axiom: Option<String>,
     joined_at_ms: u64,
     last_seen: Instant,
     last_seen_ms: u64,
@@ -137,7 +170,6 @@ impl EditorPresence {
             user: self.user.clone(),
             display_name: self.display_name.clone(),
             mode: self.mode,
-            editing_axiom: self.editing_axiom.clone(),
             joined_at: self.joined_at_ms,
             last_seen: self.last_seen_ms,
         }
@@ -152,8 +184,6 @@ pub(crate) struct EditorView {
     pub user: String,
     pub display_name: String,
     pub mode: PresenceMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub editing_axiom: Option<String>,
     pub joined_at: u64,
     pub last_seen: u64,
 }
@@ -165,24 +195,55 @@ pub(crate) struct AxiomSummary {
     pub ofn: String,
 }
 
-#[derive(Clone, Debug)]
+/// The axioms of one delta, capped by count and bytes.
+#[derive(Clone, Debug, Default)]
+struct Delta {
+    added: Vec<AxiomSummary>,
+    removed: Vec<AxiomSummary>,
+    truncated: bool,
+}
+
+impl Delta {
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && !self.truncated
+    }
+}
+
+/// Bytes of delta content held by the room rings, released when the last copy of the
+/// event is dropped.
+struct Retained {
+    bytes: usize,
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// One committed change that touches a room's entity.
+struct DeltaEvent {
+    commit: u64,
+    parent_commit: u64,
+    author: Option<String>,
+    message: Option<String>,
+    graph: Option<String>,
+    entity: String,
+    /// the writer's axiom lists for the room's graph, or `None` when each subscriber
+    /// recomputes the change from history
+    content: Option<Delta>,
+    _retained: Option<Retained>,
+}
+
+#[derive(Clone)]
 enum RoomEvent {
     Presence {
         action: &'static str,
         session_id: String,
-        editors: Vec<EditorView>,
+        editors: Arc<Vec<EditorView>>,
     },
-    Delta {
-        commit: u64,
-        parent_commit: u64,
-        author: Option<String>,
-        message: Option<String>,
-        graph: Option<String>,
-        entity: String,
-        added: Vec<AxiomSummary>,
-        removed: Vec<AxiomSummary>,
-        truncated: bool,
-    },
+    Delta(Arc<DeltaEvent>),
 }
 
 struct RoomState {
@@ -191,17 +252,58 @@ struct RoomState {
     active_streams: usize,
 }
 
+impl RoomState {
+    fn new(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity.max(8));
+        RoomState {
+            editors: BTreeMap::new(),
+            tx,
+            active_streams: 0,
+        }
+    }
+
+    fn announce(&self, action: &'static str, session_id: String) -> Vec<EditorView> {
+        let editors = sorted_views(&self.editors);
+        let _ = self.tx.send(RoomEvent::Presence {
+            action,
+            session_id,
+            editors: Arc::new(editors.clone()),
+        });
+        editors
+    }
+}
+
 #[derive(Default)]
 struct HubInner {
     rooms: BTreeMap<RoomKey, RoomState>,
     total_sessions: usize,
     total_streams: usize,
+    sessions_by_principal: HashMap<String, usize>,
+    streams_by_principal: HashMap<String, usize>,
+    /// the newest stream generation bound to each `(room, session)`
+    bindings: HashMap<(RoomKey, String), u64>,
+    next_gen: u64,
+}
+
+fn count_up(map: &mut HashMap<String, usize>, key: &str) {
+    *map.entry(key.to_string()).or_insert(0) += 1;
+}
+
+fn count_down(map: &mut HashMap<String, usize>, key: &str) {
+    if let Some(n) = map.get_mut(key) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            map.remove(key);
+        }
+    }
 }
 
 /// Server-wide bounded registry of active Ontology Workbench co-editing rooms and streams.
 pub struct CoeditHub {
     limits: RwLock<CoeditLimits>,
     inner: Mutex<HubInner>,
+    retained: Arc<AtomicUsize>,
+    recompute: Arc<Semaphore>,
 }
 
 impl Default for CoeditHub {
@@ -215,6 +317,8 @@ impl CoeditHub {
         Self {
             limits: RwLock::new(limits),
             inner: Mutex::new(HubInner::default()),
+            retained: Arc::new(AtomicUsize::new(0)),
+            recompute: Arc::new(Semaphore::new(DEFAULT_MAX_RECOMPUTES)),
         }
     }
 
@@ -229,35 +333,9 @@ impl CoeditHub {
 
     /// Prune expired sessions across all rooms and drop empty rooms with no active streams.
     fn prune_all(inner: &mut HubInner, ttl: Duration, now: Instant) {
-        let mut empty_keys = Vec::new();
-        for (key, room) in &mut inner.rooms {
-            let expired: Vec<String> = room
-                .editors
-                .iter()
-                .filter(|(_, e)| now.saturating_duration_since(e.last_seen) >= ttl)
-                .map(|(id, _)| id.clone())
-                .collect();
-            if !expired.is_empty() {
-                for id in &expired {
-                    if room.editors.remove(id).is_some() {
-                        inner.total_sessions = inner.total_sessions.saturating_sub(1);
-                    }
-                }
-                let editors = sorted_views(&room.editors);
-                for id in expired {
-                    let _ = room.tx.send(RoomEvent::Presence {
-                        action: "expired",
-                        session_id: id,
-                        editors: editors.clone(),
-                    });
-                }
-            }
-            if room.editors.is_empty() && room.active_streams == 0 {
-                empty_keys.push(key.clone());
-            }
-        }
-        for key in empty_keys {
-            inner.rooms.remove(&key);
+        let keys: Vec<RoomKey> = inner.rooms.keys().cloned().collect();
+        for key in keys {
+            Self::prune_room(inner, &key, ttl, now);
         }
     }
 
@@ -266,25 +344,17 @@ impl CoeditHub {
         let Some(room) = inner.rooms.get_mut(key) else {
             return false;
         };
-        let expired: Vec<String> = room
+        let expired: Vec<(String, String)> = room
             .editors
             .iter()
             .filter(|(_, e)| now.saturating_duration_since(e.last_seen) >= ttl)
-            .map(|(id, _)| id.clone())
+            .map(|(id, e)| (id.clone(), e.principal_id.clone()))
             .collect();
-        if !expired.is_empty() {
-            for id in &expired {
-                if room.editors.remove(id).is_some() {
-                    inner.total_sessions = inner.total_sessions.saturating_sub(1);
-                }
-            }
-            let editors = sorted_views(&room.editors);
-            for id in expired {
-                let _ = room.tx.send(RoomEvent::Presence {
-                    action: "expired",
-                    session_id: id,
-                    editors: editors.clone(),
-                });
+        for (id, principal) in expired {
+            if room.editors.remove(&id).is_some() {
+                inner.total_sessions = inner.total_sessions.saturating_sub(1);
+                count_down(&mut inner.sessions_by_principal, &principal);
+                room.announce("expired", id);
             }
         }
         if room.editors.is_empty() && room.active_streams == 0 {
@@ -293,6 +363,12 @@ impl CoeditHub {
         } else {
             true
         }
+    }
+
+    /// Prune one room, so that an idle stream reports expired sessions.
+    fn tick(&self, key: &RoomKey) {
+        let ttl = self.limits().presence_ttl;
+        Self::prune_room(&mut self.inner.lock(), key, ttl, Instant::now());
     }
 
     fn list(&self, key: &RoomKey) -> (Vec<EditorView>, u64) {
@@ -310,7 +386,6 @@ impl CoeditHub {
         (editors, limits.presence_ttl.as_secs().max(1))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn join_or_heartbeat(
         &self,
         key: RoomKey,
@@ -319,7 +394,6 @@ impl CoeditHub {
         user: String,
         display_name: String,
         mode: PresenceMode,
-        editing_axiom: Option<String>,
     ) -> ApiResult<(Vec<EditorView>, u64)> {
         let limits = self.limits();
         let now = Instant::now();
@@ -328,16 +402,11 @@ impl CoeditHub {
         Self::prune_room(inner, &key, limits.presence_ttl, now);
 
         let room_exists = inner.rooms.contains_key(&key);
-        let session_exists = inner
+        let existing = inner
             .rooms
             .get(&key)
-            .is_some_and(|r| r.editors.contains_key(&session_id));
-
-        // If an existing session is being updated, verify ownership.
-        if let Some(existing) = inner
-            .rooms
-            .get(&key)
-            .and_then(|r| r.editors.get(&session_id))
+            .and_then(|r| r.editors.get(&session_id));
+        if let Some(existing) = existing
             && existing.principal_id != principal_id
         {
             return Err(err_code(
@@ -346,15 +415,25 @@ impl CoeditHub {
                 "that presence session belongs to another caller",
             ));
         }
+        let session_exists = existing.is_some();
+        let capped = principal_id != LOCAL_ID;
+        let principal_full = |inner: &HubInner| {
+            capped
+                && inner
+                    .sessions_by_principal
+                    .get(&principal_id)
+                    .is_some_and(|n| *n >= limits.max_sessions_per_principal)
+        };
 
         // Before rejecting on capacity, run a full sweep to reclaim expired sessions.
         if (!room_exists && inner.rooms.len() >= limits.max_rooms)
-            || (!session_exists && inner.total_sessions >= limits.max_total_sessions)
+            || (!session_exists
+                && (inner.total_sessions >= limits.max_total_sessions || principal_full(inner)))
         {
             Self::prune_all(inner, limits.presence_ttl, now);
         }
 
-        if !room_exists && inner.rooms.len() >= limits.max_rooms {
+        if !inner.rooms.contains_key(&key) && inner.rooms.len() >= limits.max_rooms {
             return Err(err_code(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too-many-coedit-rooms",
@@ -374,16 +453,21 @@ impl CoeditHub {
                 ),
             ));
         }
+        if !session_exists && principal_full(inner) {
+            return Err(err_code(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too-many-coedit-sessions",
+                format!(
+                    "this caller already holds {} co-editing sessions",
+                    limits.max_sessions_per_principal
+                ),
+            ));
+        }
 
-        let room = inner.rooms.entry(key).or_insert_with(|| {
-            let (tx, _) = broadcast::channel(limits.broadcast_capacity.max(8));
-            RoomState {
-                editors: BTreeMap::new(),
-                tx,
-                active_streams: 0,
-            }
-        });
-
+        let room = inner
+            .rooms
+            .entry(key)
+            .or_insert_with(|| RoomState::new(limits.broadcast_capacity));
         if !session_exists && room.editors.len() >= limits.max_editors_per_room {
             return Err(err_code(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -398,7 +482,6 @@ impl CoeditHub {
         let action = if let Some(entry) = room.editors.get_mut(&session_id) {
             entry.display_name = display_name;
             entry.mode = mode;
-            entry.editing_axiom = editing_axiom;
             entry.last_seen = now;
             entry.last_seen_ms = now_ms;
             "heartbeat"
@@ -407,26 +490,20 @@ impl CoeditHub {
                 session_id.clone(),
                 EditorPresence {
                     session_id: session_id.clone(),
-                    principal_id,
+                    principal_id: principal_id.clone(),
                     user,
                     display_name,
                     mode,
-                    editing_axiom,
                     joined_at_ms: now_ms,
                     last_seen: now,
                     last_seen_ms: now_ms,
                 },
             );
             inner.total_sessions = inner.total_sessions.saturating_add(1);
+            count_up(&mut inner.sessions_by_principal, &principal_id);
             "join"
         };
-
-        let editors = sorted_views(&room.editors);
-        let _ = room.tx.send(RoomEvent::Presence {
-            action,
-            session_id,
-            editors: editors.clone(),
-        });
+        let editors = room.announce(action, session_id);
         Ok((editors, limits.presence_ttl.as_secs().max(1)))
     }
 
@@ -456,18 +533,14 @@ impl CoeditHub {
                 "that presence session belongs to another caller",
             ));
         }
-        let removed = room.editors.remove(session_id).is_some();
-        if removed {
-            inner.total_sessions = inner.total_sessions.saturating_sub(1);
-        }
-        let editors = sorted_views(&room.editors);
-        if removed {
-            let _ = room.tx.send(RoomEvent::Presence {
-                action: "leave",
-                session_id: session_id.to_string(),
-                editors: editors.clone(),
-            });
-        }
+        let (removed, editors) = match room.editors.remove(session_id) {
+            Some(e) => {
+                inner.total_sessions = inner.total_sessions.saturating_sub(1);
+                count_down(&mut inner.sessions_by_principal, &e.principal_id);
+                (true, room.announce("leave", session_id.to_string()))
+            }
+            None => (false, sorted_views(&room.editors)),
+        };
         if room.editors.is_empty() && room.active_streams == 0 {
             inner.rooms.remove(key);
         }
@@ -477,7 +550,8 @@ impl CoeditHub {
     fn subscribe(
         self: &Arc<Self>,
         key: RoomKey,
-        bound_session: Option<(String, String)>,
+        principal_id: String,
+        bound_session: Option<String>,
     ) -> ApiResult<(
         StreamGuard,
         broadcast::Receiver<RoomEvent>,
@@ -489,11 +563,10 @@ impl CoeditHub {
         let inner = &mut *self.inner.lock();
         Self::prune_room(inner, &key, limits.presence_ttl, now);
 
-        let room_exists = inner.rooms.contains_key(&key);
-        if !room_exists && inner.rooms.len() >= limits.max_rooms {
+        if !inner.rooms.contains_key(&key) && inner.rooms.len() >= limits.max_rooms {
             Self::prune_all(inner, limits.presence_ttl, now);
         }
-        if !room_exists && inner.rooms.len() >= limits.max_rooms {
+        if !inner.rooms.contains_key(&key) && inner.rooms.len() >= limits.max_rooms {
             return Err(err_code(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too-many-coedit-rooms",
@@ -513,15 +586,26 @@ impl CoeditHub {
                 ),
             ));
         }
+        if principal_id != LOCAL_ID
+            && inner
+                .streams_by_principal
+                .get(&principal_id)
+                .is_some_and(|n| *n >= limits.max_streams_per_principal)
+        {
+            return Err(err_code(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too-many-coedit-streams",
+                format!(
+                    "this caller already holds {} co-editing streams",
+                    limits.max_streams_per_principal
+                ),
+            ));
+        }
 
-        let room = inner.rooms.entry(key.clone()).or_insert_with(|| {
-            let (tx, _) = broadcast::channel(limits.broadcast_capacity.max(8));
-            RoomState {
-                editors: BTreeMap::new(),
-                tx,
-                active_streams: 0,
-            }
-        });
+        let room = inner
+            .rooms
+            .entry(key.clone())
+            .or_insert_with(|| RoomState::new(limits.broadcast_capacity));
         if room.active_streams >= limits.max_streams_per_room {
             return Err(err_code(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -534,50 +618,59 @@ impl CoeditHub {
         }
 
         room.active_streams = room.active_streams.saturating_add(1);
-        inner.total_streams = inner.total_streams.saturating_add(1);
         let rx = room.tx.subscribe();
         let editors = sorted_views(&room.editors);
+        inner.total_streams = inner.total_streams.saturating_add(1);
+        count_up(&mut inner.streams_by_principal, &principal_id);
+        let bound = bound_session.map(|sid| {
+            let generation = inner.next_gen;
+            inner.next_gen = inner.next_gen.wrapping_add(1);
+            inner
+                .bindings
+                .insert((key.clone(), sid.clone()), generation);
+            (sid, generation)
+        });
         let guard = StreamGuard {
             hub: Arc::clone(self),
             key,
-            bound_session,
+            principal_id,
+            bound,
+            keep_bound: false,
         };
         Ok((guard, rx, editors, limits.presence_ttl.as_secs().max(1)))
     }
 
-    /// Broadcast a committed ontology edit to any subscribed co-editing rooms for
-    /// `(dataset, branch, graph)` whose entity is touched by `outcome`.
+    /// Broadcast a committed ontology edit to the subscribed rooms of its branch whose
+    /// graph is in the write's mutation `scope` (the graphs it named and its target) and
+    /// whose entity the edit touches. The writer's axiom lists go out only when the
+    /// scope is one graph, since they carry no graph of origin; otherwise each subscriber
+    /// recomputes its room's change. A write that made no commit sends nothing.
     pub(super) fn broadcast_commit(
         &self,
         ds: &Dataset,
-        graph: &GraphRef,
+        scope: &[GraphRef],
         principal: &Principal,
         outcome: &EditOutcome,
         entity_hint: Option<&str>,
-        message: Option<&str>,
     ) {
-        let (dataset, branch) = crate::auth::split_branch(&ds.name);
-        let graph_str = match graph {
-            GraphRef::Default => String::new(),
-            GraphRef::Named(g) => g.clone(),
-        };
-
-        // Fast path: collect only subscribed entities in this `(dataset, branch, graph)`.
-        let subscribed_entities: Vec<String> = {
+        if !outcome.receipt.committed {
+            return;
+        }
+        let branch_id = ds.store.branch_id();
+        let scope: Vec<String> = scope.iter().map(graph_str).collect();
+        let trusted = scope.len() == 1;
+        let subscribed: Vec<RoomKey> = {
             let inner = self.inner.lock();
             inner
                 .rooms
                 .iter()
                 .filter(|(k, r)| {
-                    r.active_streams > 0
-                        && k.dataset == dataset
-                        && k.branch == branch
-                        && k.graph == graph_str
+                    r.active_streams > 0 && k.branch_id == branch_id && scope.contains(&k.graph)
                 })
-                .map(|(k, _)| k.entity.clone())
+                .map(|(k, _)| k.clone())
                 .collect()
         };
-        if subscribed_entities.is_empty() {
+        if subscribed.is_empty() {
             return;
         }
 
@@ -586,54 +679,49 @@ impl CoeditHub {
         let author = Some(principal_display(principal, None).1);
         let commit = outcome.receipt.commit.seq;
         let parent_commit = commit.saturating_sub(1);
-        let msg = message.map(str::to_string);
-        let graph_json = (!graph_str.is_empty()).then(|| graph_str.clone());
+        let message = outcome
+            .receipt
+            .annotation
+            .message
+            .as_deref()
+            .map(str::to_string);
 
         let mut events: Vec<(RoomKey, RoomEvent)> = Vec::new();
-        for entity in subscribed_entities {
-            let mut added = Vec::new();
-            let mut removed = Vec::new();
-            let mut truncated = false;
-            for ax in &outcome.added_axioms {
-                if ax.mentions(&entity) {
-                    if added.len() < limits.max_delta_axioms {
-                        added.push(axiom_summary(ax, &r));
-                    } else {
-                        truncated = true;
-                    }
-                }
-            }
-            for ax in &outcome.removed_axioms {
-                if ax.mentions(&entity) {
-                    if removed.len() < limits.max_delta_axioms {
-                        removed.push(axiom_summary(ax, &r));
-                    } else {
-                        truncated = true;
-                    }
-                }
-            }
-            if added.is_empty() && removed.is_empty() && entity_hint != Some(entity.as_str()) {
+        for key in subscribed {
+            let entity = key.entity.as_str();
+            let touches = |ax: &&Axiom| ax.mentions(entity);
+            let mentioned = entity_hint == Some(entity)
+                || outcome.added_axioms.iter().any(|a| touches(&a))
+                || outcome.removed_axioms.iter().any(|a| touches(&a));
+            if !mentioned {
                 continue;
             }
-            let key = RoomKey {
-                dataset: dataset.to_string(),
-                branch: branch.to_string(),
-                graph: graph_str.clone(),
-                entity: entity.clone(),
+            let (content, retained) = if trusted {
+                let (delta, bytes) = build_delta(
+                    outcome.added_axioms.iter().filter(touches),
+                    outcome.removed_axioms.iter().filter(touches),
+                    &r,
+                    &limits,
+                );
+                if delta.is_empty() {
+                    continue;
+                }
+                self.retain(delta, bytes, &limits)
+            } else {
+                (None, None)
             };
             events.push((
-                key,
-                RoomEvent::Delta {
+                key.clone(),
+                RoomEvent::Delta(Arc::new(DeltaEvent {
                     commit,
                     parent_commit,
                     author: author.clone(),
-                    message: msg.clone(),
-                    graph: graph_json.clone(),
-                    entity,
-                    added,
-                    removed,
-                    truncated,
-                },
+                    message: message.clone(),
+                    graph: key.graph_json().map(str::to_string),
+                    entity: key.entity.clone(),
+                    content,
+                    _retained: retained,
+                })),
             ));
         }
 
@@ -648,41 +736,97 @@ impl CoeditHub {
         }
     }
 
+    /// Charge `bytes` of delta content to the retained budget, or replace the content with
+    /// an empty truncated delta when the budget is spent, which tells clients to reload.
+    fn retain(
+        &self,
+        delta: Delta,
+        bytes: usize,
+        limits: &CoeditLimits,
+    ) -> (Option<Delta>, Option<Retained>) {
+        let mut current = self.retained.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current
+                .checked_add(bytes)
+                .filter(|n| *n <= limits.max_retained_bytes)
+            else {
+                let empty = Delta {
+                    truncated: true,
+                    ..Default::default()
+                };
+                return (Some(empty), None);
+            };
+            match self.retained.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(seen) => current = seen,
+            }
+        }
+        let retained = Retained {
+            bytes,
+            counter: Arc::clone(&self.retained),
+        };
+        (Some(delta), Some(retained))
+    }
+
     #[cfg(test)]
     pub(crate) fn stats(&self) -> (usize, usize, usize) {
         let inner = self.inner.lock();
         (inner.rooms.len(), inner.total_sessions, inner.total_streams)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.retained.load(Ordering::Relaxed)
     }
 }
 
 struct StreamGuard {
     hub: Arc<CoeditHub>,
     key: RoomKey,
-    bound_session: Option<(String, String)>,
+    principal_id: String,
+    /// the bound session and the generation of this stream's binding
+    bound: Option<(String, u64)>,
+    /// keep the bound session when the stream ends by rotation; the client reconnects
+    /// and the TTL removes a session it abandons
+    keep_bound: bool,
 }
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
         let inner = &mut *self.hub.inner.lock();
         inner.total_streams = inner.total_streams.saturating_sub(1);
+        count_down(&mut inner.streams_by_principal, &self.principal_id);
+        // only the newest stream bound to a session removes it, so a stream that a
+        // reconnect replaced does not remove the session its successor serves
+        let mut remove = None;
+        if let Some((sid, generation)) = &self.bound {
+            let binding = (self.key.clone(), sid.clone());
+            if inner.bindings.get(&binding) == Some(generation) {
+                inner.bindings.remove(&binding);
+                if !self.keep_bound {
+                    remove = Some(sid.clone());
+                }
+            }
+        }
         let Some(room) = inner.rooms.get_mut(&self.key) else {
             return;
         };
         room.active_streams = room.active_streams.saturating_sub(1);
-        if let Some((sid, pid)) = &self.bound_session
+        if let Some(sid) = remove
             && room
                 .editors
-                .get(sid)
-                .is_some_and(|e| e.principal_id == *pid)
-            && room.editors.remove(sid).is_some()
+                .get(&sid)
+                .is_some_and(|e| e.principal_id == self.principal_id)
+            && room.editors.remove(&sid).is_some()
         {
             inner.total_sessions = inner.total_sessions.saturating_sub(1);
-            let editors = sorted_views(&room.editors);
-            let _ = room.tx.send(RoomEvent::Presence {
-                action: "leave",
-                session_id: sid.clone(),
-                editors,
-            });
+            count_down(&mut inner.sessions_by_principal, &self.principal_id);
+            room.announce("leave", sid);
         }
         if room.editors.is_empty() && room.active_streams == 0 {
             inner.rooms.remove(&self.key);
@@ -713,6 +857,58 @@ fn axiom_summary(ax: &Axiom, r: &Renderer) -> AxiomSummary {
     }
 }
 
+fn summary_bytes(s: &AxiomSummary) -> usize {
+    s.ofn.len() + serde_json::to_vec(&s.axiom).map_or(0, |v| v.len()) + 32
+}
+
+/// The delta of `added` and `removed`, capped at the per-side axiom count and the
+/// per-event byte budget, with its size in bytes.
+fn build_delta<'a>(
+    added: impl Iterator<Item = &'a Axiom>,
+    removed: impl Iterator<Item = &'a Axiom>,
+    r: &Renderer,
+    limits: &CoeditLimits,
+) -> (Delta, usize) {
+    let mut d = Delta::default();
+    let mut bytes = 0usize;
+    let mut truncated = false;
+    push_capped(&mut d.added, added, r, limits, &mut bytes, &mut truncated);
+    push_capped(
+        &mut d.removed,
+        removed,
+        r,
+        limits,
+        &mut bytes,
+        &mut truncated,
+    );
+    d.truncated = truncated;
+    (d, bytes)
+}
+
+fn push_capped<'a>(
+    out: &mut Vec<AxiomSummary>,
+    axioms: impl Iterator<Item = &'a Axiom>,
+    r: &Renderer,
+    limits: &CoeditLimits,
+    bytes: &mut usize,
+    truncated: &mut bool,
+) {
+    for ax in axioms {
+        if out.len() >= limits.max_delta_axioms {
+            *truncated = true;
+            return;
+        }
+        let s = axiom_summary(ax, r);
+        let n = summary_bytes(&s);
+        if bytes.saturating_add(n) > limits.max_delta_bytes {
+            *truncated = true;
+            return;
+        }
+        *bytes += n;
+        out.push(s);
+    }
+}
+
 fn validate_entity_iri(raw: &str) -> ApiResult<String> {
     let iri = raw.trim().trim_start_matches('<').trim_end_matches('>');
     if iri.is_empty() {
@@ -740,9 +936,11 @@ fn validate_session_id(raw: &str) -> ApiResult<String> {
     Ok(id.to_string())
 }
 
+/// The identity that owns presence sessions. Every anonymous caller shares one identity,
+/// as every caller does when authentication is off.
 fn principal_identity(p: &Principal) -> String {
     match p.kind {
-        Kind::Local => "local".to_string(),
+        Kind::Local => LOCAL_ID.to_string(),
         _ => format!("{}:{}", p.kind.as_str(), p.name),
     }
 }
@@ -842,6 +1040,21 @@ fn check_graph_write(
     Ok(())
 }
 
+fn query_graph(params: &Params) -> ApiResult<GraphRef> {
+    match params.get("graph") {
+        None | Some("") => Ok(GraphRef::Default),
+        Some(g) => graph_ref(g),
+    }
+}
+
+fn query_entity(params: &Params) -> ApiResult<String> {
+    validate_entity_iri(
+        params
+            .get("entity")
+            .ok_or_else(|| bad("entity names the entity IRI"))?,
+    )
+}
+
 /// `GET /$/ontology/{ds}/coedit/presence?entity=IRI[&graph=GRAPH]`:
 /// list active co-editors on one entity in a dataset/branch/graph.
 pub(in crate::http) async fn presence_get(
@@ -852,21 +1065,14 @@ pub(in crate::http) async fn presence_get(
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
-    let entity = validate_entity_iri(
-        params
-            .get("entity")
-            .ok_or_else(|| bad("entity names the entity IRI"))?,
-    )?;
-    let graph = match params.get("graph") {
-        None | Some("") => GraphRef::Default,
-        Some(g) => graph_ref(g)?,
-    };
+    let entity = query_entity(&params)?;
+    let graph = query_graph(&params)?;
     let _ = check_graph_read(&p, &ds, &graph)?;
-    let key = RoomKey::new(&ds.name, &graph, &entity);
+    let key = RoomKey::new(&ds, &graph, &entity);
     let (editors, ttl_seconds) = st.coedit.list(&key);
     Ok(Json(json!({
-        "dataset": key.dataset,
-        "branch": key.branch,
+        "dataset": ds.name,
+        "branch": ds.branch_name(),
         "graph": key.graph_json(),
         "entity": key.entity,
         "ttlSeconds": ttl_seconds,
@@ -886,14 +1092,7 @@ pub(in crate::http) async fn presence_post(
     let ds = dataset(&st, &name)?;
     let o = body_object(
         &bytes,
-        &[
-            "entity",
-            "graph",
-            "sessionId",
-            "displayName",
-            "mode",
-            "editingAxiom",
-        ],
+        &["entity", "graph", "sessionId", "displayName", "mode"],
     )?;
     let entity = match o.get("entity") {
         Some(J::String(s)) => validate_entity_iri(s)?,
@@ -926,28 +1125,15 @@ pub(in crate::http) async fn presence_post(
         Some(J::String(s)) => PresenceMode::parse(s)?,
         Some(_) => return Err(bad("mode must be viewing or editing")),
     };
-    let editing_axiom = match o.get("editingAxiom") {
-        None | Some(J::Null) => None,
-        Some(J::String(s)) => {
-            if s.len() > MAX_EDITING_AXIOM_BYTES {
-                return Err(bad(format!(
-                    "editingAxiom exceeds {MAX_EDITING_AXIOM_BYTES} bytes"
-                )));
-            }
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }
-        Some(_) => return Err(bad("editingAxiom must be a string or null")),
-    };
 
     let _ = check_graph_read(&p, &ds, &graph)?;
-    if mode == PresenceMode::Editing || editing_axiom.is_some() {
+    if mode == PresenceMode::Editing {
         check_graph_write(&st, &p, &ds, &graph)?;
     }
 
     let principal_id = principal_identity(&p);
     let (user, display_name) = principal_display(&p, requested_display);
-    let key = RoomKey::new(&ds.name, &graph, &entity);
+    let key = RoomKey::new(&ds, &graph, &entity);
     let (editors, ttl_seconds) = st.coedit.join_or_heartbeat(
         key.clone(),
         session_id.clone(),
@@ -955,12 +1141,11 @@ pub(in crate::http) async fn presence_post(
         user,
         display_name,
         mode,
-        editing_axiom,
     )?;
 
     Ok(Json(json!({
-        "dataset": key.dataset,
-        "branch": key.branch,
+        "dataset": ds.name,
+        "branch": ds.branch_name(),
         "graph": key.graph_json(),
         "entity": key.entity,
         "sessionId": session_id,
@@ -980,22 +1165,15 @@ pub(in crate::http) async fn presence_delete(
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
-    let entity = validate_entity_iri(
-        params
-            .get("entity")
-            .ok_or_else(|| bad("entity names the entity IRI"))?,
-    )?;
+    let entity = query_entity(&params)?;
     let session_id = validate_session_id(
         params
             .get("sessionId")
             .ok_or_else(|| bad("sessionId names the session to remove"))?,
     )?;
-    let graph = match params.get("graph") {
-        None | Some("") => GraphRef::Default,
-        Some(g) => graph_ref(g)?,
-    };
+    let graph = query_graph(&params)?;
     let _ = check_graph_read(&p, &ds, &graph)?;
-    let key = RoomKey::new(&ds.name, &graph, &entity);
+    let key = RoomKey::new(&ds, &graph, &entity);
     let principal_id = principal_identity(&p);
     let is_admin = p.kind == Kind::Local || p.level(&ds.name) == Some(Level::Admin);
     let (removed, editors) = st
@@ -1008,152 +1186,225 @@ pub(in crate::http) async fn presence_delete(
     .into_response())
 }
 
+/// Sets the stream's cancel flag when the stream is dropped, so a recomputation still
+/// running for a closed connection stops.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+enum Step {
+    Emit(Event),
+    Skip,
+    Resync,
+    Stop,
+}
+
 struct CoeditStream {
     st: Arc<AppState>,
     ds: Arc<Dataset>,
     graph: GraphRef,
     key: RoomKey,
+    dataset_name: String,
+    branch_name: String,
     principal: Principal,
-    hides_triples: bool,
-    _guard: StreamGuard,
+    /// whether the subscriber's view hides anything on this dataset, so it never takes
+    /// the writer's axiom lists and a disclosure-registry change ends the stream
+    restricted: bool,
+    /// dataset managed-registry generation when the subscription opened
+    managed_gen: u64,
+    /// evidence visibility key when the subscription opened
+    evidence_key: Option<String>,
+    guard: StreamGuard,
+    cancel: CancelOnDrop,
     rx: broadcast::Receiver<RoomEvent>,
     initial: Option<Event>,
     until: Instant,
     done: bool,
 }
 
+fn access_changed_event() -> Event {
+    Event::default().event("error").data(
+        json!({
+            "error": "the access policy, a disclosure registry or the caller's credential changed or expired; reconnect to read under the new rules",
+            "code": "access-changed",
+        })
+        .to_string(),
+    )
+}
+
 impl CoeditStream {
+    fn access_current(&self) -> bool {
+        if !self.st.access_current(&self.principal) {
+            return false;
+        }
+        if !self.restricted {
+            return true;
+        }
+        let (now_gen, now_key) = self.ds.store.snapshot().evidence_visibility_stamp();
+        now_gen == self.managed_gen
+            && self.evidence_key.as_deref() != Some("unavailable")
+            && now_key == self.evidence_key
+    }
+
+    fn resync_event(&self) -> Event {
+        let (editors, ttl_seconds) = self.st.coedit.list(&self.key);
+        let head = self.ds.store.snapshot().commit;
+        Event::default().event("resync").data(
+            json!({
+                "dataset": self.dataset_name,
+                "branch": self.branch_name,
+                "graph": self.key.graph_json(),
+                "entity": self.key.entity,
+                "headCommit": head,
+                "ttlSeconds": ttl_seconds,
+                "editors": editors,
+            })
+            .to_string(),
+        )
+    }
+
     async fn next(mut self) -> Option<(Result<Event, std::convert::Infallible>, Self)> {
         loop {
-            if !self.st.access_current(&self.principal) {
-                if self.done {
-                    return None;
-                }
+            if !self.done && !self.access_current() {
                 self.done = true;
-                let e = Event::default().event("error").data(
-                    json!({
-                        "error": "the access policy, a disclosure registry or the caller's credential changed or expired; reconnect to read under the new rules",
-                        "code": "access-changed",
-                    })
-                    .to_string(),
-                );
-                return Some((Ok(e), self));
+                return Some((Ok(access_changed_event()), self));
+            }
+            if self.done {
+                return None;
             }
             if let Some(ev) = self.initial.take() {
                 return Some((Ok(ev), self));
             }
-            if self.done
-                || Instant::now() >= self.until
-                || self.st.phase() == crate::obs::Phase::Draining
-            {
+            if self.st.phase() == crate::obs::Phase::Draining {
                 return None;
             }
-            let tick = (self.until - Instant::now()).min(Duration::from_secs(1));
-            let recv = tokio::time::timeout(tick, self.rx.recv()).await;
-            match recv {
+            let now = Instant::now();
+            if now >= self.until {
+                self.guard.keep_bound = true;
+                return None;
+            }
+            let tick = (self.until - now).min(Duration::from_secs(1));
+            let ev = match tokio::time::timeout(tick, self.rx.recv()).await {
                 Err(_) => {
-                    // Periodic wakeup to check draining, TTL, and access revocation.
+                    // a periodic wakeup checks draining and access, and prunes the room
+                    // so that expired sessions reach an idle reader
+                    self.st.coedit.tick(&self.key);
                     continue;
                 }
-                Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return None;
-                }
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                    let (editors, ttl_seconds) = self.st.coedit.list(&self.key);
-                    let head = self.ds.store.snapshot().commit;
-                    let ev = Event::default().event("resync").data(
-                        json!({
-                            "dataset": self.key.dataset,
-                            "branch": self.key.branch,
-                            "graph": self.key.graph_json(),
-                            "entity": self.key.entity,
-                            "headCommit": head,
-                            "ttlSeconds": ttl_seconds,
-                            "editors": editors,
-                        })
-                        .to_string(),
-                    );
-                    return Some((Ok(ev), self));
-                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => return None,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => self.resync_event(),
                 Ok(Ok(RoomEvent::Presence {
                     action,
                     session_id,
                     editors,
-                })) => {
-                    let ev = Event::default().event("presence").data(
-                        json!({
-                            "action": action,
-                            "sessionId": session_id,
-                            "dataset": self.key.dataset,
-                            "branch": self.key.branch,
-                            "graph": self.key.graph_json(),
-                            "entity": self.key.entity,
-                            "editors": editors,
-                        })
-                        .to_string(),
-                    );
-                    return Some((Ok(ev), self));
+                })) => Event::default().event("presence").data(
+                    json!({
+                        "action": action,
+                        "sessionId": session_id,
+                        "dataset": self.dataset_name,
+                        "branch": self.branch_name,
+                        "graph": self.key.graph_json(),
+                        "entity": self.key.entity,
+                        "editors": &*editors,
+                    })
+                    .to_string(),
+                ),
+                Ok(Ok(RoomEvent::Delta(d))) => {
+                    if !self.access_current() {
+                        continue;
+                    }
+                    match self.delta(&d).await {
+                        Step::Emit(ev) => ev,
+                        Step::Skip | Step::Stop => continue,
+                        Step::Resync => self.resync_event(),
+                    }
                 }
-                Ok(Ok(RoomEvent::Delta {
-                    commit,
-                    parent_commit,
-                    author,
-                    message,
-                    graph,
-                    entity,
-                    added,
-                    removed,
-                    truncated,
-                })) => {
-                    // Never leak hidden triples: when triple protections are active for
-                    // this subscriber, recompute the entity diff through the subscriber's
-                    // own masked view and suppress the event if nothing visible changed.
-                    let (added, removed, truncated) = if self.hides_triples {
-                        match self
-                            .masked_entity_delta(parent_commit, commit, &entity)
-                            .await
-                        {
-                            Some((a, r, t)) if !a.is_empty() || !r.is_empty() => (a, r, t),
-                            _ => continue,
-                        }
-                    } else {
-                        (added, removed, truncated)
-                    };
-                    let ev = Event::default().event("delta").id(commit.to_string()).data(
-                        json!({
-                            "commit": commit,
-                            "parentCommit": parent_commit,
-                            "author": author,
-                            "message": message,
-                            "dataset": self.key.dataset,
-                            "branch": self.key.branch,
-                            "graph": graph,
-                            "entity": entity,
-                            "added": added,
-                            "removed": removed,
-                            "truncated": truncated,
-                        })
-                        .to_string(),
-                    );
-                    return Some((Ok(ev), self));
-                }
+            };
+            #[cfg(all(test, feature = "auth"))]
+            if let Some(a) = &self.st.auth {
+                a.run_hook(|h| &mut h.coedit_emit);
             }
+            // an event read or recomputed after the access ended is not sent; the check
+            // at the top of the loop sends the error instead
+            if !self.access_current() {
+                continue;
+            }
+            return Some((Ok(ev), self));
         }
     }
 
-    async fn masked_entity_delta(
-        &self,
-        from: u64,
-        to: u64,
-        entity: &str,
-    ) -> Option<(Vec<AxiomSummary>, Vec<AxiomSummary>, bool)> {
+    async fn delta(&self, d: &DeltaEvent) -> Step {
+        let content = match (&d.content, self.restricted) {
+            (Some(c), false) => c.clone(),
+            _ => match self.recompute(d.parent_commit, d.commit, &d.entity).await {
+                Recomputed::Done(c) => c,
+                Recomputed::Failed => return Step::Resync,
+                Recomputed::Stopped => return Step::Stop,
+            },
+        };
+        if content.is_empty() {
+            return Step::Skip;
+        }
+        Step::Emit(
+            Event::default()
+                .event("delta")
+                .id(d.commit.to_string())
+                .data(
+                    json!({
+                        "commit": d.commit,
+                        "parentCommit": d.parent_commit,
+                        "author": d.author,
+                        "message": d.message,
+                        "dataset": self.dataset_name,
+                        "branch": self.branch_name,
+                        "graph": d.graph,
+                        "entity": d.entity,
+                        "added": content.added,
+                        "removed": content.removed,
+                        "truncated": content.truncated,
+                    })
+                    .to_string(),
+                ),
+        )
+    }
+
+    /// The entity's change between `from` and `to` in this room's graph, read through the
+    /// subscriber's own view (graph grants, triple protections and evidence projection).
+    /// It waits for one of the hub's recomputation slots, runs under the stream's cancel
+    /// flag and a deadline, and stops when the server drains or the access ends.
+    async fn recompute(&self, from: u64, to: u64, entity: &str) -> Recomputed {
+        let limits = self.st.coedit.limits();
+        let deadline = Instant::now() + limits.recompute_timeout;
+        let slot = Arc::clone(&self.st.coedit.recompute);
+        let mut acquire = Box::pin(slot.acquire_owned());
+        let permit = loop {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Recomputed::Failed;
+            };
+            tokio::select! {
+                r = &mut acquire => match r {
+                    Ok(p) => break p,
+                    Err(_) => return Recomputed::Failed,
+                },
+                _ = tokio::time::sleep(rem.min(Duration::from_secs(1))) => {
+                    if self.st.phase() == crate::obs::Phase::Draining || !self.access_current() {
+                        return Recomputed::Stopped;
+                    }
+                }
+            }
+        };
         let ds = Arc::clone(&self.ds);
         let st = Arc::clone(&self.st);
         let p = self.principal.clone();
         let graph = self.graph.clone();
         let entity = entity.to_string();
-        let max_axioms = self.st.coedit.limits().max_delta_axioms;
-        tokio::task::spawn_blocking(move || {
+        let cancel = Arc::clone(&self.cancel.0);
+        let mut job = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let req = OntologyRequest {
                 graphs: vec![graph],
                 imports: ImportMode::None,
@@ -1162,41 +1413,55 @@ impl CoeditStream {
                 inferences: false,
                 import_targets: Default::default(),
             };
-            let opts = CallerContext::for_caller(&st, &ds, &p)
+            let mut opts = CallerContext::for_caller(&st, &ds, &p)
                 .options(&Params(Vec::new()), Endpoint::Query);
+            opts.cancel = Some(cancel);
+            opts.deadline = Some(deadline);
+            opts.timeout = None;
+            opts.grant = None;
             let d = ds
                 .dataset
                 .ontology()
                 .diff(&req, &At::Commit(from), &At::Commit(to), true, &opts)
                 .ok()?;
             let r = Renderer::new(ds.store.prefixes());
-            let mut added = Vec::new();
-            let mut removed = Vec::new();
-            let mut truncated = false;
-            for c in &d.added {
-                if c.axiom.mentions(&entity) {
-                    if added.len() < max_axioms {
-                        added.push(axiom_summary(&c.axiom, &r));
-                    } else {
-                        truncated = true;
+            let (delta, _) = build_delta(
+                d.added
+                    .iter()
+                    .map(|c| &c.axiom)
+                    .filter(|a| a.mentions(&entity)),
+                d.removed
+                    .iter()
+                    .map(|c| &c.axiom)
+                    .filter(|a| a.mentions(&entity)),
+                &r,
+                &limits,
+            );
+            Some(delta)
+        });
+        loop {
+            tokio::select! {
+                r = &mut job => {
+                    return match r {
+                        Ok(Some(d)) => Recomputed::Done(d),
+                        _ => Recomputed::Failed,
+                    };
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if self.st.phase() == crate::obs::Phase::Draining || !self.access_current() {
+                        self.cancel.0.store(true, Ordering::Relaxed);
+                        return Recomputed::Stopped;
                     }
                 }
             }
-            for c in &d.removed {
-                if c.axiom.mentions(&entity) {
-                    if removed.len() < max_axioms {
-                        removed.push(axiom_summary(&c.axiom, &r));
-                    } else {
-                        truncated = true;
-                    }
-                }
-            }
-            Some((added, removed, truncated))
-        })
-        .await
-        .ok()
-        .flatten()
+        }
     }
+}
+
+enum Recomputed {
+    Done(Delta),
+    Failed,
+    Stopped,
 }
 
 /// `GET /$/ontology/{ds}/coedit/stream?entity=IRI[&graph=GRAPH][&sessionId=ID]`:
@@ -1209,30 +1474,32 @@ pub(in crate::http) async fn stream(
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
-    let entity = validate_entity_iri(
-        params
-            .get("entity")
-            .ok_or_else(|| bad("entity names the entity IRI"))?,
-    )?;
-    let graph = match params.get("graph") {
-        None | Some("") => GraphRef::Default,
-        Some(g) => graph_ref(g)?,
-    };
+    let entity = query_entity(&params)?;
+    let graph = query_graph(&params)?;
     let bound_session = match params.get("sessionId") {
         None | Some("") => None,
-        Some(s) => Some((validate_session_id(s)?, principal_identity(&p))),
+        Some(s) => Some(validate_session_id(s)?),
     };
     let view = check_graph_read(&p, &ds, &graph)?;
-    let hides_triples = view.as_ref().is_some_and(|v| v.hides_triples());
+    let restricted = view.as_ref().is_some_and(|v| !v.reads_everything());
+    let (managed_gen, evidence_key) = if restricted {
+        ds.store.snapshot().evidence_visibility_stamp()
+    } else {
+        (ds.store.managed_generation(), None)
+    };
 
-    let key = RoomKey::new(&ds.name, &graph, &entity);
-    let (guard, rx, editors, ttl_seconds) = st.coedit.subscribe(key.clone(), bound_session)?;
+    let key = RoomKey::new(&ds, &graph, &entity);
+    let (guard, rx, editors, ttl_seconds) =
+        st.coedit
+            .subscribe(key.clone(), principal_identity(&p), bound_session)?;
     let head = ds.store.snapshot().commit;
+    let dataset_name = ds.name.clone();
+    let branch_name = ds.branch_name();
     let initial = Event::default().event("presence").data(
         json!({
             "action": "snapshot",
-            "dataset": key.dataset,
-            "branch": key.branch,
+            "dataset": dataset_name,
+            "branch": branch_name,
             "graph": key.graph_json(),
             "entity": key.entity,
             "headCommit": head,
@@ -1247,9 +1514,14 @@ pub(in crate::http) async fn stream(
         ds,
         graph,
         key,
+        dataset_name,
+        branch_name,
         principal: p,
-        hides_triples,
-        _guard: guard,
+        restricted,
+        managed_gen,
+        evidence_key,
+        guard,
+        cancel: CancelOnDrop(Arc::new(AtomicBool::new(false))),
         rx,
         initial: Some(initial),
         until: Instant::now() + max_duration,
@@ -1266,27 +1538,38 @@ pub(in crate::http) async fn stream(
 // ---------------------------------------------------------------------------
 
 /// One deterministic conflict reported when a concurrent edit touches the same axiom or
-/// removes an entity being edited.
+/// removes an entity being edited. `axiom` and `ofn` are left out when the caller's diff
+/// view cannot show the axiom.
 #[derive(Clone, Debug, serde::Serialize)]
 pub(super) struct MergeConflict {
     pub kind: &'static str,
-    pub axiom: J,
-    pub ofn: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axiom: Option<J>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ofn: Option<String>,
     pub message: String,
 }
 
-/// Metadata attached to a merged edit response.
+/// Metadata attached to a merged edit response. The remote lists hold only what the
+/// caller's diff view shows, capped at the per-side delta limit.
 #[derive(Clone, Debug)]
 pub(super) struct MergeOutcome {
     pub merged: bool,
     pub base_commit: u64,
     pub remote_added: Vec<Axiom>,
     pub remote_removed: Vec<Axiom>,
+    pub remote_truncated: bool,
 }
 
-/// Failure modes while planning a concurrent axiom-level merge under the writer lock.
+/// Failure modes while planning a concurrent axiom-level merge.
 pub(super) enum MergePlanError {
+    /// the base names a commit after the head
     HeadMoved {
+        base: u64,
+        head: u64,
+    },
+    /// the head kept moving between the plan and the write
+    HeadRaced {
         base: u64,
         head: u64,
     },
@@ -1300,6 +1583,7 @@ pub(super) enum MergePlanError {
         conflicts: Vec<MergeConflict>,
         remote_added: Vec<Axiom>,
         remote_removed: Vec<Axiom>,
+        remote_truncated: bool,
     },
     Store(Error),
 }
@@ -1312,6 +1596,15 @@ impl MergePlanError {
                 StatusCode::CONFLICT,
                 json!({
                     "error": format!("base commit {base} is ahead of current head commit {head}"),
+                    "code": "head-moved",
+                    "baseCommit": base,
+                    "headCommit": head,
+                }),
+            ),
+            MergePlanError::HeadRaced { base, head } => ApiError(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "the head moved during the merge; retry",
                     "code": "head-moved",
                     "baseCommit": base,
                     "headCommit": head,
@@ -1331,6 +1624,7 @@ impl MergePlanError {
                 conflicts,
                 remote_added,
                 remote_removed,
+                remote_truncated,
             } => ApiError(
                 StatusCode::CONFLICT,
                 json!({
@@ -1343,6 +1637,7 @@ impl MergePlanError {
                     "conflicts": conflicts,
                     "remoteAdded": remote_added.iter().map(|a| axiom_summary(a, &r)).collect::<Vec<_>>(),
                     "remoteRemoved": remote_removed.iter().map(|a| axiom_summary(a, &r)).collect::<Vec<_>>(),
+                    "remoteTruncated": remote_truncated,
                 }),
             ),
             MergePlanError::Store(e) => ontology_error(e),
@@ -1350,25 +1645,65 @@ impl MergePlanError {
     }
 }
 
-/// Plan a concurrent axiom-level merge BEFORE acquiring the writer lock.
+/// Wait, bounded, until the published head reaches `head`: a grouped commit can start
+/// from a speculative head that is not published yet, and a plan made from the published
+/// snapshot would then never match it.
+pub(super) fn await_published(ds: &Dataset, head: u64, opts: &QueryOptions) {
+    let until = Instant::now() + Duration::from_secs(2);
+    while ds.store.snapshot().commit < head && Instant::now() < until && poll(opts).is_ok() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn poll(opts: &QueryOptions) -> std::result::Result<(), MergePlanError> {
+    if opts
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return Err(MergePlanError::Store(Error::Cancelled));
+    }
+    if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(MergePlanError::Store(Error::Timeout));
+    }
+    Ok(())
+}
+
+fn same_view(a: &QueryOptions, b: &QueryOptions) -> bool {
+    match (&a.graphs, &b.graphs) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+/// Plan a concurrent axiom-level merge before the writer lock is taken.
 ///
-/// Reads the current head snapshot lock-free (`checked_head`), diffs `target_graph`
-/// between `base_commit` and `checked_head` without holding the writer lock, and checks
-/// for axiom-level conflicts. The caller then commits under the writer lock while
-/// verifying that `opened.snapshot.commit == checked_head` (retrying if another commit
-/// raced in between).
+/// Reads the published head (`checked_head`) and compares `base_commit` with it over the
+/// write's mutation `scope` (the graphs the request names and its target), under the
+/// write's own view `detect`. The caller then commits under the writer lock only when the
+/// opened head is still `checked_head`, and plans again otherwise.
+///
+/// A local removal conflicts when its axiom was present at the base and is gone at the
+/// head. A local addition conflicts when the remote side added the same axiom core with
+/// other annotations. A remote removal of a declaration conflicts when the edit adds
+/// axioms about that entity or names it as its entity without declaring it again.
+/// Conflicts render the caller's own axioms, and a remote axiom only when the caller's
+/// diff view `show` holds it. The remote lists in the answer come from `show` alone, so
+/// the reply discloses nothing that the diff route would not.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_concurrent_merge(
     ds: &Dataset,
     req: &OntologyRequest,
-    target_graph: &GraphRef,
+    scope: &[GraphRef],
     edit: &EditRequest,
     base_commit: u64,
     entity_hint: Option<&str>,
-    opts: &QueryOptions,
+    detect: &QueryOptions,
+    show: Option<&QueryOptions>,
+    max_axioms: usize,
 ) -> std::result::Result<(u64, MergeOutcome), MergePlanError> {
-    let head_snap = ds.store.snapshot();
-    let head_commit = head_snap.commit;
+    let head_commit = ds.store.snapshot().commit;
     if base_commit > head_commit {
         return Err(MergePlanError::HeadMoved {
             base: base_commit,
@@ -1383,85 +1718,120 @@ pub(super) fn plan_concurrent_merge(
                 base_commit,
                 remote_added: Vec::new(),
                 remote_removed: Vec::new(),
+                remote_truncated: false,
             },
         ));
     }
 
-    let diff_req = OntologyRequest {
-        graphs: vec![target_graph.clone()],
+    let scope_req = OntologyRequest {
+        graphs: scope.to_vec(),
         imports: ImportMode::None,
         mode: req.mode,
         at: None,
         inferences: false,
         import_targets: Default::default(),
     };
-    let diff = ds
-        .dataset
-        .ontology()
-        .diff(
-            &diff_req,
+    let unavailable = |e: Error| match e {
+        Error::NotFound(m) | Error::Invalid(m) => MergePlanError::BaseUnavailable {
+            base: base_commit,
+            reason: m,
+        },
+        other => MergePlanError::Store(other),
+    };
+    let open_at = |commit: u64| {
+        let mut r = scope_req.clone();
+        r.at = Some(At::Commit(commit));
+        ds.dataset.ontology().open(&r, detect)
+    };
+    let diff_with = |opts: &QueryOptions| {
+        ds.dataset.ontology().diff(
+            &scope_req,
             &At::Commit(base_commit),
             &At::Commit(head_commit),
             true,
             opts,
         )
-        .map_err(|e| match e {
-            Error::NotFound(m) | Error::Invalid(m) => MergePlanError::BaseUnavailable {
-                base: base_commit,
-                reason: m,
-            },
-            other => MergePlanError::Store(other),
-        })?;
-
-    let mut head_req = diff_req.clone();
-    head_req.at = Some(At::Commit(head_commit));
-    let opened = ds
-        .dataset
-        .ontology()
-        .open(&head_req, opts)
-        .map_err(MergePlanError::Store)?;
-
+    };
+    let at_base = open_at(base_commit).map_err(unavailable)?;
+    let at_head = open_at(head_commit).map_err(MergePlanError::Store)?;
+    poll(detect)?;
+    let diff = diff_with(detect).map_err(unavailable)?;
     let remote_added: Vec<Axiom> = diff.added.into_iter().map(|c| c.axiom).collect();
     let remote_removed: Vec<Axiom> = diff.removed.into_iter().map(|c| c.axiom).collect();
+    poll(detect)?;
 
-    let remote_removed_set: HashSet<&Axiom> = remote_removed.iter().collect();
+    // what the caller's diff view shows of the remote change
+    let shown: Option<(Vec<Axiom>, Vec<Axiom>)> = match show {
+        None => None,
+        Some(o) if same_view(o, detect) => Some((remote_added.clone(), remote_removed.clone())),
+        Some(o) => {
+            let d = diff_with(o).map_err(unavailable)?;
+            Some((
+                d.added.into_iter().map(|c| c.axiom).collect(),
+                d.removed.into_iter().map(|c| c.axiom).collect(),
+            ))
+        }
+    };
+    let visible: HashSet<&Axiom> = shown
+        .iter()
+        .flat_map(|(a, r)| a.iter().chain(r.iter()))
+        .collect();
+
     let r = Renderer::new(ds.store.prefixes());
+    let render = |ax: &Axiom| {
+        (
+            Some(onto::wire::axiom_json(ax, None, &r)),
+            Some(r.axiom(ax)),
+        )
+    };
     let mut conflicts: Vec<MergeConflict> = Vec::new();
 
-    // 1. Local remove of an axiom that a concurrent commit already removed or modified.
+    // 1. Local removal of an axiom that was present at the base and is gone at the head.
+    //    An axiom absent at both stays an ordinary `absent` outcome of the write.
     for ax in &edit.remove {
-        let present_at_head = opened.contains_axiom(ax).map_err(MergePlanError::Store)?;
-        if remote_removed_set.contains(ax) || !present_at_head {
-            let ofn = r.axiom(ax);
+        poll(detect)?;
+        let was = at_base.contains_axiom(ax).map_err(MergePlanError::Store)?;
+        let is = at_head.contains_axiom(ax).map_err(MergePlanError::Store)?;
+        if was && !is {
+            let (axiom, ofn) = render(ax);
             conflicts.push(MergeConflict {
                 kind: "axiom-removed-remotely",
-                axiom: onto::wire::axiom_json(ax, None, &r),
-                ofn: ofn.clone(),
-                message: format!("axiom was removed or modified by a concurrent commit: {ofn}"),
+                message: format!(
+                    "a concurrent commit removed or modified this axiom: {}",
+                    ofn.as_deref().unwrap_or_default()
+                ),
+                axiom,
+                ofn,
             });
         }
     }
 
-    // 2. Local add whose unannotated axiom core matches a remotely added axiom with
-    //    different axiom annotations.
+    // 2. Local addition whose axiom core a concurrent commit added with other annotations.
+    let mut by_kind: HashMap<&AxiomKind, Vec<&Axiom>> = HashMap::new();
+    for rem in &remote_added {
+        by_kind.entry(&rem.kind).or_default().push(rem);
+    }
     for ax in &edit.add {
-        for rem in &remote_added {
-            if rem.kind == ax.kind && rem.annotations != ax.annotations {
-                let ofn = r.axiom(rem);
-                conflicts.push(MergeConflict {
-                    kind: "axiom-modified-remotely",
-                    axiom: onto::wire::axiom_json(rem, None, &r),
-                    ofn: ofn.clone(),
-                    message: format!(
-                        "axiom was concurrently added with different annotations: {ofn}"
-                    ),
-                });
-            }
+        poll(detect)?;
+        if by_kind
+            .get(&ax.kind)
+            .is_some_and(|rems| rems.iter().any(|rem| rem.annotations != ax.annotations))
+        {
+            let (axiom, ofn) = render(ax);
+            conflicts.push(MergeConflict {
+                kind: "axiom-modified-remotely",
+                message: format!(
+                    "a concurrent commit added this axiom with other annotations: {}",
+                    ofn.as_deref().unwrap_or_default()
+                ),
+                axiom,
+                ofn,
+            });
         }
     }
 
-    // 3. Remote removal of an entity declaration while local edit adds axioms about it
-    //    (unless the local edit explicitly re-declares it).
+    // 3. Remote removal of an entity declaration while the local edit adds axioms about
+    //    it, unless the local edit declares it again.
     let local_redeclared: HashSet<&str> = edit
         .add
         .iter()
@@ -1471,14 +1841,19 @@ pub(super) fn plan_concurrent_merge(
         })
         .collect();
     for rem in &remote_removed {
+        poll(detect)?;
         if let AxiomKind::Declaration(e) = &rem.kind {
             let iri = e.iri().as_str();
             let touched = entity_hint == Some(iri) || edit.add.iter().any(|ax| ax.mentions(iri));
             if touched && !local_redeclared.contains(iri) {
-                let ofn = r.axiom(rem);
+                let (axiom, ofn) = if visible.contains(rem) {
+                    render(rem)
+                } else {
+                    (None, None)
+                };
                 conflicts.push(MergeConflict {
                     kind: "entity-removed-remotely",
-                    axiom: onto::wire::axiom_json(rem, None, &r),
+                    axiom,
                     ofn,
                     message: format!("entity <{iri}> was removed by a concurrent commit"),
                 });
@@ -1489,20 +1864,30 @@ pub(super) fn plan_concurrent_merge(
     // Deterministic ordering for conflict reports.
     conflicts.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.ofn.cmp(&b.ofn)));
 
-    let filter_entity = |axioms: Vec<Axiom>| -> Vec<Axiom> {
-        match entity_hint {
-            Some(iri) => axioms.into_iter().filter(|a| a.mentions(iri)).collect(),
-            None => axioms,
+    let mut truncated = false;
+    let mut pick = |axioms: Vec<Axiom>| -> Vec<Axiom> {
+        let mut out: Vec<Axiom> = axioms
+            .into_iter()
+            .filter(|a| entity_hint.is_none_or(|iri| a.mentions(iri)))
+            .collect();
+        if out.len() > max_axioms {
+            out.truncate(max_axioms);
+            truncated = true;
         }
+        out
     };
+    let (shown_added, shown_removed) = shown.unwrap_or_default();
+    let remote_added = pick(shown_added);
+    let remote_removed = pick(shown_removed);
 
     if !conflicts.is_empty() {
         return Err(MergePlanError::Conflict {
             base_commit,
             head_commit,
             conflicts,
-            remote_added: filter_entity(remote_added),
-            remote_removed: filter_entity(remote_removed),
+            remote_added,
+            remote_removed,
+            remote_truncated: truncated,
         });
     }
 
@@ -1511,8 +1896,9 @@ pub(super) fn plan_concurrent_merge(
         MergeOutcome {
             merged: true,
             base_commit,
-            remote_added: filter_entity(remote_added),
-            remote_removed: filter_entity(remote_removed),
+            remote_added,
+            remote_removed,
+            remote_truncated: truncated,
         },
     ))
 }

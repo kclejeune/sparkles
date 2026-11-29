@@ -2,7 +2,7 @@
 // (docs/specs/U12-ontology-workbench/SPEC.md, roadmap item 629).
 import { ApiError, request } from './api';
 import { SseParser } from './ask-api';
-import type { AxiomItem } from './ontology';
+import type { AxiomItem, Op } from './ontology';
 
 export type PresenceMode = 'viewing' | 'editing';
 
@@ -11,7 +11,6 @@ export interface CoeditEditor {
   user: string;
   displayName: string;
   mode: PresenceMode;
-  editingAxiom?: string;
   joinedAt: number;
   lastSeen: number;
 }
@@ -74,8 +73,8 @@ export type CoeditEvent =
 
 export interface CoeditConflictItem {
   kind: 'axiom-removed-remotely' | 'axiom-modified-remotely' | 'entity-removed-remotely' | string;
-  axiom: unknown;
-  ofn: string;
+  axiom?: unknown;
+  ofn?: string;
   message: string;
 }
 
@@ -87,6 +86,7 @@ export interface CoeditConflictBody {
   conflicts: CoeditConflictItem[];
   remoteAdded: CoeditAxiomSummary[];
   remoteRemoved: CoeditAxiomSummary[];
+  remoteTruncated: boolean;
 }
 
 export interface RemoteMergeResult {
@@ -95,6 +95,17 @@ export interface RemoteMergeResult {
   remoteRemoved: AxiomItem[];
   conflictingOfns: string[];
 }
+
+export interface CoeditMergeTarget {
+  entity: string;
+  base: number;
+}
+
+export type CoeditStreamAction =
+  | { kind: 'presence'; editors: CoeditEditor[]; reload: boolean }
+  | { kind: 'reload'; editors?: CoeditEditor[] }
+  | { kind: 'stop'; status: string }
+  | { kind: 'ignore' };
 
 const enc = encodeURIComponent;
 
@@ -115,7 +126,6 @@ export async function joinPresence(
     sessionId: string;
     displayName?: string;
     mode?: PresenceMode;
-    editingAxiom?: string | null;
   },
   signal?: AbortSignal,
 ): Promise<CoeditPresenceResponse> {
@@ -128,7 +138,6 @@ export async function joinPresence(
       sessionId: req.sessionId,
       ...(req.displayName ? { displayName: req.displayName } : {}),
       mode: req.mode ?? 'viewing',
-      ...(req.editingAxiom ? { editingAxiom: req.editingAxiom } : {}),
     }),
     signal,
   });
@@ -242,7 +251,113 @@ export function parseCoeditConflict(e: unknown): CoeditConflictBody | null {
     remoteRemoved: Array.isArray(body.remoteRemoved)
       ? (body.remoteRemoved as CoeditAxiomSummary[])
       : [],
+    remoteTruncated: Boolean(body.remoteTruncated),
   };
+}
+
+/**
+ * Stable per-row keys for an ontology frame section: each row is keyed by its section,
+ * its axiom OFN and its duplicate occurrence count (not its positional index), so
+ * inserting or removing an earlier row never remounts an open annotation draft.
+ */
+export function stableRowKeys(
+  sectionId: string,
+  rows: readonly { item: { ofn: string } }[],
+): string[] {
+  const seen = new Map<string, number>();
+  return rows.map((r) => {
+    const ofn = r.item.ofn;
+    const occ = seen.get(ofn) ?? 0;
+    seen.set(ofn, occ + 1);
+    return `${sectionId}:${ofn}#${occ}`;
+  });
+}
+
+/**
+ * Combine incoming refreshed entity axioms with any base axioms that hold an active local
+ * draft (`activeDraftOfns`) and were removed or replaced remotely, so clicking "Keep my
+ * draft" keeps those rows mounted until the draft is saved or discarded.
+ */
+export function retainDraftRows(
+  baseItems: readonly AxiomItem[],
+  incomingItems: readonly AxiomItem[],
+  activeDraftOfns: ReadonlySet<string>,
+): AxiomItem[] {
+  if (activeDraftOfns.size === 0) return [...incomingItems];
+  const incomingOfns = new Set(incomingItems.map((it) => it.ofn));
+  const kept: AxiomItem[] = [];
+  for (const it of baseItems) {
+    if (activeDraftOfns.has(it.ofn) && !incomingOfns.has(it.ofn)) {
+      kept.push(it);
+      incomingOfns.add(it.ofn);
+    }
+  }
+  return kept.length ? [...incomingItems, ...kept] : [...incomingItems];
+}
+
+/**
+ * Decide whether an `OntoPreview` operation opts into concurrent axiom-level merge.
+ * Only an explicit Workbench frame `coedit` target on an `'axioms'` op enables merge;
+ * Browse, Thesaurus, Shapes and Workbench bulk/tree/header ops keep strict `If-Match`.
+ */
+export function writeCoeditOpts(
+  coedit: CoeditMergeTarget | null | undefined,
+  opKind: Op['kind'],
+): { merge?: boolean; head?: number; entity?: string } {
+  if (!coedit || opKind !== 'axioms') return {};
+  return {
+    merge: true,
+    head: coedit.base,
+    entity: coedit.entity,
+  };
+}
+
+/**
+ * Decide the UI action for one co-editing SSE event, including snapshot catch-up across
+ * disconnects or rotations, resync reloads, truncated/content-free deltas and
+ * `access-changed` revocation stops.
+ */
+export function nextCoeditAction(
+  ev: CoeditEvent,
+  ctx: { frameCommit: number | null; ownCommits: ReadonlySet<number> },
+): CoeditStreamAction {
+  if (ev.type === 'presence') {
+    const reload =
+      ev.action === 'snapshot' && ev.headCommit != null && ev.headCommit > (ctx.frameCommit ?? -1);
+    return { kind: 'presence', editors: ev.editors, reload };
+  }
+  if (ev.type === 'resync') {
+    return { kind: 'reload', editors: ev.editors };
+  }
+  if (ev.type === 'delta') {
+    if (ctx.ownCommits.has(ev.commit)) return { kind: 'ignore' };
+    const contentFree = ev.added.length === 0 && ev.removed.length === 0;
+    if (ev.truncated || contentFree || ev.commit > (ctx.frameCommit ?? -1)) {
+      return { kind: 'reload' };
+    }
+    return { kind: 'ignore' };
+  }
+  if (ev.code === 'access-changed') {
+    return {
+      kind: 'stop',
+      status: ev.error || 'Access changed; reload to reconnect live co-editing.',
+    };
+  }
+  return { kind: 'reload' };
+}
+
+/**
+ * Decide whether a co-editing stream transport/HTTP error should stop retries (`403`/`404`)
+ * or retry with backoff.
+ */
+export function coeditStreamErrorAction(err: unknown): { stop: boolean; status: string | null } {
+  if (err instanceof ApiError && err.status === 403) {
+    return { stop: true, status: 'Live co-editing stopped: read access denied.' };
+  }
+  if (err instanceof ApiError && err.status === 404) {
+    return { stop: true, status: 'Live co-editing unavailable for this ontology.' };
+  }
+  return { stop: false, status: null };
 }
 
 /**

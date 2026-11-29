@@ -710,6 +710,8 @@ pub struct TestHooks {
     pub waiting: Option<TestHook>,
     /// when a live query starts coalescing events
     pub coalescing: Option<TestHook>,
+    /// when a co-editing stream has an event to send, before it checks access again
+    pub coedit_emit: Option<TestHook>,
 }
 
 /// The auth state of a server: the current policy, the token and session stores, the

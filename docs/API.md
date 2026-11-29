@@ -2808,20 +2808,34 @@ structural specification errors refuse the commit under either error policy.
 
 `GET /$/ontology/{ds}/coedit/presence`, `POST /$/ontology/{ds}/coedit/presence`,
 `DELETE /$/ontology/{ds}/coedit/presence` and `GET /$/ontology/{ds}/coedit/stream`
-coordinate live editor presence and entity-axiom delta broadcasts per dataset, branch,
-graph and entity IRI. Read access on the dataset, branch and requested graph is required
-for all four routes; announcing `mode: "editing"` or an `editingAxiom` requires write
-access on the dataset, branch and graph. Sessions expire after a 45-second heartbeat TTL
-and streams enforce bounded room, session and connection limits (`429` when full), clean
-shutdown drain, credential revocation checks and masked delta recomputation under triple
-protections.
+coordinate live editor presence and entity-axiom delta broadcasts per branch, graph and
+entity IRI. Rooms are keyed by the store's branch identifier so distinct branches and
+recreated branches never share presence or deltas. Read access on the dataset, branch and
+requested graph is required for all four routes, and presence lists are visible to every
+reader of the graph. Presence carries only `viewing` or `editing` mode with no axiom
+text, and announcing `mode: "editing"` requires write access on the dataset, branch and
+graph. For authenticated principals, session ownership prevents another caller from
+refreshing or removing a session without dataset admin rights; anonymous callers share
+one identity when anonymous access is enabled, and all callers share `local` when
+authentication is off. Sessions expire after a 45-second heartbeat TTL. Streams enforce
+global and per-principal room, session and connection limits (`429` when full), delta
+byte and retained-buffer budgets, clean shutdown drain, credential, policy and evidence
+visibility revocation checks before each event, and masked delta recomputation for
+restricted subscribers and multi-graph writes. Live delta broadcasts cover
+`POST /$/ontology/{ds}/axioms` and `DELETE /$/ontology/{ds}/entity`, while other writes
+reach open pages through the commit feed.
 
 `POST /$/ontology/{ds}/axioms` accepts optional `merge: true`, `ifHead` (base commit
-sequence, falling back to a single commit `If-Match` tag) and `entity` IRI. Under the
-writer lock, non-conflicting concurrent axiom edits rebase onto the current head and
-commit cleanly (`merged: true`), while conflicting edits to the same axiom or a remotely
+sequence, falling back to a single commit `If-Match` tag) and `entity` IRI. The handler
+plans the concurrent merge lock-free over the write's mutation scope (its named graphs
+and target graph) and verifies under the writer lock that the opened head still matches
+the planned head before committing, retrying up to five times if another commit lands
+first. Non-conflicting concurrent axiom edits rebase onto the current head and commit
+cleanly (`merged: true`), while conflicting edits to the same axiom or a remotely
 deleted entity are refused with `409 Conflict` (`code: "coedit-conflict"`) and a
-deterministic conflict list without writing.
+deterministic conflict list without writing. Remote addition and removal lists on both
+success and conflict, as well as remote axiom content in conflicts, come from the
+caller's `diff` endpoint read view and set `remoteTruncated: true` when capped.
 
 ## Per-dataset SPARQL protocol (Fuseki compatible)
 

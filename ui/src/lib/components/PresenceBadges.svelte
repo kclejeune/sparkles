@@ -25,9 +25,7 @@
       <span
         class="presence-chip"
         class:editing={ed.mode === 'editing'}
-        title="{ed.displayName} ({ed.mode === 'editing' ? 'editing' : 'viewing'}){ed.editingAxiom
-          ? `: ${ed.editingAxiom}`
-          : ''}"
+        title="{ed.displayName} ({ed.mode === 'editing' ? 'editing' : 'viewing'})"
       >
         <span class="avatar" aria-hidden="true">{editorInitials(ed.displayName)}</span>
         <span class="who">{ed.displayName}</span>

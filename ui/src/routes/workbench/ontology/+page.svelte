@@ -110,11 +110,14 @@
   import OntoImports from '$components/OntoImports.svelte';
   import PresenceBadges from '$components/PresenceBadges.svelte';
   import {
+    coeditStreamErrorAction,
     createCoeditSessionId,
     joinPresence,
     leavePresence,
+    nextCoeditAction,
     streamCoedit,
     type CoeditEditor,
+    type CoeditMergeTarget,
   } from '$lib/coedit';
   import { isDiscussionGraph } from '$lib/discussions';
   import TreeCrumbs from '$components/TreeCrumbs.svelte';
@@ -1146,6 +1149,7 @@
     etag: string;
     head: number | null;
     frameContext: string | null;
+    coedit: CoeditMergeTarget | null;
   } | null>(null);
   const frameContext = $derived(
     JSON.stringify([target, sel.graph, sel.imports, importsRev, selected, frameKind]),
@@ -1199,15 +1203,16 @@
     after?: () => void,
     fromFrame: string | null = null,
     selection: Selection = sel,
+    coedit: CoeditMergeTarget | null = null,
   ) => {
     // an edit names the commit the summary read, which a large ontology's summary may still be reading
     if (readonly || !etag)
       return void toasts.push('info', 'The ontology is still being read', 'Try again in a moment.');
     const origin = { target, sel: { ...selection }, etag, head: summary?.commit ?? null };
     session.edit(op, label, after);
-    previewPin = { ...origin, op: session.previewOp!, frameContext: fromFrame };
+    previewPin = { ...origin, op: session.previewOp!, frameContext: fromFrame, coedit };
   };
-  const editFrame = (op: Op, label: string, origin: string) => {
+  const editFrame = (op: Op, label: string, origin: string, mergeBase?: number | null) => {
     if (
       readonly ||
       origin !== frameSource ||
@@ -1220,7 +1225,10 @@
         'The frame source changed',
         'The draft must be reviewed on the current frame.',
       );
-    return edit(op, label, undefined, frameContext);
+    const base = mergeBase ?? frameCommit;
+    const coedit: CoeditMergeTarget | null =
+      selected && base != null ? { entity: selected, base } : null;
+    return edit(op, label, undefined, frameContext, sel, coedit);
   };
   $effect(() => {
     const pin = previewPin;
@@ -1372,15 +1380,29 @@
   // --- real-time co-editing presence and live entity delta stream (item 629) ------------------
   const coeditSessionId = createCoeditSessionId();
   let coeditEditors = $state<CoeditEditor[]>([]);
-  let coeditDrafting = $state(false);
-  let coeditEditingAxiom = $state<string | null>(null);
-  let coeditHeartbeatBump = $state(0);
+  let coeditStatus = $state<string | null>(null);
+  let coeditDrafting = false;
+  let triggerCoeditHeartbeat: (() => void) | null = null;
 
-  function onFrameDraftChange(drafting: boolean, editingAxiom: string | null) {
-    if (coeditDrafting === drafting && coeditEditingAxiom === editingAxiom) return;
+  function onFrameDraftChange(drafting: boolean) {
+    if (coeditDrafting === drafting) return;
     coeditDrafting = drafting;
-    coeditEditingAxiom = editingAxiom;
-    coeditHeartbeatBump++;
+    triggerCoeditHeartbeat?.();
+  }
+
+  function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(t);
+        resolve();
+      };
+      const t = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   $effect(() => {
@@ -1388,26 +1410,37 @@
     const entity = selected;
     const g = graph;
     const canEdit = !readonly;
+    coeditStatus = null;
     if (!name || !entity) {
       coeditEditors = [];
+      triggerCoeditHeartbeat = null;
       return;
     }
     const ctl = new AbortController();
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
     let deltaTimer: ReturnType<typeof setTimeout> | undefined;
 
+    const scheduleReload = () => {
+      clearTimeout(deltaTimer);
+      deltaTimer = setTimeout(() => {
+        if (ctl.signal.aborted) return;
+        void loadAll();
+        void loadFrame();
+      }, 150);
+    };
+
     const sendHeartbeat = () => {
+      if (ctl.signal.aborted) return;
       const mode = canEdit && coeditDrafting ? 'editing' : 'viewing';
-      const editingAxiom = mode === 'editing' ? coeditEditingAxiom : null;
+      const displayName = untrack(() => auth.who?.principal?.name ?? undefined);
       void joinPresence(
         t,
         {
           entity,
           graph: g,
           sessionId: coeditSessionId,
-          displayName: auth.who?.principal?.name ?? undefined,
+          displayName,
           mode,
-          editingAxiom,
         },
         ctl.signal,
       )
@@ -1419,36 +1452,55 @@
         });
     };
 
+    triggerCoeditHeartbeat = sendHeartbeat;
+
     const runStream = async () => {
-      const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      let backoffMs = 1500;
       let first = true;
       while (!ctl.signal.aborted) {
-        if (!first) await pause(1500);
+        if (!first) {
+          await abortableSleep(backoffMs, ctl.signal);
+          if (ctl.signal.aborted) return;
+          backoffMs = Math.min(backoffMs * 2, 15_000);
+          sendHeartbeat();
+        }
         first = false;
-        if (ctl.signal.aborted) return;
+        let stopped = false;
         try {
           await streamCoedit(
             t,
             { entity, graph: g, sessionId: coeditSessionId },
             (ev) => {
               if (ctl.signal.aborted) return;
-              if (ev.type === 'presence' || ev.type === 'resync') {
-                coeditEditors = ev.editors;
-              } else if (ev.type === 'delta') {
-                if (!session.own.has(ev.commit) && ev.commit > (frameCommit ?? -1)) {
-                  clearTimeout(deltaTimer);
-                  deltaTimer = setTimeout(() => {
-                    void loadAll();
-                    void loadFrame();
-                  }, 150);
-                }
+              if (ev.type === 'presence' && ev.action === 'snapshot') {
+                backoffMs = 1500;
+                coeditStatus = null;
+              }
+              const act = nextCoeditAction(ev, {
+                frameCommit: untrack(() => frameCommit),
+                ownCommits: session.own,
+              });
+              if (act.kind === 'presence') {
+                coeditEditors = act.editors;
+                if (act.reload) scheduleReload();
+              } else if (act.kind === 'reload') {
+                if (act.editors) coeditEditors = act.editors;
+                scheduleReload();
+              } else if (act.kind === 'stop') {
+                coeditStatus = act.status;
+                stopped = true;
               }
             },
             ctl.signal,
           );
-        } catch {
+          if (stopped) return;
+        } catch (e) {
           if (ctl.signal.aborted) return;
-          return;
+          const res = coeditStreamErrorAction(e);
+          if (res.stop) {
+            coeditStatus = res.status;
+            return;
+          }
         }
       }
     };
@@ -1458,34 +1510,12 @@
     void runStream();
 
     return () => {
+      if (triggerCoeditHeartbeat === sendHeartbeat) triggerCoeditHeartbeat = null;
       ctl.abort();
       clearInterval(heartbeatTimer);
       clearTimeout(deltaTimer);
       void leavePresence(t, entity, coeditSessionId, g).catch(() => {});
     };
-  });
-
-  // Push an immediate presence update when local drafting mode toggles.
-  $effect(() => {
-    void coeditHeartbeatBump;
-    const t = target;
-    const entity = selected;
-    const g = graph;
-    if (!name || !entity) return;
-    const mode = !readonly && coeditDrafting ? 'editing' : 'viewing';
-    const editingAxiom = mode === 'editing' ? coeditEditingAxiom : null;
-    void joinPresence(t, {
-      entity,
-      graph: g,
-      sessionId: coeditSessionId,
-      displayName: auth.who?.principal?.name ?? undefined,
-      mode,
-      editingAxiom,
-    })
-      .then((res) => {
-        coeditEditors = res.editors;
-      })
-      .catch(() => {});
   });
 
   // --- live refresh ---------------------------------------------------------------------------
@@ -2205,6 +2235,9 @@
                 ><Icon name="book" size={13} /> Open page</a
               >
               <PresenceBadges editors={coeditEditors} selfSessionId={coeditSessionId} />
+              {#if coeditStatus}
+                <span class="faint small" role="status" data-coedit-status>{coeditStatus}</span>
+              {/if}
               <WatchButton dataset={name} branch={branch ?? MAIN} {graph} entity={selected!} />
               {#if !readonly && frameKinds.length}
                 <button class="btn sm" onclick={() => openRename(selected!)}
@@ -2383,7 +2416,7 @@
   op={session.previewOp}
   {etag}
   head={summary?.commit ?? null}
-  entity={selected}
+  coedit={previewPin?.op === session.previewOp ? previewPin.coedit : null}
   pin={previewPin}
   {describe}
   oncommitted={(op, a) => void session.committed(op, a)}

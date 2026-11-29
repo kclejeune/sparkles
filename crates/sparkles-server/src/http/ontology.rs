@@ -838,6 +838,26 @@ fn axiom_list(
     }
 }
 
+/// The graphs an edit changes: those it names (the default graph when it names none),
+/// each once, and the target of its additions.
+fn coedit_scope(named: &[GraphRef], target: Option<&GraphRef>) -> Vec<GraphRef> {
+    let mut out: Vec<GraphRef> = Vec::new();
+    for g in named {
+        if !out.contains(g) {
+            out.push(g.clone());
+        }
+    }
+    if out.is_empty() {
+        out.push(GraphRef::Default);
+    }
+    if let Some(t) = target
+        && !out.contains(t)
+    {
+        out.push(t.clone());
+    }
+    out
+}
+
 /// `POST /$/ontology/{ds}/axioms`: add and remove axioms in one commit. Takes the
 /// write parameters of the other write routes (`dryRun`, `receipt`, the commit
 /// message header) and `If-Match` with the summary's tag.
@@ -949,33 +969,40 @@ pub(super) async fn edit(
     opts.cancel = wopts.cancel.clone();
     opts.deadline = wopts.deadline;
     opts.timeout = None;
-    let commit_msg = edit
-        .message
-        .clone()
-        .or_else(|| wopts.message.as_ref().map(|m| m.to_string()));
     opts.write = wopts;
-    let target_graph = edit
-        .graph
-        .clone()
-        .unwrap_or_else(|| req.graphs.first().cloned().unwrap_or(GraphRef::Default));
+    // the graphs the write changes: the named graphs and the target of its additions
+    let scope = coedit_scope(&req.graphs, edit.graph.as_ref());
+    // the merge reply shows remote changes only as the caller's diff view does
+    let can_diff = p.kind == crate::auth::Kind::Local
+        || p.can_at(&ds.name, Endpoint::Diff, crate::auth::Level::Read);
+    let show_opts = (merge_base.is_some() && can_diff).then(|| {
+        let mut o = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Diff);
+        o.cancel = opts.cancel.clone();
+        o.deadline = opts.deadline;
+        o.timeout = None;
+        o
+    });
+    let max_axioms = st.coedit.limits().max_delta_axioms;
     let st_for_broadcast = Arc::clone(&st);
     let p_for_broadcast = p.clone();
     blocking(move || {
         let (e, merge_outcome) = if let Some(base_commit) = merge_base {
             let mut diff_opts = opts.clone();
             diff_opts.write = Default::default();
-            const MAX_MERGE_ATTEMPTS: usize = 3;
+            const MAX_MERGE_ATTEMPTS: usize = 5;
             let mut attempt = 0usize;
             loop {
                 attempt += 1;
                 let (checked_head, mo) = coedit::plan_concurrent_merge(
                     &ds,
                     &req,
-                    &target_graph,
+                    &scope,
                     &edit,
                     base_commit,
                     entity_hint.as_deref(),
                     &diff_opts,
+                    show_opts.as_ref(),
+                    max_axioms,
                 )
                 .map_err(|e| e.into_api_error(&ds))?;
                 let r = ds.dataset.ontology().edit_from_head(
@@ -1003,10 +1030,11 @@ pub(super) async fn edit(
                         _,
                     ) => {
                         if attempt < MAX_MERGE_ATTEMPTS {
+                            coedit::await_published(&ds, actual_head, &diff_opts);
                             continue;
                         }
-                        return Err(coedit::MergePlanError::HeadMoved {
-                            base: checked_head,
+                        return Err(coedit::MergePlanError::HeadRaced {
+                            base: base_commit,
                             head: actual_head,
                         }
                         .into_api_error(&ds));
@@ -1036,44 +1064,33 @@ pub(super) async fn edit(
         };
         st_for_broadcast.coedit.broadcast_commit(
             &ds,
-            &target_graph,
+            &scope,
             &p_for_broadcast,
             &e,
             entity_hint.as_deref(),
-            commit_msg.as_deref(),
         );
         let r = renderer(&ds);
         let mut body = edit_body(&e, &r);
         if let Some(mo) = merge_outcome
             && let Some(map) = body.as_object_mut()
         {
+            let list = |axioms: &[Axiom]| {
+                json!(
+                    axioms
+                        .iter()
+                        .map(|a| json!({
+                            "axiom": onto::wire::axiom_json(a, None, &r),
+                            "ofn": r.axiom(a),
+                        }))
+                        .collect::<Vec<_>>()
+                )
+            };
             map.insert("merged".into(), json!(mo.merged));
             map.insert("baseCommit".into(), json!(mo.base_commit));
             if mo.merged {
-                map.insert(
-                    "remoteAdded".into(),
-                    json!(
-                        mo.remote_added
-                            .iter()
-                            .map(|a| json!({
-                                "axiom": onto::wire::axiom_json(a, None, &r),
-                                "ofn": r.axiom(a),
-                            }))
-                            .collect::<Vec<_>>()
-                    ),
-                );
-                map.insert(
-                    "remoteRemoved".into(),
-                    json!(
-                        mo.remote_removed
-                            .iter()
-                            .map(|a| json!({
-                                "axiom": onto::wire::axiom_json(a, None, &r),
-                                "ofn": r.axiom(a),
-                            }))
-                            .collect::<Vec<_>>()
-                    ),
-                );
+                map.insert("remoteAdded".into(), list(&mo.remote_added));
+                map.insert("remoteRemoved".into(), list(&mo.remote_removed));
+                map.insert("remoteTruncated".into(), json!(mo.remote_truncated));
             }
         }
         Ok(write_response(
@@ -1156,9 +1173,8 @@ pub(super) async fn remove_entity(
     opts.cancel = wopts.cancel.clone();
     opts.deadline = wopts.deadline;
     opts.timeout = None;
-    let commit_msg = wopts.message.as_ref().map(|m| m.to_string());
     opts.write = wopts;
-    let target_graph = req.graphs.first().cloned().unwrap_or(GraphRef::Default);
+    let scope = coedit_scope(&req.graphs, None);
     let st_for_broadcast = Arc::clone(&st);
     let p_for_broadcast = p.clone();
     blocking(move || {
@@ -1168,14 +1184,9 @@ pub(super) async fn remove_entity(
             (Err(e @ Error::Invalid(_)), _) => return Err(ontology_error(e)),
             (r, _) => r.map_err(|e| write_error(e, restricted))?,
         };
-        st_for_broadcast.coedit.broadcast_commit(
-            &ds,
-            &target_graph,
-            &p_for_broadcast,
-            &e,
-            Some(&iri),
-            commit_msg.as_deref(),
-        );
+        st_for_broadcast
+            .coedit
+            .broadcast_commit(&ds, &scope, &p_for_broadcast, &e, Some(&iri));
         let body = edit_body(&e, &renderer(&ds));
         Ok(write_response(
             &ds,

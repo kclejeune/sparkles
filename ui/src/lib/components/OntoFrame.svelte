@@ -35,7 +35,7 @@
   } from '$lib/ontology';
   import type { NameOption } from '$lib/manchester-complete';
   import type { PrefixMap } from '$lib/rdf';
-  import { classifyRemoteEntityUpdate } from '$lib/coedit';
+  import { classifyRemoteEntityUpdate, retainDraftRows, stableRowKeys } from '$lib/coedit';
   import AnnotationRows from './AnnotationRows.svelte';
   import Icon from './Icon.svelte';
   import ManchesterEditor from './ManchesterEditor.svelte';
@@ -80,15 +80,17 @@
       text: string,
       as: ParseAs,
     ) => Promise<{ ok: true; parsed: Parsed } | { ok: false; problem: ManchesterProblem }>;
-    onedit: (op: Op, label: string, source: string) => void;
+    onedit: (op: Op, label: string, source: string, mergeBase?: number | null) => void;
     onopen: (iri: string) => void;
     /** Notify parent when local unsaved draft state changes (for co-editing presence). */
-    ondraftchange?: (drafting: boolean, editingAxiom: string | null) => void;
+    ondraftchange?: (drafting: boolean) => void;
   } = $props();
 
   let acceptedSource = $state(untrack(() => source));
   let acceptedCommit = $state(untrack(() => commit));
   let acceptedItems = $state(untrack(() => items));
+  /** Whether acceptedItems currently retains replaced/removed rows for an open conflict draft. */
+  let retainedDraft = $state(false);
   /** Incremented only on explicit discard, so live merges never unmount unsaved inputs. */
   let draftResetTick = $state(0);
   /** Maps draft slot id -> OFN string of the existing axiom being edited (or null for new). */
@@ -135,12 +137,20 @@
     return out;
   });
   $effect(() => {
-    const editingAxiom = [...activeDraftOfns][0] ?? null;
-    ondraftchange?.(drafting, editingAxiom);
+    ondraftchange?.(drafting);
+  });
+  $effect(() => {
+    if (!drafting && retainedDraft) {
+      retainedDraft = false;
+      acceptedItems = items;
+      acceptedSource = source;
+      acceptedCommit = commit;
+    }
   });
   $effect(() => {
     if (source === acceptedSource) return;
     if (!drafting) {
+      retainedDraft = false;
       acceptedItems = items;
       acceptedSource = source;
       acceptedCommit = commit;
@@ -149,6 +159,7 @@
     }
     const res = classifyRemoteEntityUpdate(acceptedItems, items, activeDraftOfns);
     if (res.status !== 'conflict') {
+      retainedDraft = false;
       acceptedItems = items;
       acceptedSource = source;
       acceptedCommit = commit;
@@ -172,7 +183,7 @@
   onDestroy(() => {
     alive = false;
     parsing++;
-    ondraftchange?.(false, null);
+    ondraftchange?.(false);
   });
   function annotationDraft(id: string, active: boolean, ofn: string | null = null) {
     const has = annotationDrafts.has(id);
@@ -196,11 +207,12 @@
     return hit?.ofn ?? null;
   }
   function rebaseDraftOnLatest() {
-    acceptedItems = items;
+    const nextItems = retainDraftRows(acceptedItems, items, activeDraftOfns);
+    retainedDraft = nextItems.length > items.length;
+    acceptedItems = nextItems;
     acceptedSource = source;
-    acceptedCommit = commit;
     remoteConflict = null;
-    mergedNotice = `Rebased your local draft onto commit ${commit ?? '?'}. Review and preview before committing.`;
+    mergedNotice = `Keeping your local draft against commit ${commit ?? '?'}. Preview will check conflicts against commit ${acceptedCommit ?? '?'}.`;
   }
   function discardDraft() {
     parsing++;
@@ -212,6 +224,7 @@
     busy = null;
     remoteConflict = null;
     mergedNotice = null;
+    retainedDraft = false;
     acceptedItems = items;
     acceptedSource = source;
     acceptedCommit = commit;
@@ -219,7 +232,7 @@
   }
   function dispatch(op: Op, title: string, origin = acceptedSource) {
     if (!alive || readonly || origin !== source || origin !== acceptedSource) return;
-    onedit(op, title, origin);
+    onedit(op, title, origin, acceptedCommit);
   }
 
   const show = (x: unknown) => manchester(x, name, prefixes);
@@ -507,9 +520,10 @@
             {s.title} <span class="faint count">{s.rows.length || ''}</span>
           </h3>
           {#if s.rows.length}
+            {@const rowKeys = stableRowKeys(s.id, s.rows)}
             <ul class="rows">
-              {#each s.rows as r, i (r.item.ofn + i)}
-                {@const id = `${s.id}:${i}`}
+              {#each s.rows as r, i (rowKeys[i])}
+                {@const id = rowKeys[i]}
                 {@const anns = r.item.axiom.annotations ?? []}
                 <li class="axiom">
                   <div class="line">
@@ -564,11 +578,7 @@
                         label={r.item.ofn}
                         onchange={(next, what) => axiomAnnotations(r.item.axiom, next, what)}
                         ondraft={(active) =>
-                          annotationDraft(
-                            `${id}:${r.item.ofn}`,
-                            active,
-                            active ? r.item.ofn : null,
-                          )}
+                          annotationDraft(id, active, active ? r.item.ofn : null)}
                       />
                     </div>
                   {/if}
