@@ -39,6 +39,8 @@
     canEditFrameSlot,
     classifyRemoteEntityUpdate,
     collectDraftSlots,
+    hasAssertionDraft,
+    nextRetainedMissingSlots,
     retainDraftRows,
     stableRowKeys,
   } from '$lib/coedit';
@@ -108,8 +110,12 @@
   let acceptedItems = $state(untrack(() => items));
   /** Whether acceptedItems/acceptedKind/acceptedCommit currently retain pre-conflict state for an open draft. */
   let retainedDraft = $state(false);
-  /** Input slots that held unsaved drafts when the user chose to keep drafts across a remote deletion. */
-  let retainedDraftSlots = $state<Set<string>>(new Set());
+  /**
+   * Input slots captured when the user first kept drafts across a remote entity deletion,
+   * or `null` when missing-frame recovery has not captured slots (even if `retainedDraft`
+   * is already true from an earlier conflict while the entity still existed).
+   */
+  let retainedMissingSlots = $state<Set<string> | null>(null);
   /** Incremented only on explicit discard, so live merges never unmount unsaved inputs. */
   let draftResetTick = $state(0);
   /** Maps draft slot id -> OFN string of the existing axiom being edited (or null for new). */
@@ -129,13 +135,14 @@
   const freshEditsLocked = $derived(
     parentReadonly || remoteConflict !== null || source !== acceptedSource || entityMissing,
   );
-  /** Only inputs captured in `retainedDraftSlots` remain actionable when recovering across deletion. */
+  /** Only inputs captured in `retainedMissingSlots` remain actionable when recovering across deletion. */
   const draftRecoveryAllowed = $derived(
     !parentReadonly &&
       remoteConflict === null &&
       source === acceptedSource &&
       entityMissing &&
-      retainedDraft,
+      retainedDraft &&
+      retainedMissingSlots !== null,
   );
   function canEditSlot(slot: string | null): boolean {
     return canEditFrameSlot({
@@ -144,15 +151,15 @@
       sourceSynced: source === acceptedSource,
       entityMissing,
       retainedDraft,
-      retainedSlots: retainedDraftSlots,
+      retainedSlots: retainedMissingSlots,
       slot,
     });
   }
   function consumeRetainedSlot(slot: string) {
-    if (!retainedDraftSlots.has(slot)) return;
-    const next = new Set(retainedDraftSlots);
+    if (!retainedMissingSlots?.has(slot)) return;
+    const next = new Set(retainedMissingSlots);
     next.delete(slot);
-    retainedDraftSlots = next;
+    retainedMissingSlots = next;
   }
   const label = $derived(name(iri));
   const chars = $derived(characteristicsOf(iri, acceptedItems));
@@ -168,14 +175,18 @@
   let assertProp = $state('');
   let assertValue = $state('');
   let assertLang = $state('');
+  /** True when `assertProp` is only carried forward from an earlier submitted assertion. */
+  let assertPropCarried = $state(false);
   const uid = Math.random().toString(36).slice(2, 8);
   let alive = true;
   let parsing = 0;
+  const assertionDraft = $derived(
+    hasAssertionDraft({ assertProp, assertValue, assertPropCarried }),
+  );
   const drafting = $derived(
     annotationDrafts.size > 0 ||
       Object.values(adding).some((s) => !!s.trim()) ||
-      !!assertProp.trim() ||
-      !!assertValue.trim() ||
+      assertionDraft ||
       busy !== null,
   );
   const activeDraftOfns = $derived.by(() => {
@@ -189,9 +200,15 @@
     ondraftchange?.(drafting);
   });
   $effect(() => {
-    if (!drafting && retainedDraft) {
+    if (!drafting && (retainedDraft || retainedMissingSlots !== null)) {
       retainedDraft = false;
-      retainedDraftSlots = new Set();
+      retainedMissingSlots = null;
+      if (entityMissing) {
+        assertProp = '';
+        assertValue = '';
+        assertLang = '';
+        assertPropCarried = false;
+      }
       acceptedItems = items;
       acceptedKind = kind;
       acceptedSource = source;
@@ -203,7 +220,13 @@
     if (!drafting) {
       const switchedKind = acceptedKind !== kind;
       retainedDraft = false;
-      retainedDraftSlots = new Set();
+      retainedMissingSlots = null;
+      if (entityMissing || switchedKind) {
+        assertProp = '';
+        assertValue = '';
+        assertLang = '';
+        assertPropCarried = false;
+      }
       acceptedItems = items;
       acceptedKind = kind;
       acceptedSource = source;
@@ -222,7 +245,7 @@
     });
     if (res.status !== 'conflict') {
       retainedDraft = false;
-      retainedDraftSlots = new Set();
+      retainedMissingSlots = null;
       acceptedItems = items;
       acceptedKind = kind;
       acceptedSource = source;
@@ -283,19 +306,22 @@
       (entityMissing && hasOlderBase) ||
       acceptedKind !== kind ||
       acceptedCommit !== commit;
-    if (entityMissing && nextRetained) {
-      const activeSlots = collectDraftSlots({
-        annotationIds: annotationDrafts.keys(),
-        adding,
-        assertProp,
-        assertValue,
-        busy,
-      });
-      retainedDraftSlots = retainedDraft
-        ? new Set([...retainedDraftSlots].filter((s) => activeSlots.has(s)))
-        : activeSlots;
-    } else {
-      retainedDraftSlots = new Set();
+    const activeSlots = collectDraftSlots({
+      annotationIds: annotationDrafts.keys(),
+      adding,
+      assertProp,
+      assertValue,
+      assertPropCarried,
+      busy,
+    });
+    retainedMissingSlots = nextRetainedMissingSlots(retainedMissingSlots, activeSlots, {
+      entityMissing,
+      nextRetained,
+    });
+    if (entityMissing && !activeSlots.has('assert')) {
+      assertProp = '';
+      assertLang = '';
+      assertPropCarried = false;
     }
     retainedDraft = nextRetained;
     acceptedItems = nextItems;
@@ -308,13 +334,14 @@
     adding = {};
     problems = {};
     assertProp = assertValue = assertLang = '';
+    assertPropCarried = false;
     annotationDrafts = new Map();
     openAnn = new Set();
     busy = null;
     remoteConflict = null;
     mergedNotice = null;
     retainedDraft = false;
-    retainedDraftSlots = new Set();
+    retainedMissingSlots = null;
     acceptedItems = items;
     acceptedKind = kind;
     acceptedSource = source;
@@ -330,7 +357,7 @@
     if (!alive || !canEditSlot(slot) || origin !== source || origin !== acceptedSource)
       return false;
     const recoveredSlot =
-      entityMissing && retainedDraft && slot !== null && retainedDraftSlots.has(slot);
+      entityMissing && retainedDraft && slot !== null && Boolean(retainedMissingSlots?.has(slot));
     return (
       onedit(
         op,
@@ -541,7 +568,10 @@
       if (entityMissing && retainedDraft) {
         assertProp = '';
         assertLang = '';
+        assertPropCarried = false;
         consumeRetainedSlot('assert');
+      } else {
+        assertPropCarried = true;
       }
     }
   }
@@ -613,7 +643,7 @@
         {prefixes}
         properties={annotationProperties}
         readonly={!canEditSlot('ann:entity')}
-        draftOnly={draftRecoveryAllowed && retainedDraftSlots.has('ann:entity')}
+        draftOnly={draftRecoveryAllowed && Boolean(retainedMissingSlots?.has('ann:entity'))}
         {label}
         onchange={entityAnnotations}
         ondraft={(active, targetKey) =>
@@ -656,7 +686,7 @@
           'objectAssertions',
           'dataAssertions',
         ].includes(s.id)}
-      {#if s.rows.length || addable || (acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && (canAssert || !!assertProp.trim() || !!assertValue.trim()))}
+      {#if s.rows.length || addable || (acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && (canAssert || assertionDraft))}
         <section class="block" aria-labelledby="sec-{s.id}-{uid}" data-section={s.id}>
           <h3 id="sec-{s.id}-{uid}">
             {s.title} <span class="faint count">{s.rows.length || ''}</span>
@@ -717,7 +747,8 @@
                         {prefixes}
                         properties={annotationProperties}
                         readonly={!canEditSlot(`ann:${id}`)}
-                        draftOnly={draftRecoveryAllowed && retainedDraftSlots.has(`ann:${id}`)}
+                        draftOnly={draftRecoveryAllowed &&
+                          Boolean(retainedMissingSlots?.has(`ann:${id}`))}
                         label={r.item.ofn}
                         onchange={(next, what) => axiomAnnotations(id, r.item.axiom, next, what)}
                         ondraft={(active) =>
@@ -771,7 +802,7 @@
               {#if p}{@render problemText(p)}{/if}
             </form>
           {/if}
-          {#if acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && (canAssert || !!assertProp.trim() || !!assertValue.trim())}
+          {#if acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && (canAssert || assertionDraft)}
             <form
               class="add"
               aria-label="Add a property assertion"
@@ -785,7 +816,11 @@
                 list="opts-props-{uid}"
                 placeholder="Property"
                 aria-label="Property"
-                bind:value={assertProp}
+                value={assertProp}
+                oninput={(e) => {
+                  assertProp = e.currentTarget.value;
+                  assertPropCarried = false;
+                }}
               />
               <input
                 class="input"

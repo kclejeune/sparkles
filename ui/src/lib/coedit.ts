@@ -119,6 +119,8 @@ export interface DraftSlotsSnapshot {
   adding: Record<string, string>;
   assertProp: string;
   assertValue: string;
+  /** True when `assertProp` is only carried forward from an earlier submitted assertion. */
+  assertPropCarried?: boolean;
   busy?: string | null;
 }
 
@@ -128,7 +130,7 @@ export interface FrameSlotEditInput {
   sourceSynced: boolean;
   entityMissing: boolean;
   retainedDraft: boolean;
-  retainedSlots: ReadonlySet<string>;
+  retainedSlots: ReadonlySet<string> | null;
   slot: string | null;
 }
 
@@ -437,6 +439,21 @@ export function commitAnnotationSave(
 }
 
 /**
+ * Decide whether the property-assertion form currently holds an unsaved draft.
+ * A property selection carried forward after a prior submission (`assertPropCarried: true`)
+ * does not count as a draft until the user enters a value or changes the property.
+ */
+export function hasAssertionDraft(state: {
+  assertProp: string;
+  assertValue: string;
+  assertPropCarried?: boolean;
+}): boolean {
+  if (state.assertValue.trim()) return true;
+  if (state.assertPropCarried) return false;
+  return Boolean(state.assertProp.trim());
+}
+
+/**
  * Capture the frame input slots that currently hold an unsaved draft, so keeping a draft
  * across remote entity deletion unlocks only those specific inputs and never exposes fresh
  * edit controls on the missing frame.
@@ -449,13 +466,36 @@ export function collectDraftSlots(state: DraftSlotsSnapshot): Set<string> {
   for (const [sec, val] of Object.entries(state.adding)) {
     if (val.trim()) slots.add(`add:${sec}`);
   }
-  if (state.assertProp.trim() || state.assertValue.trim()) {
+  if (hasAssertionDraft(state)) {
     slots.add('assert');
   }
   if (state.busy) {
     slots.add(`add:${state.busy}`);
   }
   return slots;
+}
+
+/**
+ * Compute the captured missing-frame recovery slot set across a "Keep my draft" rebase.
+ *
+ * A `null` previous value means missing-frame recovery has not captured slots yet (even if
+ * `retainedDraft` is already true from an earlier conflict while the entity still existed).
+ * The first keep after remote deletion captures `activeSlots`; subsequent keeps while the
+ * entity remains missing only intersect the captured set so no new slots are granted.
+ * Leaving missing-frame recovery resets the captured set back to `null`.
+ */
+export function nextRetainedMissingSlots(
+  previous: ReadonlySet<string> | null,
+  activeSlots: ReadonlySet<string>,
+  opts: { entityMissing: boolean; nextRetained: boolean },
+): Set<string> | null {
+  if (!opts.entityMissing || !opts.nextRetained) return null;
+  if (previous === null) return new Set(activeSlots);
+  const narrowed = new Set<string>();
+  for (const slot of previous) {
+    if (activeSlots.has(slot)) narrowed.add(slot);
+  }
+  return narrowed;
 }
 
 /**
@@ -468,7 +508,12 @@ export function collectDraftSlots(state: DraftSlotsSnapshot): Set<string> {
 export function canEditFrameSlot(state: FrameSlotEditInput): boolean {
   if (state.parentReadonly || state.hasConflict || !state.sourceSynced) return false;
   if (!state.entityMissing) return true;
-  return state.retainedDraft && state.slot !== null && state.retainedSlots.has(state.slot);
+  return (
+    state.retainedDraft &&
+    state.slot !== null &&
+    state.retainedSlots !== null &&
+    state.retainedSlots.has(state.slot)
+  );
 }
 
 /**

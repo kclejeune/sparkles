@@ -12,7 +12,9 @@ import {
   commitAnnotationSave,
   editorInitials,
   frameMountKey,
+  hasAssertionDraft,
   nextCoeditAction,
+  nextRetainedMissingSlots,
   otherEditors,
   parseCoeditConflict,
   retainDraftRows,
@@ -206,6 +208,114 @@ describe('canEditFrame and frameMountKey (deleted-entity and kind-change draft r
     // Once the entity exists again, all slots unlock normally.
     expect(canEditFrameSlot({ ...baseSlot, entityMissing: false, slot: 'add:axiom' })).toBe(true);
     expect(canEditFrameSlot({ ...baseSlot, entityMissing: false, slot: null })).toBe(true);
+    // Uncaptured missing-frame slots (`null`) keep every slot locked on a missing entity.
+    expect(canEditFrameSlot({ ...baseSlot, retainedSlots: null, slot: 'ann:entity' })).toBe(false);
+  });
+
+  it('captures missing-frame slots on first deletion even when a draft was already kept across an earlier conflict', () => {
+    const active = collectDraftSlots({
+      annotationIds: ['entity'],
+      adding: {},
+      assertProp: '',
+      assertValue: '',
+    });
+
+    // Step 1: Remote commit edits the label while the entity still exists; user keeps draft.
+    // Missing-frame recovery has not captured slots yet, so the slot state remains null.
+    const afterPresentKeep = nextRetainedMissingSlots(null, active, {
+      entityMissing: false,
+      nextRetained: true,
+    });
+    expect(afterPresentKeep).toBeNull();
+
+    // Step 2: Second remote commit deletes the entity while the same draft is still open;
+    // keeping it captures the active annotation slot instead of intersecting with an empty set.
+    const afterDeleteKeep = nextRetainedMissingSlots(afterPresentKeep, active, {
+      entityMissing: true,
+      nextRetained: true,
+    });
+    expect(afterDeleteKeep).not.toBeNull();
+    expect([...afterDeleteKeep!]).toEqual(['ann:entity']);
+    expect(
+      canEditFrameSlot({
+        parentReadonly: false,
+        hasConflict: false,
+        sourceSynced: true,
+        entityMissing: true,
+        retainedDraft: true,
+        retainedSlots: afterDeleteKeep,
+        slot: 'ann:entity',
+      }),
+    ).toBe(true);
+    expect(
+      canEditFrameSlot({
+        parentReadonly: false,
+        hasConflict: false,
+        sourceSynced: true,
+        entityMissing: true,
+        retainedDraft: true,
+        retainedSlots: afterDeleteKeep,
+        slot: 'add:axiom',
+      }),
+    ).toBe(false);
+
+    // Step 3: A further keep while the entity stays missing only narrows the captured set and
+    // never unlocks additional slots.
+    const expandedActive = new Set(['ann:entity', 'add:axiom']);
+    const afterSecondMissingKeep = nextRetainedMissingSlots(afterDeleteKeep, expandedActive, {
+      entityMissing: true,
+      nextRetained: true,
+    });
+    expect([...afterSecondMissingKeep!]).toEqual(['ann:entity']);
+
+    // Step 4: If the entity exists again on a later keep, missing-frame capture resets to null.
+    expect(
+      nextRetainedMissingSlots(afterSecondMissingKeep, active, {
+        entityMissing: false,
+        nextRetained: true,
+      }),
+    ).toBeNull();
+  });
+
+  it('ignores a property selection carried over from a completed assertion unless a value or new property is entered', () => {
+    // Carried-over property with empty value is NOT an assertion draft and must not capture `assert`.
+    expect(
+      hasAssertionDraft({ assertProp: 'works for', assertValue: '', assertPropCarried: true }),
+    ).toBe(false);
+    const carriedOnlySlots = collectDraftSlots({
+      annotationIds: ['entity'],
+      adding: {},
+      assertProp: 'works for',
+      assertValue: '',
+      assertPropCarried: true,
+    });
+    expect([...carriedOnlySlots]).toEqual(['ann:entity']);
+
+    // Typing a value while reusing the carried-over property creates a real assertion draft.
+    expect(
+      hasAssertionDraft({
+        assertProp: 'works for',
+        assertValue: 'Computer science',
+        assertPropCarried: true,
+      }),
+    ).toBe(true);
+    expect([
+      ...collectDraftSlots({
+        annotationIds: ['entity'],
+        adding: {},
+        assertProp: 'works for',
+        assertValue: 'Computer science',
+        assertPropCarried: true,
+      }),
+    ]).toEqual(['ann:entity', 'assert']);
+
+    // Typing a fresh (non-carried) property also counts as an assertion draft.
+    expect(
+      hasAssertionDraft({ assertProp: 'member of', assertValue: '', assertPropCarried: false }),
+    ).toBe(true);
+    expect(
+      hasAssertionDraft({ assertProp: '   ', assertValue: '   ', assertPropCarried: false }),
+    ).toBe(false);
   });
 
   it('hides fresh add/edit/remove controls in AnnotationRows when draftOnly is active', () => {
