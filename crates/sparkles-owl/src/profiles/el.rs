@@ -149,6 +149,8 @@ pub(super) fn certainly_el(kind: &AxiomKind) -> bool {
     fn plain(p: &ObjectPropertyExpression) -> bool {
         matches!(p, ObjectPropertyExpression::Property(_))
     }
+    // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     fn ce(c: &ClassExpression) -> bool {
         use ClassExpression as C;
         match c {

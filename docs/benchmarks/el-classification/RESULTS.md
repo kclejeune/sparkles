@@ -3361,6 +3361,168 @@ took 4 ms on `ore_ont_13482` on the laptop, so a reused stack can save less than
 and the sort and deduplication of the told subsumptions took 10 ms, of which per-key
 sorts could save only part.
 
+### Page-aligned hot sections and four-element list checks
+
+Manual report from the `forge` runs cataloged in the
+[EL code-layout record](runs/2026-11-29-el-layout-forge-59834007/record.json). All runs
+used `forge` (Intel Core i5-13500, kernel `7.3.3`) alone under `~/lanes/.bench.lock` and
+`~/lanes/.heavy.lock` inside named systemd user units, running one `el_classify` process
+at a time in a 12 GiB no-swap systemd scope (`timeout 1800`) pinned to distinct P-cores
+(`taskset -c 2` on one thread and `2,4,6,8` on four) under user-mode `perf stat`. Each
+phase ran nine interleaved rounds in rotating arm order with `--repeat 5` on GO and the
+four ORE ontologies and `--repeat 3` on ChEBI lite, reporting medians of per-round ratios
+with 95% bootstrap intervals (4,000 resamples, seed 722), followed by separate untimed
+`--repeat 1 --taxonomy` processes whose first 16 hex digits (64-bit prefix) of the sorted
+taxonomy SHA-256 digest had to match across every arm. All binaries were built on Boat
+worker `bx_her43qgt` with `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `mbx 1.29.1`, and
+verified identical ELF `.comment` sections (`GCC 13.3.0`, `clang 23.1.0git`,
+`LLD 23.1.1`). The `phase4` binaries used `MBX_LEARNED_INCREMENTAL=false`, whereas earlier
+phases (`phase1`, `phase2`, `phase2b` and `phase3`) used default `MBX_LEARNED_INCREMENTAL`
+and `phase4-hist` reused the byte-identical `5f3f69c2-o` and `b47b582b-o` binaries from
+`phase3` alongside `r2-cand`; matching ELF `.comment` sections verify the compiler and
+linker versions rather than `MBX_LEARNED_INCREMENTAL=false` for those reused historical
+baselines.
+
+Cold-code perturbations in functions that one-thread EL and Horn runs never execute moved
+one-thread classification times at `9390dcc5` (`phase1`, 441 timed processes and 42
+one-thread taxonomy checks) by up to 1.8% on GO (314.2 against 307.8 ms, user-mode
+instructions 0.9995, decoded-stream-buffer misses 1.35x) and 1.2% on `ore_ont_3836`.
+Aligning five hot saturation functions individually to 64 bytes (`77d7dbf5`, reverted in
+`66536e33`; `phase2`, 630 timed processes and 60 one-thread taxonomy checks) did not hold
+stability: GO ran 2.2% slower than the base at `9390dcc5` (314.6 against 307.6 ms, DSB
+misses 1.42x) and drifted to 326.9 ms (+6.3%, DSB misses 2.03x) under cold lines added to
+`dl_rules::drain`. Profiling on `forge` traced the misses to two causes: unpinned
+`<Out as Sink>::send` shifted modulo 4096 onto the same 64-set DSB and L1I sets as
+`Run::worker::<Horn>`, and `Subs::contains` fell through `as_chunks::<8>()` into a 19-byte
+scalar loop on lists of one to seven members out of `SUBS_LIST = 12`, taking about 40% of
+`worker::<Horn>` cycles on GO and crossing 32- or 64-byte DSB boundaries depending on
+entry phase.
+
+The kept implementation separates the EL and Horn saturation workers from the disjunctive
+worker through `Rules::run_worker`, isolates `horn_rules::{sync, succ, flush}` for `Out`
+through `Sink` dispatch hooks so cold `WorldSink` monomorphizations stay in ordinary
+`.text`, groups the hot EL and Horn saturation functions in `.text.sparkles_sat` and the
+hot index functions in `.text.sparkles_idx` on Linux, requests 4 KiB input-section
+alignment on Linux x86-64 and AArch64 through `pin_page_layout()` under `sparkles-owl`'s
+single codegen unit, and changes `has()` from `as_chunks::<8>()` to `as_chunks::<4>()` so
+lists of four to twelve members use 128-bit SIMD checks with at most a three-element tail.
+The `phase4` confirmation built clean `9390dcc5` (`r2-base`, binary SHA-256 `6853baf0...`),
+`r2-cand` (SHA-256 `2ea370aa...`) from the pre-commit working tree over `045c10db`
+intended to match `crates` tree `598340077e15d7aea5dbd8cb07faa0f84b98efd5` (with
+`Cargo.toml` blob `8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f` at build time), and five
+cold-code perturbation variants with `MBX_LEARNED_INCREMENTAL=false`: `p1` and `p3` add
+one or three cold `eprintln!` lines behind an unset `SPARKLES_WC722_PERTURB` variable in
+`Run::worker_disj`, `q1` and `q3` add one or three in `dl_rules::drain`, and `w1` adds
+three in `WorldSink::reserve_data`. The retained release build logs bind each binary to
+its SHA-256 digest, `MBX_LEARNED_INCREMENTAL=false`, base commit `045c10db` and
+working-tree diffstat without recording a source-tree hash or full build-input diff, while
+the post-commit Boat test run independently binds format, Clippy and `sparkles-owl` tests
+to signed `e0872439` (`crates` `598340077e15d7aea5dbd8cb07faa0f84b98efd5`). The archived
+`only-{p1,p3,q1,q3,w1}.patch.txt` files are regenerated `-p1` (`-U2`) unified patches that
+apply cleanly with `git apply --check` against `crates` tree
+`598340077e15d7aea5dbd8cb07faa0f84b98efd5` and produce byte-for-byte identical patched
+source files to the original `-p5` Boat build diffs. Across all six candidate binaries,
+all 20 attributed symbols (14 in `.text.sparkles_sat` and 6 in `.text.sparkles_idx`, with
+zero `WorldSink` symbols in `.text.sparkles_sat`) kept bit-for-bit identical virtual
+addresses. All 504 timed processes and 48 separate one-thread taxonomy checks (six files
+across eight arms, including A/A `copy`) passed with identical 16-hex-digit sorted
+taxonomy SHA-256 prefixes.
+
+| Ontology | Threads | Base, ms | Candidate, ms | Candidate / base | 95% interval | Saturation ratio (95% interval) | Total perturbation range vs candidate | Saturation perturbation range vs candidate |
+|---|---:|---:|---:|---:|---|---|---|---|
+| GO | 1 | 307.7 | 288.5 | 0.9383 | 0.9354 to 0.9387 | 0.9223 (0.9202 to 0.9248) | 0.9970 to 0.9989 | 0.9967 to 0.9987 |
+| ChEBI lite | 1 | 770.6 | 772.7 | 1.0027 | 0.9990 to 1.0272 | 1.0010 (0.9971 to 1.0044) | 0.9961 to 0.9983 | 0.9951 to 0.9998 |
+| `ore_ont_3836` | 1 | 477.6 | 472.3 | 0.9920 | 0.9868 to 0.9956 | 0.9741 (0.9693 to 0.9790) | 1.0004 to 1.0110 | 1.0010 to 1.0046 |
+| `ore_ont_13482` | 1 | 959.0 | 970.0 | 1.0112 | 1.0033 to 1.0155 | 1.0229 (0.9576 to 1.0399) | 0.9936 to 1.0010 | 1.0008 to 1.0158 |
+| `ore_ont_7914` | 1 | 833.6 | 833.7 | 0.9996 | 0.9983 to 1.0051 | 1.0038 (0.9996 to 1.0072) | 0.9955 to 0.9989 | 0.9928 to 0.9990 |
+| `ore_ont_9855` | 1 | 938.4 | 932.9 | 0.9946 | 0.9922 to 0.9958 | 0.9943 (0.9886 to 0.9961) | 0.9961 to 1.0009 | 0.9962 to 0.9997 |
+| `ore_ont_13482` | 4 | 466.3 | 464.0 | 0.9939 | 0.9726 to 1.0133 | 1.0063 (0.9496 to 1.0151) | 0.9932 to 1.0135 | 0.9911 to 1.0181 |
+
+Against `9390dcc5`, GO classifies 6.2% faster with 9.4% fewer user-mode instructions
+(`0.9055`) and 7.8% faster saturation (`0.9223`), `ore_ont_3836` classifies 0.8% faster
+with 2.6% faster saturation (`0.9741`), and `ore_ont_9855` classifies 0.5% faster. ChEBI
+lite, `ore_ont_7914` and `ore_ont_13482` on four threads stay within noise under the Intel
+rule. Under all five perturbation builds including `WorldSink` (`w1`), total
+classification on GO stays within 0.30% of the candidate (`0.9970 to 0.9989`), `ore_ont_9855`
+within 0.39%, `ore_ont_7914` within 0.45% and ChEBI lite within 0.39%, while `ore_ont_3836`
+saturation stays within 0.46% (`1.0010 to 1.0046`) and its total time moves by up to
++1.10% under `p1` (`1.0110`, interval `1.0074 to 1.0150`, final-repeat `indexMs` ratio
+`0.9821`, interval `0.9814 to 0.9917`). On `ore_ont_13482` one thread, the candidate
+stays within `-0.64%` to `+0.10%` across all five perturbations (`0.9936 to 1.0010`) but
+runs 1.12% slower than `9390dcc5` (`970.0` against `959.0 ms`, interval `1.0033 to 1.0155`,
+instructions `1.0000`, cycles `1.0041`, saturation `1.0229` with interval `0.9576 to 1.0399`,
+index `0.9897` with interval `0.9832 to 0.9960`); this small real cost is tracked in
+roadmap item 1695. An earlier `phase2b` prototype run (`sec-c4`, SHA-256 `3de4e532...`,
+built before `63885e86` and before `WorldSink` isolation without
+`MBX_LEARNED_INCREMENTAL=false`, 441 timed processes and 42 one-thread taxonomy checks)
+measured GO at `0.9378` (interval `0.9352 to 0.9384`), `ore_ont_3836` at `0.9822` (total
+perturbation `+1.2%` to `+1.4%` under `q1` and `q3` with final-repeat `indexMs` ratios
+`0.9798` and `0.9818`), `ore_ont_13482` one thread at `1.0057` (interval `0.9926 to 1.0091`,
+saturation `1.0195`, interval `0.9586 to 1.0279`, total perturbation `0.9875 to 1.0006`)
+and `ore_ont_13482` four threads at `1.0017` (interval `0.9815 to 1.0110`, with `q3`
+saturation `0.9617`, interval `0.9297 to 0.9895`, and total perturbation `0.9820 to 0.9984`).
+
+Historical comparisons for items 1224 and 1288 ran in `phase3` (270 timed processes and 30
+separate taxonomy checks covering GO one thread, `ore_ont_9855` one thread and
+`ore_ont_13482` four threads, all 16-hex-digit sorted taxonomy SHA-256 prefixes identical)
+and in `phase4-hist` (81 timed processes and 9 taxonomy checks on the same three cells
+with `r2-cand`, all 16-hex-digit sorted taxonomy SHA-256 prefixes identical). Because
+`phase3` built its historical binaries (`5f3f69c2-o`, `0134cd85-o`, `b47b582b-o`,
+`89deb60f-o` and their `-pin` variants) under default `MBX_LEARNED_INCREMENTAL` rather
+than `MBX_LEARNED_INCREMENTAL=false` and `phase4-hist` reused the byte-identical
+`5f3f69c2-o` and `b47b582b-o` binaries from `phase3` alongside `r2-cand`, both historical
+comparisons below carry that build-setting qualification.
+
+* **Item 1224 (`0134cd85` against `5f3f69c2`).** On `ore_ont_9855` one thread, unpinned
+  `0134cd85-o` against `5f3f69c2-o` ran `932.6` against `939.7 ms` (`0.9923`, interval
+  `0.9913 to 0.9968`); disabling left-linear chains with `SPARKLES_LINEAR_CHAINS=0` on
+  `0134cd85` (`0134cd85-nochain`) against default `0134cd85-o` ran `931.6` against
+  `932.6 ms` (`0.9990`, interval `0.9967 to 0.9998`, nearly unchanged user-mode cycles
+  `1.0000` and instructions `0.9999`, and `0.9912` with interval `0.9909 to 0.9935`
+  against `5f3f69c2-o`); 64-byte pinned `0134cd85-pin` against `5f3f69c2-pin` ran `938.3`
+  against `943.9 ms` (`0.9941`, interval `0.9900 to 0.9953`, saturation `0.9944`, interval
+  `0.9897 to 0.9962`). Against reused `5f3f69c2-o`, `sec-c4` ran `931.5` against
+  `939.7 ms` (`0.9914`, interval `0.9897 to 0.9927`) and `r2-cand` ran `931.6` against
+  `939.3 ms` (`0.9925`, interval `0.9907 to 0.9936`, saturation `0.9927`, interval
+  `0.9914 to 0.9931`). On `ore_ont_13482` four threads, unpinned `0134cd85-o` against
+  `5f3f69c2-o` was inconclusive under the Intel rule at `425.4` against `425.2 ms`
+  (`1.0033`, interval `0.9894 to 1.0123`, saturation `167.8` against `164.7 ms`, `1.0196`,
+  interval `0.9844 to 1.0246`); `0134cd85-nochain` against default `0134cd85-o` ran `433.6`
+  against `425.4 ms` (`1.0193`, interval `0.9873 to 1.0297`, nearly unchanged user-mode
+  cycles `0.9992` and instructions `0.9998`, and `1.0223` with interval `0.9907 to 1.0296`
+  against `5f3f69c2-o`); 64-byte pinned `0134cd85-pin` against `5f3f69c2-pin` ran `418.0`
+  against `426.7 ms` (`0.9810`, interval `0.9650 to 1.0023`, saturation `0.9894`, interval
+  `0.9250 to 1.0290`). Those `phase3` intervals crossing `1.0` under default
+  `MBX_LEARNED_INCREMENTAL` show a failure to reproduce the original `0134cd85` slowdown
+  in those builds rather than proof that the chains introduced no slowdown or that the
+  shipped layout recovers four threads. Against reused `5f3f69c2-o` on `ore_ont_13482`
+  four threads, the current tree runs slower: `449.8` against `425.2 ms` (`1.0565`,
+  interval `1.0369 to 1.0739`, saturation `1.0872`, interval `1.0517 to 1.1411`,
+  instructions `0.9457`, cycles `0.9569`) for `sec-c4` in `phase3` and `461.0` against
+  `445.7 ms` (`1.0339`, interval `1.0237 to 1.0580`, saturation `1.0086`, interval
+  `0.9624 to 1.0358`, instructions `0.9456`, cycles `0.9610`) for `r2-cand` in
+  `phase4-hist`, whereas `phase3` measured `89deb60f-o` at `372.7 ms` (`0.8815` against
+  `5f3f69c2-o`) and `phase2b` and `phase4` measured `sec-c4` (`1.0017`, interval
+  `0.9815 to 1.0110`) and `r2-cand` (`0.9939`, interval `0.9726 to 1.0133`) flat against
+  `9390dcc5`. Because no same-run `89deb60f-o` against `9390dcc5` pair was measured and
+  the historical baselines did not use `MBX_LEARNED_INCREMENTAL=false`, item 1224 remains
+  open for its four-thread `ore_ont_13482` closure criterion and matched-build attribution
+  across the intervening commits, while item 1695 tracks `ore_ont_13482`'s one-thread
+  layout cost under item 722.
+* **Item 1288 (`89deb60f` against `b47b582b` on GO one thread).** In `phase3` (under
+  default `MBX_LEARNED_INCREMENTAL`), the unpinned pair reproduced the regression (`306.8`
+  against `302.9 ms`, `1.0125`, interval `1.0065 to 1.0166`, saturation `1.0453`, interval
+  `1.0377 to 1.0549`, DSB misses `1.43x`), 64-byte layout pinning eliminated it (`294.5`
+  against `301.9 ms`, `0.9752`, interval `0.9723 to 0.9767`, saturation `1.0012`, interval
+  `1.0006 to 1.0022`), and `sec-c4` ran at `288.7 ms` (`0.9525` against `b47b582b-o`,
+  interval `0.9477 to 0.9547`). In `phase4-hist`, `r2-cand` ran at `288.3` against reused
+  `b47b582b-o` at `303.5 ms` (`0.9506`, interval `0.9470 to 0.9527`, saturation `0.9496`,
+  interval `0.9470 to 0.9505`, instructions `0.9104`, cycles `0.9507`), qualified by
+  `b47b582b-o`'s default `MBX_LEARNED_INCREMENTAL` build; the matched
+  `MBX_LEARNED_INCREMENTAL=false` `phase4` comparison of `r2-cand` against `9390dcc5`
+  independently measures GO one thread at `288.5` against `307.7 ms` (`0.9383`, interval
+  `0.9354 to 0.9387`, `9.4%` fewer user-mode instructions).
+
 ### Default marker repair and side-table state (items 1231 and 1247)
 
 Manual report from the generated-corpus runs on Boat worker `bx_azx7qhs7`, cataloged in the

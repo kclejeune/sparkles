@@ -941,6 +941,8 @@ impl Interner {
         self.map.shrink_to_fit();
     }
 
+    // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     pub fn node(&mut self, n: Node) -> Ex {
         let slot = match n {
             Node::Class(id) => Some((&mut self.class_nodes, id)),
@@ -1008,6 +1010,8 @@ impl Interner {
         }
     }
 
+    // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     pub fn class(&mut self, c: &Class) -> Ex {
         match c.as_str() {
             vocab::OWL_THING => return TOP,
@@ -2541,6 +2545,8 @@ pub const DT_KEY: &str = "a key over a data property that the datatype checker t
 /// its consequences, why. An expression the classifier cannot represent is an error
 /// with the reason, and the axiom that holds it is left out: no stand-in for it is sound
 /// on both sides of a subsumption.
+// SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
 pub fn class_expression(
     c: &ClassExpression,
     it: &mut Interner,
@@ -3757,6 +3763,9 @@ impl Index {
     /// [`Index::build`], which with `counted` also keeps the occurrence counts that let
     /// a kept OWL 2 EL run patch the index (roadmap item 1365), when the index has no
     /// rules of the Horn tier, Tier D or the datatype checker and no universal role.
+    // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
+    #[inline(never)]
     pub fn build_counted(
         ax: &Axioms,
         it: &mut Interner,
@@ -3764,6 +3773,7 @@ impl Index {
         stop: &dyn Fn() -> bool,
         counted: bool,
     ) -> Result<Index, Halt> {
+        super::saturate::pin_page_layout();
         let counted = counted && ax.horn.is_none() && ax.dl.is_none() && it.dt_run.is_none();
         let interner_before = if counted { it.bytes() } else { 0 };
         let mut ix = Index {

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### EL classifier code layout and four-element list checks
+
+The OWL 2 EL and Horn classifier now separates its EL and Horn saturation workers from
+the disjunctive worker, keeps cold `WorldSink` Horn rule instantiations in ordinary
+`.text`, places hot saturation and index functions in `.text.sparkles_sat` and
+`.text.sparkles_idx` with 4 KiB input-section alignment requested on Linux x86-64 and
+AArch64 under `sparkles-owl`'s single codegen unit, and checks small subsumer lists four
+elements at a time in 128-bit SIMD registers instead of eight. On `forge`, GO classifies
+6.2% faster on one thread with 9.4% fewer user-mode instructions and stays within 0.30%
+across cold-code perturbations in the disjunctive worker, `dl_rules::drain` and
+`WorldSink`, closing items 722 and 1288, keeping item 1224 open for its four-thread
+`ore_ont_13482` closure criterion and matched historical build comparison, and tracking
+`ore_ont_13482`'s one-thread layout cost in item 1695.
+
 ### Real-time co-editing in the Ontology Workbench (item 629)
 
 The Ontology Workbench supports live editor presence and concurrent axiom-level merging

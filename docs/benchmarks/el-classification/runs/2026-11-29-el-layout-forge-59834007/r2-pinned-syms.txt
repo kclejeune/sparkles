@@ -1,0 +1,20 @@
+0000000000286000 0000000000002fce T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::Full>
+0000000000288fd0 000000000000335c T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::Horn>
+000000000028c330 0000000000002d8e T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::Plain>
+000000000028f0c0 0000000000003d5c T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::HornFull>
+0000000000292e20 0000000000000304 t <sparkles_owl::classify::saturate::Subs>::insert
+0000000000293130 00000000000013bb T <sparkles_owl::classify::saturate::Run>::flush_links
+00000000002944f0 00000000000008d0 T <sparkles_owl::classify::saturate::Run>::deliver
+0000000000294dc0 00000000000001fa t <sparkles_owl::classify::saturate::Small<(u32, u32)>>::insert
+0000000000294fc0 0000000000000274 t <sparkles_owl::classify::saturate::Small<u32>>::insert
+0000000000295240 0000000000000542 t <sparkles_owl::classify::saturate::Out>::send_all
+0000000000295790 0000000000000b18 T sparkles_owl::classify::horn_rules::succ_sat
+00000000002962b0 0000000000000df3 T sparkles_owl::classify::horn_rules::sync_sat
+00000000002970b0 0000000000003343 T sparkles_owl::classify::horn_rules::flush_sat
+000000000029a400 0000000000000322 t <sparkles_owl::classify::saturate::Out as sparkles_owl::classify::saturate::Sink>::send
+00000000005c3000 000000000000069d T <sparkles_owl::classify::index::Interner>::node
+00000000005c36a0 0000000000000475 T <sparkles_owl::classify::index::Interner>::class
+00000000005c3b20 0000000000007230 T <sparkles_owl::classify::index::Index>::build
+00000000005cad50 0000000000001573 t sparkles_owl::classify::index::class_expression
+00000000005cc2d0 00000000000002f8 t sparkles_owl::classify::dtcheck::comp::class_may_trigger
+00000000005cc5d0 00000000000004cd t sparkles_owl::profiles::el::certainly_el::ce

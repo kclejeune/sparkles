@@ -31,7 +31,7 @@
 
 use super::horn::HornIx;
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
-use super::saturate::{Concl, Sink, Small, State};
+use super::saturate::{Concl, Out, Sink, Small, State};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// What a context keeps for the Horn rules.
@@ -255,7 +255,24 @@ fn subset(a: &[Ex], b: &[Ex]) -> bool {
 /// of `n'`: every rule that reads the second derives from the first what it would derive
 /// from the second, or more. A successor that a new one dominates leaves `live`, and one
 /// that a successor in `live` dominates when it comes goes to `dominated` at once.
+#[inline(always)]
 fn sync<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+    out.horn_sync(ix, st);
+}
+
+// SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section;
+// only the hot `Out` specialization enters it so cold `Sink` edits stay in ordinary `.text`.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
+pub(super) fn sync_sat(ix: &Index, st: &mut State, out: &mut Out<'_, '_>) {
+    sync_body(ix, st, out);
+}
+
+pub(super) fn sync_cold<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+    sync_body(ix, st, out);
+}
+
+#[inline(always)]
+fn sync_body<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     if !dominates(ix) {
         return;
     }
@@ -476,7 +493,48 @@ fn send_core<S: Sink>(ix: &Index, to: Ex, n: Ex, out: &mut S) {
 
 /// A successor by `r` in `n`, which the context links to unless `sent` says the EL rule
 /// of an existential restriction did. The answer says whether the successor was new.
+#[inline(always)]
 pub fn succ<S: Sink>(
+    ix: &Index,
+    me: Ex,
+    st: &mut State,
+    r: Role,
+    n: Ex,
+    sent: bool,
+    out: &mut S,
+) -> bool {
+    out.horn_succ(ix, me, st, r, n, sent)
+}
+
+// SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section;
+// only the hot `Out` specialization enters it so cold `Sink` edits stay in ordinary `.text`.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
+pub(super) fn succ_sat(
+    ix: &Index,
+    me: Ex,
+    st: &mut State,
+    r: Role,
+    n: Ex,
+    sent: bool,
+    out: &mut Out<'_, '_>,
+) -> bool {
+    succ_body(ix, me, st, r, n, sent, out)
+}
+
+pub(super) fn succ_cold<S: Sink>(
+    ix: &Index,
+    me: Ex,
+    st: &mut State,
+    r: Role,
+    n: Ex,
+    sent: bool,
+    out: &mut S,
+) -> bool {
+    succ_body(ix, me, st, r, n, sent, out)
+}
+
+#[inline(always)]
+fn succ_body<S: Sink>(
     ix: &Index,
     me: Ex,
     st: &mut State,
@@ -682,7 +740,24 @@ fn send_named<S: Sink>(a: Ex, core: &[Ex], sends: &mut Sends, out: &mut S) {
 /// universal the context holds by then, so that universals that come one after another
 /// create no context for each conjunction on the way. The answer is whether it sent a
 /// conclusion to the context.
+#[inline(always)]
 pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
+    out.horn_flush(ix, me, st)
+}
+
+// SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section;
+// only the hot `Out` specialization enters it so cold `Sink` edits stay in ordinary `.text`.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
+pub(super) fn flush_sat(ix: &Index, me: Ex, st: &mut State, out: &mut Out<'_, '_>) -> bool {
+    flush_body(ix, me, st, out)
+}
+
+pub(super) fn flush_cold<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
+    flush_body(ix, me, st, out)
+}
+
+#[inline(always)]
+fn flush_body<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
     let Some(x) = st.extra.as_mut() else {
         return false;
     };

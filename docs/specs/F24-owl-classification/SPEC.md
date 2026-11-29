@@ -4378,6 +4378,38 @@ rules and messages, and both builds fail on the same two DL files. The
 [EL classification results](../../benchmarks/el-classification/RESULTS.md#allocations-of-the-index-stage)
 give the rounds.
 
+Items 722 and 1288 stabilize the one-thread code layout of the EL and Horn classifier
+under the release profile and resolve item 1269's GO layout regression. `Rules::run_worker`
+separates the EL and Horn saturation workers from the disjunctive worker, and `Sink`
+dispatch hooks keep cold `WorldSink` instantiations of `horn_rules::{sync, succ, flush}`
+in ordinary `.text`. On Linux, the hot EL and Horn saturation functions carry
+`.text.sparkles_sat` and the hot index functions carry `.text.sparkles_idx`, and on Linux
+x86-64 and AArch64 `pin_page_layout()` requests 4 KiB input-section alignment via
+`.p2align 12, , 1` inside `worker_sat` and `Index::build`; under `sparkles-owl`'s single
+codegen unit, all 20 attributed hot symbols kept identical virtual addresses across five
+cold-code perturbations in `worker_disj`, `dl_rules::drain` and `WorldSink`. `has()`
+checks `Subs::List` four elements at a time (`as_chunks::<4>()`) to match `SUBS_LIST = 12`,
+avoiding the branchy scalar fallback on lists of four to seven members whose alignment
+drove GO's DSB misses. In nine-round `forge` runs built with
+`MBX_LEARNED_INCREMENTAL=false` (from the pre-commit working tree over `045c10db` matching
+`crates` `598340077e15d7aea5dbd8cb07faa0f84b98efd5` by diffstat, with format, Clippy and
+`sparkles-owl` tests independently verified on signed `e0872439`), GO classifies 6.2%
+faster (`288.5` against `307.7 ms`, `0.9383`, 9.4% fewer instructions) with cold
+perturbations within 0.30%, `ore_ont_3836` classifies 0.8% faster (`0.9920`) and
+`ore_ont_9855` 0.5% faster (`0.9946`), while `ore_ont_13482` on one thread runs 1.12%
+slower (`970.0` against `959.0 ms`, `1.0112`, interval `1.0033 to 1.0155`, instructions
+`1.0000`), tracked in roadmap item 1695. In the historical `phase3` and `phase4-hist`
+`forge` runs (whose reused historical baselines `5f3f69c2-o`, `0134cd85-o`, `b47b582b-o`
+and `89deb60f-o` were built under default `MBX_LEARNED_INCREMENTAL`), `r2-cand` ran GO one
+thread at `0.9506` against `b47b582b-o` (`288.3` against `303.5 ms`) and `ore_ont_9855`
+one thread at `0.9925` against `5f3f69c2-o` (`931.6` against `939.3 ms`), while
+`ore_ont_13482` four threads remained `1.0339` against reused `5f3f69c2-o` (`461.0`
+against `445.7 ms`, flat against `9390dcc5` at `0.9939`), so item 1224 remains open for
+its four-thread closure criterion and matched `MBX_LEARNED_INCREMENTAL=false` historical
+comparison. The
+[EL classification results](../../benchmarks/el-classification/RESULTS.md#page-aligned-hot-sections-and-four-element-list-checks)
+and their immutable run record give the full measurements.
+
 The references disagree on two files of the set. On ore_ont_15516, Konclude's parsers all
 failed at the first SWRL rule and it classified an empty ontology. HermiT found the
 ontology inconsistent, which its rules cannot cause, since the properties in their heads
