@@ -18897,8 +18897,14 @@ Ontology(<http://example.org/g6>
     #[test]
     fn nom_partner_pruning_charges_work_and_stops_when_cancelled() {
         // 256 pairwise-incomparable partner clauses S(o, x) ∨ D_k(x) force quadratic pruning
-        // (~32,640 comparisons). A work cap above edge collection + sizing (~120 units) must
-        // trip inside `nom_emit`'s metered copy/pruning work instead of completing unchecked.
+        // (~32,640 comparisons = >= 2,040 work units at 16 reads/unit).
+        // Edge collection (<= 1 + 256 + 512), eq creation (1), sizing (256 * 3), side copies
+        // (256 * 5), base copy (1), and pruning's `look` pass (256 * 2) total at most 3,331
+        // reads (<= 209 work units). Setting the cap 250 units above that upper bound
+        // completes copying in full and can only trip inside `prune_with`'s quadratic
+        // comparison loop.
+        use super::super::dl_rules::WORK_READS;
+
         struct WorkCapSink<'a> {
             run: &'a DlRun,
             work_cap: usize,
@@ -18978,10 +18984,54 @@ Ontology(<http://example.org/g6>
             index_consts(&ix, ds(&mut st), &maxima, id, &mut probe);
         }
 
+        // Upper bound on all reads before pairwise pruning comparisons (edge collection +
+        // sizing + side copies + base copy + `look` signature/order scan).
+        let pre_comparison_reads_upper =
+            1 + n_partners * 3 + 1 + n_partners * 3 + n_partners * 5 + 1 + n_partners * 2;
+        let pre_comparison_work_upper = pre_comparison_reads_upper.div_ceil(WORK_READS);
+        let comparison_pairs = n_partners * (n_partners - 1) / 2;
+        let min_comparison_work = comparison_pairs / WORK_READS;
+
         let prem: Side = (Vec::new(), Vec::new());
+
+        // Uncapped run must complete and charge at least the quadratic comparison work.
+        let mut uncapped = WorkCapSink {
+            run: &run,
+            work_cap: usize::MAX,
+            work: 0,
+            held: 0,
+            stopped: false,
+        };
+        let mut uncapped_found = Found::default();
+        let mut g_uncapped = Guard::new(&mut uncapped);
+        let ok_uncapped = count::nom(
+            &ix,
+            &st,
+            XLit::Atom(guard, o),
+            &prem,
+            &mut uncapped_found,
+            &mut g_uncapped,
+        );
+        drop(g_uncapped);
+        assert!(ok_uncapped, "uncapped Nom partner pruning must complete");
+        assert!(!uncapped.stopped);
+        assert!(
+            uncapped.work >= min_comparison_work,
+            "uncapped Nom pruning must charge quadratic comparison work (>= {min_comparison_work}, saw {})",
+            uncapped.work
+        );
+
+        // Capped run strictly above the full copy + `look` work upper bound and well below
+        // full quadratic pruning must stop inside `prune_with`'s pairwise comparisons.
+        let work_cap = pre_comparison_work_upper + 250;
+        assert!(
+            work_cap < uncapped.work,
+            "cap ({work_cap}) must sit below uncapped pruning work ({})",
+            uncapped.work
+        );
         let mut sink = WorkCapSink {
             run: &run,
-            work_cap: 150,
+            work_cap,
             work: 0,
             held: 0,
             stopped: false,
@@ -18992,11 +19042,21 @@ Ontology(<http://example.org/g6>
         drop(g);
         assert!(
             !ok,
-            "high-fanout Nom partner pruning must stop when work cap trips (work={})",
+            "high-fanout Nom partner pruning must stop when work cap trips during comparisons (work={})",
             sink.work
         );
         assert!(sink.stopped, "sink work cap must have tripped");
-        assert!(sink.work >= 150, "work must reach cap, saw {}", sink.work);
+        assert_eq!(
+            sink.work, work_cap,
+            "refusal must occur promptly at comparison work cap {work_cap}, saw {}",
+            sink.work
+        );
+        assert!(
+            sink.work > pre_comparison_work_upper && sink.work < uncapped.work,
+            "refusal (work={}) must happen after copying (<= {pre_comparison_work_upper}) and before full pruning ({})",
+            sink.work,
+            uncapped.work
+        );
         assert_eq!(sink.held, 0, "all scratch must be released on stop");
     }
 

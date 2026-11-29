@@ -179,6 +179,57 @@ pub(super) struct NomIx {
     width: u32,
 }
 
+/// In-place, zero-allocation heapsort that polls `tick` on every sift step so that
+/// large inputs observe cancellation or deadlines without waiting for the entire sort.
+fn sort_polled<T: Ord, E>(
+    slice: &mut [T],
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let n = slice.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let sift_down = |slice: &mut [T],
+                     mut root: usize,
+                     end: usize,
+                     tick: &mut dyn FnMut(usize) -> Result<(), E>|
+     -> Result<(), E> {
+        loop {
+            tick(1)?;
+            let left = 2 * root + 1;
+            if left >= end {
+                break;
+            }
+            let mut swap = root;
+            if slice[swap] < slice[left] {
+                swap = left;
+            }
+            let right = left + 1;
+            if right < end && slice[swap] < slice[right] {
+                swap = right;
+            }
+            if swap == root {
+                break;
+            }
+            slice.swap(root, swap);
+            root = swap;
+        }
+        Ok(())
+    };
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(slice, start, n, tick)?;
+    }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        slice.swap(0, end);
+        sift_down(slice, 0, end, tick)?;
+    }
+    Ok(())
+}
+
 impl NomIx {
     /// Constructs a `NomIx` from `(role, bound)` pairs, enforcing [`NOM_DEPTH_MAX`],
     /// pre-admitting temporary and retained buffers through `admit` before allocating, and
@@ -223,7 +274,7 @@ impl NomIx {
                 by_role.push((q, n));
             }
         }
-        by_role.sort_unstable();
+        sort_polled(&mut by_role, tick)?;
         // Deduplicate roles in place, retaining the largest bound per qualified role.
         let mut distinct = 0usize;
         for i in 0..by_role.len() {
@@ -12639,5 +12690,92 @@ mod nom_ix_tests {
         let clamped = NomIx::new(1, &[(10, 1)], (1 << 30) - 1);
         assert_eq!(clamped.limit(), super::NOM_DEPTH_MAX);
         assert!(clamped.bytes() < 1024);
+    }
+
+    #[test]
+    fn nom_ix_build_polls_cancellation_during_role_sort() {
+        // 512 eligible entries across 64 distinct roles in descending order so that
+        // sorting requires O(N log N) work, well above the linear non-sort passes.
+        let n_distinct = 64u32;
+        let repeats = 8u32;
+        let n_entries = (n_distinct * repeats) as usize;
+        let mut bounds = Vec::with_capacity(n_entries);
+        for rep in 1..=repeats {
+            for r in (0..n_distinct).rev() {
+                bounds.push((r * 2 + 10, rep));
+            }
+        }
+        let cap = 4u32;
+        // Maximum ticks outside sorting: count (N) + copy (N) + dedup (N) + width (D)
+        // + letters (D) + two base loops (2 * (cap + 1)).
+        let non_sort_max = 3 * n_entries + 2 * n_distinct as usize + 2 * (cap as usize + 1);
+
+        let mut total_ticks = 0usize;
+        let built = NomIx::build::<()>(
+            3,
+            bounds.iter().copied(),
+            cap,
+            &mut |_| Ok(()),
+            &mut |k| {
+                total_ticks += k;
+                Ok(())
+            },
+            || (),
+        )
+        .expect("uncancelled NomIx::build");
+        // Deterministic ascending role order with max bound retained per role.
+        assert_eq!(built.letters.len(), n_distinct as usize);
+        for (i, &(q, off, max_n)) in built.letters.iter().enumerate() {
+            assert_eq!(q, (i as u32) * 2 + 10);
+            assert_eq!(off, (i as u32) * repeats);
+            assert_eq!(max_n, repeats);
+        }
+        assert!(
+            total_ticks > non_sort_max + 1500,
+            "sorting 512 descending role bounds must poll tick (total={total_ticks}, non_sort_max={non_sort_max})"
+        );
+
+        // Stop strictly beyond all non-sort passes combined and well before completion:
+        // this can only trip inside the ordering step.
+        let stop_at = non_sort_max + 256;
+        assert!(stop_at < total_ticks);
+        let mut seen = 0usize;
+        let res = NomIx::build::<()>(
+            3,
+            bounds.iter().copied(),
+            cap,
+            &mut |_| Ok(()),
+            &mut |k| {
+                seen += k;
+                if seen >= stop_at { Err(()) } else { Ok(()) }
+            },
+            || (),
+        );
+        assert!(
+            res.is_err(),
+            "NomIx::build must cancel during role sorting at tick {stop_at} (saw {seen})"
+        );
+        assert_eq!(seen, stop_at, "cancellation must stop sorting promptly");
+
+        // Also verify a stop immediately after the copy pass enters sorting.
+        let early_stop = 2 * n_entries + 1;
+        let mut early_seen = 0usize;
+        let early_res = NomIx::build::<()>(
+            3,
+            bounds.iter().copied(),
+            cap,
+            &mut |_| Ok(()),
+            &mut |k| {
+                early_seen += k;
+                if early_seen >= early_stop {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            },
+            || (),
+        );
+        assert!(early_res.is_err());
+        assert_eq!(early_seen, early_stop);
     }
 }

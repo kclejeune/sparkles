@@ -6655,20 +6655,28 @@ mod minimal_roles_tests {
         use super::super::numeric::Budget;
         use super::{Axioms, Halt, Index, Interner, RoleName, TOP};
         use crate::model::{Class, NamedIndividual, ObjectProperty};
+        use std::cell::Cell;
 
-        let make = |limits: &Limits, stop: &dyn Fn() -> bool| -> Result<(usize, usize), Halt> {
+        let make = |counting: bool,
+                    limits: &Limits,
+                    stop: &dyn Fn() -> bool|
+         -> Result<(usize, usize), Halt> {
             let mut it = Interner::new();
             let root = it.fresh_class();
             let _o = it.nominal(&NamedIndividual::new("urn:t:o"));
             let guard = it.class(&Class::new("urn:t:G"));
             let mut dl = DlAx {
                 root: Some(root),
-                counting: true,
+                counting,
                 ..DlAx::default()
             };
-            for i in 0..64 {
-                let r = it.role(RoleName::Object(ObjectProperty::new(format!("urn:t:r{i}"))));
-                dl.atmost.push((guard, 1, r, TOP));
+            let roles: Vec<_> = (0..64)
+                .map(|i| it.role(RoleName::Object(ObjectProperty::new(format!("urn:t:r{i}")))))
+                .collect();
+            for rep in 1..=8u32 {
+                for &r in roles.iter().rev() {
+                    dl.atmost.push((guard, rep, r, TOP));
+                }
             }
             let ax = Axioms {
                 dl: Some(Box::new(dl)),
@@ -6679,12 +6687,15 @@ mod minimal_roles_tests {
             let res = Index::build(&ax, &mut it, limits.max_memory, stop);
             it.ranges.end();
             res.map(|ix| {
-                assert!(ix.dl.as_ref().and_then(|d| d.nom.as_ref()).is_some());
+                assert_eq!(
+                    ix.dl.as_ref().and_then(|d| d.nom.as_ref()).is_some(),
+                    counting
+                );
                 (budget.peak(), budget.retained_storage().0)
             })
         };
 
-        let (peak, retained) = make(&Limits::default(), &|| false).expect("uncapped NomIx");
+        let (peak, retained) = make(true, &Limits::default(), &|| false).expect("uncapped NomIx");
         assert!(peak > 0, "NomIx construction must charge peak memory");
         assert!(retained > 0, "NomIx construction must retain its bytes");
         assert!(
@@ -6697,7 +6708,7 @@ mod minimal_roles_tests {
             ..Limits::default()
         };
         assert!(
-            matches!(make(&tight, &|| false), Err(Halt::Memory(_))),
+            matches!(make(true, &tight, &|| false), Err(Halt::Memory(_))),
             "NomIx construction must fail memory admission below peak"
         );
         let exact = Limits {
@@ -6705,12 +6716,54 @@ mod minimal_roles_tests {
             ..Limits::default()
         };
         assert!(
-            make(&exact, &|| false).is_ok(),
+            make(true, &exact, &|| false).is_ok(),
             "NomIx construction must succeed at exact peak"
         );
         assert!(
-            matches!(make(&Limits::default(), &|| true), Err(Halt::Stopped)),
-            "NomIx construction must honor cancellation"
+            matches!(make(true, &Limits::default(), &|| true), Err(Halt::Stopped)),
+            "NomIx construction must honor immediate cancellation"
+        );
+
+        // Measure stop polls before NomIx (counting = false) versus with NomIx (counting = true).
+        let polls_before = Cell::new(0usize);
+        make(false, &Limits::default(), &|| {
+            polls_before.set(polls_before.get() + 1);
+            false
+        })
+        .expect("counting=false build");
+        let base_polls = polls_before.get();
+
+        let polls_with = Cell::new(0usize);
+        make(true, &Limits::default(), &|| {
+            polls_with.set(polls_with.get() + 1);
+            false
+        })
+        .expect("counting=true build");
+        let nom_polls = polls_with.get() - base_polls;
+        // Linear passes over 512 entries + 64 distinct roles take at most ~15 polls (at 128 ticks/poll);
+        // polling the O(N log N) role sort pushes total NomIx polls well past 30.
+        assert!(
+            nom_polls > 30,
+            "NomIx construction including role sorting must poll stop() repeatedly (nom_polls={nom_polls})"
+        );
+
+        // Trigger cancellation mid-way through NomIx construction (during the ordering step).
+        let stop_on_poll = base_polls + 25;
+        assert!(stop_on_poll < polls_with.get());
+        let seen = Cell::new(0usize);
+        let mid_stop = make(true, &Limits::default(), &|| {
+            let next = seen.get() + 1;
+            seen.set(next);
+            next >= stop_on_poll
+        });
+        assert!(
+            matches!(mid_stop, Err(Halt::Stopped)),
+            "NomIx construction must stop when cancelled mid-build (during sorting)"
+        );
+        assert_eq!(
+            seen.get(),
+            stop_on_poll,
+            "cancellation during NomIx build must stop on the triggering poll"
         );
     }
 }
