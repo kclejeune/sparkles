@@ -27,7 +27,7 @@ use crate::auth::{Kind, Principal};
 use crate::watches::Owner;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -42,9 +42,15 @@ pub const MAX_REQUESTS: usize = 10_000;
 /// The most events (reviews, edits and state changes) of one request. Non-terminal
 /// events stop one short of this limit so a merge or rejection can always be recorded.
 pub const MAX_EVENTS: usize = 500;
-/// Bytes kept free below [`MAX_FILE_BYTES`] per open request for non-terminal writes, so
-/// an open request can always admit and record its terminal merge or rejection.
-pub const TERMINAL_RESERVE_PER_OPEN: usize = 1024;
+/// Bytes kept free below [`MAX_FILE_BYTES`] for each open, non-merging request so it can
+/// always admit and settle a merge or be rejected.
+pub const TERMINAL_RESERVE_PER_OPEN: usize = 2048;
+/// Bytes kept free below [`MAX_FILE_BYTES`] for each request with an in-flight merge
+/// intent so merge settlement or crash reconciliation always fits.
+pub const TERMINAL_RESERVE_PER_MERGING: usize = 1024;
+/// Bytes kept free below [`MAX_FILE_BYTES`] for server-owned cleanup journal entries
+/// (such as pending identity-replacement forgets).
+const SYSTEM_RESERVE_BYTES: usize = 4096;
 /// The most members of one role, and the most graphs of one vocabulary.
 pub const MAX_MEMBERS: usize = 64;
 pub const MAX_GRAPHS: usize = 64;
@@ -363,14 +369,44 @@ impl ChangeRequest {
     }
 }
 
+/// A dataset identity whose replacement started and whose governance records may be
+/// removed once retirement is confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PendingForget {
+    pub dataset: String,
+    pub dataset_id: uuid::Uuid,
+}
+
 /// The content of the file.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Body {
     #[serde(default)]
     pub vocabularies: Vec<Vocabulary>,
     #[serde(default)]
     pub requests: Vec<ChangeRequest>,
+    /// dataset identities whose replacement was prepared and whose cleanup replays on
+    /// startup once retirement is confirmed
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_forgets: Vec<PendingForget>,
+}
+
+/// Bytes that must stay free below [`MAX_FILE_BYTES`] to guarantee every remaining open
+/// request and in-flight merge intent can still settle.
+pub(crate) fn reserve_bytes(b: &Body) -> usize {
+    b.requests
+        .iter()
+        .map(|r| {
+            if r.merging.is_some() {
+                TERMINAL_RESERVE_PER_MERGING
+            } else if r.status.open() {
+                TERMINAL_RESERVE_PER_OPEN
+            } else {
+                0
+            }
+        })
+        .fold(0usize, usize::saturating_add)
 }
 
 /// Why the store refused.
@@ -423,6 +459,9 @@ struct CachedBody {
     body: Arc<Body>,
 }
 
+#[cfg(test)]
+type AfterWriteHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
 /// The governance store of a server (`AppState::governance`).
 pub struct Governance {
     path: Option<PathBuf>,
@@ -431,8 +470,11 @@ pub struct Governance {
     /// serializes vocabulary PUT/DELETE and restore enforcement with the core branch
     /// requirement flag; always taken before `main_dataset` so waiters hold no dataset
     requirement: Mutex<()>,
-    /// the requests whose merge runs in this process
-    live: Mutex<HashSet<String>>,
+    /// the requests whose merge runs in this process, mapped to `(dataset_id, target_id)`
+    /// so at most one merge runs per release branch at a time
+    live: Mutex<HashMap<String, (uuid::Uuid, uuid::Uuid)>>,
+    #[cfg(test)]
+    after_write_hook: Mutex<Option<AfterWriteHook>>,
 }
 
 impl Default for Governance {
@@ -453,8 +495,15 @@ impl Governance {
             path,
             mem: Mutex::new(initial),
             requirement: Mutex::new(()),
-            live: Mutex::new(HashSet::new()),
+            live: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            after_write_hook: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_write_hook(&self, hook: Option<AfterWriteHook>) {
+        *self.after_write_hook.lock() = hook;
     }
 
     /// Whether governance state is persisted to `<dataDir>/governance.json`.
@@ -520,15 +569,20 @@ impl Governance {
                 return Err(Refusal::Unavailable(format!("{}: {e}", path.display())));
             }
         };
-        let fd_stamp = file.metadata().ok().map(|m| file_stamp(&m));
+        let fd_stamp_before = file.metadata().ok().map(|m| file_stamp(&m));
         let mut bytes = Vec::new();
         if let Err(e) = std::io::Read::read_to_end(
-            &mut std::io::Read::take(file, MAX_FILE_BYTES as u64 + 1),
+            &mut std::io::Read::take(&file, MAX_FILE_BYTES as u64 + 1),
             &mut bytes,
         ) {
             *slot = None;
             return Err(Refusal::Unavailable(format!("{}: {e}", path.display())));
         }
+        let fd_stamp_after = file.metadata().ok().map(|m| file_stamp(&m));
+        let fd_stamp = match (fd_stamp_before, fd_stamp_after) {
+            (Some(a), Some(b)) if a == b => Some(a),
+            _ => None,
+        };
         if bytes.len() > MAX_FILE_BYTES {
             *slot = None;
             return Err(Refusal::Unavailable(format!(
@@ -573,33 +627,50 @@ impl Governance {
     }
 
     /// Change the content: `f` changes a copy, which is written whole when `f` succeeds.
-    /// Non-terminal updates keep [`TERMINAL_RESERVE_PER_OPEN`] bytes free per open
-    /// request below [`MAX_FILE_BYTES`].
+    /// Every write keeps [`reserve_bytes`] free below [`MAX_FILE_BYTES`] for every
+    /// remaining open request and in-flight merge intent.
     pub fn update<T, E: From<Refusal>>(
         &self,
         f: impl FnOnce(&mut Body) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.update_maybe(false, |b| f(b).map(|out| (out, true)))
+        self.update_inner(false, |b| f(b).map(|out| (out, true)))
     }
 
     /// Like [`update`](Self::update), for terminal updates (merge admission/settlement,
-    /// rejection, vocabulary deletion, dataset cleanup) that may use the full
-    /// [`MAX_FILE_BYTES`] ceiling.
+    /// rejection, vocabulary deletion, dataset cleanup). Remaining open requests and
+    /// in-flight merge intents keep their full byte reserves; closing or advancing a
+    /// request frees only that request's own reserve.
     pub fn update_terminal<T, E: From<Refusal>>(
         &self,
         f: impl FnOnce(&mut Body) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.update_maybe(true, |b| f(b).map(|out| (out, true)))
+        self.update_inner(false, |b| f(b).map(|out| (out, true)))
     }
 
     /// Like [`update`](Self::update), writing only when `f` reports `changed == true`.
     pub fn update_maybe<T, E: From<Refusal>>(
         &self,
-        terminal: bool,
+        _terminal: bool,
+        f: impl FnOnce(&mut Body) -> Result<(T, bool), E>,
+    ) -> Result<T, E> {
+        self.update_inner(false, f)
+    }
+
+    fn update_system<T, E: From<Refusal>>(
+        &self,
+        f: impl FnOnce(&mut Body) -> Result<(T, bool), E>,
+    ) -> Result<T, E> {
+        self.update_inner(true, f)
+    }
+
+    fn update_inner<T, E: From<Refusal>>(
+        &self,
+        system: bool,
         f: impl FnOnce(&mut Body) -> Result<(T, bool), E>,
     ) -> Result<T, E> {
         let mut mem = self.mem.lock();
         let cur = self.load_cached(&mut mem)?;
+        let prev_reserve = reserve_bytes(&cur);
         let mut b = (*cur).clone();
         let (out, changed) = f(&mut b)?;
         if !changed {
@@ -611,32 +682,40 @@ impl Governance {
         prune(&mut b).map_err(E::from)?;
         let bytes = sparkles::formats::settings_to_vec(FILE, &b)
             .map_err(|e| Refusal::Save(e.to_string()))?;
-        let open = b
-            .requests
-            .iter()
-            .filter(|r| r.status.open() || r.merging.is_some())
-            .count();
-        let reserve = if terminal {
-            0
+        let new_reserve = reserve_bytes(&b);
+        let total_reserve = if system {
+            new_reserve
         } else {
-            open.saturating_mul(TERMINAL_RESERVE_PER_OPEN)
+            new_reserve.saturating_add(SYSTEM_RESERVE_BYTES)
         };
-        let limit = MAX_FILE_BYTES.saturating_sub(reserve);
+        let limit = MAX_FILE_BYTES.saturating_sub(total_reserve);
         if bytes.len() > limit {
-            return Err(Refusal::Limit(format!(
-                "the governance file would take {} bytes, more than {limit} bytes",
-                bytes.len()
-            ))
-            .into());
+            // A strictly shrinking cleanup (such as deleting a vocabulary or forgetting a
+            // retired dataset) is allowed when it reduces serialized size without raising
+            // the reserve and still fits under MAX_FILE_BYTES.
+            let shrinking = bytes.len() <= MAX_FILE_BYTES
+                && new_reserve <= prev_reserve
+                && sparkles::formats::settings_to_vec(FILE, cur.as_ref())
+                    .is_ok_and(|prev| bytes.len() < prev.len());
+            if !shrinking {
+                return Err(Refusal::Limit(format!(
+                    "the governance file would take {} bytes, more than {limit} bytes",
+                    bytes.len()
+                ))
+                .into());
+            }
         }
         match &self.path {
             Some(path) => {
+                // Invalidate before writing and keep uncached until the next read opens
+                // the descriptor, so an external atomic replacement is never paired with
+                // stale in-memory bytes.
+                *mem = None;
                 write_private(path, &bytes).map_err(|e| Refusal::Save(e.to_string()))?;
-                let stamp = std::fs::metadata(path).ok().map(|m| file_stamp(&m));
-                *mem = stamp.map(|s| CachedBody {
-                    stamp: Some(s),
-                    body: Arc::new(b),
-                });
+                #[cfg(test)]
+                if let Some(hook) = self.after_write_hook.lock().as_ref() {
+                    hook(path);
+                }
             }
             None => {
                 *mem = Some(CachedBody {
@@ -648,13 +727,66 @@ impl Governance {
         Ok(out)
     }
 
-    /// Mark request `id`'s merge as running in this process; `false` when one runs.
-    pub(crate) fn start_merge(&self, id: &str) -> bool {
-        self.live.lock().insert(id.to_string())
+    /// Mark request `id`'s merge on `(dataset_id, target_id)` as running in this process;
+    /// `false` when this request or another request targeting the same release branch
+    /// already runs.
+    pub(crate) fn start_merge(
+        &self,
+        id: &str,
+        dataset_id: uuid::Uuid,
+        target_id: uuid::Uuid,
+    ) -> bool {
+        let mut live = self.live.lock();
+        if live.contains_key(id) || live.values().any(|v| *v == (dataset_id, target_id)) {
+            return false;
+        }
+        live.insert(id.to_string(), (dataset_id, target_id));
+        true
     }
 
     pub(crate) fn end_merge(&self, id: &str) {
         self.live.lock().remove(id);
+    }
+
+    /// Whether `dataset` currently has any vocabulary, change request, or pending-forget
+    /// entry in `governance.json`.
+    #[cfg(feature = "backup")]
+    pub(crate) fn has_records_for(&self, dataset: uuid::Uuid) -> Result<bool, Refusal> {
+        let cur = self.read()?;
+        Ok(cur.vocabularies.iter().any(|v| v.dataset_id == dataset)
+            || cur.requests.iter().any(|r| r.dataset_id == dataset)
+            || cur.pending_forgets.iter().any(|p| p.dataset_id == dataset))
+    }
+
+    /// Durably record that `dataset` (`dataset_id`) is being replaced so cleanup replays
+    /// on startup if the process stops between catalog publication and [`forget`].
+    #[cfg(feature = "backup")]
+    pub(crate) fn record_pending_forget(
+        &self,
+        dataset: &str,
+        dataset_id: uuid::Uuid,
+    ) -> Result<(), Refusal> {
+        self.update_system(|b| -> Result<((), bool), Refusal> {
+            if b.pending_forgets.iter().any(|p| p.dataset_id == dataset_id) {
+                return Ok(((), false));
+            }
+            b.pending_forgets.push(PendingForget {
+                dataset: dataset.to_string(),
+                dataset_id,
+            });
+            Ok(((), true))
+        })
+    }
+
+    /// Remove a pending-forget journal entry without touching the dataset's governance
+    /// records (used when a replacement rolls back or startup confirms the identity is
+    /// still live).
+    pub(crate) fn clear_pending_forget(&self, dataset_id: uuid::Uuid) -> Result<(), Refusal> {
+        self.update_system(|b| -> Result<((), bool), Refusal> {
+            let before = b.pending_forgets.len();
+            b.pending_forgets.retain(|p| p.dataset_id != dataset_id);
+            Ok(((), b.pending_forgets.len() != before))
+        })
     }
 
     /// Drop the records of a deleted or replaced dataset. Its branches went with it, so
@@ -664,22 +796,36 @@ impl Governance {
         let held = |b: &Body| {
             b.vocabularies.iter().any(|v| v.dataset_id == dataset)
                 || b.requests.iter().any(|r| r.dataset_id == dataset)
+                || b.pending_forgets.iter().any(|p| p.dataset_id == dataset)
         };
         let cur = self.read()?;
         if !held(&cur) {
             return Ok(());
         }
         drop(cur);
-        self.update_terminal(|b| -> Result<(), Refusal> {
+        self.update_system(|b| -> Result<((), bool), Refusal> {
+            let had = held(b);
             b.vocabularies.retain(|v| v.dataset_id != dataset);
             b.requests.retain(|r| r.dataset_id != dataset);
-            Ok(())
+            b.pending_forgets.retain(|p| p.dataset_id != dataset);
+            Ok(((), had))
         })
     }
 
     /// Whether request `id`'s merge runs in this process now.
     pub(crate) fn merging_here(&self, id: &str) -> bool {
-        self.live.lock().contains(id)
+        self.live.lock().contains_key(id)
+    }
+}
+
+fn refusal_to_store_error(e: Refusal) -> sparkles::Error {
+    match e {
+        Refusal::Unavailable(m) => {
+            sparkles::Error::Corrupt(format!("reading governance file for enforcement: {m}"))
+        }
+        Refusal::Limit(m) | Refusal::Save(m) => {
+            sparkles::Error::Invalid(format!("governance enforcement failed: {m}"))
+        }
     }
 }
 
@@ -689,14 +835,11 @@ impl Governance {
 pub(crate) fn enforce_store_locked(
     st: &crate::state::AppState,
     store: &sparkles::store::Store,
-) -> anyhow::Result<()> {
+) -> sparkles::Result<()> {
     if st.read_only {
         return Ok(());
     }
-    let body = st
-        .governance
-        .read()
-        .map_err(|e| anyhow::anyhow!("reading governance file for enforcement: {e:?}"))?;
+    let body = st.governance.read().map_err(refusal_to_store_error)?;
     let did = store.dataset_id();
     let mut branches: Vec<uuid::Uuid> = body
         .vocabularies
@@ -732,14 +875,14 @@ pub(crate) fn enforce_store_locked(
 /// store directory before it is published in the catalog. Callers must hold
 /// `st.governance.lock_requirement()`.
 #[cfg(feature = "backup")]
-pub(crate) fn enforce_staged_locked(st: &crate::state::AppState, dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn enforce_staged_locked(
+    st: &crate::state::AppState,
+    dir: &Path,
+) -> sparkles::Result<()> {
     if st.read_only {
         return Ok(());
     }
-    let body = st
-        .governance
-        .read()
-        .map_err(|e| anyhow::anyhow!("reading governance file for enforcement: {e:?}"))?;
+    let body = st.governance.read().map_err(refusal_to_store_error)?;
     if body.vocabularies.is_empty() {
         return Ok(());
     }
@@ -747,31 +890,88 @@ pub(crate) fn enforce_staged_locked(st: &crate::state::AppState, dir: &Path) -> 
     enforce_store_locked(st, &store)
 }
 
+/// Protect and require change requests on every listed branch of a catalog dataset before
+/// it is published to routing, serialized with vocabulary PUT/DELETE.
+pub(crate) fn enforce_dataset(
+    st: &crate::state::AppState,
+    ds: &sparkles::Dataset,
+) -> sparkles::Result<()> {
+    let _req = st.governance.lock_requirement();
+    enforce_store_locked(st, ds.store())
+}
+
 /// Protect and require change requests on every listed branch of `ds` that a vocabulary
 /// record names, serialized with vocabulary PUT/DELETE.
 pub(crate) fn enforce(
     st: &crate::state::AppState,
     ds: &crate::state::Dataset,
-) -> anyhow::Result<()> {
+) -> sparkles::Result<()> {
     let _req = st.governance.lock_requirement();
     enforce_store_locked(st, &ds.store)
 }
 
 /// Enforce vocabulary governance across every currently open dataset of `st` (used on
-/// startup to reconcile offline CLI restores that kept dataset identity).
-pub(crate) fn enforce_all(st: &crate::state::AppState) {
+/// startup for datasets attached after deferred open, propagating failures so an
+/// unprotected dataset is never released).
+pub(crate) fn enforce_all(st: &crate::state::AppState) -> anyhow::Result<()> {
     if st.read_only {
-        return;
+        return Ok(());
     }
     for (name, ds) in st.open_datasets() {
-        if let Err(e) = enforce(st, &ds) {
+        enforce(st, &ds).map_err(|e| {
             tracing::error!(
                 dataset = %name,
                 error = %e,
                 "could not enforce vocabulary governance on dataset at startup"
             );
+            anyhow::anyhow!("could not enforce vocabulary governance on /{name}: {e}")
+        })?;
+    }
+    Ok(())
+}
+
+/// Replay durably journaled identity-replacement cleanups after startup opens datasets.
+/// A pending entry whose identity is still live is cleared without deleting its records;
+/// an entry is forgotten only when every registered dataset opened cleanly and none holds
+/// that identity.
+pub(crate) fn replay_pending_forgets(st: &crate::state::AppState) -> anyhow::Result<()> {
+    if st.read_only {
+        return Ok(());
+    }
+    let body = st
+        .governance
+        .read()
+        .map_err(|e| anyhow::anyhow!("reading governance file for cleanup replay: {e:?}"))?;
+    if body.pending_forgets.is_empty() {
+        return Ok(());
+    }
+    let live_ids: std::collections::HashSet<uuid::Uuid> = st
+        .catalog
+        .list()
+        .into_iter()
+        .filter_map(|info| st.catalog.get(&info.name).map(|ds| ds.dataset_id()))
+        .collect();
+    let all_accounted = st.catalog.opening().is_empty() && st.catalog.refusals().is_empty();
+    for pf in &body.pending_forgets {
+        if live_ids.contains(&pf.dataset_id) {
+            st.governance
+                .clear_pending_forget(pf.dataset_id)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "clearing live pending governance cleanup for /{}: {e:?}",
+                        pf.dataset
+                    )
+                })?;
+        } else if all_accounted {
+            st.governance.forget(pf.dataset_id).map_err(|e| {
+                anyhow::anyhow!(
+                    "replaying retired governance cleanup for /{}: {e:?}",
+                    pf.dataset
+                )
+            })?;
         }
     }
+    Ok(())
 }
 
 /// Keep the requests within [`MAX_REQUESTS`] by dropping the oldest closed ones.
@@ -1006,5 +1206,23 @@ mod unit_tests {
         let c = g.read().unwrap();
         assert!(!Arc::ptr_eq(&a, &c));
         assert_eq!(c.requests[0].title, "T2");
+    }
+
+    #[test]
+    fn external_atomic_replacement_after_write_is_not_masked_by_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = Governance::in_dir(dir.path());
+        g.set_after_write_hook(Some(Arc::new(|path: &Path| {
+            let tmp = path.with_extension("ext.tmp");
+            std::fs::write(&tmp, br#"{"format":99,"vocabularies":[],"requests":[]}"#).unwrap();
+            std::fs::rename(&tmp, path).unwrap();
+        })));
+        g.update(|b| -> Result<(), Refusal> {
+            b.requests.push(sample_request());
+            Ok(())
+        })
+        .unwrap();
+        g.set_after_write_hook(None);
+        assert!(matches!(g.read(), Err(Refusal::Unavailable(_))));
     }
 }

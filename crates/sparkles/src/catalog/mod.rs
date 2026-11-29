@@ -527,6 +527,17 @@ impl Catalog {
     /// that fails to open, or panics while opening, stays registered and closed, and
     /// [`refusal`](Self::refusal) gives the reason. The error is returned as well.
     pub fn open_registered(&self, name: &str) -> Result<()> {
+        self.open_registered_with(name, |_| Ok(()))
+    }
+
+    /// Like [`open_registered`](Self::open_registered), running `prepare` on the opened
+    /// dataset before it is published to readers and writers. If `prepare` fails, the
+    /// dataset is not published and stays refused under [`refusal`](Self::refusal).
+    pub fn open_registered_with(
+        &self,
+        name: &str,
+        prepare: impl FnOnce(&Dataset) -> Result<()>,
+    ) -> Result<()> {
         // A call from a close callback of this catalog is refused before anything
         // changes, so the name stays opening for the opener that owns it.
         self.check_manageable()?;
@@ -550,11 +561,14 @@ impl Catalog {
             match self.missing_registered_root(name) {
                 Ok(None) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // only a missing root is reported as `NotFound` below
-                    self.open_existing_dataset(name, expected)
+                    let ds = self
+                        .open_existing_dataset(name, expected)
                         .map_err(|e| match e {
                             Error::NotFound(m) => Error::Corrupt(m),
                             e => e,
-                        })
+                        })?;
+                    prepare(&ds)?;
+                    Ok(ds)
                 }))
                 .unwrap_or_else(|panic| {
                     let what = panic

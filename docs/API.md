@@ -5462,7 +5462,9 @@ several approvals from such accounts lists them by identity.
 branch. The body takes `message`, `dryRun`, `changes`, `gateOverride` and `expect.target`
 as `POST /$/merge/{ds}` does, and nothing else. On both merge routes, a `dryRun` value
 that is neither a boolean nor null answers `400 invalid-merge` before anything merges. A
-successful dry run answers the write preview with the merge report under `merge`. The
+successful dry run answers the write preview with the merge report under `merge`, except
+when the release branch is already up to date, in which case it answers the top-level
+merge result with `upToDate: true`. The
 merge is bound to the approved source head and to the incarnations of both branches. It
 takes no resolutions, conflict rule, squash or replay, and it meets the branch's
 [required gate suites](#required-gate-suites), so a failing gate answers `422 gate-failed`
@@ -5470,21 +5472,26 @@ and leaves the request in review. A request that is not approved answers
 `409 not-approved`, and a request whose source branch was deleted, including one made
 again under its name, answers `409 source-gone`. The route checks the approvals and the
 caller's approver role once more as it records the merge's intent, under the same lock as
-reviews and role changes, so none of them comes between the decision and the merge. The
+reviews and role changes, so none of them comes between the decision and the merge. At
+most one merge runs on a release branch at a time, and admission binds the release branch
+head so each merge can land only as the next commit. The
 merge then runs to its end even when the client goes away, and the request records it as
 `merged` with the merge commit under `mergedCommit`. Reviews and state changes of a
 request whose merge runs answer `409 merge-in-progress`. After a crash between the merge
-commit and the record, or an inline refusal, reconciliation checks whether the release
-branch now descends from the admitted source head and did not already descend from it at
-admission, even if the source branch later advanced or was deleted. A transient branch
+commit and the record, or an inline refusal, reconciliation checks the release branch's
+direct merge records for that admitted commit slot and source head, even if the source
+branch later advanced or was deleted, without crediting another request's merge. A
+transient branch
 lookup error leaves the intent in place and answers `503` on mutations, while `GET` logs
 the failure and still returns the request.
 
 Roles narrow access and never widen it. Every route also needs the ordinary grants, and
 callers whose grants cover only non-main branches can use the governance routes for those
 branches. A vocabulary or request on a branch the caller cannot read answers `404`. Once
-a branch is deleted, visibility checks the caller's read grant against the stored branch
-name rather than opening access or falling back to `main`. Every change needs write
+a branch is deleted, visibility and mutations check grants against the branch's final
+name recorded by core at deletion rather than opening access, using a stale pre-rename
+name or falling back to `main`, and hide records whose final branch name cannot be
+established from branch-scoped callers. Every change needs write
 access, so a read-only grant or token only reads and lists. Opening a request, the
 author's edits and withdrawal need write on the whole source branch through the branch
 routes. Approvals, requests for changes, an approver's rejection and a merge need write on

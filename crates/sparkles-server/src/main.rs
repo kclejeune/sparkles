@@ -3481,7 +3481,9 @@ fn run() -> Result<()> {
                 move |st: &Arc<state::AppState>, stop: &startup::StopFlag| -> Result<()> {
                     after_open(st, stop)?;
                     stop.check()?;
-                    governance::enforce_all(st);
+                    governance::enforce_all(st)?;
+                    stop.check()?;
+                    governance::replay_pending_forgets(st)?;
                     if !no_warm_up {
                         stop.check()?;
                         // the outcome is in the debug log: the server serves either way

@@ -809,7 +809,7 @@ export interface paths {
         put?: never;
         /**
          * Merge an approved change request
-         * @description Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. A non-boolean `dryRun` answers `400 invalid-merge`. The answer is the merge's, or a `MergePreview` when `dryRun` is `true`.
+         * @description Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. A `dryRun` value that is neither a boolean nor `null` answers `400 invalid-merge`. The answer is a `MergeResult` for a real merge or an already-up-to-date dry run (`upToDate: true`), and a `MergePreview` with the merge report under `merge` when `dryRun` is `true` and changes would be merged.
          */
         post: operations["mergeChangeRequest"];
         delete?: never;
@@ -17334,7 +17334,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The merge, or its write preview when `dryRun` is `true`. */
+            /** @description A `MergeResult` for a real merge or an already-up-to-date dry run, or a `MergePreview` when `dryRun` is `true` and changes would be merged. */
             200: {
                 headers: {
                     [name: string]: unknown;

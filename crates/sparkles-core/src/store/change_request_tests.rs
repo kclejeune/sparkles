@@ -393,3 +393,170 @@ fn descends_from_tracks_merged_commits_after_source_moves_or_goes() {
         .unwrap()
     );
 }
+
+#[test]
+fn branch_last_name_of_tracks_final_name_after_rename_and_delete() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev_id = s.branch_id_of("dev").unwrap();
+    s.rename_branch("dev", "restricted").unwrap();
+    assert_eq!(
+        s.branch_last_name_of(dev_id).unwrap().as_deref(),
+        Some("restricted")
+    );
+    s.delete_branch("restricted", true).unwrap();
+    assert_eq!(s.branch_name_of(dev_id).unwrap(), None);
+    assert_eq!(
+        s.branch_last_name_of(dev_id).unwrap().as_deref(),
+        Some("restricted")
+    );
+    assert_eq!(s.branch_last_name_of(uuid::Uuid::new_v4()).unwrap(), None);
+}
+
+#[test]
+fn listed_branch_by_id_until_follows_incarnation_across_rename_and_reuse() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let orig_id = s.branch_id_of("dev").unwrap();
+    apply(&s.branch("dev").unwrap(), "+<urn:a> <urn:p> <urn:1> .");
+    s.rename_branch("dev", "dev-moved").unwrap();
+    apply(
+        &s.branch("dev-moved").unwrap(),
+        "+<urn:b> <urn:p> <urn:2> .",
+    );
+    let moved_head = s.branch("dev-moved").unwrap().head_commit().seq;
+    // Reuse the original name with a brand-new branch at a different head.
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let reused_head = s.branch("dev").unwrap().head_commit().seq;
+    assert_ne!(moved_head, reused_head);
+    let pinned = s
+        .listed_branch_by_id_until(orig_id, &Default::default())
+        .unwrap()
+        .expect("original incarnation is still listed");
+    assert_eq!(pinned.branch_id(), orig_id);
+    assert_eq!(pinned.head_commit().seq, moved_head);
+}
+
+#[test]
+fn branch_resolution_and_opening_respect_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_id = {
+        let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        s.create_branch("cold", &BranchOptions::default()).unwrap();
+        let id = s.branch_id_of("cold").unwrap();
+        apply(&s.branch("cold").unwrap(), "+<urn:c> <urn:p> <urn:1> .");
+        id
+    };
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let set = s.owned_set().unwrap();
+    // 1. Holding the branch table lock bounds branch_name_of_until, branch_last_name_of_until,
+    //    and listed_branch_by_id_until.
+    let table_guard = set.table.lock();
+    let short = || crate::guard::WriteOptions {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(60)),
+        ..Default::default()
+    };
+    let t0 = std::time::Instant::now();
+    assert!(s.branch_name_of_until(cold_id, &short()).is_err());
+    assert!(s.branch_last_name_of_until(cold_id, &short()).is_err());
+    assert!(s.listed_branch_by_id_until(cold_id, &short()).is_err());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "table-lock waits exceeded deadline: {:?}",
+        t0.elapsed()
+    );
+    drop(table_guard);
+
+    // 2. Holding `opening` on a cold non-main branch bounds listed_branch_by_id_until.
+    let opening_guard = set.opening.lock();
+    let t0 = std::time::Instant::now();
+    let res = s.listed_branch_by_id_until(cold_id, &short());
+    assert!(
+        res.is_err(),
+        "expected deadline timeout while opening is held"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "opening-lock wait exceeded deadline: {:?}",
+        t0.elapsed()
+    );
+    drop(opening_guard);
+
+    // Once locks release, the cold branch opens cleanly by id.
+    let opened = s
+        .listed_branch_by_id_until(cold_id, &Default::default())
+        .unwrap()
+        .expect("cold branch listed");
+    assert_eq!(opened.branch_id(), cold_id);
+}
+
+#[test]
+fn merge_commits_of_matches_only_direct_merge_record_for_slot() {
+    let (_dir, s) = governed();
+    apply(&s.branch("dev").unwrap(), "+<urn:c1> <urn:p> <urn:1> .");
+    let dev1_id = s.branch_id_of("dev").unwrap();
+    let dev1_head = s.branch("dev").unwrap().head_commit().seq;
+    // Fork `dev2` from `dev` and add a commit of its own so `dev2` descends from `dev`.
+    s.create_branch(
+        "dev2",
+        &BranchOptions {
+            from: "dev".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    apply(&s.branch("dev2").unwrap(), "+<urn:c2> <urn:p> <urn:2> .");
+    let dev2_id = s.branch_id_of("dev2").unwrap();
+    let dev2_head = s.branch("dev2").unwrap().head_commit().seq;
+    let main_before = s.head_commit().seq;
+    // Merge `dev2` into `main`.
+    let o = MergeOptions {
+        expect_source: Some(dev2_head),
+        expect_source_id: Some(dev2_id),
+        expect_target_id: Some(s.branch_id()),
+        approval: Some(MergeApproval {
+            request: "r2".into(),
+        }),
+        ..Default::default()
+    };
+    s.merge("dev2", MAIN, &o).unwrap();
+    let main_after = s.head_commit().seq;
+    // Transitive ancestry sees dev1_head, but direct merge records distinguish dev2 from dev1.
+    assert!(
+        s.descends_from(
+            s.branch_id(),
+            main_after,
+            crate::branch::CommitRef {
+                branch_id: dev1_id,
+                seq: dev1_head,
+            },
+        )
+        .unwrap()
+    );
+    assert!(
+        s.merge_commits_of(
+            s.branch_id(),
+            main_after,
+            crate::branch::CommitRef {
+                branch_id: dev1_id,
+                seq: dev1_head,
+            },
+            Some(main_before),
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        s.merge_commits_of(
+            s.branch_id(),
+            main_after,
+            crate::branch::CommitRef {
+                branch_id: dev2_id,
+                seq: dev2_head,
+            },
+            Some(main_before),
+        )
+        .unwrap(),
+        vec![main_after]
+    );
+}

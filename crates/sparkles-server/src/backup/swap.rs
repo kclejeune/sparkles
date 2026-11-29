@@ -3,7 +3,19 @@ use crate::state::{AppState, Dataset, DbType, Reservation};
 use sparkles_backup::{BackupError, Code};
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+static SKIP_GOVERNANCE_FORGET_AFTER_SWAP: AtomicBool = AtomicBool::new(false);
+
+/// Test helper: simulate a shutdown right after catalog publication and before the
+/// replaced identity's governance records are forgotten.
+#[cfg(test)]
+pub(crate) fn skip_governance_forget_after_swap_for_tests(on: bool) {
+    SKIP_GOVERNANCE_FORGET_AFTER_SWAP.store(on, Ordering::SeqCst);
+}
 
 pub fn publish_new(
     st: &Arc<AppState>,
@@ -59,6 +71,27 @@ pub fn replace_in_place(
     let _req = st.governance.lock_requirement();
     crate::governance::enforce_staged_locked(st, restored)
         .map_err(|e| BackupError::new(Code::Internal, e.to_string()))?;
+    // When replacing dataset identity (`!keep`), durably journal the predecessor's
+    // identity before catalog publication so cleanup replays on startup if this process
+    // stops before `forget` completes.
+    let pending_old_id = if !keep {
+        match st.catalog.get(name).map(|d| d.dataset_id()) {
+            Some(old_id)
+                if st
+                    .governance
+                    .has_records_for(old_id)
+                    .map_err(|e| BackupError::new(Code::Internal, format!("{e:?}")))? =>
+            {
+                st.governance
+                    .record_pending_forget(name, old_id)
+                    .map_err(|e| BackupError::new(Code::Internal, format!("{e:?}")))?;
+                Some(old_id)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     // Keep the predecessor's `$other` counters pending until the catalog closes the
     // opening or the swap refuses it.
     let mut swapping = st.begin_swap(name);
@@ -77,19 +110,36 @@ pub fn replace_in_place(
     drop(swapping);
     // Recreate the HTTP observers on success and on rollback.
     let ds = st.get(name);
-    let replaced = result.map_err(super::ops::library_error)?;
+    let replaced = match result {
+        Ok(replaced) => replaced,
+        Err(err) => {
+            if let Some(old_id) = pending_old_id {
+                let _ = st.governance.clear_pending_forget(old_id);
+            }
+            return Err(super::ops::library_error(err));
+        }
+    };
     let new_dataset_id = replaced.dataset_id();
     crate::governance::enforce_store_locked(st, replaced.store())
         .map_err(|e| BackupError::new(Code::Internal, e.to_string()))?;
-    if let Some(old_id) = old_dataset_id
-        && old_id != new_dataset_id
-        && let Err(e) = st.governance.forget(old_id)
-    {
-        tracing::warn!(
-            dataset = %name,
-            error = ?e,
-            "the governance records of a replaced dataset identity were kept"
-        );
+    if let Some(old_id) = old_dataset_id.or(pending_old_id) {
+        if old_id == new_dataset_id {
+            if pending_old_id.is_some() {
+                let _ = st.governance.clear_pending_forget(old_id);
+            }
+        } else {
+            #[cfg(test)]
+            let skip = SKIP_GOVERNANCE_FORGET_AFTER_SWAP.load(Ordering::SeqCst);
+            #[cfg(not(test))]
+            let skip = false;
+            if !skip && let Err(e) = st.governance.forget(old_id) {
+                tracing::warn!(
+                    dataset = %name,
+                    error = ?e,
+                    "the governance records of a replaced dataset identity were kept; cleanup will replay at startup"
+                );
+            }
+        }
     }
     Ok(ds.expect("replaced"))
 }

@@ -514,6 +514,41 @@ async fn dry_run_merge_returns_preview_with_nested_merge_report() {
     assert_eq!(j["merge"]["upToDate"], false, "{j}");
     assert_eq!(s.head("main"), main_before);
     assert_eq!(s.state(&id, "app1").await, "approved");
+
+    // `dryRun: null` is accepted as `false` and performs the real merge (`MergeResult`).
+    let (code, j) = s
+        .call(
+            "POST",
+            &format!("/$/change-requests/ds/{id}/merge"),
+            "app1",
+            json!({ "dryRun": null }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(j["merged"], true, "{j}");
+    assert_eq!(s.state(&id, "app1").await, "merged");
+
+    // An already-up-to-date dry run returns the top-level `MergeResult` (`upToDate: true`)
+    // without a nested `merge` wrapper (Astra r2 P3 #12).
+    let id2 = s.open("ed").await;
+    let head = s.head("dev");
+    let (code, j) = s.review(&id2, "app1", "approve", Some(head)).await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    let (code, j) = s
+        .call(
+            "POST",
+            &format!("/$/change-requests/ds/{id2}/merge"),
+            "app1",
+            json!({ "dryRun": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(j["upToDate"], true, "{j}");
+    assert!(
+        j.get("merge").is_none(),
+        "up-to-date dry run returns MergeResult: {j}"
+    );
+    assert_eq!(s.state(&id2, "app1").await, "approved");
 }
 
 /// A PATCH that combines a rejection with a title edit requires source write access for

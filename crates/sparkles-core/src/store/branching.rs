@@ -678,7 +678,7 @@ pub struct BranchSet {
     opts: StoreOptions,
     cache: Arc<BlockCache>,
     quota: Arc<quota::Quota>,
-    table: Arc<Mutex<TableFile>>,
+    pub(super) table: Arc<Mutex<TableFile>>,
     // A fork may have captured a base that retention no longer lists. Reconciliation
     // excludes in-flight captures while releasing holds based on retained history.
     forks: Arc<parking_lot::RwLock<()>>,
@@ -686,7 +686,7 @@ pub struct BranchSet {
     pub(super) stores: Mutex<HashMap<uuid::Uuid, Arc<Store>>>,
     pub(super) openings: Mutex<HashMap<usize, Opening>>,
     /// serializes the opening of branch stores
-    opening: Mutex<()>,
+    pub(super) opening: Mutex<()>,
     /// merge records by the id of the branch that made the merge commit
     merges: parking_lot::RwLock<HashMap<uuid::Uuid, Vec<MergeRec>>>,
     /// listed branches whose directory is missing or unreadable
@@ -1125,6 +1125,74 @@ impl BranchSet {
         self.register_opening(&store);
         self.stores.lock().insert(id, store.clone());
         Ok(store)
+    }
+
+    /// Like [`open_store`](Self::open_store), bounding lock waits and cold branch opens
+    /// to `o`'s deadline and cancellation controls.
+    pub(crate) fn open_store_until(
+        self: &Arc<Self>,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Arc<Store>> {
+        if !o.no_wait && o.deadline.is_none() && o.cancel.is_none() && o.cancellation.is_none() {
+            return self.open_store(id);
+        }
+        o.check()?;
+        let _use = loop {
+            o.check()?;
+            match self.me.try_enter() {
+                Ok(Some(permit)) => break permit,
+                Ok(None) => return Err(branch::no_such_branch(&id.to_string())),
+                Err(Error::WriterBusy) if !o.no_wait => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if let Some(s) = crate::budgeted::Control::lock(o, &self.stores)?.get(&id) {
+            return Ok(s.clone());
+        }
+        let opening = crate::budgeted::Control::lock(o, &self.opening)?;
+        if let Some(s) = crate::budgeted::Control::lock(o, &self.stores)?.get(&id) {
+            return Ok(s.clone());
+        }
+        if self.memory {
+            return Err(branch::no_such_branch(&id.to_string()));
+        }
+        {
+            let t = crate::budgeted::Control::lock(o, &self.table)?;
+            if t.any_by_id(id).is_none() {
+                return Err(branch::no_such_branch(&id.to_string()));
+            }
+        }
+        o.check()?;
+        if o.no_wait {
+            return Err(Error::WriterBusy);
+        }
+        // Release `opening` and open the cold branch on a helper thread so recovery
+        // cannot hold the caller past `o`'s deadline or cancellation. `self.open_store`
+        // enters `self.me` so family shutdown waits for the helper if the caller gives up.
+        drop(opening);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let set = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("branch-open".into())
+            .spawn(move || {
+                let _ = tx.send(set.open_store(id));
+            })
+            .map_err(Error::Io)?;
+        loop {
+            o.check()?;
+            match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(res) => return res,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::Corrupt(format!(
+                        "opening branch {id} stopped unexpectedly"
+                    )));
+                }
+            }
+        }
     }
 
     /// The open stores of the listed branches (not `main`, nor retired branches).
@@ -1786,6 +1854,35 @@ impl Store {
         Ok(BranchStore::Other(set.open_store(id)?))
     }
 
+    /// The store of listed branch `id` (`main` for the dataset id), bounding table
+    /// resolution and cold branch opens to `o`'s deadline and cancellation controls.
+    /// Returns `None` when `id` is not a listed branch.
+    pub fn listed_branch_by_id_until(
+        &self,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<BranchStore<'_>>> {
+        o.check()?;
+        if id == self.dataset_id {
+            return Ok(Some(BranchStore::Main(self)));
+        }
+        let set = self.owned_set()?;
+        if crate::budgeted::Control::lock(o, &set.table)?
+            .by_id(id)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let store = set.open_store_until(id, o)?;
+        if crate::budgeted::Control::lock(o, &set.table)?
+            .by_id(id)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(BranchStore::Other(store)))
+    }
+
     /// Open an upstream store whose history can still be selected through a listed
     /// branch, including an upstream that was retired when its name was removed.
     pub fn upstream_store(&self, id: uuid::Uuid) -> Result<BranchStore<'_>> {
@@ -2370,6 +2467,78 @@ impl Store {
         }
         let set = self.owned_set()?;
         Ok(set.table.lock().by_id(id).map(|e| e.name.clone()))
+    }
+
+    /// Like [`branch_name_of`](Self::branch_name_of), bounding the branch-table wait to
+    /// `o`'s deadline and cancellation controls.
+    pub fn branch_name_of_until(
+        &self,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<String>> {
+        o.check()?;
+        if id == self.dataset_id {
+            return Ok(Some(MAIN.to_string()));
+        }
+        let set = self.owned_set()?;
+        let t = crate::budgeted::Control::lock(o, &set.table)?;
+        Ok(t.by_id(id).map(|e| e.name.clone()))
+    }
+
+    /// The current name of listed branch `id`, or its final name at deletion from core's
+    /// retired entries and tombstones (`main` for the dataset id). Returns `None` only
+    /// when `id` is unknown to this dataset's branch table.
+    pub fn branch_last_name_of(&self, id: uuid::Uuid) -> Result<Option<String>> {
+        self.branch_last_name_of_until(id, &crate::guard::WriteOptions::default())
+    }
+
+    /// Like [`branch_last_name_of`](Self::branch_last_name_of), bounding the branch-table
+    /// wait to `o`'s deadline and cancellation controls.
+    pub fn branch_last_name_of_until(
+        &self,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<String>> {
+        o.check()?;
+        if id == self.dataset_id {
+            return Ok(Some(MAIN.to_string()));
+        }
+        let set = self.owned_set()?;
+        let t = crate::budgeted::Control::lock(o, &set.table)?;
+        if let Some(e) = t.by_id(id) {
+            return Ok(Some(e.name.clone()));
+        }
+        if let Some(e) = t.retired.iter().find(|e| e.id == id) {
+            return Ok(Some(e.name.clone()));
+        }
+        Ok(t.deleted
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.name.clone()))
+    }
+
+    /// Merge commit sequence numbers on `target_id` up to `at_seq` whose direct merged
+    /// source commit equals `source` after normalization. When `after_seq` is `Some(t0)`,
+    /// only commit `t0 + 1` (the slot bound by `expect.target = t0`) is considered.
+    pub fn merge_commits_of(
+        &self,
+        target_id: uuid::Uuid,
+        at_seq: u64,
+        source: CommitRef,
+        after_seq: Option<u64>,
+    ) -> Result<Vec<u64>> {
+        let set = self.owned_set()?;
+        let want = set.normalize(source);
+        let recs = set.merges_of(target_id)?;
+        Ok(recs
+            .into_iter()
+            .filter(|m| {
+                m.seq <= at_seq
+                    && after_seq.is_none_or(|prev| Some(m.seq) == prev.checked_add(1))
+                    && m.source == want
+            })
+            .map(|m| m.seq)
+            .collect())
     }
 
     /// Whether commit `(branch_id, at_seq)` descends from `ancestor`, covering listed,

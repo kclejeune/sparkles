@@ -46,10 +46,11 @@ fn auth_config() -> String {
         }
     }
     // grants limited to some branches: `relw` writes `rel` and `feat` but not `main`,
-    // `mainr` reads `main` only
+    // `mainr` reads `main` only, `devonly` writes `dev` and reads `main` (not `secret`)
     for (name, level, branches) in [
         ("relw", "write", "[\"rel\", \"feat\"]"),
         ("mainr", "read", "[\"main\"]"),
+        ("devonly", "write", "[\"dev\", \"main\"]"),
     ] {
         s.push_str(&format!(
             "\n[[users]]\nname = \"{name}\"\npassword = \"{}\"\n\n[[users.grants]]\ndataset = \"ds\"\nlevel = \"{level}\"\nbranches = {branches}\n",
@@ -1127,3 +1128,5 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
 
 #[path = "tests_r2.rs"]
 mod tests_r2;
+#[path = "tests_r3.rs"]
+mod tests_r3;

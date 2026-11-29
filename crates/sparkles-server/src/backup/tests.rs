@@ -2799,3 +2799,181 @@ async fn in_place_restore_enforces_kept_governance_and_forgets_replaced_identity
     assert_ne!(ds.store.dataset_id(), ds_id);
     assert!(s.st.governance.read().unwrap().vocabularies.is_empty());
 }
+
+/// If a process stops after an in-place new-identity restore publishes the replacement
+/// dataset and before `forget(old_id)` runs, startup replay cleans up the confirmed
+/// retired predecessor's governance records while preserving any still-live identity
+/// (Astra r2 P2 #11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_new_identity_restore_replays_governance_forget_on_startup_and_preserves_live_identities()
+ {
+    struct ResetSkip;
+    impl Drop for ResetSkip {
+        fn drop(&mut self) {
+            crate::backup::swap::skip_governance_forget_after_swap_for_tests(false);
+        }
+    }
+
+    let (s, _repo) = with_local(false).await;
+    let data_dir = s.st.data_dir.clone();
+    let ds = s.st.get("ds").unwrap();
+    let old_id = ds.store.dataset_id();
+    ds.store
+        .create_branch("dev", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    let dev_id = ds.store.branch_id_of("dev").unwrap();
+    ds.store.set_branch_protected("main", true).unwrap();
+    ds.store
+        .set_change_requests("main", true, Some(old_id), &Default::default())
+        .unwrap();
+    let stamp = crate::governance::Stamp::now("user:alice");
+    s.st.governance
+        .update(|b| -> Result<(), crate::governance::Refusal> {
+            b.vocabularies.push(crate::governance::Vocabulary {
+                id: "onto".into(),
+                title: "Onto".into(),
+                dataset: "ds".into(),
+                dataset_id: old_id,
+                branch: "main".into(),
+                branch_id: old_id,
+                graphs: Vec::new(),
+                editors: vec!["user:ed".into()],
+                reviewers: Vec::new(),
+                approvers: vec!["user:app1".into()],
+                required_approvals: 1,
+                revision: 1,
+                created: stamp.clone(),
+                modified: stamp.clone(),
+            });
+            b.requests.push(crate::governance::ChangeRequest {
+                id: "cr-old".into(),
+                vocabulary: "onto".into(),
+                dataset: "ds".into(),
+                dataset_id: old_id,
+                source: "dev".into(),
+                source_id: dev_id,
+                target: "main".into(),
+                target_id: old_id,
+                title: "Pending CR".into(),
+                description: String::new(),
+                author: "user:ed".into(),
+                created: stamp.at.clone(),
+                updated: stamp.at,
+                status: crate::governance::Status::Review,
+                events: Vec::new(),
+                merging: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+    drop(ds);
+
+    let t = run(
+        &s,
+        "/$/backups/ds",
+        json!({"repository": "local", "name": "b1"}),
+    )
+    .await;
+    assert_eq!(t.state, "done", "{:?}", t.message);
+
+    // Interrupt right after catalog publication and before `forget(old_id)` executes.
+    let _reset = ResetSkip;
+    crate::backup::swap::skip_governance_forget_after_swap_for_tests(true);
+    let t = run(
+        &s,
+        "/$/backups/ds/local/b1/restore",
+        json!({"replace": true, "identity": "new"}),
+    )
+    .await;
+    crate::backup::swap::skip_governance_forget_after_swap_for_tests(false);
+    assert_eq!(t.state, "done", "{:?}", t.message);
+
+    let new_id = s.st.get("ds").unwrap().store.dataset_id();
+    assert_ne!(new_id, old_id);
+    {
+        let body = s.st.governance.read().unwrap();
+        assert_eq!(body.vocabularies.len(), 1);
+        assert_eq!(body.requests.len(), 1);
+        assert!(
+            body.pending_forgets.iter().any(|p| p.dataset_id == old_id),
+            "pending forget was not durably recorded: {:?}",
+            body.pending_forgets
+        );
+    }
+
+    // Also add a vocabulary + pending-forget entry for the STILL-LIVE `new_id` (simulating
+    // a crash after journaling before a rolled-back replacement cleared it).
+    let stamp2 = crate::governance::Stamp::now("user:alice");
+    s.st.governance
+        .update(|b| -> Result<(), crate::governance::Refusal> {
+            b.vocabularies.push(crate::governance::Vocabulary {
+                id: "live-v".into(),
+                title: "Live".into(),
+                dataset: "ds".into(),
+                dataset_id: new_id,
+                branch: "main".into(),
+                branch_id: new_id,
+                graphs: Vec::new(),
+                editors: vec!["user:ed".into()],
+                reviewers: Vec::new(),
+                approvers: vec!["user:app1".into()],
+                required_approvals: 1,
+                revision: 1,
+                created: stamp2.clone(),
+                modified: stamp2,
+            });
+            Ok(())
+        })
+        .unwrap();
+    s.st.governance.record_pending_forget("ds", new_id).unwrap();
+
+    // Shut down and reopen through startup replay, keeping `s.dir` alive on disk.
+    let Srv {
+        dir: _keep_dir,
+        st,
+        app,
+    } = s;
+    drop(app);
+    drop(st);
+    let (st2, pending) = AppState::deferred(
+        &data_dir,
+        sparkles::store::StoreOptions::default(),
+        Duration::from_secs(30),
+        None,
+    )
+    .unwrap();
+    let st2 = Arc::new(st2);
+    let opening = crate::startup::spawn(
+        st2.clone(),
+        pending,
+        crate::startup::Options::default(),
+        |st, _| {
+            crate::governance::enforce_all(st)?;
+            crate::governance::replay_pending_forgets(st)
+        },
+        |e| panic!("fatal: {e}"),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while st2.phase() != crate::obs::Phase::Ready {
+        assert!(std::time::Instant::now() < deadline, "startup timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    opening.stop_and_join();
+
+    // `old_id` was confirmed retired and forgotten; `new_id` was still live so its
+    // pending-forget entry was cleared while its vocabulary was preserved.
+    let body = st2.governance.read().unwrap();
+    assert!(
+        body.pending_forgets.is_empty(),
+        "pending_forgets not cleared: {:?}",
+        body.pending_forgets
+    );
+    assert!(
+        body.requests.is_empty(),
+        "retired requests not cleaned up: {:?}",
+        body.requests
+    );
+    assert_eq!(body.vocabularies.len(), 1, "{:?}", body.vocabularies);
+    assert_eq!(body.vocabularies[0].dataset_id, new_id);
+    assert_eq!(body.vocabularies[0].id, "live-v");
+}

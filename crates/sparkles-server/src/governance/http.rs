@@ -21,7 +21,8 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value as J, json};
-use sparkles::branch::{MAIN, MergeApproval};
+use sparkles::branch::MergeApproval;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -147,60 +148,93 @@ fn name_of(ds: &Dataset, id: uuid::Uuid) -> ApiResult<Option<String>> {
     Ok(ds.store.branch_name_of(id)?)
 }
 
+/// Like [`name_of`], bounding the branch-table wait to `o`.
+fn name_of_until(
+    ds: &Dataset,
+    id: uuid::Uuid,
+    o: &sparkles::guard::WriteOptions,
+) -> ApiResult<Option<String>> {
+    Ok(ds.store.branch_name_of_until(id, o)?)
+}
+
+/// The current name of branch `id` of `ds`, or its final name at deletion from core's
+/// retired entries and tombstones.
+fn last_name_of(ds: &Dataset, id: uuid::Uuid) -> ApiResult<Option<String>> {
+    Ok(ds.store.branch_last_name_of(id)?)
+}
+
+/// Like [`last_name_of`], bounding the branch-table wait to `o`.
+fn last_name_of_until(
+    ds: &Dataset,
+    id: uuid::Uuid,
+    o: &sparkles::guard::WriteOptions,
+) -> ApiResult<Option<String>> {
+    Ok(ds.store.branch_last_name_of_until(id, o)?)
+}
+
 /// The head of branch `name` of `ds` and its incarnation.
 fn head_of(ds: &Dataset, name: &str) -> ApiResult<(u64, uuid::Uuid)> {
     let b = ds.store.branch(name)?;
     Ok((b.head_commit().seq, b.branch_id()))
 }
 
-/// [`head_of`], waiting for the branch's writer lock only until `o`'s deadline.
-fn head_of_until(
+/// The head of listed branch incarnation `id` of `ds`, resolved directly by UUID and
+/// bounded by `o` across table lookup, branch opening, and writer wait. Returns `None`
+/// when `id` is not a listed branch.
+fn head_of_id_until(
     ds: &Dataset,
-    name: &str,
+    id: uuid::Uuid,
     o: &sparkles::guard::WriteOptions,
-) -> ApiResult<(u64, uuid::Uuid)> {
-    let b = ds.store.branch(name)?;
-    Ok((b.head_commit_until(o)?.seq, b.branch_id()))
-}
-
-/// Whether `p` may see vocabulary `v`: read access to its release branch (or its stored
-/// release branch name once deleted; never falling back to `main`).
-fn sees_vocabulary(p: &Principal, name: &str, ds: &Dataset, v: &Vocabulary) -> ApiResult<bool> {
-    let branch = match name_of(ds, v.branch_id)? {
-        Some(b) => b,
-        None if !v.branch.is_empty() => v.branch.clone(),
-        None => return Ok(false),
+) -> ApiResult<Option<u64>> {
+    let Some(b) = ds.store.listed_branch_by_id_until(id, o)? else {
+        return Ok(None);
     };
-    Ok(check(p, name, &branch, Level::Read, None).is_ok())
+    if b.branch_id() != id {
+        return Err(err_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "branch-unreadable",
+            format!("branch {id} changed incarnation while being read"),
+        ));
+    }
+    Ok(Some(b.head_commit_until(o)?.seq))
 }
 
-/// Whether `p` may see request `r`: read access to both its target and its source. When a
-/// branch has been deleted, the grant check uses the stored branch name (and `v.branch`
-/// for legacy requests without `r.target`); when no name is known, the request is hidden.
-fn sees_request(
+/// Whether `p` may see vocabulary `v`: read access to its release branch (using core's
+/// final name at deletion once deleted; when the final name cannot be established, only
+/// a dataset-wide unrestricted admin may see it).
+fn sees_vocabulary(p: &Principal, name: &str, ds: &Dataset, v: &Vocabulary) -> ApiResult<bool> {
+    match last_name_of(ds, v.branch_id)? {
+        Some(b) => Ok(check(p, name, &b, Level::Read, None).is_ok()),
+        None => Ok(p.admin_everywhere(name)),
+    }
+}
+
+/// Whether `p` may see request `r`: read access to both its target and its source, using
+/// core's current or final-at-deletion branch name by UUID (never stale request names).
+/// When a branch's final name cannot be established, only a dataset-wide unrestricted
+/// admin may see it.
+fn sees_request_until(
     p: &Principal,
     name: &str,
     ds: &Dataset,
     r: &ChangeRequest,
-    v: Option<&Vocabulary>,
+    o: &sparkles::guard::WriteOptions,
 ) -> ApiResult<bool> {
-    let target = match name_of(ds, r.target_id)? {
-        Some(t) => t,
-        None if !r.target.is_empty() => r.target.clone(),
-        None => match v.filter(|v| !v.branch.is_empty()) {
-            Some(v) => v.branch.clone(),
-            None => return Ok(false),
-        },
+    let target_ok = match last_name_of_until(ds, r.target_id, o)? {
+        Some(t) => check(p, name, &t, Level::Read, None).is_ok(),
+        None => p.admin_everywhere(name),
     };
-    if check(p, name, &target, Level::Read, None).is_err() {
+    if !target_ok {
         return Ok(false);
     }
-    let source = match name_of(ds, r.source_id)? {
-        Some(s) => s,
-        None if !r.source.is_empty() => r.source.clone(),
-        None => return Ok(false),
-    };
-    Ok(check(p, name, &source, Level::Read, None).is_ok())
+    match last_name_of_until(ds, r.source_id, o)? {
+        Some(s) => Ok(check(p, name, &s, Level::Read, None).is_ok()),
+        None => Ok(p.admin_everywhere(name)),
+    }
+}
+
+fn sees_request(p: &Principal, name: &str, ds: &Dataset, r: &ChangeRequest) -> ApiResult<bool> {
+    sees_request_until(p, name, ds, r, &sparkles::guard::WriteOptions::default())
 }
 
 fn roles_of(p: &Principal, v: &Vocabulary) -> Vec<Role> {
@@ -234,6 +268,7 @@ fn vocabulary_json(p: &Principal, name: &str, ds: &Dataset, v: &Vocabulary) -> A
 /// hold at the source's head.
 struct Now {
     source: Option<String>,
+    source_display: Option<String>,
     target: Option<String>,
     head: Option<u64>,
     approvals: Approvals,
@@ -251,32 +286,51 @@ fn now_of(
     deadline: Option<Instant>,
 ) -> Now {
     let mut unreadable = false;
+    let head_opts = sparkles::guard::WriteOptions {
+        deadline,
+        ..Default::default()
+    };
     let mut read = |id| {
-        name_of(ds, id).unwrap_or_else(|e| {
+        name_of_until(ds, id, &head_opts).unwrap_or_else(|e| {
             tracing::warn!(request = %r.id, branch = %id, error = ?e.into_response().status(), "a branch of a change request could not be read");
             unreadable = true;
             None
         })
     };
-    let source = read(r.source_id);
-    let target = read(r.target_id);
-    let head_opts = sparkles::guard::WriteOptions {
-        deadline,
-        ..Default::default()
-    };
-    let head = source.as_ref().and_then(|s| match head_of_until(ds, s, &head_opts) {
-        Ok((h, _)) => Some(h),
-        Err(e) => {
-            tracing::warn!(request = %r.id, branch = %s, error = ?e.into_response().status(), "the source of a change request could not be read");
-            unreadable = true;
-            None
-        }
+    let mut source = read(r.source_id);
+    let source_display = source.clone().or_else(|| {
+        last_name_of_until(ds, r.source_id, &head_opts)
+            .ok()
+            .flatten()
     });
-    if let Some(t) = target.as_ref()
-        && let Err(e) = head_of_until(ds, t, &head_opts)
-    {
-        tracing::warn!(request = %r.id, branch = %t, error = ?e.into_response().status(), "the release branch of a change request could not be read");
-        unreadable = true;
+    let mut target = read(r.target_id);
+    let head = if source.is_some() {
+        match head_of_id_until(ds, r.source_id, &head_opts) {
+            Ok(Some(h)) => Some(h),
+            Ok(None) => {
+                source = None;
+                None
+            }
+            Err(e) => {
+                tracing::warn!(request = %r.id, branch = %r.source_id, error = ?e.into_response().status(), "the source of a change request could not be read");
+                unreadable = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if target.is_some() {
+        match head_of_id_until(ds, r.target_id, &head_opts) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                target = None;
+            }
+            Err(e) => {
+                tracing::warn!(request = %r.id, branch = %r.target_id, error = ?e.into_response().status(), "the release branch of a change request could not be read");
+                unreadable = true;
+            }
+        }
     }
     let head = if unreadable { None } else { head };
     let approvals = match (v, head) {
@@ -294,6 +348,7 @@ fn now_of(
     };
     Now {
         source,
+        source_display,
         target,
         head,
         approvals,
@@ -318,7 +373,7 @@ fn request_json(
         "id": r.id,
         "vocabulary": r.vocabulary,
         "dataset": name,
-        "source": n.source.as_deref().unwrap_or(&r.source),
+        "source": n.source_display.as_deref().unwrap_or(&r.source),
         "sourceId": r.source_id,
         "sourceHead": n.head,
         "sourceGone": n.source.is_none(),
@@ -362,7 +417,7 @@ fn find(
         .cloned()
         .ok_or_else(|| no_request(id))?;
     let v = vocabulary_of(&b, &r).cloned();
-    if !sees_request(p, name, ds, &r, v.as_ref())? {
+    if !sees_request(p, name, ds, &r)? {
         return Err(no_request(id));
     }
     Ok((r, v))
@@ -376,9 +431,11 @@ fn vocabulary_of<'a>(b: &'a Body, r: &ChangeRequest) -> Option<&'a Vocabulary> {
 }
 
 /// Settle a merge intent that no merge of this process holds: a crash between a merge
-/// commit and the request's update, or an inline refusal. The request is merged iff the
-/// release branch now descends from `(source_id, m.head)` and the admission baseline did
-/// not. A transient lookup failure keeps the intent and returns `503`.
+/// commit and the request's update, or an inline refusal. Recovery matches direct merge
+/// records on the pinned release branch incarnation for the admitted commit slot
+/// (`target + 1` when `m.target` is recorded) rather than transitive ancestry, and never
+/// claims a commit already recorded on another request. A transient lookup failure keeps
+/// the intent and returns `503`.
 fn reconcile(st: &AppState, ds: &Dataset, id: &str, inline: bool) -> ApiResult<()> {
     let b = st.governance.read()?;
     let Some(r) = b.requests.iter().find(|r| r.id == id) else {
@@ -399,47 +456,107 @@ fn reconcile(st: &AppState, ds: &Dataset, id: &str, inline: bool) -> ApiResult<(
             ),
         )
     };
-    let merged =
-        match name_of(ds, r.target_id).map_err(|_| unreadable("branch table unavailable"))? {
-            None => false,
-            Some(t) => {
-                let (target_head, _) =
-                    head_of_until(ds, &t, &write_options()).map_err(|_| unreadable(&t))?;
-                let descends = ds
-                    .store
-                    .descends_from(
-                        r.target_id,
-                        target_head,
-                        sparkles::branch::CommitRef {
-                            branch_id: r.source_id,
-                            seq: m.head,
-                        },
-                    )
-                    .map_err(|e| unreadable(&e.to_string()))?;
-                !m.baseline && descends
-            }
-        };
+    let candidates = match head_of_id_until(ds, r.target_id, &write_options())
+        .map_err(|_| unreadable("release branch unavailable"))?
+    {
+        None => Vec::new(),
+        Some(_) if m.baseline => Vec::new(),
+        Some(target_head) => ds
+            .store
+            .merge_commits_of(
+                r.target_id,
+                target_head,
+                sparkles::branch::CommitRef {
+                    branch_id: r.source_id,
+                    seq: m.head,
+                },
+                m.target,
+            )
+            .map_err(|e| unreadable(&e.to_string()))?,
+    };
+    let dataset_id = r.dataset_id;
+    let target_id = r.target_id;
     st.governance.update_terminal(|b| -> ApiResult<()> {
-        let Some(r) = b.requests.iter_mut().find(|r| r.id == id) else {
+        let Some(cur) = b.requests.iter().find(|r| r.id == id) else {
             return Ok(());
         };
-        if r.merging.as_ref() != Some(&m) {
+        if cur.merging.as_ref() != Some(&m) {
             return Ok(());
         }
+        // If this is a legacy intent without a pinned admission target head and another
+        // request on the same release branch also carries a pending intent, preserve the
+        // ambiguity rather than attributing the commit to the wrong request.
+        if m.target.is_none()
+            && !candidates.is_empty()
+            && b.requests.iter().any(|x| {
+                x.id != id
+                    && x.dataset_id == dataset_id
+                    && x.target_id == target_id
+                    && x.merging.is_some()
+            })
+        {
+            return Err(unreadable(
+                "another pending merge intent shares this release branch",
+            ));
+        }
+        let claimed: HashSet<u64> = b
+            .requests
+            .iter()
+            .filter(|x| x.id != id && x.dataset_id == dataset_id && x.target_id == target_id)
+            .flat_map(|x| x.events.iter())
+            .filter(|e| e.kind == EventKind::Merged)
+            .filter_map(|e| e.commit)
+            .collect();
+        let matched = candidates.into_iter().find(|seq| !claimed.contains(seq));
+        let r = b
+            .requests
+            .iter_mut()
+            .find(|r| r.id == id)
+            .expect("found above");
         r.merging = None;
-        if merged {
+        if let Some(commit_seq) = matched {
             r.status = Status::Merged;
             let mut e = Event::new(EventKind::Merged, &m.by);
             e.head = Some(m.head);
+            e.commit = Some(commit_seq);
             e.body = Some(if inline {
                 "recorded from the release branch's history".into()
             } else {
-                "recorded after a restart: the merge commit is not known".into()
+                "recorded after a restart from the release branch's history".into()
             });
             push_event(r, e)?;
         }
         Ok(())
     })
+}
+
+/// Settle any non-live pending merge intents targeting `(did, target_id)` before admitting
+/// a new merge on that release branch. Refuses with `409 merge-in-progress` if another
+/// merge on the same release branch is actively running in this process.
+fn settle_target_intents(
+    st: &AppState,
+    ds: &Dataset,
+    did: uuid::Uuid,
+    target_id: uuid::Uuid,
+) -> ApiResult<()> {
+    let pending: Vec<String> = st
+        .governance
+        .read()?
+        .requests
+        .iter()
+        .filter(|x| x.dataset_id == did && x.target_id == target_id && x.merging.is_some())
+        .map(|x| x.id.clone())
+        .collect();
+    for other_id in pending {
+        if st.governance.merging_here(&other_id) {
+            return Err(conflict(
+                "merge-in-progress",
+                format!("change request {other_id} is being merged into this release branch"),
+            ));
+        }
+        reconcile(st, ds, &other_id, false)?;
+    }
+    Ok(())
 }
 
 /// Refuse an action on a request whose merge runs, after settling a stale intent.
@@ -811,17 +928,20 @@ async fn delete_vocabulary(
             return Err(no_vocabulary(&id));
         }
         let branch = name_of(&ds, v.branch_id)?;
-        let at = branch
-            .clone()
-            .unwrap_or_else(|| {
-                if v.branch.is_empty() {
-                    MAIN.to_string()
-                } else {
-                    v.branch.clone()
+        match last_name_of(&ds, v.branch_id)? {
+            Some(at) => {
+                check(&p, &name, &at, Level::Admin, None)?;
+                whole(&p, &name, &at)?;
+            }
+            None => {
+                if !p.admin_everywhere(&name) {
+                    return Err(forbidden(
+                        "forbidden",
+                        "admin access on all branches is required when the release branch name is unknown",
+                    ));
                 }
-            });
-        check(&p, &name, &at, Level::Admin, None)?;
-        whole(&p, &name, &at)?;
+            }
+        }
         let still_governed = st.governance.update_terminal(|b| -> ApiResult<bool> {
             let Some(cur) = b
                 .vocabularies
@@ -931,6 +1051,10 @@ async fn list_requests(
                 .map_or(rs.len(), |i| i + 1),
             None => 0,
         };
+        let list_opts = sparkles::guard::WriteOptions {
+            deadline: Some(deadline),
+            ..Default::default()
+        };
         let mut out = Vec::new();
         let mut next = None;
         let mut partial = false;
@@ -942,9 +1066,22 @@ async fn list_requests(
                 break;
             }
             let v = vocabulary_of(&b, r);
-            // a request whose visibility cannot be decided is left out
-            if !sees_request(&p, &name, &ds, r, v).unwrap_or(false) {
-                continue;
+            match sees_request_until(&p, &name, &ds, r, &list_opts) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) if Instant::now() >= deadline => {
+                    if scanned > 0 {
+                        next = Some(rs[start + scanned - 1].id.clone());
+                        partial = true;
+                        break;
+                    }
+                    return Err(err_code(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "branch-unreadable",
+                        "could not read the dataset's branch table within the listing budget",
+                    ));
+                }
+                Err(_) => continue,
             }
             let j = request_json(&st, &p, &name, &ds, r, v, false, Some(deadline));
             let state = j["state"].as_str().unwrap_or("");
@@ -1189,11 +1326,11 @@ async fn patch_request(
         let (r, _) = find(&st, &p, &ds, &name, &id)?;
         let r = settle(&st, &ds, &r)?;
         let did = of_dataset(&ds);
-        let source_branch =
-            name_of(&ds, r.source_id)?.or_else(|| (!r.source.is_empty()).then(|| r.source.clone()));
-        let target_branch =
-            name_of(&ds, r.target_id)?.or_else(|| (!r.target.is_empty()).then(|| r.target.clone()));
-        let terminal = body.status == Some(Status::Rejected);
+        let source_branch = last_name_of(&ds, r.source_id)?;
+        let target_branch = last_name_of(&ds, r.target_id)?;
+        let terminal = body.status == Some(Status::Rejected)
+            && body.title.is_none()
+            && body.description.is_none();
         let (r, v) = st.governance.update_maybe(
             terminal,
             |b| -> ApiResult<((ChangeRequest, Vocabulary), bool)> {
@@ -1211,18 +1348,17 @@ async fn patch_request(
                 let v = vocabulary_of(b, x)
                     .cloned()
                     .ok_or_else(|| no_vocabulary(&x.vocabulary))?;
-                let tgt = target_branch
-                    .as_deref()
-                    .or_else(|| (!v.branch.is_empty()).then_some(v.branch.as_str()));
                 let source_access = || match source_branch.as_deref() {
                     Some(s) => writes_source(&p, &name, s),
+                    None if p.admin_everywhere(&name) => Ok(()),
                     None => Err(forbidden(
                         "vocabulary-role-required",
                         "the source branch name is unknown",
                     )),
                 };
-                let release_access = || match tgt {
+                let release_access = || match target_branch.as_deref() {
                     Some(t) => writes_release(&p, &name, t),
+                    None if p.admin_everywhere(&name) => Ok(()),
                     None => Err(forbidden(
                         "vocabulary-role-required",
                         "the release branch name is unknown",
@@ -1417,7 +1553,12 @@ async fn review(
                 format!("the source branch of change request {id} no longer exists"),
             )
         })?;
-        let (head, _) = head_of(&ds, &source)?;
+        let head = head_of_id_until(&ds, r.source_id, &write_options())?.ok_or_else(|| {
+            conflict(
+                "source-gone",
+                format!("the source branch of change request {id} no longer exists"),
+            )
+        })?;
         let target = name_of(&ds, r.target_id)?.ok_or_else(|| {
             conflict(
                 "vocabulary-branch-gone",
@@ -1700,10 +1841,14 @@ async fn merge(
     if ask.dry_run || dry_run {
         return branches::execute(&st, &p, &name, ds, &headers, &v_json, op, o, true).await;
     }
-    if !st.governance.start_merge(&id) {
+    let did = of_dataset(&ds);
+    let target_id = r.target_id;
+    let (st_settle, ds_settle) = (st.clone(), ds.clone());
+    blocking(move || settle_target_intents(&st_settle, &ds_settle, did, target_id)).await?;
+    if !st.governance.start_merge(&id, did, target_id) {
         return Err(conflict(
             "merge-in-progress",
-            format!("change request {id} is being merged"),
+            format!("change request {id} or another request on its release branch is being merged"),
         ));
     }
     let live = Live {
@@ -1723,7 +1868,6 @@ async fn merge(
         vocabulary: v.id,
         source_id: r.source_id,
         target_id: r.target_id,
-        target,
         head,
         headers,
         v_json,
@@ -1796,6 +1940,15 @@ fn admit_with(
             format!("change request {id} is being merged"),
         ));
     }
+    let target_id = x.target_id;
+    if b.requests.iter().any(|o| {
+        o.id != id && o.dataset_id == did && o.target_id == target_id && o.merging.is_some()
+    }) {
+        return Err(conflict(
+            "merge-in-progress",
+            "another change request is being merged into this release branch",
+        ));
+    }
     let v = vocabulary_of(b, x).ok_or_else(|| no_vocabulary(&x.vocabulary))?;
     // Re-read configured user roles from live auth configuration so role changes made
     // before admission take effect immediately for the submitting caller too.
@@ -1855,7 +2008,6 @@ struct Merge {
     vocabulary: String,
     source_id: uuid::Uuid,
     target_id: uuid::Uuid,
-    target: String,
     head: u64,
     headers: HeaderMap,
     v_json: J,
@@ -1875,24 +2027,39 @@ impl Merge {
             vocabulary,
             source_id,
             target_id,
-            target,
             head,
             headers,
             v_json,
             op,
             o,
         } = self;
-        let (st2, p2, ds2, id2, me2, target2, did) = (
+        let (st2, p2, ds2, id2, me2, did, expect_target) = (
             st.clone(),
             p.clone(),
             ds.clone(),
             id.clone(),
             me.clone(),
-            target.clone(),
             of_dataset(&ds),
+            o.expect_target,
         );
-        let intent = blocking(move || {
-            let (target_head, _) = head_of_until(&ds2, &target2, &write_options())?;
+        let (intent, target_head) = blocking(move || {
+            let target_head =
+                head_of_id_until(&ds2, target_id, &write_options())?.ok_or_else(|| {
+                    conflict(
+                        "vocabulary-branch-gone",
+                        format!("the release branch of change request {id2} no longer exists"),
+                    )
+                })?;
+            if let Some(want) = expect_target
+                && want != target_head
+            {
+                return Err(conflict(
+                    "head-moved",
+                    format!(
+                        "the target head is commit {target_head}, not {want}; read the report again"
+                    ),
+                ));
+            }
             let baseline = ds2.store.descends_from(
                 target_id,
                 target_head,
@@ -1901,7 +2068,7 @@ impl Merge {
                     seq: head,
                 },
             )?;
-            st2.governance.update_terminal(|b| {
+            let intent = st2.governance.update_terminal(|b| {
                 admit_with(
                     b,
                     &st2,
@@ -1913,9 +2080,14 @@ impl Merge {
                     baseline,
                     &me2,
                 )
-            })
+            })?;
+            Ok((intent, target_head))
         })
         .await?;
+        let mut o = o;
+        let mut v_json = v_json;
+        o.expect_target = Some(target_head);
+        v_json["expect"]["target"] = json!(target_head);
         let res =
             branches::execute(&st, &p, &name, ds.clone(), &headers, &v_json, op, o, false).await;
         let landed = match res {
