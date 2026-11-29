@@ -1621,7 +1621,7 @@ fn profiles_of(a: &Map<String, J>) -> Result<Vec<Profile>> {
 ///   (a list such as `class,property`), `lang` (the caller's languages, most preferred
 ///   first), `limit`, `offset`, `fuzzy` and `definitions`.
 /// - `classify`: the OWL 2 EL classification of `POST /$/ontology/{ds}/classify`, with
-///   `assertions`, `target` and `message` (write the taxonomy to that graph), `about` (a
+///   `assertions` (true by default, false for the terminology alone), `target` and `message` (write the taxonomy to that graph), `about` (a
 ///   class to describe), `nodes` (list the taxonomy's nodes), `limit`, `offset`,
 ///   `threads`, `partial` (answer what a run stopped part way proved) and `expansion`
 ///   (`cautious` or `eager`).
@@ -1905,7 +1905,7 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             let about = string(a, "about")?
                 .map(|s| s.trim_start_matches('<').trim_end_matches('>').to_string());
             let c = ClassifyRequest {
-                assertions: boolean(a, "assertions")?.unwrap_or(false),
+                assertions: boolean(a, "assertions")?.unwrap_or(true),
                 threads: number(a, "threads", 0, 1024)?.unwrap_or(0),
                 target: string(a, "target")?.map(graph_ref).transpose()?,
                 message: string(a, "message")?.map(str::to_string),

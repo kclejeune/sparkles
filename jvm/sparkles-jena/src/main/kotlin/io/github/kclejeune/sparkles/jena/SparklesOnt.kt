@@ -767,7 +767,8 @@ public data class DlQuery @JvmOverloads public constructor(
 
 /** What a classification answers besides its counts, and where it writes the taxonomy. */
 public data class ClassifyQuery @JvmOverloads public constructor(
-    public val assertions: Boolean = false,
+    /** classify with the assertions the store holds, the default; false classifies the terminology alone */
+    public val assertions: Boolean = true,
     public val about: String? = null,
     public val nodes: Boolean = false,
     public val limit: Int = 100,
@@ -813,7 +814,8 @@ public data class ClassifyQuery @JvmOverloads public constructor(
         mask: Int,
         @Suppress("UNUSED_PARAMETER") marker: kotlin.jvm.internal.DefaultConstructorMarker?,
     ) : this(
-        assertions = if (mask and 0x0001 != 0) false else assertions,
+        // an omitted selector reads the assertions, as the primary constructor does
+        assertions = if (mask and 0x0001 != 0) true else assertions,
         about = if (mask and 0x0002 != 0) null else about,
         nodes = if (mask and 0x0004 != 0) false else nodes,
         limit = if (mask and 0x0008 != 0) 100 else limit,

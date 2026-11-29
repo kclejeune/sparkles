@@ -390,6 +390,7 @@ describe('one pinned class frame', () => {
     const post = calls[1];
     expect(post.url.searchParams.get('at')).toBe('commit:7');
     expect(JSON.parse(String(post.init.body))).toMatchObject({
+      assertions: false,
       projection: 'frame',
       about: 'urn:A',
       graph: 'urn:open',

@@ -111,6 +111,7 @@ describe('explicit legacy classification tree pages', () => {
     expect(calls[0].body).toMatchObject({
       graph: 'default',
       imports: true,
+      assertions: false,
       nodes: true,
       partial: true,
       expansion: 'eager',

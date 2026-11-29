@@ -1518,6 +1518,7 @@ export class Administration {
         o: OntologySelection &
           UpdateOptions & {
             at?: string | number | bigint;
+            /** classify with the assertions the store holds, the default; false classifies the terminology alone */
             assertions?: boolean;
             /** classify by the OWL 2 EL rules alone, as ELK does */
             elOnly?: boolean;

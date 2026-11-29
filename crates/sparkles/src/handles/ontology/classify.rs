@@ -71,11 +71,16 @@ pub const CACHE_MAX_BYTES: usize = 1 << 30;
 
 const PROV: &str = "http://www.w3.org/ns/prov#";
 
-/// What a classification covers and where it writes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a classification covers and where it writes. The default classifies the whole
+/// ontology, the terminology with the assertions the store holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassifyRequest {
-    /// also classify with the assertions the store holds, which can make the ontology
-    /// inconsistent; such a run is never kept by the dataset
+    /// classify with the assertions the store holds, which the default does and which can
+    /// make the ontology inconsistent. False classifies the terminology alone, and any
+    /// assertion with logical content then counts as left out. The dataset keeps a run
+    /// with the assertions only when none of them has logical content and every one maps
+    /// to an axiom, since its answer is then the run of the terminology alone, which the
+    /// dataset keeps and the answer reports as its source.
     pub assertions: bool,
     /// the worker threads asked for (0: the most one call of the algorithm pool may
     /// take); the algorithm pool admits them
@@ -112,6 +117,23 @@ pub struct ClassifyRequest {
     /// every class is then incomplete and the consistency unknown when something is left
     /// out ([`sparkles_owl::classify::Limits::coverage`])
     pub skip_coverage: bool,
+}
+
+impl Default for ClassifyRequest {
+    fn default() -> Self {
+        Self {
+            assertions: true,
+            threads: 0,
+            target: None,
+            message: None,
+            about: None,
+            el_only: false,
+            partial: false,
+            expansion: Expansion::default(),
+            strict: false,
+            skip_coverage: false,
+        }
+    }
 }
 
 /// The code of a strict classification's refusal ([`ClassifyRequest::strict`]), whose
@@ -562,11 +584,26 @@ impl Ontologies {
         opts.graphs = opts.graphs.as_ref().map(|access| access.bound(&snap));
         let o = self.open_at(&snap, req, &opts)?;
         // a run that skips the modules' pass answers differently, so it is not kept
-        let shared = self.can_keep(&o, &opts)
-            && opts.graphs.is_none()
-            && snap.cacheable
-            && !c.assertions
-            && !c.skip_coverage;
+        let keepable =
+            self.can_keep(&o, &opts) && opts.graphs.is_none() && snap.cacheable && !c.skip_coverage;
+        // The run the caller asked for, whose flag the write's check of later commits
+        // reads. A run with assertions that add nothing answers as the kept run of the
+        // terminology alone.
+        let asked = c;
+        let terminology;
+        let c = if c.assertions
+            && keepable
+            && self.assertions_add_nothing(req, &o, c.el_only, &opts)?
+        {
+            terminology = ClassifyRequest {
+                assertions: false,
+                ..c.clone()
+            };
+            &terminology
+        } else {
+            c
+        };
+        let shared = keepable && !c.assertions;
         // a pinned read of an older commit reuses that commit's kept result, and on a
         // miss classifies without replacing the head's
         let keep = shared && self.may_replace_kept(&snap);
@@ -593,7 +630,10 @@ impl Ontologies {
             let mut unread = Unmapped::default();
             if c.assertions {
                 o.assertions_with_memory(&opts, Some(&work), |ax, t, _| {
-                    match ax {
+                    match classified(ax, t) {
+                        // only the logical axioms are classified, so an annotation is
+                        // neither kept nor charged
+                        Some(ax) if !logical(&ax.kind) => {}
                         Some(ax) => {
                             stage_assertion(&work, &ax)?;
                             assertions.push(ax);
@@ -623,10 +663,14 @@ impl Ontologies {
             let (out, excluded) = {
                 let seen = RefCell::new(None);
                 let refused = RefCell::new(None);
-                stage_unmapped(&o, &unread, &work)?;
+                let rules = o.ontology.rule_triples(&opts)?;
+                stage_unmapped(&o, rules, &unread, &work)?;
                 let mut dropped = dropped_assertions(&o, &opts, &seen, &work, &refused);
                 let dropped = (!c.assertions).then_some(&mut dropped as &mut Dropped<'_>);
-                let unmapped = || unmapped_of(&o.ontology, &unread, &seen);
+                let unmapped = || {
+                    let listed = rules.sample.iter().map(|i| &o.ontology.triples[*i]);
+                    classified_unmapped(&o.ontology, rules.count, listed, &unread, &seen)
+                };
                 let answer = classify_once_working(&axioms, c, &opts, dropped, &unmapped, &work);
                 if let Some(error) = refused.borrow_mut().take() {
                     return Err(error);
@@ -695,9 +739,51 @@ impl Ontologies {
                 ..opts
             };
             classified.written =
-                Some(self.write_taxonomy(req, &classified, target, c, &write_opts)?);
+                Some(self.write_taxonomy(req, &classified, target, asked, &write_opts)?);
         }
         Ok(classified)
+    }
+
+    /// Whether the assertions of `o` add nothing to its terminology: none has logical
+    /// content and every one maps to an axiom. A run with the assertions then reads the
+    /// same logical axioms and the same unmapped triples as the run of the terminology
+    /// alone, which reads every assertion and finds nothing to count as left out, so the
+    /// two answer alike. The kept run of the terminology at this commit, when there is
+    /// one, read every assertion up to the first that has logical content or maps to no
+    /// axiom, and answers without a read of its own.
+    fn assertions_add_nothing(
+        &self,
+        req: &OntologyRequest,
+        o: &Opened,
+        el_only: bool,
+        opts: &QueryOptions,
+    ) -> Result<bool> {
+        if let Some(p) = self.kept_publication_at(req, o, el_only)
+            && !p.classification.stats.coverage_stopped
+        {
+            let terminology = o
+                .ontology
+                .unmapped
+                .iter()
+                .filter(|i| !is_rdfs_property(&o.ontology.triples[**i]))
+                .count()
+                + o.ontology.rule_triples(opts)?.count;
+            let not_read = p.excluded.iter().any(|e| {
+                matches!(&e.gap, sparkles_owl::classify::Gap::Outside { rule, .. }
+                    if rule == sparkles_owl::classify::NOT_READ)
+            });
+            return Ok(!not_read && p.classification.unmapped.count == terminology);
+        }
+        // A read of the assertions maps no declaration, so every logical axiom it gives
+        // is one the run with the assertions classifies. The read decodes each triple
+        // under the request's memory budget, as the run's own read does.
+        let work = working(opts, o);
+        let mut clean = true;
+        o.assertions_with_memory(opts, Some(&work), |ax, t, _| {
+            clean = classified(ax, t).is_some_and(|ax| !logical(&ax.kind));
+            Ok(clean)
+        })?;
+        Ok(clean)
     }
 
     /// Whether a run at `snap` may replace the dataset's kept classification state. A
@@ -776,9 +862,13 @@ impl Ontologies {
             let seen = RefCell::new(None);
             let refused = RefCell::new(None);
             let none = Unmapped::default();
-            stage_unmapped(o, &none, &work)?;
+            let rules = o.ontology.rule_triples(opts)?;
+            stage_unmapped(o, rules, &none, &work)?;
             let mut dropped = dropped_assertions(o, opts, &seen, &work, &refused);
-            let unmapped = || unmapped_of(&o.ontology, &none, &seen);
+            let unmapped = || {
+                let listed = rules.sample.iter().map(|i| &o.ontology.triples[*i]);
+                classified_unmapped(&o.ontology, rules.count, listed, &none, &seen)
+            };
             e.stage_input(o, 0, &work)?;
             let answer = e.run_over(o, Vec::new(), |s, axioms, changes| {
                 run(
@@ -996,6 +1086,10 @@ impl Ontologies {
             graph: Some(target.clone()),
             message: c.message.clone(),
         };
+        #[cfg(test)]
+        if let Some(before) = BEFORE_TAXONOMY_WRITE.with(|h| h.borrow_mut().take()) {
+            before();
+        }
         let read_commit = cl.opened.snapshot.commit;
         let read_kinds = kinds_of(&cl.opened);
         let mut classified_req = req.clone();
@@ -1147,6 +1241,10 @@ thread_local! {
     /// Makes the next kept classification on this thread answer as one whose modules'
     /// pass the deadline stopped.
     pub(super) static FORCE_COVERAGE_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs once on this thread after the classification and before its taxonomy write
+    /// takes the writer.
+    #[allow(clippy::type_complexity)]
+    pub(super) static BEFORE_TAXONOMY_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The threads of a classification, from the algorithm pool. A caller takes them before
@@ -1183,7 +1281,7 @@ pub(crate) fn classify_once(
     classify_once_working(axioms, c, opts, dropped, unmapped, &work)
 }
 
-fn classify_once_working(
+pub(crate) fn classify_once_working(
     axioms: &[&AxiomKind],
     c: &ClassifyRequest,
     opts: &QueryOptions,
@@ -1223,7 +1321,7 @@ pub(super) fn dropped_assertions<'o>(
 ) -> impl FnMut(&mut dyn FnMut(&AxiomKind) -> bool) -> bool + 'o {
     move |f| {
         let result = o.assertions_with_memory(opts, Some(work), |ax, t, _| {
-            Ok(match ax {
+            Ok(match classified(ax, t) {
                 Some(ax) => {
                     if logical(&ax.kind) && !matches!(&ax.kind, AxiomKind::Declaration(_)) {
                         // Coverage may keep one cloned logical axiom as its witness.
@@ -1249,6 +1347,27 @@ pub(super) fn dropped_assertions<'o>(
     }
 }
 
+/// The SWRL namespace, whose rules the RDF reader does not read as rules.
+const SWRL: &str = "http://www.w3.org/2003/11/swrl#";
+
+/// Whether a triple belongs to a SWRL rule in RDF: its predicate is in the SWRL namespace,
+/// or it types its subject with a SWRL class, such as `swrl:Imp`, `swrl:ClassAtom` or
+/// `swrl:Variable`.
+pub(crate) fn rule_triple(t: &Triple) -> bool {
+    rule_triple_ref(t.predicate.as_str(), t.object.as_ref())
+}
+
+/// The axiom that a classification reads from an assertion triple, which is the axiom the
+/// triple maps to, except that a triple of a SWRL rule maps to none. A lenient read maps a
+/// rule and its atoms to assertions about anonymous individuals. The rule's atom lists
+/// already map to no axiom, but SWRL triples without a list, such as a `swrl:Imp` or
+/// `swrl:Variable` typing alone, would read as assertions in an answer that ignores the
+/// rule. As triples that map to no axiom, a rule's triples leave the answer incomplete
+/// whatever its lists hold, and a strict run refuses it.
+pub(crate) fn classified<T>(ax: Option<T>, t: &Triple) -> Option<T> {
+    if rule_triple(t) { None } else { ax }
+}
+
 fn triple_copy_bytes(triple: &Triple) -> u64 {
     256 + sparkles_owl::read::triple_payload(triple) as u64
 }
@@ -1261,18 +1380,24 @@ pub(super) fn unmapped_bytes(unmapped: &Unmapped) -> usize {
         .sum()
 }
 
-fn stage_unmapped(o: &Opened, unread: &Unmapped, work: &Working) -> Result<()> {
+fn stage_unmapped(
+    o: &Opened,
+    rules: &RuleTriples,
+    unread: &Unmapped,
+    work: &Working,
+) -> Result<()> {
     let bytes = o
         .ontology
         .unmapped
         .iter()
         .map(|i| &o.ontology.triples[*i])
         .filter(|t| !is_rdfs_property(t))
+        .chain(rules.sample.iter().map(|i| &o.ontology.triples[*i]))
         .chain(&unread.triples)
         .take(sparkles_owl::classify::UNMAPPED_LISTED)
         .map(triple_copy_bytes)
-        .sum::<u64>();
-    work.lock().grow(bytes * 2)
+        .fold(0u64, u64::saturating_add);
+    work.lock().grow(bytes.saturating_mul(2))
 }
 
 fn is_rdfs_property(t: &Triple) -> bool {
@@ -1300,6 +1425,636 @@ pub(super) fn unmapped_of(
         )
         .merge(unread)
         .extend(seen.borrow().as_ref())
+}
+
+/// The triples of SWRL rules ([`rule_triple`]) that the read of an ontology took with the
+/// terminology and mapped to axioms. A predicate in the SWRL namespace that the ontology
+/// declares an annotation property is read with the terminology, and its triples map to
+/// annotation assertions, which a classification drops as having no logical content, so
+/// the assertion stream never sees them. `count` is how many there are and `sample` holds
+/// the indices of the first [`UNMAPPED_LISTED`] of them, as many as a report lists, so
+/// what a search keeps does not grow with the ontology.
+#[derive(Debug, Default)]
+pub(crate) struct RuleTriples {
+    pub(crate) count: usize,
+    pub(crate) sample: Vec<usize>,
+}
+
+impl RuleTriples {
+    /// The most that a [`RuleTriples`] holds, which the owner of the ontology charges
+    /// before the search.
+    pub(crate) const BYTES: u64 =
+        (size_of::<RuleTriples>() + UNMAPPED_LISTED * size_of::<usize>()) as u64;
+}
+
+const UNMAPPED_LISTED: usize = sparkles_owl::classify::UNMAPPED_LISTED;
+
+/// How many triples or axioms a search for the triples of SWRL rules passes between two
+/// checks of the request's cancellation and deadline.
+const RULE_POLL: usize = 1 << 14;
+
+/// The [`RuleTriples`] of `o`, found in one pass over its triples that steps through the
+/// read's unmapped triples, which the read lists in order, so as not to count one of
+/// them again. The pass keeps nothing but the bounded sample and checks the request's
+/// cancellation and deadline as it goes. An ontology read from axioms holds no triples,
+/// and [`file_rule_triples_for_report`] searches its axioms instead.
+pub(crate) fn rule_triples_of(
+    o: &sparkles_owl::read::Ontology,
+    opts: &QueryOptions,
+) -> Result<RuleTriples> {
+    debug_assert!(o.unmapped.is_sorted());
+    let mut rules = RuleTriples::default();
+    let mut unmapped = o.unmapped.iter().copied().peekable();
+    for (i, t) in o.triples.iter().enumerate() {
+        if i.is_multiple_of(RULE_POLL) {
+            check(opts)?;
+        }
+        if !rule_triple(t) {
+            continue;
+        }
+        while unmapped.next_if(|u| *u < i).is_some() {}
+        if unmapped.next_if_eq(&i).is_some() {
+            continue;
+        }
+        if rules.sample.len() < UNMAPPED_LISTED {
+            if rules.sample.is_empty() {
+                rules.sample.reserve_exact(UNMAPPED_LISTED);
+            }
+            rules.sample.push(i);
+        }
+        rules.count += 1;
+    }
+    Ok(rules)
+}
+
+/// The rule triples found for a file ([`file_rule_triples_for_report`]), together with
+/// which entries in [`unmapped`](Self::unmapped) carry generated blank-node subjects so
+/// that later report additions can avoid aliasing them.
+pub(crate) struct FileRules {
+    pub(crate) unmapped: Unmapped,
+    fresh: [Option<u64>; UNMAPPED_LISTED],
+}
+
+impl FileRules {
+    /// Re-assigns generated blank-node labels in `out` when `extra` (such as an unmapped
+    /// assertion noticed after the rule scan) carries a blank node that could alias one
+    /// already chosen for the leading rule triples.
+    pub(crate) fn avoid_collision(&self, out: &mut Unmapped, extra: Option<&Triple>) {
+        let Some(extra) = extra else {
+            return;
+        };
+        let rules_len = self.unmapped.triples.len().min(out.triples.len());
+        if rules_len == 0 || !self.fresh[..rules_len].iter().any(Option::is_some) {
+            return;
+        }
+        let collides = |b: &oxrdf::BlankNode| {
+            out.triples[..rules_len]
+                .iter()
+                .zip(&self.fresh[..rules_len])
+                .any(|(t, fresh)| {
+                    fresh.is_some()
+                        && matches!(&t.subject, oxrdf::NamedOrBlankNode::BlankNode(s) if s == b)
+                })
+        };
+        let extra_collides = matches!(&extra.subject, oxrdf::NamedOrBlankNode::BlankNode(b) if collides(b))
+            || matches!(&extra.object, oxrdf::Term::BlankNode(b) if collides(b));
+        if !extra_collides {
+            return;
+        }
+        let (rule_part, rest) = out.triples.split_at_mut(rules_len);
+        assign_fresh_labels(
+            rule_part,
+            &self.fresh[..rules_len],
+            &[rest, std::slice::from_ref(extra)],
+        );
+    }
+}
+
+/// Formats `"rule{k}"` into a fixed stack buffer without heap allocation.
+fn format_rule_label(k: u64, buf: &mut [u8; 24]) -> &str {
+    buf[..4].copy_from_slice(b"rule");
+    let mut digits = [0u8; 20];
+    let mut n = k;
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let len = digits.len() - start;
+    buf[4..4 + len].copy_from_slice(&digits[start..]);
+    std::str::from_utf8(&buf[..4 + len]).expect("ASCII rule label")
+}
+
+/// Whether `candidate` already appears as a source blank-node label in `triples`
+/// (excluding subjects marked fresh) or in any slice of `extra_avoid`.
+fn label_in_use(
+    candidate: &str,
+    triples: &[Triple],
+    fresh_subjects: &[Option<u64>],
+    extra_avoid: &[&[Triple]],
+) -> bool {
+    for (t, fresh) in triples.iter().zip(fresh_subjects.iter()) {
+        if fresh.is_none()
+            && matches!(&t.subject, oxrdf::NamedOrBlankNode::BlankNode(b) if b.as_str() == candidate)
+        {
+            return true;
+        }
+        if matches!(&t.object, oxrdf::Term::BlankNode(b) if b.as_str() == candidate) {
+            return true;
+        }
+    }
+    for extra in extra_avoid {
+        for t in *extra {
+            if matches!(&t.subject, oxrdf::NamedOrBlankNode::BlankNode(b) if b.as_str() == candidate)
+                || matches!(&t.object, oxrdf::Term::BlankNode(b) if b.as_str() == candidate)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Assigns `rule{k}` blank-node labels to generated subjects in `triples`, preserving
+/// grouping by fresh ID while avoiding every source blank-node label present in
+/// `triples` (both subject and object positions) and in `extra_avoid`. Uses fixed
+/// stack scratch bounded by [`UNMAPPED_LISTED`] so label assignment allocates no
+/// unbudgeted scratch tables.
+fn assign_fresh_labels(
+    triples: &mut [Triple],
+    fresh_subjects: &[Option<u64>],
+    extra_avoid: &[&[Triple]],
+) {
+    assert_eq!(triples.len(), fresh_subjects.len());
+    assert!(triples.len() <= UNMAPPED_LISTED);
+    if !fresh_subjects.iter().any(Option::is_some) {
+        return;
+    }
+    let mut assigned = [(0u64, 0u64); UNMAPPED_LISTED];
+    let mut assigned_len = 0usize;
+    let mut chosen = [None; UNMAPPED_LISTED];
+    let mut next: u64 = 1;
+    let mut buf = [0u8; 24];
+    for (idx, fresh) in fresh_subjects.iter().enumerate() {
+        let Some(id) = *fresh else {
+            continue;
+        };
+        if let Some(&(_, k)) = assigned[..assigned_len]
+            .iter()
+            .find(|&&(seen, _)| seen == id)
+        {
+            chosen[idx] = Some(k);
+            continue;
+        }
+        let k = loop {
+            let candidate = next;
+            next += 1;
+            let label = format_rule_label(candidate, &mut buf);
+            if !label_in_use(label, triples, fresh_subjects, extra_avoid) {
+                break candidate;
+            }
+        };
+        assigned[assigned_len] = (id, k);
+        assigned_len += 1;
+        chosen[idx] = Some(k);
+    }
+    for (t, k) in triples.iter_mut().zip(chosen) {
+        if let Some(k) = k {
+            let label = format_rule_label(k, &mut buf);
+            if !matches!(&t.subject, oxrdf::NamedOrBlankNode::BlankNode(b) if b.as_str() == label) {
+                t.subject = oxrdf::BlankNode::new_unchecked(label).into();
+            }
+        }
+    }
+}
+
+/// Test shorthand for [`file_rule_triples_for_report`] with no external triples to
+/// avoid, returning only the reported [`Unmapped`] summary.
+#[cfg(test)]
+pub(crate) fn file_rule_triples(
+    o: &sparkles_owl::read::Ontology,
+    opts: &QueryOptions,
+    work: &Working,
+) -> Result<Unmapped> {
+    file_rule_triples_for_report(o, opts, work, &[]).map(|r| r.unmapped)
+}
+
+/// The triples of SWRL rules that the terminology of a file mapped to axioms, counted,
+/// with copies of the first [`UNMAPPED_LISTED`] of them, as a classification of the file
+/// reports them. An ontology read from triples gives them by [`rule_triples_of`]. An
+/// ontology read from axioms, such as a functional-style document or the document of a
+/// chained command, holds no triples, so [`AxiomRules`] counts the rule triples that the
+/// header and the axioms of the terminology would write, as a read of the written triples
+/// would, without writing them, choosing generated blank-node labels that avoid any
+/// source blank-node labels in `avoid`. The search and the copies it keeps are charged
+/// to `work` before they are made, and it checks the request's cancellation and deadline
+/// as it goes.
+pub(crate) fn file_rule_triples_for_report(
+    o: &sparkles_owl::read::Ontology,
+    opts: &QueryOptions,
+    work: &Working,
+    avoid: &[&[Triple]],
+) -> Result<FileRules> {
+    if !o.triples.is_empty() {
+        let mut out = Unmapped::default();
+        work.lock().grow(RuleTriples::BYTES)?;
+        let rules = rule_triples_of(o, opts)?;
+        for t in rules.sample.iter().map(|i| &o.triples[*i]) {
+            work.lock().grow(triple_copy_bytes(t))?;
+            out.push(t);
+        }
+        out.count = rules.count;
+        out.truncated = rules.count > out.triples.len();
+        // the sample of indices is dropped here, and the copies stay charged
+        let mut work = work.lock();
+        let kept = work.bytes().saturating_sub(RuleTriples::BYTES);
+        work.shrink_to(kept);
+        return Ok(FileRules {
+            unmapped: out,
+            fresh: [None; UNMAPPED_LISTED],
+        });
+    }
+    let mut rules = AxiomRules {
+        opts,
+        work,
+        steps: 0,
+        seen: FxHashSet::default(),
+        seen_bytes: 0,
+        nodes: 0,
+        fresh_subjects: [None; UNMAPPED_LISTED],
+        out: Unmapped::default(),
+    };
+    let header = &o.header;
+    match &header.iri {
+        Some(iri) => {
+            let node = oxrdf::NamedOrBlankNodeRef::from(iri.as_ref());
+            rules.annotations(&header.annotations, Subject::Shared(node))?;
+        }
+        None => {
+            if !header.annotations.is_empty() {
+                let node = rules.node();
+                rules.annotations(&header.annotations, node)?;
+            }
+        }
+    }
+    for ax in o.axioms.keys() {
+        rules.axiom(ax)?;
+    }
+    #[cfg(test)]
+    RULE_STEPS.with(|n| n.set(rules.steps));
+    // the set of the triples seen is dropped here, and the copies stay charged
+    let AxiomRules {
+        seen,
+        seen_bytes,
+        fresh_subjects,
+        mut out,
+        ..
+    } = rules;
+    drop(seen);
+    let mut work = work.lock();
+    let kept = work.bytes().saturating_sub(seen_bytes);
+    work.shrink_to(kept);
+    drop(work);
+    let len = out.triples.len();
+    assign_fresh_labels(&mut out.triples, &fresh_subjects[..len], avoid);
+    Ok(FileRules {
+        unmapped: out,
+        fresh: fresh_subjects,
+    })
+}
+
+/// The subject of the triples that a set of annotations writes: a node of the ontology,
+/// which other axioms can write too, or the blank node numbered `n` that the writer makes
+/// for one annotated axiom, annotation or anonymous ontology.
+#[derive(Clone, Copy)]
+enum Subject<'a> {
+    Shared(oxrdf::NamedOrBlankNodeRef<'a>),
+    Fresh(u64),
+}
+
+/// A count of the triples of SWRL rules ([`rule_triple`]) that the header and axioms of an
+/// ontology read from axioms would write, as [`sparkles_owl::write`] writes them, made from
+/// the borrowed terms of the axioms without writing them. A triple of an axiom or of the
+/// header whose terms the ontology holds, such as an annotation assertion's, is counted
+/// once, as a graph holds it once, however many annotated axioms write it. The table of
+/// those seen is charged to `work` before it grows, with the old table still charged
+/// while the new one is made. A triple of the blank node that the writer makes for an
+/// annotated axiom or annotation is the writer's own, so each distinct property and value
+/// on that node counts once, and the copies that a report keeps share a label for each
+/// such node that avoids source blank-node labels in the report. A kept copy is charged
+/// to `work` before it is made.
+struct AxiomRules<'a, 'o> {
+    opts: &'a QueryOptions,
+    work: &'a Working,
+    steps: usize,
+    seen: FxHashSet<oxrdf::TripleRef<'o>>,
+    /// what the table of `seen` holds, as charged, which the search releases when it
+    /// drops the set
+    seen_bytes: u64,
+    /// the writer's blank nodes numbered so far
+    nodes: u64,
+    /// for each listed copy in `out.triples`, `Some(n)` when its subject is
+    /// `Subject::Fresh(n)` and `None` for a source subject
+    fresh_subjects: [Option<u64>; UNMAPPED_LISTED],
+    out: Unmapped,
+}
+
+/// Whether the triple `_ p o` belongs to a SWRL rule in RDF ([`rule_triple`]).
+fn rule_triple_ref(p: &str, o: oxrdf::TermRef<'_>) -> bool {
+    p.starts_with(SWRL)
+        || p == vocab::RDF_TYPE
+            && matches!(o, oxrdf::TermRef::NamedNode(c) if c.as_str().starts_with(SWRL))
+}
+
+fn term_ref_bytes(t: oxrdf::TermRef<'_>) -> u64 {
+    (match t {
+        oxrdf::TermRef::NamedNode(n) => n.as_str().len(),
+        oxrdf::TermRef::BlankNode(b) => b.as_str().len(),
+        oxrdf::TermRef::Literal(l) => {
+            l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len)
+        }
+        #[allow(unreachable_patterns)]
+        _ => 0,
+    }) as u64
+}
+
+impl<'a, 'o> AxiomRules<'a, 'o> {
+    /// Counts a step of the search and checks the request every [`RULE_POLL`] steps.
+    fn step(&mut self) -> Result<()> {
+        self.steps += 1;
+        if self.steps.is_multiple_of(RULE_POLL) {
+            check(self.opts)?;
+        }
+        Ok(())
+    }
+
+    /// A blank node of the writer's own, numbered in turn.
+    fn node(&mut self) -> Subject<'o> {
+        self.nodes += 1;
+        Subject::Fresh(self.nodes)
+    }
+
+    /// Room in the table of the triples seen for one more, charged before the table grows.
+    /// The new table is charged while the old one is still held, and the old one's charge
+    /// is released once the new one replaces it.
+    fn reserve_seen(&mut self) -> Result<()> {
+        use sparkles_budget::sizes::{table_bytes_for, table_grown};
+        let cap = self.seen.capacity();
+        let grown = table_grown(cap, self.seen.len(), 1);
+        if grown == cap {
+            return Ok(());
+        }
+        let bytes = table_bytes_for::<oxrdf::TripleRef<'o>>(grown) as u64;
+        self.work.lock().grow(bytes)?;
+        self.seen.reserve(1);
+        debug_assert_eq!(self.seen.capacity(), grown);
+        let mut work = self.work.lock();
+        let kept = work.bytes().saturating_sub(self.seen_bytes);
+        work.shrink_to(kept);
+        self.seen_bytes = bytes;
+        Ok(())
+    }
+
+    /// Counts `s p o` when it is a rule triple. A triple of a shared subject counts once.
+    fn triple(&mut self, s: Subject<'o>, p: &'o str, o: oxrdf::TermRef<'o>) -> Result<()> {
+        if !rule_triple_ref(p, o) {
+            return Ok(());
+        }
+        let p = oxrdf::NamedNodeRef::new_unchecked(p);
+        if let Subject::Shared(s) = s {
+            let t = oxrdf::TripleRef::new(s, p, o);
+            if self.seen.contains(&t) {
+                return Ok(());
+            }
+            self.reserve_seen()?;
+            self.seen.insert(t);
+        }
+        self.out.count += 1;
+        if self.out.triples.len() >= UNMAPPED_LISTED {
+            self.out.truncated = true;
+            return Ok(());
+        }
+        let subject_bytes = match s {
+            Subject::Shared(s) => term_ref_bytes(s.into()),
+            Subject::Fresh(_) => 24,
+        };
+        let bytes = 256u64
+            .saturating_add(subject_bytes)
+            .saturating_add(p.as_str().len() as u64)
+            .saturating_add(term_ref_bytes(o));
+        self.work.lock().grow(bytes)?;
+        let idx = self.out.triples.len();
+        let (subject, fresh_id): (oxrdf::NamedOrBlankNode, Option<u64>) = match s {
+            Subject::Shared(s) => (s.into_owned(), None),
+            Subject::Fresh(n) => (oxrdf::BlankNode::new_unchecked("r").into(), Some(n)),
+        };
+        self.fresh_subjects[idx] = fresh_id;
+        #[cfg(test)]
+        RULE_COPIES.with(|n| n.set(n.get() + 1));
+        self.out
+            .triples
+            .push(Triple::new(subject, p.into_owned(), o.into_owned()));
+        Ok(())
+    }
+
+    /// The rule triples of `annotations` on `s`, and of the annotations of each, which
+    /// the writer puts on a blank node of its own. The set orders siblings by property
+    /// and value, so repeating the same property and value with distinct nested
+    /// annotations writes that main triple once to the graph while each nested set keeps
+    /// its own annotation node.
+    fn annotations(
+        &mut self,
+        annotations: &'o std::collections::BTreeSet<sparkles_owl::Annotation>,
+        s: Subject<'o>,
+    ) -> Result<()> {
+        let mut prev: Option<(&'o str, oxrdf::TermRef<'o>)> = None;
+        for a in annotations {
+            self.step()?;
+            let prop = a.property.as_str();
+            let val = annotation_value_ref(&a.value);
+            if prev != Some((prop, val)) {
+                prev = Some((prop, val));
+                self.triple(s, prop, val)?;
+            }
+            if !a.annotations.is_empty() {
+                let node = self.node();
+                self.annotations(&a.annotations, node)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The rule triples of the annotations of an axiom that the writer annotates `times`
+    /// times, once for each of its main triples and each time on a node of its own. One
+    /// walk counts those of one node. Later walks are made only while the report has
+    /// room for their copies, and the rest count by multiplication, so a wide axiom
+    /// whose annotations hold no rule triple is walked once.
+    fn axiom_annotations(
+        &mut self,
+        annotations: &'o std::collections::BTreeSet<sparkles_owl::Annotation>,
+        times: usize,
+    ) -> Result<()> {
+        if times == 0 || annotations.is_empty() {
+            return Ok(());
+        }
+        let before = self.out.count;
+        let node = self.node();
+        self.annotations(annotations, node)?;
+        let each = self.out.count - before;
+        if each == 0 {
+            return Ok(());
+        }
+        for walked in 1..times {
+            if self.out.triples.len() >= UNMAPPED_LISTED {
+                let rest = (times - walked).saturating_mul(each);
+                self.out.count = self.out.count.saturating_add(rest);
+                self.out.truncated = true;
+                break;
+            }
+            let node = self.node();
+            self.annotations(annotations, node)?;
+        }
+        Ok(())
+    }
+
+    /// The rule triples of `ax`: its main triple when that is an assertion that writes
+    /// one, and those of its annotations, which the writer puts on a blank node of its
+    /// own. An equivalence or sameness of more than two writes a main triple for each pair
+    /// of neighbours and annotates each of them, so its annotations count once for each.
+    fn axiom(&mut self, ax: &'o Axiom) -> Result<()> {
+        use sparkles_owl::{Individual, ObjectPropertyExpression};
+        self.step()?;
+        let individual = |i: &'o Individual| -> oxrdf::NamedOrBlankNodeRef<'o> {
+            match i {
+                Individual::Named(n) => n.0.as_ref().into(),
+                Individual::Anonymous(a) => oxrdf::BlankNodeRef::new_unchecked(a.label()).into(),
+            }
+        };
+        match &ax.kind {
+            AxiomKind::AnnotationAssertion(p, s, v) => {
+                let s = match s {
+                    sparkles_owl::AnnotationSubject::Iri(i) => i.as_ref().into(),
+                    sparkles_owl::AnnotationSubject::Anonymous(a) => {
+                        oxrdf::BlankNodeRef::new_unchecked(a.label()).into()
+                    }
+                };
+                self.triple(Subject::Shared(s), p.as_str(), annotation_value_ref(v))?;
+            }
+            AxiomKind::ClassAssertion(ClassExpression::Class(c), i) => {
+                let s = Subject::Shared(individual(i));
+                self.triple(s, vocab::RDF_TYPE, c.0.as_ref().into())?;
+            }
+            AxiomKind::ObjectPropertyAssertion(p, a, b) => {
+                let (p, a, b) = match p {
+                    ObjectPropertyExpression::Property(p) => (p, a, b),
+                    ObjectPropertyExpression::InverseOf(p) => (p, b, a),
+                };
+                let s = Subject::Shared(individual(a));
+                self.triple(s, p.as_str(), individual(b).into())?;
+            }
+            AxiomKind::DataPropertyAssertion(p, a, l) => {
+                let s = Subject::Shared(individual(a));
+                self.triple(s, p.as_str(), l.0.as_ref().into())?;
+            }
+            _ => {}
+        }
+        // the main triples of the writer's pairwise forms, each annotated
+        let mains = match &ax.kind {
+            AxiomKind::EquivalentClasses(m) => m.len(),
+            AxiomKind::EquivalentObjectProperties(m) => m.len(),
+            AxiomKind::EquivalentDataProperties(m) => m.len(),
+            AxiomKind::SameIndividual(m) => m.len(),
+            _ => 2,
+        };
+        let times = match mains {
+            0 | 1 => mains,
+            n => n - 1,
+        };
+        self.axiom_annotations(&ax.annotations, times)
+    }
+}
+
+fn annotation_value_ref(v: &AnnotationValue) -> oxrdf::TermRef<'_> {
+    match v {
+        AnnotationValue::Iri(i) => i.as_ref().into(),
+        AnnotationValue::Literal(l) => l.0.as_ref().into(),
+        AnnotationValue::Anonymous(a) => oxrdf::BlankNodeRef::new_unchecked(a.label()).into(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The copies of rule triples that a search of an ontology read from axioms made,
+    /// each after its charge.
+    pub(super) static RULE_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The steps, axioms and annotations visited, of the last such search.
+    pub(super) static RULE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`unmapped_of`] for a classification, which also counts the triples of SWRL rules that
+/// the terminology mapped to axioms, `rules` of them listed first by `listed`
+/// ([`RuleTriples`], [`file_rule_triples_for_report`]), after the terminology's own unmapped
+/// triples and in the order [`stage_unmapped`] charges them, as it counts the rules'
+/// triples among the assertions ([`classified`]). The transformations of a chained
+/// command count [`unmapped_of`] alone.
+pub(super) fn classified_unmapped<'a>(
+    o: &sparkles_owl::read::Ontology,
+    rules: usize,
+    listed: impl Iterator<Item = &'a Triple>,
+    unread: &Unmapped,
+    seen: &RefCell<Option<Triple>>,
+) -> Unmapped {
+    let mut out = Unmapped::default().extend(
+        o.unmapped
+            .iter()
+            .map(|i| &o.triples[*i])
+            .filter(|t| !is_rdfs_property(t)),
+    );
+    let mut shown = 0;
+    for t in listed {
+        out.push(t);
+        shown += 1;
+    }
+    out.count += rules.saturating_sub(shown);
+    out.truncated |= rules > shown;
+    out.merge(unread).extend(seen.borrow().as_ref())
+}
+
+/// Charges the copies of the first [`UNMAPPED_LISTED`] triples that a classification of a
+/// file reports as mapping to no axiom ([`classified_unmapped`]), with those of the input
+/// that a chained command read before it (`carried`), as [`stage_unmapped`] charges a
+/// store's.
+pub(crate) fn stage_file_unmapped(
+    o: &sparkles_owl::read::Ontology,
+    rules: &Unmapped,
+    unread: &Unmapped,
+    carried: &Unmapped,
+    work: &Working,
+) -> Result<()> {
+    let bytes = o
+        .unmapped
+        .iter()
+        .map(|i| &o.triples[*i])
+        .filter(|t| !is_rdfs_property(t))
+        .chain(&rules.triples)
+        .chain(&unread.triples)
+        .chain(&carried.triples)
+        .take(UNMAPPED_LISTED)
+        .map(triple_copy_bytes)
+        .fold(0u64, u64::saturating_add);
+    work.lock().grow(bytes.saturating_mul(2))
+}
+
+/// A tracker of the memory a classification of a file charges, under the budget of
+/// `opts`.
+pub(crate) fn file_working(opts: &QueryOptions) -> Working {
+    Arc::new(parking_lot::Mutex::new(
+        crate::reasoning::memory::Memory::query(opts),
+    ))
 }
 
 /// Runs a classification on the threads of `par` under the options' deadline,

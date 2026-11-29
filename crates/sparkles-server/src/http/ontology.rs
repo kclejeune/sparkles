@@ -1714,7 +1714,8 @@ async fn term_read(
 mod tests;
 
 /// `POST /$/ontology/{ds}/classify`: the OWL 2 EL classification of the ontology (spec
-/// F24), with the members of the ontology read and `assertions`, `about`, `nodes`,
+/// F24), with the members of the ontology read and `assertions` (true by default),
+/// `about`, `nodes`,
 /// `limit`, `offset`, `threads`, `partial` and `expansion`. `target` writes the taxonomy
 /// to that named graph in one commit, as an edit does, with `message`, a dry run and
 /// `If-Match`. `format=ofn` answers the taxonomy as a functional-style document.
@@ -1753,13 +1754,14 @@ pub(super) async fn classify(
         ],
     )?;
     let req = request_body(&o, request_of(&st, &ds, &params)?)?;
-    let flag = |k: &str| -> ApiResult<bool> {
+    let flag_or = |k: &str, default: bool| -> ApiResult<bool> {
         match o.get(k) {
-            None | Some(J::Null) => Ok(params.get(k).is_some_and(truthy)),
+            None | Some(J::Null) => Ok(params.get(k).map_or(default, truthy)),
             Some(J::Bool(b)) => Ok(*b),
             Some(_) => Err(bad(format!("{k}: true or false"))),
         }
     };
+    let flag = |k: &str| flag_or(k, false);
     let number = |k: &str, default: usize, min: usize, max: usize| -> ApiResult<usize> {
         let v = match o.get(k) {
             None | Some(J::Null) => match params.get(k) {
@@ -1792,7 +1794,8 @@ pub(super) async fn classify(
     }
     let about = text("about")?.map(|a| a.trim_start_matches('<').trim_end_matches('>').to_string());
     let c = ClassifyRequest {
-        assertions: flag("assertions")?,
+        // the whole ontology by default, the terminology alone with `assertions=false`
+        assertions: flag_or("assertions", true)?,
         threads: number("threads", 0, 0, 1024)?,
         target: text("target")?.map(|g| graph_ref(&g)).transpose()?,
         message: text("message")?

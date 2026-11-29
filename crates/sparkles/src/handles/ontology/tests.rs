@@ -2224,6 +2224,816 @@ mod classification {
         assert!(matches!(r, Err(Error::Timeout)), "{:?}", r.err());
     }
 
+    fn terminology() -> ClassifyRequest {
+        ClassifyRequest {
+            assertions: false,
+            ..Default::default()
+        }
+    }
+
+    /// The default classifies the whole ontology, the terminology with the assertions the
+    /// store holds (item 1279). A store with an assertion that has logical content
+    /// answers with it, and the run is not kept, while `assertions: false` reads the
+    /// terminology alone and counts the assertion as left out.
+    #[test]
+    fn the_default_classifies_with_the_assertions() {
+        use sparkles_owl::classify::{Consistency, Gap, NOT_READ};
+        assert!(ClassifyRequest::default().assertions);
+        let ds = dataset(&format!(
+            "{ONTO} :Cell owl:disjointWith :Organelle . :x a :Cell , :Organelle ."
+        ));
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        let all = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert_eq!(all.classification.consistency, Consistency::Inconsistent);
+        assert!(all.excluded.is_empty(), "{:?}", all.excluded);
+        assert!(!all.retained && !all.reused);
+        assert!(all.publication.metadata().assertions);
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
+        assert!(tbox.classification.consistent);
+        assert!(tbox.retained);
+        assert!(matches!(
+            &tbox.excluded[..],
+            [e] if matches!(&e.gap, Gap::Outside { rule, .. } if rule == NOT_READ)
+        ));
+        // the kept run of the terminology found the assertion, so the default reads the
+        // assertions again and keeps nothing
+        let again = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert_eq!(again.classification.consistency, Consistency::Inconsistent);
+        assert!(!again.retained && !again.reused);
+    }
+
+    /// A default run over assertions that add nothing to the terminology, such as labels
+    /// and comments, answers as the run of the terminology alone, which the dataset keeps
+    /// and reuses and which the answer names as its source. A commit that adds an
+    /// assertion with logical content makes the next default run read the assertions.
+    #[test]
+    fn a_default_run_whose_assertions_add_nothing_is_kept() {
+        let ds = dataset(&format!(
+            "{ONTO} :Cell rdfs:label \"cell\" . :doc rdfs:comment \"a note\" ."
+        ));
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        let first = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(first.classification.complete, "{:?}", first.excluded);
+        assert!(first.retained && !first.reused);
+        assert!(!first.publication.metadata().assertions);
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
+        assert!(tbox.reused && tbox.retained);
+        assert_eq!(tbox.publication.id, first.publication.id);
+        let again = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(again.reused && again.retained);
+        assert_eq!(again.publication.id, first.publication.id);
+        ds.update(&format!("{PREFIXES} INSERT DATA {{ :x a :Nucleus }}"))
+            .unwrap();
+        let after = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(after.classification.complete, "{:?}", after.excluded);
+        assert!(!after.retained && !after.reused);
+        assert!(after.publication.metadata().assertions);
+        // the kept run of the terminology at this commit read that assertion too
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
+        assert!(!tbox.classification.complete && tbox.retained);
+        let last = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(last.classification.complete && !last.retained);
+        assert!(last.publication.metadata().assertions);
+    }
+
+    /// A default run that writes its taxonomy refuses a commit between the
+    /// classification and the write, as a run with the assertions does, even when the
+    /// kept run of the terminology answered it, since that commit can add an assertion
+    /// with logical content. A run of the terminology alone writes across a commit that
+    /// leaves the terminology as it was.
+    #[test]
+    fn a_default_write_refuses_a_commit_after_the_classification() {
+        let ds = dataset(ONTO);
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        for (assertions, individual) in [(true, "x"), (false, "y")] {
+            let racing = ds.clone();
+            // each case inserts its own individual, so that each race makes a commit
+            let raced = std::rc::Rc::new(std::cell::Cell::new(false));
+            let made = raced.clone();
+            super::super::classify::BEFORE_TAXONOMY_WRITE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let stats = racing
+                        .update(&format!(
+                            "{PREFIXES} INSERT DATA {{ :{individual} a :Nucleus }}"
+                        ))
+                        .unwrap();
+                    made.set(stats.inserted == 1 && stats.commit.is_some_and(|r| r.committed));
+                }));
+            });
+            let write = ClassifyRequest {
+                assertions,
+                target: Some(named("http://ex.org/taxonomy")),
+                ..Default::default()
+            };
+            let out = h.classify(&req, &write, &opts());
+            if assertions {
+                assert!(
+                    matches!(&out, Err(Error::Conflict(m)) if m.contains("with its assertions")),
+                    "{:?}",
+                    out.err()
+                );
+            } else {
+                assert!(out.unwrap().written.unwrap().receipt.committed);
+            }
+            assert!(
+                raced.get(),
+                "assertions {assertions}: the race made no commit"
+            );
+        }
+    }
+
+    /// A SWRL rule in RDF, `A(?x) -> B(?x)`, with `A(i)` and `A` disjoint from `B`, which
+    /// make the ontology inconsistent. Its atom lists carry the `swrl:AtomList` type, as
+    /// OML's adapter and Protégé write them. A lenient read maps the rule and its atoms to
+    /// assertions about anonymous individuals.
+    const SWRL_RULE: &str = "
+        :A a owl:Class . :B a owl:Class . :A owl:disjointWith :B . :i a :A .
+        :x a swrl:Variable .
+        [] a swrl:Imp ;
+           swrl:body [ a swrl:AtomList ; rdf:rest rdf:nil ;
+                       rdf:first [ a swrl:ClassAtom ; swrl:classPredicate :A ; swrl:argument1 :x ] ] ;
+           swrl:head [ a swrl:AtomList ; rdf:rest rdf:nil ;
+                       rdf:first [ a swrl:ClassAtom ; swrl:classPredicate :B ; swrl:argument1 :x ] ] .";
+
+    /// The classification cannot run a SWRL rule, so a rule's triples map to no axiom
+    /// instead of reading as assertions (item 1302). Every classification of the store
+    /// and of the file then answers incomplete with the rule's own triples unmapped, a run
+    /// with the assertions as much as one of the terminology alone and one that the kept
+    /// run of the terminology answers, and a strict run refuses. The atom lists of a rule
+    /// already mapped to no axiom, so a rule without them, here a `swrl:Imp` and a
+    /// `swrl:Variable` typing alone, is the one that answered complete when its triples
+    /// read as assertions.
+    #[test]
+    fn a_swrl_rule_leaves_every_classification_incomplete() {
+        use sparkles_owl::classify::Consistency;
+        let incomplete = |k: &sparkles_owl::classify::Classification, what: &str| {
+            assert!(!k.complete, "{what}");
+            assert!(k.stats.unmapped > 0, "{what}: {:?}", k.unmapped);
+            assert!(
+                k.unmapped
+                    .triples
+                    .iter()
+                    .any(super::super::classify::rule_triple),
+                "{what}: {:?}",
+                k.unmapped
+            );
+            assert_ne!(k.consistency, Consistency::Consistent, "{what}");
+        };
+        let strict = ClassifyRequest {
+            strict: true,
+            ..Default::default()
+        };
+        let ds = Dataset::memory();
+        ds.update(&format!(
+            "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{ {SWRL_RULE} }}"
+        ))
+        .unwrap();
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        for (what, c) in [
+            ("default", ClassifyRequest::default()),
+            ("terminology", terminology()),
+            ("default after the kept run", ClassifyRequest::default()),
+        ] {
+            let out = h.classify(&req, &c, &opts()).unwrap();
+            incomplete(&out.classification, what);
+        }
+        let Err(err) = h.classify(&req, &strict, &opts()) else {
+            panic!("a strict classification of the store answered");
+        };
+        assert!(err.to_string().contains("map to no axiom"), "{err}");
+        // a rule without atom lists, whose every triple is in the SWRL namespace
+        let bare = Dataset::memory();
+        bare.update(&format!(
+            "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{
+                :A a owl:Class . :i a :A . :x a swrl:Variable . [] a swrl:Imp . }}"
+        ))
+        .unwrap();
+        let out = bare
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        incomplete(&out.classification, "a rule without atom lists");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rule.ttl");
+        std::fs::write(
+            &path,
+            format!(
+                "@prefix : <http://ex.org/> .
+                 @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                 @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+                 {SWRL_RULE}\n"
+            ),
+        )
+        .unwrap();
+        let file = super::file::OntologyFile::read(&path, &req, 1)
+            .unwrap()
+            .expect("turtle file reads directly");
+        for (what, c) in [
+            ("file default", ClassifyRequest::default()),
+            ("file terminology", terminology()),
+        ] {
+            let out = file.classify(&c, &opts()).unwrap();
+            incomplete(&out.classification, what);
+        }
+        let Err(err) = file.classify(&strict, &opts()) else {
+            panic!("a strict classification of the file answered");
+        };
+        assert!(err.to_string().contains("map to no axiom"), "{err}");
+        // the document a chained command transforms keeps the rule's triples as
+        // assertions, and the atom lists that map to no axiom leave it counted unmapped
+        let (_, unmapped) = file.into_counted_document(&opts()).unwrap();
+        assert!(unmapped.count > 0, "{unmapped:?}");
+    }
+
+    /// A predicate in the SWRL namespace that the ontology declares an annotation property
+    /// is read with the terminology, and its triple maps to an annotation assertion, which
+    /// a classification drops as having no logical content and the assertion stream never
+    /// sees. Every classification of the store and of the file still counts that triple as
+    /// unmapped and answers incomplete, the default as much as the terminology alone and
+    /// the kept run's repeat, and a strict run refuses it, while the document of a chained
+    /// transformation keeps the statement.
+    #[test]
+    fn a_swrl_predicate_declared_an_annotation_property_leaves_a_classification_incomplete() {
+        const BODY: &str = ":A a owl:Class .
+            swrl:body a owl:AnnotationProperty .
+            :rule swrl:body rdf:nil .";
+        let statement = format!(
+            "<{}> <http://www.w3.org/2003/11/swrl#body> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>",
+            ex("rule")
+        );
+        let incomplete = |k: &sparkles_owl::classify::Classification, what: &str| {
+            assert!(!k.complete, "{what}");
+            assert_eq!(k.stats.unmapped, 1, "{what}: {:?}", k.unmapped);
+            assert_eq!(k.unmapped.triples.len(), 1, "{what}: {:?}", k.unmapped);
+            assert_eq!(k.unmapped.triples[0].to_string(), statement, "{what}");
+        };
+        let strict = ClassifyRequest {
+            strict: true,
+            ..Default::default()
+        };
+        let ds = Dataset::memory();
+        ds.update(&format!(
+            "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{ {BODY} }}"
+        ))
+        .unwrap();
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        // The store has no assertions, so the default runs as the kept run of the
+        // terminology, which the next two reuse. The repeat of the default reuses it only
+        // when the count of the terminology that decides whether the assertions add
+        // nothing includes the rule's triple, as the kept run's answer does.
+        let first = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        incomplete(&first.classification, "default");
+        assert!(first.retained && !first.reused);
+        for (what, c) in [
+            ("terminology", terminology()),
+            ("default after the kept run", ClassifyRequest::default()),
+        ] {
+            let out = h.classify(&req, &c, &opts()).unwrap();
+            incomplete(&out.classification, what);
+            assert!(out.retained && out.reused, "{what}");
+            assert_eq!(out.publication.id, first.publication.id, "{what}");
+        }
+        let Err(err) = h.classify(&req, &strict, &opts()) else {
+            panic!("a strict classification of the store answered");
+        };
+        assert!(err.to_string().contains("map to no axiom"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("declared.ttl");
+        std::fs::write(
+            &path,
+            format!(
+                "@prefix : <http://ex.org/> .
+                 @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                 @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+                 {BODY}\n"
+            ),
+        )
+        .unwrap();
+        let file = super::file::OntologyFile::read(&path, &req, 1)
+            .unwrap()
+            .expect("turtle file reads directly");
+        for (what, c) in [
+            ("file default", ClassifyRequest::default()),
+            ("file terminology", terminology()),
+        ] {
+            let out = file.classify(&c, &opts()).unwrap();
+            incomplete(&out.classification, what);
+        }
+        let Err(err) = file.classify(&strict, &opts()) else {
+            panic!("a strict classification of the file answered");
+        };
+        assert!(err.to_string().contains("map to no axiom"), "{err}");
+        // the document of a chained transformation keeps the statement
+        let (doc, _) = file.into_counted_document(&opts()).unwrap();
+        assert!(
+            doc.axioms.iter().any(|a| matches!(
+                &a.kind,
+                AxiomKind::AnnotationAssertion(p, _, _)
+                    if p.as_str() == "http://www.w3.org/2003/11/swrl#body"
+            )),
+            "{:?}",
+            doc.axioms
+        );
+    }
+
+    /// The triples of SWRL rules that the terminology mapped to axioms count in full, after
+    /// the terminology's own unmapped triples, and a report lists the first hundred, here
+    /// with fewer and with more than a hundred of the terminology's own before them, in a
+    /// store, a Turtle file and a functional-style file, which holds no triples.
+    #[test]
+    fn the_triples_of_many_swrl_statements_count_in_full_and_list_a_hundred() {
+        const RULES: usize = 150;
+        let listed = sparkles_owl::classify::UNMAPPED_LISTED;
+        let body = "http://www.w3.org/2003/11/swrl#body";
+        let domain = "http://www.w3.org/2000/01/rdf-schema#domain";
+        let check = |k: &sparkles_owl::classify::Classification, own: usize, what: &str| {
+            assert!(!k.complete, "{what}");
+            assert_eq!(k.unmapped.count, own + RULES, "{what}");
+            assert_eq!(k.stats.unmapped, own + RULES, "{what}");
+            assert_eq!(k.unmapped.triples.len(), listed, "{what}");
+            assert!(k.unmapped.truncated, "{what}");
+            let predicates: Vec<&str> = k
+                .unmapped
+                .triples
+                .iter()
+                .map(|t| t.predicate.as_str())
+                .collect();
+            let first = own.min(listed);
+            assert!(predicates[..first].iter().all(|p| *p == domain), "{what}");
+            assert!(predicates[first..].iter().all(|p| *p == body), "{what}");
+        };
+        for own in [60, 120] {
+            let mut ttl = String::from(":A a owl:Class . swrl:body a owl:AnnotationProperty .\n");
+            for i in 0..own {
+                // a domain of an undeclared property maps to no axiom
+                ttl.push_str(&format!(":p{i} rdfs:domain :A .\n"));
+            }
+            for i in 0..RULES {
+                ttl.push_str(&format!(":rule{i} swrl:body rdf:nil .\n"));
+            }
+            let ds = Dataset::memory();
+            ds.update(&format!(
+                "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{ {ttl} }}"
+            ))
+            .unwrap();
+            let h = ds.ontology();
+            let req = OntologyRequest::default();
+            for (what, c) in [
+                ("store default", ClassifyRequest::default()),
+                ("store terminology", terminology()),
+                ("store repeat", ClassifyRequest::default()),
+            ] {
+                let out = h.classify(&req, &c, &opts()).unwrap();
+                check(&out.classification, own, &format!("{what} {own}"));
+            }
+            // the store keeps the count and a sample no larger than a report lists
+            let opened = h.open(&req, &opts()).unwrap();
+            let rules = opened.ontology.rule_triples(&opts()).unwrap();
+            assert_eq!(rules.count, RULES, "{own}");
+            assert_eq!(rules.sample.len(), listed, "{own}");
+            assert!(rules.sample.capacity() <= listed, "{own}");
+            assert!(
+                rules
+                    .sample
+                    .iter()
+                    .all(|i| opened.ontology.triples[*i].predicate.as_str() == body),
+                "{own}"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("many.ttl");
+            std::fs::write(
+                &path,
+                format!(
+                    "@prefix : <http://ex.org/> .
+                     @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                     @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                     @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+                     {ttl}"
+                ),
+            )
+            .unwrap();
+            let file = super::file::OntologyFile::read(&path, &req, 1)
+                .unwrap()
+                .expect("turtle file reads directly");
+            for c in [ClassifyRequest::default(), terminology()] {
+                let out = file.classify(&c, &opts()).unwrap();
+                check(&out.classification, own, &format!("turtle file {own}"));
+            }
+        }
+        let mut ofn = String::from(
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+",
+        );
+        for i in 0..RULES {
+            ofn.push_str(&format!(
+                "AnnotationAssertion(swrl:body :rule{i} rdf:nil)\n"
+            ));
+        }
+        ofn.push_str(")\n");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.ofn");
+        std::fs::write(&path, ofn).unwrap();
+        let file = super::file::OntologyFile::read(&path, &OntologyRequest::default(), 1)
+            .unwrap()
+            .expect("functional-style file reads directly");
+        assert!(file.ontology.triples.is_empty());
+        for c in [ClassifyRequest::default(), terminology()] {
+            let out = file.classify(&c, &opts()).unwrap();
+            check(&out.classification, 0, "functional-style file");
+        }
+    }
+
+    /// A classification of a file finds and copies the triples of SWRL rules that the
+    /// terminology mapped to axioms under the request's memory budget, so a statement
+    /// whose copy is larger than the budget is refused, in a Turtle file and in a
+    /// functional-style one, which holds no triples, rather than copied outside the
+    /// budget. The same budget classifies the same statement with a small value.
+    #[test]
+    fn a_file_classification_charges_the_triples_of_swrl_statements() {
+        let capped = QueryOptions {
+            max_memory_bytes: Some(2 << 20),
+            ..opts()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let big = "x".repeat(8 << 20);
+        for value in [big.as_str(), "small"] {
+            let ttl = dir.path().join("rule.ttl");
+            std::fs::write(
+                &ttl,
+                format!(
+                    "@prefix : <http://ex.org/> .
+                     @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                     @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+                     :A a owl:Class . swrl:body a owl:AnnotationProperty .
+                     :rule swrl:body \"{value}\" .\n"
+                ),
+            )
+            .unwrap();
+            let ofn = dir.path().join("rule.ofn");
+            std::fs::write(
+                &ofn,
+                format!(
+                    "Prefix(:=<http://ex.org/>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+AnnotationAssertion(swrl:body :rule \"{value}\")
+)
+"
+                ),
+            )
+            .unwrap();
+            // the statement as an annotation of the ontology, which the header holds
+            let header = dir.path().join("header.ofn");
+            std::fs::write(
+                &header,
+                format!(
+                    "Prefix(:=<http://ex.org/>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Annotation(swrl:body \"{value}\")
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+)
+"
+                ),
+            )
+            .unwrap();
+            for path in [&ttl, &ofn, &header] {
+                let what = format!("{} {}", path.display(), value.len());
+                let file = super::file::OntologyFile::read(path, &OntologyRequest::default(), 1)
+                    .unwrap()
+                    .expect("the file reads directly");
+                let axioms = file.ontology.triples.is_empty();
+                super::super::classify::RULE_COPIES.with(|n| n.set(0));
+                let out = file.classify(&ClassifyRequest::default(), &capped);
+                let copies = super::super::classify::RULE_COPIES.with(|n| n.get());
+                if value.len() < 1024 {
+                    let out = out.unwrap();
+                    assert!(!out.classification.complete, "{what}");
+                    assert_eq!(out.classification.unmapped.count, 1, "{what}");
+                    if axioms {
+                        assert_eq!(copies, 1, "{what}");
+                    }
+                } else {
+                    assert!(
+                        matches!(&out, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory),
+                        "{what}: {:?}",
+                        out.as_ref().err()
+                    );
+                    // the oversized statement was refused before any copy of it was made
+                    assert_eq!(copies, 0, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Two annotation assertions that differ only in their annotations write the same
+    /// triple, which a graph holds once. A classification of the functional-style file
+    /// counts and lists it once, as a classification of the same axioms in Turtle does,
+    /// where each annotation is a reification of that one triple.
+    #[test]
+    fn a_swrl_triple_that_two_annotated_axioms_write_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ofn = dir.path().join("twice.ofn");
+        std::fs::write(
+            &ofn,
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+AnnotationAssertion(Annotation(rdfs:label \"one\") swrl:body :rule rdf:nil)
+AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
+)
+",
+        )
+        .unwrap();
+        let ttl = dir.path().join("twice.ttl");
+        std::fs::write(
+            &ttl,
+            "@prefix : <http://ex.org/> .
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+             :A a owl:Class . swrl:body a owl:AnnotationProperty .
+             :rule swrl:body rdf:nil .
+             [] a owl:Axiom ; owl:annotatedSource :rule ; owl:annotatedProperty swrl:body ;
+                owl:annotatedTarget rdf:nil ; rdfs:label \"one\" .
+             [] a owl:Axiom ; owl:annotatedSource :rule ; owl:annotatedProperty swrl:body ;
+                owl:annotatedTarget rdf:nil ; rdfs:label \"two\" .
+",
+        )
+        .unwrap();
+        let statement = format!(
+            "<{}> <http://www.w3.org/2003/11/swrl#body> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>",
+            ex("rule")
+        );
+        for path in [&ofn, &ttl] {
+            let what = path.display().to_string();
+            let file = super::file::OntologyFile::read(path, &OntologyRequest::default(), 1)
+                .unwrap()
+                .expect("the file reads directly");
+            for c in [ClassifyRequest::default(), terminology()] {
+                let k = file.classify(&c, &opts()).unwrap().classification;
+                assert!(!k.complete, "{what}");
+                assert_eq!(k.unmapped.count, 1, "{what}: {:?}", k.unmapped);
+                assert_eq!(k.unmapped.triples.len(), 1, "{what}: {:?}", k.unmapped);
+                assert_eq!(k.unmapped.triples[0].to_string(), statement, "{what}");
+            }
+        }
+    }
+
+    /// A request that finds another searching the store's ontology for the triples of
+    /// SWRL rules waits for it rather than searching too, and stops waiting at its
+    /// deadline, which it would not reach if it searched itself. A later request searches
+    /// once the other is gone.
+    #[test]
+    fn a_request_waiting_for_the_search_of_swrl_triples_can_be_cancelled() {
+        let ds = Dataset::memory();
+        ds.update(&format!(
+            "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{
+                :A a owl:Class . swrl:body a owl:AnnotationProperty . :rule swrl:body rdf:nil .
+            }}"
+        ))
+        .unwrap();
+        let opened = ds
+            .ontology()
+            .open(&OntologyRequest::default(), &opts())
+            .unwrap();
+        let shared = &opened.ontology;
+        {
+            let _searching = shared.rules_search.lock();
+            let soon = QueryOptions {
+                deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(50)),
+                ..opts()
+            };
+            let out = shared.rule_triples(&soon);
+            assert!(matches!(out, Err(Error::Timeout)), "{:?}", out.err());
+            assert!(shared.rules.get().is_none());
+        }
+        let rules = shared.rule_triples(&opts()).unwrap();
+        assert_eq!(rules.count, 1);
+        assert_eq!(rules.sample.len(), 1);
+    }
+
+    /// A waiter that times out on `rules_search`, passes its control check, and is then
+    /// cancelled or passes its deadline while the searcher finishes publishing `rules`
+    /// must still stop with its error rather than returning the newly published result.
+    #[test]
+    fn a_waiter_for_swrl_triples_respects_cancellation_and_deadline_when_publication_arrives() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const CHANNEL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                AFTER_RULES_WAIT_CHECK.with(|h| {
+                    let _ = h.borrow_mut().take();
+                });
+                TEST_NOW.with(|c| c.set(None));
+            }
+        }
+
+        let make = || {
+            let ds = Dataset::memory();
+            ds.update(&format!(
+                "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{
+                    :A a owl:Class . swrl:body a owl:AnnotationProperty . :rule swrl:body rdf:nil .
+                }}"
+            ))
+            .unwrap();
+            ds.ontology()
+                .open(&OntologyRequest::default(), &opts())
+                .unwrap()
+                .ontology
+        };
+
+        let spawn_searcher = |shared: Arc<SharedOntology>| {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (publish_tx, publish_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let searcher = std::thread::spawn(move || {
+                let guard = shared.rules_search.lock();
+                if locked_tx.send(()).is_err() {
+                    return;
+                }
+                if publish_rx.recv_timeout(CHANNEL_WAIT).is_err() {
+                    return;
+                }
+                let found =
+                    classify::rule_triples_of(&shared.value, &QueryOptions::default()).unwrap();
+                let _ = shared.rules.get_or_init(|| found);
+                drop(guard);
+                let _ = done_tx.send(());
+            });
+            locked_rx.recv_timeout(CHANNEL_WAIT).unwrap();
+            (searcher, publish_tx, done_rx)
+        };
+
+        // Case 1: caller cancellation arrives while publication finishes.
+        {
+            let shared = make();
+            let (searcher, publish_tx, done_rx) = spawn_searcher(Arc::clone(&shared));
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let hook_cancel = Arc::clone(&cancel);
+            let hook_flag = Arc::clone(&hook_ran);
+            let hook_guard = HookGuard;
+            AFTER_RULES_WAIT_CHECK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    publish_tx.send(()).unwrap();
+                    done_rx.recv_timeout(CHANNEL_WAIT).unwrap();
+                    hook_cancel.store(true, Ordering::Relaxed);
+                    hook_flag.store(true, Ordering::Relaxed);
+                }));
+            });
+            let cancelled = QueryOptions {
+                cancel: Some(cancel),
+                ..opts()
+            };
+            let out = shared.rule_triples(&cancelled);
+            // Release any untaken hook (dropping `publish_tx`) before joining the searcher.
+            drop(hook_guard);
+            searcher.join().unwrap();
+            assert!(hook_ran.load(Ordering::Relaxed));
+            assert!(shared.rules.get().is_some());
+            assert!(matches!(out, Err(Error::Cancelled)), "{:?}", out.err());
+            let rules = shared.rule_triples(&opts()).unwrap();
+            assert_eq!(rules.count, 1);
+            assert_eq!(rules.sample.len(), 1);
+        }
+
+        // Case 2: caller deadline expires deterministically at the hook while publication
+        // finishes, so scheduler delays cannot expire the deadline before the hook runs.
+        {
+            let shared = make();
+            let (searcher, publish_tx, done_rx) = spawn_searcher(Arc::clone(&shared));
+
+            let base = std::time::Instant::now();
+            let deadline = base + std::time::Duration::from_secs(60);
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let hook_flag = Arc::clone(&hook_ran);
+            let hook_guard = HookGuard;
+            TEST_NOW.with(|c| c.set(Some(base)));
+            AFTER_RULES_WAIT_CHECK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    publish_tx.send(()).unwrap();
+                    done_rx.recv_timeout(CHANNEL_WAIT).unwrap();
+                    TEST_NOW.with(|c| c.set(Some(deadline)));
+                    hook_flag.store(true, Ordering::Relaxed);
+                }));
+            });
+            let timed = QueryOptions {
+                deadline: Some(deadline),
+                ..opts()
+            };
+            let out = shared.rule_triples(&timed);
+            // Release any untaken hook (dropping `publish_tx`) and restore the clock
+            // before joining the searcher.
+            drop(hook_guard);
+            searcher.join().unwrap();
+            assert!(hook_ran.load(Ordering::Relaxed));
+            assert!(shared.rules.get().is_some());
+            assert!(matches!(out, Err(Error::Timeout)), "{:?}", out.err());
+            let rules = shared.rule_triples(&opts()).unwrap();
+            assert_eq!(rules.count, 1);
+            assert_eq!(rules.sample.len(), 1);
+        }
+    }
+
+    /// An assertion triple that maps to no axiom, here a class assertion of a blank node
+    /// that no triple describes, makes a default run read the assertions, both when it
+    /// scans them for want of a kept run and when the kept run of the terminology at its
+    /// commit decides, and the answer is incomplete and not kept.
+    #[test]
+    fn an_unmapped_assertion_makes_the_default_run_read_the_assertions() {
+        let ds = dataset(&format!("{ONTO} :x a [] ."));
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        let cold = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(!cold.retained && !cold.reused);
+        assert!(cold.publication.metadata().assertions);
+        assert!(!cold.classification.complete && cold.classification.stats.unmapped > 0);
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
+        assert!(tbox.retained && !tbox.classification.complete);
+        let kept = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(!kept.retained && !kept.reused);
+        assert!(kept.publication.metadata().assertions);
+        assert_ne!(kept.publication.id, tbox.publication.id);
+        assert!(!kept.classification.complete && kept.classification.stats.unmapped > 0);
+    }
+
+    /// A default run decodes the assertions it reads to decide whether they add nothing to
+    /// the terminology under the request's memory budget, as its own read of them does,
+    /// so an oversized assertion is refused before it is decoded, not after a decode
+    /// outside the budget. The same budget classifies the terminology without it.
+    #[test]
+    fn the_scan_of_the_assertions_decodes_under_the_memory_budget() {
+        let capped = QueryOptions {
+            max_memory_bytes: Some(2 << 20),
+            ..opts()
+        };
+        let req = OntologyRequest::default();
+        let small = dataset(ONTO);
+        let fits = small
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &capped)
+            .unwrap();
+        assert!(fits.classification.complete);
+        let big = "x".repeat(8 << 20);
+        let ds = dataset(&format!("{ONTO} :x :note \"{big}\" ."));
+        super::super::UNADMITTED_DECODES.with(|n| n.set(0));
+        let out = ds
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &capped);
+        assert!(
+            matches!(&out, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory),
+            "{:?}",
+            out.err()
+        );
+        assert_eq!(super::super::UNADMITTED_DECODES.with(|n| n.get()), 0);
+    }
+
     #[test]
     fn assertions_can_make_the_ontology_inconsistent() {
         let ds = dataset(&format!(
@@ -2231,9 +3041,7 @@ mod classification {
         ));
         let h = ds.ontology();
         let req = OntologyRequest::default();
-        let tbox = h
-            .classify(&req, &ClassifyRequest::default(), &opts())
-            .unwrap();
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
         assert!(tbox.classification.consistent);
         let abox = ClassifyRequest {
             assertions: true,
@@ -2255,7 +3063,7 @@ mod classification {
         ));
         let strict = ClassifyRequest {
             strict: true,
-            ..Default::default()
+            ..terminology()
         };
         let err = h.classify(&req, &strict, &opts()).err().unwrap();
         assert!(
@@ -2273,18 +3081,14 @@ mod classification {
         let ds = dataset(&format!("{ONTO} :Cell rdfs:subClassOf :Thing2 ."));
         let h = ds.ontology();
         let req = OntologyRequest::default();
-        let first = h
-            .classify(&req, &ClassifyRequest::default(), &opts())
-            .unwrap();
+        let first = h.classify(&req, &terminology(), &opts()).unwrap();
         assert!(first.classification.complete, "{:?}", first.excluded);
         assert!(first.excluded.is_empty());
         ds.update(&format!(
             "{PREFIXES} INSERT DATA {{ :size a owl:DatatypeProperty . :x a :Cell ; :partOf :y . :y :size 3 . }}"
         ))
         .unwrap();
-        let c = h
-            .classify(&req, &ClassifyRequest::default(), &opts())
-            .unwrap();
+        let c = h.classify(&req, &terminology(), &opts()).unwrap();
         assert!(!c.reused);
         assert!(!c.classification.complete && c.classification.complete_for_taken);
         assert_eq!(c.classification.consistency, Consistency::Unknown);
@@ -2301,7 +3105,7 @@ mod classification {
         );
         let strict = ClassifyRequest {
             strict: true,
-            ..Default::default()
+            ..terminology()
         };
         assert!(h.classify(&req, &strict, &opts()).is_err());
         // with the assertions the same store is complete
@@ -2464,7 +3268,9 @@ mod classification {
                 )
                 .unwrap();
             let k = &c.classification;
-            assert!(!c.reused, "assertions {assertions}");
+            // the assertions add nothing, so the default run is the kept run of the
+            // terminology that the first pass of the loop made
+            assert_eq!(c.reused, assertions, "assertions {assertions}");
             assert!(
                 k.stats.unmapped > 0,
                 "assertions {assertions}: {:?}",
@@ -3220,9 +4026,7 @@ mod classification {
         let excl_file = super::file::OntologyFile::read(&excl_path, &req, 1)
             .unwrap()
             .expect("turtle file reads directly");
-        let excl_cls = excl_file
-            .classify(&ClassifyRequest::default(), &opts())
-            .unwrap();
+        let excl_cls = excl_file.classify(&terminology(), &opts()).unwrap();
         assert!(!excl_cls.excluded.is_empty());
         assert!(!excl_cls.complete());
 

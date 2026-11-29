@@ -40,7 +40,7 @@
 //! axiom where the mapping to triples makes one axiom of each pair. The taxonomy, the
 //! consistency and the unsatisfiable classes are the same.
 
-use super::classify::{ClassifyRequest, classify_once, logical_axioms};
+use super::classify::{ClassifyRequest, logical_axioms};
 use super::{CheckRequest, Inferences, OntologyRequest, ReadView, check};
 use crate::Dataset;
 use crate::error::{Error, Result};
@@ -411,8 +411,11 @@ impl OntologyFile {
         let mut unread = Unmapped::default();
         if c.assertions {
             self.assertions(&opts, |ax, t| {
+                let ax = t.and_then(|t| super::classify::classified(ax, t));
                 match (ax, t) {
-                    (Some(ax), _) => owned.push(ax.into_owned()),
+                    // only the logical axioms are classified, so an annotation is not kept
+                    (Some(ax), _) if logical(&ax.kind) => owned.push(ax.into_owned()),
+                    (Some(_), _) => {}
                     (None, Some(t)) => unread.push(t),
                     (None, None) => unread.count += 1,
                 }
@@ -426,7 +429,7 @@ impl OntologyFile {
         let seen = std::cell::RefCell::new(None);
         let mut dropped = |f: &mut dyn FnMut(&AxiomKind) -> bool| {
             self.assertions(&opts, |ax, t| {
-                Ok(match ax {
+                Ok(match t.and_then(|t| super::classify::classified(ax, t)) {
                     Some(ax) => f(&ax.kind),
                     None => {
                         *seen.borrow_mut() = t.cloned();
@@ -437,9 +440,36 @@ impl OntologyFile {
             .is_ok()
         };
         let dropped = (!c.assertions).then_some(&mut dropped as &mut Dropped<'_>);
-        let unmapped =
-            || super::classify::unmapped_of(&self.ontology, &unread, &seen).merge(&self.carried);
-        let (classification, excluded) = classify_once(&axioms, c, &opts, dropped, &unmapped)?;
+        // the triples of SWRL rules that the terminology mapped to axioms count as
+        // unmapped too, found and kept under the classification's memory budget
+        let work = super::classify::file_working(&opts);
+        let rules = super::classify::file_rule_triples_for_report(
+            &self.ontology,
+            &opts,
+            &work,
+            &[&unread.triples, &self.carried.triples],
+        )?;
+        super::classify::stage_file_unmapped(
+            &self.ontology,
+            &rules.unmapped,
+            &unread,
+            &self.carried,
+            &work,
+        )?;
+        let unmapped = || {
+            let mut out = super::classify::classified_unmapped(
+                &self.ontology,
+                rules.unmapped.count,
+                rules.unmapped.triples.iter(),
+                &unread,
+                &seen,
+            )
+            .merge(&self.carried);
+            rules.avoid_collision(&mut out, seen.borrow().as_ref());
+            out
+        };
+        let (classification, excluded) =
+            super::classify::classify_once_working(&axioms, c, &opts, dropped, &unmapped, &work)?;
         if c.strict && !classification.complete {
             return Err(super::classify::refuse_strict(
                 &classification,

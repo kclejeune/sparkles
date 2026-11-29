@@ -177,6 +177,61 @@ impl OntologyRequest {
 pub struct SharedOntology {
     value: read::Ontology,
     _memory: Option<Arc<sparkles_budget::MemoryLease>>,
+    /// the triples of SWRL rules that the read took with the terminology, found once and
+    /// charged to `_memory` at the read ([`classify::RuleTriples::BYTES`])
+    rules: std::sync::OnceLock<classify::RuleTriples>,
+    /// held by the one request that searches for `rules`, so that requests that find the
+    /// cell empty together search once
+    rules_search: parking_lot::Mutex<()>,
+}
+
+impl SharedOntology {
+    /// The triples of SWRL rules that the read took with the terminology and mapped to
+    /// axioms, which a classification counts as unmapped ([`classify::rule_triples_of`]).
+    /// They are found at the first call, under the cancellation and deadline of `opts`,
+    /// and kept with the ontology, so a kept classification's repeat does not look for
+    /// them again. What they hold is bounded, and the read charged it with the ontology.
+    /// One request searches at a time, so the search and its sample happen once for the
+    /// ontology. A request that finds another searching waits for it while it checks its
+    /// own cancellation and deadline, and searches itself when the other stopped first.
+    pub(crate) fn rule_triples(&self, opts: &QueryOptions) -> Result<&classify::RuleTriples> {
+        if let Some(rules) = self.rules.get() {
+            return Ok(rules);
+        }
+        check(opts)?;
+        loop {
+            if let Some(_search) = self
+                .rules_search
+                .try_lock_for(std::time::Duration::from_millis(5))
+            {
+                // another request may have searched while this one waited, and the
+                // request's controls hold for what it was waiting on too
+                check(opts)?;
+                if let Some(rules) = self.rules.get() {
+                    return Ok(rules);
+                }
+                let found = classify::rule_triples_of(&self.value, opts)?;
+                return Ok(self.rules.get_or_init(|| found));
+            }
+            check(opts)?;
+            #[cfg(test)]
+            if let Some(after) = AFTER_RULES_WAIT_CHECK.with(|h| h.borrow_mut().take()) {
+                after();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread just after a waiting [`SharedOntology::rule_triples`]
+    /// checks its request controls after a timed lock miss.
+    #[allow(clippy::type_complexity)]
+    static AFTER_RULES_WAIT_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Optional clock override for [`check`] on the current test thread so deadline
+    /// interleavings can be driven deterministically without wall-clock races.
+    static TEST_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 impl std::ops::Deref for SharedOntology {
@@ -955,6 +1010,12 @@ struct Stream<'a> {
     memory: Option<&'a classify::Working>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The assertion triples this thread decoded outside any memory budget.
+    pub(crate) static UNADMITTED_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Stream<'_> {
     /// The triple of a stored quad when it is an assertion the read left in the store:
     /// not terminological, not the main triple of an annotated axiom the read holds, and
@@ -976,6 +1037,8 @@ impl Stream<'_> {
             let mut held = memory.lock();
             triple_of_admitted(&o.snapshot, q, opts, &mut held)?
         } else {
+            #[cfg(test)]
+            UNADMITTED_DECODES.with(|n| n.set(n.get() + 1));
             triple_of(&o.snapshot, q)
         };
         let Some(t) = triple else {
@@ -1464,6 +1527,16 @@ impl Editor {
     }
 }
 
+#[cfg(not(test))]
+fn check_now() -> Instant {
+    Instant::now()
+}
+
+#[cfg(test)]
+fn check_now() -> Instant {
+    TEST_NOW.with(|c| c.get()).unwrap_or_else(Instant::now)
+}
+
 fn check(opts: &QueryOptions) -> Result<()> {
     if opts
         .cancel
@@ -1475,7 +1548,7 @@ fn check(opts: &QueryOptions) -> Result<()> {
     if let Some(c) = &opts.cancellation {
         c.check()?;
     }
-    if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+    if opts.deadline.is_some_and(|d| check_now() >= d) {
         return Err(Error::Timeout);
     }
     Ok(())
@@ -1676,6 +1749,9 @@ impl Ontologies {
             Some(&mut memory),
         )?;
         check(opts)?;
+        // the triples of SWRL rules that a classification finds and keeps with the
+        // ontology ([`SharedOntology::rule_triples`]), which are bounded
+        memory.grow(classify::RuleTriples::BYTES)?;
         let mut keep = keep && ontology.triples.len() <= CACHE_MAX_TRIPLES;
         if keep && let Some(pool) = self.ds.pool() {
             keep = kept::admit_cached_memory(opts, pool, &mut memory);
@@ -1686,6 +1762,8 @@ impl Ontologies {
         let ontology = Arc::new(SharedOntology {
             value: ontology,
             _memory: lease,
+            rules: std::sync::OnceLock::new(),
+            rules_search: parking_lot::Mutex::new(()),
         });
         let inner = Arc::new(inner);
         if keep {

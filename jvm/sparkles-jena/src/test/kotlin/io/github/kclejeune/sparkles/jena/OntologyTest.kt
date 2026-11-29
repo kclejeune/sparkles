@@ -19,7 +19,8 @@ class OntologyTest {
                 :i a owl:NamedIndividual, :A .
             }""", ds)
             val onto = ds.ontology()
-            onto.classify(query = ClassifyQuery(threads = 1))
+            // the dataset keeps the classification of the terminology alone
+            onto.classify(query = ClassifyQuery(threads = 1, assertions = false))
             val classified = ds.headCommit().seq
             val roots = onto.keptClassification(OntologyRead(at = "commit:$classified"), KeptClassificationQuery(part = "roots"))
             val children = onto.keptClassification(OntologyRead(at = "commit:$classified"), KeptClassificationQuery(part = "children", about = "http://ex.org/C", resultId = roots.get("result").asObject.getString("resultId")))
@@ -383,8 +384,9 @@ class OntologyTest {
                     onto.keptClassification(OntologyRead(), KeptClassificationQuery(), operation)
                 }
             }
-            // ClassifyQuery emits default false/zero values. They must retain their
-            // legacy meaning with the optional frame projection too.
+            // ClassifyQuery emits its defaults, assertions true and false/zero values
+            // otherwise. They must keep their meaning with the optional frame projection
+            // too, and assertions without logical content leave the run kept.
             val projected = onto.classify(query = ClassifyQuery(about = "http://ex.org/A", projection = "frame", limit = 1))
             assertFalse(projected.hasKey("class"))
             assertFalse(projected.hasKey("nodes"))
@@ -880,6 +882,36 @@ class OntologyTest {
         )
 
         // ClassifyQuery: 13-arg synthetic default constructor, copy, and copy$default
+        val legacyClassify =
+            ClassifyQuery::class.java.getDeclaredConstructor(
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                List::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                marker,
+            )
+        // a pre-elOnly caller that omitted every argument reads the assertions, as the
+        // primary constructor's default does, and one that passed false keeps it
+        val omitted =
+            legacyClassify.newInstance(false, null, false, 0, 0L, 0, null, null, false, null, null, null, false, 0x1FFF, null)
+        assertEquals(ClassifyQuery(), omitted)
+        assertTrue(omitted.assertions)
+        val terminology =
+            legacyClassify.newInstance(false, null, false, 100, 0L, 0, null, null, false, null, null, emptyList<String>(), false, 0, null)
+        assertEquals(ClassifyQuery(assertions = false), terminology)
+        val provided =
+            legacyClassify.newInstance(true, null, false, 0, 0L, 0, null, null, false, null, null, null, false, 0x1FFE, null)
+        assertTrue(provided.assertions)
         assertNotNull(
             ClassifyQuery::class.java.getDeclaredConstructor(
                 Boolean::class.javaPrimitiveType,

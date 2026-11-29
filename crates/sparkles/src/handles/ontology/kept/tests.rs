@@ -1066,7 +1066,9 @@ fn wire_frame_rejects_invalid_selectors_before_admission_mapping_or_writes() {
 
 #[test]
 fn fingerprints_compare_actual_content_and_policies_without_run_ids_or_timing() {
-    let ds = ds(":A a owl:Class . :B a owl:Class . :A rdfs:subClassOf :B .");
+    // a class assertion with logical content, so the run reads the assertions and is
+    // not kept
+    let ds = ds(":A a owl:Class . :B a owl:Class . :A rdfs:subClassOf :B . :a a :B .");
     let mut c = ClassifyRequest {
         assertions: true,
         threads: 1,
@@ -1121,7 +1123,9 @@ fn fingerprints_compare_actual_content_and_policies_without_run_ids_or_timing() 
 
 #[test]
 fn isolated_frame_records_actual_flags_and_never_advertises_a_shared_pin() {
-    let ds = ds(":A a owl:Class ; rdfs:label \"Scoped\"@en .");
+    // a class assertion with logical content, so the run with the assertions reads them
+    // and is not kept
+    let ds = ds(":A a owl:Class ; rdfs:label \"Scoped\"@en . :a a :A .");
     for (assertions, skip_coverage) in [(true, false), (false, true)] {
         let c = ds
             .ontology()
@@ -1158,13 +1162,15 @@ fn isolated_frame_records_actual_flags_and_never_advertises_a_shared_pin() {
             Status::Unavailable
         );
     }
-    // EL-only runs are kept under their own el_only slot and remain invisible to default reads.
+    // EL-only runs of the terminology are kept under their own el_only slot and remain
+    // invisible to default reads.
     let el = ds
         .ontology()
         .classify(
             &req(),
             &ClassifyRequest {
                 el_only: true,
+                assertions: false,
                 ..Default::default()
             },
             &opts(),
@@ -1564,7 +1570,14 @@ fn kept_entity_status_reports_per_class_incomplete_on_retained_finished_result()
     let dataset = ds(":A a owl:Class ; rdfs:subClassOf :B . :B a owl:Class . :a a :A .");
     let c = dataset
         .ontology()
-        .classify(&req(), &ClassifyRequest::default(), &opts())
+        .classify(
+            &req(),
+            &ClassifyRequest {
+                assertions: false,
+                ..Default::default()
+            },
+            &opts(),
+        )
         .unwrap();
     assert!(c.retained);
     assert!(c.classification.complete_for_taken);
@@ -3800,8 +3813,16 @@ fn signature_wide_incomplete_list_is_owned_by_oneshot_and_evicted_publications()
             grant: (!keep).then(|| grant.clone()),
             ..Default::default()
         };
+        // the terminology alone, which counts the unread assertion as left out
         let answer = handle
-            .classify(&req(), &ClassifyRequest::default(), &query)
+            .classify(
+                &req(),
+                &ClassifyRequest {
+                    assertions: false,
+                    ..Default::default()
+                },
+                &query,
+            )
             .unwrap();
         let p = &answer.publication;
         let classification = answer.classification.clone();

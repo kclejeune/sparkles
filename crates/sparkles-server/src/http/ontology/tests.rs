@@ -695,10 +695,24 @@ async fn entity_routes_answer_the_accessors() {
 #[tokio::test]
 async fn classify_answers_the_taxonomy_and_writes_it() {
     let s = server();
+    // the default reads the assertions about :ada with the terminology, and is complete
+    let all = post(&s.app, "/$/ontology/t/classify", json!({}))
+        .await
+        .json();
+    assert_eq!(
+        (
+            all["complete"].as_bool(),
+            all["consistency"].as_str(),
+            all["excluded"].as_array().map(Vec::len),
+            all["classificationSource"]["producer"]["assertions"].as_bool(),
+        ),
+        (Some(true), Some("consistent"), Some(0), Some(true)),
+        "{all}"
+    );
     let r = post(
         &s.app,
         "/$/ontology/t/classify",
-        json!({"about": "http://ex.org/Professor", "nodes": true, "limit": 2}),
+        json!({"assertions": false, "about": "http://ex.org/Professor", "nodes": true, "limit": 2}),
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -717,6 +731,13 @@ async fn classify_answers_the_taxonomy_and_writes_it() {
         "{j}"
     );
     assert_eq!(j["excluded"][0]["rule"], "assertion-not-read", "{j}");
+    let query = post(&s.app, "/$/ontology/t/classify?assertions=false", json!({}))
+        .await
+        .json();
+    assert_eq!(
+        query["excluded"][0]["rule"], "assertion-not-read",
+        "{query}"
+    );
     let with_assertions = post(
         &s.app,
         "/$/ontology/t/classify",
@@ -741,11 +762,20 @@ async fn classify_answers_the_taxonomy_and_writes_it() {
             .contains(&json!("http://ex.org/Person")),
         "{j}"
     );
-    // the kept classification answers again
+    // the kept classification of the terminology answers again, and the default, whose
+    // assertions have logical content, is not kept
+    let j = post(
+        &s.app,
+        "/$/ontology/t/classify",
+        json!({"assertions": false}),
+    )
+    .await
+    .json();
+    assert_eq!(j["reused"], true, "{j}");
     let j = post(&s.app, "/$/ontology/t/classify", json!({}))
         .await
         .json();
-    assert_eq!(j["reused"], true, "{j}");
+    assert_eq!(j["reused"], false, "{j}");
     // a class the ontology does not mention, a member the route does not take, inferences
     let r = post(
         &s.app,
@@ -827,7 +857,13 @@ async fn kept_classification_get_is_fresh_read_only_and_pins_pages() {
     assert!(!first.headers.contains_key(header::ETAG));
     assert_eq!(first.json()["status"], "unavailable");
     assert_eq!(first.json()["result"], J::Null);
-    let classified = post(&s.app, "/$/ontology/t/classify", json!({})).await;
+    // the dataset keeps the classification of the terminology alone
+    let classified = post(
+        &s.app,
+        "/$/ontology/t/classify",
+        json!({"assertions": false}),
+    )
+    .await;
     assert_eq!(classified.status, StatusCode::OK, "{}", classified.text());
     // A read miss must not have warmed the classifier. Availability changes
     // without a commit and must not be hidden by conditional GET.
@@ -1012,7 +1048,8 @@ async fn kept_classification_http_selectors_refuse_ambiguous_or_computing_inputs
             .cached,
         "invalid selectors must not map or warm the ontology"
     );
-    let r = post(&s.app, "/$/ontology/t/classify", json!({"projection":"frame", "about":"http://ex.org/Professor", "nodes":false,"offset":0,"target":null,"limit":1,"lang":["en"]})).await;
+    // the dataset keeps the classification of the terminology alone
+    let r = post(&s.app, "/$/ontology/t/classify", json!({"projection":"frame", "about":"http://ex.org/Professor", "nodes":false,"offset":0,"target":null,"limit":1,"lang":["en"],"assertions":false})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
     assert!(j.get("nodes").is_none() && j.get("class").is_none(), "{j}");
@@ -1031,7 +1068,13 @@ async fn kept_classification_http_branch_and_retained_history_are_exact() {
         .store()
         .create_branch("kept-dev", &Default::default())
         .unwrap();
-    let run = post(&s.app, "/$/ontology/h/classify?branch=kept-dev", json!({})).await;
+    // the dataset keeps the classification of the terminology alone
+    let run = post(
+        &s.app,
+        "/$/ontology/h/classify?branch=kept-dev",
+        json!({"assertions": false}),
+    )
+    .await;
     assert_eq!(run.status, StatusCode::OK, "{}", run.text());
     let read = get(&s.app, "/$/ontology/h/classification?branch=kept-dev").await;
     assert_eq!(read.status, StatusCode::OK, "{}", read.text());
@@ -2640,7 +2683,13 @@ async fn workbench_reads_keep_taxonomy_and_materialization_sources_distinct() {
         })
         .unwrap();
     let commit = ds.store.head_commit().seq;
-    let classify = post(&s.app, "/$/ontology/t/classify", json!({})).await;
+    // the Workbench classifies the terminology alone, which the dataset keeps
+    let classify = post(
+        &s.app,
+        "/$/ontology/t/classify",
+        json!({"assertions": false}),
+    )
+    .await;
     assert_eq!(classify.status, StatusCode::OK, "{}", classify.text());
     let report = get(
         &s.app,
@@ -3296,7 +3345,12 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
         "{j}"
     );
     // strict as a query parameter refuses a terminology-only run that leaves assertions unread
-    let r = post(&s.app, "/$/ontology/t/classify?strict=true", json!({})).await;
+    let r = post(
+        &s.app,
+        "/$/ontology/t/classify?strict=true&assertions=false",
+        json!({}),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
     let j = r.json();
     assert_eq!(j["code"], "classification-incomplete", "{j}");
@@ -4740,7 +4794,13 @@ async fn kept_entity_and_axioms_routes_read_the_kept_classification_without_clas
     assert_eq!(a.headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(a.json()["status"], "unavailable");
     assert!(a.json()["axioms"].is_null() && a.json()["total"].is_null());
-    let classified = post(&s.app, "/$/ontology/t/classify", json!({})).await;
+    // the dataset keeps the classification of the terminology alone
+    let classified = post(
+        &s.app,
+        "/$/ontology/t/classify",
+        json!({"assertions": false}),
+    )
+    .await;
     assert_eq!(classified.status, StatusCode::OK, "{}", classified.text());
     assert_eq!(classified.json()["reused"], false);
     let kept = get(&s.app, "/$/ontology/t/classification").await.json();

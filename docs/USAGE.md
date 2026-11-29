@@ -798,6 +798,7 @@ sparkles ontology check    --loc db --profile el,rl --inferences   # OWL 2 profi
 sparkles ontology check   onto.ttl --profile all     # check a file without a database
 sparkles ontology edit    --loc db --add new.json --remove old.json   # JSON axioms, in one commit
 sparkles ontology classify --loc db --format text   # OWL 2 EL taxonomy (exit 1 when unsatisfiable)
+sparkles ontology classify --loc db --no-assertions   # the terminology alone, without the assertions
 sparkles ontology classify go.ofn > go-taxonomy.ofn  # classify a file without a database (--format ofn|owx|omn|obo|obographs)
 sparkles ontology classify go.ofn --el-only --format text   # OWL 2 EL rules alone: ELK's taxonomy
 sparkles ontology classify --loc db --target http://ex.org/taxonomy   # write the taxonomy to a graph

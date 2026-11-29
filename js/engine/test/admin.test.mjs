@@ -48,7 +48,8 @@ test('strict inferred browse retains materialization source and bigint commits',
       <urn:p> a owl:ObjectProperty; rdfs:subPropertyOf <urn:q> . <urn:q> a owl:ObjectProperty; rdfs:subPropertyOf <urn:r> . <urn:r> a owl:ObjectProperty .
       <urn:i> a owl:NamedIndividual, <urn:A> .
     }`);
-  await ds.ontology.classify({ threads: 1 });
+  // the dataset keeps the classification of the terminology alone
+  await ds.ontology.classify({ threads: 1, assertions: false });
   const classified = (await ds.history.commit()).seq;
   const roots = await ds.ontology.keptClassification({ part: 'roots', at: classified });
   const children = await ds.ontology.keptClassification({

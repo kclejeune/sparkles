@@ -64,6 +64,10 @@ builds in interleaved rounds that alternate which build runs first, through
 `timed.py`, which records the wall time, the peak resident set and the exit status of
 each process. The record keeps the outputs' comparison, which must find them byte for
 byte equal.
+A file classification reads the file's assertions with its terminology by default, and the
+GO and ChEBI files hold none with logical content, so their runs read the same axioms with
+or without `--no-assertions`. A comparison of the terminology alone on a file with
+assertions passes `--no-assertions` to both builds.
 
 ## The reference reasoners
 
