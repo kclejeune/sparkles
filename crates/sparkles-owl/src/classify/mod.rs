@@ -3740,6 +3740,13 @@ impl Mentions {
             }
             Ok(())
         });
+        // every axiom that the tests check gives what the signature checks gave
+        #[cfg(test)]
+        assert_eq!(
+            (m.needs_full_run(ax), m.individual_or_key, m.data(ax)),
+            mentions_by_signature(ax),
+            "{ax:?}"
+        );
         m
     }
 
