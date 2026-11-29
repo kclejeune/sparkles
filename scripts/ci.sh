@@ -42,7 +42,7 @@ main() {
   cd "$(dirname "$0")/.."
 
   # .artifacts holds local evidence, logs and leases, which git must never track.
-  if git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+  if [ "$(git rev-parse --is-inside-work-tree 2> /dev/null || true)" = true ]; then
     tracked_artifacts=$(git ls-files .artifacts)
     if [ -n "$tracked_artifacts" ]; then
       echo "git tracks files under .artifacts; untrack them with git rm --cached:" >&2

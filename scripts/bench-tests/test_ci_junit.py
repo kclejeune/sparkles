@@ -53,7 +53,7 @@ else:
 """
         )
         tools = {
-            "git": '#!/bin/sh\ncase "$1" in rev-parse) echo "$FIXTURE_COMMIT";; status) :;; *) exit 1;; esac\n',
+            "git": '#!/bin/sh\ncase "$1" in rev-parse) [ "${2:-}" = --is-inside-work-tree ] && echo true || echo "$FIXTURE_COMMIT";; status) :;; ls-files) :;; *) exit 1;; esac\n',
             "rustc": "#!/bin/sh\n[ \"$*\" = -V ] && echo 'fixture rustc'\n",
             "mbx-policy-key.py": "#!/bin/sh\necho 'fixture policy'\n",
             "mbx": """#!/usr/bin/env python3
