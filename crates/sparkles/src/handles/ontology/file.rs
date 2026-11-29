@@ -40,7 +40,7 @@
 //! axiom where the mapping to triples makes one axiom of each pair. The taxonomy, the
 //! consistency and the unsatisfiable classes are the same.
 
-use super::classify::{ClassifyRequest, classify_once, logical_axioms};
+use super::classify::{ClassifyRequest, logical_axioms};
 use super::{CheckRequest, Inferences, OntologyRequest, ReadView, check};
 use crate::Dataset;
 use crate::error::{Error, Result};
@@ -440,12 +440,29 @@ impl OntologyFile {
             .is_ok()
         };
         let dropped = (!c.assertions).then_some(&mut dropped as &mut Dropped<'_>);
-        let rules = super::classify::rule_triples_of(&self.ontology);
+        // the triples of SWRL rules that the terminology mapped to axioms count as
+        // unmapped too, found and kept under the classification's memory budget
+        let work = super::classify::file_working(&opts);
+        let rules = super::classify::file_rule_triples(&self.ontology, &opts, &work)?;
+        super::classify::stage_file_unmapped(
+            &self.ontology,
+            &rules,
+            &unread,
+            &self.carried,
+            &work,
+        )?;
         let unmapped = || {
-            super::classify::classified_unmapped(&self.ontology, &rules, &unread, &seen)
-                .merge(&self.carried)
+            super::classify::classified_unmapped(
+                &self.ontology,
+                rules.count,
+                rules.triples.iter(),
+                &unread,
+                &seen,
+            )
+            .merge(&self.carried)
         };
-        let (classification, excluded) = classify_once(&axioms, c, &opts, dropped, &unmapped)?;
+        let (classification, excluded) =
+            super::classify::classify_once_working(&axioms, c, &opts, dropped, &unmapped, &work)?;
         if c.strict && !classification.complete {
             return Err(super::classify::refuse_strict(
                 &classification,

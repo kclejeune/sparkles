@@ -177,18 +177,23 @@ impl OntologyRequest {
 pub struct SharedOntology {
     value: read::Ontology,
     _memory: Option<Arc<sparkles_budget::MemoryLease>>,
-    /// the triples of SWRL rules that the read took with the terminology, found once
-    rules: std::sync::OnceLock<Vec<usize>>,
+    /// the triples of SWRL rules that the read took with the terminology, found once and
+    /// charged to `_memory` at the read ([`classify::RuleTriples::BYTES`])
+    rules: std::sync::OnceLock<classify::RuleTriples>,
 }
 
 impl SharedOntology {
-    /// The indices of the triples of SWRL rules that the read took with the terminology
-    /// and mapped to axioms, which a classification counts as unmapped
-    /// ([`classify::rule_triples_of`]). They are found at the first call and kept with
-    /// the ontology, so a kept classification's repeat does not look for them again.
-    pub(crate) fn rule_triples(&self) -> &[usize] {
-        self.rules
-            .get_or_init(|| classify::rule_triples_of(&self.value))
+    /// The triples of SWRL rules that the read took with the terminology and mapped to
+    /// axioms, which a classification counts as unmapped ([`classify::rule_triples_of`]).
+    /// They are found at the first call, under the cancellation and deadline of `opts`,
+    /// and kept with the ontology, so a kept classification's repeat does not look for
+    /// them again. What they hold is bounded, and the read charged it with the ontology.
+    pub(crate) fn rule_triples(&self, opts: &QueryOptions) -> Result<&classify::RuleTriples> {
+        if let Some(rules) = self.rules.get() {
+            return Ok(rules);
+        }
+        let found = classify::rule_triples_of(&self.value, opts)?;
+        Ok(self.rules.get_or_init(|| found))
     }
 }
 
@@ -1637,6 +1642,9 @@ impl Ontologies {
             Some(&mut memory),
         )?;
         check(opts)?;
+        // the triples of SWRL rules that a classification finds and keeps with the
+        // ontology ([`SharedOntology::rule_triples`]), which are bounded
+        memory.grow(classify::RuleTriples::BYTES)?;
         let mut keep = keep && ontology.triples.len() <= CACHE_MAX_TRIPLES;
         if keep && let Some(pool) = self.ds.pool() {
             keep = kept::admit_cached_memory(opts, pool, &mut memory);

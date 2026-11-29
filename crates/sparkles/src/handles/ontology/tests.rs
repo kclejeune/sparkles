@@ -2497,13 +2497,23 @@ mod classification {
         .unwrap();
         let h = ds.ontology();
         let req = OntologyRequest::default();
+        // The store has no assertions, so the default runs as the kept run of the
+        // terminology, which the next two reuse. The repeat of the default reuses it only
+        // when the count of the terminology that decides whether the assertions add
+        // nothing includes the rule's triple, as the kept run's answer does.
+        let first = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        incomplete(&first.classification, "default");
+        assert!(first.retained && !first.reused);
         for (what, c) in [
-            ("default", ClassifyRequest::default()),
             ("terminology", terminology()),
             ("default after the kept run", ClassifyRequest::default()),
         ] {
             let out = h.classify(&req, &c, &opts()).unwrap();
             incomplete(&out.classification, what);
+            assert!(out.retained && out.reused, "{what}");
+            assert_eq!(out.publication.id, first.publication.id, "{what}");
         }
         let Err(err) = h.classify(&req, &strict, &opts()) else {
             panic!("a strict classification of the store answered");
@@ -2548,6 +2558,168 @@ mod classification {
             "{:?}",
             doc.axioms
         );
+    }
+
+    /// The triples of SWRL rules that the terminology mapped to axioms count in full, after
+    /// the terminology's own unmapped triples, and a report lists the first hundred, here
+    /// with fewer and with more than a hundred of the terminology's own before them, in a
+    /// store, a Turtle file and a functional-style file, which holds no triples.
+    #[test]
+    fn the_triples_of_many_swrl_statements_count_in_full_and_list_a_hundred() {
+        const RULES: usize = 150;
+        let listed = sparkles_owl::classify::UNMAPPED_LISTED;
+        let body = "http://www.w3.org/2003/11/swrl#body";
+        let domain = "http://www.w3.org/2000/01/rdf-schema#domain";
+        let check = |k: &sparkles_owl::classify::Classification, own: usize, what: &str| {
+            assert!(!k.complete, "{what}");
+            assert_eq!(k.unmapped.count, own + RULES, "{what}");
+            assert_eq!(k.stats.unmapped, own + RULES, "{what}");
+            assert_eq!(k.unmapped.triples.len(), listed, "{what}");
+            assert!(k.unmapped.truncated, "{what}");
+            let predicates: Vec<&str> = k
+                .unmapped
+                .triples
+                .iter()
+                .map(|t| t.predicate.as_str())
+                .collect();
+            let first = own.min(listed);
+            assert!(predicates[..first].iter().all(|p| *p == domain), "{what}");
+            assert!(predicates[first..].iter().all(|p| *p == body), "{what}");
+        };
+        for own in [60, 120] {
+            let mut ttl = String::from(":A a owl:Class . swrl:body a owl:AnnotationProperty .\n");
+            for i in 0..own {
+                // a domain of an undeclared property maps to no axiom
+                ttl.push_str(&format!(":p{i} rdfs:domain :A .\n"));
+            }
+            for i in 0..RULES {
+                ttl.push_str(&format!(":rule{i} swrl:body rdf:nil .\n"));
+            }
+            let ds = Dataset::memory();
+            ds.update(&format!(
+                "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{ {ttl} }}"
+            ))
+            .unwrap();
+            let h = ds.ontology();
+            let req = OntologyRequest::default();
+            for (what, c) in [
+                ("store default", ClassifyRequest::default()),
+                ("store terminology", terminology()),
+                ("store repeat", ClassifyRequest::default()),
+            ] {
+                let out = h.classify(&req, &c, &opts()).unwrap();
+                check(&out.classification, own, &format!("{what} {own}"));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("many.ttl");
+            std::fs::write(
+                &path,
+                format!(
+                    "@prefix : <http://ex.org/> .
+                     @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                     @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                     @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+                     {ttl}"
+                ),
+            )
+            .unwrap();
+            let file = super::file::OntologyFile::read(&path, &req, 1)
+                .unwrap()
+                .expect("turtle file reads directly");
+            for c in [ClassifyRequest::default(), terminology()] {
+                let out = file.classify(&c, &opts()).unwrap();
+                check(&out.classification, own, &format!("turtle file {own}"));
+            }
+        }
+        let mut ofn = String::from(
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+",
+        );
+        for i in 0..RULES {
+            ofn.push_str(&format!(
+                "AnnotationAssertion(swrl:body :rule{i} rdf:nil)\n"
+            ));
+        }
+        ofn.push_str(")\n");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.ofn");
+        std::fs::write(&path, ofn).unwrap();
+        let file = super::file::OntologyFile::read(&path, &OntologyRequest::default(), 1)
+            .unwrap()
+            .expect("functional-style file reads directly");
+        assert!(file.ontology.triples.is_empty());
+        for c in [ClassifyRequest::default(), terminology()] {
+            let out = file.classify(&c, &opts()).unwrap();
+            check(&out.classification, 0, "functional-style file");
+        }
+    }
+
+    /// A classification of a file finds and copies the triples of SWRL rules that the
+    /// terminology mapped to axioms under the request's memory budget, so a statement
+    /// whose copy is larger than the budget is refused, in a Turtle file and in a
+    /// functional-style one, which holds no triples, rather than copied outside the
+    /// budget. The same budget classifies the same statement with a small value.
+    #[test]
+    fn a_file_classification_charges_the_triples_of_swrl_statements() {
+        let capped = QueryOptions {
+            max_memory_bytes: Some(2 << 20),
+            ..opts()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let big = "x".repeat(8 << 20);
+        for value in [big.as_str(), "small"] {
+            let ttl = dir.path().join("rule.ttl");
+            std::fs::write(
+                &ttl,
+                format!(
+                    "@prefix : <http://ex.org/> .
+                     @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                     @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+                     :A a owl:Class . swrl:body a owl:AnnotationProperty .
+                     :rule swrl:body \"{value}\" .\n"
+                ),
+            )
+            .unwrap();
+            let ofn = dir.path().join("rule.ofn");
+            std::fs::write(
+                &ofn,
+                format!(
+                    "Prefix(:=<http://ex.org/>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+AnnotationAssertion(swrl:body :rule \"{value}\")
+)
+"
+                ),
+            )
+            .unwrap();
+            for path in [&ttl, &ofn] {
+                let what = format!("{} {}", path.display(), value.len());
+                let file = super::file::OntologyFile::read(path, &OntologyRequest::default(), 1)
+                    .unwrap()
+                    .expect("the file reads directly");
+                let out = file.classify(&ClassifyRequest::default(), &capped);
+                if value.len() < 1024 {
+                    let out = out.unwrap();
+                    assert!(!out.classification.complete, "{what}");
+                    assert_eq!(out.classification.unmapped.count, 1, "{what}");
+                } else {
+                    assert!(
+                        matches!(&out, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory),
+                        "{what}: {:?}",
+                        out.as_ref().err()
+                    );
+                }
+            }
+        }
     }
 
     /// An assertion triple that maps to no axiom, here a class assertion of a blank node

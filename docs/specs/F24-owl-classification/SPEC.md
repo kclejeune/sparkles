@@ -7741,7 +7741,12 @@ the triples of a rule as triples that map to no axiom, whatever its lists hold. 
 includes a triple the read takes with the terminology, as it does when the ontology
 declares a predicate in the SWRL namespace an annotation property, whose triples then map
 to annotation assertions that a classification would drop as having no logical content.
-The store finds those triples once for each kept ontology. A triple
+The store finds those triples once for each kept ontology and keeps their count with the
+first hundred of them, as many as a report lists, which the read of the ontology charges.
+An ontology read from axioms, such as a functional-style file or the working ontology that
+the `classify` step of a chained command reads, holds no triples. Its classification
+writes the triples of each axiom that can hold such a triple and counts those that belong
+to a rule, under the classification's memory budget. A triple
 belongs to a rule when its predicate is in the SWRL namespace or it types its subject
 with a SWRL class, such as `swrl:Imp`, `swrl:ClassAtom` or `swrl:Variable`. A
 classification of an ontology with a rule answers incomplete, with every class

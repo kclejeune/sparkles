@@ -19,8 +19,11 @@ budget. Every classification counts the triples of a SWRL rule as unmapped, sinc
 cannot run the rule. A rule's atom lists already mapped to no axiom, and its own SWRL
 triples now count too, so a rule without a list, such as a `swrl:Imp` typing alone, no
 longer answers complete. That includes the triples of a SWRL predicate that the ontology
-declares an annotation property, which the terminology reads as annotation assertions. Roadmap item 1302 records the chained transformations, which
-still read those triples as assertions. The OpenAPI document lists `assertions` as a query parameter of the
+declares an annotation property, which the terminology reads as annotation assertions, in
+a store, in a file read from triples or from axioms and in the working ontology that the
+`classify` step of a chained command reads. Their search keeps a count and a bounded
+sample under the memory budget. Roadmap item 1302 records the chained transformations,
+which still read those triples as assertions. The OpenAPI document lists `assertions` as a query parameter of the
 operation. The Ontology Workbench asks for the terminology alone, since it reads the
 kept classification.
 On GO, whose assertions have no logical content, the default costs nothing measurable.

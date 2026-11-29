@@ -656,11 +656,14 @@ impl Ontologies {
             let (out, excluded) = {
                 let seen = RefCell::new(None);
                 let refused = RefCell::new(None);
-                stage_unmapped(&o, &unread, &work)?;
+                let rules = o.ontology.rule_triples(&opts)?;
+                stage_unmapped(&o, rules, &unread, &work)?;
                 let mut dropped = dropped_assertions(&o, &opts, &seen, &work, &refused);
                 let dropped = (!c.assertions).then_some(&mut dropped as &mut Dropped<'_>);
-                let rules = o.ontology.rule_triples();
-                let unmapped = || classified_unmapped(&o.ontology, rules, &unread, &seen);
+                let unmapped = || {
+                    let listed = rules.sample.iter().map(|i| &o.ontology.triples[*i]);
+                    classified_unmapped(&o.ontology, rules.count, listed, &unread, &seen)
+                };
                 let answer = classify_once_working(&axioms, c, &opts, dropped, &unmapped, &work);
                 if let Some(error) = refused.borrow_mut().take() {
                     return Err(error);
@@ -757,7 +760,7 @@ impl Ontologies {
                 .iter()
                 .filter(|i| !is_rdfs_property(&o.ontology.triples[**i]))
                 .count()
-                + o.ontology.rule_triples().len();
+                + o.ontology.rule_triples(opts)?.count;
             let not_read = p.excluded.iter().any(|e| {
                 matches!(&e.gap, sparkles_owl::classify::Gap::Outside { rule, .. }
                     if rule == sparkles_owl::classify::NOT_READ)
@@ -852,10 +855,13 @@ impl Ontologies {
             let seen = RefCell::new(None);
             let refused = RefCell::new(None);
             let none = Unmapped::default();
-            stage_unmapped(o, &none, &work)?;
+            let rules = o.ontology.rule_triples(opts)?;
+            stage_unmapped(o, rules, &none, &work)?;
             let mut dropped = dropped_assertions(o, opts, &seen, &work, &refused);
-            let rules = o.ontology.rule_triples();
-            let unmapped = || classified_unmapped(&o.ontology, rules, &none, &seen);
+            let unmapped = || {
+                let listed = rules.sample.iter().map(|i| &o.ontology.triples[*i]);
+                classified_unmapped(&o.ontology, rules.count, listed, &none, &seen)
+            };
             e.stage_input(o, 0, &work)?;
             let answer = e.run_over(o, Vec::new(), |s, axioms, changes| {
                 run(
@@ -1268,7 +1274,7 @@ pub(crate) fn classify_once(
     classify_once_working(axioms, c, opts, dropped, unmapped, &work)
 }
 
-fn classify_once_working(
+pub(crate) fn classify_once_working(
     axioms: &[&AxiomKind],
     c: &ClassifyRequest,
     opts: &QueryOptions,
@@ -1369,19 +1375,19 @@ pub(super) fn unmapped_bytes(unmapped: &Unmapped) -> usize {
         .sum()
 }
 
-fn stage_unmapped(o: &Opened, unread: &Unmapped, work: &Working) -> Result<()> {
+fn stage_unmapped(
+    o: &Opened,
+    rules: &RuleTriples,
+    unread: &Unmapped,
+    work: &Working,
+) -> Result<()> {
     let bytes = o
         .ontology
         .unmapped
         .iter()
         .map(|i| &o.ontology.triples[*i])
         .filter(|t| !is_rdfs_property(t))
-        .chain(
-            o.ontology
-                .rule_triples()
-                .iter()
-                .map(|i| &o.ontology.triples[*i]),
-        )
+        .chain(rules.sample.iter().map(|i| &o.ontology.triples[*i]))
         .chain(&unread.triples)
         .take(sparkles_owl::classify::UNMAPPED_LISTED)
         .map(triple_copy_bytes)
@@ -1416,46 +1422,213 @@ pub(super) fn unmapped_of(
         .extend(seen.borrow().as_ref())
 }
 
-/// The indices of the triples of SWRL rules ([`rule_triple`]) that the read of `o` took
-/// with the terminology and mapped to axioms. A predicate in the SWRL namespace that the
-/// ontology declares an annotation property is read with the terminology, and its triples
-/// map to annotation assertions, which a classification drops as having no logical
-/// content, so the assertion stream never sees them.
-pub(crate) fn rule_triples_of(o: &sparkles_owl::read::Ontology) -> Vec<usize> {
-    let rules: Vec<usize> = (0..o.triples.len())
-        .filter(|i| rule_triple(&o.triples[*i]))
-        .collect();
-    if rules.is_empty() {
-        return rules;
+/// The triples of SWRL rules ([`rule_triple`]) that the read of an ontology took with the
+/// terminology and mapped to axioms. A predicate in the SWRL namespace that the ontology
+/// declares an annotation property is read with the terminology, and its triples map to
+/// annotation assertions, which a classification drops as having no logical content, so
+/// the assertion stream never sees them. `count` is how many there are and `sample` holds
+/// the indices of the first [`UNMAPPED_LISTED`] of them, as many as a report lists, so
+/// what a search keeps does not grow with the ontology.
+#[derive(Debug, Default)]
+pub(crate) struct RuleTriples {
+    pub(crate) count: usize,
+    pub(crate) sample: Vec<usize>,
+}
+
+impl RuleTriples {
+    /// The most that a [`RuleTriples`] holds, which the owner of the ontology charges
+    /// before the search.
+    pub(crate) const BYTES: u64 =
+        (size_of::<RuleTriples>() + UNMAPPED_LISTED * size_of::<usize>()) as u64;
+}
+
+const UNMAPPED_LISTED: usize = sparkles_owl::classify::UNMAPPED_LISTED;
+
+/// How many triples or axioms a search for the triples of SWRL rules passes between two
+/// checks of the request's cancellation and deadline.
+const RULE_POLL: usize = 1 << 14;
+
+/// The [`RuleTriples`] of `o`, found in one pass over its triples that steps through the
+/// read's unmapped triples, which the read lists in order, so as not to count one of
+/// them again. The pass keeps nothing but the bounded sample and checks the request's
+/// cancellation and deadline as it goes. An ontology read from axioms holds no triples,
+/// and [`file_rule_triples`] searches its axioms instead.
+pub(crate) fn rule_triples_of(
+    o: &sparkles_owl::read::Ontology,
+    opts: &QueryOptions,
+) -> Result<RuleTriples> {
+    debug_assert!(o.unmapped.is_sorted());
+    let mut rules = RuleTriples::default();
+    let mut unmapped = o.unmapped.iter().copied().peekable();
+    for (i, t) in o.triples.iter().enumerate() {
+        if i % RULE_POLL == 0 {
+            check(opts)?;
+        }
+        if !rule_triple(t) {
+            continue;
+        }
+        while unmapped.next_if(|u| *u < i).is_some() {}
+        if unmapped.next_if_eq(&i).is_some() {
+            continue;
+        }
+        if rules.sample.len() < UNMAPPED_LISTED {
+            if rules.sample.is_empty() {
+                rules.sample.reserve_exact(UNMAPPED_LISTED);
+            }
+            rules.sample.push(i);
+        }
+        rules.count += 1;
     }
-    let unmapped: FxHashSet<usize> = o.unmapped.iter().copied().collect();
-    rules
-        .into_iter()
-        .filter(|i| !unmapped.contains(i))
-        .collect()
+    Ok(rules)
+}
+
+/// Whether `ax` can write a triple of a SWRL rule ([`rule_triple`]): an assertion whose
+/// predicate or class is in the SWRL namespace, or an annotation, of the axiom or of one
+/// of its annotations, by a property in that namespace.
+fn writes_rule_triple(ax: &Axiom) -> bool {
+    use sparkles_owl::ObjectPropertyExpression;
+    fn swrl(iri: &str) -> bool {
+        iri.starts_with(SWRL)
+    }
+    fn annotated(a: &std::collections::BTreeSet<sparkles_owl::Annotation>) -> bool {
+        a.iter()
+            .any(|a| swrl(a.property.as_str()) || annotated(&a.annotations))
+    }
+    annotated(&ax.annotations)
+        || match &ax.kind {
+            AxiomKind::AnnotationAssertion(p, _, _) => swrl(p.as_str()),
+            AxiomKind::ClassAssertion(ClassExpression::Class(c), _) => swrl(c.as_str()),
+            AxiomKind::ObjectPropertyAssertion(
+                ObjectPropertyExpression::Property(p) | ObjectPropertyExpression::InverseOf(p),
+                _,
+                _,
+            ) => swrl(p.as_str()),
+            AxiomKind::DataPropertyAssertion(p, _, _) => swrl(p.as_str()),
+            _ => false,
+        }
+}
+
+/// The triples of SWRL rules that the terminology of a file mapped to axioms, counted,
+/// with copies of the first [`UNMAPPED_LISTED`] of them, as a classification of the file
+/// reports them. An ontology read from triples gives them by [`rule_triples_of`]. An
+/// ontology read from axioms, such as a functional-style document or the document of a
+/// chained command, holds no triples, so the search writes the triples of each axiom of
+/// the terminology that can hold one ([`writes_rule_triple`]) and counts those that are
+/// rule triples, as a read of the written triples would. The search, its written triples
+/// and the copies it keeps are charged to `work` and it checks the request's
+/// cancellation and deadline as it goes.
+pub(crate) fn file_rule_triples(
+    o: &sparkles_owl::read::Ontology,
+    opts: &QueryOptions,
+    work: &Working,
+) -> Result<Unmapped> {
+    let mut out = Unmapped::default();
+    if !o.triples.is_empty() {
+        work.lock().grow(RuleTriples::BYTES)?;
+        let rules = rule_triples_of(o, opts)?;
+        for t in rules.sample.iter().map(|i| &o.triples[*i]) {
+            work.lock().grow(triple_copy_bytes(t))?;
+            out.push(t);
+        }
+        out.count = rules.count;
+        out.truncated = rules.count > out.triples.len();
+        // the sample of indices is dropped here, and the copies stay charged
+        let mut work = work.lock();
+        let kept = work.bytes().saturating_sub(RuleTriples::BYTES);
+        work.shrink_to(kept);
+        return Ok(out);
+    }
+    let mut fresh = sparkles_owl::write::counter("rule");
+    for (n, ax) in o.axioms.keys().enumerate() {
+        if n % RULE_POLL == 0 {
+            check(opts)?;
+        }
+        if !writes_rule_triple(ax) {
+            continue;
+        }
+        let written = sparkles_owl::write::axiom_triples(ax, &mut fresh);
+        let before = work.lock().bytes();
+        // a sum past the range is refused by the charge, as a charge past the budget is
+        let bytes = written
+            .iter()
+            .map(triple_copy_bytes)
+            .fold(0u64, u64::saturating_add);
+        work.lock().grow(bytes)?;
+        let mut kept = 0u64;
+        for t in written.into_iter().filter(rule_triple) {
+            if out.triples.len() < UNMAPPED_LISTED {
+                kept += triple_copy_bytes(&t);
+                out.triples.push(t);
+            } else {
+                out.truncated = true;
+            }
+            out.count += 1;
+        }
+        work.lock().shrink_to(before.saturating_add(kept));
+    }
+    Ok(out)
 }
 
 /// [`unmapped_of`] for a classification, which also counts the triples of SWRL rules that
-/// the terminology mapped to axioms (`rules`, from [`rule_triples_of`]), after the
-/// terminology's own unmapped triples and in the order [`stage_unmapped`] charges them, as
-/// it counts the rules' triples among the assertions ([`classified`]). The transformations
-/// of a chained command count [`unmapped_of`] alone.
-pub(super) fn classified_unmapped(
+/// the terminology mapped to axioms, `rules` of them listed first by `listed`
+/// ([`RuleTriples`], [`file_rule_triples`]), after the terminology's own unmapped
+/// triples and in the order [`stage_unmapped`] charges them, as it counts the rules'
+/// triples among the assertions ([`classified`]). The transformations of a chained
+/// command count [`unmapped_of`] alone.
+pub(super) fn classified_unmapped<'a>(
     o: &sparkles_owl::read::Ontology,
-    rules: &[usize],
+    rules: usize,
+    listed: impl Iterator<Item = &'a Triple>,
     unread: &Unmapped,
     seen: &RefCell<Option<Triple>>,
 ) -> Unmapped {
-    Unmapped::default()
-        .extend(
-            o.unmapped
-                .iter()
-                .map(|i| &o.triples[*i])
-                .filter(|t| !is_rdfs_property(t)),
-        )
-        .extend(rules.iter().map(|i| &o.triples[*i]))
-        .merge(unread)
-        .extend(seen.borrow().as_ref())
+    let mut out = Unmapped::default().extend(
+        o.unmapped
+            .iter()
+            .map(|i| &o.triples[*i])
+            .filter(|t| !is_rdfs_property(t)),
+    );
+    let mut shown = 0;
+    for t in listed {
+        out.push(t);
+        shown += 1;
+    }
+    out.count += rules.saturating_sub(shown);
+    out.truncated |= rules > shown;
+    out.merge(unread).extend(seen.borrow().as_ref())
+}
+
+/// Charges the copies of the first [`UNMAPPED_LISTED`] triples that a classification of a
+/// file reports as mapping to no axiom ([`classified_unmapped`]), with those of the input
+/// that a chained command read before it (`carried`), as [`stage_unmapped`] charges a
+/// store's.
+pub(crate) fn stage_file_unmapped(
+    o: &sparkles_owl::read::Ontology,
+    rules: &Unmapped,
+    unread: &Unmapped,
+    carried: &Unmapped,
+    work: &Working,
+) -> Result<()> {
+    let bytes = o
+        .unmapped
+        .iter()
+        .map(|i| &o.triples[*i])
+        .filter(|t| !is_rdfs_property(t))
+        .chain(&rules.triples)
+        .chain(&unread.triples)
+        .chain(&carried.triples)
+        .take(UNMAPPED_LISTED)
+        .map(triple_copy_bytes)
+        .sum::<u64>();
+    work.lock().grow(bytes * 2)
+}
+
+/// A tracker of the memory a classification of a file charges, under the budget of
+/// `opts`.
+pub(crate) fn file_working(opts: &QueryOptions) -> Working {
+    Arc::new(parking_lot::Mutex::new(
+        crate::reasoning::memory::Memory::query(opts),
+    ))
 }
 
 /// Runs a classification on the threads of `par` under the options' deadline,

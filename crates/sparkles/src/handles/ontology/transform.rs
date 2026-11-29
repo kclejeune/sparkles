@@ -744,6 +744,96 @@ EquivalentClasses(:D ObjectIntersectionOf(:C ObjectSomeValuesFrom(:p :B)))
         assert_eq!(unmapped, w.unmapped);
     }
 
+    /// A predicate in the SWRL namespace that the ontology declares an annotation property
+    /// is read with the terminology, so the document of a chained command holds its
+    /// statement as an annotation assertion, which a classification drops as having no
+    /// logical content. A classification of the working ontology after `reason` or
+    /// `materialize` still counts the statement's triple as unmapped, with the assertions
+    /// and without them, and a strict one refuses, as a classification of the file read
+    /// directly does, from Turtle and from functional-style syntax.
+    #[test]
+    fn a_chained_classification_counts_a_swrl_statement_that_the_terminology_read() {
+        let d = tempfile::tempdir().unwrap();
+        let ttl = d.path().join("o.ttl");
+        std::fs::write(
+            &ttl,
+            "@prefix : <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+             @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+             :A a owl:Class . swrl:body a owl:AnnotationProperty . :rule swrl:body rdf:nil .",
+        )
+        .unwrap();
+        let ofn = d.path().join("o.ofn");
+        std::fs::write(
+            &ofn,
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+AnnotationAssertion(swrl:body :rule rdf:nil)
+)
+",
+        )
+        .unwrap();
+        let body = "http://www.w3.org/2003/11/swrl#body";
+        let statement = format!(
+            "<http://ex.org/rule> <{body}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>"
+        );
+        let opts = QueryOptions::default();
+        let incomplete = |file: &OntologyFile, what: &str| {
+            for assertions in [false, true] {
+                let c = ClassifyRequest {
+                    assertions,
+                    ..Default::default()
+                };
+                let what = format!("{what}, assertions {assertions}");
+                let out = file.classify(&c, &opts).unwrap();
+                let k = &out.classification;
+                assert!(!k.complete, "{what}");
+                assert_eq!(k.unmapped.count, 1, "{what}: {:?}", k.unmapped);
+                assert_eq!(k.unmapped.triples.len(), 1, "{what}: {:?}", k.unmapped);
+                assert_eq!(k.unmapped.triples[0].to_string(), statement, "{what}");
+                let strict = ClassifyRequest { strict: true, ..c };
+                let Err(err) = file.classify(&strict, &opts) else {
+                    panic!("{what}: a strict run answered");
+                };
+                assert!(err.to_string().contains("map to no axiom"), "{what}: {err}");
+            }
+        };
+        let kept = |doc: &Document| {
+            doc.axioms.iter().any(|a| {
+                matches!(&a.kind, AxiomKind::AnnotationAssertion(p, _, _) if p.as_str() == body)
+            })
+        };
+        for input in [&ttl, &ofn] {
+            let name = input.display().to_string();
+            let file = OntologyFile::read(input, &OntologyRequest::default(), 1)
+                .unwrap()
+                .expect("the file reads directly");
+            incomplete(&file, &name);
+            for step in ["reason", "materialize"] {
+                let mut w = read(input);
+                assert_eq!(w.unmapped.count, 0, "{name}: {:?}", w.unmapped);
+                let c = ClassifyRequest::default();
+                match step {
+                    "reason" => w.reason(&ReasonOptions::default(), &c, &opts).map(drop),
+                    _ => w
+                        .materialize(&MaterializeOptions::default(), &c, &opts)
+                        .map(drop),
+                }
+                .unwrap();
+                assert!(kept(&w.doc), "{name} {step}: {:?}", w.doc.axioms);
+                let file = w.to_file().unwrap();
+                incomplete(&file, &format!("{name} after {step}"));
+                // the document the file hands on still holds the statement
+                let (doc, _) = file.into_counted_document(&opts).unwrap();
+                assert!(kept(&doc), "{name} {step}: {:?}", doc.axioms);
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn atomic_staging_preserves_mode_respects_umask_and_follows_symlinks() {
