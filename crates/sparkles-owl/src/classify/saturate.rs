@@ -2684,7 +2684,7 @@ impl<'r, 'a> Out<'r, 'a> {
         if self.run.track_admitted_peak {
             self.run.admitted_peak.fetch_max(used, Ordering::Relaxed);
         }
-        self.run.record_peak(used);
+        self.run.peak.fetch_max(used, Ordering::Relaxed);
         true
     }
 }
@@ -4360,7 +4360,7 @@ impl<'a> Run<'a> {
             match self.estimate_memory(ledger.committed, ledger.queued) {
                 Some(used) => {
                     ledger.committed_peak = ledger.committed_peak.max(used);
-                    self.record_peak(used);
+                    self.peak.fetch_max(used, Ordering::Relaxed);
                 }
                 None => {
                     ledger.committed_overflow = true;
@@ -4389,7 +4389,7 @@ impl<'a> Run<'a> {
             match self.estimate_memory(ledger.committed, ledger.queued) {
                 Some(used) => {
                     ledger.committed_peak = ledger.committed_peak.max(used);
-                    self.record_peak(used);
+                    self.peak.fetch_max(used, Ordering::Relaxed);
                 }
                 None => {
                     ledger.committed_overflow = true;
@@ -4440,7 +4440,7 @@ impl<'a> Run<'a> {
             return false;
         };
         ledger.committed_peak = ledger.committed_peak.max(used);
-        self.record_peak(used);
+        self.peak.fetch_max(used, Ordering::Relaxed);
         #[cfg(test)]
         super::admission_test::hit(super::admission_test::Point::Observed);
         if self.stopped() {
@@ -4525,7 +4525,7 @@ impl<'a> Run<'a> {
                 return (true, false);
             };
             ledger.committed_peak = ledger.committed_peak.max(used);
-            self.record_peak(used);
+            self.peak.fetch_max(used, Ordering::Relaxed);
             #[cfg(test)]
             super::admission_test::hit(super::admission_test::Point::Observed);
             // Terminal external stop: debit and peak are recorded; skip callbacks and polls
@@ -4616,21 +4616,13 @@ impl<'a> Run<'a> {
         live_memory(held, waiting.max(0) as usize, self.dynamic, self.bounds.dl)
     }
 
-    /// The diagnostic peak only increases. Samples below it need no atomic write.
-    #[inline]
-    fn record_peak(&self, used: usize) {
-        if used > self.peak.load(Ordering::Relaxed) {
-            self.peak.fetch_max(used, Ordering::Relaxed);
-        }
-    }
-
     fn record_memory(&self, held: usize, waiting: isize) -> Option<usize> {
         let Some(used) = self.estimate_memory(held, waiting) else {
             self.peak.fetch_max(usize::MAX, Ordering::Relaxed);
             self.halt(STOP_MEMORY);
             return None;
         };
-        self.record_peak(used);
+        self.peak.fetch_max(used, Ordering::Relaxed);
         #[cfg(test)]
         super::admission_test::hit(super::admission_test::Point::Observed);
         Some(used)
