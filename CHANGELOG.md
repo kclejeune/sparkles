@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Proof and locality repair for rooted selection
+
+The completeness proof for the repaired ground-body selection and non-root ground-body cut
+of rooted OWL 2 DL classification is complete relative to item 804's remaining global
+stage-of-facts model construction (roadmap item 1220). The proof extends single-edge Pred,
+holder-local Join and the repaired partner lookups across shared and chained successors,
+establishes exact producer availability and Origin A/B replacement reducts for outside
+clauses with `f_e(u)` heads, lifts counting premises and conclusions across selection and
+the successor delivery filter, and closes query Eq and Factor for loss of maximality,
+reverse query rewriting in reused named contexts and the rooted-edge case. Exhaustive
+falsification testing also uncovered and fixed a locality gap in `dl_rules::local`, which
+now keeps selected equalities mixing `x` or `y` with `f_e(u)`, inequalities mentioning `x`
+or `y`, and reflexive role atoms `r(x, x)` and `r(y, y)` local in Eq and Factor. Rule-level
+falsification tests and eight HermiT-verified targeted fixtures cover every lemma.
+
 ### Object-key encoding per key
 
 Rooted classification chooses the reduction of each object key. Keys keep the pair

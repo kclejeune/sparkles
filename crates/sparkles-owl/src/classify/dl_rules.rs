@@ -4000,17 +4000,24 @@ pub(super) fn selected_always(
 
 /// Whether an inference on the literal `v` is local to its context, so that a selected
 /// clause and a marker may be its premises: the literal holds a successor term of the
-/// context, or it is a role atom between x or y and a constant or a successor term of a
-/// constant. No predecessor sees such a literal, so no other context can make the
-/// inference for it.
+/// context, mixes `x` or `y` with a successor term of a constant, is an inequality over
+/// `x` or `y`, or is a role atom over `x` or `y` other than `s(y, x)`. No predecessor
+/// sees such a literal (ordinary `pred` refuses `r(x, u)` and `pred_ready` refuses the
+/// rest), so no other context can make the inference for it.
 pub(super) fn local(v: super::dl_clause::XLit) -> bool {
     use super::dl_clause::{XLit, terms_of};
     let (ts, n) = terms_of(v);
     let ts = &ts[..n];
+    let has_xy = ts.iter().any(|t| matches!(t, RTerm::X | RTerm::Y));
     ts.iter().any(|t| matches!(t, RTerm::Fx(_)))
-        || matches!(v, XLit::Role(..))
-            && ts.iter().any(|t| matches!(t, RTerm::X | RTerm::Y))
-            && ts.iter().any(|t| matches!(t, RTerm::C(_) | RTerm::Fc(..)))
+        || has_xy
+            && (ts.iter().any(|t| matches!(t, RTerm::Fc(..)))
+                || matches!(v, XLit::Ne(..))
+                || matches!(
+                    v,
+                    XLit::Role(_, a, b)
+                        if !matches!((a, b), (RTerm::X, RTerm::Y) | (RTerm::Y, RTerm::X))
+                ))
 }
 
 /// Scratch bytes per element needed by [`prune`] on a product premise list with length >= 2:

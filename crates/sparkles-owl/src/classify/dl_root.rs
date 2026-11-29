@@ -10163,6 +10163,12 @@ pub(super) mod tests {
             self.it
                 .role(RoleName::Object(ObjectProperty::new(format!("urn:t:{n}"))))
         }
+        pub(in crate::classify) fn role_with_inv(&mut self, n: &str) -> (Role, Role) {
+            let p = ObjectProperty::new(format!("urn:t:{n}"));
+            let r = self.it.role(RoleName::Object(p.clone()));
+            let ri = self.it.role(RoleName::Inverse(p));
+            (r, ri)
+        }
         fn some(&mut self, r: Role, c: Ex) -> Ex {
             self.it.node(Node::Exist(r, c))
         }
@@ -10176,6 +10182,10 @@ pub(super) mod tests {
         }
         pub(in crate::classify) fn clause(&mut self, body: Vec<Ex>, head: Vec<Ex>) {
             self.dl.clauses.push((body, head));
+        }
+        pub(in crate::classify) fn at_most(&mut self, guard: Ex, n: u32, r: Role, filler: Ex) {
+            self.dl.counting = true;
+            self.dl.atmost.push((guard, n, r, filler));
         }
         fn all(&mut self, r: Role, c: Ex) -> Ex {
             self.it.node(Node::Forall(r, c))

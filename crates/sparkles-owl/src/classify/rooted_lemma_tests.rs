@@ -447,7 +447,7 @@ fn hermit(path: &std::path::Path) -> (BTreeSet<String>, BTreeSet<(String, String
             ["UNSAT", c] if !c.ends_with("#Nothing") && !c.ends_with("#Thing") => {
                 unsat.insert(c.to_string());
             }
-            ["SUB", a, b] => {
+            ["SUB", a, b] if !a.ends_with("#Thing") && !b.ends_with("#Thing") => {
                 subs.insert((a.to_string(), b.to_string()));
             }
             _ => {}
@@ -553,7 +553,80 @@ const TARGETED: &[(&str, &str, bool, bool)] = &[
         true,
         false,
     ),
+    // Wave C item 1220 final proof fixtures (L8-L13)
+    (
+        "hchain",
+        "L8: chained and shared successors propagating markers and Pred clauses to Q",
+        false,
+        false,
+    ),
+    (
+        "hfc_a",
+        "L9 Origin A: stuck f_e(u) = w in outside holder H recovered via plain existential ancestor",
+        true,
+        false,
+    ),
+    (
+        "hfc_b",
+        "L9 Origin B + L13: root-owned f_e(u) with mixed root disjunctive Join and marker return",
+        false,
+        false,
+    ),
+    (
+        "hrev",
+        "L12: reused named context blocks reverse Eq in N yet P recovers via forward Eq and QTop via Join",
+        false,
+        true,
+    ),
+    (
+        "hmax",
+        "L11: loss of maximality after query Join recovers reverse query Eq once residue is falsified",
+        false,
+        true,
+    ),
+    (
+        "htrans",
+        "L9: transitive constant equality uses productive rewrite rules without a b = c producer",
+        false,
+        false,
+    ),
+    (
+        "hrfac",
+        "L13: rooted-edge Factor over f_e(u) recovered in Q via root marker return",
+        false,
+        false,
+    ),
 ];
+
+/// Lemma L10 (counting): `hcnt` exercises both a selected at-most holder at `x` in a
+/// successor (`Q`) and a pure-ground at-most restriction cut in a successor and recovered
+/// in the query context (`Q2`), matching HermiT 1.4.5 across all three arms and both
+/// strategies with counting enabled.
+#[test]
+fn counting_targeted_ontology_agrees_with_hermit_in_every_arm() {
+    let path = fixture_dir("dl1220").join("hcnt.ofn");
+    let ax = axioms_of(&path);
+    let want = hermit(&path);
+    let q = "http://example.org/hcnt#Q".to_string();
+    let q2 = "http://example.org/hcnt#Q2".to_string();
+    assert!(want.0.contains(&q) && want.0.contains(&q2));
+    for (arm_name, arm) in ARMS {
+        for eager in [false, true] {
+            let r = classify(&ax, arm, eager, true, None);
+            let at = format!("hcnt in arm {arm_name}, eager {eager}");
+            assert!(r.complete, "{at}: not complete, stats {:?}", r.out.stats);
+            assert!(r.totals.saturations > 0, "{at}: no rooted saturation");
+            assert!(r.totals.flags.is_empty(), "{at}: L1 {:?}", r.totals.flags);
+            assert!(
+                r.totals.fc_body.is_empty() && r.totals.xy_bodies.is_empty(),
+                "{at}: L2 {:?} {:?}",
+                r.totals.fc_body,
+                r.totals.xy_bodies
+            );
+            assert_eq!(ours(&ax, &r.out), want, "{at}: differs from HermiT");
+        }
+    }
+}
 
 /// Every targeted ontology gives HermiT's unsatisfiable classes and subsumptions between
 /// declared classes in full in the default and cut arms under both strategies, and the cut
@@ -1173,6 +1246,554 @@ mod rule_cases {
                 }
             }
         }
+    }
+
+    /// Lemma L7 (fail-first falsification): a literal over `x` or `y` that `pred_ready`
+    /// refuses (`x ≈ f_e(u)` and `x ≉ hi`) cannot travel to a predecessor, so full
+    /// selection must treat it as local in Eq and Factor.
+    #[test]
+    fn selected_non_pred_ready_eq_and_ne_over_x_stay_local_in_eq_and_factor() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [a, b, g, p] = ["A", "B", "G", "P"].map(|n| sig.class(n));
+        let [u, v, w] = ["u", "v", "w"].map(|n| sig.ind(n));
+        let r = sig.role("r");
+        let e = sig.some_h(r, a);
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let [RTerm::C(u_id), v_t, w_t] = [c(u, &ix), c(v, &ix), c(w, &ix)] else {
+            panic!("constants");
+        };
+        let u_t = RTerm::C(u_id);
+        let (hi, lo) = if v_t > w_t { (v_t, w_t) } else { (w_t, v_t) };
+        let fc = RTerm::Fc(e, u_id);
+        let cond = l(XLit::Atom(g, u_t));
+        let eq_x_fc = l(XLit::Eq(RTerm::X, fc));
+        let eq_x_w = l(XLit::Eq(RTerm::X, w_t));
+        let b_fc = l(XLit::Atom(b, fc));
+        let ne_fc_w = l(XLit::Ne(fc, w_t));
+        let ne_x_hi = l(XLit::Ne(RTerm::X, hi));
+        let ne_x_lo = l(XLit::Ne(RTerm::X, lo));
+        let eq_hi_lo = l(XLit::Eq(hi, lo));
+
+        // 1. Selected `cond -> x ≈ f_e(u)` rewrites `-> B(f_e(u))` to `cond -> B(x)` in
+        //    both arrival orders, and is never sent by Pred to a registered predecessor.
+        for eq_first in [false, true] {
+            let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+            let parent = Context::new(&ix, &run, p);
+            ctx.link(&parent, e);
+            if eq_first {
+                ctx.seed(&[cond], &[eq_x_fc]);
+                ctx.flush();
+                ctx.seed(&[], &[b_fc]);
+                ctx.flush();
+            } else {
+                ctx.seed(&[], &[b_fc]);
+                ctx.flush();
+                ctx.seed(&[cond], &[eq_x_fc]);
+                ctx.flush();
+            }
+            assert!(
+                !ctx.out
+                    .sent
+                    .iter()
+                    .any(|&(to, msg)| to == parent.me && matches!(msg, Concl::PredC(..))),
+                "x ≈ f_e(u) fails pred_ready and never goes to a predecessor"
+            );
+            assert!(
+                ctx.live(&[cond], &[Lit::x(b)]).is_some(),
+                "selected x ≈ f_e(u) must rewrite B(f_e(u)) to B(x), eq_first={eq_first}"
+            );
+        }
+
+        // 2. Selected `cond -> x ≈ f_e(u) ∨ x ≈ w` factors on `x ≈ f_e(u)` to keep
+        //    `f_e(u) ≉ w` under full selection.
+        {
+            let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+            ctx.seed(&[cond], &[eq_x_fc, eq_x_w]);
+            ctx.flush();
+            assert!(
+                ctx.live(&[cond], &[eq_x_fc, ne_fc_w]).is_some(),
+                "selected Factor on x ≈ f_e(u) must fire under full selection"
+            );
+        }
+
+        // 3. Selected `cond -> x ≉ hi` is rewritten by `-> hi ≈ lo` to `cond -> x ≉ lo`
+        //    in both arrival orders, and is never sent by Pred to a predecessor.
+        for ne_first in [false, true] {
+            let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+            let parent = Context::new(&ix, &run, p);
+            ctx.link(&parent, e);
+            if ne_first {
+                ctx.seed(&[cond], &[ne_x_hi]);
+                ctx.flush();
+                ctx.seed(&[], &[eq_hi_lo]);
+                ctx.flush();
+            } else {
+                ctx.seed(&[], &[eq_hi_lo]);
+                ctx.flush();
+                ctx.seed(&[cond], &[ne_x_hi]);
+                ctx.flush();
+            }
+            assert!(
+                !ctx.out.sent.iter().any(|&(to, msg)| {
+                    to == parent.me
+                        && matches!(msg, Concl::PredC(_, cid)
+                            if run.table.get(cid).head().contains(&ne_x_hi)
+                                || run.table.get(cid).head().contains(&ne_x_lo))
+                }),
+                "x ≉ hi and x ≉ lo fail pred_ready and never go to a predecessor"
+            );
+            assert!(
+                ctx.live(&[cond], &[ne_x_lo]).is_some(),
+                "selected x ≉ hi must rewrite by hi ≈ lo, ne_first={ne_first}"
+            );
+        }
+    }
+
+    /// Lemma L7 (exhaustive partition): every `XLit` shape mentioning `x` or `y` is either
+    /// an atom over `x` (handled unblocked by Hyper over `x` under `sel_partners_x`), accepted
+    /// by `pred_ready` (with `r(x, u)` also `local` because ordinary `pred` refuses it), or
+    /// `dl_rules::local`. Conversely, every `no_xy` literal has `local == false`.
+    #[test]
+    fn local_and_pred_ready_cover_every_xy_xlit_form() {
+        let mut sig = Sig::new();
+        let a = sig.class("A");
+        let [u, v] = ["u", "v"].map(|n| sig.ind(n));
+        // Real DL runs register an inverse for every named object property (`dl_norm.rs`).
+        let (r, _r_inv) = sig.role_with_inv("r");
+        let e = sig.some_h(r, a);
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let run = DlRun::new(false, Default::default());
+        let inv = |s| dx.inv(&ix, s);
+        let [RTerm::C(u_id), RTerm::C(v_id)] = [c(u, &ix), c(v, &ix)] else {
+            panic!("constants");
+        };
+        let terms = [
+            RTerm::X,
+            RTerm::Y,
+            RTerm::C(u_id),
+            RTerm::Fx(e),
+            RTerm::Fc(e, u_id),
+        ];
+        let terms2 = [
+            RTerm::X,
+            RTerm::Y,
+            RTerm::C(v_id),
+            RTerm::Fx(e),
+            RTerm::Fc(e, v_id),
+        ];
+        let mut forms: Vec<XLit> = Vec::new();
+        for &t in &terms {
+            forms.push(XLit::Atom(a, t));
+        }
+        for &t1 in &terms {
+            for &t2 in &terms2 {
+                forms.push(XLit::Role(r, t1, t2));
+                if t1 != t2 {
+                    forms.push(XLit::Eq(t1, t2));
+                    forms.push(XLit::Ne(t1, t2));
+                }
+            }
+        }
+        let mut checked_xy = 0usize;
+        let mut checked_no_xy = 0usize;
+        for xl in forms {
+            let no_xy = dl_rules::no_xy(xl);
+            let is_local = dl_rules::local(xl);
+            if no_xy {
+                checked_no_xy += 1;
+                assert!(
+                    !is_local,
+                    "pure no_xy literal must never be marked local: {xl:?}"
+                );
+                continue;
+            }
+            checked_xy += 1;
+            let Made::Lit(l) = run.lits.lit(xl, inv) else {
+                continue;
+            };
+            let is_x_atom = matches!(xl, XLit::Atom(_, RTerm::X));
+            let c_only = clause(&[], &[l]);
+            let ready = dl_rules::pred_ready(&ix, dx, &run.lits, &c_only);
+            let role_xc = matches!(
+                xl,
+                XLit::Role(_, RTerm::X, RTerm::C(_)) | XLit::Role(_, RTerm::C(_), RTerm::X)
+            );
+            assert!(
+                is_x_atom || is_local || (ready && !role_xc),
+                "xy literal escapes Hyper-over-x, ordinary Pred, and local: {xl:?}"
+            );
+            if role_xc {
+                assert!(
+                    is_local,
+                    "r(x, u) must be local because ordinary pred refuses it"
+                );
+            }
+        }
+        assert!(checked_xy > 30 && checked_no_xy > 5);
+    }
+
+    /// Lemma L8 (chained Pred transport and transitive marker propagation): across a two-hop
+    /// ordinary chain `Q -> H1 -> H2`, `Q` sends marker `G(v) -> G(v)` to `H1`, `H1` relays
+    /// that marker to `H2` even though `H1` holds `G(v)` only as a marker, and `H2`'s
+    /// `pred_ready` clauses transport back across `H2 -> H1 -> Q` where Join discharges `G(v)`.
+    #[test]
+    fn chained_successors_propagate_markers_and_transport_pred_clauses_to_query() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [q, h1, h2, g, b] = ["Q", "H1", "H2", "G", "B"].map(|n| sig.class(n));
+        let [u, v] = ["u", "v"].map(|n| sig.ind(n));
+        let [p1, p2] = ["p1", "p2"].map(|n| sig.role(n));
+        let e1 = sig.some_h(p1, h1);
+        let e2 = sig.some_h(p2, h2);
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let [u_t, v_t] = [c(u, &ix), c(v, &ix)];
+        let g_v = l(XLit::Atom(g, v_t));
+        let b_u = l(XLit::Atom(b, u_t));
+
+        let mut cq = Context::new(&ix, &run, q);
+        let mut c1 = Context::new(&ix, &run, h1);
+        let mut c2 = Context::new(&ix, &run, h2);
+        cq.state.subs.insert(e1);
+        c1.state.subs.insert(e2);
+        c1.link(&cq, e1);
+        c2.link(&c1, e2);
+
+        // 1. Q holds empty-body `-> G(v)` and sends marker `G(v)` to H1.
+        cq.seed(&[], &[g_v]);
+        cq.flush();
+        let xid = cq
+            .out
+            .sent
+            .iter()
+            .find_map(|&(to, msg)| match msg {
+                Concl::HypL(id) if to == c1.me => Some(id),
+                _ => None,
+            })
+            .expect("Q sends marker G(v) to H1");
+        assert!(dl_root::hyp_l(&mut c1.state, xid, &mut c1.out));
+        c1.flush();
+
+        // 2. H1 relays marker `G(v)` to H2 via `ground_out` even though H1 holds it only as
+        //    a marker.
+        let xid2 = c1
+            .out
+            .sent
+            .iter()
+            .find_map(|&(to, msg)| match msg {
+                Concl::HypL(id) if to == c2.me => Some(id),
+                _ => None,
+            })
+            .expect("H1 relays marker G(v) to H2");
+        assert!(dl_root::hyp_l(&mut c2.state, xid2, &mut c2.out));
+        c2.flush();
+
+        // 3. H2 derives `G(v) -> B(u)` and Pred transports it across H2 -> H1 -> Q, where
+        //    Join with `-> G(v)` discharges `G(v)` to empty-body `-> B(u)`.
+        c2.seed(&[g_v], &[b_u]);
+        c2.flush();
+        assert!(c1.take_pred(&c2) >= 1);
+        c1.flush();
+        assert!(c1.live(&[g_v], &[b_u]).is_some());
+        assert!(cq.take_pred(&c1) >= 1);
+        cq.flush();
+        assert!(
+            cq.live(&[], &[b_u]).is_some(),
+            "two-hop Pred clause G(v) -> B(u) must discharge to empty-body B(u) in Q"
+        );
+    }
+
+    /// Lemmas L9 (Origin B) and L13 (rooted-edge Eq & Factor): in the root, `restricted_parts`
+    /// drops conditional `no_xy` Eq and Factor conclusions on `G(v) -> f_e(u) ≈ w`, but
+    /// `m_offer` returns the conditional `f_e(u)` clause to `Q`, where mode `129` `rret`
+    /// discharges its body to an empty-body clause so Eq and Factor fire unblocked in `Q`.
+    /// A mixed root clause `G1(v1) ∧ G2(v2) -> f_e(u) ≈ w` first discharges a root disjunctive
+    /// fact `-> G1(v1) ∨ R1(w)` by Join in the root before `m_offer` returns the remainder to `Q`.
+    #[test]
+    fn rooted_edge_eq_and_factor_recover_via_root_return_and_mixed_root_join() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [a, b, g1, g2, r1, q] = ["A", "B", "G1", "G2", "R1", "Q"].map(|n| sig.class(n));
+        let [u, v1, v2, w1, w2] = ["u", "v1", "v2", "w1", "w2"].map(|n| sig.ind(n));
+        let r = sig.role("r");
+        let e = sig.some_h(r, a);
+        let (ix, root) = probe_ix(sig);
+        let mut run = DlRun::new(false, Default::default());
+        run.mrepair = dl_rules::MREPAIR_ON | dl_rules::MREPAIR_CF;
+        let l = |xl| lit(&ix, &run, xl);
+        let [RTerm::C(u_id), v1_t, v2_t, w1_t, w2_t] =
+            [c(u, &ix), c(v1, &ix), c(v2, &ix), c(w1, &ix), c(w2, &ix)]
+        else {
+            panic!("constants");
+        };
+        let (hi, lo) = if w1_t > w2_t {
+            (w1_t, w2_t)
+        } else {
+            (w2_t, w1_t)
+        };
+        let fc = RTerm::Fc(e, u_id);
+        // Role atom > class atom under `ground_total`, so `g1_lit` is maximal in `-> g1_lit ∨ r1_lit`.
+        let g1_lit = l(XLit::Role(r, v1_t, v2_t));
+        let g2_lit = l(XLit::Atom(g2, v2_t));
+        let _ = g1;
+        let r1_lit = l(XLit::Atom(r1, lo));
+        let b_fc = l(XLit::Atom(b, fc));
+        let b_hi = l(XLit::Atom(b, hi));
+        let eq_hi = l(XLit::Eq(fc, hi));
+        let eq_lo = l(XLit::Eq(fc, lo));
+        let ne_hi_lo = l(XLit::Ne(hi, lo));
+
+        // 1. Rooted-edge Eq and Factor blocked in root by `restricted_parts`, recovered in Q
+        //    via `m_offer -> rret`.
+        for factor in [false, true] {
+            let mut cr = Context::new(&ix, &run, root);
+            let mut cq = Context::new(&ix, &run, q);
+            cq.seed(&[], &[g2_lit]);
+            if !factor {
+                cq.seed(&[], &[b_fc]);
+                cr.seed(&[], &[b_fc]);
+            }
+            cq.flush();
+            let note = cq
+                .out
+                .sent
+                .iter()
+                .find_map(|&(to, msg)| match msg {
+                    Concl::RMark(from, xid) if to == root && from == cq.me => Some(xid),
+                    _ => None,
+                })
+                .expect("Q notifies root of G2(v2)");
+            assert!(dl_root::rmark(&ix, &mut cr.state, cq.me, note, &mut cr.out));
+            if factor {
+                cr.seed(&[g2_lit], &[eq_hi, eq_lo]);
+            } else {
+                cr.seed(&[g2_lit], &[eq_hi]);
+            }
+            cr.flush();
+            if factor {
+                assert!(
+                    cr.live(&[g2_lit], &[eq_hi, ne_hi_lo]).is_none(),
+                    "restricted_parts blocks conditional Factor in root"
+                );
+            } else {
+                assert!(
+                    cr.live(&[g2_lit], &[b_hi]).is_none(),
+                    "restricted_parts blocks conditional Eq in root"
+                );
+            }
+            let ret_cid = cr
+                .out
+                .sent
+                .iter()
+                .find_map(|&(to, msg)| match msg {
+                    Concl::RRet(cid) if to == cq.me => Some(cid),
+                    _ => None,
+                })
+                .expect("root m_offer returns conditional f_e(u) clause to Q");
+            assert!(dl_root::rret(&ix, &mut cq.state, ret_cid, &mut cq.out));
+            cq.flush();
+            if factor {
+                assert!(
+                    cq.live(&[], &[eq_hi, ne_hi_lo]).is_some(),
+                    "Q recovers unblocked Factor on f_e(u) after rret discharge"
+                );
+            } else {
+                assert!(
+                    cq.live(&[], &[b_hi]).is_some(),
+                    "Q recovers unblocked Eq on f_e(u) after rret discharge"
+                );
+            }
+        }
+
+        // 2. Mixed root disjunctive Join + m_offer return to Q: root holds `-> G1(v1) ∨ R1(lo)`
+        //    and `G1(v1) ∧ G2(v2) -> f_e(u) ≈ hi`, discharges `G1(v1)` in the root, and returns
+        //    `G2(v2) -> R1(lo) ∨ f_e(u) ≈ hi` to Q (which holds only `-> G2(v2)`).
+        with_ground_total(true, || {
+            let mut cr = Context::new(&ix, &run, root);
+            let mut cq = Context::new(&ix, &run, q);
+            cq.seed(&[], &[g2_lit]);
+            cq.flush();
+            let note = cq
+                .out
+                .sent
+                .iter()
+                .find_map(|&(to, msg)| match msg {
+                    Concl::RMark(from, xid) if to == root && from == cq.me => Some(xid),
+                    _ => None,
+                })
+                .expect("Q notifies root of G2(v2)");
+            assert!(dl_root::rmark(&ix, &mut cr.state, cq.me, note, &mut cr.out));
+            cr.seed(&[], &[g1_lit, r1_lit]);
+            cr.seed(&[g1_lit, g2_lit], &[eq_hi]);
+            cr.flush();
+            assert!(
+                cr.live(&[g2_lit], &[r1_lit, eq_hi]).is_some(),
+                "root Join with empty-body disjunctive producer discharges G1(v1)"
+            );
+            let ret_cid = cr
+                .out
+                .sent
+                .iter()
+                .find_map(|&(to, msg)| match msg {
+                    Concl::RRet(cid) if to == cq.me => Some(cid),
+                    _ => None,
+                })
+                .expect("root m_offer returns G2(v2) -> R1(lo) ∨ f_e(u) ≈ hi to Q");
+            assert!(dl_root::rret(&ix, &mut cq.state, ret_cid, &mut cq.out));
+            cq.flush();
+            assert!(
+                cq.live(&[], &[r1_lit, eq_hi]).is_some(),
+                "Q discharges G2(v2) via mode 129 rret to empty-body R1(lo) ∨ f_e(u) ≈ hi"
+            );
+        });
+    }
+
+    /// Lemma L10 (counting lifting under `gbody`, `sel`, and `sel_partners_x`):
+    /// (1) pure-ground `atmost-at` is cut while `gbody` is set and fires once Join discharges
+    ///     the ground body;
+    /// (2) mixed `atmost-at` (`r(u, x)` beside `r(u, f_e(u))`) is never cut and its `x ≈ f_e(u)`
+    ///     conclusion immediately rewrites `B(f_e(u))` to `B(x)` via Lemma L7;
+    /// (3) a selected holder `G(v) -> M(x)` at `x` resolves against two ground edges `r(x, w1)`,
+    ///     `r(x, w2)` in both arrival orders under `sel_partners_x = true`.
+    #[test]
+    fn counting_lifts_mixed_premises_immediately_and_pure_ground_after_discharge() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [a, b, g, m, p] = ["A", "B", "G", "M", "P"].map(|n| sig.class(n));
+        let [u, v, w1, w2] = ["u", "v", "w1", "w2"].map(|n| sig.ind(n));
+        let r = sig.role("r");
+        let e = sig.some_h(r, a);
+        sig.at_most(m, 1, r, crate::classify::index::TOP);
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let [RTerm::C(u_id), v_t, w1_t, w2_t] = [c(u, &ix), c(v, &ix), c(w1, &ix), c(w2, &ix)]
+        else {
+            panic!("constants");
+        };
+        let u_t = RTerm::C(u_id);
+        let fc = RTerm::Fc(e, u_id);
+        let cond = l(XLit::Atom(g, v_t));
+        let m_u = l(XLit::Atom(m, u_t));
+        let r_u_w1 = l(XLit::Role(r, u_t, w1_t));
+        let r_u_w2 = l(XLit::Role(r, u_t, w2_t));
+        let eq_w1_w2 = l(XLit::Eq(w1_t, w2_t));
+        let r_u_x = l(XLit::Role(r, u_t, RTerm::X));
+        let r_u_fc = l(XLit::Role(r, u_t, fc));
+        let eq_x_fc = l(XLit::Eq(RTerm::X, fc));
+        let b_fc = l(XLit::Atom(b, fc));
+        let r_x_w1 = l(XLit::Role(r, RTerm::X, w1_t));
+        let r_x_w2 = l(XLit::Role(r, RTerm::X, w2_t));
+
+        // 1. Pure-ground counting waits for Join discharge, then fires unblocked.
+        {
+            let mut ctx = Context::new(&ix, &run, p);
+            ctx.seed(&[cond], &[m_u]);
+            ctx.seed(&[], &[r_u_w1]);
+            ctx.seed(&[], &[r_u_w2]);
+            ctx.flush();
+            assert!(
+                ctx.live(&[cond], &[eq_w1_w2]).is_none() && ctx.live(&[], &[eq_w1_w2]).is_none(),
+                "pure-ground at-most is cut while cond is in the body"
+            );
+            ctx.seed(&[], &[cond]);
+            ctx.flush();
+            assert!(
+                ctx.live(&[], &[eq_w1_w2]).is_some(),
+                "pure-ground at-most fires once Join discharges cond"
+            );
+        }
+
+        // 2. Mixed ground/x counting is not cut and feeds local Eq on `x ≈ f_e(u)` (L7).
+        {
+            let mut ctx = Context::new(&ix, &run, p);
+            ctx.seed(&[cond], &[m_u]);
+            ctx.seed(&[], &[r_u_x]);
+            ctx.seed(&[], &[r_u_fc]);
+            ctx.seed(&[], &[b_fc]);
+            ctx.flush();
+            assert!(
+                ctx.live(&[cond], &[eq_x_fc]).is_some(),
+                "mixed at-most with x neighbour is not cut by gbody"
+            );
+            assert!(
+                ctx.live(&[cond], &[Lit::x(b)]).is_some(),
+                "local Eq on selected x ≈ f_e(u) derives cond -> B(x)"
+            );
+        }
+
+        // 3. Selected holder at `x` meets two ground edges in both arrival orders.
+        for holder_first in [false, true] {
+            let mut ctx = Context::new(&ix, &run, p);
+            if holder_first {
+                ctx.seed(&[cond], &[Lit::x(m)]);
+                ctx.flush();
+                ctx.seed(&[], &[r_x_w1]);
+                ctx.seed(&[], &[r_x_w2]);
+                ctx.flush();
+            } else {
+                ctx.seed(&[], &[r_x_w1]);
+                ctx.seed(&[], &[r_x_w2]);
+                ctx.flush();
+                ctx.seed(&[cond], &[Lit::x(m)]);
+                ctx.flush();
+            }
+            assert!(
+                ctx.live(&[cond], &[eq_w1_w2]).is_some(),
+                "selected holder at x must derive cond -> w1 ≈ w2, holder_first={holder_first}"
+            );
+        }
+    }
+
+    /// Lemma L11 (loss of maximality in query context): after Join in query context `Q` yields
+    /// empty-body `-> R(w) ∨ x ≈ u` where `R(w)` dominates `x ≈ u`, the empty-body clause sits
+    /// uncut in the stage of facts; falsifying `R(w)` recovers empty-body `-> x ≈ u` with
+    /// `x ≈ u` maximal (`sel = false`), on which reverse query Eq derives `B(x)`.
+    #[test]
+    fn query_join_loss_of_maximality_recovers_reverse_query_eq_when_residue_is_falsified() {
+        let _observe = Observe::start(ARMS[0].1);
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [q, b, g, r_cls] = ["Q", "B", "G", "R"].map(|n| sig.class(n));
+            let [u, v, w] = ["u", "v", "w"].map(|n| sig.ind(n));
+            let rel = sig.role("rel");
+            // Make R unsatisfiable so empty-body Hyper falsifies the dominating residue.
+            sig.clause(vec![r_cls], vec![]);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [u_t, v_t, w_t] = [c(u, &ix), c(v, &ix), c(w, &ix)];
+            // Role atom > class atom > equality under `ground_total`.
+            let g_lit = l(XLit::Role(rel, v_t, w_t));
+            let r_lit = l(XLit::Atom(r_cls, w_t));
+            let eq = l(XLit::Eq(RTerm::X, u_t));
+            let b_u = l(XLit::Atom(b, u_t));
+
+            let mut cq = Context::new(&ix, &run, q);
+            cq.seed(&[], &[b_u]);
+            cq.seed(&[], &[g_lit, r_lit]);
+            cq.seed(&[g_lit], &[eq]);
+            cq.flush();
+            // Even though `r_lit` dominated `eq` in the Join product `-> r_lit ∨ eq`, uncut
+            // empty-body Hyper falsifies `r_lit`, leaving `-> eq` (`sel = false`), which runs
+            // reverse query Eq `u -> x` on `B(u)` to derive unit `B(x)`.
+            assert!(
+                cq.live(&[], &[eq]).is_some(),
+                "falsifying dominating residue recovers empty-body x ≈ u"
+            );
+            assert!(
+                cq.out.mine.contains(&Concl::Sub(b))
+                    || cq.state.subs.contains(&b)
+                    || cq.live(&[], &[Lit::x(b)]).is_some(),
+                "reverse query Eq on recovered empty-body x ≈ u must derive B(x)"
+            );
+            let _ = g;
+        });
     }
 }
 

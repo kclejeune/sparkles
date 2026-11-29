@@ -1,0 +1,13 @@
+Prefix(:=<http://example.org/hrfac#>)
+Ontology(<http://example.org/hrfac>
+Declaration(Class(:Q)) Declaration(Class(:A)) Declaration(Class(:G))
+Declaration(ObjectProperty(:r)) Declaration(ObjectProperty(:k))
+Declaration(NamedIndividual(:u)) Declaration(NamedIndividual(:v))
+Declaration(NamedIndividual(:w1)) Declaration(NamedIndividual(:w2))
+ClassAssertion(ObjectSomeValuesFrom(:r :A) :u)
+SubClassOf(:Q ObjectSomeValuesFrom(:k ObjectIntersectionOf(ObjectOneOf(:v) :G)))
+SubClassOf(:A ObjectHasValue(:k :v))
+SubClassOf(ObjectIntersectionOf(:A ObjectSomeValuesFrom(:k :G)) ObjectUnionOf(ObjectOneOf(:w1) ObjectOneOf(:w2)))
+NegativeObjectPropertyAssertion(:r :u :w1)
+ClassAssertion(ObjectComplementOf(:A) :w2)
+)
