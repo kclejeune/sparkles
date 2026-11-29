@@ -3307,6 +3307,475 @@ mod rule_cases {
             }
         });
     }
+
+    /// Lemma L7 / L10 (fail-first for Sol P2-1): an empty-body dominated alternative
+    /// (`→ B(u) ∨ (x ≉ y)` in 3-body `hyper_at`, or `→ r(u, w) ∨ (x ≉ y)` in counting
+    /// `Maximum::product`) is both uncut and dominated, and must be queued exactly once
+    /// across strictly disjoint uncut-non-dominated and dominated products.
+    #[test]
+    fn empty_body_dominated_alternative_is_queued_once_in_three_body_hyper_and_counting() {
+        with_ground_total(true, || {
+            let _observe = Observe::start(ARMS[0].1);
+
+            // 1. 3-body Hyper: A(u) ∧ B(u) ∧ C(u) → ⊥ with → A(u), → B(u) ∨ (x ≉ y), → C(u).
+            {
+                let mut sig = Sig::new();
+                let [a, b, c_cls, d_cls, h_cls, p] =
+                    ["A", "B", "C", "D", "H", "P"].map(|n| sig.class(n));
+                let u = sig.ind("u");
+                let r = sig.role("r");
+                let e = sig.some_h(r, d_cls);
+                sig.clause(vec![a, b, c_cls], vec![]);
+                let (ix, _) = probe_ix(sig);
+                let run = DlRun::new(false, Default::default());
+                let l = |xl| lit(&ix, &run, xl);
+                let u_t = c(u, &ix);
+                let RTerm::C(cu) = u_t else { panic!() };
+                let a_u = l(XLit::Atom(a, u_t));
+                let b_u = l(XLit::Atom(b, u_t));
+                let c_u = l(XLit::Atom(c_cls, u_t));
+                let h_x = Lit::x(h_cls);
+                let ne_xy = l(XLit::Ne(RTerm::X, RTerm::Y));
+
+                // A(u) given last: only one product and one tuple must be queued.
+                let mut ctx_a = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                let parent = Context::new(&ix, &run, p);
+                ctx_a.link(&parent, e);
+                ctx_a.seed(&[], &[b_u, ne_xy]);
+                ctx_a.seed(&[], &[c_u]);
+                ctx_a.flush();
+                let mut found_a = crate::classify::dl_rules::Found::default();
+                let empty_prem = (Vec::new(), Vec::new());
+                let ok_a = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx_a.out);
+                    super::dl_root::hyper_at(
+                        &ix,
+                        &mut ctx_a.state,
+                        &mut guard,
+                        a,
+                        cu,
+                        &empty_prem,
+                        &mut found_a,
+                        false,
+                    )
+                };
+                assert!(ok_a, "3-body hyper_at A-last must complete");
+                assert_eq!(
+                    found_a.products_len(),
+                    1,
+                    "empty-body dominated B(u) must be queued once when A(u) arrives last"
+                );
+                let tuples_a: usize = (0..found_a.products_len())
+                    .map(|i| {
+                        found_a
+                            .product_lists(i)
+                            .iter()
+                            .map(Vec::len)
+                            .product::<usize>()
+                    })
+                    .sum();
+                assert_eq!(tuples_a, 1);
+
+                // B(u) v (x != y) given last: matches A-last with 1 product / 1 tuple.
+                let mut ctx_b = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                ctx_b.link(&parent, e);
+                ctx_b.seed(&[], &[a_u]);
+                ctx_b.seed(&[], &[c_u]);
+                ctx_b.flush();
+                let mut found_b = crate::classify::dl_rules::Found::default();
+                let dom_prem = (Vec::new(), vec![ne_xy]);
+                let ok_b = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx_b.out);
+                    super::dl_root::hyper_at(
+                        &ix,
+                        &mut ctx_b.state,
+                        &mut guard,
+                        b,
+                        cu,
+                        &dom_prem,
+                        &mut found_b,
+                        false,
+                    )
+                };
+                assert!(ok_b, "3-body hyper_at B-last must complete");
+                assert_eq!(found_b.products_len(), 1);
+
+                // Mixed B(u) posting containing both → B(u) ∨ (x ≉ y) and H(x) → B(u) with
+                // A(u) last: uncut-non-dom and dominated products must partition the two
+                // incomparable uncut tuples disjointly.
+                let mut ctx_mix = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                ctx_mix.link(&parent, e);
+                ctx_mix.seed(&[], &[b_u, ne_xy]);
+                ctx_mix.seed(&[h_x], &[b_u]);
+                ctx_mix.seed(&[], &[c_u]);
+                ctx_mix.flush();
+                let mut found_mix = crate::classify::dl_rules::Found::default();
+                let ok_mix = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx_mix.out);
+                    super::dl_root::hyper_at(
+                        &ix,
+                        &mut ctx_mix.state,
+                        &mut guard,
+                        a,
+                        cu,
+                        &empty_prem,
+                        &mut found_mix,
+                        false,
+                    )
+                };
+                assert!(ok_mix, "3-body hyper_at mixed B posting must complete");
+                let tuples_mix: usize = (0..found_mix.products_len())
+                    .map(|i| {
+                        found_mix
+                            .product_lists(i)
+                            .iter()
+                            .map(Vec::len)
+                            .product::<usize>()
+                    })
+                    .sum();
+                assert_eq!(
+                    (found_mix.products_len(), tuples_mix),
+                    (2, 2),
+                    "mixed B(u) posting must emit 2 disjoint singleton products (not overlap)"
+                );
+
+                // End-to-end saturation derives → (x ≉ y) in both arrival orders.
+                let prems: [(&[Lit], &[Lit]); 3] = [
+                    (&[][..], &[a_u][..]),
+                    (&[][..], &[b_u, ne_xy][..]),
+                    (&[][..], &[c_u][..]),
+                ];
+                for order in [[1, 2, 0], [0, 2, 1]] {
+                    let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                    ctx.link(&parent, e);
+                    for idx in order {
+                        ctx.seed(prems[idx].0, prems[idx].1);
+                        ctx.flush();
+                    }
+                    assert!(
+                        ctx.live(&[], &[ne_xy]).is_some(),
+                        "3-body hyper_at must derive x != y (order={order:?})"
+                    );
+                }
+            }
+
+            // 2. Counting: M = ≤1 q.⊤ with r, s ⊑ q, → M(u), → r(u, w) ∨ (x ≉ y), → q(u, z).
+            {
+                let mut sig = Sig::new();
+                let [c_cls, m, p] = ["C", "M", "P"].map(|n| sig.class(n));
+                let [u, w, z] = ["u", "w", "z"].map(|n| sig.ind(n));
+                let (q, _q_inv) = sig.role_with_inv("q");
+                let (r, _r_inv) = sig.role_with_inv("r");
+                let (s, _s_inv) = sig.role_with_inv("s");
+                sig.role_sub(r, q);
+                sig.role_sub(s, q);
+                let e = sig.some_h(q, c_cls);
+                sig.at_most(m, 1, q, crate::classify::index::TOP);
+                let (ix, _) = probe_ix(sig);
+                let run = DlRun::new(false, Default::default());
+                let l = |xl| lit(&ix, &run, xl);
+                let [u_t, w_t, z_t] = [c(u, &ix), c(w, &ix), c(z, &ix)];
+                let m_u = l(XLit::Atom(m, u_t));
+                let r_uw = l(XLit::Role(r, u_t, w_t));
+                let s_uw = l(XLit::Role(s, u_t, w_t));
+                let q_uz = l(XLit::Role(q, u_t, z_t));
+                let ne_xy = l(XLit::Ne(RTerm::X, RTerm::Y));
+
+                // Guard-last: empty-body dominated r(u, w) must be queued once.
+                let mut ctx_g = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                let parent = Context::new(&ix, &run, p);
+                ctx_g.link(&parent, e);
+                ctx_g.seed(&[], &[r_uw, ne_xy]);
+                ctx_g.seed(&[], &[q_uz]);
+                ctx_g.flush();
+                let mut found_g = crate::classify::dl_rules::Found::default();
+                let empty_prem = (Vec::new(), Vec::new());
+                let ok_g = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx_g.out);
+                    super::dl_root::count::on_max(
+                        &ix,
+                        &ctx_g.state,
+                        XLit::Atom(m, u_t),
+                        &empty_prem,
+                        false,
+                        &mut found_g,
+                        &mut guard,
+                    )
+                };
+                assert!(ok_g, "guard-last on_max must complete");
+                assert_eq!(
+                    found_g.products_len(),
+                    1,
+                    "empty-body dominated r(u, w) must be queued once when guard arrives last"
+                );
+                let tuples_g: usize = (0..found_g.products_len())
+                    .map(|i| {
+                        found_g
+                            .product_lists(i)
+                            .iter()
+                            .map(Vec::len)
+                            .product::<usize>()
+                    })
+                    .sum();
+                assert_eq!(tuples_g, 1);
+
+                // Dominated-edge-last: matches guard-last with 1 product / 1 tuple.
+                let mut ctx_d = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                ctx_d.link(&parent, e);
+                ctx_d.seed(&[], &[m_u]);
+                ctx_d.seed(&[], &[q_uz]);
+                ctx_d.flush();
+                let mut found_d = crate::classify::dl_rules::Found::default();
+                let dom_prem = (Vec::new(), vec![ne_xy]);
+                let ok_d = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx_d.out);
+                    super::dl_root::count::on_max(
+                        &ix,
+                        &ctx_d.state,
+                        XLit::Role(r, u_t, w_t),
+                        &dom_prem,
+                        false,
+                        &mut found_d,
+                        &mut guard,
+                    )
+                };
+                assert!(ok_d, "dominated-edge-last on_max must complete");
+                assert_eq!(found_d.products_len(), 1);
+
+                // Mixed w group with both → r(u, w) ∨ (x ≉ y) and → s(u, w) under guard-last:
+                // uncut-non-dom and dominated products must be strictly disjoint (2 tuples total).
+                let mut ctx_m = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                ctx_m.link(&parent, e);
+                ctx_m.seed(&[], &[r_uw, ne_xy]);
+                ctx_m.seed(&[], &[s_uw]);
+                ctx_m.seed(&[], &[q_uz]);
+                ctx_m.flush();
+                let mut found_m = crate::classify::dl_rules::Found::default();
+                let ok_m = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx_m.out);
+                    super::dl_root::count::on_max(
+                        &ix,
+                        &ctx_m.state,
+                        XLit::Atom(m, u_t),
+                        &empty_prem,
+                        false,
+                        &mut found_m,
+                        &mut guard,
+                    )
+                };
+                assert!(ok_m, "mixed subrole guard-last on_max must complete");
+                let tuples_m: usize = (0..found_m.products_len())
+                    .map(|i| {
+                        found_m
+                            .product_lists(i)
+                            .iter()
+                            .map(Vec::len)
+                            .product::<usize>()
+                    })
+                    .sum();
+                assert_eq!(
+                    (found_m.products_len(), tuples_m),
+                    (2, 2),
+                    "mixed w group must emit 2 disjoint singleton products (not overlap)"
+                );
+            }
+        });
+    }
+
+    /// Lemma L10 (fail-first for Sol P2-2): under `M = ≤4 q.⊤`, 14 neighbors each having
+    /// both a dominated alternative `G(v) → r(u, w_i) ∨ (x ≉ y)` and a non-dominated
+    /// alternative `→ s(u, w_i)` produce 5 per-position products per 5-subset
+    /// (`C(14, 5) × 5 × 16 = 160,160 > AT_MOST_PAYLOAD = 65,536`) when cut holder
+    /// `H(v) → M(u)` arrives last. `Maximum::apply` must account for the per-subset product
+    /// multiplier (including mixed-holder + uncut products) before admitting the application.
+    #[test]
+    fn counting_payload_bound_accounts_for_multiple_products_per_subset() {
+        with_ground_total(true, || {
+            let _observe = Observe::start(ARMS[0].1);
+
+            // 1. Exact Sol P2-2 case: 14 mixed (B) neighbors, M = ≤4 q.⊤, cut holder last.
+            //    C(14, 5) = 2,002 subsets × 5 products/subset × 16 units = 160,160 > 65,536.
+            {
+                let mut sig = Sig::new();
+                let [c_cls, g, h_cls, m, p] = ["C", "G", "H", "M", "P"].map(|n| sig.class(n));
+                let [u, v] = ["u", "v"].map(|n| sig.ind(n));
+                let ws: Vec<Ex> = (0..14).map(|i| sig.ind(&format!("w{i}"))).collect();
+                let (q, _q_inv) = sig.role_with_inv("q");
+                let (r, _r_inv) = sig.role_with_inv("r");
+                let (s, _s_inv) = sig.role_with_inv("s");
+                sig.role_sub(r, q);
+                sig.role_sub(s, q);
+                let e = sig.some_h(q, c_cls);
+                sig.at_most(m, 4, q, crate::classify::index::TOP);
+                let (ix, _) = probe_ix(sig);
+                let run = DlRun::new(false, Default::default());
+                let l = |xl| lit(&ix, &run, xl);
+                let [u_t, v_t] = [c(u, &ix), c(v, &ix)];
+                let g_v = l(XLit::Atom(g, v_t));
+                let h_v = l(XLit::Atom(h_cls, v_t));
+                let ne_xy = l(XLit::Ne(RTerm::X, RTerm::Y));
+
+                let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                let parent = Context::new(&ix, &run, p);
+                ctx.link(&parent, e);
+                for &w in &ws {
+                    let w_t = c(w, &ix);
+                    let r_uw = l(XLit::Role(r, u_t, w_t));
+                    let s_uw = l(XLit::Role(s, u_t, w_t));
+                    ctx.seed(&[g_v], &[r_uw, ne_xy]);
+                    ctx.seed(&[], &[s_uw]);
+                }
+                ctx.flush();
+
+                let mut found = crate::classify::dl_rules::Found::default();
+                let cut_holder_prem = (vec![h_v], Vec::new());
+                let ok = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx.out);
+                    super::dl_root::count::on_max(
+                        &ix,
+                        &ctx.state,
+                        XLit::Atom(m, u_t),
+                        &cut_holder_prem,
+                        true,
+                        &mut found,
+                        &mut guard,
+                    )
+                };
+                assert!(ok, "on_max must complete cleanly via payload bound");
+                assert!(
+                    found.over,
+                    "14 mixed neighbors × 5 products/subset (160,160 payload units) must trigger \
+                     AT_MOST_PAYLOAD cap (products_len={})",
+                    found.products_len()
+                );
+                assert_eq!(found.products_len(), 0);
+            }
+
+            // 2. Mixed holders (both uncut non-dom H(x) → M(u) and dominated
+            //    G(v) → M(u) ∨ (x ≉ y)) on M = ≤5 q.⊤: 14 clean neighbors + fixed uncut edge ->
+            //    C(14, 5) = 2,002 subsets × 2 products (uncut + holder-dominated) × 22 payload
+            //    units = 88,088 > 65,536.
+            {
+                let mut sig = Sig::new();
+                let [c_cls, g, h_cls, m, p] = ["C", "G", "H", "M", "P"].map(|n| sig.class(n));
+                let [u, v, w_fixed] = ["u", "v", "w_fixed"].map(|n| sig.ind(n));
+                let ws: Vec<Ex> = (0..14).map(|i| sig.ind(&format!("w{i}"))).collect();
+                let (q, _q_inv) = sig.role_with_inv("q");
+                let e = sig.some_h(q, c_cls);
+                sig.at_most(m, 5, q, crate::classify::index::TOP);
+                let (ix, _) = probe_ix(sig);
+                let run = DlRun::new(false, Default::default());
+                let l = |xl| lit(&ix, &run, xl);
+                let [u_t, v_t, wf_t] = [c(u, &ix), c(v, &ix), c(w_fixed, &ix)];
+                let g_v = l(XLit::Atom(g, v_t));
+                let h_x = Lit::x(h_cls);
+                let m_u = l(XLit::Atom(m, u_t));
+                let ne_xy = l(XLit::Ne(RTerm::X, RTerm::Y));
+
+                let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                let parent = Context::new(&ix, &run, p);
+                ctx.link(&parent, e);
+                for &w in &ws {
+                    let w_t = c(w, &ix);
+                    let q_uw = l(XLit::Role(q, u_t, w_t));
+                    ctx.seed(&[], &[q_uw]);
+                }
+                ctx.flush();
+                // Install both holders directly after flush so `flush` does not trigger
+                // holder-last C(14, 6) before we probe fixed-edge `on_max` with C(14, 5).
+                let d = ds(&mut ctx.state);
+                for (body, head, is_gbody) in [
+                    (vec![h_x], vec![m_u], false),
+                    (vec![g_v], vec![m_u, ne_xy], true),
+                ] {
+                    let id = d.store.clauses.len() as u32;
+                    assert!(d.store.add(Clause::new(body, head)).is_some());
+                    d.store.clauses[id as usize].gbody = is_gbody;
+                    d.store.clauses[id as usize].max = Some(m_u);
+                    d.store.by_xl.entry(m_u).or_default().push(id);
+                }
+
+                let mut found = crate::classify::dl_rules::Found::default();
+                let empty_prem = (Vec::new(), Vec::new());
+                let ok = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx.out);
+                    super::dl_root::count::on_max(
+                        &ix,
+                        &ctx.state,
+                        XLit::Role(q, u_t, wf_t),
+                        &empty_prem,
+                        false,
+                        &mut found,
+                        &mut guard,
+                    )
+                };
+                assert!(
+                    ok,
+                    "mixed-holder on_max must complete cleanly via payload bound"
+                );
+                assert!(
+                    found.over,
+                    "mixed-holder 2× product multiplier (88,088 payload units) must trigger \
+                     AT_MOST_PAYLOAD cap (products_len={})",
+                    found.products_len()
+                );
+                assert_eq!(found.products_len(), 0);
+            }
+
+            // 3. Below cap exact product count: 10 mixed neighbors on M = ≤4 q.⊤, cut holder
+            //    last -> C(10, 5) = 252 subsets × 5 products = 1,260 products (20,160 ≤ 65,536).
+            {
+                let mut sig = Sig::new();
+                let [c_cls, g, h_cls, m, p] = ["C", "G", "H", "M", "P"].map(|n| sig.class(n));
+                let [u, v] = ["u", "v"].map(|n| sig.ind(n));
+                let ws: Vec<Ex> = (0..10).map(|i| sig.ind(&format!("w{i}"))).collect();
+                let (q, _q_inv) = sig.role_with_inv("q");
+                let (r, _r_inv) = sig.role_with_inv("r");
+                let (s, _s_inv) = sig.role_with_inv("s");
+                sig.role_sub(r, q);
+                sig.role_sub(s, q);
+                let e = sig.some_h(q, c_cls);
+                sig.at_most(m, 4, q, crate::classify::index::TOP);
+                let (ix, _) = probe_ix(sig);
+                let run = DlRun::new(false, Default::default());
+                let l = |xl| lit(&ix, &run, xl);
+                let [u_t, v_t] = [c(u, &ix), c(v, &ix)];
+                let g_v = l(XLit::Atom(g, v_t));
+                let h_v = l(XLit::Atom(h_cls, v_t));
+                let ne_xy = l(XLit::Ne(RTerm::X, RTerm::Y));
+
+                let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                let parent = Context::new(&ix, &run, p);
+                ctx.link(&parent, e);
+                for &w in &ws {
+                    let w_t = c(w, &ix);
+                    let r_uw = l(XLit::Role(r, u_t, w_t));
+                    let s_uw = l(XLit::Role(s, u_t, w_t));
+                    ctx.seed(&[g_v], &[r_uw, ne_xy]);
+                    ctx.seed(&[], &[s_uw]);
+                }
+                ctx.flush();
+
+                let mut found = crate::classify::dl_rules::Found::default();
+                let cut_holder_prem = (vec![h_v], Vec::new());
+                let ok = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx.out);
+                    super::dl_root::count::on_max(
+                        &ix,
+                        &ctx.state,
+                        XLit::Atom(m, u_t),
+                        &cut_holder_prem,
+                        true,
+                        &mut found,
+                        &mut guard,
+                    )
+                };
+                assert!(ok);
+                assert!(!found.over);
+                assert_eq!(found.products_len(), 1260);
+            }
+        });
+    }
 }
 
 /// The census over a directory of generated ontologies named by `WC1220_CENSUS_DIR`, for

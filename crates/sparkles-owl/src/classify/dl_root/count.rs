@@ -821,6 +821,13 @@ fn for_combos(pool: &[usize], choose_k: usize, cb: &mut dyn FnMut(&[usize]) -> b
     true
 }
 
+/// Per-group summary bits gathered during the metered group scan in [`Maximum::apply`]
+/// and reused for exact product-count bounds, bucket ordering, and [`Maximum::product`].
+const GROUP_LOCAL: u8 = 1 << 0;
+const GROUP_HAS_DOM: u8 = 1 << 1;
+const GROUP_HAS_NONDOM: u8 = 1 << 2;
+const GROUP_HAS_CLEAN_NONDOM: u8 = 1 << 3;
+
 struct Maximum {
     guard: Ex,
     n: u32,
@@ -981,7 +988,7 @@ impl Maximum {
         if refs_count < k {
             return true;
         }
-        // Sorted references, group starts, bucket tags, and eligible group order live
+        // Sorted references, group starts, group flags, and eligible group order live
         // through the products.
         let mut holder_count = 0;
         if let Some(l) = holder {
@@ -1112,82 +1119,136 @@ impl Maximum {
             found.over = true;
             return true;
         }
-        let mut holders_has_clean = false;
-        let mut holders_has_dom = false;
+        let mut holders_flags = 0u8;
         for e in holders {
             if !scanning(found, out) {
                 return false;
             }
-            holders_has_clean |= !d.store.clauses[e.pivot.0 as usize].gbody;
-            holders_has_dom |= e.dom;
+            if e.dom {
+                holders_flags |= GROUP_HAS_DOM;
+            } else {
+                holders_flags |= GROUP_HAS_NONDOM;
+                if !d.store.clauses[e.pivot.0 as usize].gbody {
+                    holders_flags |= GROUP_HAS_CLEAN_NONDOM;
+                }
+            }
         }
-        let all_subsets_open = !need_dom_tags || holders_has_dom;
-        let can_uncut = !given.gbody && (fixed.is_none() || holders_has_clean);
-        let mut bucket = if all_subsets_open {
+        let holders_has_dom = (holders_flags & GROUP_HAS_DOM) != 0;
+        let holders_has_nondom = (holders_flags & GROUP_HAS_NONDOM) != 0;
+        let holders_has_clean_nondom = (holders_flags & GROUP_HAS_CLEAN_NONDOM) != 0;
+        let holders_all_dom = fixed.is_some() && holders_has_dom && !holders_has_nondom;
+        let holders_mixed_dom = fixed.is_some() && holders_has_dom && holders_has_nondom;
+        let all_subsets_open = !need_dom_tags || holders_all_dom;
+        let can_uncut = !given.gbody && (fixed.is_none() || holders_has_clean_nondom);
+        let mut group_flags = if all_subsets_open {
             Vec::new()
         } else {
-            Vec::with_capacity(refs_count)
+            Vec::with_capacity(groups)
         };
-        let mut group_order = if all_subsets_open {
-            Vec::new()
-        } else {
-            Vec::with_capacity(refs_count)
-        };
-        let (mut n_u, mut n_c, mut n_g) = (0usize, 0usize, 0usize);
-        let subsets = if all_subsets_open {
-            choose(groups, k)
+        let (mut n_l, mut n_d, mut n_bc, mut n_bg, mut n_c, mut n_g) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let (subsets, products) = if all_subsets_open {
+            let s = choose(groups, k);
+            (s, s)
         } else {
             for g in 0..groups {
                 let slice = &refs[starts[g]..starts[g + 1]];
-                let is_local = !ground(slice[0].term);
-                let mut g_dom = false;
-                let mut g_clean = false;
-                if !is_local {
-                    for e in slice {
-                        if !scanning(found, out) {
-                            return false;
+                if !ground(slice[0].term) {
+                    if !scanning(found, out) {
+                        return false;
+                    }
+                    group_flags.push(GROUP_LOCAL);
+                    n_l += 1;
+                    continue;
+                }
+                let mut flags = 0u8;
+                for e in slice {
+                    if !scanning(found, out) {
+                        return false;
+                    }
+                    if e.dom {
+                        flags |= GROUP_HAS_DOM;
+                    } else {
+                        flags |= GROUP_HAS_NONDOM;
+                        if !d.store.clauses[e.pivot.0 as usize].gbody {
+                            flags |= GROUP_HAS_CLEAN_NONDOM;
                         }
-                        g_dom |= e.dom;
-                        g_clean |= !d.store.clauses[e.pivot.0 as usize].gbody;
                     }
                 }
-                if is_local || g_dom {
-                    bucket.push(0u8);
-                    n_u += 1;
-                } else if g_clean {
-                    bucket.push(1u8);
+                group_flags.push(flags);
+                if (flags & GROUP_HAS_DOM) != 0 {
+                    if (flags & GROUP_HAS_NONDOM) == 0 {
+                        n_d += 1;
+                    } else if (flags & GROUP_HAS_CLEAN_NONDOM) != 0 {
+                        n_bc += 1;
+                    } else {
+                        n_bg += 1;
+                    }
+                } else if (flags & GROUP_HAS_CLEAN_NONDOM) != 0 {
                     n_c += 1;
                 } else {
-                    bucket.push(2u8);
                     n_g += 1;
                 }
             }
-            for tag in [0u8, 1u8, 2u8] {
-                for (g, &b) in bucket.iter().enumerate() {
-                    if b == tag {
-                        group_order.push(g);
+            let n_ld = n_l + n_d;
+            let n_b = n_bc + n_bg;
+            let n_cg = n_c + n_g;
+            let n_bcg = n_b + n_cg;
+            let h_dom = usize::from(holders_mixed_dom);
+            let mut eligible_subsets = 0usize;
+            let mut total_products = 0usize;
+            // Subsets with at least one local or all-dominated group emit one product each.
+            for j_ld in 1..=k.min(n_ld) {
+                let rest = k - j_ld;
+                if rest <= n_bcg {
+                    let cnt = choose(n_ld, j_ld).saturating_mul(choose(n_bcg, rest));
+                    eligible_subsets = eligible_subsets.saturating_add(cnt);
+                    total_products = total_products.saturating_add(cnt);
+                }
+            }
+            // Ground subsets with no all-dominated group and `j_b >= 1` mixed groups emit
+            // `j_b + h_dom` disjoint dominated products each, plus one uncut non-dominated
+            // product when `can_uncut` and every chosen group has a clean non-dom entry.
+            for j_b in 1..=k.min(n_b) {
+                let rest = k - j_b;
+                if rest <= n_cg {
+                    let cnt = choose(n_b, j_b).saturating_mul(choose(n_cg, rest));
+                    eligible_subsets = eligible_subsets.saturating_add(cnt);
+                    total_products = total_products.saturating_add(cnt.saturating_mul(j_b + h_dom));
+                }
+            }
+            if can_uncut {
+                for j_bc in 1..=k.min(n_bc) {
+                    let rest = k - j_bc;
+                    if rest <= n_c {
+                        let cnt = choose(n_bc, j_bc).saturating_mul(choose(n_c, rest));
+                        total_products = total_products.saturating_add(cnt);
                     }
                 }
             }
-            let mut eligible_subsets = 0usize;
-            if can_uncut && n_c >= k {
-                eligible_subsets = eligible_subsets.saturating_add(choose(n_c, k));
-            }
-            let non_u = n_c + n_g;
-            for j_u in 1..=k.min(n_u) {
-                let rest = k - j_u;
-                if rest <= non_u {
-                    eligible_subsets = eligible_subsets
-                        .saturating_add(choose(n_u, j_u).saturating_mul(choose(non_u, rest)));
+            // Ground subsets with no dominated edge group: eligible via a mixed holder
+            // (`h_dom = 1`) and/or as an uncut non-dominated subset of `C`.
+            if holders_mixed_dom {
+                if n_cg >= k {
+                    let cnt = choose(n_cg, k);
+                    eligible_subsets = eligible_subsets.saturating_add(cnt);
+                    total_products = total_products.saturating_add(cnt);
                 }
+                if can_uncut && n_c >= k {
+                    total_products = total_products.saturating_add(choose(n_c, k));
+                }
+            } else if can_uncut && n_c >= k {
+                let cnt = choose(n_c, k);
+                eligible_subsets = eligible_subsets.saturating_add(cnt);
+                total_products = total_products.saturating_add(cnt);
             }
-            eligible_subsets
+            (eligible_subsets, total_products)
         };
         if subsets == 0 {
             return true;
         }
         if subsets > AT_MOST_SUBSETS
-            || subsets.saturating_mul(width * (width - 1) / 2 + width + 1) > AT_MOST_PAYLOAD
+            || products.saturating_mul(width * (width - 1) / 2 + width + 1) > AT_MOST_PAYLOAD
         {
             found.over = true;
             return true;
@@ -1199,32 +1260,59 @@ impl Maximum {
             }
             let mut terms = [RTerm::X; AT_MOST_WIDEST];
             let mut lists = [&[][..]; AT_MOST_WIDEST];
+            let mut list_flags = [0u8; AT_MOST_WIDEST];
             for (i, &p) in chosen.iter().enumerate() {
                 lists[i] = &refs[starts[p]..starts[p + 1]];
                 terms[i] = lists[i][0].term;
+                if !all_subsets_open {
+                    list_flags[i] = group_flags[p];
+                }
             }
             if let Some(t) = fixed {
                 terms[k] = t;
             }
             if !holders.is_empty() {
                 lists[k] = holders;
+                if !all_subsets_open {
+                    list_flags[k] = holders_flags;
+                }
             }
+            let list_len = k + usize::from(!holders.is_empty());
+            let dom_flags = (!all_subsets_open).then_some(&list_flags[..list_len]);
             self.product(
                 ix,
                 st,
                 &terms[..width],
-                &lists[..k + usize::from(!holders.is_empty())],
+                &lists[..list_len],
+                dom_flags,
                 given,
                 scratch,
                 found,
                 out,
             )
         };
-        if all_subsets_open {
+        if all_subsets_open || holders_mixed_dom {
             if !for_range_combos(groups, k, &mut |chosen| run_subset(chosen, found, out)) {
                 return false;
             }
         } else {
+            let n_u = n_l + n_d + n_bc + n_bg;
+            let mut group_order = vec![0usize; groups];
+            let mut pos = [0usize, n_u, n_u + n_c];
+            for (g, &flags) in group_flags.iter().enumerate() {
+                if !scanning(found, out) {
+                    return false;
+                }
+                let b = if (flags & (GROUP_LOCAL | GROUP_HAS_DOM)) != 0 {
+                    0
+                } else if (flags & GROUP_HAS_CLEAN_NONDOM) != 0 {
+                    1
+                } else {
+                    2
+                };
+                group_order[pos[b]] = g;
+                pos[b] += 1;
+            }
             let u_slice = &group_order[..n_u];
             let c_slice = &group_order[n_u..n_u + n_c];
             let non_u_slice = &group_order[n_u..groups];
@@ -1263,6 +1351,7 @@ impl Maximum {
         st: &State,
         terms: &[RTerm],
         lists: &[&[EdgeRef]],
+        dom_flags: Option<&[u8]>,
         given: Given,
         scratch: usize,
         found: &mut Found,
@@ -1419,25 +1508,37 @@ impl Maximum {
             out.release_to(found.held_bytes() + scratch);
             Continue(())
         };
-        if !pure || given.dom {
+        let Some(flags) = dom_flags else {
+            return match emit(found, out, &|_, _| true) {
+                Continue(()) | Break(true) => true,
+                Break(false) => false,
+            };
+        };
+        if !pure
+            || given.dom
+            || flags
+                .iter()
+                .any(|&f| (f & GROUP_HAS_DOM) != 0 && (f & GROUP_HAS_NONDOM) == 0)
+        {
             return match emit(found, out, &|_, _| true) {
                 Continue(()) | Break(true) => true,
                 Break(false) => false,
             };
         }
-        // Pure-ground subset without a dominated given premise: admit uncut tuples when
-        // `!given.gbody`, plus disjoint per-position dominated products enforcing that at
-        // least one participating alternative carries a dominated local head.
-        if !given.gbody {
+        // Pure-ground subset without a dominated given premise or all-dominated list:
+        // admit uncut non-dominated tuples when `!given.gbody`, plus strictly disjoint
+        // per-position dominated products where `dom_pos` is the first position carrying a
+        // dominated local head.
+        if !given.gbody && flags.iter().all(|&f| (f & GROUP_HAS_CLEAN_NONDOM) != 0) {
             match emit(found, out, &|_, e| {
-                !d.store.clauses[e.pivot.0 as usize].gbody
+                !e.dom && !d.store.clauses[e.pivot.0 as usize].gbody
             }) {
                 Continue(()) => {}
                 Break(answer) => return answer,
             }
         }
-        for (dom_pos, list) in lists.iter().enumerate() {
-            if !list.iter().any(|e| e.dom) {
+        for (dom_pos, &f) in flags.iter().enumerate() {
+            if (f & GROUP_HAS_DOM) == 0 {
                 continue;
             }
             match emit(found, out, &|idx, e| {
@@ -1727,5 +1828,286 @@ mod tests {
             "stopped scan must not read the rest of the wide head (work={})",
             stopped_sink.work
         );
+    }
+
+    /// Building `group_order` over a counting pool with many rejected groups must charge
+    /// counting work and honor refusal (and must not run before the subset/payload cap).
+    /// Likewise, per-position product selection must reuse the metered group flags instead
+    /// of re-scanning a wide non-dominated candidate list.
+    #[test]
+    fn group_ordering_and_product_selection_charge_work_and_stop_on_refusal() {
+        use super::super::tests::{Sig, c, probe_ix};
+        use crate::classify::dl_rules::DlRun;
+
+        struct CountSink<'a> {
+            run: &'a DlRun,
+            work: usize,
+            checks: Cell<usize>,
+            stop: Option<usize>,
+            stopped: Cell<bool>,
+        }
+        impl Sink for CountSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+            }
+            fn go_on(&self) -> bool {
+                let c = self.checks.get() + 1;
+                self.checks.set(c);
+                if Some(c) == self.stop {
+                    self.stopped.set(true);
+                }
+                !self.stopped.get()
+            }
+            fn stopped(&self) -> bool {
+                self.stopped.get()
+            }
+        }
+
+        // Build an identical pool of 1 dominated group + N rejected gbody-only groups +
+        // 1 cut holder, differing only in the at-most bound (M1 = ≤1 vs M5 = ≤5):
+        // - under M1 (k = 1, fixed edge): 1 eligible subset -> builds `group_order` over N+1 groups
+        // - under M5 (k = 5, fixed edge): C(N, 4) > AT_MOST_SUBSETS -> exits over cap before
+        //   building `group_order`.
+        let n = 64 * WORK_READS;
+        let run_pool = |bound: u32, stop: Option<usize>| {
+            let mut sig = Sig::new();
+            let [g, h, m] = ["G", "H", "M"].map(|name| sig.class(name));
+            let [u, v, w_dom, w_fixed] = ["u", "v", "w_dom", "w_fixed"].map(|name| sig.ind(name));
+            let ws: Vec<Ex> = (0..n).map(|i| sig.ind(&format!("w{i}"))).collect();
+            let (q, _) = sig.role_with_inv("q");
+            sig.at_most(m, bound, q, TOP);
+            let (ix, _) = probe_ix(sig);
+            let dx = dix(&ix);
+            let inv = inv_of(&ix, dx);
+            let run = DlRun::new(false, Default::default());
+            let [u_t, v_t, w_dom_t, wf_t] = [c(u, &ix), c(v, &ix), c(w_dom, &ix), c(w_fixed, &ix)];
+            let RTerm::C(cu) = u_t else { panic!() };
+            let Made::Lit(gv) = run.lits.lit(XLit::Atom(g, v_t), inv) else {
+                panic!()
+            };
+            let Made::Lit(hv) = run.lits.lit(XLit::Atom(h, v_t), inv) else {
+                panic!()
+            };
+            let Made::Lit(mu) = run.lits.lit(XLit::Atom(m, u_t), inv) else {
+                panic!()
+            };
+            let Made::Lit(ne_xy) = run.lits.lit(XLit::Ne(RTerm::X, RTerm::Y), inv) else {
+                panic!()
+            };
+            let mut st = State::default();
+            let d = ds(&mut st);
+            // Cut non-dominated holder H(v) -> M(u).
+            let h_id = d.store.clauses.len() as u32;
+            assert!(d.store.add(Clause::new(vec![hv], vec![mu])).is_some());
+            d.store.clauses[h_id as usize].gbody = true;
+            d.store.clauses[h_id as usize].max = Some(mu);
+            d.store.by_xl.entry(mu).or_default().push(h_id);
+            // Dominated edge G(v) -> q(u, w_dom) v (x != y).
+            let Made::Lit(q_dom) = run.lits.lit(XLit::Role(q, u_t, w_dom_t), inv) else {
+                panic!()
+            };
+            let dom_id = d.store.clauses.len() as u32;
+            assert!(
+                d.store
+                    .add(Clause::new(vec![gv], vec![q_dom, ne_xy]))
+                    .is_some()
+            );
+            d.store.clauses[dom_id as usize].gbody = true;
+            d.store.clauses[dom_id as usize].max = Some(q_dom);
+            d.root
+                .get_or_insert_with(Default::default)
+                .roles_of
+                .entry(cu)
+                .or_default()
+                .push(dom_id);
+            // N rejected gbody-only edges G(v) -> q(u, w_i).
+            for &w in &ws {
+                let w_t = c(w, &ix);
+                let Made::Lit(q_w) = run.lits.lit(XLit::Role(q, u_t, w_t), inv) else {
+                    panic!()
+                };
+                let id = d.store.clauses.len() as u32;
+                assert!(d.store.add(Clause::new(vec![gv], vec![q_w])).is_some());
+                d.store.clauses[id as usize].gbody = true;
+                d.store.clauses[id as usize].max = Some(q_w);
+                d.root
+                    .get_or_insert_with(Default::default)
+                    .roles_of
+                    .entry(cu)
+                    .or_default()
+                    .push(id);
+            }
+
+            let prem: Side = (vec![gv], Vec::new());
+            let mut sink = CountSink {
+                run: &run,
+                work: 0,
+                checks: Cell::new(0),
+                stop,
+                stopped: Cell::new(false),
+            };
+            let mut found = Found::default();
+            let ok = {
+                let mut guard = Guard::new(&mut sink);
+                on_max(
+                    &ix,
+                    &st,
+                    XLit::Role(q, u_t, wf_t),
+                    &prem,
+                    true,
+                    &mut found,
+                    &mut guard,
+                )
+            };
+            (
+                ok,
+                found.over,
+                found.products_len(),
+                sink.work,
+                sink.checks.get(),
+            )
+        };
+
+        let (ok1, over1, prods1, work1, checks1) = run_pool(1, None);
+        let (ok5, over5, prods5, work5, checks5) = run_pool(5, None);
+        assert!(ok1 && !over1 && prods1 == 1);
+        assert!(ok5 && over5 && prods5 == 0);
+        assert!(
+            work1 >= work5 + n / WORK_READS,
+            "building group_order over {n} rejected groups must charge >= {} counting work \
+             (work1={work1}, work5={work5}, checks1={checks1}, checks5={checks5})",
+            n / WORK_READS
+        );
+        // Refusing right after the pre-cap scan (at check `checks5 + 1`) must abort inside
+        // `group_order` construction before emitting the product.
+        let (ok_stop, _, prods_stop, work_stop, _) = run_pool(1, Some(checks5 + 1));
+        assert!(!ok_stop, "refusal inside group_order must abort on_max");
+        assert_eq!(prods_stop, 0);
+        assert!(
+            work_stop <= work5 + 2,
+            "stopped group_order must not read the rest of the groups (work_stop={work_stop}, work5={work5})"
+        );
+
+        // Part 2: a wide non-dominated group (n entries at w0) paired with a mixed group
+        // (1 dominated + 1 non-dominated at w1) under M = ≤1 q.⊤ holder-last must reuse the
+        // metered group flags in `Maximum::product` without re-scanning w0's list unmetered.
+        {
+            let mut sig = Sig::new();
+            let [g, h, m] = ["G", "H", "M"].map(|name| sig.class(name));
+            let gs: Vec<Ex> = (0..n).map(|i| sig.class(&format!("G{i}"))).collect();
+            let [u, v, w0, w1] = ["u", "v", "w0", "w1"].map(|name| sig.ind(name));
+            let (q, _) = sig.role_with_inv("q");
+            let (r, _) = sig.role_with_inv("r");
+            let (s, _) = sig.role_with_inv("s");
+            sig.role_sub(r, q);
+            sig.role_sub(s, q);
+            sig.at_most(m, 1, q, TOP);
+            let (ix, _) = probe_ix(sig);
+            let dx = dix(&ix);
+            let inv = inv_of(&ix, dx);
+            let run = DlRun::new(false, Default::default());
+            let [u_t, v_t, w0_t, w1_t] = [c(u, &ix), c(v, &ix), c(w0, &ix), c(w1, &ix)];
+            let RTerm::C(cu) = u_t else { panic!() };
+            let Made::Lit(gv) = run.lits.lit(XLit::Atom(g, v_t), inv) else {
+                panic!()
+            };
+            let Made::Lit(hv) = run.lits.lit(XLit::Atom(h, v_t), inv) else {
+                panic!()
+            };
+            let Made::Lit(ne_xy) = run.lits.lit(XLit::Ne(RTerm::X, RTerm::Y), inv) else {
+                panic!()
+            };
+            let Made::Lit(q_w0) = run.lits.lit(XLit::Role(q, u_t, w0_t), inv) else {
+                panic!()
+            };
+            let Made::Lit(r_w1) = run.lits.lit(XLit::Role(r, u_t, w1_t), inv) else {
+                panic!()
+            };
+            let Made::Lit(s_w1) = run.lits.lit(XLit::Role(s, u_t, w1_t), inv) else {
+                panic!()
+            };
+            let mut st = State::default();
+            let d = ds(&mut st);
+            for &gi in &gs {
+                let Made::Lit(giv) = run.lits.lit(XLit::Atom(gi, v_t), inv) else {
+                    panic!()
+                };
+                let id = d.store.clauses.len() as u32;
+                assert!(d.store.add(Clause::new(vec![giv], vec![q_w0])).is_some());
+                d.store.clauses[id as usize].gbody = true;
+                d.store.clauses[id as usize].max = Some(q_w0);
+                d.root
+                    .get_or_insert_with(Default::default)
+                    .roles_of
+                    .entry(cu)
+                    .or_default()
+                    .push(id);
+            }
+            for head in [vec![r_w1, ne_xy], vec![s_w1]] {
+                let id = d.store.clauses.len() as u32;
+                let max_l = head[0];
+                assert!(d.store.add(Clause::new(vec![gv], head)).is_some());
+                d.store.clauses[id as usize].gbody = true;
+                d.store.clauses[id as usize].max = Some(max_l);
+                d.root
+                    .get_or_insert_with(Default::default)
+                    .roles_of
+                    .entry(cu)
+                    .or_default()
+                    .push(id);
+            }
+            let prem: Side = (vec![hv], Vec::new());
+            let mut sink = CountSink {
+                run: &run,
+                work: 0,
+                checks: Cell::new(0),
+                stop: None,
+                stopped: Cell::new(false),
+            };
+            let mut found = Found::default();
+            let ok = {
+                let mut guard = Guard::new(&mut sink);
+                on_max(
+                    &ix,
+                    &st,
+                    XLit::Atom(m, u_t),
+                    &prem,
+                    true,
+                    &mut found,
+                    &mut guard,
+                )
+            };
+            assert!(ok && !found.over);
+            assert_eq!(found.products_len(), 1);
+            let total_checks = sink.checks.get();
+            assert!(total_checks > 0);
+            let mut stopped_sink = CountSink {
+                run: &run,
+                work: 0,
+                checks: Cell::new(0),
+                stop: Some(total_checks),
+                stopped: Cell::new(false),
+            };
+            let mut found_stop = Found::default();
+            let ok_stop = {
+                let mut guard = Guard::new(&mut stopped_sink);
+                on_max(
+                    &ix,
+                    &st,
+                    XLit::Atom(m, u_t),
+                    &prem,
+                    true,
+                    &mut found_stop,
+                    &mut guard,
+                )
+            };
+            assert!(!ok_stop);
+            assert_eq!(found_stop.products_len(), 0);
+        }
     }
 }

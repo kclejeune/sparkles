@@ -1619,9 +1619,9 @@ enum PartnerMode {
     /// `!s.gbody` plus `s.gbody` clauses whose head carries a dominated local literal under
     /// `a(u)`.
     Normal,
-    /// Uncut partners only (`!s.gbody`): used for the non-dominated uncut product of a
-    /// 3+-body rule when the incoming premise is not `gbody`-cut.
-    Uncut,
+    /// Uncut, non-dominated partners only (`!s.gbody && !dom`): keeps the uncut product
+    /// of a 3+-body rule strictly disjoint from the per-position dominated products.
+    UncutNonDom,
     /// Every live stored partner: used when another participating premise in this product
     /// is guaranteed to carry a dominated local head.
     AnyLive,
@@ -1669,7 +1669,7 @@ fn for_each_partner_at_mode<S: Sink>(
         return match mode {
             PartnerMode::DominatedOnly => true,
             PartnerMode::Normal
-            | PartnerMode::Uncut
+            | PartnerMode::UncutNonDom
             | PartnerMode::AnyLive
             | PartnerMode::NonDom => f(&[], &[], None, true),
         };
@@ -1711,7 +1711,25 @@ fn for_each_partner_at_mode<S: Sink>(
                     dom
                 }
             }
-            PartnerMode::Uncut => !s.gbody,
+            PartnerMode::UncutNonDom => {
+                if s.gbody {
+                    false
+                } else {
+                    let Some(dom) = super::dl_rules::has_dominated_local_head(
+                        meter,
+                        out,
+                        ix,
+                        dx,
+                        &out.dl().lits,
+                        av,
+                        s.c.head(),
+                        Some(l),
+                    ) else {
+                        return false;
+                    };
+                    !dom
+                }
+            }
             PartnerMode::AnyLive => true,
             PartnerMode::DominatedOnly => {
                 let Some(dom) = super::dl_rules::has_dominated_local_head(
@@ -2532,7 +2550,7 @@ fn defer_ground_holder<S: Sink>(
 /// premise cut by `gbody` (including a marker) takes only the universals over the role
 /// atoms from u that are local to the context ([`super::dl_rules::local`]).
 #[allow(clippy::too_many_arguments)]
-fn hyper_at<S: Sink>(
+pub(super) fn hyper_at<S: Sink>(
     ix: &Index,
     st: &mut State,
     out: &mut Guard<'_, S>,
@@ -3045,14 +3063,21 @@ fn hyper_at<S: Sink>(
                     return false;
                 }
             } else {
-                // Enforce per-alternative domination for 3+-body rules: admit uncut tuples
-                // when `!cut_prem`, plus disjoint per-position dominated products where
-                // `dom_pos` forces a dominated partner, earlier positions take `!dom`, and
-                // later positions take any live partner.
-                if !cut_prem && !emit_product(body, head, st, out, found, &|_| PartnerMode::Uncut) {
+                // Enforce per-alternative domination for 3+-body rules: admit uncut
+                // non-dominated tuples when `!cut_prem`, plus strictly disjoint
+                // per-position dominated products where `dom_pos` forces a dominated
+                // partner, earlier positions take `!dom`, and later positions take any
+                // live partner.
+                if !cut_prem
+                    && !emit_product(body, head, st, out, found, &|_| PartnerMode::UncutNonDom)
+                {
                     return false;
                 }
                 for (dom_pos, &dom_a) in body.iter().enumerate() {
+                    if !meter.read(1, out) {
+                        mark_interrupted(st);
+                        return false;
+                    }
                     if dom_a == d {
                         continue;
                     }
@@ -8716,6 +8741,83 @@ pub(super) mod tests {
                     && checks == k + 1
                     && reads == (k + 1) * METER_CHECK,
                 "wide rejected partner at {k}: go={go} prods={prods} held={held} refused={refused} gap={gap} reads={reads} checks={checks}"
+            );
+        }
+        // A wide 3+-body Hyper rule with a cut, non-dominated given premise and absent
+        // postings for every other body atom: the uncut product is skipped, so the
+        // `dom_pos` loop must still meter every body position and stop cleanly on refusal.
+        let wide_absent_body = |n: usize, after: Option<usize>| {
+            let mut sig = Sig::new();
+            let [d, g, h] = ["D", "G", "H"].map(|n| sig.class(n));
+            let ks: Vec<Ex> = (0..n).map(|i| sig.class(&format!("K{i}"))).collect();
+            let u = sig.ind("u");
+            let v = sig.ind("v");
+            let mut body = Vec::with_capacity(n + 1);
+            body.push(d);
+            body.extend_from_slice(&ks);
+            sig.dl.clauses.push((body, vec![h]));
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let gv = glit(&run, &ix, g, v);
+            let mut st = State::default();
+            let _ = ds(&mut st);
+            let RTerm::C(cu) = c(u, &ix) else {
+                unreachable!()
+            };
+            let mut out = Stops::new(&run);
+            if let Some(k) = after {
+                out.refuse = true;
+                out.after = k;
+            }
+            let mut found = Found::default();
+            let _ = meter_probe::take_refused();
+            let _ = meter_probe::take_gap();
+            let cut_prem: Side = (vec![gv], Vec::new());
+            let go = {
+                let mut g = Guard::new(&mut out);
+                let go = hyper_at(&ix, &mut st, &mut g, d, cu, &cut_prem, &mut found, true);
+                assert_eq!(g.bytes(), found.held_bytes(), "held with the guard");
+                go
+            };
+            let refused = meter_probe::take_refused();
+            let gap = meter_probe::take_gap();
+            (
+                go,
+                found.products_len(),
+                out.polls.get(),
+                out.held,
+                refused,
+                gap,
+            )
+        };
+        meter_grows(
+            "a wide 3+-body Hyper rule with absent postings",
+            METER_CHECK,
+            [1024, 2048, 4096, 8192],
+            |n| {
+                let (go, prods, polls, held, refused, gap) = wide_absent_body(n, None);
+                assert!(
+                    go && prods == 0 && held == 0 && refused == 0 && gap <= METER_CHECK,
+                    "{n}: go={go} prods={prods} held={held} refused={refused} gap={gap}"
+                );
+                (n, polls)
+            },
+        );
+        let n = 3 * METER_CHECK;
+        let (_, _, granted, _, _, _) = wide_absent_body(n, None);
+        assert!(granted >= 3, "{granted}");
+        for k in 0..granted {
+            let _ = meter_probe::take();
+            let (go, prods, _, held, refused, gap) = wide_absent_body(n, Some(k));
+            let (reads, checks, _) = meter_probe::take();
+            assert!(
+                !go && prods == 0
+                    && held == 0
+                    && refused == 0
+                    && gap <= METER_CHECK
+                    && checks == k + 1
+                    && reads == (k + 1) * METER_CHECK,
+                "wide absent Hyper body at {k}: go={go} prods={prods} held={held} refused={refused} gap={gap} reads={reads} checks={checks}"
             );
         }
         // Join's premise of n body literals on the ground literal of a given clause

@@ -31,14 +31,17 @@ non-`pred_ready` literal over `x`, `y`, or `f_s(x)` under `Rooted::gt` symmetric
 arrival orders on participating alternatives in `dl_eq`, `hyper_at` (including 2- and
 3+-body `dx.by_body` partners), `hyper_roles`, `on_role`, and pure-ground counting in
 `dl_root/count.rs` (`on_max`, `on_filler`, `on_self_filler`, `Maximum::apply` with
-eligible-subset hard-bound accounting, and `Maximum::product` with ground-restriction-aware
-pruning in `Found::ground_products_in`), with metered head scans; and
+eligible-subset and per-subset product payload accounting, and `Maximum::product` with
+disjoint uncut/domination products and ground-restriction-aware pruning in
+`Found::ground_products_in`), with metered head and product-selection scans; and
 `Clause::maximal_rooted` prevents an `over_y` atom from hiding a non-`pred_ready`
-inequality `x ≉ y`. Direct rule-level falsification tests (covering `dl_eq`, unary, binary,
-and 3-body `hyper_at`, `on_role` and `hyper_roles`, `on_max`, `on_filler`, `on_self_filler`,
-competing-subrole pruning, eligible-subset hard bounds, and metered domination scans across
-arrival orders and uncut controls, plus injected-pivot and told-denial checks) and eight
-HermiT-verified targeted fixtures exercise the repaired paths and proved lemma mechanisms.
+inequality `x ≉ y`. Direct rule-level falsification tests compare cut and uncut controls
+across arrival orders for `dl_eq`, unary, binary, and 3-body `hyper_at`, `on_role`,
+`hyper_roles`, `on_max`, `on_filler`, `on_self_filler`, competing-subrole pruning, and
+`over_y` vs `x ≉ y`, alongside separate default-cut tests for disjoint empty-body
+domination queuing, counting eligible-subset and payload-multiplier hard bounds, metered
+domination and product-selection scans with refusal checks, injected-pivot checks, and
+told-denial checks, plus eight HermiT-verified targeted fixtures.
 
 ### Object-key encoding per key
 

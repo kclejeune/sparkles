@@ -2012,16 +2012,15 @@ repaired rule paths and proved lemma mechanisms:
   Pred transport check on normalized `Self_s(y)`
   (`selected_self_loop_and_self_atom_x_stay_local_in_eq`,
   `selected_reflexive_roles_and_y_fc_eq_and_ne_stay_local_in_eq`); exhaustive `XLit` +
-  diagonal partition (`local_and_pred_ready_cover_every_xy_xlit_form`); and fail-first
-  domination-deadlock tests across arrival orders and uncut controls for unary `hyper_at`
-  (`G(v) → A(u) ∨ (x ≉ hi)`), `dl_eq` on `B(x)` and `f_s(x)` atoms and roles (`F`, `RL`, and
-  `XL` under `Rooted::succ_key`), binary and 3-body `hyper_at` (`ix.disjoint_of` and
-  `dx.by_body` with empty-body and marker partners and per-alternative domination),
-  `on_role` and `hyper_roles` (disjoint roles and `∀s.⊥`), pure-ground counting in
-  `dl_root/count.rs` (`Maximum::apply` including eligible-subset hard-bound symmetry,
-  `Maximum::product` including competing subroles under `ground_products_in`, `on_max`,
-  `on_filler`, and `on_self_filler`), metered domination scans on wide rejected partners in
-  `dl_root` and `dl_root/count`, and `over_y` vs `x ≉ y`
+  diagonal partition (`local_and_pred_ready_cover_every_xy_xlit_form`); fail-first
+  domination-deadlock tests comparing cut and uncut controls across arrival orders for
+  unary `hyper_at` (`G(v) → A(u) ∨ (x ≉ hi)`), `dl_eq` on `B(x)` and `f_s(x)` atoms and
+  roles (`F`, `RL`, and `XL` under `Rooted::succ_key`), binary and 3-body `hyper_at`
+  (`ix.disjoint_of` and `dx.by_body` with empty-body and marker partners and
+  per-alternative domination), `on_role` and `hyper_roles` (disjoint roles and `∀s.⊥`),
+  pure-ground counting in `dl_root/count.rs` (`Maximum::product` including competing
+  subroles under `ground_products_in`, `on_max`, `on_filler`, and `on_self_filler`), and
+  `over_y` vs `x ≉ y`
   (`dominated_ne_under_ground_atom_is_not_deadlocked_by_gbody`,
   `dominated_x_atom_under_fc_atom_is_not_deadlocked_by_gbody_eq`,
   `dominated_fx_atom_and_roles_under_fc_atom_are_not_deadlocked_by_gbody_eq`,
@@ -2030,11 +2029,18 @@ repaired rule paths and proved lemma mechanisms:
   `dominated_local_head_in_on_role_and_hyper_roles_works_in_both_arrival_orders`,
   `dominated_local_head_in_pure_ground_counting_works_in_all_arrival_orders`,
   `dominated_local_head_in_competing_subrole_counting_is_not_pruned`,
-  `counting_hard_bound_counts_only_eligible_subsets_across_arrival_orders`,
   `dominated_local_head_in_on_self_filler_works_in_both_arrival_orders`,
+  `over_y_atom_does_not_hide_ne_xy_from_maximal_rooted`); and separate default-cut tests
+  for disjoint empty-body dominated queuing in 3-body `hyper_at` and `Maximum::product`,
+  counting eligible-subset hard-bound symmetry across arrival orders and per-subset product
+  payload-cap enforcement under `AT_MOST_PAYLOAD`, and metered domination and
+  product-selection scans with refusal checks in `dl_root` and `dl_root/count`
+  (`empty_body_dominated_alternative_is_queued_once_in_three_body_hyper_and_counting`,
+  `counting_hard_bound_counts_only_eligible_subsets_across_arrival_orders`,
+  `counting_payload_bound_accounts_for_multiple_products_per_subset`,
   `domination_scan_in_maximum_apply_charges_work_and_stops_on_refusal`,
-  `a_wide_step_makes_no_more_than_a_check_s_reads_between_two_checks`,
-  `over_y_atom_does_not_hide_ne_xy_from_maximal_rooted`).
+  `group_ordering_and_product_selection_charge_work_and_stop_on_refusal`,
+  `a_wide_step_makes_no_more_than_a_check_s_reads_between_two_checks`).
 - **L8:** two-hop marker relay and constants-only Pred transport, head-changing two-hop
   `G(v) → x ≈ u` mapping to non-`pred_ready` `G(v) → f_{e2}(x) ≈ u` followed by local Eq
   to `G(v) → W(u)`, and shared-successor marker isolation between `Q1` and `Q2`
