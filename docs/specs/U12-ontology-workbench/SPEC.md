@@ -487,10 +487,15 @@ These points settle what the candidate phase left open.
   away stops waiting but not the merge, and the task records the outcome. Reconciliation
   matches direct merge records on the pinned release branch incarnation for commit
   `target + 1` on slot-bound (`targetBound`) intents and never claims a commit already
-  recorded on another request. Earlier format-1 intents without slot binding match
-  unclaimed direct merge records strictly after `target` and keep ambiguous outcomes
-  pending with `503` instead of misattributing them, while leaving refused or up-to-date
-  merges in review and retaining the intent across transient lookup failures.
+  recorded on another request. Earlier format-1 intents without slot binding search
+  unclaimed direct merge records strictly after `target` (`seq > target`) and leave
+  outcomes pending when multiple candidates, another pending intent, or a completed peer
+  without a recorded merge commit makes ownership ambiguous. Request pruning retains
+  closed merged requests whose ownership evidence an outstanding pending intent may still
+  need. Refused or up-to-date merges return to review, while ambiguous legacy outcomes
+  and transient branch lookup failures keep the intent in place, answering `503
+  branch-unreadable` on mutations that require settlement and logging the failure while
+  still returning `200` with the pending request on a detail `GET`.
 - A page of requests bounds branch reads to its 2-second deadline, stops after 2 seconds
   or 2000 scanned requests and says so, and marks a request whose source or release
   branch cannot be read by its stored status with a null `sourceHead` and never as

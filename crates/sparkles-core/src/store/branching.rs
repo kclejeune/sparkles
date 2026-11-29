@@ -1398,12 +1398,19 @@ impl BranchSet {
         out
     }
 
-    /// The merges branch `id` made, ensuring the branch's store is open so that its
-    /// records are known (a record above the head is dropped at open).
-    fn merges_of(&self, id: uuid::Uuid) -> Result<Vec<MergeRec>> {
+    /// Ensure branch `id`'s store is open so its merge records are loaded (a record above
+    /// the head is dropped at open).
+    fn ensure_merges_open(&self, id: uuid::Uuid) -> Result<()> {
         if id != self.dataset_id && self.table.lock().any_by_id(id).is_some() {
             self.open_store(id)?;
         }
+        Ok(())
+    }
+
+    /// The merges branch `id` made, ensuring the branch's store is open so that its
+    /// records are known (a record above the head is dropped at open).
+    fn merges_of(&self, id: uuid::Uuid) -> Result<Vec<MergeRec>> {
+        self.ensure_merges_open(id)?;
         Ok(self.merges.read().get(&id).cloned().unwrap_or_default())
     }
 
@@ -2517,6 +2524,42 @@ impl Store {
             .map(|d| d.name.clone()))
     }
 
+    /// Normalize a batch of commit references against the dataset's branch table in one
+    /// lock acquisition, mapping inherited commits to the branch that made them.
+    pub fn normalize_commits(&self, commits: &[CommitRef]) -> Result<Vec<CommitRef>> {
+        let set = self.owned_set()?;
+        if commits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let table = set.table.lock();
+        let mut from_by_id: HashMap<uuid::Uuid, CommitRef> = HashMap::with_capacity(
+            table.branches.len() + table.retired.len() + table.deleted.len(),
+        );
+        for d in &table.deleted {
+            from_by_id.insert(d.id, d.from.into());
+        }
+        for e in &table.retired {
+            from_by_id.insert(e.id, e.from.into());
+        }
+        for e in &table.branches {
+            from_by_id.insert(e.id, e.from.into());
+        }
+        let mut out = Vec::with_capacity(commits.len());
+        for &(mut c) in commits {
+            for _ in 0..1024 {
+                if c.branch_id == set.dataset_id {
+                    break;
+                }
+                match from_by_id.get(&c.branch_id).copied() {
+                    Some(from) if c.seq <= from.seq => c.branch_id = from.branch_id,
+                    _ => break,
+                }
+            }
+            out.push(c);
+        }
+        Ok(out)
+    }
+
     /// Merge commit sequence numbers on `target_id` up to `at_seq` whose direct merged
     /// source commit equals `source` after normalization. When `after_seq` is `Some(t0)`
     /// and `exact_next` is `true`, only commit `t0 + 1` (the slot bound by
@@ -2533,9 +2576,13 @@ impl Store {
     ) -> Result<Vec<u64>> {
         let set = self.owned_set()?;
         let want = set.normalize(source);
-        let recs = set.merges_of(target_id)?;
+        set.ensure_merges_open(target_id)?;
+        let merges = set.merges.read();
+        let Some(recs) = merges.get(&target_id) else {
+            return Ok(Vec::new());
+        };
         Ok(recs
-            .into_iter()
+            .iter()
             .filter(|m| {
                 m.seq <= at_seq
                     && after_seq.is_none_or(|prev| {

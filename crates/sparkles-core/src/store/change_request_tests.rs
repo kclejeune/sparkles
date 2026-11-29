@@ -614,4 +614,51 @@ fn merge_commits_of_matches_only_direct_merge_record_for_slot() {
         .unwrap(),
         vec![main_after_dev3]
     );
+
+    // Batch normalization maps inherited commits on active and deleted forks back to the
+    // branch that made them and leaves unknown branch IDs unchanged.
+    s.create_branch(
+        "dev3_fork",
+        &BranchOptions {
+            from: "dev3".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fork_id = s.branch_id_of("dev3_fork").unwrap();
+    s.delete_branch("dev3_fork", true).unwrap();
+    let unknown_id = uuid::Uuid::new_v4();
+    let normalized = s
+        .normalize_commits(&[
+            crate::branch::CommitRef {
+                branch_id: dev2_id,
+                seq: dev1_head,
+            },
+            crate::branch::CommitRef {
+                branch_id: fork_id,
+                seq: dev3_head,
+            },
+            crate::branch::CommitRef {
+                branch_id: unknown_id,
+                seq: 9,
+            },
+        ])
+        .unwrap();
+    assert_eq!(
+        normalized,
+        vec![
+            crate::branch::CommitRef {
+                branch_id: dev1_id,
+                seq: dev1_head,
+            },
+            crate::branch::CommitRef {
+                branch_id: dev3_id,
+                seq: dev3_head,
+            },
+            crate::branch::CommitRef {
+                branch_id: unknown_id,
+                seq: 9,
+            },
+        ]
+    );
 }

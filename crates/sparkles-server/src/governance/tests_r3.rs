@@ -1254,3 +1254,707 @@ async fn governance_file_versioning_stamps_format_two_for_journal_and_slot_bound
     assert_eq!(j["code"], "governance-unavailable", "{j}");
     assert_eq!(std::fs::read(&path).unwrap(), future);
 }
+
+/// Legacy format-1 recovery must NOT credit a pending request A with a merge commit when
+/// a completed peer B on the same normalized source commit and target already recorded a
+/// `Merged` event without a commit sequence number (the `a675e3ed` restart-recovery shape),
+/// while an unrelated source's legacy intent can still recover its own commit (Astra r4 P1).
+#[tokio::test]
+async fn legacy_recovery_preserves_ambiguity_against_commitless_historical_peer() {
+    let s = server();
+    s.govern(&["user:app1", "user:app2"]).await;
+    let ds = s.st.get("ds").unwrap();
+    ds.store
+        .create_branch("dev2", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    ds.store
+        .create_branch("dev3", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+
+    s.edit("ed", "dev", "urn:r4-p1-shared").await;
+    s.edit("ed", "dev2", "urn:r4-p1-intervening").await;
+    s.edit("ed", "dev3", "urn:r4-p1-unrelated").await;
+
+    // Fork `dev_fork` from `dev` with no new commits so `dev_fork@h1` and `dev@h1` share
+    // the exact same normalized source commit despite having different branch IDs.
+    ds.store
+        .create_branch(
+            "dev_fork",
+            &sparkles::branch::BranchOptions {
+                from: "dev".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let r_b = s.open("ed").await;
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev_fork", "title": "A (same norm source)", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r_a = j["id"].as_str().unwrap().to_string();
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev2", "title": "Intervening", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r_other = j["id"].as_str().unwrap().to_string();
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev3", "title": "Unrelated", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r_unrelated = j["id"].as_str().unwrap().to_string();
+
+    let h1 = s.head("dev");
+    let h2 = s.head("dev2");
+    let h3 = s.head("dev3");
+    let t0 = s.head("main");
+    let dev_id = ds.store.branch_id_of("dev").unwrap();
+    let dev2_id = ds.store.branch_id_of("dev2").unwrap();
+    let dev3_id = ds.store.branch_id_of("dev3").unwrap();
+    let main_id = ds.store.branch_id_of("main").unwrap();
+
+    // Land `dev2` at t0 + 1, `dev` (B's commit) at t0 + 2, and `dev3` at t0 + 3.
+    ds.store
+        .merge(
+            "dev2",
+            "main",
+            &sparkles::branch::MergeOptions {
+                expect_source: Some(h2),
+                expect_source_id: Some(dev2_id),
+                expect_target_id: Some(main_id),
+                approval: Some(sparkles::branch::MergeApproval {
+                    request: r_other.clone(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(s.head("main"), t0 + 1);
+    ds.store
+        .merge(
+            "dev",
+            "main",
+            &sparkles::branch::MergeOptions {
+                expect_source: Some(h1),
+                expect_source_id: Some(dev_id),
+                expect_target_id: Some(main_id),
+                approval: Some(sparkles::branch::MergeApproval {
+                    request: r_b.clone(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(s.head("main"), t0 + 2);
+    ds.store
+        .merge(
+            "dev3",
+            "main",
+            &sparkles::branch::MergeOptions {
+                expect_source: Some(h3),
+                expect_source_id: Some(dev3_id),
+                expect_target_id: Some(main_id),
+                approval: Some(sparkles::branch::MergeApproval {
+                    request: r_unrelated.clone(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(s.head("main"), t0 + 3);
+
+    // Plant format-1 state: B is already `Merged` with `head: Some(h1)` and `commit: None`
+    // (the exact `a675e3ed` recovery shape), while A and `r_unrelated` have pending legacy
+    // intents from `t0`.
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            let rb = b.requests.iter_mut().find(|r| r.id == r_b).unwrap();
+            rb.status = Status::Merged;
+            rb.merging = None;
+            let mut ev = Event::new(EventKind::Merged, "user:app2");
+            ev.head = Some(h1);
+            ev.commit = None;
+            ev.body = Some("recorded after a restart: the merge commit is not known".into());
+            rb.events.push(ev);
+
+            let ra = b.requests.iter_mut().find(|r| r.id == r_a).unwrap();
+            ra.merging = Some(Merging {
+                head: h1,
+                by: "user:app1".into(),
+                at: now(),
+                target: Some(t0),
+                baseline: false,
+                target_bound: false,
+            });
+
+            let rc = b.requests.iter_mut().find(|r| r.id == r_unrelated).unwrap();
+            rc.merging = Some(Merging {
+                head: h3,
+                by: "user:app1".into(),
+                at: now(),
+                target: Some(t0),
+                baseline: false,
+                target_bound: false,
+            });
+            Ok(())
+        })
+        .unwrap();
+
+    // Detail GET on A logs the reconciliation failure and returns 200 with A still pending
+    // (must NOT mark A merged or append a second Merged event for t0 + 2).
+    let (code, j) = s
+        .call(
+            "GET",
+            &format!("/$/change-requests/ds/{r_a}"),
+            "app1",
+            J::Null,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(
+        j["status"], "review",
+        "A was falsely credited with commit-less peer B's merge: {j}"
+    );
+    assert_eq!(j["merging"], true, "{j}");
+    assert!(
+        !j["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "merged"),
+        "A must not append a second merge event for t0 + 2: {j}"
+    );
+
+    // Mutation requiring settlement on A returns 503 branch-unreadable and keeps A pending.
+    let (code, j) = s
+        .call(
+            "PATCH",
+            &format!("/$/change-requests/ds/{r_a}"),
+            "app1",
+            json!({ "status": "rejected" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{j}");
+    assert_eq!(j["code"], "branch-unreadable", "{j}");
+    let body = s.st.governance.read().unwrap();
+    let ra = body.requests.iter().find(|r| r.id == r_a).unwrap();
+    assert_eq!(ra.status, Status::Review);
+    assert!(ra.merging.is_some());
+    assert!(!ra.events.iter().any(|e| e.kind == EventKind::Merged));
+    drop(body);
+
+    // Control: `r_unrelated` on `dev3@h3` (different normalized source commit) is NOT blocked
+    // by commit-less peer B (`dev@h1`) and recovers its own commit at `t0 + 3`.
+    let (code, j) = s
+        .call(
+            "GET",
+            &format!("/$/change-requests/ds/{r_unrelated}"),
+            "app1",
+            J::Null,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(j["status"], "merged", "{j}");
+    assert_eq!(j["mergedCommit"], t0 + 3, "{j}");
+}
+
+/// Ordinary request pruning at `MAX_REQUESTS` must preserve closed merged requests whose
+/// ownership evidence (both known commit `> t0` and commit-less historical merges) is still
+/// needed by outstanding pending merge intents, preventing a second merge event for the
+/// same commit after pruning (Astra r4 P1).
+#[tokio::test]
+async fn pruning_preserves_merge_ownership_evidence_for_pending_legacy_intents() {
+    let s = server();
+    s.govern(&["user:app1", "user:app2"]).await;
+    let ds = s.st.get("ds").unwrap();
+    ds.store
+        .create_branch("dev2", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    ds.store
+        .create_branch("dev3", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+
+    s.edit("ed", "dev", "urn:prune-1").await;
+    s.edit("ed", "dev2", "urn:prune-2").await;
+    s.edit("ed", "dev3", "urn:prune-3").await;
+    ds.store
+        .create_branch(
+            "dev_fork",
+            &sparkles::branch::BranchOptions {
+                from: "dev".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    ds.store
+        .create_branch(
+            "dev3_fork",
+            &sparkles::branch::BranchOptions {
+                from: "dev3".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    ds.store
+        .create_branch("dev_trigger1", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    ds.store
+        .create_branch("dev_trigger2", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+
+    let r_b = s.open("ed").await;
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev_fork", "title": "A1", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r_a1 = j["id"].as_str().unwrap().to_string();
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev3", "title": "B2", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r_b2 = j["id"].as_str().unwrap().to_string();
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev3_fork", "title": "A2", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r_a2 = j["id"].as_str().unwrap().to_string();
+
+    let h1 = s.head("dev");
+    let h2 = s.head("dev2");
+    let h3 = s.head("dev3");
+    let t0 = s.head("main");
+    let did = ds.store.dataset_id();
+    let dev_id = ds.store.branch_id_of("dev").unwrap();
+    let dev2_id = ds.store.branch_id_of("dev2").unwrap();
+    let dev3_id = ds.store.branch_id_of("dev3").unwrap();
+    let main_id = ds.store.branch_id_of("main").unwrap();
+
+    // Land `dev2` at t0 + 1, `dev` at t0 + 2, `dev3` at t0 + 3.
+    ds.store
+        .merge(
+            "dev2",
+            "main",
+            &sparkles::branch::MergeOptions {
+                expect_source: Some(h2),
+                expect_source_id: Some(dev2_id),
+                expect_target_id: Some(main_id),
+                approval: Some(sparkles::branch::MergeApproval {
+                    request: "intervening".into(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    ds.store
+        .merge(
+            "dev",
+            "main",
+            &sparkles::branch::MergeOptions {
+                expect_source: Some(h1),
+                expect_source_id: Some(dev_id),
+                expect_target_id: Some(main_id),
+                approval: Some(sparkles::branch::MergeApproval {
+                    request: r_b.clone(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    ds.store
+        .merge(
+            "dev3",
+            "main",
+            &sparkles::branch::MergeOptions {
+                expect_source: Some(h3),
+                expect_source_id: Some(dev3_id),
+                expect_target_id: Some(main_id),
+                approval: Some(sparkles::branch::MergeApproval {
+                    request: r_b2.clone(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Make `r_b` (commit = Some(t0 + 2)) and `r_b2` (commit = None) the OLDEST closed
+    // requests in the file, plant legacy intents on `r_a1` and `r_a2`, and fill the file to
+    // `MAX_REQUESTS` with newer closed pads + one older-than-t0 merged request (`r_safe`).
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            let rb = b.requests.iter_mut().find(|r| r.id == r_b).unwrap();
+            rb.status = Status::Merged;
+            rb.updated = "2020-01-01T00:00:00.000Z".into();
+            let mut ev = Event::new(EventKind::Merged, "user:app2");
+            ev.head = Some(h1);
+            ev.commit = Some(t0 + 2);
+            rb.events.push(ev);
+
+            let rb2 = b.requests.iter_mut().find(|r| r.id == r_b2).unwrap();
+            rb2.status = Status::Merged;
+            rb2.updated = "2020-01-01T00:00:01.000Z".into();
+            let mut ev2 = Event::new(EventKind::Merged, "user:app2");
+            ev2.head = Some(h3);
+            ev2.commit = None;
+            rb2.events.push(ev2);
+
+            let ra1 = b.requests.iter_mut().find(|r| r.id == r_a1).unwrap();
+            ra1.merging = Some(Merging {
+                head: h1,
+                by: "user:app1".into(),
+                at: now(),
+                target: Some(t0),
+                baseline: false,
+                target_bound: false,
+            });
+            let ra2 = b.requests.iter_mut().find(|r| r.id == r_a2).unwrap();
+            ra2.merging = Some(Merging {
+                head: h3,
+                by: "user:app1".into(),
+                at: now(),
+                target: Some(t0),
+                baseline: false,
+                target_bound: false,
+            });
+
+            let pad_src = uuid::Uuid::new_v4();
+            let mut safe = ChangeRequest {
+                id: "safe-before-t0".into(),
+                vocabulary: "onto".into(),
+                dataset: "ds".into(),
+                dataset_id: did,
+                source: "p".into(),
+                source_id: pad_src,
+                target: "main".into(),
+                target_id: main_id,
+                title: "S".into(),
+                description: String::new(),
+                author: "user:ed".into(),
+                created: "2020-01-01T00:00:02.000Z".into(),
+                updated: "2020-01-01T00:00:02.000Z".into(),
+                status: Status::Merged,
+                events: Vec::new(),
+                merging: None,
+            };
+            let mut ev_safe = Event::new(EventKind::Merged, "user:app1");
+            ev_safe.head = Some(1);
+            ev_safe.commit = Some(t0);
+            safe.events.push(ev_safe);
+            b.requests.push(safe);
+
+            let need = MAX_REQUESTS - b.requests.len();
+            for i in 0..need {
+                b.requests.push(ChangeRequest {
+                    id: format!("p{i}"),
+                    vocabulary: "o".into(),
+                    dataset: "d".into(),
+                    dataset_id: did,
+                    source: "p".into(),
+                    source_id: pad_src,
+                    target: "m".into(),
+                    target_id: main_id,
+                    title: "P".into(),
+                    description: String::new(),
+                    author: "u".into(),
+                    created: "2021-01-01T00:00:00.000Z".into(),
+                    updated: format!(
+                        "2021-01-01T{:02}:{:02}:{:02}.000Z",
+                        i / 3600,
+                        (i / 60) % 60,
+                        i % 60
+                    ),
+                    status: Status::Rejected,
+                    events: Vec::new(),
+                    merging: None,
+                });
+            }
+            assert_eq!(b.requests.len(), MAX_REQUESTS);
+            Ok(())
+        })
+        .unwrap();
+
+    // Open two new requests to trigger ordinary pruning twice.
+    for (src, title) in [
+        ("dev_trigger1", "Trigger prune 1"),
+        ("dev_trigger2", "Trigger prune 2"),
+    ] {
+        let (code, j) = s
+            .call(
+                "POST",
+                "/$/change-requests/ds",
+                "ed",
+                json!({ "vocabulary": "onto", "source": src, "title": title, "review": false }),
+            )
+            .await;
+        assert_eq!(code, StatusCode::CREATED, "{j}");
+    }
+
+    // Both `r_b` and `r_b2` survived pruning, while `safe-before-t0` and `p0` were pruned.
+    let body = s.st.governance.read().unwrap();
+    assert_eq!(body.requests.len(), MAX_REQUESTS);
+    assert!(
+        body.requests.iter().any(|r| r.id == r_b),
+        "pruning dropped merged peer r_b needed by pending intent r_a1"
+    );
+    assert!(
+        body.requests.iter().any(|r| r.id == r_b2),
+        "pruning dropped commit-less peer r_b2 needed by pending intent r_a2"
+    );
+    assert!(!body.requests.iter().any(|r| r.id == "safe-before-t0"));
+    assert!(!body.requests.iter().any(|r| r.id == "p0"));
+    drop(body);
+
+    // Settling `r_a1` sees `t0 + 2` is still claimed by `r_b` and returns cleanly to review
+    // without appending a second Merged event.
+    let (code, j) = s
+        .call(
+            "GET",
+            &format!("/$/change-requests/ds/{r_a1}"),
+            "app1",
+            J::Null,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(j["status"], "review", "{j}");
+    assert_eq!(j["merging"], false, "{j}");
+    assert!(
+        !j["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "merged"),
+        "r_a1 must not claim r_b's merge commit after pruning: {j}"
+    );
+
+    // Settling `r_a2` via PATCH still sees commit-less `r_b2` and refuses with 503 without
+    // appending a second Merged event.
+    let (code, j) = s
+        .call(
+            "PATCH",
+            &format!("/$/change-requests/ds/{r_a2}"),
+            "app1",
+            json!({ "status": "rejected" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{j}");
+    assert_eq!(j["code"], "branch-unreadable", "{j}");
+    let body = s.st.governance.read().unwrap();
+    let ra2 = body.requests.iter().find(|r| r.id == r_a2).unwrap();
+    assert_eq!(ra2.status, Status::Review);
+    assert!(ra2.merging.is_some());
+    assert!(!ra2.events.iter().any(|e| e.kind == EventKind::Merged));
+}
+
+/// Legacy reconciliation with many pending peers on one release branch reads the target
+/// merge history once rather than once per pending peer (Astra r4 P2).
+#[tokio::test]
+async fn legacy_reconciliation_reads_target_history_once_across_many_pending_peers() {
+    let s = server();
+    s.govern(&["user:app1", "user:app2"]).await;
+    let ds = s.st.get("ds").unwrap();
+    ds.store
+        .create_branch("dev2", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    s.edit("ed", "dev", "urn:p2-main").await;
+    s.edit("ed", "dev2", "urn:p2-other").await;
+    ds.store
+        .create_branch(
+            "dev_fork",
+            &sparkles::branch::BranchOptions {
+                from: "dev".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let r_target = s.open("ed").await;
+    let h1 = s.head("dev");
+    let h2 = s.head("dev2");
+    let t0 = s.head("main");
+    let did = ds.store.dataset_id();
+    let dev_id = ds.store.branch_id_of("dev").unwrap();
+    let dev2_id = ds.store.branch_id_of("dev2").unwrap();
+    let dev_fork_id = ds.store.branch_id_of("dev_fork").unwrap();
+    let main_id = ds.store.branch_id_of("main").unwrap();
+
+    // Land `dev2` at t0 + 1 and `dev` at t0 + 2.
+    ds.store
+        .merge(
+            "dev2",
+            "main",
+            &sparkles::branch::MergeOptions {
+                expect_source: Some(h2),
+                expect_source_id: Some(dev2_id),
+                expect_target_id: Some(main_id),
+                approval: Some(sparkles::branch::MergeApproval {
+                    request: "intervening".into(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    ds.store
+        .merge(
+            "dev",
+            "main",
+            &sparkles::branch::MergeOptions {
+                expect_source: Some(h1),
+                expect_source_id: Some(dev_id),
+                expect_target_id: Some(main_id),
+                approval: Some(sparkles::branch::MergeApproval {
+                    request: r_target.clone(),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Plant 40 non-conflicting pending legacy peers on `main` plus `r_target`'s legacy
+    // intent (on `dev@h1`, `target: Some(t0)`).
+    let peer_count = 40usize;
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            let rt = b.requests.iter_mut().find(|r| r.id == r_target).unwrap();
+            rt.merging = Some(Merging {
+                head: h1,
+                by: "user:app1".into(),
+                at: now(),
+                target: Some(t0),
+                baseline: false,
+                target_bound: false,
+            });
+            for i in 0..peer_count {
+                b.requests.push(ChangeRequest {
+                    id: format!("peer-{i:02}"),
+                    vocabulary: "onto".into(),
+                    dataset: "ds".into(),
+                    dataset_id: did,
+                    source: "dev2".into(),
+                    source_id: dev2_id,
+                    target: "main".into(),
+                    target_id: main_id,
+                    title: format!("Peer {i}"),
+                    description: String::new(),
+                    author: "user:ed".into(),
+                    created: now(),
+                    updated: now(),
+                    status: Status::Review,
+                    events: Vec::new(),
+                    merging: Some(Merging {
+                        head: h2,
+                        by: "user:app2".into(),
+                        at: now(),
+                        target: Some(t0),
+                        baseline: false,
+                        target_bound: false,
+                    }),
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Case 1: With one additional conflicting peer on `dev_fork@h1` (same normalized commit),
+    // mutation returns 503 and reads target history ONCE (not 1 + 41 times).
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            b.requests.push(ChangeRequest {
+                id: "peer-conflict".into(),
+                vocabulary: "onto".into(),
+                dataset: "ds".into(),
+                dataset_id: did,
+                source: "dev_fork".into(),
+                source_id: dev_fork_id,
+                target: "main".into(),
+                target_id: main_id,
+                title: "Conflicting peer".into(),
+                description: String::new(),
+                author: "user:ed".into(),
+                created: now(),
+                updated: now(),
+                status: Status::Review,
+                events: Vec::new(),
+                merging: Some(Merging {
+                    head: h1,
+                    by: "user:app2".into(),
+                    at: now(),
+                    target: Some(t0),
+                    baseline: false,
+                    target_bound: false,
+                }),
+            });
+            Ok(())
+        })
+        .unwrap();
+    s.st.governance.reset_merge_history_reads();
+    let (code, j) = s
+        .call(
+            "PATCH",
+            &format!("/$/change-requests/ds/{r_target}"),
+            "app1",
+            json!({ "status": "rejected" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{j}");
+    assert_eq!(j["code"], "branch-unreadable", "{j}");
+    assert_eq!(
+        s.st.governance.merge_history_reads(),
+        1,
+        "reconcile must read target merge history once across {peer_count}+ pending peers"
+    );
+
+    // Case 2: Remove the conflicting peer; reconciling `r_target` across the 40 remaining
+    // pending peers resolves `t0 + 2` cleanly in a single history read.
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            b.requests.retain(|r| r.id != "peer-conflict");
+            Ok(())
+        })
+        .unwrap();
+    s.st.governance.reset_merge_history_reads();
+    let (code, j) = s
+        .call(
+            "GET",
+            &format!("/$/change-requests/ds/{r_target}"),
+            "app1",
+            J::Null,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(j["status"], "merged", "{j}");
+    assert_eq!(j["mergedCommit"], t0 + 2, "{j}");
+    assert_eq!(
+        s.st.governance.merge_history_reads(),
+        1,
+        "reconcile must read target merge history once when resolving across {peer_count} peers"
+    );
+}

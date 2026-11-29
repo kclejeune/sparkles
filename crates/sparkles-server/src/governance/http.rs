@@ -22,7 +22,7 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value as J, json};
 use sparkles::branch::MergeApproval;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -430,12 +430,38 @@ fn vocabulary_of<'a>(b: &'a Body, r: &ChangeRequest) -> Option<&'a Vocabulary> {
     })
 }
 
+/// Historical `Merged` events on `r` that have no recorded target merge commit sequence
+/// number. Returns `None` when every merged event carries a commit number (or `r` has no
+/// merge history). A `None` element represents an unknown source head (including a
+/// `Status::Merged` request without any `Merged` event), which cannot be ruled out from
+/// matching a legacy candidate.
+fn unattributed_merge_heads(r: &ChangeRequest) -> Option<Vec<Option<u64>>> {
+    let mut saw_merged = false;
+    let mut heads = Vec::new();
+    for e in &r.events {
+        if e.kind == EventKind::Merged {
+            saw_merged = true;
+            if e.commit.is_none() {
+                heads.push(e.head);
+            }
+        }
+    }
+    if !heads.is_empty() {
+        Some(heads)
+    } else if r.status == Status::Merged && !saw_merged {
+        Some(vec![None])
+    } else {
+        None
+    }
+}
+
 /// Settle a merge intent that no merge of this process holds: a crash between a merge
 /// commit and the request's update, or an inline refusal. Recovery matches direct merge
 /// records on the pinned release branch incarnation — strictly for commit `target + 1`
 /// when `m.target_bound` is set, or strictly after `target` (`seq > target`) for legacy
 /// parent-version intents written before slot binding was enforced — and never claims a
-/// commit already recorded on another request. Ambiguous legacy outcomes and transient
+/// commit already recorded on another request. Ambiguous legacy outcomes (including
+/// overlapping pending intents and commit-less historical merged peers) and transient
 /// lookup failures keep the intent and return `503`. When `expose_id` is `false` (called
 /// while settling another request on the same release branch), error responses omit `id`
 /// and log it internally instead.
@@ -481,65 +507,113 @@ fn reconcile(
     let dataset_id = r.dataset_id;
     let target_id = r.target_id;
     let source_id = r.source_id;
-    let other_pending: Vec<(String, uuid::Uuid, Merging)> = if !m.target_bound {
-        b.requests
+    let mut pending_peers: HashMap<String, (uuid::Uuid, Merging)> = HashMap::new();
+    let mut unattributed_peers: HashMap<String, (uuid::Uuid, Vec<Option<u64>>)> = HashMap::new();
+    if !m.target_bound && !m.baseline {
+        for x in b
+            .requests
             .iter()
             .filter(|x| x.id != id && x.dataset_id == dataset_id && x.target_id == target_id)
-            .filter_map(|x| x.merging.clone().map(|xm| (x.id.clone(), x.source_id, xm)))
-            .collect()
-    } else {
-        Vec::new()
-    };
+        {
+            if let Some(xm) = x.merging.as_ref() {
+                pending_peers.insert(x.id.clone(), (x.source_id, xm.clone()));
+            }
+            if let Some(heads) = unattributed_merge_heads(x) {
+                unattributed_peers.insert(x.id.clone(), (x.source_id, heads));
+            }
+        }
+    }
     drop(b);
     let target_head = head_of_id_until(ds, target_id, &write_options())
         .map_err(|_| unreadable("release branch unavailable"))?;
+    let own_ref = sparkles::branch::CommitRef {
+        branch_id: source_id,
+        seq: m.head,
+    };
     let candidates = match target_head {
         None => Vec::new(),
         Some(_) if m.baseline => Vec::new(),
-        Some(target_head) => ds
-            .store
-            .merge_commits_of(
-                target_id,
-                target_head,
-                sparkles::branch::CommitRef {
-                    branch_id: source_id,
-                    seq: m.head,
-                },
-                m.target,
-                m.target_bound,
-            )
-            .map_err(|e| unreadable(&e.to_string()))?,
+        Some(target_head) => {
+            #[cfg(all(test, feature = "auth"))]
+            st.governance.record_merge_history_read();
+            ds.store
+                .merge_commits_of(target_id, target_head, own_ref, m.target, m.target_bound)
+                .map_err(|e| unreadable(&e.to_string()))?
+        }
     };
-    let mut other_candidates: Vec<(String, Merging, Vec<u64>)> = Vec::new();
-    if !m.target_bound
-        && !candidates.is_empty()
-        && let Some(target_head) = target_head
-    {
-        for (other_id, other_source_id, other_m) in other_pending {
-            let commits = if other_m.baseline {
-                Vec::new()
-            } else {
-                ds.store
-                    .merge_commits_of(
-                        target_id,
-                        target_head,
-                        sparkles::branch::CommitRef {
-                            branch_id: other_source_id,
-                            seq: other_m.head,
-                        },
-                        other_m.target,
-                        other_m.target_bound,
-                    )
-                    .map_err(|e| unreadable(&e.to_string()))?
-            };
-            other_candidates.push((other_id, other_m, commits));
+    let mut want: Option<sparkles::branch::CommitRef> = None;
+    let mut pending_index: HashMap<
+        String,
+        (uuid::Uuid, Merging, Option<sparkles::branch::CommitRef>),
+    > = HashMap::new();
+    let mut unattributed_index: HashMap<String, (uuid::Uuid, Vec<Option<u64>>, bool)> =
+        HashMap::new();
+    if !m.target_bound && !candidates.is_empty() {
+        let mut raw_refs: Vec<sparkles::branch::CommitRef> = Vec::new();
+        let mut seen_refs: HashSet<sparkles::branch::CommitRef> = HashSet::new();
+        let mut add_ref = |c: sparkles::branch::CommitRef| {
+            if seen_refs.insert(c) {
+                raw_refs.push(c);
+            }
+        };
+        add_ref(own_ref);
+        for (osrc, om) in pending_peers.values() {
+            if !om.baseline {
+                add_ref(sparkles::branch::CommitRef {
+                    branch_id: *osrc,
+                    seq: om.head,
+                });
+            }
+        }
+        for (osrc, heads) in unattributed_peers.values() {
+            for h in heads.iter().flatten() {
+                add_ref(sparkles::branch::CommitRef {
+                    branch_id: *osrc,
+                    seq: *h,
+                });
+            }
+        }
+        let norm_refs = ds
+            .store
+            .normalize_commits(&raw_refs)
+            .map_err(|e| unreadable(&e.to_string()))?;
+        let norm_map: HashMap<sparkles::branch::CommitRef, sparkles::branch::CommitRef> =
+            raw_refs.into_iter().zip(norm_refs).collect();
+        let normalized_want = norm_map[&own_ref];
+        want = Some(normalized_want);
+        pending_index.reserve(pending_peers.len());
+        for (oid, (osrc, om)) in pending_peers {
+            let onorm = (!om.baseline).then(|| {
+                norm_map[&sparkles::branch::CommitRef {
+                    branch_id: osrc,
+                    seq: om.head,
+                }]
+            });
+            pending_index.insert(oid, (osrc, om, onorm));
+        }
+        unattributed_index.reserve(unattributed_peers.len());
+        for (oid, (osrc, heads)) in unattributed_peers {
+            let conflicts = heads.iter().any(|h| match h {
+                None => true,
+                Some(seq) => {
+                    norm_map[&sparkles::branch::CommitRef {
+                        branch_id: osrc,
+                        seq: *seq,
+                    }] == normalized_want
+                }
+            });
+            unattributed_index.insert(oid, (osrc, heads, conflicts));
         }
     }
     st.governance.update_terminal(|b| -> ApiResult<()> {
         let Some(cur) = b.requests.iter().find(|r| r.id == id) else {
             return Ok(());
         };
-        if cur.merging.as_ref() != Some(&m) {
+        if cur.merging.as_ref() != Some(&m)
+            || cur.dataset_id != dataset_id
+            || cur.target_id != target_id
+            || cur.source_id != source_id
+        {
             return Ok(());
         }
         let claimed: HashSet<u64> = b
@@ -555,35 +629,64 @@ fn reconcile(
             .filter(|seq| !claimed.contains(seq))
             .collect();
         // Legacy intents written before slot binding was enforced can land after
-        // intervening commits (`seq > target`) and may coexist with other legacy intents.
-        // Retain ambiguous outcomes rather than attributing a commit to the wrong caller.
+        // intervening commits (`seq > target`) and may coexist with other legacy intents
+        // or commit-less historical merges. Retain ambiguous outcomes rather than
+        // attributing a commit to the wrong caller.
         if !m.target_bound && !unclaimed.is_empty() {
             if unclaimed.len() > 1 {
                 return Err(unreadable(
                     "multiple unclaimed merge commits match this legacy merge intent",
                 ));
             }
-            for x in b.requests.iter().filter(|x| {
-                x.id != id
-                    && x.dataset_id == dataset_id
-                    && x.target_id == target_id
-                    && x.merging.is_some()
-            }) {
-                let matching = other_candidates
-                    .iter()
-                    .find(|(oid, om, _)| oid == &x.id && x.merging.as_ref() == Some(om));
-                match matching {
-                    None => {
-                        return Err(unreadable(
-                            "another pending merge intent changed on this release branch",
-                        ));
+            let cand = unclaimed[0];
+            let want = want.expect("normalized when candidates is non-empty");
+            for x in b
+                .requests
+                .iter()
+                .filter(|x| x.id != id && x.dataset_id == dataset_id && x.target_id == target_id)
+            {
+                if let Some(xm) = x.merging.as_ref() {
+                    match pending_index.get(&x.id) {
+                        Some((snap_src, snap_m, onorm))
+                            if *snap_src == x.source_id && snap_m == xm =>
+                        {
+                            let window_matches = xm.target.is_none_or(|prev| {
+                                if xm.target_bound {
+                                    Some(cand) == prev.checked_add(1)
+                                } else {
+                                    cand > prev
+                                }
+                            });
+                            if *onorm == Some(want) && window_matches {
+                                return Err(unreadable(
+                                    "another pending merge intent shares a candidate merge commit on this release branch",
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(unreadable(
+                                "another pending merge intent changed on this release branch",
+                            ));
+                        }
                     }
-                    Some((_, _, commits)) if commits.iter().any(|c| unclaimed.contains(c)) => {
-                        return Err(unreadable(
-                            "another pending merge intent shares a candidate merge commit on this release branch",
-                        ));
+                }
+                if let Some(heads) = unattributed_merge_heads(x) {
+                    match unattributed_index.get(&x.id) {
+                        Some((snap_src, snap_heads, conflicts))
+                            if *snap_src == x.source_id && snap_heads == &heads =>
+                        {
+                            if *conflicts {
+                                return Err(unreadable(
+                                    "a completed change request without a recorded merge commit matches this legacy merge intent",
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(unreadable(
+                                "historical merge records changed on this release branch",
+                            ));
+                        }
                     }
-                    Some(_) => {}
                 }
             }
         }

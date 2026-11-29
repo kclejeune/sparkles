@@ -508,8 +508,10 @@ pub struct Governance {
     live: Mutex<HashMap<String, (uuid::Uuid, uuid::Uuid)>>,
     #[cfg(test)]
     after_write_hook: Mutex<Option<AfterWriteHook>>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "backup"))]
     skip_forget_after_swap: std::sync::atomic::AtomicBool,
+    #[cfg(all(test, feature = "auth"))]
+    merge_history_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for Governance {
@@ -533,14 +535,34 @@ impl Governance {
             live: Mutex::new(HashMap::new()),
             #[cfg(test)]
             after_write_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "backup"))]
             skip_forget_after_swap: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(test, feature = "auth"))]
+            merge_history_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_after_write_hook(&self, hook: Option<AfterWriteHook>) {
         *self.after_write_hook.lock() = hook;
+    }
+
+    #[cfg(all(test, feature = "auth"))]
+    pub(crate) fn record_merge_history_read(&self) {
+        self.merge_history_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(all(test, feature = "auth"))]
+    pub(crate) fn reset_merge_history_reads(&self) {
+        self.merge_history_reads
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(all(test, feature = "auth"))]
+    pub(crate) fn merge_history_reads(&self) -> usize {
+        self.merge_history_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Test helper scoped to this server's governance store: simulate a shutdown right
@@ -821,7 +843,7 @@ impl Governance {
 
     /// Whether `dataset` currently has any vocabulary, change request, or pending-forget
     /// entry in `governance.json`.
-    #[cfg(any(feature = "backup", test))]
+    #[cfg(feature = "backup")]
     pub(crate) fn has_records_for(&self, dataset: uuid::Uuid) -> Result<bool, Refusal> {
         let cur = self.read()?;
         Ok(cur.vocabularies.iter().any(|v| v.dataset_id == dataset)
@@ -831,7 +853,7 @@ impl Governance {
 
     /// Durably record that `dataset` (`dataset_id`) is being replaced so cleanup replays
     /// on startup if the process stops between catalog publication and [`forget`].
-    #[cfg(any(feature = "backup", test))]
+    #[cfg(any(feature = "backup", all(test, feature = "auth")))]
     pub(crate) fn record_pending_forget(
         &self,
         dataset: &str,
@@ -1068,19 +1090,73 @@ pub(crate) fn after_open(
     Ok(())
 }
 
-/// Keep the requests within [`MAX_REQUESTS`] by dropping the oldest closed ones.
+/// For each `(dataset_id, target_id)` with an outstanding pending merge intent, the
+/// minimum admission target commit `t0` (`None` when any pending intent has no lower
+/// bound).
+fn pending_target_floors(
+    requests: &[ChangeRequest],
+) -> HashMap<(uuid::Uuid, uuid::Uuid), Option<u64>> {
+    let mut floors: HashMap<(uuid::Uuid, uuid::Uuid), Option<u64>> = HashMap::new();
+    for r in requests {
+        let Some(m) = &r.merging else {
+            continue;
+        };
+        floors
+            .entry((r.dataset_id, r.target_id))
+            .and_modify(|floor| {
+                *floor = match (*floor, m.target) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    _ => None,
+                };
+            })
+            .or_insert(m.target);
+    }
+    floors
+}
+
+/// Whether a closed request carries merge ownership evidence that an outstanding
+/// pending merge intent on the same `(dataset_id, target_id)` may still need during
+/// crash reconciliation.
+fn needed_for_pending_reconcile(
+    r: &ChangeRequest,
+    floors: &HashMap<(uuid::Uuid, uuid::Uuid), Option<u64>>,
+) -> bool {
+    let Some(min_target) = floors.get(&(r.dataset_id, r.target_id)) else {
+        return false;
+    };
+    let mut saw_merged_event = false;
+    for e in &r.events {
+        if e.kind == EventKind::Merged {
+            saw_merged_event = true;
+            match (e.commit, min_target) {
+                (Some(seq), Some(t0)) if seq <= *t0 => {}
+                _ => return true,
+            }
+        }
+    }
+    r.status == Status::Merged && !saw_merged_event
+}
+
+/// Keep the requests within [`MAX_REQUESTS`] by dropping the oldest closed ones that are
+/// not needed as merge ownership evidence for any outstanding pending merge intent.
 fn prune(b: &mut Body) -> Result<(), Refusal> {
+    if b.requests.len() <= MAX_REQUESTS {
+        return Ok(());
+    }
+    let floors = pending_target_floors(&b.requests);
     while b.requests.len() > MAX_REQUESTS {
         let Some(i) = b
             .requests
             .iter()
             .enumerate()
-            .filter(|(_, r)| !r.status.open() && r.merging.is_none())
+            .filter(|(_, r)| {
+                !r.status.open() && r.merging.is_none() && !needed_for_pending_reconcile(r, &floors)
+            })
             .min_by(|x, y| x.1.updated.cmp(&y.1.updated))
             .map(|(i, _)| i)
         else {
             return Err(Refusal::Limit(format!(
-                "at most {MAX_REQUESTS} change requests, and all of them are open"
+                "at most {MAX_REQUESTS} change requests, and none can be pruned while open requests or pending merges need them"
             )));
         };
         b.requests.remove(i);
@@ -1318,5 +1394,101 @@ mod unit_tests {
         .unwrap();
         g.set_after_write_hook(None);
         assert!(matches!(g.read(), Err(Refusal::Unavailable(_))));
+    }
+
+    #[test]
+    fn prune_preserves_merge_ownership_evidence_needed_by_pending_intents() {
+        let did = uuid::Uuid::new_v4();
+        let tid = uuid::Uuid::new_v4();
+        let make = |id: &str, updated: &str, status: Status| ChangeRequest {
+            id: id.into(),
+            vocabulary: "v".into(),
+            dataset: "ds".into(),
+            dataset_id: did,
+            source: "dev".into(),
+            source_id: uuid::Uuid::new_v4(),
+            target: "main".into(),
+            target_id: tid,
+            title: "T".into(),
+            description: String::new(),
+            author: "user:ed".into(),
+            created: updated.into(),
+            updated: updated.into(),
+            status,
+            events: Vec::new(),
+            merging: None,
+        };
+        let mut body = Body::default();
+        // Oldest closed request: merged with commit > t0 (needed by pending intent).
+        let mut pinned_commit = make("pinned-commit", "2020-01-01T00:00:00.000Z", Status::Merged);
+        let mut ev = Event::new(EventKind::Merged, "user:app1");
+        ev.head = Some(5);
+        ev.commit = Some(12);
+        pinned_commit.events.push(ev);
+        body.requests.push(pinned_commit);
+
+        // Second oldest: commit-less historical merge (needed by pending intent).
+        let mut pinned_commitless = make(
+            "pinned-commitless",
+            "2020-01-01T00:00:01.000Z",
+            Status::Merged,
+        );
+        let mut ev = Event::new(EventKind::Merged, "user:app1");
+        ev.head = Some(5);
+        pinned_commitless.events.push(ev);
+        body.requests.push(pinned_commitless);
+
+        // Third oldest: merged at commit <= t0 (outside pending window -> prunable).
+        let mut old_safe = make("old-safe", "2020-01-01T00:00:02.000Z", Status::Merged);
+        let mut ev = Event::new(EventKind::Merged, "user:app1");
+        ev.head = Some(2);
+        ev.commit = Some(10);
+        old_safe.events.push(ev);
+        body.requests.push(old_safe);
+
+        // Pending legacy intent at t0 = 10.
+        let mut pending = make("pending-a", "2022-01-01T00:00:00.000Z", Status::Review);
+        pending.merging = Some(Merging {
+            head: 5,
+            by: "user:app1".into(),
+            at: now(),
+            target: Some(10),
+            baseline: false,
+            target_bound: false,
+        });
+        body.requests.push(pending);
+
+        // Fill remaining slots with open requests so only `old-safe` is prunable.
+        for i in 0..(MAX_REQUESTS - 3) {
+            body.requests.push(make(
+                &format!("open-{i}"),
+                "2023-01-01T00:00:00.000Z",
+                Status::Review,
+            ));
+        }
+        assert_eq!(body.requests.len(), MAX_REQUESTS + 1);
+        prune(&mut body).unwrap();
+        assert_eq!(body.requests.len(), MAX_REQUESTS);
+        assert!(body.requests.iter().any(|r| r.id == "pinned-commit"));
+        assert!(body.requests.iter().any(|r| r.id == "pinned-commitless"));
+        assert!(!body.requests.iter().any(|r| r.id == "old-safe"));
+
+        // Adding one more request with no prunable closed requests refuses with Limit
+        // rather than dropping pinned ownership evidence.
+        body.requests
+            .push(make("overflow", "2024-01-01T00:00:00.000Z", Status::Review));
+        assert!(matches!(prune(&mut body), Err(Refusal::Limit(_))));
+        assert!(body.requests.iter().any(|r| r.id == "pinned-commit"));
+        assert!(body.requests.iter().any(|r| r.id == "pinned-commitless"));
+
+        // Once the pending intent settles, the pinned requests become prunable again.
+        body.requests
+            .iter_mut()
+            .find(|r| r.id == "pending-a")
+            .unwrap()
+            .merging = None;
+        prune(&mut body).unwrap();
+        assert_eq!(body.requests.len(), MAX_REQUESTS);
+        assert!(!body.requests.iter().any(|r| r.id == "pinned-commit"));
     }
 }

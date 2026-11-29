@@ -5479,11 +5479,17 @@ merge then runs to its end even when the client goes away, and the request recor
 `merged` with the merge commit under `mergedCommit`. Reviews and state changes of a
 request whose merge runs answer `409 merge-in-progress`. After a crash between the merge
 commit and the record, or an inline refusal, reconciliation checks the release branch's
-direct merge records for that admitted commit slot and source head, even if the source
-branch later advanced or was deleted, without crediting another request's merge. A
-transient branch
-lookup error leaves the intent in place and answers `503` on mutations, while `GET` logs
-the failure and still returns the request.
+direct merge records for the admitted commit slot (`target + 1`) and normalized source
+head on slot-bound intents, even if the source branch later advanced or was deleted,
+without crediting another request's merge. Earlier format-1 intents written without slot
+binding search unclaimed direct merge records strictly after `target` (`seq > target`)
+and keep the intent pending when multiple candidates, another pending intent, or a
+completed peer without a recorded merge commit leaves ownership ambiguous. Request
+pruning retains closed merged requests whose ownership evidence an outstanding pending
+intent may still need. Both ambiguous legacy outcomes and transient branch lookup errors
+leave the intent in place. Mutations that require settlement answer `503
+branch-unreadable`, while a detail `GET` logs the reconciliation failure and still
+returns `200` with the pending request.
 
 Roles narrow access and never widen it. Every route also needs the ordinary grants, and
 callers whose grants cover only non-main branches can use the governance routes for those
@@ -5499,7 +5505,7 @@ the whole release branch through the merge route, and a comment needs write on e
 branch. A minted token acts for its owner, so its approvals and requests carry the
 owner's name. Anonymous callers and static tokens hold no role.
 
-The vocabularies and requests are kept in `governance.json` in the data directory, written privately and atomically as format 1 for plain bodies and as format 2 when the file holds `pendingForgets` cleanup journal entries or slot-bound (`targetBound`) merge intents. A file of a newer format, or one that does not parse, is refused and never rewritten. The routes then answer `503 governance-unavailable`, and the governed branches keep refusing merges. Records are kept by dataset identity, so they follow a renamed dataset, a dataset made again under a deleted one's name starts without them, and deleting a dataset or replacing it in place with a new identity removes its records. In-place restores that keep a dataset identity and server startup reapply branch protection and the change-request requirement for every governed branch that still exists. The server keeps at most 1000 vocabularies and 10,000 requests. Once full, the oldest closed request makes room, and a server whose requests are all open answers `409 governance-limit`. A request holds at most 500 events. Non-terminal events stop at 499, and ordinary writes keep a 4 KiB system reserve plus 2 KiB per open request free below the 16 MiB file ceiling while preserving the full return-to-review reserve across in-flight merge intents, so an open request can always admit, settle, or be rejected and upgraded format-1 files can reduce an inherited deficit through terminal transitions without exceeding 16 MiB. Vocabularies are created, changed and removed through this API. Change requests are also opened, reviewed and merged on the web UI's Change requests page, while the CLI, MCP and the bindings only meet the merge refusal.
+The vocabularies and requests are kept in `governance.json` in the data directory, written privately and atomically as format 1 for plain bodies and as format 2 when the file holds `pendingForgets` cleanup journal entries or slot-bound (`targetBound`) merge intents. A file of a newer format, or one that does not parse, is refused and never rewritten. The routes then answer `503 governance-unavailable`, and the governed branches keep refusing merges. Records are kept by dataset identity, so they follow a renamed dataset, a dataset made again under a deleted one's name starts without them, and deleting a dataset or replacing it in place with a new identity removes its records. In-place restores that keep a dataset identity and server startup reapply branch protection and the change-request requirement for every governed branch that still exists. The server keeps at most 1000 vocabularies and 10,000 requests. Once full, the oldest closed request not needed as merge ownership evidence for an outstanding pending merge intent makes room, and a server with no prunable closed requests answers `409 governance-limit`. A request holds at most 500 events. Non-terminal events stop at 499, and ordinary writes keep a 4 KiB system reserve plus 2 KiB per open request free below the 16 MiB file ceiling while preserving the full return-to-review reserve across in-flight merge intents, so an open request can always admit, settle, or be rejected and upgraded format-1 files can reduce an inherited deficit through terminal transitions without exceeding 16 MiB. Vocabularies are created, changed and removed through this API. Change requests are also opened, reviewed and merged on the web UI's Change requests page, while the CLI, MCP and the bindings only meet the merge refusal.
 
 ### Reverts and cherry-picks
 
