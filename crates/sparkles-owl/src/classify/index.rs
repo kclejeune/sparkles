@@ -4590,8 +4590,10 @@ fn horn_index(
     }
     // each state of an automaton without ε-transitions is a class: the holder for the
     // start when no transition enters it, the filler for a final state that none leaves,
-    // and a fresh class otherwise
-    let mut autos: FxHashMap<Role, super::horn::EpsFree> = FxHashMap::default();
+    // and a fresh class otherwise. Beside each reduced automaton, whether it keeps a
+    // transition from its start into a final state by a role above its own that is not
+    // universal, which the negative existentials over the role read below.
+    let mut autos: FxHashMap<Role, (super::horn::EpsFree, bool)> = FxHashMap::default();
     // the universals the transitions make, which the rules apply even when one is a
     // universal that is unfolded too
     let mut made: Vec<Ex> = Vec::new();
@@ -4652,23 +4654,23 @@ fn horn_index(
                     ix.is_universal(l) || under(l) || ix.roles.inv(l).is_some_and(under)
                 }
             });
-            reduced(
+            let a = reduced(
                 &h.autos[&r],
                 &ix.roles,
                 sub_cost,
                 live.as_ref().map(|f| f as &dyn Fn(Role) -> bool),
                 &mut dead,
-            )
-        });
-        // a universal on a universal role is a fact that R4 passes over, which a later
-        // build over the same interner marks on a universal that an automaton made, so
-        // such a transition keeps the entry
-        if drop_exist
-            && k < unfolded
-            && a.trans.iter().any(|&(p, l, q)| {
+            );
+            // a universal on a universal role is a fact that R4 passes over, which a
+            // later build over the same interner marks on a universal that an automaton
+            // made, so such a transition keeps the entry
+            let one_letter = a.trans.iter().any(|&(p, l, q)| {
                 p == a.start && a.finals[q as usize] && ix.roles.sub(r, l) && !ix.is_universal(l)
-            })
-        {
+            });
+            (a, one_letter)
+        });
+        let (a, one_letter) = (&a.0, a.1);
+        if drop_exist && k < unfolded && one_letter {
             gone.push(f);
         }
         // a universal's holder is the universal, and a negative existential

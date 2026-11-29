@@ -2124,8 +2124,8 @@ than the same binary with every entry kept. Five paired rounds on the worker are
 comparison on an Intel host is owed. The
 taxonomies are the same on the three files on one, four and eight threads, on the 205 ORE
 2015 DL development files that
-both sides classify and on the 3,537 generated Horn ontologies of the range universals, of which the 853
-that HermiT accepts give HermiT's taxonomy. The other candidate had a conjunction context
+both sides classify and on the 3,537 generated Horn ontologies of the range universals,
+of which the 853 with a stored output of HermiT from that sweep give HermiT's taxonomy. The other candidate had a conjunction context
 read the conclusions of its largest member instead of deriving them again. A count with
 every entry kept found that the largest member's context holds 67%, 49% and 60% of the subsumers of the
 conjunction contexts, which apply 6.6%, 67% and 69% of the conclusions. A context that
@@ -2133,10 +2133,10 @@ took those subsumers from its member would still apply each of them once, and it
 skip only the told subsumers and conjunctions of those subsumers. On the Uberon files
 that is 2.45 and 4.88 million conclusions against 2.21 and 4.56 million messages from the
 member, 1.2% and 1.0% of the conclusions before the cost of sending them between
-contexts, and on GO nothing. A member could leave out the classes that no rule takes as a
+contexts, and on GO 0.06%. A member could leave out the classes that no rule takes as a
 premise, which in a conjunction context only give their told subsumers, and then the
 bound is 0.6%, 4.2% and 5.2% of the conclusions, before that cost and that of the record
-of which contexts read which member. so that candidate was not built. The
+of which contexts read which member. That candidate was not built. The
 [benchmark report](../../benchmarks/el-classification/RESULTS.md#unfolded-negative-existentials-out-of-the-table)
 holds the counts.
 

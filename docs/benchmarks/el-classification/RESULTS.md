@@ -2291,12 +2291,13 @@ the word of one letter, as
 [F24](../../specs/F24-owl-classification/SPEC.md#the-horn-rules) argues. The measurement
 used Boxington 1.29.1 and Rust 1.99.1 on Boat worker `bx_hdzfcc8d`, with 8 AMD EPYC cores
 and 16 GiB, and one release build of `el_classify` from the `crates` tree f4aa1911 on base
-e45808db, run as it is and with `SPARKLES_HORN_UNFOLDED=keep`, which keeps every entry. Every run used one thread
-and `--dl-attempt-work 1`, so that the Horn rules answer. The instructions are the user
-instructions of `perf stat` on one pinned core, the difference between three
-classifications and one, halved. The counts of restrictions unfolded and left out come from
-a diagnostic build of the same source with a counter added. The taxonomies are byte for
-byte the same on both sides, on one, four and eight threads.
+e45808db, run as it is and with `SPARKLES_HORN_UNFOLDED=keep`, which keeps every entry.
+Every run used `--dl-attempt-work 1`, so that the Horn rules answer. The counts and the
+timing used one thread, and the parity runs used one, four and eight threads. The
+instructions are the user instructions of `perf stat` on one pinned core, the difference
+between three classifications and one, halved. The counts of restrictions unfolded and
+left out come from a diagnostic build of the same source with a counter added. The
+taxonomies are byte for byte the same on both sides, on one, four and eight threads.
 
 | Ontology | Unfolded | Left out | Conclusions, kept | Conclusions, left out | Instructions, kept | Instructions, left out | Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -2304,7 +2305,8 @@ byte the same on both sides, on one, four and eight threads.
 | `ore_ont_14817` | 1,129 | 1,129 | 20,275,376 | 18,718,034 | 22,953,705,533 | 22,691,573,228 | 0.9886 |
 | `ore_ont_9663` | 1,567 | 1,567 | 33,065,044 | 30,714,729 | 54,960,026,587 | 54,573,104,392 | 0.9930 |
 
-Five rounds of A,B,B,A processes on one pinned core, with nothing else on the worker, gave
+Five rounds of four processes on one pinned core, with nothing else on the worker, in the
+order kept, left out, left out, kept in the odd rounds and the reverse in the even ones, gave
 per-round ratios of the median times, left out against kept, of 0.859 to 1.123 on GO,
 0.918 to 1.001 on `ore_ont_14817` and 0.954 to 1.043 on `ore_ont_9663`, with medians of
 0.940, 0.983 and 1.005. No file is below 1 in every round, so the worker shows no change
@@ -2318,7 +2320,8 @@ ORE 2015 DL sample that both classify, on one thread with the attempt bounded at
 the sealed held-out third. They are also equal on the 3,537 generated Horn
 ontologies of [the range universals](#range-universals-that-the-links-cover) that the
 reader accepts, on one thread for both sides and on four threads with the entries left
-out, and the 853 of them that HermiT accepts give HermiT 1.4.5.519's taxonomy. Leaving the
+out. The 853 of them that have a stored output of HermiT 1.4.5.519 from the sweep of the
+range universals give that taxonomy with the entries left out. Leaving the
 entries out changes the conclusion count of 350 of them.
 
 The other candidate of item 693 had a conjunction context read the conclusions of its
@@ -2336,7 +2339,7 @@ the work that reading the member's conclusions would skip.
 
 A member that sent each held subsumer once would save at most the last two columns less
 the held subsumers, 0.25 and 0.32 million conclusions on the Uberon files, 1.2% and 1.0% of
-the total, before the cost of sending them between contexts, and none on GO. A second count
+the total, before the cost of sending them between contexts, and 1,691 on GO, 0.06%. A second count
 asked how much a member could send less. A class that no rule takes as a premise, with no
 conjunction, existential restriction or disjointness on its left side and no at-most
 restriction over it, does nothing in a conjunction context but give its told subsumers.
@@ -2345,10 +2348,10 @@ only the others would save at most 15,622, 782,336 and 1,602,270 conclusions, 0.
 and 5.2% of the total with the entries left out, before the cost of sending them. The
 candidate was not built. Such classes make 21,394, 1,278,182 and 2,295,668 of all the
 subsumers of the conjunction contexts. The conjunction contexts store 5.87 and 9.69 million
-of the conclusions they apply on the Uberon files, and the rest are repeated conclusions
-from their own links, successors and universals, which a member cannot give them. With the
-entries left out they apply 12.37 and 21.05 million conclusions, 66% and 69% of the total,
-of which 6.50 and 11.36 million are repeats.
+of the conclusions they apply on the Uberon files. With the entries left out they apply
+12.37 and 21.05 million conclusions, 66% and 69% of the total, and the 6.50 and 11.36
+million that they apply but do not store are repeats, whose rules a count by the sending
+rule would name.
 
 ### Deferred root-unit notices (items 1337 and 1338)
 

@@ -27,28 +27,25 @@ fn ex(n: &str) -> String {
     format!("http://ex.org/{n}")
 }
 
-/// The declared classes of the axioms, with `owl:Thing` and `owl:Nothing`, or the classes
-/// the axioms name when they declare none.
+/// The classes of the axioms' signatures, with `owl:Thing` and `owl:Nothing`.
 fn classes(axioms: &[Axiom]) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = axioms
         .iter()
-        .filter_map(|a| match &a.kind {
-            AxiomKind::Declaration(Entity::Class(c)) => Some(c.as_str().to_string()),
+        .flat_map(|a| a.signature())
+        .filter_map(|e| match e {
+            Entity::Class(c) => Some(c.as_str().to_string()),
             _ => None,
         })
         .collect();
-    if out.is_empty() {
-        let text = format!("{axioms:?}");
-        for part in text.split("http://ex.org/").skip(1) {
-            let name: String = part.chars().take_while(|c| c.is_alphanumeric()).collect();
-            if name.starts_with(|c: char| c.is_ascii_uppercase()) {
-                out.insert(ex(&name));
-            }
-        }
-    }
     out.insert(THING.to_string());
     out.insert(NOTHING.to_string());
     out
+}
+
+/// Whether the Horn rules gave a run's answer: they took axioms outside OWL 2 EL, stayed
+/// within their budget, and no context of Tier D held clauses.
+fn horn_answered(stats: &super::Stats) -> bool {
+    !stats.horn_over_budget && stats.outside_el.taken > 0 && stats.dl_contexts == 0
 }
 
 /// The subsumptions between `classes` of a classification in `mode`.
@@ -421,9 +418,16 @@ fn the_fixture_suites_answer_the_same_without_the_entries() {
             let ks: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
             super::tests::horn_index_of_kinds(&ks)
         });
-        if let (Some(k), Some(d)) = (&kept, &dropped) {
-            differ += (entries(k) != entries(d)) as usize;
-        }
+        let drops = match (&kept, &dropped) {
+            (Some(k), Some(d)) => entries(k) != entries(d),
+            _ => false,
+        };
+        differ += drops as usize;
+        assert!(
+            classes.len() > 2,
+            "{}: the fixture names classes",
+            case.display()
+        );
         for threads in [1, 4] {
             let limits = Limits {
                 threads,
@@ -431,10 +435,28 @@ fn the_fixture_suites_answer_the_same_without_the_entries() {
                 ..Limits::default()
             };
             let mut k = Classifier::of(&axioms);
-            let a = answer(&mut k, &limits, &classes, UnfoldedExist::Dropped);
+            let a = with_unfolded_exist(UnfoldedExist::Dropped, || k.classify(&limits)).unwrap();
             let mut k = Classifier::of(&axioms);
-            let b = answer(&mut k, &limits, &classes, UnfoldedExist::Kept);
-            assert_eq!(a, b, "{} on {threads} threads", case.display());
+            let b = with_unfolded_exist(UnfoldedExist::Kept, || k.classify(&limits)).unwrap();
+            assert!(
+                a.taxonomy == b.taxonomy,
+                "{} on {threads} threads: the taxonomies",
+                case.display()
+            );
+            if drops {
+                assert!(
+                    horn_answered(&a.stats) && horn_answered(&b.stats),
+                    "{} on {threads} threads: the Horn rules answer",
+                    case.display()
+                );
+            }
+            let (mut ka, mut kb) = (Classifier::of(&axioms), Classifier::of(&axioms));
+            assert_eq!(
+                answer(&mut ka, &limits, &classes, UnfoldedExist::Dropped),
+                answer(&mut kb, &limits, &classes, UnfoldedExist::Kept),
+                "{} on {threads} threads",
+                case.display()
+            );
         }
     }
     assert!(differ > 0, "no fixture leaves an entry out");
