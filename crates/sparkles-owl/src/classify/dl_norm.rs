@@ -222,7 +222,9 @@ pub fn may_accept(ax: &AxiomKind) -> bool {
 /// item 768): data restrictions over one property are atoms too, and so are the domains,
 /// ranges and functionality of data properties. A universal, maximum or exact data
 /// restriction in a negative position is accepted too, since [`Norm::neg`] takes it
-/// through its dual (roadmap item 1388).
+/// through its dual, and so are a disjointness of data properties and a datatype
+/// definition, which the attempt takes as the Horn rules do when its components hold them
+/// (roadmap item 1388).
 pub fn may_accept_data(ax: &AxiomKind) -> bool {
     use AxiomKind as K;
     use ClassExpression as C;
@@ -261,7 +263,9 @@ pub fn may_accept_data(ax: &AxiomKind) -> bool {
         K::ObjectPropertyAssertion(..)
         | K::NegativeObjectPropertyAssertion(..)
         | K::DataPropertyRange(..)
-        | K::FunctionalDataProperty(..) => true,
+        | K::FunctionalDataProperty(..)
+        | K::DisjointDataProperties(..)
+        | K::DatatypeDefinition(..) => true,
         _ => false,
     }
 }
@@ -431,8 +435,9 @@ impl Out {
             .unwrap_or_else(|e| match e {})
     }
 
-    fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
-        let mut total = self.subs.capacity() * 8
+    /// The bytes of the lists themselves, without the lists their entries hold.
+    fn shallow(&self) -> usize {
+        self.subs.capacity() * 8
             + self.disjoint.capacity() * 24
             + self.ranges.capacity() * 8
             + self.role_subs.capacity() * 8
@@ -448,7 +453,11 @@ impl Out {
             + self.least.capacity() * 20
             + self.dt_ranges.capacity() * 8
             + self.functional.capacity() * 4
-            + self.dt_disjoint.capacity() * 8;
+            + self.dt_disjoint.capacity() * 8
+    }
+
+    fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = self.shallow();
         for es in &self.disjoint {
             tick(1)?;
             total += 24 + es.capacity() * 4;
@@ -895,6 +904,20 @@ impl Norm<'_, '_> {
         })
     }
 
+    /// The checker's atom `≥n d.R` for a count that may pass the syntax's 32 bits, as the
+    /// dual of a maximum or of an exact restriction in a negative position (roadmap item
+    /// 1388).
+    fn dt_at_least(&mut self, n: u64, d: &DataProperty, r: &Option<DataRange>) -> Result<Ex, Why> {
+        if !self.it.dt_checker(d) {
+            return Err("a data restriction outside the datatype checker");
+        }
+        let x = match r {
+            Some(r) => self.it.dt_range(r)?,
+            None => super::dtcheck::range::Ranges::FULL,
+        };
+        Ok(self.it.dt_node(d, true, n, x))
+    }
+
     /// The singleton classes `N_u` of the individuals of an enumeration, sorted and
     /// without repeats.
     fn singletons(&mut self, is: &std::collections::BTreeSet<Individual>) -> Result<Vec<Ex>, Why> {
@@ -1244,18 +1267,21 @@ impl Norm<'_, '_> {
             C::DataMinCardinality(..) if self.data => self.dt(c, false)?,
             // ∀d.R ⊑ y is ⊤ ⊑ y ⊔ ∃d.¬R, and ≤n d.R ⊑ y is ⊤ ⊑ y ⊔ ≥(n+1) d.R, so the
             // body keeps only atoms of the at-least kind (roadmap item 1388)
-            C::DataAllValuesFrom(..) | C::DataMaxCardinality(..)
-                if self.data && self.dual(c).is_some() =>
-            {
+            C::DataAllValuesFrom(..) if self.data && self.dual(c).is_some() => {
                 let dual = self.dual(c).expect("a data restriction with a dual");
                 let m = self.pos(&dual, d)?;
                 self.global_or(m)?
             }
+            // the checker counts in 64 bits, so n + 1 has an atom for every n the syntax
+            // allows
+            C::DataMaxCardinality(n, p, r) if self.data => {
+                let m = self.dt_at_least(u64::from(*n) + 1, p, r)?;
+                self.global_or(m)?
+            }
             // =n d.R ⊑ y is ≥n d.R ⊑ y ⊔ ≥(n+1) d.R
             C::DataExactCardinality(n, p, r) if self.data => {
-                let n1 = n.checked_add(1).ok_or("a cardinality too large")?;
-                let lo = self.dt(&C::DataMinCardinality(*n, p.clone(), r.clone()), false)?;
-                let hi = self.dt(&C::DataMinCardinality(n1, p.clone(), r.clone()), true)?;
+                let lo = self.dt_at_least(u64::from(*n), p, r)?;
+                let hi = self.dt_at_least(u64::from(*n) + 1, p, r)?;
                 if lo == BOTTOM || hi == TOP {
                     return Ok(BOTTOM);
                 }
@@ -2094,6 +2120,23 @@ fn normalize_within(
         }
     }
     let mut disjunctive = 0;
+    // The budget holds what the role axioms kept, so that the pairs of a
+    // `DisjointDataProperties` are admitted with it before they are reserved. The
+    // lists the entries hold are summed once here and then per axiom, and the lists
+    // themselves are read from their capacities.
+    let mut all_inner_bytes = 0usize;
+    if budget.is_bounded() {
+        all_inner_bytes = all
+            .bytes_poll(&mut |work| {
+                if work != 0 && stop() {
+                    Err(Halt::Stopped)
+                } else {
+                    Ok(())
+                }
+            })?
+            .saturating_sub(all.shallow());
+        budget.set_accum(all.shallow().saturating_add(all_inner_bytes));
+    }
     for (i, k) in axioms.iter().enumerate() {
         if taken[i] || Norm::is_role_axiom(k) {
             continue;
@@ -2108,7 +2151,7 @@ fn normalize_within(
             diagonals_allowed,
             order,
             data: allowed.data,
-            budget: None,
+            budget: Some(&mut budget),
             stop,
             halt: None,
         };
@@ -2122,7 +2165,31 @@ fn normalize_within(
             if !super::dl::shape(k).horn {
                 disjunctive += 1;
             }
-            all.extend(n.out);
+            let out = n.out;
+            if budget.is_bounded() {
+                let out_bytes = out.bytes();
+                // the pairs move into an empty list and otherwise grow it, which
+                // is admitted before the copy
+                if !out.dt_disjoint.is_empty()
+                    && (!all.dt_disjoint.is_empty() || all.dt_disjoint.capacity() > 0)
+                {
+                    let old_cap = all.dt_disjoint.capacity();
+                    let needed = all.dt_disjoint.len().saturating_add(out.dt_disjoint.len());
+                    if needed > old_cap {
+                        let next_cap = old_cap.saturating_mul(2).max(needed).max(4);
+                        let growth_bytes = next_cap
+                            .saturating_sub(old_cap)
+                            .saturating_mul(std::mem::size_of::<(Role, Role)>());
+                        budget.check(it, out_bytes.saturating_add(growth_bytes))?;
+                    }
+                }
+                all_inner_bytes =
+                    all_inner_bytes.saturating_add(out_bytes.saturating_sub(out.shallow()));
+            }
+            all.extend(out);
+            if budget.is_bounded() {
+                budget.set_accum(all.shallow().saturating_add(all_inner_bytes));
+            }
             taken[i] = true;
         }
     }
@@ -2250,6 +2317,19 @@ fn normalize_within(
     }
     drop(self_roles);
     let diagonal_rules = diagonals_allowed && (diagonals || !all.irreflexive.is_empty());
+    // the kept pairs of the data properties grow by the new ones, which is admitted
+    // before the commit copies them
+    if !ax.dt_disjoint.is_empty() && !all.dt_disjoint.is_empty() {
+        let needed = ax.dt_disjoint.len().saturating_add(all.dt_disjoint.len());
+        if needed > ax.dt_disjoint.capacity() {
+            budget.check(
+                it,
+                needed
+                    .saturating_sub(ax.dt_disjoint.capacity())
+                    .saturating_mul(std::mem::size_of::<(Role, Role)>()),
+            )?;
+        }
+    }
     // the clauses read their atoms in place, so the axioms commit now
     ax.role_subs = role_subs;
     drop(std::mem::take(&mut all.role_subs));
@@ -2260,7 +2340,11 @@ fn normalize_within(
     ax.ranges.append(&mut all.ranges);
     ax.dt_ranges.append(&mut all.dt_ranges);
     ax.functional.append(&mut all.functional);
-    ax.dt_disjoint.append(&mut all.dt_disjoint);
+    if ax.dt_disjoint.is_empty() {
+        ax.dt_disjoint = std::mem::take(&mut all.dt_disjoint);
+    } else {
+        ax.dt_disjoint.append(&mut all.dt_disjoint);
+    }
     // a domain of r is a range of r⁻, which the successors of r⁻ take at once
     let domains: Vec<(Role, Ex)> = ax
         .subs

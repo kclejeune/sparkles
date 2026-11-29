@@ -1477,3 +1477,185 @@ fn the_held_bytes_step_across_the_data_properties() {
         "{d} steps of the held bytes for {n} more data properties"
     );
 }
+
+/// The pairs of a data property disjointness are admitted before they are reserved, for
+/// one axiom alone and for the pairs of a second one that join those of the first
+/// (roadmap item 1388).
+#[test]
+fn the_pairs_of_a_data_property_disjointness_are_admitted_before_they_are_reserved() {
+    use super::numeric::tests::measure;
+    let group = |p: &str, n: usize| {
+        let mut s = String::from("DisjointDataProperties(");
+        for i in 0..n {
+            s.push_str(&format!(" :{p}{i}"));
+        }
+        s.push(')');
+        s
+    };
+    let pair = std::mem::size_of::<(super::index::Role, super::index::Role)>();
+    let one = 2000usize;
+    let two = 1400usize;
+    for (body, cap) in [
+        // one buffer of every pair, under a cap of half of it
+        (
+            format!(
+                "{UNION}\nSubClassOf(:A DataHasValue(:p0 \"1\"^^xsd:integer))\n{}",
+                group("p", one)
+            ),
+            one * (one - 1) / 2 * pair / 2,
+        ),
+        // two buffers that fit one beside the other, under a cap that their aggregate
+        // passes
+        (
+            format!(
+                "{UNION}\nSubClassOf(:A DataHasValue(:p0 \"1\"^^xsd:integer))\n\
+                 SubClassOf(:B DataHasValue(:q0 \"1\"^^xsd:integer))\n{}\n{}",
+                group("p", two),
+                group("q", two)
+            ),
+            two * (two - 1) / 2 * pair * 5 / 2,
+        ),
+    ] {
+        let ax = axioms(&body);
+        let all: Vec<&AxiomKind> = ax.iter().collect();
+        // the control without a cap takes the attempt
+        let mut sat = fresh(Opts::default());
+        sat.saturate(&all, None, &limits(Opts::default())).unwrap();
+        assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+        let l = Limits {
+            threads: 1,
+            max_memory: Some(cap),
+            ..Limits::default()
+        };
+        let mut sat = fresh(Opts::default());
+        let (res, sample) = measure(|| sat.saturate(&all, None, &l));
+        match &res {
+            Err(Error::Memory { .. }) => {}
+            Ok(out) => assert!(
+                out.stats.dl_over_budget || !sat.dl_data_last,
+                "the attempt took the run under the cap of {cap}"
+            ),
+            Err(e) => panic!("{e:?}"),
+        }
+        assert!(
+            sample.peak <= cap,
+            "{} bytes live under the cap of {cap}",
+            sample.peak
+        );
+    }
+}
+
+/// A component decline keeps the pass without the attempt across successive edits neutral
+/// to the tier, and a data edit that makes the component fit lets the attempt take the
+/// run (roadmap item 1387).
+#[test]
+fn a_component_decline_stays_across_successive_neutral_edits() {
+    let b3 = "SubClassOf(:B3 DataHasValue(:e \"3\"^^xsd:integer))";
+    let b4 = "SubClassOf(:B4 DataHasValue(:e \"4\"^^xsd:integer))";
+    let body = format!(
+        "FunctionalDataProperty(:e)\n\
+         SubClassOf(:B1 DataHasValue(:e \"1\"^^xsd:integer))\n\
+         SubClassOf(:B2 DataHasValue(:e \"2\"^^xsd:integer))\n\
+         {b3}\n{b4}\n\
+         SubClassOf(:K :L)\n\
+         SubClassOf(:M :L)\n{UNION}"
+    );
+    let o = Opts {
+        cap: Some(8),
+        ..Opts::default()
+    };
+    let mut held = axioms(&body);
+    let mut text = body.clone();
+    let names = classes(&body);
+    let mut sat = fresh(o);
+    let all: Vec<&AxiomKind> = held.iter().collect();
+    sat.saturate(&all, None, &limits(o)).unwrap();
+    assert!(!sat.dl_data_last);
+    assert!(
+        sat.dl_data_why
+            .as_deref()
+            .is_some_and(|w| w.contains("Cap")),
+        "{:?}",
+        sat.dl_data_why
+    );
+    let wired = sat.dl_data_wired;
+    for (removed, neutral) in [
+        (vec!["SubClassOf(:K :L)"], true),
+        (vec!["SubClassOf(:M :L)"], true),
+        (vec![b3, b4], false),
+    ] {
+        let rem: Vec<AxiomKind> = removed.iter().flat_map(|a| axioms(a)).collect();
+        for r in &rem {
+            let i = held.iter().position(|k| k == r).expect("a held axiom");
+            held.remove(i);
+        }
+        for r in &removed {
+            text = text.replacen(r, "", 1);
+        }
+        let all: Vec<&AxiomKind> = held.iter().collect();
+        let rem_refs: Vec<&AxiomKind> = rem.iter().collect();
+        let out = sat
+            .saturate(
+                &all,
+                Some(Changes {
+                    added: &[],
+                    removed: &rem_refs,
+                }),
+                &limits(o),
+            )
+            .unwrap();
+        let got = answer(&sat, out.consistent, &names);
+        let mut again = fresh(o);
+        let o2 = again.saturate(&all, None, &limits(o)).unwrap();
+        assert_eq!(got, answer(&again, o2.consistent, &names), "{removed:?}");
+        if neutral {
+            assert!(!sat.dl_data_last, "{removed:?}");
+            assert!(out.stats.incremental, "{removed:?}: the contexts are kept");
+            assert_eq!(sat.dl_data_wired, wired, "{removed:?}: no attempt is wired");
+        } else {
+            assert!(sat.dl_data_last, "{removed:?}: {:?}", sat.dl_data_why);
+            assert!(sat.dl_data_wired > wired, "{removed:?}");
+        }
+    }
+}
+
+/// A disjointness of data properties and a datatype definition outside OWL 2 EL ask for
+/// the attempt when no data restriction does (roadmap item 1388).
+#[test]
+fn a_disjointness_alone_asks_for_the_attempt() {
+    for extra in [
+        "",
+        "DatatypeDefinition(:small DatatypeRestriction(xsd:integer xsd:maxInclusive \"3\"^^xsd:integer))",
+    ] {
+        let body = format!("DisjointDataProperties(:d :e)\n{extra}\n{UNION}");
+        let (sat, a, _) = run(&body, Opts::default());
+        assert!(sat.dl_data_last, "{body}: {:?}", sat.dl_data_why);
+        assert!(a.excluded.is_empty(), "{body}: {:?}", a.excluded);
+        assert!(sat.excluded().is_empty(), "{body}");
+    }
+}
+
+/// The negative maximum and exact data restrictions take the largest cardinality, whose
+/// successor the checker counts (roadmap item 1388).
+#[test]
+fn the_largest_data_cardinality_is_taken_in_negative_positions() {
+    let data = "SubClassOf(:B DataHasValue(:d \"true\"^^xsd:boolean))";
+    // at most 4,294,967,295 booleans always holds, so every class is below :A
+    let body =
+        format!("SubClassOf(DataMaxCardinality(4294967295 :d xsd:boolean) :A)\n{data}\n{UNION}");
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    for c in ["B", "X", "Y", "Z"] {
+        assert!(holds(&a, c, "A"), "{c}: {a:?}");
+    }
+    // exactly 4,294,967,295 booleans never holds, so nothing is below :A
+    let body =
+        format!("SubClassOf(DataExactCardinality(4294967295 :d xsd:boolean) :A)\n{data}\n{UNION}");
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    for c in ["B", "X", "Y", "Z"] {
+        assert!(!holds(&a, c, "A"), "{c}: {a:?}");
+    }
+}

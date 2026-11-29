@@ -369,18 +369,28 @@ struct Level {
     held: usize,
 }
 
-/// The bytes of the link graph and the scratch of [`Run::connected`] for `n` elements over
-/// `nr` properties, before they are made: the rows, the classes, the properties at and
-/// above each element's property, the functional and disjoint properties each at-least
-/// element meets, the disjoint partners of each property, and for one candidate its
+/// The bytes of the tables of [`Run::connected`] that follow the component's `nr`
+/// properties and `nd` disjoint pairs, before they are made: the local number of each
+/// property and the property of each local number, and the disjoint partners of the local
+/// properties, as offsets, the offsets' copy that places them, and a list.
+fn table_bytes(nr: usize, nd: usize) -> Option<usize> {
+    nr.checked_mul(4)?
+        .checked_mul(2)?
+        .checked_add(nr.checked_add(1)?.checked_mul(4)?.checked_mul(2)?)?
+        .checked_add(nd.checked_mul(2)?.checked_mul(4)?)
+}
+
+/// The bytes of the link graph and the scratch of [`Run::connected`] for `n` elements whose
+/// properties and those above them are `m` local properties, before they are made: the
+/// rows, the classes, the local properties at and above each element's property, the
+/// functional and disjoint ones each at-least element meets, and for one candidate its
 /// neighbours, its elements, its two masks and the marks and stack of a walk.
-fn graph_bytes(n: usize, nr: usize, nh: usize, nb: usize) -> Option<usize> {
+fn graph_bytes(n: usize, m: usize, nh: usize, nb: usize) -> Option<usize> {
     let w = n.div_ceil(64);
-    let rw = nr.div_ceil(64);
+    let rw = m.div_ceil(64);
     let words = n
         .checked_mul(w)?
         .checked_add(n.checked_mul(rw)?.checked_mul(2)?)?
-        .checked_add(nr.checked_mul(rw)?)?
         .checked_add(w)?;
     // the classes, the set, the marks and the stack, the kinds and the two lists of indices
     let small = n
@@ -398,12 +408,46 @@ fn graph_bytes(n: usize, nr: usize, nh: usize, nb: usize) -> Option<usize> {
         .checked_add(Mask::bytes_of(nb))
 }
 
+/// The properties that the links read, those of the elements and the ones above them,
+/// numbered locally, with the disjoint partners of each among them.
+struct LocalRoles {
+    /// the local number of each property of the component, `u32::MAX` for one that no
+    /// element's property is at or below
+    of: Vec<u32>,
+    /// the component's number of each local property
+    back: Vec<u32>,
+    /// the partners of local property `x` are `part[off[x]..off[x + 1]]`
+    off: Vec<u32>,
+    part: Vec<u32>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The units of loop work of the enumeration, counted where the work is done apart from
+    /// the ticks, which the tests read between polls of the stop.
+    static VISITS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts `n` units of loop work for the tests.
+#[cfg(test)]
+fn visit(n: usize) {
+    VISITS.with(|v| v.set(v.get() + n as u64));
+}
+
 impl Run<'_, '_> {
-    /// One step of an inner loop, which reads the stop every [`POLL`] steps.
+    /// One unit of the work of an inner loop, which reads the stop every [`POLL`] units.
     fn tick(&mut self) -> Result<(), End> {
         self.ticks += 1;
         if self.ticks.is_multiple_of(POLL) && (self.l.stop)() {
             return Err(End::Stopped);
+        }
+        Ok(())
+    }
+
+    /// `words` units of work over the words of a row, each a tick.
+    fn tick_words(&mut self, words: usize) -> Result<(), End> {
+        for _ in 0..words {
+            self.tick()?;
         }
         Ok(())
     }
@@ -420,39 +464,104 @@ impl Run<'_, '_> {
 
     /// The minimal unsatisfiable sets of the elements, by the connected sets that hold an
     /// atom of the at-least kind, with every table admitted before it is made (roadmap
-    /// item 1388).
+    /// item 1388). The tables that follow the component's properties are linear in them,
+    /// and the graph reads only the properties of the elements and those above them, so a
+    /// component with many properties and few atoms holds little.
     fn connected(&mut self, r: &mut Ranges) -> Result<(), End> {
         let (nh, nb) = (self.c.heads.len(), self.c.body.len());
         let n = nh + nb;
         let nr = self.c.roles.len();
-        let Some(bytes) = graph_bytes(n, nr, nh, nb) else {
+        let Some(tables) = table_bytes(nr, self.c.disjoint.len()) else {
             return Err(End::Declined(Declined::Cap));
         };
-        let scratch = isize::try_from(bytes).unwrap_or(isize::MAX);
-        if !(self.l.mem)(scratch) {
+        let tables = isize::try_from(tables).unwrap_or(isize::MAX);
+        if !(self.l.mem)(tables) {
             return Err(End::Stopped);
         }
-        let end = self.links(r, n).and_then(|g| self.levels(r, &g));
-        (self.l.mem)(-scratch);
+        let end = self.local_roles(n).and_then(|loc| {
+            let m = loc.back.len();
+            let Some(bytes) = graph_bytes(n, m, nh, nb) else {
+                return Err(End::Declined(Declined::Cap));
+            };
+            let scratch = isize::try_from(bytes).unwrap_or(isize::MAX);
+            if !(self.l.mem)(scratch) {
+                return Err(End::Stopped);
+            }
+            let end = self.links(r, n, &loc).and_then(|g| self.levels(r, &g));
+            (self.l.mem)(-scratch);
+            end
+        });
+        (self.l.mem)(-tables);
         end
     }
 
-    /// The link graph of the elements, which [`Run::connected`] admitted.
-    fn links(&mut self, r: &mut Ranges, n: usize) -> Result<Graph, End> {
+    /// The local properties of the elements, in the tables that [`table_bytes`] counted.
+    fn local_roles(&mut self, n: usize) -> Result<LocalRoles, End> {
         let roles = self.c.roles;
         let nr = roles.len();
-        let rw = nr.div_ceil(64);
+        let mut of = vec![u32::MAX; nr];
+        let mut back: Vec<u32> = Vec::with_capacity(nr);
+        for e in 0..n {
+            self.tick()?;
+            let p = match self.element(e) {
+                Atom::AtLeast(p, ..) | Atom::AtMost(p, ..) => p,
+            };
+            for x in std::iter::once(p).chain(roles[p].supers.iter().copied()) {
+                self.tick()?;
+                if of[x] == u32::MAX {
+                    of[x] = back.len() as u32;
+                    back.push(x as u32);
+                }
+            }
+        }
+        // the partners among the local properties, counted and then placed
+        let m = back.len();
+        let mut off = vec![0u32; m + 1];
+        for &(x, y) in self.c.disjoint {
+            self.tick()?;
+            let (lx, ly) = (of[x], of[y]);
+            if lx != u32::MAX && ly != u32::MAX {
+                off[lx as usize + 1] += 1;
+                if lx != ly {
+                    off[ly as usize + 1] += 1;
+                }
+            }
+        }
+        for x in 0..m {
+            self.tick()?;
+            off[x + 1] += off[x];
+        }
+        let mut part = vec![0u32; off[m] as usize];
+        let mut fill = off.clone();
+        for &(x, y) in self.c.disjoint {
+            self.tick()?;
+            let (lx, ly) = (of[x], of[y]);
+            if lx != u32::MAX && ly != u32::MAX {
+                part[fill[lx as usize] as usize] = ly;
+                fill[lx as usize] += 1;
+                if lx != ly {
+                    part[fill[ly as usize] as usize] = lx;
+                    fill[ly as usize] += 1;
+                }
+            }
+        }
+        drop(fill);
+        Ok(LocalRoles {
+            of,
+            back,
+            off,
+            part,
+        })
+    }
+
+    /// The link graph of the elements, which [`Run::connected`] admitted.
+    fn links(&mut self, r: &mut Ranges, n: usize, loc: &LocalRoles) -> Result<Graph, End> {
+        let roles = self.c.roles;
+        let rw = loc.back.len().div_ceil(64);
         let nh = self.c.heads.len();
         let has = |m: &[u64], i: usize| m[i / 64] & (1 << (i % 64)) != 0;
         let set = |m: &mut [u64], i: usize| m[i / 64] |= 1 << (i % 64);
-        // the disjoint partners of each property, in both directions
-        let mut dpart = vec![0u64; nr * rw];
-        for &(x, y) in self.c.disjoint {
-            self.tick()?;
-            set(&mut dpart[x * rw..(x + 1) * rw], y);
-            set(&mut dpart[y * rw..(y + 1) * rw], x);
-        }
-        // the properties at and above each element's property, and for an at-least
+        // the local properties at and above each element's property, and for an at-least
         // element the functional ones among them and the disjoint partners of them
         let mut up = vec![0u64; n * rw];
         let mut fd = vec![0u64; n * rw];
@@ -464,14 +573,20 @@ impl Run<'_, '_> {
             };
             let row = e * rw..(e + 1) * rw;
             for x in std::iter::once(p).chain(roles[p].supers.iter().copied()) {
+                #[cfg(test)]
+                visit(1);
                 self.tick()?;
-                set(&mut up[row.clone()], x);
+                let lx = loc.of[x] as usize;
+                set(&mut up[row.clone()], lx);
                 if least {
                     if roles[x].functional {
-                        set(&mut fd[row.clone()], x);
+                        set(&mut fd[row.clone()], lx);
                     }
-                    for k in 0..rw {
-                        fd[e * rw + k] |= dpart[x * rw + k];
+                    for &y in &loc.part[loc.off[lx] as usize..loc.off[lx + 1] as usize] {
+                        #[cfg(test)]
+                        visit(1);
+                        self.tick()?;
+                        set(&mut fd[row.clone()], y as usize);
                     }
                 }
             }
@@ -509,14 +624,28 @@ impl Run<'_, '_> {
                 }
                 let linked = match (self.element(a), self.element(b)) {
                     (Atom::AtMost(..), Atom::AtMost(..)) => false,
-                    (Atom::AtLeast(..), Atom::AtLeast(..)) => (0..rw).any(|k| {
-                        fd[a * rw + k] & up[b * rw + k] != 0 || fd[b * rw + k] & up[a * rw + k] != 0
-                    }),
+                    (Atom::AtLeast(..), Atom::AtLeast(..)) => {
+                        let mut meet = false;
+                        for k in 0..rw {
+                            #[cfg(test)]
+                            visit(1);
+                            self.tick()?;
+                            if fd[a * rw + k] & up[b * rw + k] != 0
+                                || fd[b * rw + k] & up[a * rw + k] != 0
+                            {
+                                meet = true;
+                                break;
+                            }
+                        }
+                        meet
+                    }
                     (Atom::AtLeast(_, _, ra), Atom::AtMost(x, _, rm)) => {
-                        has(&up[a * rw..(a + 1) * rw], x) && self.may_meet(r, ra, rm)?
+                        has(&up[a * rw..(a + 1) * rw], loc.of[x] as usize)
+                            && self.may_meet(r, ra, rm)?
                     }
                     (Atom::AtMost(x, _, rm), Atom::AtLeast(_, _, ra)) => {
-                        has(&up[b * rw..(b + 1) * rw], x) && self.may_meet(r, ra, rm)?
+                        has(&up[b * rw..(b + 1) * rw], loc.of[x] as usize)
+                            && self.may_meet(r, ra, rm)?
                     }
                 };
                 if linked {
@@ -605,9 +734,14 @@ impl Run<'_, '_> {
         for t in &level.sets {
             // the neighbours of the set without its elements; one that clashes with an
             // element is skipped below
+            #[cfg(test)]
+            visit(g.w);
+            self.tick_words(g.w)?;
             sc.nbrs.fill(0);
             for &m in t {
-                self.tick()?;
+                #[cfg(test)]
+                visit(g.w);
+                self.tick_words(g.w)?;
                 for (a, b) in sc.nbrs.iter_mut().zip(g.row(m as usize)) {
                     *a |= b;
                 }
@@ -733,12 +867,13 @@ impl Run<'_, '_> {
         Ok(None)
     }
 
-    /// [`Run::subsumed`], reading the stop every [`POLL`] emitted pairs.
+    /// [`Run::subsumed`], each emitted pair a tick, so the stop is read every [`POLL`]
+    /// pairs.
     fn subsumed_polled(&mut self, s: &Mask, q: &Mask) -> Result<bool, End> {
         for i in 0..self.found.len() {
-            if i % POLL == POLL - 1 {
-                self.tick()?;
-            }
+            #[cfg(test)]
+            visit(1);
+            self.tick()?;
             let (fs, fq) = &self.found[i];
             if fs.within(s) && fq.within(q) {
                 return Ok(true);
@@ -3228,9 +3363,108 @@ mod tests {
         );
     }
 
-    /// Atoms that share no link give no clause between them, and the enumeration visits
-    /// only the single atoms: forty values of a property that is not functional take one
-    /// check each, where the sets of heads would pass any cap.
+    /// A component with many properties and few atoms holds tables linear in its
+    /// properties and a graph over the properties of its atoms and those above them,
+    /// whatever its disjoint pairs. The tables take about 1.25 MiB for one atom here, where a table over
+    /// every pair of properties would hold 128 MiB (roadmap item 1388).
+    #[test]
+    fn a_component_with_many_properties_and_few_atoms_holds_little() {
+        let nr = 32_768;
+        let mut roles = plain(nr);
+        for r in roles.iter_mut().skip(1) {
+            r.supers = vec![0];
+        }
+        let base = Case {
+            roles,
+            ranges: vec![],
+            disjoint: vec![(1, 2), (3, 4)],
+            heads: vec![value(0, V::Int(1))],
+            body: vec![],
+        };
+        let most_held = |c: &Case| {
+            let held = Cell::new(0isize);
+            let most = Cell::new(0isize);
+            let mem = |d: isize| {
+                held.set(held.get() + d);
+                most.set(most.get().max(held.get()));
+                true
+            };
+            let l = Limits {
+                mem: &mem,
+                ..free()
+            };
+            let out = run_case(c, &l);
+            assert_eq!(held.get(), 0);
+            (out, usize::try_from(most.get()).unwrap())
+        };
+        let (out, most) = most_held(&base);
+        assert_eq!(out, Outcome::Clauses(Vec::new()));
+        assert!(most < 4 << 20, "{most}");
+        // one value on each of two disjoint leaves is a conflict, which the sparse
+        // partners find
+        let c = Case {
+            heads: vec![value(1, V::Int(1)), value(2, V::Int(1))],
+            ..base
+        };
+        let (out, most) = most_held(&c);
+        let Outcome::Clauses(cl) = out else {
+            panic!("the enumeration declined");
+        };
+        assert_eq!(cl.len(), 1);
+        assert_eq!((cl[0].s.clone(), cl[0].q.clone()), (vec![0, 1], vec![]));
+        assert!(most < 4 << 20, "{most}");
+    }
+
+    /// Every unit of the enumeration's loop work counts toward one interval of [`POLL`],
+    /// so a long scan of the emitted pairs and wide rows of properties read the stop at
+    /// most [`POLL`] units apart (roadmap item 1388).
+    #[test]
+    fn the_stop_is_read_every_poll_units_of_work() {
+        fn gap(c: &Case, cap: usize) -> u64 {
+            let last = Cell::new(0u64);
+            let most = Cell::new(0u64);
+            let stop = || {
+                let v = VISITS.with(|v| v.get());
+                most.set(most.get().max(v - last.get()));
+                last.set(v);
+                false
+            };
+            VISITS.with(|v| v.set(0));
+            let l = Limits {
+                stop: &stop,
+                cap,
+                ..free()
+            };
+            let out = run_case(c, &l);
+            assert!(matches!(out, Outcome::Clauses(_)), "{out:?}");
+            let end = VISITS.with(|v| v.get());
+            assert!(end > 4 * POLL as u64, "{end}");
+            most.get().max(end - last.get())
+        }
+        // forty values of a functional property: each pair is a conflict, and each
+        // candidate pair scans the conflicts emitted before it
+        let mut roles = plain(1);
+        roles[0].functional = true;
+        let c = Case {
+            roles,
+            ranges: vec![vec![]],
+            disjoint: vec![],
+            heads: (0..40).map(|i| value(0, V::Int(100 + i))).collect(),
+            body: vec![],
+        };
+        assert!(gap(&c, CAP) <= POLL as u64);
+        // a thousand values on as many properties, whose rows of sixteen words every
+        // pair of values reads
+        let c = Case {
+            roles: plain(1000),
+            ranges: vec![],
+            disjoint: vec![],
+            heads: (0..1000).map(|i| value(i, V::Int(1))).collect(),
+            body: vec![],
+        };
+        assert!(gap(&c, CAP) <= POLL as u64);
+    }
+
     /// The scan of the links between elements reads the stop and is admitted before it
     /// starts. With body atoms alone no element is of the at-least kind, so no check runs,
     /// and a stop or a memory refusal can only end the scan (roadmap item 1388).
@@ -3257,19 +3491,20 @@ mod tests {
         };
         assert_eq!(run_case(&c, &l), Outcome::Clauses(Vec::new()));
         assert!(polls.get() >= 200 * 199 / 2 / POLL, "{}", polls.get());
-        // a stop after the first 400 steps of the element tables ends the pair scan
+        // a stop past the 801 steps of the local properties and the element tables ends
+        // the pair scan
         let calls = Cell::new(0usize);
         let stop = || {
             calls.set(calls.get() + 1);
-            calls.get() > 10
+            calls.get() > 15
         };
         let l = Limits {
             stop: &stop,
             ..free()
         };
         assert_eq!(run_case(&c, &l), Outcome::Stopped);
-        assert_eq!(calls.get(), 11);
-        // a meter that admits the negations and nothing more refuses the graph
+        assert_eq!(calls.get(), 16);
+        // a meter that admits the negations and nothing more refuses the tables
         let held = Cell::new(0isize);
         let neg = isize::try_from(200 * std::mem::size_of::<Atom>()).unwrap();
         let mem = |d: isize| {
@@ -3287,6 +3522,9 @@ mod tests {
         assert_eq!(held.get(), 0);
     }
 
+    /// Atoms that share no link give no clause between them, and the enumeration visits
+    /// only the single atoms. Forty values of a property that is not functional take one
+    /// check each, where the sets of heads would pass any cap.
     #[test]
     fn unlinked_atoms_take_one_check_each() {
         let mut heads = Vec::new();

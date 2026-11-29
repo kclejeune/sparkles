@@ -242,7 +242,12 @@ kind. `∀d.R ⊑ A` becomes `⊤ ⊑ A ⊔ ∃d.¬R`, `≤n d.R ⊑ A` becomes 
 `=n d.R ⊑ A` becomes `≥n d.R ⊑ A ⊔ ≥(n+1) d.R`, whose body is empty when n is zero. A
 `DisjointDataProperties` axiom over checker properties gives its pairs to the local
 problem, and a `DatatypeDefinition` outside OWL 2 EL is taken when the checker converts
-its range, as the Horn tier takes both. Data assertions still decline the attempt, since
+its range, as the Horn tier takes both. The normalization admits a disjointness's pairs
+against the run's memory budget before it reserves them, both alone and as they join the
+pairs of earlier axioms. Either axiom asks for the attempt when no data restriction does,
+a disjointness when none of its properties is the top or bottom data property and a
+definition when the run has a data property. The successor of a cardinality is a 64-bit
+count, so the largest cardinality, 4,294,967,295, is taken on the left. Data assertions still decline the attempt, since
 they hold individuals, and a data restriction over several properties is outside the
 checker's atoms. The clause enumeration no longer visits every set of a component's
 atoms. Its elements are the atoms that may occur in a clause's head and the negations of
@@ -262,8 +267,15 @@ element and keeps a set only from its canonical parent, the set without its last
 whose removal leaves a connected set with an at-least element. It extends a set only
 when the set is satisfiable and holds no emitted clause, so its work follows the clauses
 and their satisfiable neighbours rather than the subsets of the component. The cap of
-65,536 now counts the generated sets and the checks, and a component with more heads than
-the cap or more than 64 times the cap in element pairs declines before its first check.
+65,536 now counts the generated sets and the checks. A component declines before its first
+check when it has more heads than the cap or when the square of its element count passes
+64 times the cap, and it declines later when a check meets a checker bound or a value
+space that the checker does not count. The graph of links numbers only the properties of
+the elements and those above them, and it reads the disjoint pairs from lists of
+partners, so a component of 32,768 properties with one atom holds about 1.25 MiB of
+tables, where a table over every pair of properties would hold 128 MiB. Every unit of
+the enumeration's loop work, such as an entry of the subsumption scan or a word of a row
+of properties, counts toward one interval of 64 units between reads of the stop.
 Forty atoms that share no link take one check each under a cap of 200, where the
 exhaustive enumeration declined at once, and the same atoms under a functional property
 give their 780 conflicting pairs. A test checks on
@@ -290,6 +302,8 @@ other edit starts from nothing, as before. A decline caused by the clauses of a 
 such as its cap, a checker bound or a value space the checker does not count, rests on the
 data axioms alone, so an edit neutral to the tier runs the pass without the attempt again
 whether it adds or removes axioms, and an edit inside OWL 2 EL keeps that pass's contexts.
+The kept pass keeps the cause of its decline, so each later edit of this kind does the
+same.
 Other declines keep the earlier rule. The
 interner of a kept run can hold what an earlier Horn normalization interned, such as its
 data nodes, which can only add reasons for the probe to refuse. A probe that refuses over

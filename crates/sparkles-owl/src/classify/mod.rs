@@ -8849,10 +8849,27 @@ impl Saturation {
         // and Tier D would take every axiom outside OWL 2 EL that the Horn rules take
         // (roadmap item 768). The pass builds on as before, and [`Saturation::run_once`]
         // starts the attempt once the build ends.
+        // A property disjointness or a datatype definition outside OWL 2 EL counts when the
+        // attempt can take it: the disjointness when it names neither the top nor the
+        // bottom data property, since the attempt puts every other data property on the
+        // checker, and the definition when the run has a data property, whose component
+        // the attempt builds (roadmap item 1388).
         let data_candidates = self.dl_data == DataMode::Probe
-            && candidates
-                .iter()
-                .any(|k| !dl_norm::may_accept(k) && dl_norm::may_accept_data(k));
+            && candidates.iter().any(|k| {
+                !dl_norm::may_accept(k)
+                    && dl_norm::may_accept_data(k)
+                    && match k {
+                        AxiomKind::DisjointDataProperties(ps) => ps
+                            .iter()
+                            .all(|d| *d != DataProperty::top() && *d != DataProperty::bottom()),
+                        AxiomKind::DatatypeDefinition(..) => self
+                            .interner
+                            .roles
+                            .iter()
+                            .any(|r| matches!(r, index::RoleName::Data(_))),
+                        _ => true,
+                    }
+            });
         if tierd_data_diag() && self.dl_data == DataMode::Probe {
             eprintln!(
                 "tierd-data: tier decision {tier_d}, {} candidates, rooted {rooted}, reduction {}",
@@ -9735,7 +9752,10 @@ impl Saturation {
                 }
             })
         {
+            // the pass without the attempt runs again for the same cause, which a later
+            // edit reads as this one did
             self.dl_data = DataMode::Off;
+            self.dl_data_cause = cause;
         } else if direct && changes.is_some() {
             self.dl_data = DataMode::Attempt;
             self.dl_data_direct = true;
