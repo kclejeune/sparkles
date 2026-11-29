@@ -666,11 +666,24 @@ impl Opened {
         &self,
         c: &sparkles_owl::Class,
         opts: &QueryOptions,
+        f: impl FnMut(Individual, u32) -> Result<bool>,
+    ) -> Result<()> {
+        self.instances_with_poll(c, opts, f, || check(opts))
+    }
+
+    pub(super) fn instances_with_poll(
+        &self,
+        c: &sparkles_owl::Class,
+        opts: &QueryOptions,
         mut f: impl FnMut(Individual, u32) -> Result<bool>,
+        mut poll: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let opts = &*crate::overview::one_deadline(opts)?;
         let ce = sparkles_owl::ClassExpression::from(c);
-        for (ax, origins) in &self.ontology.axioms {
+        for (idx, (ax, origins)) in self.ontology.axioms.iter().enumerate() {
+            if idx & 255 == 0 {
+                poll()?;
+            }
             if let AxiomKind::ClassAssertion(x, i) = &ax.kind
                 && *x == ce
             {
@@ -706,10 +719,23 @@ impl Opened {
         &self,
         i: &Individual,
         opts: &QueryOptions,
+        f: impl FnMut(sparkles_owl::ClassExpression, u32) -> Result<bool>,
+    ) -> Result<()> {
+        self.types_of_with_poll(i, opts, f, || check(opts))
+    }
+
+    pub(super) fn types_of_with_poll(
+        &self,
+        i: &Individual,
+        opts: &QueryOptions,
         mut f: impl FnMut(sparkles_owl::ClassExpression, u32) -> Result<bool>,
+        mut poll: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         let opts = &*crate::overview::one_deadline(opts)?;
-        for (ax, origins) in &self.ontology.axioms {
+        for (idx, (ax, origins)) in self.ontology.axioms.iter().enumerate() {
+            if idx & 255 == 0 {
+                poll()?;
+            }
             if let AxiomKind::ClassAssertion(c, x) = &ax.kind
                 && x == i
             {
@@ -749,7 +775,17 @@ impl Opened {
         &self,
         i: &Individual,
         opts: &QueryOptions,
+        f: impl FnMut(Axiom, u32) -> Result<bool>,
+    ) -> Result<()> {
+        self.property_assertions_with_poll(i, opts, f, || check(opts))
+    }
+
+    pub(super) fn property_assertions_with_poll(
+        &self,
+        i: &Individual,
+        opts: &QueryOptions,
         mut f: impl FnMut(Axiom, u32) -> Result<bool>,
+        mut poll: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         use AxiomKind as K;
         let opts = &*crate::overview::one_deadline(opts)?;
@@ -760,7 +796,10 @@ impl Opened {
             | K::NegativeDataPropertyAssertion(_, s, _) => s == i,
             _ => false,
         };
-        for (ax, origins) in &self.ontology.axioms {
+        for (idx, (ax, origins)) in self.ontology.axioms.iter().enumerate() {
+            if idx & 255 == 0 {
+                poll()?;
+            }
             if about(ax) {
                 for g in origin_graphs(origins) {
                     if !f(ax.clone(), g)? {
@@ -801,9 +840,22 @@ impl Opened {
         opts: &QueryOptions,
         mut f: impl FnMut(Axiom, u32) -> Result<bool>,
     ) -> Result<()> {
+        self.equalities_with_poll(i, opts, |ax, g, _| f(ax, g), || check(opts))
+    }
+
+    pub(super) fn equalities_with_poll(
+        &self,
+        i: &Individual,
+        opts: &QueryOptions,
+        mut f: impl FnMut(Axiom, u32, &mut dyn FnMut() -> Result<()>) -> Result<bool>,
+        mut poll: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         use AxiomKind as K;
         let opts = &*crate::overview::one_deadline(opts)?;
-        for (ax, origins) in &self.ontology.axioms {
+        for (idx, (ax, origins)) in self.ontology.axioms.iter().enumerate() {
+            if idx & 255 == 0 {
+                poll()?;
+            }
             let matches_i = match &ax.kind {
                 K::SameIndividual(set) => set.contains(i),
                 K::DifferentIndividuals(bag) => bag.contains(i),
@@ -811,7 +863,7 @@ impl Opened {
             };
             if matches_i {
                 for g in origin_graphs(origins) {
-                    if !f(ax.clone(), g)? {
+                    if !f(ax.clone(), g, &mut poll)? {
                         return Ok(());
                     }
                 }
@@ -835,7 +887,7 @@ impl Opened {
                     match self.ontology.map_assertion(&t) {
                         Some(ax) => {
                             streamed.insert((q[2], q[3]));
-                            f(ax, g as u32)
+                            f(ax, g as u32, &mut poll)
                         }
                         None => Ok(true),
                     }
@@ -851,7 +903,7 @@ impl Opened {
                     return Ok(true);
                 }
                 match (self.graph_index(q[3]), self.ontology.map_assertion(&t)) {
-                    (Some(g), Some(ax)) => f(ax, g),
+                    (Some(g), Some(ax)) => f(ax, g, &mut poll),
                     _ => Ok(true),
                 }
             })?;
