@@ -175,13 +175,21 @@
   let assertProp = $state('');
   let assertValue = $state('');
   let assertLang = $state('');
-  /** True when `assertProp` is only carried forward from an earlier submitted assertion. */
+  /** True when `assertProp` (and `assertCarriedLang`) is only carried forward from an earlier submitted assertion. */
   let assertPropCarried = $state(false);
+  /** Language tag carried forward from that earlier submission. */
+  let assertCarriedLang = $state('');
   const uid = Math.random().toString(36).slice(2, 8);
   let alive = true;
   let parsing = 0;
   const assertionDraft = $derived(
-    hasAssertionDraft({ assertProp, assertValue, assertPropCarried }),
+    hasAssertionDraft({
+      assertProp,
+      assertValue,
+      assertLang,
+      assertPropCarried,
+      assertCarriedLang,
+    }),
   );
   const drafting = $derived(
     annotationDrafts.size > 0 ||
@@ -208,6 +216,7 @@
         assertValue = '';
         assertLang = '';
         assertPropCarried = false;
+        assertCarriedLang = '';
       }
       acceptedItems = items;
       acceptedKind = kind;
@@ -226,6 +235,7 @@
         assertValue = '';
         assertLang = '';
         assertPropCarried = false;
+        assertCarriedLang = '';
       }
       acceptedItems = items;
       acceptedKind = kind;
@@ -311,7 +321,9 @@
       adding,
       assertProp,
       assertValue,
+      assertLang,
       assertPropCarried,
+      assertCarriedLang,
       busy,
     });
     retainedMissingSlots = nextRetainedMissingSlots(retainedMissingSlots, activeSlots, {
@@ -322,6 +334,7 @@
       assertProp = '';
       assertLang = '';
       assertPropCarried = false;
+      assertCarriedLang = '';
     }
     retainedDraft = nextRetained;
     acceptedItems = nextItems;
@@ -335,6 +348,7 @@
     problems = {};
     assertProp = assertValue = assertLang = '';
     assertPropCarried = false;
+    assertCarriedLang = '';
     annotationDrafts = new Map();
     openAnn = new Set();
     busy = null;
@@ -569,9 +583,11 @@
         assertProp = '';
         assertLang = '';
         assertPropCarried = false;
+        assertCarriedLang = '';
         consumeRetainedSlot('assert');
       } else {
         assertPropCarried = true;
+        assertCarriedLang = assertLang;
       }
     }
   }
@@ -820,6 +836,7 @@
                 oninput={(e) => {
                   assertProp = e.currentTarget.value;
                   assertPropCarried = false;
+                  assertCarriedLang = '';
                 }}
               />
               <input
@@ -836,7 +853,12 @@
                   class="input lang"
                   placeholder="lang"
                   aria-label="Language"
-                  bind:value={assertLang}
+                  value={assertLang}
+                  oninput={(e) => {
+                    assertLang = e.currentTarget.value;
+                    assertPropCarried = false;
+                    assertCarriedLang = '';
+                  }}
                   size="5"
                 />
               {/if}

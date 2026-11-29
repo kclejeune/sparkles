@@ -318,6 +318,96 @@ describe('canEditFrame and frameMountKey (deleted-entity and kind-change draft r
     ).toBe(false);
   });
 
+  it('treats an edited or cleared language tag on a carried data-property assertion as an active draft while keeping untouched carried tags ineligible', () => {
+    // Untouched carried data property + language tag is NOT a draft and must not capture `assert`.
+    expect(
+      hasAssertionDraft({
+        assertProp: 'name',
+        assertValue: '',
+        assertLang: 'en',
+        assertPropCarried: true,
+        assertCarriedLang: 'en',
+      }),
+    ).toBe(false);
+    expect([
+      ...collectDraftSlots({
+        annotationIds: ['entity'],
+        adding: {},
+        assertProp: 'name',
+        assertValue: '',
+        assertLang: 'en',
+        assertPropCarried: true,
+        assertCarriedLang: 'en',
+      }),
+    ]).toEqual(['ann:entity']);
+
+    // Editing the carried language tag (e.g. 'en' -> 'fr') counts as an active draft and captures `assert`.
+    expect(
+      hasAssertionDraft({
+        assertProp: 'name',
+        assertValue: '',
+        assertLang: 'fr',
+        assertPropCarried: true,
+        assertCarriedLang: 'en',
+      }),
+    ).toBe(true);
+    expect([
+      ...collectDraftSlots({
+        annotationIds: ['entity'],
+        adding: {},
+        assertProp: 'name',
+        assertValue: '',
+        assertLang: 'fr',
+        assertPropCarried: true,
+        assertCarriedLang: 'en',
+      }),
+    ]).toEqual(['ann:entity', 'assert']);
+
+    // Intentionally clearing a carried language tag ('en' -> '') also counts as an active draft.
+    expect(
+      hasAssertionDraft({
+        assertProp: 'name',
+        assertValue: '',
+        assertLang: '',
+        assertPropCarried: true,
+        assertCarriedLang: 'en',
+      }),
+    ).toBe(true);
+    expect([
+      ...collectDraftSlots({
+        annotationIds: [],
+        adding: {},
+        assertProp: 'name',
+        assertValue: '',
+        assertLang: '',
+        assertPropCarried: true,
+        assertCarriedLang: 'en',
+      }),
+    ]).toEqual(['assert']);
+
+    // Adding a language tag to a previously untagged carried data property also counts as an active draft.
+    expect(
+      hasAssertionDraft({
+        assertProp: 'name',
+        assertValue: '',
+        assertLang: 'fr',
+        assertPropCarried: true,
+        assertCarriedLang: '',
+      }),
+    ).toBe(true);
+
+    // An empty property with a stale hidden language value must not count as a draft.
+    expect(
+      hasAssertionDraft({
+        assertProp: '',
+        assertValue: '',
+        assertLang: 'en',
+        assertPropCarried: false,
+        assertCarriedLang: '',
+      }),
+    ).toBe(false);
+  });
+
   it('hides fresh add/edit/remove controls in AnnotationRows when draftOnly is active', () => {
     const html = render(AnnotationRows, {
       props: {

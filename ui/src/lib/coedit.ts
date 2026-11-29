@@ -119,8 +119,11 @@ export interface DraftSlotsSnapshot {
   adding: Record<string, string>;
   assertProp: string;
   assertValue: string;
-  /** True when `assertProp` is only carried forward from an earlier submitted assertion. */
+  assertLang?: string;
+  /** True when `assertProp` (and `assertCarriedLang`) is only carried forward from an earlier submitted assertion. */
   assertPropCarried?: boolean;
+  /** Language tag carried forward from that earlier submission. */
+  assertCarriedLang?: string;
   busy?: string | null;
 }
 
@@ -440,16 +443,26 @@ export function commitAnnotationSave(
 
 /**
  * Decide whether the property-assertion form currently holds an unsaved draft.
- * A property selection carried forward after a prior submission (`assertPropCarried: true`)
- * does not count as a draft until the user enters a value or changes the property.
+ * A property selection (and language tag) carried forward after a prior submission
+ * (`assertPropCarried: true`) does not count as a draft until the user enters a value,
+ * edits the property, or edits the language tag (including intentionally clearing a
+ * carried tag).
  */
 export function hasAssertionDraft(state: {
   assertProp: string;
   assertValue: string;
+  assertLang?: string;
   assertPropCarried?: boolean;
+  assertCarriedLang?: string;
 }): boolean {
   if (state.assertValue.trim()) return true;
-  if (state.assertPropCarried) return false;
+  if (state.assertPropCarried) {
+    return (
+      Boolean(state.assertProp.trim()) &&
+      state.assertLang !== undefined &&
+      state.assertLang !== (state.assertCarriedLang ?? '')
+    );
+  }
   return Boolean(state.assertProp.trim());
 }
 

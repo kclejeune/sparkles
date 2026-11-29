@@ -422,3 +422,271 @@ test('a property carried over from a completed assertion cannot start a fresh as
   await expect(frame.getByRole('button', { name: 'Add annotation', exact: true })).toHaveCount(0);
   await expect(frame.getByRole('button', { name: 'Add', exact: true })).toHaveCount(0);
 });
+
+test('editing only the language tag on a carried data-property assertion is preserved across remote individual deletion', async ({
+  page,
+  request,
+}) => {
+  const branch = 'coedit-missing-carried-lang-edit';
+  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+
+  await page.goto(
+    `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
+  );
+  const frame = page.locator('.frame[data-iri]');
+  await expect(frame).toContainText('Logic 101');
+  await expect(page.getByText('Following changes')).toBeVisible();
+
+  // Submit and commit a tagged data property assertion; property and language tag carry forward.
+  const assertForm = frame.getByRole('form', { name: 'Add a property assertion' });
+  await assertForm.getByLabel('Property', { exact: true }).fill('name');
+  await assertForm.getByLabel('Value', { exact: true }).fill('Ada');
+  await assertForm.getByLabel('Language', { exact: true }).fill('en');
+  await assertForm.getByRole('button', { name: 'Add', exact: true }).click();
+
+  const commitDialog = page.getByRole('dialog');
+  await expect(commitDialog.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
+  await commitDialog.getByRole('button', { name: 'Commit', exact: true }).click();
+  await expect(commitDialog).toBeHidden();
+
+  await expect(frame.locator('[data-section="dataAssertions"]')).toContainText('Ada');
+  await expect(assertForm.getByLabel('Property', { exact: true })).toHaveValue('name');
+  await expect(assertForm.getByLabel('Value', { exact: true })).toHaveValue('');
+  await expect(assertForm.getByLabel('Language', { exact: true })).toHaveValue('en');
+
+  const beforeSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const preDeleteCommit: number = beforeSummary.commit;
+
+  // Edit ONLY the language tag (leave Value empty, no other draft open).
+  await assertForm.getByLabel('Language', { exact: true }).fill('fr');
+
+  const del = await request.delete(
+    `/$/ontology/uni/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
+  );
+  expect(del.ok(), await del.text()).toBe(true);
+  const afterSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const postDeleteCommit: number = afterSummary.commit;
+  expect(postDeleteCommit).toBeGreaterThan(preDeleteCommit);
+
+  // Remote deletion must surface the conflict prompt instead of clearing the edited language tag.
+  const conflictBox = frame.locator('[data-coedit-conflict]');
+  await expect(conflictBox).toContainText(
+    'another editor removed this entity while you have an unsaved draft',
+  );
+
+  const seenRequests: {
+    url: string;
+    body: {
+      merge?: boolean;
+      ifHead?: number;
+      entity?: string;
+      add?: Array<{
+        type?: string;
+        property?: string;
+        source?: string;
+        value?: { '@value'?: string; '@language'?: string };
+      }>;
+    };
+  }[] = [];
+  await page.route('**/$/ontology/uni/axioms?*', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const url = route.request().url();
+    const body = route.request().postDataJSON() as (typeof seenRequests)[number]['body'];
+    seenRequests.push({ url, body });
+    await route.fulfill({
+      status: 409,
+      contentType: 'application/json',
+      json: {
+        error: `concurrent edit conflict between commit ${preDeleteCommit} and commit ${postDeleteCommit}`,
+        code: 'coedit-conflict',
+        baseCommit: preDeleteCommit,
+        headCommit: postDeleteCommit,
+        conflicts: [
+          {
+            kind: 'entity-removed-remotely',
+            message: `entity <${UNI}ada> was removed by a concurrent commit`,
+          },
+        ],
+        remoteAdded: [],
+        remoteRemoved: [],
+        remoteTruncated: false,
+      },
+    });
+  });
+
+  await frame
+    .getByRole('button', { name: `Keep my draft on commit ${postDeleteCommit}`, exact: true })
+    .click();
+  await expect(conflictBox).toHaveCount(0);
+
+  // The edited language tag stays preserved and fresh edit controls remain locked.
+  await expect(assertForm).toBeVisible();
+  await expect(assertForm.getByLabel('Property', { exact: true })).toHaveValue('name');
+  await expect(assertForm.getByLabel('Language', { exact: true })).toHaveValue('fr');
+  await expect(assertForm.getByLabel('Value', { exact: true })).toHaveValue('');
+  await expect(frame.getByRole('heading', { name: 'Add an axiom', exact: true })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: 'Add annotation', exact: true })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: /^Remove / })).toHaveCount(0);
+
+  // Complete the retained assertion and preview against its pre-deletion base commit.
+  await assertForm.getByLabel('Value', { exact: true }).fill('Ada Lovelace');
+  await assertForm.getByRole('button', { name: 'Add', exact: true }).click();
+
+  await expect.poll(() => seenRequests.length).toBe(1);
+  const reqUrl = new URL(seenRequests[0].url);
+  expect(reqUrl.searchParams.get('dryRun')).toBe('true');
+  expect(seenRequests[0].body.merge).toBe(true);
+  expect(seenRequests[0].body.ifHead).toBe(preDeleteCommit);
+  expect(seenRequests[0].body.entity).toBe(UNI + 'ada');
+  expect(seenRequests[0].body.add).toEqual([
+    {
+      type: 'DataPropertyAssertion',
+      property: UNI + 'name',
+      source: UNI + 'ada',
+      value: { '@value': 'Ada Lovelace', '@language': 'fr' },
+    },
+  ]);
+
+  const conflictDialog = page.getByRole('dialog');
+  await expect(conflictDialog).toBeVisible();
+  await expect(conflictDialog).toContainText(
+    `entity <${UNI}ada> was removed by a concurrent commit`,
+  );
+  await conflictDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(conflictDialog).toBeHidden();
+
+  await expect(frame.getByRole('form', { name: 'Add a property assertion' })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: 'Add annotation', exact: true })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: 'Add', exact: true })).toHaveCount(0);
+});
+
+test('clearing a carried data-property language tag preserves the assertion slot alongside another draft after remote deletion', async ({
+  page,
+  request,
+}) => {
+  const branch = 'coedit-missing-carried-lang-clear';
+  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+
+  await page.goto(
+    `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
+  );
+  const frame = page.locator('.frame[data-iri]');
+  await expect(frame).toContainText('Logic 101');
+  await expect(page.getByText('Following changes')).toBeVisible();
+
+  // Submit and commit a tagged data property assertion; property and language tag carry forward.
+  const assertForm = frame.getByRole('form', { name: 'Add a property assertion' });
+  await assertForm.getByLabel('Property', { exact: true }).fill('name');
+  await assertForm.getByLabel('Value', { exact: true }).fill('Ada');
+  await assertForm.getByLabel('Language', { exact: true }).fill('en');
+  await assertForm.getByRole('button', { name: 'Add', exact: true }).click();
+
+  const commitDialog = page.getByRole('dialog');
+  await expect(commitDialog.locator('[data-outcome]')).toHaveAttribute('data-outcome', 'commit');
+  await commitDialog.getByRole('button', { name: 'Commit', exact: true }).click();
+  await expect(commitDialog).toBeHidden();
+
+  const beforeSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const preDeleteCommit: number = beforeSummary.commit;
+
+  // Intentionally clear the carried language tag and also open an annotation draft.
+  await assertForm.getByLabel('Language', { exact: true }).fill('');
+  await frame.getByRole('button', { name: 'Add annotation', exact: true }).first().click();
+  const annForm = frame.getByRole('form', { name: /^Annotation of / });
+  await annForm.getByRole('combobox', { name: 'Property', exact: true }).fill('rdfs:comment');
+  await annForm
+    .getByRole('textbox', { name: 'Value', exact: true })
+    .fill('Annotation alongside cleared language tag');
+
+  const del = await request.delete(
+    `/$/ontology/uni/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'ada')}`,
+  );
+  expect(del.ok(), await del.text()).toBe(true);
+  const afterSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const postDeleteCommit: number = afterSummary.commit;
+  expect(postDeleteCommit).toBeGreaterThan(preDeleteCommit);
+
+  const conflictBox = frame.locator('[data-coedit-conflict]');
+  await expect(conflictBox).toContainText(
+    'another editor removed this entity while you have an unsaved draft',
+  );
+
+  const seenRequests: {
+    url: string;
+    body: {
+      merge?: boolean;
+      ifHead?: number;
+      entity?: string;
+      add?: Array<{
+        type?: string;
+        property?: string;
+        source?: string;
+        value?: { '@value'?: string; '@language'?: string };
+      }>;
+    };
+  }[] = [];
+  await page.route('**/$/ontology/uni/axioms?*', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const url = route.request().url();
+    const body = route.request().postDataJSON() as (typeof seenRequests)[number]['body'];
+    seenRequests.push({ url, body });
+    await route.fulfill({
+      status: 409,
+      contentType: 'application/json',
+      json: {
+        error: `concurrent edit conflict between commit ${preDeleteCommit} and commit ${postDeleteCommit}`,
+        code: 'coedit-conflict',
+        baseCommit: preDeleteCommit,
+        headCommit: postDeleteCommit,
+        conflicts: [
+          {
+            kind: 'entity-removed-remotely',
+            message: `entity <${UNI}ada> was removed by a concurrent commit`,
+          },
+        ],
+        remoteAdded: [],
+        remoteRemoved: [],
+        remoteTruncated: false,
+      },
+    });
+  });
+
+  await frame
+    .getByRole('button', { name: `Keep my draft on commit ${postDeleteCommit}`, exact: true })
+    .click();
+  await expect(conflictBox).toHaveCount(0);
+
+  // Both the cleared-language assertion slot and the annotation draft stay preserved.
+  await expect(assertForm).toBeVisible();
+  await expect(assertForm.getByLabel('Property', { exact: true })).toHaveValue('name');
+  await expect(assertForm.getByLabel('Language', { exact: true })).toHaveValue('');
+  await expect(annForm).toBeVisible();
+
+  await assertForm.getByLabel('Value', { exact: true }).fill('Ada Byron');
+  await assertForm.getByRole('button', { name: 'Add', exact: true }).click();
+
+  await expect.poll(() => seenRequests.length).toBe(1);
+  const reqUrl = new URL(seenRequests[0].url);
+  expect(reqUrl.searchParams.get('dryRun')).toBe('true');
+  expect(seenRequests[0].body.merge).toBe(true);
+  expect(seenRequests[0].body.ifHead).toBe(preDeleteCommit);
+  expect(seenRequests[0].body.entity).toBe(UNI + 'ada');
+  expect(seenRequests[0].body.add).toEqual([
+    {
+      type: 'DataPropertyAssertion',
+      property: UNI + 'name',
+      source: UNI + 'ada',
+      value: { '@value': 'Ada Byron' },
+    },
+  ]);
+
+  const conflictDialog = page.getByRole('dialog');
+  await expect(conflictDialog).toBeVisible();
+  await conflictDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(conflictDialog).toBeHidden();
+
+  // Assertion slot was consumed; annotation draft remains previewable and fresh controls stay locked.
+  await expect(frame.getByRole('form', { name: 'Add a property assertion' })).toHaveCount(0);
+  await expect(frame.getByRole('heading', { name: 'Add an axiom', exact: true })).toHaveCount(0);
+  await expect(annForm.getByRole('button', { name: 'Preview', exact: true })).toBeEnabled();
+});
