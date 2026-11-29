@@ -50,10 +50,54 @@ fn mode_of(v: &str) -> ApiResult<owl::Mode> {
 }
 
 mod imports;
+pub(crate) use imports::targets as import_targets;
 pub(super) use imports::{
     catalog as imports_catalog, fetch as imports_fetch, get_map as imports_get,
     patch_map as imports_patch,
 };
+
+/// Resolve an entity or `about` argument: an explicitly angle-bracketed `<IRI>` is
+/// preserved verbatim after stripping `<` and `>`, while a bare `prefix:local` token
+/// (without `://`) is expanded against `prefixes` when the prefix is defined.
+pub(crate) fn expand_iri_arg(
+    raw: &str,
+    prefixes: &std::collections::BTreeMap<String, String>,
+) -> String {
+    if let Some(inner) = raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        return inner.to_string();
+    }
+    raw.split_once(':')
+        .and_then(|(p, l)| prefixes.get(p).map(|ns| format!("{ns}{l}")))
+        .filter(|_| !raw.contains("://"))
+        .unwrap_or_else(|| raw.to_string())
+}
+
+/// Format an [`onto::Inferences`] option for the `Sparkles-Inferences` header on
+/// non-JSON ontology document responses when `inferences=true` was requested.
+fn inferences_header_value(inf: Option<&onto::Inferences>) -> String {
+    let Some(i) = inf else {
+        return "none".to_string();
+    };
+    let status = match i.stale {
+        Some(false) => "fresh",
+        Some(true) => "stale",
+        None => "unknown",
+    };
+    let mut s = format!("{status}; profile={}", i.profile);
+    if i.stale == Some(true)
+        && let Some(n) = i.commits_since
+    {
+        s.push_str(&format!("; commits-since={n}"));
+    }
+    if let Some(r) = i.reason.as_deref().filter(|r| !r.is_empty()) {
+        let clean: String = r
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        s.push_str(&format!("; reason={clean}"));
+    }
+    s
+}
 mod patterns;
 pub(super) use patterns::{apply as patterns_apply, preview as patterns_preview};
 
@@ -391,11 +435,19 @@ async fn axioms_read(
         let seq = o.snapshot.commit;
         if ofn {
             let doc = owl::ofn::document(&r, &o.ontology.header, page.items.iter().map(|(a, _)| a));
-            let resp = (
+            let mut resp = (
                 [(header::CONTENT_TYPE, "text/owl-functional; charset=utf-8")],
                 doc,
             )
                 .into_response();
+            if req.inferences
+                && let Ok(v) = axum::http::HeaderValue::from_str(&inferences_header_value(
+                    o.inferences.as_ref(),
+                ))
+            {
+                resp.headers_mut()
+                    .insert(crate::reasoning::SPARKLES_INFERENCES, v);
+            }
             return Ok(with_commit(resp, &ds, seq));
         }
         let j = page_body(&ds.name, &o, &req, &r, &page);

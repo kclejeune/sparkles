@@ -2093,3 +2093,826 @@ fn ontology_writers_remote_server_stdout_formats() {
         }
     }
 }
+
+const INFER_DATA: &str = r#"@prefix : <http://ex.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:o a owl:Ontology .
+:Professor a owl:Class ; rdfs:label "Professor"@en .
+:Person a owl:Class .
+:Agent a owl:Class .
+:Course a owl:Class .
+:teaches a owl:ObjectProperty ; rdfs:domain :Professor ; rdfs:range :Course .
+:Professor rdfs:subClassOf :Person .
+:Person rdfs:subClassOf :Agent .
+:alice a :Professor ; :teaches :cs101 .
+:cs101 a :Course .
+"#;
+
+#[test]
+fn entities_entity_and_inferences_over_cli() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::write(dir.join("onto.ttl"), INFER_DATA).unwrap();
+    let o = sparkles(dir, &["load", "--loc", "db", "onto.ttl"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+
+    // Entities listing (text & json, kind filter, pagination)
+    let o = sparkles(
+        dir,
+        &["ontology", "entities", "--loc", "db", "--kind", "Class"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(
+        s.contains("Class") && s.contains("http://ex.org/Professor"),
+        "{s}"
+    );
+    assert!(!s.contains("http://ex.org/teaches"), "{s}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology", "entities", "--loc", "db", "--kind", "Class", "--limit", "2", "--offset",
+            "0", "--format", "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["total"], 4, "{j}");
+    assert_eq!(j["entities"].as_array().unwrap().len(), 2, "{j}");
+    assert_eq!(j["next"], 2, "{j}");
+
+    // Entity report (text & json, assertions)
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "http://ex.org/Professor",
+            "--loc",
+            "db",
+            "--assertions",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("entity:     http://ex.org/Professor"), "{s}");
+    assert!(s.contains("kinds:      Class"), "{s}");
+    assert!(s.contains("superClasses:"), "{s}");
+    assert!(s.contains(":Person"), "{s}");
+    assert!(s.contains("instances:"), "{s}");
+    assert!(s.contains(":alice"), "{s}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "http://ex.org/Professor",
+            "--loc",
+            "db",
+            "--assertions",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["iri"], "http://ex.org/Professor", "{j}");
+    assert_eq!(j["assertions"], true, "{j}");
+    assert_eq!(j["class"]["instances"][0]["ofn"], ":alice", "{j}");
+
+    // Missing entity fails
+    let o = sparkles(
+        dir,
+        &["ontology", "entity", "http://ex.org/Missing", "--loc", "db"],
+    );
+    assert_ne!(o.status.code(), Some(0));
+
+    // Offline file check refuses --inferences
+    let o = sparkles(dir, &["ontology", "check", "onto.ttl", "--inferences"]);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(err(&o).contains("--inferences"), "{}", err(&o));
+
+    // Before materialization: --inferences reports included=false
+    let o = sparkles(dir, &["ontology", "summary", "--loc", "db", "--inferences"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(out(&o).contains("inferences: none included"), "{}", out(&o));
+
+    // Default OFN axioms with --inferences reports freshness on stderr and keeps stdout parseable OFN
+    let o = sparkles(dir, &["ontology", "axioms", "--loc", "db", "--inferences"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(err(&o).contains("inferences: none included"), "{}", err(&o));
+    sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable OFN stdout");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "summary",
+            "--loc",
+            "db",
+            "--inferences",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], false, "{j}");
+
+    // Materialize RDFS inferences via `sparkles infer`
+    let o = sparkles(dir, &["infer", "--loc", "db", "--profile", "rdfs"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+
+    // Fresh inferences in summary, axioms (OFN & JSON), entities, entity, and check
+    let o = sparkles(dir, &["ontology", "summary", "--loc", "db", "--inferences"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("inferences: rdfs (fresh,"), "{s}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "axioms",
+            "--loc",
+            "db",
+            "--inferences",
+            "--type",
+            "SubClassOf",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(err(&o).contains("inferences: rdfs (fresh,"), "{}", err(&o));
+    let parsed = sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable OFN stdout");
+    assert!(
+        out(&o).contains("SubClassOf(:Professor :Agent)"),
+        "expected inferred subclass in OFN: {} (parsed {} axioms)",
+        out(&o),
+        parsed.axioms.len()
+    );
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "axioms",
+            "--loc",
+            "db",
+            "--inferences",
+            "--type",
+            "SubClassOf",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+    assert!(
+        j["axioms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["ofn"] == "SubClassOf(:Professor :Agent)"),
+        "{j}"
+    );
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "http://ex.org/Professor",
+            "--loc",
+            "db",
+            "--inferences",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+    assert!(
+        j["class"]["superClasses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["ofn"] == ":Agent"),
+        "{j}"
+    );
+
+    // RDFS materialization derives rdfs:Resource / rdfs:Class / rdf:Property triples in
+    // urn:x-sparkles:inferred, which are outside OWL 2 DL/EL, so `check --inferences --profile el`
+    // exits with status 1 and reports violations originating in urn:x-sparkles:inferred.
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "check",
+            "--loc",
+            "db",
+            "--inferences",
+            "--profile",
+            "el",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{} {}", out(&o), err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+    assert_eq!(j["conforms"], false, "{j}");
+    assert_eq!(j["reports"][0]["conforms"], false, "{j}");
+    assert!(
+        j["reports"][0]["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["graph"] == "urn:x-sparkles:inferred"),
+        "expected violation from urn:x-sparkles:inferred: {j}"
+    );
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "check",
+            "--loc",
+            "db",
+            "--inferences",
+            "--profile",
+            "el",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{} {}", out(&o), err(&o));
+    assert!(out(&o).contains("inferences: rdfs (fresh,"), "{}", out(&o));
+
+    // Write another triple so inferences become stale
+    std::fs::write(
+        dir.join("extra.ttl"),
+        "@prefix : <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n:Extra a owl:Class .\n",
+    )
+    .unwrap();
+    let o = sparkles(dir, &["load", "--loc", "db", "extra.ttl"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "axioms",
+            "--loc",
+            "db",
+            "--inferences",
+            "--type",
+            "SubClassOf",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(err(&o).contains("inferences: rdfs (stale,"), "{}", err(&o));
+    sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable stale OFN stdout");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "http://ex.org/Professor",
+            "--loc",
+            "db",
+            "--inferences",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("inferences: rdfs (stale,"), "{s}");
+}
+
+#[test]
+fn entities_entity_and_inferences_over_remote_server() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::write(
+        dir.join("onto.ttl"),
+        format!(
+            "@prefix ex: <http://ex.org/> .\n\
+             @prefix urn: <https://example.org/ns/> .\n\
+             {INFER_DATA}\n\
+             <urn:item:Professor> a <http://www.w3.org/2002/07/owl#Class> .\n"
+        ),
+    )
+    .unwrap();
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = KillOnDrop(
+        Command::new(BIN)
+            .current_dir(dir)
+            .args([
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--data",
+                "data",
+            ])
+            .env_remove("SPARKLES_AUTH_CONFIG")
+            .env_remove("SPARKLES_BACKUP_CONFIG")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    let start = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
+        assert!(start.elapsed() < Duration::from_secs(30), "server timeout");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let url = format!("http://127.0.0.1:{port}");
+    loop {
+        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            use std::io::{Read as _, Write as _};
+            let _ = stream
+                .write_all(b"GET /$/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            if resp.starts_with("HTTP/1.1 200") {
+                break;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "server not ready"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let o = sparkles(dir, &["dataset", "create", "onto", "--server", &url]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let o = sparkles(
+        dir,
+        &["load", "--server", &url, "--dataset", "onto", "onto.ttl"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+
+    // Remote entities listing
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entities",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--kind",
+            "Class",
+            "--limit",
+            "2",
+            "--offset",
+            "0",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["total"], 5, "{j}");
+    assert_eq!(j["next"], 2, "{j}");
+
+    // Existing HTTP clients passing a bare absolute IRI whose scheme matches a configured prefix
+    // (`@prefix urn: <https://example.org/ns/>`) still resolve the exact absolute IRI.
+    {
+        use std::io::{Read as _, Write as _};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = s.write_all(
+            b"GET /$/ontology/onto/entity?iri=urn%3Aitem%3AProfessor HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let mut r = String::new();
+        let _ = s.read_to_string(&mut r);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains("\"iri\":\"urn:item:Professor\""), "{r}");
+    }
+
+    // Remote CLI preserves explicitly angle-bracketed absolute IRI even when `urn:` is a prefix
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "<urn:item:Professor>",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["iri"], "urn:item:Professor", "{j}");
+
+    // Remote entity lookup by full IRI, explicitly bracketed IRI, and configured prefixed name
+    for target_iri in [
+        "http://ex.org/Professor",
+        "<http://ex.org/Professor>",
+        "ex:Professor",
+    ] {
+        let o = sparkles(
+            dir,
+            &[
+                "ontology",
+                "entity",
+                target_iri,
+                "--server",
+                &url,
+                "--dataset",
+                "onto",
+                "--assertions",
+                "--format",
+                "json",
+            ],
+        );
+        assert_eq!(o.status.code(), Some(0), "{target_iri}: {}", err(&o));
+        let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(j["iri"], "http://ex.org/Professor", "{target_iri}: {j}");
+        assert_eq!(j["assertions"], true, "{target_iri}: {j}");
+    }
+
+    // Remote --inferences before materialization (default OFN + JSON summary)
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "axioms",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(err(&o).contains("inferences: none included"), "{}", err(&o));
+    sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable remote OFN stdout");
+
+    // Materialize over HTTP (`POST /$/reason/onto`) and wait for the task to finish
+    {
+        use std::io::{Read as _, Write as _};
+        let body = r#"{"profile":"rdfs"}"#;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            stream,
+            "POST /$/reason/onto HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.1 202"),
+            "{resp}"
+        );
+        let wait_start = Instant::now();
+        loop {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ = s.write_all(
+                b"GET /$/ontology/onto?view=head&inferences=true HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            );
+            let mut r = String::new();
+            let _ = s.read_to_string(&mut r);
+            if r.contains("\"included\":true") {
+                break;
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(30),
+                "materialization did not finish: {r}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // Fresh remote inferences across axioms (OFN), entity, and check
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "axioms",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+            "--type",
+            "SubClassOf",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        err(&o).contains("inferences: fresh; profile=rdfs"),
+        "{}",
+        err(&o)
+    );
+    sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable fresh remote OFN");
+    assert!(out(&o).contains("SubClassOf("), "{}", out(&o));
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "ex:Professor",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+    assert!(
+        j["class"]["superClasses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["expression"] == "http://ex.org/Agent"),
+        "{j}"
+    );
+
+    // Remote summary --inferences, entities --inferences, and check --inferences
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "summary",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entities",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "check",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+            "--profile",
+            "el",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{} {}", out(&o), err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+    assert_eq!(j["conforms"], false, "{j}");
+    assert!(
+        j["reports"][0]["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["graph"] == "urn:x-sparkles:inferred"),
+        "{j}"
+    );
+
+    // Load an extra triple to make inferences stale, then check remote OFN & entity
+    std::fs::write(
+        dir.join("extra.ttl"),
+        "@prefix : <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n:Extra a owl:Class .\n",
+    )
+    .unwrap();
+    let o = sparkles(
+        dir,
+        &["load", "--server", &url, "--dataset", "onto", "extra.ttl"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "axioms",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+            "--type",
+            "SubClassOf",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        err(&o).contains("inferences: stale; profile=rdfs"),
+        "{}",
+        err(&o)
+    );
+    sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable stale remote OFN");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "ex:Professor",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(out(&o).contains("inferences: rdfs (stale,"), "{}", out(&o));
+}
+
+#[test]
+fn entities_entity_and_inferences_headerless_remote_ofn() {
+    use std::io::{Read as _, Write as _};
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = "Prefix(:=<http://ex.org/>)\nOntology(<http://ex.org/o>\n  SubClassOf(:Professor :Agent)\n)\n";
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/owl-functional; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "axioms",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+        ],
+    );
+    handle.join().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        err(&o).contains("freshness unavailable"),
+        "expected freshness unavailable on stderr, got: {}",
+        err(&o)
+    );
+    assert!(
+        !err(&o).contains("none included"),
+        "must not claim none included when header is absent: {}",
+        err(&o)
+    );
+    sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable OFN stdout");
+}
+
+#[test]
+fn entities_entity_and_inferences_remote_prefix_failure_does_not_fall_through() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let done = Arc::new(AtomicBool::new(false));
+    let entity_called = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let entity_called_bg = Arc::clone(&entity_called);
+    let handle = std::thread::spawn(move || {
+        while !done_bg.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if done_bg.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /$/prefixes/onto ") {
+                let body = r#"{"error":"prefix store unavailable"}"#;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if req.starts_with("GET /$/ontology/onto/entity") {
+                entity_called_bg.store(true, Ordering::Relaxed);
+                let body = r#"{"dataset":"onto","iri":"ex:Professor","kinds":["Class"],"labels":[],"annotations":[],"assertions":false,"truncated":false}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "ex:Professor",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--format",
+            "json",
+        ],
+    );
+    done.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    handle.join().unwrap();
+    assert_ne!(
+        o.status.code(),
+        Some(0),
+        "failed /$/prefixes lookup must fail CLI instead of returning a different entity: stdout={} stderr={}",
+        out(&o),
+        err(&o)
+    );
+    assert!(
+        !entity_called.load(Ordering::Relaxed),
+        "CLI must not fall through to /$/ontology/onto/entity after /$/prefixes failure"
+    );
+    assert!(
+        err(&o).contains("503") || err(&o).contains("prefix store unavailable"),
+        "expected prefix error on stderr, got: {}",
+        err(&o)
+    );
+}

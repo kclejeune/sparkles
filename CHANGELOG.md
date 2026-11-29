@@ -103,6 +103,22 @@ A run that takes the attempt builds one index where it built two, and the ninete
 Components past the cap, edits of data axioms and the restarts of kept runs whose EL part
 holds what the probe refuses remain open as items 1595, 1596 and 1597.
 
+### Inferred ontology reads and entity reports over MCP and the CLI
+
+`sparkles ontology` adds `entities` and `entity` subcommands for local databases and
+remote servers in text and JSON forms, matching `/$/ontology/{ds}/entities` and
+`/$/ontology/{ds}/entity`. The CLI read commands `summary`, `axioms`, `entities`,
+`entity` and `check` take `--inferences` to include materialized inferences and report
+their freshness (on stderr for non-JSON `axioms` output, using the `Sparkles-Inferences`
+header that `GET /$/ontology/{ds}/axioms?format=ofn&inferences=true` now emits), while
+offline file checks refuse the flag.
+
+MCP adds the read-only tools `ontology_entities` and `ontology_entity` in the `explore`
+and `admin` profiles, and `ontology_axioms` (listing mode), `ontology_entities` and
+`ontology_entity` take `inferences` with freshness metadata in the response under caller
+graph visibility and result byte budgets. Edits through `ontology_axioms` refuse
+`inferences`.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body

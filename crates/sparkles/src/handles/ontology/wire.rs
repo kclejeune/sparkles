@@ -207,6 +207,15 @@ pub struct Page {
 /// The page `q` asks for: the terminology's axioms in order, then the assertions the
 /// store holds when `q.assertions` is set.
 pub fn axiom_page(o: &Opened, q: &AxiomQuery, opts: &QueryOptions) -> Result<Page> {
+    axiom_page_with_poll(o, q, opts, || super::check(opts))
+}
+
+fn axiom_page_with_poll(
+    o: &Opened,
+    q: &AxiomQuery,
+    opts: &QueryOptions,
+    mut poll: impl FnMut() -> Result<()>,
+) -> Result<Page> {
     let keep = |ax: &Axiom| {
         q.types
             .as_ref()
@@ -215,7 +224,10 @@ pub fn axiom_page(o: &Opened, q: &AxiomQuery, opts: &QueryOptions) -> Result<Pag
     };
     let mut items: Vec<(Axiom, Option<u32>)> = Vec::new();
     let mut total = 0usize;
-    for (ax, origins) in &o.ontology.axioms {
+    for (idx, (ax, origins)) in o.ontology.axioms.iter().enumerate() {
+        if idx & 255 == 0 {
+            poll()?;
+        }
         if keep(ax) {
             if total >= q.offset && items.len() < q.limit {
                 items.push((ax.clone(), origins.first().map(|x| x.graph)));
@@ -512,6 +524,44 @@ pub fn diff_lines(d: &OntologyDiff, limit: usize, r: &Renderer) -> String {
 
 // ------------------------------------------------------------- entities ------
 
+/// Collect and sort the entities of `kinds` (every kind when `None`), polling `opts`
+/// for cancellation and deadline expiration throughout scanning and ordering.
+pub fn entities_sorted(
+    o: &Opened,
+    kinds: Option<&BTreeSet<EntityKind>>,
+    opts: &QueryOptions,
+) -> Result<Vec<Entity>> {
+    super::check(opts)?;
+    let mut ordered: BTreeSet<(sparkles_owl::Iri, EntityKind)> = BTreeSet::new();
+    let lenient = o.ontology.mode == sparkles_owl::Mode::Lenient;
+    let sources = o
+        .ontology
+        .typing
+        .declared
+        .iter()
+        .chain(o.ontology.typing.inferred.iter().filter(|_| lenient));
+    for (idx, (iri, mask)) in sources.enumerate() {
+        if idx & 255 == 0 {
+            super::check(opts)?;
+        }
+        for k in EntityKind::ALL {
+            if mask.has(k) && kinds.is_none_or(|ks| ks.contains(&k)) {
+                ordered.insert((sparkles_owl::iri(iri.as_str()), k));
+            }
+        }
+    }
+    super::check(opts)?;
+    let mut all = Vec::with_capacity(ordered.len());
+    for (idx, (iri, k)) in ordered.into_iter().enumerate() {
+        if idx & 255 == 0 {
+            super::check(opts)?;
+        }
+        all.push(Entity::of_kind(k, iri));
+    }
+    super::check(opts)?;
+    Ok(all)
+}
+
 /// The entities of the kinds `kinds` (every kind when `None`), one page at a time.
 pub fn entities_body(
     name: &str,
@@ -521,13 +571,7 @@ pub fn entities_body(
     limit: usize,
     offset: usize,
 ) -> J {
-    let mut all: Vec<Entity> = Vec::new();
-    for k in EntityKind::ALL {
-        if kinds.is_none_or(|ks| ks.contains(&k)) {
-            all.extend(o.ontology.entities(k));
-        }
-    }
-    all.sort_by(|a, b| (a.iri(), a.kind()).cmp(&(b.iri(), b.kind())));
+    let all = entities_sorted(o, kinds, &QueryOptions::default()).unwrap_or_default();
     let total = all.len();
     let list: Vec<J> = all
         .iter()
@@ -602,6 +646,100 @@ fn sub_ope_json(p: &SubObjectPropertyExpression, r: &Renderer) -> J {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntityBodyPhase {
+    AnnotationsScan,
+    StructuralScan,
+    OperandScan,
+    AssertionPrepass,
+    Render,
+}
+
+fn iters_eq_polled<'a, T: PartialEq + 'a>(
+    a: impl ExactSizeIterator<Item = &'a T>,
+    b: impl ExactSizeIterator<Item = &'a T>,
+    poll: &mut impl FnMut(EntityBodyPhase) -> Result<()>,
+) -> Result<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (i, (x, y)) in a.zip(b).enumerate() {
+        if i & 255 == 0 {
+            poll(EntityBodyPhase::OperandScan)?;
+        }
+        if x != y {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn extend_other_operands<T: Clone + Ord>(
+    out: &mut BTreeSet<T>,
+    xs: &sparkles_owl::Multiset<T>,
+    x: &T,
+    poll: &mut impl FnMut(EntityBodyPhase) -> Result<()>,
+) -> Result<()> {
+    if !xs.contains(x) {
+        return Ok(());
+    }
+    let mut skipped = false;
+    for (i, e) in xs.iter().enumerate() {
+        if i & 255 == 0 {
+            poll(EntityBodyPhase::OperandScan)?;
+        }
+        if !skipped && e == x {
+            skipped = true;
+        } else {
+            out.insert(e.clone());
+        }
+    }
+    Ok(())
+}
+
+fn extend_other_set<T: Clone + Ord>(
+    out: &mut BTreeSet<T>,
+    xs: &BTreeSet<T>,
+    x: &T,
+    poll: &mut impl FnMut(EntityBodyPhase) -> Result<()>,
+) -> Result<()> {
+    if !xs.contains(x) {
+        return Ok(());
+    }
+    for (i, e) in xs.iter().enumerate() {
+        if i & 255 == 0 {
+            poll(EntityBodyPhase::OperandScan)?;
+        }
+        if e != x {
+            out.insert(e.clone());
+        }
+    }
+    Ok(())
+}
+
+fn json_obj(entries: impl IntoIterator<Item = (&'static str, J)>) -> J {
+    let mut m = Map::new();
+    for (k, v) in entries {
+        m.insert(k.to_string(), v);
+    }
+    J::Object(m)
+}
+
+fn render_polled<T>(
+    items: impl IntoIterator<Item = T>,
+    poll: &mut impl FnMut(EntityBodyPhase) -> Result<()>,
+    mut render: impl FnMut(&T) -> J,
+) -> Result<J> {
+    let mut out = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        if i & 255 == 0 {
+            poll(EntityBodyPhase::Render)?;
+        }
+        out.push(render(&item));
+    }
+    Ok(J::Array(out))
+}
+
 /// The JSON of what the ontology says about one entity (spec F21 §2.1): its kinds,
 /// labels and annotations, and for each kind the accessors of that kind. A kind the
 /// IRI does not have, or an IRI with no kind, is `NotFound`.
@@ -612,6 +750,18 @@ pub fn entity_body(
     r: &Renderer,
     q: &EntityQuery,
     opts: &QueryOptions,
+) -> Result<J> {
+    entity_body_with_poll(name, o, req, r, q, opts, |_| super::check(opts))
+}
+
+fn entity_body_with_poll(
+    name: &str,
+    o: &Opened,
+    req: &OntologyRequest,
+    r: &Renderer,
+    q: &EntityQuery,
+    opts: &QueryOptions,
+    mut poll: impl FnMut(EntityBodyPhase) -> Result<()>,
 ) -> Result<J> {
     let onto = &o.ontology;
     let iri = q.iri.as_str();
@@ -627,30 +777,45 @@ pub fn entity_body(
             "the ontology neither declares nor uses <{iri}> as an entity"
         )));
     }
-    let ces = |v: Vec<ClassExpression>| -> J { v.iter().map(|c| ce_json(c, r)).collect() };
-    let opes =
-        |v: Vec<ObjectPropertyExpression>| -> J { v.iter().map(|p| ope_json(p, r)).collect() };
-    let iris = |v: Vec<sparkles_owl::Iri>| -> J { v.iter().map(|i| J::from(i.as_str())).collect() };
     let mut truncated = false;
     let mut j = opened_json(name, o, req);
     j["iri"] = json!(iri);
     j["kinds"] = json!(kinds.iter().map(|k| k.name()).collect::<Vec<_>>());
-    j["labels"] = J::Array(
-        onto.labels(iri)
-            .iter()
-            .map(sparkles_owl::json::literal)
-            .collect(),
-    );
-    j["annotations"] = J::Array(
-        onto.annotations(iri)
-            .iter()
-            .map(|a| json!({ "ofn": r.annotation(a), "annotation": sparkles_owl::json::annotation(a) }))
-            .collect(),
-    );
+    poll(EntityBodyPhase::AnnotationsScan)?;
+    let mut raw_labels: BTreeSet<sparkles_owl::Literal> = BTreeSet::new();
+    let mut raw_annotations: BTreeSet<sparkles_owl::Annotation> = BTreeSet::new();
+    for (i, ax) in onto.axiom_set().enumerate() {
+        if i & 255 == 0 {
+            poll(EntityBodyPhase::AnnotationsScan)?;
+        }
+        if let AxiomKind::AnnotationAssertion(p, sparkles_owl::AnnotationSubject::Iri(s), v) =
+            &ax.kind
+            && s.as_str() == iri
+        {
+            if p.as_str() == "http://www.w3.org/2000/01/rdf-schema#label"
+                && let sparkles_owl::AnnotationValue::Literal(l) = v
+            {
+                raw_labels.insert(l.clone());
+            }
+            raw_annotations.insert(sparkles_owl::Annotation {
+                property: p.clone(),
+                value: v.clone(),
+                annotations: ax.annotations.clone(),
+            });
+        }
+    }
+    j["labels"] = render_polled(&raw_labels, &mut poll, |l| sparkles_owl::json::literal(l))?;
+    j["annotations"] = render_polled(
+        &raw_annotations,
+        &mut poll,
+        |a| json!({ "ofn": r.annotation(a), "annotation": sparkles_owl::json::annotation(a) }),
+    )?;
     for k in &kinds {
+        poll(EntityBodyPhase::StructuralScan)?;
         match k {
             EntityKind::Class => {
                 let c = sparkles_owl::Class::new(iri);
+                let ce = ClassExpression::from(c.clone());
                 let mut instances: Vec<J> = Vec::new();
                 let mut seen: BTreeSet<Individual> = BTreeSet::new();
                 let mut each = |i: Individual| {
@@ -664,174 +829,509 @@ pub fn entity_body(
                     true
                 };
                 if q.assertions {
-                    o.instances(&c, opts, |i, _| Ok(each(i)))?;
-                } else {
-                    for i in onto.instances(&c) {
+                    o.instances_with_poll(
+                        &c,
+                        opts,
+                        |i, _| Ok(each(i)),
+                        |_| poll(EntityBodyPhase::AssertionPrepass),
+                    )?;
+                }
+                let mut raw_instances: BTreeSet<Individual> = BTreeSet::new();
+                let mut raw_super: BTreeSet<ClassExpression> = BTreeSet::new();
+                let mut raw_sub: BTreeSet<ClassExpression> = BTreeSet::new();
+                let mut raw_eq: BTreeSet<ClassExpression> = BTreeSet::new();
+                let mut raw_disj: BTreeSet<ClassExpression> = BTreeSet::new();
+                let mut raw_disj_unions: Vec<&sparkles_owl::Multiset<ClassExpression>> = Vec::new();
+                let mut raw_keys: Vec<(
+                    &BTreeSet<ObjectPropertyExpression>,
+                    &BTreeSet<sparkles_owl::DataProperty>,
+                )> = Vec::new();
+                for (idx, ax) in onto.axiom_set().enumerate() {
+                    if idx & 255 == 0 {
+                        poll(EntityBodyPhase::StructuralScan)?;
+                    }
+                    match &ax.kind {
+                        AxiomKind::ClassAssertion(x, i) if !q.assertions && *x == ce => {
+                            raw_instances.insert(i.clone());
+                        }
+                        AxiomKind::SubClassOf(a, b) => {
+                            if *a == ce {
+                                raw_super.insert(b.clone());
+                            }
+                            if *b == ce {
+                                raw_sub.insert(a.clone());
+                            }
+                        }
+                        AxiomKind::EquivalentClasses(cs) => {
+                            extend_other_set(&mut raw_eq, cs, &ce, &mut poll)?;
+                        }
+                        AxiomKind::DisjointClasses(cs) => {
+                            extend_other_operands(&mut raw_disj, cs, &ce, &mut poll)?;
+                        }
+                        AxiomKind::DisjointUnion(x, cs) => {
+                            extend_other_operands(&mut raw_disj, cs, &ce, &mut poll)?;
+                            if *x == c {
+                                raw_disj_unions.push(cs);
+                            }
+                        }
+                        AxiomKind::HasKey(x, ops, dps) if *x == ce => {
+                            raw_keys.push((ops, dps));
+                        }
+                        _ => {}
+                    }
+                }
+                if !q.assertions {
+                    for (idx, i) in raw_instances.into_iter().enumerate() {
+                        if idx & 255 == 0 {
+                            poll(EntityBodyPhase::Render)?;
+                        }
                         if !each(i) {
                             break;
                         }
                     }
                 }
-                j["class"] = json!({
-                    "superClasses": ces(onto.super_classes(&c)),
-                    "subClasses": ces(onto.sub_classes(&c)),
-                    "equivalentClasses": ces(onto.equivalent_classes(&c)),
-                    "disjointClasses": ces(onto.disjoint_classes(&c)),
-                    "disjointUnions": onto.disjoint_unions(&c).into_iter().map(|cs| ces(cs.into_iter().collect())).collect::<Vec<_>>(),
-                    "keys": onto.keys(&c).into_iter().map(|(ps, ds)| json!({
-                        "objectProperties": opes(ps.into_iter().collect()),
-                        "dataProperties": ds.iter().map(|d| d.as_str()).collect::<Vec<_>>(),
-                    })).collect::<Vec<_>>(),
-                    "instances": instances,
-                });
+                let super_classes = render_polled(&raw_super, &mut poll, |x| ce_json(x, r))?;
+                let sub_classes = render_polled(&raw_sub, &mut poll, |x| ce_json(x, r))?;
+                let equivalent_classes = render_polled(&raw_eq, &mut poll, |x| ce_json(x, r))?;
+                let disjoint_classes = render_polled(&raw_disj, &mut poll, |x| ce_json(x, r))?;
+                let mut disjoint_unions = Vec::with_capacity(raw_disj_unions.len());
+                let mut prev_union: Option<&sparkles_owl::Multiset<ClassExpression>> = None;
+                for (idx, cs) in raw_disj_unions.into_iter().enumerate() {
+                    if idx & 255 == 0 {
+                        poll(EntityBodyPhase::Render)?;
+                    }
+                    if let Some(prev) = prev_union
+                        && iters_eq_polled(prev.iter(), cs.iter(), &mut poll)?
+                    {
+                        continue;
+                    }
+                    prev_union = Some(cs);
+                    disjoint_unions.push(render_polled(cs.iter(), &mut poll, |x| ce_json(x, r))?);
+                }
+                let mut keys = Vec::with_capacity(raw_keys.len());
+                let mut prev_key: Option<(
+                    &BTreeSet<ObjectPropertyExpression>,
+                    &BTreeSet<sparkles_owl::DataProperty>,
+                )> = None;
+                for (idx, (ps, ds)) in raw_keys.into_iter().enumerate() {
+                    if idx & 255 == 0 {
+                        poll(EntityBodyPhase::Render)?;
+                    }
+                    if let Some((prev_ps, prev_ds)) = prev_key
+                        && iters_eq_polled(prev_ps.iter(), ps.iter(), &mut poll)?
+                        && iters_eq_polled(prev_ds.iter(), ds.iter(), &mut poll)?
+                    {
+                        continue;
+                    }
+                    prev_key = Some((ps, ds));
+                    keys.push(json_obj([
+                        (
+                            "objectProperties",
+                            render_polled(ps.iter(), &mut poll, |x| ope_json(x, r))?,
+                        ),
+                        (
+                            "dataProperties",
+                            render_polled(ds.iter(), &mut poll, |d| J::from(d.as_str()))?,
+                        ),
+                    ]));
+                }
+                j["class"] = json_obj([
+                    ("superClasses", super_classes),
+                    ("subClasses", sub_classes),
+                    ("equivalentClasses", equivalent_classes),
+                    ("disjointClasses", disjoint_classes),
+                    ("disjointUnions", J::Array(disjoint_unions)),
+                    ("keys", J::Array(keys)),
+                    ("instances", J::Array(instances)),
+                ]);
             }
             EntityKind::ObjectProperty => {
-                let p = sparkles_owl::ObjectProperty::new(iri);
-                j["objectProperty"] = json!({
-                    "domains": ces(onto.object_property_domains(&p)),
-                    "ranges": ces(onto.object_property_ranges(&p)),
-                    "superProperties": opes(onto.super_object_properties(&p)),
-                    "subProperties": onto.sub_object_properties(&p).iter().map(|x| sub_ope_json(x, r)).collect::<Vec<_>>(),
-                    "equivalentProperties": opes(onto.equivalent_object_properties(&p)),
-                    "disjointProperties": opes(onto.disjoint_object_properties(&p)),
-                    "inverseProperties": opes(onto.inverse_object_properties(&p)),
-                    "characteristics": onto.object_property_characteristics(&p).iter().map(|t| t.name()).collect::<Vec<_>>(),
-                });
+                let p = ObjectPropertyExpression::from(sparkles_owl::ObjectProperty::new(iri));
+                let mut raw_domains: BTreeSet<ClassExpression> = BTreeSet::new();
+                let mut raw_ranges: BTreeSet<ClassExpression> = BTreeSet::new();
+                let mut raw_super: BTreeSet<ObjectPropertyExpression> = BTreeSet::new();
+                let mut raw_sub: BTreeSet<SubObjectPropertyExpression> = BTreeSet::new();
+                let mut raw_eq: BTreeSet<ObjectPropertyExpression> = BTreeSet::new();
+                let mut raw_disj: BTreeSet<ObjectPropertyExpression> = BTreeSet::new();
+                let mut raw_inv: BTreeSet<ObjectPropertyExpression> = BTreeSet::new();
+                let mut raw_chars: BTreeSet<AxiomType> = BTreeSet::new();
+                for (idx, ax) in onto.axiom_set().enumerate() {
+                    if idx & 255 == 0 {
+                        poll(EntityBodyPhase::StructuralScan)?;
+                    }
+                    match &ax.kind {
+                        AxiomKind::ObjectPropertyDomain(x, c) if *x == p => {
+                            raw_domains.insert(c.clone());
+                        }
+                        AxiomKind::ObjectPropertyRange(x, c) if *x == p => {
+                            raw_ranges.insert(c.clone());
+                        }
+                        AxiomKind::SubObjectPropertyOf(a, b) => {
+                            if let SubObjectPropertyExpression::Expression(x) = a
+                                && *x == p
+                            {
+                                raw_super.insert(b.clone());
+                            }
+                            if *b == p {
+                                raw_sub.insert(a.clone());
+                            }
+                        }
+                        AxiomKind::EquivalentObjectProperties(ps) => {
+                            extend_other_set(&mut raw_eq, ps, &p, &mut poll)?;
+                        }
+                        AxiomKind::DisjointObjectProperties(ps) => {
+                            extend_other_operands(&mut raw_disj, ps, &p, &mut poll)?;
+                        }
+                        AxiomKind::InverseObjectProperties(a, b) => {
+                            if *a == p {
+                                raw_inv.insert(b.clone());
+                            }
+                            if *b == p {
+                                raw_inv.insert(a.clone());
+                            }
+                        }
+                        AxiomKind::FunctionalObjectProperty(x)
+                        | AxiomKind::InverseFunctionalObjectProperty(x)
+                        | AxiomKind::ReflexiveObjectProperty(x)
+                        | AxiomKind::IrreflexiveObjectProperty(x)
+                        | AxiomKind::SymmetricObjectProperty(x)
+                        | AxiomKind::AsymmetricObjectProperty(x)
+                        | AxiomKind::TransitiveObjectProperty(x)
+                            if *x == p =>
+                        {
+                            raw_chars.insert(ax.axiom_type());
+                        }
+                        _ => {}
+                    }
+                }
+                j["objectProperty"] = json_obj([
+                    (
+                        "domains",
+                        render_polled(&raw_domains, &mut poll, |x| ce_json(x, r))?,
+                    ),
+                    (
+                        "ranges",
+                        render_polled(&raw_ranges, &mut poll, |x| ce_json(x, r))?,
+                    ),
+                    (
+                        "superProperties",
+                        render_polled(&raw_super, &mut poll, |x| ope_json(x, r))?,
+                    ),
+                    (
+                        "subProperties",
+                        render_polled(&raw_sub, &mut poll, |x| sub_ope_json(x, r))?,
+                    ),
+                    (
+                        "equivalentProperties",
+                        render_polled(&raw_eq, &mut poll, |x| ope_json(x, r))?,
+                    ),
+                    (
+                        "disjointProperties",
+                        render_polled(&raw_disj, &mut poll, |x| ope_json(x, r))?,
+                    ),
+                    (
+                        "inverseProperties",
+                        render_polled(&raw_inv, &mut poll, |x| ope_json(x, r))?,
+                    ),
+                    (
+                        "characteristics",
+                        render_polled(&raw_chars, &mut poll, |t| J::from(t.name()))?,
+                    ),
+                ]);
             }
             EntityKind::DataProperty => {
                 let p = sparkles_owl::DataProperty::new(iri);
-                let dps = |v: Vec<sparkles_owl::DataProperty>| -> J {
-                    v.iter().map(|d| J::from(d.as_str())).collect()
-                };
-                j["dataProperty"] = json!({
-                    "domains": ces(onto.data_property_domains(&p)),
-                    "ranges": onto.data_property_ranges(&p).iter().map(|d| dr_json(d, r)).collect::<Vec<_>>(),
-                    "superProperties": dps(onto.super_data_properties(&p)),
-                    "subProperties": dps(onto.sub_data_properties(&p)),
-                    "equivalentProperties": dps(onto.equivalent_data_properties(&p)),
-                    "disjointProperties": dps(onto.disjoint_data_properties(&p)),
-                    "functional": onto.is_functional_data_property(&p),
-                });
+                let mut raw_domains: BTreeSet<ClassExpression> = BTreeSet::new();
+                let mut raw_ranges: BTreeSet<DataRange> = BTreeSet::new();
+                let mut raw_super: BTreeSet<sparkles_owl::DataProperty> = BTreeSet::new();
+                let mut raw_sub: BTreeSet<sparkles_owl::DataProperty> = BTreeSet::new();
+                let mut raw_eq: BTreeSet<sparkles_owl::DataProperty> = BTreeSet::new();
+                let mut raw_disj: BTreeSet<sparkles_owl::DataProperty> = BTreeSet::new();
+                let mut functional = false;
+                for (idx, ax) in onto.axiom_set().enumerate() {
+                    if idx & 255 == 0 {
+                        poll(EntityBodyPhase::StructuralScan)?;
+                    }
+                    match &ax.kind {
+                        AxiomKind::DataPropertyDomain(x, c) if *x == p => {
+                            raw_domains.insert(c.clone());
+                        }
+                        AxiomKind::DataPropertyRange(x, dr) if *x == p => {
+                            raw_ranges.insert(dr.clone());
+                        }
+                        AxiomKind::SubDataPropertyOf(a, b) => {
+                            if *a == p {
+                                raw_super.insert(b.clone());
+                            }
+                            if *b == p {
+                                raw_sub.insert(a.clone());
+                            }
+                        }
+                        AxiomKind::EquivalentDataProperties(ps) => {
+                            extend_other_set(&mut raw_eq, ps, &p, &mut poll)?;
+                        }
+                        AxiomKind::DisjointDataProperties(ps) => {
+                            extend_other_operands(&mut raw_disj, ps, &p, &mut poll)?;
+                        }
+                        AxiomKind::FunctionalDataProperty(x) if *x == p => {
+                            functional = true;
+                        }
+                        _ => {}
+                    }
+                }
+                j["dataProperty"] = json_obj([
+                    (
+                        "domains",
+                        render_polled(&raw_domains, &mut poll, |x| ce_json(x, r))?,
+                    ),
+                    (
+                        "ranges",
+                        render_polled(&raw_ranges, &mut poll, |d| dr_json(d, r))?,
+                    ),
+                    (
+                        "superProperties",
+                        render_polled(&raw_super, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    (
+                        "subProperties",
+                        render_polled(&raw_sub, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    (
+                        "equivalentProperties",
+                        render_polled(&raw_eq, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    (
+                        "disjointProperties",
+                        render_polled(&raw_disj, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    ("functional", J::Bool(functional)),
+                ]);
             }
             EntityKind::AnnotationProperty => {
                 let p = sparkles_owl::AnnotationProperty::new(iri);
-                let aps = |v: Vec<sparkles_owl::AnnotationProperty>| -> J {
-                    v.iter().map(|d| J::from(d.as_str())).collect()
-                };
-                j["annotationProperty"] = json!({
-                    "superProperties": aps(onto.super_annotation_properties(&p)),
-                    "subProperties": aps(onto.sub_annotation_properties(&p)),
-                    "domains": iris(onto.annotation_property_domains(&p)),
-                    "ranges": iris(onto.annotation_property_ranges(&p)),
-                });
+                let mut raw_super: BTreeSet<sparkles_owl::AnnotationProperty> = BTreeSet::new();
+                let mut raw_sub: BTreeSet<sparkles_owl::AnnotationProperty> = BTreeSet::new();
+                let mut raw_domains: BTreeSet<sparkles_owl::Iri> = BTreeSet::new();
+                let mut raw_ranges: BTreeSet<sparkles_owl::Iri> = BTreeSet::new();
+                for (idx, ax) in onto.axiom_set().enumerate() {
+                    if idx & 255 == 0 {
+                        poll(EntityBodyPhase::StructuralScan)?;
+                    }
+                    match &ax.kind {
+                        AxiomKind::SubAnnotationPropertyOf(a, b) => {
+                            if *a == p {
+                                raw_super.insert(b.clone());
+                            }
+                            if *b == p {
+                                raw_sub.insert(a.clone());
+                            }
+                        }
+                        AxiomKind::AnnotationPropertyDomain(x, d) if *x == p => {
+                            raw_domains.insert(d.clone());
+                        }
+                        AxiomKind::AnnotationPropertyRange(x, d) if *x == p => {
+                            raw_ranges.insert(d.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                j["annotationProperty"] = json_obj([
+                    (
+                        "superProperties",
+                        render_polled(&raw_super, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    (
+                        "subProperties",
+                        render_polled(&raw_sub, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    (
+                        "domains",
+                        render_polled(&raw_domains, &mut poll, |x| J::from(x.as_str()))?,
+                    ),
+                    (
+                        "ranges",
+                        render_polled(&raw_ranges, &mut poll, |x| J::from(x.as_str()))?,
+                    ),
+                ]);
             }
             EntityKind::Datatype => {
                 let d = sparkles_owl::Datatype::new(iri);
-                j["datatype"] = json!({
-                    "definitions": onto.datatype_definitions(&d).iter().map(|x| dr_json(x, r)).collect::<Vec<_>>(),
-                });
+                let mut raw_defs: BTreeSet<DataRange> = BTreeSet::new();
+                for (idx, ax) in onto.axiom_set().enumerate() {
+                    if idx & 255 == 0 {
+                        poll(EntityBodyPhase::StructuralScan)?;
+                    }
+                    if let AxiomKind::DatatypeDefinition(x, dr) = &ax.kind
+                        && *x == d
+                    {
+                        raw_defs.insert(dr.clone());
+                    }
+                }
+                j["datatype"] = json_obj([(
+                    "definitions",
+                    render_polled(&raw_defs, &mut poll, |x| dr_json(x, r))?,
+                )]);
             }
             EntityKind::NamedIndividual => {
                 let i = Individual::named(iri);
                 let mut types: Vec<J> = Vec::new();
                 let mut assertions: Vec<J> = Vec::new();
-                if q.assertions {
+                let (same, different) = if q.assertions {
                     let mut seen: BTreeSet<ClassExpression> = BTreeSet::new();
-                    o.types_of(&i, opts, |c, _| {
-                        if seen.insert(c.clone()) {
-                            if types.len() >= q.limit {
+                    o.types_of_with_poll(
+                        &i,
+                        opts,
+                        |c, _| {
+                            if seen.insert(c.clone()) {
+                                if types.len() >= q.limit {
+                                    truncated = true;
+                                    return Ok(false);
+                                }
+                                types.push(ce_json(&c, r));
+                            }
+                            Ok(true)
+                        },
+                        |_| poll(EntityBodyPhase::AssertionPrepass),
+                    )?;
+                    o.property_assertions_with_poll(
+                        &i,
+                        opts,
+                        |ax, g| {
+                            if assertions.len() >= q.limit {
                                 truncated = true;
                                 return Ok(false);
                             }
-                            types.push(ce_json(&c, r));
-                        }
-                        Ok(true)
-                    })?;
-                    o.property_assertions(&i, opts, |ax, g| {
-                        if assertions.len() >= q.limit {
-                            truncated = true;
-                            return Ok(false);
-                        }
-                        assertions.push(axiom_json(&ax, Some(o.graph_name(g)), r));
-                        Ok(true)
-                    })?;
-                } else {
-                    for c in onto.types(&i) {
-                        if types.len() >= q.limit {
-                            truncated = true;
-                            break;
-                        }
-                        types.push(ce_json(&c, r));
-                    }
-                    for ax in onto.property_assertions(&i) {
-                        if assertions.len() >= q.limit {
-                            truncated = true;
-                            break;
-                        }
-                        let g = onto
-                            .axioms
-                            .get(&ax)
-                            .and_then(|v| v.first())
-                            .map(|x| x.graph);
-                        assertions.push(axiom_json(&ax, g.map(|g| o.graph_name(g)), r));
-                    }
-                }
-                let (same, different) = if q.assertions {
+                            assertions.push(axiom_json(ax, Some(o.graph_name(g)), r));
+                            Ok(true)
+                        },
+                        |_| poll(EntityBodyPhase::AssertionPrepass),
+                    )?;
                     let mut same: BTreeSet<Individual> = BTreeSet::new();
                     let mut different: BTreeSet<Individual> = BTreeSet::new();
                     // each list fills to the limit on its own, and the stream stops
                     // once both are cut
                     let (mut same_cut, mut different_cut) = (false, false);
-                    o.equalities(&i, opts, |ax, _| {
-                        match &ax.kind {
-                            AxiomKind::SameIndividual(set) => {
-                                for x in set.iter().filter(|x| **x != i) {
-                                    if same.contains(x) {
-                                        continue;
+                    o.equalities_with_poll(
+                        &i,
+                        opts,
+                        |ax, _, p| {
+                            match &ax.kind {
+                                AxiomKind::SameIndividual(set) => {
+                                    for (idx, x) in set.iter().filter(|x| **x != i).enumerate() {
+                                        if idx & 255 == 0 {
+                                            p()?;
+                                        }
+                                        if same.contains(x) {
+                                            continue;
+                                        }
+                                        if same.len() >= q.limit {
+                                            same_cut = true;
+                                            truncated = true;
+                                            break;
+                                        }
+                                        same.insert(x.clone());
                                     }
-                                    if same.len() >= q.limit {
-                                        same_cut = true;
-                                        truncated = true;
-                                        break;
-                                    }
-                                    same.insert(x.clone());
                                 }
-                            }
-                            AxiomKind::DifferentIndividuals(bag) => {
-                                let mut skipped = false;
-                                for x in bag.iter().filter(|x| {
-                                    if !skipped && **x == i {
-                                        skipped = true;
-                                        false
-                                    } else {
-                                        true
+                                AxiomKind::DifferentIndividuals(bag) => {
+                                    let mut skipped = false;
+                                    for (idx, x) in bag
+                                        .iter()
+                                        .filter(|x| {
+                                            if !skipped && **x == i {
+                                                skipped = true;
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        })
+                                        .enumerate()
+                                    {
+                                        if idx & 255 == 0 {
+                                            p()?;
+                                        }
+                                        if different.contains(x) {
+                                            continue;
+                                        }
+                                        if different.len() >= q.limit {
+                                            different_cut = true;
+                                            truncated = true;
+                                            break;
+                                        }
+                                        different.insert(x.clone());
                                     }
-                                }) {
-                                    if different.contains(x) {
-                                        continue;
-                                    }
-                                    if different.len() >= q.limit {
-                                        different_cut = true;
-                                        truncated = true;
-                                        break;
-                                    }
-                                    different.insert(x.clone());
                                 }
+                                _ => return Ok(true),
                             }
-                            _ => return Ok(true),
-                        }
-                        Ok(!(same_cut && different_cut))
-                    })?;
-                    (same.into_iter().collect(), different.into_iter().collect())
+                            Ok(!(same_cut && different_cut))
+                        },
+                        |_| poll(EntityBodyPhase::AssertionPrepass),
+                    )?;
+                    (same, different)
                 } else {
-                    (onto.same_individuals(&i), onto.different_individuals(&i))
+                    let mut raw_types: BTreeSet<ClassExpression> = BTreeSet::new();
+                    let mut raw_assertions: BTreeSet<&Axiom> = BTreeSet::new();
+                    let mut same: BTreeSet<Individual> = BTreeSet::new();
+                    let mut different: BTreeSet<Individual> = BTreeSet::new();
+                    for (idx, ax) in onto.axiom_set().enumerate() {
+                        if idx & 255 == 0 {
+                            poll(EntityBodyPhase::StructuralScan)?;
+                        }
+                        match &ax.kind {
+                            AxiomKind::ClassAssertion(c, x) if *x == i => {
+                                raw_types.insert(c.clone());
+                            }
+                            AxiomKind::ObjectPropertyAssertion(_, s, _)
+                            | AxiomKind::NegativeObjectPropertyAssertion(_, s, _)
+                            | AxiomKind::DataPropertyAssertion(_, s, _)
+                            | AxiomKind::NegativeDataPropertyAssertion(_, s, _)
+                                if *s == i =>
+                            {
+                                raw_assertions.insert(ax);
+                            }
+                            AxiomKind::SameIndividual(is) => {
+                                extend_other_set(&mut same, is, &i, &mut poll)?;
+                            }
+                            AxiomKind::DifferentIndividuals(is) => {
+                                extend_other_operands(&mut different, is, &i, &mut poll)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    for (idx, c) in raw_types.iter().enumerate() {
+                        if idx & 255 == 0 {
+                            poll(EntityBodyPhase::Render)?;
+                        }
+                        if types.len() >= q.limit {
+                            truncated = true;
+                            break;
+                        }
+                        types.push(ce_json(c, r));
+                    }
+                    for (idx, ax) in raw_assertions.iter().enumerate() {
+                        if idx & 255 == 0 {
+                            poll(EntityBodyPhase::Render)?;
+                        }
+                        if assertions.len() >= q.limit {
+                            truncated = true;
+                            break;
+                        }
+                        let g = onto.axioms.get(ax).and_then(|v| v.first()).map(|x| x.graph);
+                        assertions.push(axiom_json(ax, g.map(|g| o.graph_name(g)), r));
+                    }
+                    (same, different)
                 };
-                j["namedIndividual"] = json!({
-                    "types": types,
-                    "sameIndividuals": same.iter().map(|x| individual_json(x, r)).collect::<Vec<_>>(),
-                    "differentIndividuals": different.iter().map(|x| individual_json(x, r)).collect::<Vec<_>>(),
-                    "assertions": assertions,
-                });
+                j["namedIndividual"] = json_obj([
+                    ("types", J::Array(types)),
+                    (
+                        "sameIndividuals",
+                        render_polled(&same, &mut poll, |x| individual_json(x, r))?,
+                    ),
+                    (
+                        "differentIndividuals",
+                        render_polled(&different, &mut poll, |x| individual_json(x, r))?,
+                    ),
+                    ("assertions", J::Array(assertions)),
+                ]);
             }
         }
     }
@@ -2720,4 +3220,536 @@ fn decode_argument_object(
         return Err(bad(format!("duplicate selector '{key}'")));
     }
     Ok(J::Object(args.value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    fn large_subclass_dataset(n: usize) -> Dataset {
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex.org/> .\n\
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             ex:Root a owl:Class .\n",
+        );
+        for i in 0..n {
+            let _ = writeln!(ttl, "ex:C{i} a owl:Class ; rdfs:subClassOf ex:Root .");
+        }
+        let ds = Dataset::memory();
+        ds.load_str(&ttl, oxrdfio::RdfFormat::Turtle).unwrap();
+        ds
+    }
+
+    #[test]
+    fn axiom_page_stops_mid_scan_when_cancelled() {
+        let ds = large_subclass_dataset(800);
+        let req = OntologyRequest::default();
+        let opts = QueryOptions::default();
+        let o = ds.ontology().open(&req, &opts).unwrap();
+        assert!(o.ontology.axioms.len() >= 1000);
+        let q = AxiomQuery {
+            limit: 1,
+            ..Default::default()
+        };
+
+        let mut full_polls = 0usize;
+        let full = axiom_page_with_poll(&o, &q, &opts, || {
+            full_polls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(full.items.len(), 1);
+        assert!(
+            full_polls >= 4,
+            "expected >= 4 poll windows, got {full_polls}"
+        );
+
+        let mut stopped_polls = 0usize;
+        let Err(err) = axiom_page_with_poll(&o, &q, &opts, || {
+            stopped_polls += 1;
+            if stopped_polls == 2 {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        }) else {
+            panic!("mid-scan cancellation must stop axiom_page");
+        };
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(stopped_polls, 2);
+        assert!(stopped_polls < full_polls);
+    }
+
+    #[test]
+    fn entity_body_stops_mid_structural_scan_and_render_when_cancelled() {
+        let ds = large_subclass_dataset(800);
+        let req = OntologyRequest::default();
+        let opts = QueryOptions::default();
+        let o = ds.ontology().open(&req, &opts).unwrap();
+        let axiom_count = o.ontology.axioms.len();
+        assert!(axiom_count >= 1000);
+        let r = renderer(&ds);
+        let q = EntityQuery {
+            iri: "http://ex.org/Root".to_string(),
+            kind: Some(EntityKind::Class),
+            assertions: false,
+            limit: 1,
+        };
+
+        let mut full_structural_polls = 0usize;
+        let mut full_render_polls = 0usize;
+        let body = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::StructuralScan => full_structural_polls += 1,
+                EntityBodyPhase::Render => full_render_polls += 1,
+                EntityBodyPhase::AnnotationsScan
+                | EntityBodyPhase::OperandScan
+                | EntityBodyPhase::AssertionPrepass => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(body["class"]["subClasses"].as_array().unwrap().len(), 800);
+        assert!(
+            full_structural_polls >= 5,
+            "expected >= 5 structural-scan polls, got {full_structural_polls}"
+        );
+        assert!(
+            full_render_polls >= 4,
+            "expected >= 4 render polls, got {full_render_polls}"
+        );
+
+        // Cancel strictly inside the Class structural scan (3rd structural poll = idx 256,
+        // after 1 pre-kind poll and 1 idx==0 poll), before rendering starts.
+        let mut structural_polls = 0usize;
+        let mut render_polls = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::StructuralScan => {
+                    structural_polls += 1;
+                    if structural_polls == 3 {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                EntityBodyPhase::Render => render_polls += 1,
+                EntityBodyPhase::AnnotationsScan
+                | EntityBodyPhase::OperandScan
+                | EntityBodyPhase::AssertionPrepass => {}
+            }
+            Ok(())
+        })
+        .expect_err("mid-structural-scan cancellation must stop entity_body");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(structural_polls, 3);
+        assert!(structural_polls < full_structural_polls);
+        assert_eq!(render_polls, 0, "must stop before rendering starts");
+
+        // Cancel strictly inside the subClasses render loop (2nd render poll = idx 256),
+        // after the full structural scan completes.
+        let mut structural_polls = 0usize;
+        let mut render_polls = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::StructuralScan => structural_polls += 1,
+                EntityBodyPhase::Render => {
+                    render_polls += 1;
+                    if render_polls == 2 {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                EntityBodyPhase::AnnotationsScan
+                | EntityBodyPhase::OperandScan
+                | EntityBodyPhase::AssertionPrepass => {}
+            }
+            Ok(())
+        })
+        .expect_err("mid-render cancellation must stop entity_body");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(structural_polls, full_structural_polls);
+        assert_eq!(render_polls, 2);
+        assert!(render_polls < full_render_polls);
+    }
+
+    #[test]
+    fn entity_body_stops_mid_wide_disjoint_operand_scan_when_cancelled() {
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex.org/> .\n\
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             ex:Target a owl:Class .\n\
+             [] a owl:AllDisjointClasses ; owl:members ( ",
+        );
+        for _ in 0..800 {
+            ttl.push_str("ex:Target ");
+        }
+        ttl.push_str(") .\n");
+        let ds = Dataset::memory();
+        ds.load_str(&ttl, oxrdfio::RdfFormat::Turtle).unwrap();
+        let req = OntologyRequest::default();
+        let opts = QueryOptions::default();
+        let o = ds.ontology().open(&req, &opts).unwrap();
+        assert_eq!(
+            o.ontology.axioms.len(),
+            2,
+            "expected declaration + single wide AllDisjointClasses axiom"
+        );
+        let r = renderer(&ds);
+        let q = EntityQuery {
+            iri: "http://ex.org/Target".to_string(),
+            kind: Some(EntityKind::Class),
+            assertions: false,
+            limit: 1,
+        };
+
+        let mut full_operand_polls = 0usize;
+        let body = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            if phase == EntityBodyPhase::OperandScan {
+                full_operand_polls += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            body["class"]["disjointClasses"].as_array().unwrap().len(),
+            1
+        );
+        assert!(
+            full_operand_polls >= 4,
+            "expected >= 4 operand-scan polls for 800-member disjointness list, got {full_operand_polls}"
+        );
+
+        let mut operand_polls = 0usize;
+        let mut render_polls = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::OperandScan => {
+                    operand_polls += 1;
+                    if operand_polls == 2 {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                EntityBodyPhase::Render => render_polls += 1,
+                EntityBodyPhase::AnnotationsScan
+                | EntityBodyPhase::StructuralScan
+                | EntityBodyPhase::AssertionPrepass => {}
+            }
+            Ok(())
+        })
+        .expect_err("mid-operand-scan cancellation must stop entity_body");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(operand_polls, 2);
+        assert!(operand_polls < full_operand_polls);
+        assert_eq!(render_polls, 0, "must stop before rendering starts");
+    }
+
+    #[test]
+    fn entity_body_stops_mid_wide_disjoint_union_head_when_cancelled() {
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex.org/> .\n\
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             ex:Head a owl:Class .\n\
+             ex:Member a owl:Class .\n\
+             ex:Head owl:disjointUnionOf _:l1 , _:l2 .\n\
+             _:l1 rdf:first ex:Member ; rdf:rest ( ",
+        );
+        let mut list = String::new();
+        for _ in 0..800 {
+            list.push_str("ex:Member ");
+        }
+        ttl.push_str(&list);
+        ttl.push_str(") .\n_:l2 rdf:first ex:Member ; rdf:rest ( ");
+        ttl.push_str(&list);
+        ttl.push_str(") .\n[] a owl:Axiom ; owl:annotatedSource ex:Head ; owl:annotatedProperty owl:disjointUnionOf ; owl:annotatedTarget _:l2 ; rdfs:comment \"dup\" .\n");
+        let ttl = format!(
+            "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n{ttl}"
+        );
+        let ds = Dataset::memory();
+        ds.load_str(&ttl, oxrdfio::RdfFormat::Turtle).unwrap();
+        let req = OntologyRequest::default();
+        let opts = QueryOptions::default();
+        let o = ds.ontology().open(&req, &opts).unwrap();
+        assert_eq!(
+            o.ontology.axioms.len(),
+            4,
+            "expected two declarations + two structurally equal DisjointUnion axioms with distinct annotations"
+        );
+        let r = renderer(&ds);
+        let q = EntityQuery {
+            iri: "http://ex.org/Head".to_string(),
+            kind: Some(EntityKind::Class),
+            assertions: false,
+            limit: 1,
+        };
+
+        let mut full_operand_polls = 0usize;
+        let mut full_render_polls = 0usize;
+        let body = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::OperandScan => full_operand_polls += 1,
+                EntityBodyPhase::Render => full_render_polls += 1,
+                EntityBodyPhase::AnnotationsScan
+                | EntityBodyPhase::StructuralScan
+                | EntityBodyPhase::AssertionPrepass => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            body["class"]["disjointUnions"].as_array().unwrap().len(),
+            1,
+            "duplicate wide unions must deduplicate to one entry"
+        );
+        assert_eq!(
+            body["class"]["disjointUnions"][0].as_array().unwrap().len(),
+            801
+        );
+        assert!(
+            full_operand_polls >= 4,
+            "expected >= 4 deduplication comparison polls via iters_eq_polled, got {full_operand_polls}"
+        );
+        assert!(
+            full_render_polls >= 5,
+            "expected >= 5 render polls for 801-member disjointUnionOf, got {full_render_polls}"
+        );
+
+        // Cancel strictly inside iters_eq_polled deduplication (2nd operand poll = index 256).
+        let mut operand_polls = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            if phase == EntityBodyPhase::OperandScan {
+                operand_polls += 1;
+                if operand_polls == 2 {
+                    return Err(Error::Cancelled);
+                }
+            }
+            Ok(())
+        })
+        .expect_err("mid-deduplication cancellation must stop entity_body");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(operand_polls, 2);
+        assert!(operand_polls < full_operand_polls);
+
+        // Cancel strictly inside member rendering (3rd render poll).
+        let mut render_polls = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            if phase == EntityBodyPhase::Render {
+                render_polls += 1;
+                if render_polls == 3 {
+                    return Err(Error::Cancelled);
+                }
+            }
+            Ok(())
+        })
+        .expect_err("mid-disjoint-union-member render cancellation must stop entity_body");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(render_polls, 3);
+        assert!(render_polls < full_render_polls);
+    }
+
+    #[test]
+    fn entity_body_asserted_streams_stop_mid_eager_prepass_with_no_matches() {
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex.org/> .\n\
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             ex:Root a owl:Class .\n\
+             ex:EmptyClass a owl:Class .\n\
+             ex:Lonely a owl:NamedIndividual .\n",
+        );
+        for i in 0..800 {
+            let _ = writeln!(ttl, "ex:C{i} a owl:Class ; rdfs:subClassOf ex:Root .");
+        }
+        let ds = Dataset::memory();
+        ds.load_str(&ttl, oxrdfio::RdfFormat::Turtle).unwrap();
+        let req = OntologyRequest::default();
+        let opts = QueryOptions::default();
+        let o = ds.ontology().open(&req, &opts).unwrap();
+        let scan_windows = o.ontology.axioms.len().div_ceil(256);
+        assert!(scan_windows >= 4);
+        let r = renderer(&ds);
+
+        // Class report with assertions=true and zero matching instances must poll during
+        // Opened::instances's eager axiom prepass and stop before visiting all axioms.
+        let class_q = EntityQuery {
+            iri: "http://ex.org/EmptyClass".to_string(),
+            kind: Some(EntityKind::Class),
+            assertions: true,
+            limit: 1,
+        };
+        let mut full_class_prepass = 0usize;
+        entity_body_with_poll("t", &o, &req, &r, &class_q, &opts, |phase| {
+            if phase == EntityBodyPhase::AssertionPrepass {
+                full_class_prepass += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(full_class_prepass, scan_windows);
+        let mut class_prepass = 0usize;
+        let mut class_render = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &class_q, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::AssertionPrepass => {
+                    class_prepass += 1;
+                    if class_prepass == 2 {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                EntityBodyPhase::Render => class_render += 1,
+                EntityBodyPhase::AnnotationsScan
+                | EntityBodyPhase::StructuralScan
+                | EntityBodyPhase::OperandScan => {}
+            }
+            Ok(())
+        })
+        .expect_err("mid-prepass cancellation must stop asserted class report");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(class_prepass, 2);
+        assert!(class_prepass < full_class_prepass);
+        assert_eq!(class_render, 0);
+
+        // Individual report with assertions=true and zero matching assertions must poll
+        // across all three eager prepasses: types_of, property_assertions, and equalities.
+        let ind_q = EntityQuery {
+            iri: "http://ex.org/Lonely".to_string(),
+            kind: Some(EntityKind::NamedIndividual),
+            assertions: true,
+            limit: 1,
+        };
+        let mut full_ind_prepass = 0usize;
+        entity_body_with_poll("t", &o, &req, &r, &ind_q, &opts, |phase| {
+            if phase == EntityBodyPhase::AssertionPrepass {
+                full_ind_prepass += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            full_ind_prepass,
+            3 * scan_windows,
+            "expected exact poll count across types_of + property_assertions + equalities"
+        );
+        for target in [2, scan_windows + 2, 2 * scan_windows + 2] {
+            let mut ind_prepass = 0usize;
+            let err = entity_body_with_poll("t", &o, &req, &r, &ind_q, &opts, |phase| {
+                if phase == EntityBodyPhase::AssertionPrepass {
+                    ind_prepass += 1;
+                    if ind_prepass == target {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                Ok(())
+            })
+            .expect_err("mid-prepass cancellation must stop asserted individual report");
+            assert!(matches!(err, Error::Cancelled), "got {err:?}");
+            assert_eq!(ind_prepass, target);
+        }
+
+        // Public wrapper with relative timeout=0 must anchor before prepass polling,
+        // even for an individual missing from the dictionary.
+        let missing = Individual::named("http://ex.org/NotInDictionary");
+        let zero_timeout = QueryOptions {
+            timeout: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        };
+        let err = o
+            .equalities(&missing, &zero_timeout, |_, _| Ok(true))
+            .expect_err("relative timeout=0 must expire during equalities prepass");
+        assert!(matches!(err, Error::Timeout), "got {err:?}");
+    }
+
+    #[test]
+    fn entity_body_asserted_wide_all_different_stops_mid_operand_scan() {
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex.org/> .\n\
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             ex:I0 a owl:NamedIndividual .\n\
+             [] a owl:AllDifferent ; owl:distinctMembers ( ex:I0 ",
+        );
+        for i in 1..800 {
+            let _ = write!(ttl, "ex:I{i} ");
+        }
+        ttl.push_str(") .\n");
+        let ds = Dataset::memory();
+        ds.load_str(&ttl, oxrdfio::RdfFormat::Turtle).unwrap();
+        let req = OntologyRequest::default();
+        let opts = QueryOptions::default();
+        let o = ds.ontology().open(&req, &opts).unwrap();
+        let r = renderer(&ds);
+
+        // With limit=1, the report borrows the eager DifferentIndividuals axiom and
+        // stops after reaching limit=1 without walking all 800 members.
+        let q_limited = EntityQuery {
+            iri: "http://ex.org/I0".to_string(),
+            kind: Some(EntityKind::NamedIndividual),
+            assertions: true,
+            limit: 1,
+        };
+        let mut limited_polls = 0usize;
+        let body = entity_body_with_poll("t", &o, &req, &r, &q_limited, &opts, |phase| {
+            if phase == EntityBodyPhase::AssertionPrepass {
+                limited_polls += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            body["namedIndividual"]["differentIndividuals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(body["truncated"], true);
+        let scan_windows = o.ontology.axioms.len().div_ceil(256);
+        assert_eq!(
+            limited_polls,
+            3 * scan_windows + 1,
+            "limit=1 must stop after first operand poll without scanning remaining 799 members"
+        );
+
+        // With limit=1000, cancelling mid-operand-scan inside the wide AllDifferent
+        // stops before rendering.
+        let q_wide = EntityQuery {
+            iri: "http://ex.org/I0".to_string(),
+            kind: Some(EntityKind::NamedIndividual),
+            assertions: true,
+            limit: 1000,
+        };
+        let mut full_wide_polls = 0usize;
+        entity_body_with_poll("t", &o, &req, &r, &q_wide, &opts, |phase| {
+            if phase == EntityBodyPhase::AssertionPrepass {
+                full_wide_polls += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            full_wide_polls >= 3 * scan_windows + 4,
+            "expected >= 4 operand polls inside 800-member AllDifferent, got {full_wide_polls}"
+        );
+        let stop_at = 3 * scan_windows + 2;
+        let mut wide_polls = 0usize;
+        let mut render_polls = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &q_wide, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::AssertionPrepass => {
+                    wide_polls += 1;
+                    if wide_polls == stop_at {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                EntityBodyPhase::Render => render_polls += 1,
+                EntityBodyPhase::AnnotationsScan
+                | EntityBodyPhase::StructuralScan
+                | EntityBodyPhase::OperandScan => {}
+            }
+            Ok(())
+        })
+        .expect_err("mid-operand-scan cancellation must stop wide AllDifferent");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(wide_polls, stop_at);
+        assert!(wide_polls < full_wide_polls);
+        assert_eq!(render_polls, 0);
+    }
 }
