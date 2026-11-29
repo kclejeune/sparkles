@@ -779,18 +779,21 @@ mod tests {
         });
         assert!(eventually(|| pool.waiting() == 3));
         let ran = &AtomicUsize::new(0);
-        let claims = &AtomicUsize::new(0);
+        let first_claims = &AtomicUsize::new(0);
+        let second_claims = &AtomicUsize::new(0);
         // the first scope's helpers hold the three threads at a gate while a second scope
-        // asks for three more. The scope opens the gate before anything is asserted, and
-        // the gate's guard opens it during an unwind too, so that a wrong answer ends the
-        // test with a failed assertion rather than leave helpers waiting.
+        // asks for three more. The second scope opens the gate before it waits for its own
+        // helpers and before anything is asserted, and the gate's guard opens it during an
+        // unwind too, so that a wrong answer ends the test with a failed assertion rather
+        // than leave helpers waiting, also when the second scope's jobs wrongly queue
+        // behind the first scope's.
         let gate = &Gate::default();
         let (claimed, more, threads) = scope_in(Arc::clone(&pool), |s| {
             let open = gate.opener();
             let claimed = s.spawn_woken(
                 3,
                 || {
-                    claims.fetch_add(1, Ordering::SeqCst);
+                    first_claims.fetch_add(1, Ordering::SeqCst);
                 },
                 move || {
                     move || {
@@ -799,27 +802,29 @@ mod tests {
                     }
                 },
             );
-            let more = scope_in(Arc::clone(&pool), |inner| {
-                inner.spawn_woken(
+            let (more, threads) = scope_in(Arc::clone(&pool), |inner| {
+                let more = inner.spawn_woken(
                     3,
                     || {
-                        claims.fetch_add(1, Ordering::SeqCst);
+                        second_claims.fetch_add(1, Ordering::SeqCst);
                     },
                     move || {
                         move || {
                             ran.fetch_add(100, Ordering::SeqCst);
                         }
                     },
-                )
+                );
+                let threads = pool.threads();
+                drop(open);
+                (more, threads)
             });
-            let threads = pool.threads();
-            drop(open);
             (claimed, more, threads)
         });
         assert!(claimed);
         assert!(!more);
         assert_eq!(threads, 3);
-        assert_eq!(claims.load(Ordering::SeqCst), 1);
+        assert_eq!(first_claims.load(Ordering::SeqCst), 1);
+        assert_eq!(second_claims.load(Ordering::SeqCst), 0);
         assert_eq!(ran.load(Ordering::SeqCst), 3);
         assert_eq!(pool.threads(), 3);
         // two waiting threads are too few for three helpers
