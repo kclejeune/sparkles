@@ -123,11 +123,14 @@ page of run history charges it, so a record a gate admits is never passed over b
 history. The gate reads stored queries from a catalog opened before the merge takes the
 writer, and a lookup behind a stored-query write stops at the check's bound. The gate
 reads a suite up to its 1 MiB limit and digests a shapes graph up to 64 MiB of N-Triples
-without holding a joined copy. The gate's clock starts before it opens the stored-query
-catalog, the reading of SHACL shapes stops at a cancel as well as at the deadline, and a
+without holding a joined copy. The catalog is opened when the gate is installed, so the
+gate's clock covers no file read, the reading of SHACL shapes stops at a cancel as well as at the deadline, and a
 merge's wait for each branch's writer when it reads the heads stops at its cancel and
 deadline. That read waits for a pending group commit under the same controls and leaves
-the commit's own writer to write it. ShEx polls between its stages only, and [item 1455](../../ROADMAP.md) makes
+the commit's own writer to write it, unless that writer failed before writing it, when
+the read writes it as the next writer would. A budget too small for the compact
+verdicts refuses the merge, a gate budget is at most 64 MiB, and a gate past its own
+deadline at its last record refuses. ShEx polls between its stages only, and [item 1455](../../ROADMAP.md) makes
 the bounds configurable. A request merge stops when its client disconnects. A merge's
 dry run, through HTTP or MCP, returns the verdict it would merge under, and its merge
 fields describe the same source head. The task of a merge is visible only to callers who may read both branches

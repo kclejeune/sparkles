@@ -968,6 +968,13 @@ pub(crate) async fn gate_runs(
                 Ok(r.into_json(Some(&s)))
             })
             .collect::<sparkles::Result<Vec<J>>>()?;
+        // a page assembled after the deadline or the disconnect is no answer
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(sparkles::Error::Cancelled.into());
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(sparkles::Error::Timeout.into());
+        }
         Ok(json!({ "branch": branch, "runs": runs, "next": page.next }))
     })
     .await?;

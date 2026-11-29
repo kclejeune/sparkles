@@ -86,6 +86,11 @@ pub(super) struct Pending {
     /// what the quota counts for the commit until its fence writes it: its records and
     /// its new terms, released when the commit is dropped unwritten
     pub reserved: quota::Reservation,
+    /// While the commit is queued, its ticket has exactly two holders, this entry and
+    /// its committer, which keeps its own until its `wait` returns. A ticket that only
+    /// the queue holds belongs to a committer that unwound after enqueueing, and
+    /// [`Coordinator::await_led`] leads its fence. A sealed stage clones tickets only
+    /// once they leave the queue.
     pub ticket: Arc<Ticket>,
     /// what the write guard found, told to the guard once the commit is published
     pub validation: Option<Arc<crate::guard::ValidationSummary>>,
@@ -404,27 +409,44 @@ impl Coordinator {
         }
     }
 
-    /// Wait under `o` until the group is idle with nothing queued, without leading a
-    /// fence. A head read under a merge's controls uses it, since a fence it led would
-    /// write and synchronize inline, past those controls, while the merge holds another
-    /// writer. Every queued commit is led by its own committer, which enqueues under the
-    /// writer, releases it and then waits on its ticket, which leads the fence without the
-    /// writer. A failed group answers as [`drain`](Self::drain) does.
+    /// Wait under `o` until the group is idle with nothing queued, leading a fence only
+    /// for commits whose committers are gone. A head read under a merge's controls uses
+    /// it, since a fence it led would write and synchronize inline, past those controls,
+    /// while the merge holds another writer. Every queued commit is led by its own
+    /// committer, which enqueues under the writer, releases it and then waits on its
+    /// ticket, which leads the whole ready prefix without the writer. A committer that
+    /// unwound between enqueueing and waiting leaves a queue nobody leads, and the next
+    /// writer is meant to lead it, but this caller holds the writer. When no fence runs
+    /// and every queued ticket is held by the queue alone, it leads that fence itself, as
+    /// the next writer would, and only then does a fence run past its controls. A failed
+    /// group answers as [`drain`](Self::drain) does.
     pub fn await_led(&self, store: &Store, o: &crate::guard::WriteOptions) -> Result<()> {
         store.failpoint("group-settling");
         loop {
             o.check()?;
-            let mut s = self.state.lock();
-            if s.failed {
-                if !s.busy() {
-                    return Err(Error::Poisoned);
+            let orphaned = {
+                let mut s = self.state.lock();
+                if s.failed {
+                    if !s.busy() {
+                        return Err(Error::Poisoned);
+                    }
+                    false
+                } else if !s.busy() && s.queue.is_empty() {
+                    return Ok(());
+                } else if o.no_wait {
+                    return Err(Error::WriterBusy);
+                } else if !s.busy() && s.queue.iter().all(|p| Arc::strong_count(&p.ticket) == 1) {
+                    true
+                } else {
+                    self.changed.wait_for(&mut s, Duration::from_millis(20));
+                    false
                 }
-            } else if !s.busy() && s.queue.is_empty() {
-                return Ok(());
-            } else if o.no_wait {
-                return Err(Error::WriterBusy);
+            };
+            if orphaned {
+                // The fence leads the orphaned prefix. A failure is seen as the failed
+                // state on the next turn, as in `drain`.
+                let _ = self.drive(store, None);
             }
-            self.changed.wait_for(&mut s, Duration::from_millis(20));
         }
     }
 
@@ -1167,6 +1189,8 @@ impl WriteTxn<'_> {
                 return Err(e);
             }
             store.failpoint("group-enqueued-writer-held");
+            // `ticket` stays held until `wait` returns: a queued ticket that only the
+            // queue holds marks a committer that unwound (see `Pending::ticket`).
             // Nothing below accesses the writer guard. Waiting keeps Store borrowed,
             // but releases the single writer for later speculative transactions.
             drop(self.guard.0.take());
@@ -1432,6 +1456,59 @@ mod tests {
         go.send(()).unwrap();
         assert_eq!(second.join().unwrap().unwrap().commit.seq, before + 2);
         assert_eq!(read.join().unwrap().unwrap(), before + 2);
+    }
+
+    /// A committer that unwinds after queueing its commit and before leading it leaves a
+    /// queue that only the next writer would lead. A head read that holds the writer under
+    /// a cancel flag alone, as a merge task's does, leads it instead of waiting for ever,
+    /// and the commit is published. Another writer then commits (C31).
+    #[test]
+    fn a_controlled_head_read_leads_an_orphaned_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Store::open(&dir.path().join("db"), options()).unwrap());
+        insert(&s, "prior").unwrap();
+        let before = s.head_commit().seq;
+        s.set_failpoint(
+            "group-appended",
+            Some(Arc::new(|_| {
+                if thread::current().name() == Some("orphan") {
+                    panic!("the committer unwinds after queueing");
+                }
+            })),
+        );
+        let orphan = {
+            let s = s.clone();
+            thread::Builder::new()
+                .name("orphan".into())
+                .spawn(move || insert(&s, "orphaned"))
+                .unwrap()
+        };
+        assert!(orphan.join().is_err(), "the committer unwound");
+        s.set_failpoint("group-appended", None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let reader = {
+            let (s, cancel) = (s.clone(), cancel.clone());
+            thread::spawn(move || {
+                let o = crate::guard::WriteOptions {
+                    cancel: Some(cancel),
+                    ..Default::default()
+                };
+                let _ = tx.send(s.head_commit_until(&o).map(|c| c.seq));
+            })
+        };
+        let r = rx.recv_timeout(Duration::from_secs(10));
+        // a read that never returned is cancelled, so the test leaves no thread polling
+        if r.is_err() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        reader.join().unwrap();
+        let seq = r
+            .expect("the read waited for a commit nobody leads")
+            .unwrap();
+        assert_eq!(seq, before + 1, "the orphaned commit is published");
+        assert_eq!(s.snapshot().commit, before + 1);
+        assert_eq!(insert(&s, "next").unwrap().commit.seq, before + 2);
     }
 
     /// A head read under a merge's controls behind a fence that is already running ends

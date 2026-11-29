@@ -708,7 +708,7 @@ fn a_gate_setting_never_reaches_a_replacement_branch() {
                 s2.set_required_suites("rel", replacement).unwrap();
                 let _ = done_tx.send(());
             });
-            s.set_required_suites_with("rel", &Default::default(), |_| {
+            let r = s.set_required_suites_with("rel", &Default::default(), |_| {
                 go_tx.send(()).unwrap();
                 if done_rx
                     .recv_timeout(std::time::Duration::from_secs(30))
@@ -726,7 +726,11 @@ fn a_gate_setting_never_reaches_a_replacement_branch() {
                         inputs: Default::default(),
                     }]
                 })
-            })
+            });
+            // a setter that failed before its callback never signals, so the replacement
+            // thread sees the channel close and the scope can join it
+            drop(go_tx);
+            r
         });
         assert!(
             !timed_out,

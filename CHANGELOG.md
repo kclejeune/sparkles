@@ -49,8 +49,13 @@ its report, so a record it admits always fits a history page, and a cut message 
 larger allocation. A history page decodes only the properties a record uses, charges a
 literal's datatype and language, and the staleness pass remembers at most 16 MiB of
 suites. Stored-query lookups, the heads a merge reads and the gate status all observe the
-caller's deadline and cancel, and the head read never writes a pending commit group
-itself. The local CLI merge opens the stored-query catalog before it takes the writer.
+caller's deadline and cancel, and the head read writes a pending commit group only when
+the commit's own writer failed before writing it. A gate budget too small for the
+compact verdicts refuses with `budget-exceeded`, a gate budget above 64 MiB is lowered to
+it, and a gate past its deadline at its last record refuses. A history page bounds the
+subjects it decodes, and a stale revision is answered before any stored-query lookup. A
+local merge into a named branch reads the dataset's stored queries, as a server does,
+and opening a dataset that owns its store reads its stored-query catalog once. The local CLI merge opens the stored-query catalog before it takes the writer.
 An MCP dry run binds its merge fields to the source the verdict judged. An override's
 principal is at most 4096 bytes.
 
@@ -67,7 +72,8 @@ principal is at most 4096 bytes.
   keeps a gate that is already installed. `SuiteGate::new` opens the stored-query
   catalog of its root when it is made and sees the stored queries of that moment, while
   a `Dataset` installs its gate with its open catalog. `stored::Catalog` has `get_until`, and
-  `Staleness` has `with_memo_bytes` and `memo_bytes`.
+  `Staleness` has `with_memo_bytes` and `memo_bytes`. `SuiteGate` has `budgets`, and
+  `with_budgets` lowers a report budget above `MAX_GATE_REPORT_BYTES`.
 
 ### View access by grant containment
 

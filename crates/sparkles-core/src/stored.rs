@@ -774,6 +774,13 @@ impl Catalog {
         })
     }
 
+    /// Hold the catalog as a write does while it saves, until the guard is dropped. Tests
+    /// of lookups behind a write use it.
+    #[cfg(any(test, feature = "failpoints"))]
+    pub fn hold_writes(&self) -> impl Sized + '_ {
+        self.doc.write()
+    }
+
     /// The kept versions of a query, newest first.
     pub fn versions(&self, name: &str) -> Option<Vec<Version>> {
         let doc = self.doc.read();

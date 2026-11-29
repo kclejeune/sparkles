@@ -563,9 +563,10 @@ fn a_budget_stop_is_never_overridden_and_an_advisory_one_never_blocks() {
     );
 }
 
-/// A gate charges each check's result against its report budget as it is retained: the
-/// suite whose results pass it is unjudged with `gate-report-too-large`, and every later
-/// suite is marked the same way without being read (C31).
+/// A gate charges each check's result against its report budget as it is retained: under
+/// some budget that holds the compact verdicts, the suite whose results pass it is
+/// unjudged with `gate-report-too-large`, and every later suite is marked the same way
+/// without being read (C31).
 #[test]
 fn a_gate_past_its_report_budget_reads_no_later_suite() {
     let (_dir, ds) = gated();
@@ -578,26 +579,108 @@ fn a_gate_past_its_report_budget_reads_no_later_suite() {
         inputs: Default::default(),
     });
     ds.store().set_required_suites(MAIN, &required).unwrap();
-    ds.store().set_merge_gate(Some(std::sync::Arc::new(
-        super::merge::SuiteGate::new(ds.store().root()).with_budgets(super::merge::GateBudgets {
-            gate_report_bytes: 300,
-            ..Default::default()
-        }),
-    )));
     ds.branch("dev")
         .unwrap()
         .update("INSERT DATA { <urn:x> a <urn:Bad> }")
         .unwrap();
+    let large = Some("gate-report-too-large".to_string());
+    let held = (0..1_000).any(|i| {
+        with_report_budget(&ds, i * 16);
+        match ds.merge("dev", MAIN, &Default::default()) {
+            Err(Error::GateFailed(v)) => {
+                v.suites.iter().map(|s| s.error.clone()).collect::<Vec<_>>()
+                    == vec![large.clone(), large.clone()]
+            }
+            _ => false,
+        }
+    });
+    assert!(held, "no budget left the later suite unread");
+}
+
+/// A budget that cannot hold even the compact verdicts of the required suites refuses
+/// the merge once with `budget-exceeded`, before any suite is read, and writes nothing
+/// (C31).
+#[test]
+fn a_gate_refuses_a_budget_that_cannot_hold_its_fallbacks() {
+    let (_dir, ds) = gated();
+    with_report_budget(&ds, 300);
+    let head = ds.store().head_commit().seq;
+    ds.branch("dev")
+        .unwrap()
+        .update("INSERT DATA { <urn:x> a <urn:Good> }")
+        .unwrap();
     let e = ds.merge("dev", MAIN, &Default::default()).unwrap_err();
-    let Error::GateFailed(v) = &e else {
-        panic!("not refused by the gate: {e}");
-    };
-    let codes: Vec<Option<&str>> = v.suites.iter().map(|s| s.error.as_deref()).collect();
+    assert_eq!(e.code(), "budget-exceeded", "{e}");
+    assert_eq!(ds.store().head_commit().seq, head);
+}
+
+/// A passing suite's reservation is used toward its verdict: the gate admits it with room
+/// for its own record and a few bytes of timing, not the record and its reservation too
+/// (C31).
+#[test]
+fn a_passing_suite_is_admitted_in_its_record() {
+    use sparkles_core::guard::{GateOptions, MergeGate};
+    let (_dir, ds) = gated();
+    let required = ds.store().required_suites(MAIN).unwrap();
+    let snap = std::sync::Arc::new(ds.store().snapshot());
+    let gate = super::merge::SuiteGate::new(ds.store().root());
+    let v = gate
+        .check(&snap, &snap, &required, &GateOptions::default())
+        .unwrap();
+    assert!(v.passed, "{v:?}");
+    // each check's timing can take a few more digits in another run
+    let room = super::merge::record_bytes(&v.suites[0]) + 64;
+    let tight =
+        super::merge::SuiteGate::new(ds.store().root()).with_budgets(super::merge::GateBudgets {
+            gate_report_bytes: room,
+            ..Default::default()
+        });
+    let v = tight
+        .check(&snap, &snap, &required, &GateOptions::default())
+        .unwrap();
+    assert!(v.passed, "not admitted in {room} bytes: {v:?}");
+}
+
+/// A gate's report budget is at most the one a page of run history assumes, so a record a
+/// gate writes is never passed over by the default history (C31).
+#[test]
+fn a_gate_report_budget_is_at_most_the_history_bound() {
+    let gate = super::merge::SuiteGate::new(None).with_budgets(super::merge::GateBudgets {
+        gate_report_bytes: usize::MAX,
+        ..Default::default()
+    });
     assert_eq!(
-        codes,
-        vec![Some("gate-report-too-large"), Some("gate-report-too-large")],
-        "{v:?}"
+        gate.budgets().gate_report_bytes,
+        super::merge::MAX_GATE_REPORT_BYTES
     );
+}
+
+/// A gate whose own deadline passes while it admits the last suite's record refuses the
+/// merge with `timeout` and writes nothing, also without a deadline of the merge (C31).
+#[test]
+fn a_gate_past_its_deadline_at_the_last_record_writes_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, ds) = gated();
+    let ran = std::sync::Arc::new(AtomicBool::new(false));
+    let mut gate = super::merge::SuiteGate::new(ds.store().root()).with_timeouts(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(60),
+    );
+    let seen = ran.clone();
+    gate.before_admit = Some(std::sync::Arc::new(move || {
+        seen.store(true, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(2_500));
+    }));
+    ds.store().set_merge_gate(Some(std::sync::Arc::new(gate)));
+    let head = ds.store().head_commit().seq;
+    ds.branch("dev")
+        .unwrap()
+        .update("INSERT DATA { <urn:x> a <urn:Good> }")
+        .unwrap();
+    let e = ds.merge("dev", MAIN, &Default::default()).unwrap_err();
+    assert!(ran.load(Ordering::SeqCst), "the hook ran");
+    assert_eq!(e.code(), "timeout", "{e}");
+    assert_eq!(ds.store().head_commit().seq, head, "nothing was merged");
 }
 
 /// A page of run history holds whole merges within its decode budgets and passes over
@@ -755,11 +838,12 @@ fn an_unjudged_report_is_charged_against_the_gate_budget() {
         .unwrap();
     let codes = |bytes: usize| -> Vec<Option<String>> {
         with_report_budget(&ds, bytes);
-        let e = ds.merge("dev", MAIN, &Default::default()).unwrap_err();
-        let Error::GateFailed(v) = &e else {
-            panic!("not refused by the gate: {e}");
-        };
-        v.suites.iter().map(|s| s.error.clone()).collect()
+        match ds.merge("dev", MAIN, &Default::default()) {
+            Err(Error::GateFailed(v)) => v.suites.iter().map(|s| s.error.clone()).collect(),
+            // a budget below the compact verdicts is refused whole
+            Err(e) if e.code() == "budget-exceeded" => Vec::new(),
+            r => panic!("not refused by the gate: {:?}", r.map(|_| ())),
+        }
     };
     let large = Some("gate-report-too-large".to_string());
     let missing = Some("suite-missing".to_string());
@@ -816,9 +900,10 @@ fn a_record_the_gate_admits_fits_the_history_budget() {
                 ..Default::default()
             },
         );
+        // a budget below the compact verdicts is refused whole
         let v = gate
             .check(&snap, &snap, &required, &GateOptions::default())
-            .unwrap();
+            .ok()?;
         v.passed.then_some((gate, v))
     };
     // the smallest budget that admits the passing suite, and the verdict it admitted
@@ -1006,4 +1091,116 @@ fn a_staleness_pass_remembers_within_its_bound() {
         );
         assert!(stale.of(&current).unwrap().is_empty(), "after {n}");
     }
+}
+
+/// A page's selection decodes a subject only up to the longest name a gate writes for the
+/// branch: a long noncanonical subject is refused before its decoding reserves it, and
+/// the records beside it, one at the widest canonical name, are read, from the delta and
+/// from the compacted vocabulary (C31).
+#[test]
+fn a_run_page_refuses_a_subject_longer_than_a_record_name() {
+    use super::merge::{REFUSED_TERMS, RunsBudget, runs_page_within};
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("ds")).unwrap();
+    let id = ds.store().branch_id().to_string();
+    let plain = || oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("{}"));
+    write_run(&ds, 1, plain(), &[]);
+    {
+        let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
+            sparkles_core::guard::RUNS_GRAPH,
+        ));
+        let chk = |l: &str| oxrdf::NamedNode::new_unchecked(format!("{}{l}", super::NS));
+        let lit = |v: String| oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(v));
+        let mut txn = ds.store().write();
+        let mut labels = std::collections::HashMap::new();
+        let mut add = |s: &str, p: oxrdf::NamedNode, o: oxrdf::Term| {
+            let q = oxrdf::Quad::new(oxrdf::NamedNode::new_unchecked(s), p, o, g.clone());
+            let ids = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(ids).unwrap();
+        };
+        let long = format!("urn:x-sparkles:checks:run:{id}:{}", "9".repeat(100_000));
+        add(&long, chk("targetBranch"), lit(id.clone()));
+        let widest = format!("urn:x-sparkles:checks:run:{id}:{}:31", u64::MAX);
+        let rdf_type =
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+        add(&widest, rdf_type, oxrdf::Term::NamedNode(chk("Run")));
+        add(&widest, chk("targetBranch"), lit(id.clone()));
+        add(&widest, chk("parentCommit"), lit(u64::MAX.to_string()));
+        add(&widest, chk("report"), plain());
+        drop(add);
+        txn.commit().unwrap();
+    }
+    let budget = RunsBudget {
+        page_bytes: usize::MAX,
+        merge_bytes: 5_000,
+    };
+    let check = |label: &str| {
+        let before = REFUSED_TERMS.with(|c| c.get());
+        let page =
+            runs_page_within(&ds.store().snapshot(), &id, None, 10, budget, None, None).unwrap();
+        let parents: Vec<u64> = page.runs.iter().map(|r| r.parent_commit).collect();
+        assert_eq!(parents, vec![1, u64::MAX], "{label}");
+        assert!(
+            REFUSED_TERMS.with(|c| c.get()) > before,
+            "{label}: the long subject was decoded"
+        );
+    };
+    check("delta");
+    ds.compact().unwrap();
+    check("compacted");
+}
+
+/// A record whose suite revision differs is answered stale before any stored query is
+/// looked up, so a stored-query write that holds the catalog does not hold it up (C31).
+#[test]
+fn a_stale_revision_is_answered_without_a_catalog_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("ds")).unwrap();
+    let text = "SELECT ?s WHERE { ?s a <urn:Bad> }";
+    let def: crate::stored::Definition =
+        serde_json::from_value(serde_json::json!({ "query": text })).unwrap();
+    ds.queries().put("bad", def, Default::default()).unwrap();
+    let digest = sparkles_core::managed::settings_digest(text.as_bytes());
+    ds.update(&format!(
+        "PREFIX chk: <urn:x-sparkles:checks#>
+         INSERT DATA {{ GRAPH <{SUITE}> {{
+           <{SUITE}> a chk:Suite ; chk:check <{CHECK}> .
+           <{CHECK}> a chk:QueryCheck ; chk:storedQuery \"bad\" ;
+             chk:storedQueryVersion 1 ; chk:storedQueryDigest \"{digest}\" .
+         }} }}"
+    ))
+    .unwrap();
+    let snap = ds.store().snapshot();
+    let record = super::merge::RunRecord {
+        suite: SUITE.to_string(),
+        revision: format!("sha256:{}", "0".repeat(64)),
+        ..Default::default()
+    };
+    let catalog = crate::stored::Catalog::open(ds.store().root()).unwrap();
+    let held = catalog.hold_writes();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut stale = super::merge::Staleness::new(&snap, Some(&catalog), Some(deadline), None);
+    let r = stale.of(&record);
+    drop(held);
+    assert_eq!(r.unwrap(), vec![SUITE.to_string()]);
+}
+
+/// Lowering a staleness pass's memo bound below what it remembers forgets it (C31).
+#[test]
+fn lowering_the_memo_bound_forgets_what_passes_it() {
+    let (_dir, ds) = gated();
+    let snap = ds.store().snapshot();
+    let record = super::merge::RunRecord {
+        suite: SUITE.to_string(),
+        revision: ds.store().required_suites(MAIN).unwrap()[0]
+            .revision
+            .clone(),
+        ..Default::default()
+    };
+    let mut stale = super::merge::Staleness::new(&snap, None, None, None);
+    assert!(stale.of(&record).unwrap().is_empty());
+    assert!(stale.memo_bytes() > 0);
+    let mut stale = stale.with_memo_bytes(1);
+    assert_eq!(stale.memo_bytes(), 0);
+    assert!(stale.of(&record).unwrap().is_empty());
 }

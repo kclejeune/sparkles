@@ -5347,11 +5347,18 @@ suite that could not be judged is charged its report too. A suite graph
 is read up to its 1 MiB limit and a shapes graph is digested up to 64 MiB of N-Triples.
 A check past one of its budgets ends with `budget-exceeded`. A suite whose results or
 record would pass the gate's report budget is left unjudged with
-`gate-report-too-large`, and so is every later suite, which is not read. The gate reads
+`gate-report-too-large`, and so is every later suite, which is not read. Room for those
+compact verdicts is set aside before the first suite runs, and each suite's share goes to
+its own verdict. A budget too small to hold them refuses the merge with
+`budget-exceeded` before any suite is read. The budget is never above 64 MiB, the bound a
+page of run history assumes. The gate reads
 stored queries from the dataset's catalog, which it opens before a merge takes the
 writer lock, and a lookup that waits for a stored-query write stops at the check's
 bound. The heads a merge reads wait for a pending group commit under the merge's deadline
-and cancel, and they never write a commit group themselves.
+and cancel, and the commit's own writer writes it. A commit whose writer failed before it
+wrote the group is written by the head read, as the next writer would write it, since no
+other thread would. A gate whose own deadline passes while it records its last verdict
+refuses the merge.
 
 Each gated merge writes one run record per required suite into the graph
 `urn:x-sparkles:checks:runs` in the merge commit itself. A record names the suite and its
