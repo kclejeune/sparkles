@@ -1568,6 +1568,8 @@ pub(crate) enum EntityRef<'a> {
     NamedIndividual(&'a NamedIndividual),
     AnonymousIndividual,
     OtherLeaf,
+    /// an `ObjectHasSelf` restriction, reported before its property
+    SelfRestriction,
 }
 
 impl EntityRef<'_> {
@@ -1580,7 +1582,9 @@ impl EntityRef<'_> {
             EntityRef::DataProperty(e) => Some(e.as_str()),
             EntityRef::AnnotationProperty(e) => Some(e.as_str()),
             EntityRef::NamedIndividual(e) => Some(e.as_str()),
-            EntityRef::AnonymousIndividual | EntityRef::OtherLeaf => None,
+            EntityRef::AnonymousIndividual | EntityRef::OtherLeaf | EntityRef::SelfRestriction => {
+                None
+            }
         }
     }
 }
@@ -1677,7 +1681,10 @@ fn visit_ce<'a, E>(
             f(EntityRef::ObjectProperty(p.named()))?;
             visit_ind(i, f)
         }
-        C::ObjectHasSelf(p) => f(EntityRef::ObjectProperty(p.named())),
+        C::ObjectHasSelf(p) => {
+            f(EntityRef::SelfRestriction)?;
+            f(EntityRef::ObjectProperty(p.named()))
+        }
         C::ObjectMinCardinality(_, p, c)
         | C::ObjectMaxCardinality(_, p, c)
         | C::ObjectExactCardinality(_, p, c) => {
