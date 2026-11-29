@@ -5392,6 +5392,103 @@ is limited to some graphs or triples cannot merge into a branch that requires ga
 suites. The merge answers `forbidden`, also when the suites were required after the
 merge started, and the gate does not run.
 
+### Change requests
+
+A governed vocabulary puts one protected release branch of a dataset under review. It
+names the branch, the graphs that hold the vocabulary there and the members of three
+roles. Editors open change requests, which propose the edits of a source branch.
+Reviewers comment and ask for changes. Approvers approve, reject and merge. Once a
+branch is governed, it takes merges only through change requests that enough approvers
+approved at the source's current head. The server records this requirement in
+`branches.json`, which a build with governed branches stamps format 5, so every merge
+surface refuses other merges with `403 change-request-required` and older builds refuse
+the dataset. A replay into a governed branch answers `409 cannot-replay`, and removing the
+branch's protection answers `409 change-requests-required`.
+
+`PUT /$/vocabularies/{ds}/{id}` governs a branch or changes a vocabulary. Its body names
+the `branch`, an optional `title`, the `graphs` as IRIs, the `editors`, `reviewers` and
+`approvers`, and `requiredApprovals` from 1 to 10, which defaults to 1. A member is
+`user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME`, `role:NAME` or `local`. An approver
+also holds the reviewer role. The route needs `admin` on the whole release branch, and
+the branch must be protected, which `409 branch-not-protected` reports otherwise. A branch
+has at most one vocabulary, and a vocabulary keeps its branch. A change of the roles or of
+the required approvals raises the vocabulary's `revision`, so reviews made before it no
+longer count. `DELETE /$/vocabularies/{ds}/{id}` removes the vocabulary and the branch's
+requirement, and answers `409 vocabulary-in-use` while the vocabulary has open requests.
+`GET /$/vocabularies/{ds}` lists the vocabularies whose release branch the caller can
+read, each with the roles the caller holds under `yourRoles`. A server without
+authentication answers `409 governance-needs-auth` when a branch would be governed, since
+every caller there is the server's operator, who cannot approve its own requests.
+
+`POST /$/change-requests/{ds}` opens a request with the `vocabulary`, the `source` branch,
+a `title`, an optional `description` and `review: true` to open it for review at once
+instead of as a draft. A source branch has at most one open request per vocabulary, which
+`409 change-request-exists` reports. `GET /$/change-requests/{ds}` lists the requests
+newest first, filtered by `vocabulary` and by `state`, which is `draft`, `review`,
+`approved`, `merged`, `rejected` or `open`. It returns at most `limit` requests and a
+`next` value for the following page's `after`. A page stops early after 2 seconds or
+2000 scanned requests and then answers `partial: true`, with `next` after the last request
+it scanned. A request whose branch cannot be read is listed with `unreadable: true`, a
+null `sourceHead` and its stored status, and it is never approved.
+`GET /$/change-requests/{ds}/{id}` returns one request with its history under `events`.
+`PATCH` on it lets the author change the title and description and move the request
+between `draft` and `review`. The author withdraws a request and an approver rejects one
+with `status: "rejected"`, which closes it.
+
+`POST /$/change-requests/{ds}/{id}/reviews` records a comment, an approval or a request
+for changes as `verdict` `comment`, `approve` or `changes`, with an optional `body` of at
+most 16 KiB. An approval names the source `head` it approves, and a head that moved
+answers `409 head-moved`. Approvals and requests for changes need the reviewer or
+approver role and a request in review. A request is `approved` while it is in review, no
+reviewer's latest verdict asks for changes, and at least the required number of
+approvers other than the author approved the source's current head under the
+vocabulary's current revision. A new commit on the source therefore dismisses earlier
+approvals. Each approval records under `via` the approver entry it rested on. An
+approval through a `group:` or `role:` entry counts only while that membership can be
+read again, which holds for the caller, whose credentials are live, and for configured
+users, whose roles the auth configuration gives. The groups of other OIDC and proxy
+accounts are known only from their own sign-in, so their approvals through a group or
+role do not count, and a vocabulary that needs several approvals from such accounts
+lists them by identity.
+
+`POST /$/change-requests/{ds}/{id}/merge` merges an approved request into its release
+branch. The body takes `message`, `dryRun`, `changes`, `gateOverride` and `expect.target`
+as `POST /$/merge/{ds}` does, and nothing else. The merge is bound to the approved
+source head and to the incarnations of both branches. It takes no resolutions, conflict
+rule, squash or replay, and it meets the branch's [required gate suites](#required-gate-suites),
+so a failing gate answers `422 gate-failed` and leaves the request in review. A request
+that is not approved answers `409 not-approved`, and a request whose source branch was
+deleted, including one made again under its name, answers `409 source-gone`. The route
+checks the approvals and the caller's approver role once more as it records the merge's
+intent, under the same lock as reviews and role changes, so none of them comes between
+the decision and the merge. The merge then runs to its end even when the client goes
+away, and the request records it as `merged` with the merge commit under `mergedCommit`.
+Reviews and state changes of a request whose merge runs answer `409 merge-in-progress`.
+After a crash between the merge commit and the record, the next read settles the
+intent. The request is marked merged when its source still stands at the merged head and
+the release branch holds that head, and the intent is cleared otherwise.
+
+Roles narrow access and never widen it. Every route also needs the ordinary grants. A
+vocabulary or request on a branch the caller cannot read answers `404`. Every change
+needs write access, so a read-only grant or token only reads and lists. Opening a
+request, the author's edits and withdrawal need write on the whole source branch through
+the branch routes. Approvals, requests for changes, an approver's rejection and a merge
+need write on the whole release branch through the merge route, and a comment needs write
+on either branch. A minted token acts for its owner, so its approvals and requests carry
+the owner's name. Anonymous callers and static tokens hold no role.
+
+The vocabularies and requests are kept in `governance.json` in the data directory, as
+format 1, written privately and atomically. A file of a newer format, or one that does
+not parse, is refused and never rewritten. The routes then answer
+`503 governance-unavailable`, and the governed branches keep refusing merges. Records are
+kept by dataset identity, so they follow a renamed dataset, a dataset made again under a
+deleted one's name starts without them, and deleting a dataset removes its records. The
+server keeps at most 1000 vocabularies and 10,000 requests. Once full, the oldest closed
+request makes room, and a server whose requests are all open answers
+`409 governance-limit`. A request holds at most 500 events. Vocabularies and change
+requests are managed through the HTTP API and the web UI's workbench, while the CLI, MCP
+and the bindings only meet the merge refusal.
+
 ### Reverts and cherry-picks
 
 | Method | Path | Result |

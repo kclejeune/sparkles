@@ -158,6 +158,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
                     "role": string_enum(&["editor", "reviewer", "approver"]),
                     "head": with_desc(int(), "The source head a review is about, or the one a merge took."),
                     "revision": int(),
+                    "via": with_desc(string(), "The approver entry an approval rested on: the reviewer's identity, or the `group:` or `role:` entry it held the role through. An approval through a group or role counts only while that membership can be read again, for the caller and for configured users."),
                     "status": status(),
                     "body": string(),
                     "commit": with_desc(int(), "The merge commit on the release branch."),
@@ -221,6 +222,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
                     "state": with_desc(state(), "`approved` while a request in review has enough approvals at the source's head and no request for changes."),
                     "approvals": sref("ChangeRequestApprovals"),
                     "merging": boolean(),
+                    "unreadable": with_desc(boolean(), "A branch of the request could not be read. The request then shows its stored status and is never approved."),
                     "mergedCommit": or_null(int()),
                     "yourRoles": roles(),
                     "eventCount": int(),
@@ -239,6 +241,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
                 json!({
                     "changeRequests": array(sref("ChangeRequest")),
                     "next": with_desc(or_null(string()), "The `after` of the next page."),
+                    "partial": with_desc(boolean(), "The page stopped early at its time or scan budget. It may hold fewer requests than `limit`, and `next` continues after the last request it scanned."),
                 }),
             ),
             "A page of change requests, newest first, without their events.",

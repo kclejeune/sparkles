@@ -1660,6 +1660,11 @@ impl AppState {
                     self.volatile.forget(identity);
                     #[cfg(feature = "mcp")]
                     self.graphrag.forget(name, identity);
+                    if let Some(id) = identity
+                        && let Err(e) = self.governance.forget(id)
+                    {
+                        tracing::warn!(dataset = %name, error = ?e, "the governance records of a deleted dataset were kept");
+                    }
                 }
                 Ok((deleted, deleted.then_some(identity).flatten()))
             }

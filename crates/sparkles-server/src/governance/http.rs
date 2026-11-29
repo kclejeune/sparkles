@@ -5,10 +5,11 @@
 //! them. A vocabulary or a request on a branch the caller cannot read answers 404.
 
 use super::{
-    Approvals, ChangeRequest, Event, EventKind, Merging, Refusal, Role, Stamp, Status, Verdict,
-    Vocabulary, holds, identity, push_event, reviewing_role, valid_id, valid_member,
+    Approvals, Body, ChangeRequest, Event, EventKind, Merging, Refusal, Role, Stamp, Status,
+    Verdict, Verifier, Vocabulary, entry, holds, identity, push_event, reviewing_role, valid_id,
+    valid_member,
 };
-use crate::auth::{Level, Principal};
+use crate::auth::{Endpoint, Level, Principal};
 use crate::http::branches::{self, Op, check, main_dataset, whole, writable};
 use crate::http::{ApiError, ApiResult, blocking, err_code};
 use crate::state::{AppState, Dataset};
@@ -33,6 +34,10 @@ const DEFAULT_LIMIT: usize = 50;
 const REQUIREMENT_WAIT: Duration = Duration::from_secs(30);
 /// The largest merge answer the route reads back to record the merge commit.
 const MAX_MERGE_ANSWER: usize = 64 << 20;
+/// The longest one page of requests spends reading branches, and the most requests it
+/// scans. A page that stops early answers `partial` with `next` at the last scanned one.
+const LIST_BUDGET: Duration = Duration::from_secs(2);
+const MAX_SCAN: usize = 2000;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -110,6 +115,33 @@ fn who(p: &Principal) -> ApiResult<String> {
     })
 }
 
+/// The verifier of approvals for a request made by `p`.
+fn verifier<'a>(st: &'a AppState, p: &'a Principal) -> Verifier<'a> {
+    Verifier {
+        caller: p,
+        auth: st.auth.as_deref(),
+    }
+}
+
+/// Write on the whole of source branch `branch`, as branch routes need it: what opening
+/// a request, the author's edits and withdrawal need.
+fn writes_source(p: &Principal, name: &str, branch: &str) -> ApiResult<()> {
+    check(p, name, branch, Level::Write, Some(Endpoint::Branches))?;
+    whole(p, name, branch)
+}
+
+/// Write on the whole release branch `branch`, as merges need it: what approving, asking
+/// for changes, an approver's rejection and a merge need.
+fn writes_release(p: &Principal, name: &str, branch: &str) -> ApiResult<()> {
+    check(p, name, branch, Level::Write, Some(Endpoint::Merge))?;
+    whole(p, name, branch)
+}
+
+/// The records of dataset `ds`.
+fn of_dataset(ds: &Dataset) -> uuid::Uuid {
+    ds.store.dataset_id()
+}
+
 /// The listed name of branch `id` of `ds`.
 fn name_of(ds: &Dataset, id: uuid::Uuid) -> ApiResult<Option<String>> {
     Ok(ds.store.branch_name_of(id)?)
@@ -123,19 +155,19 @@ fn head_of(ds: &Dataset, name: &str) -> ApiResult<(u64, uuid::Uuid)> {
 
 /// Whether `p` may see vocabulary `v`: read access to its release branch. A vocabulary
 /// whose branch is gone is visible to whoever reads the dataset's `main`.
-fn sees_vocabulary(p: &Principal, ds: &Dataset, v: &Vocabulary) -> ApiResult<bool> {
+fn sees_vocabulary(p: &Principal, name: &str, ds: &Dataset, v: &Vocabulary) -> ApiResult<bool> {
     let branch = name_of(ds, v.branch_id)?.unwrap_or_else(|| MAIN.to_string());
-    Ok(check(p, &v.dataset, &branch, Level::Read, None).is_ok())
+    Ok(check(p, name, &branch, Level::Read, None).is_ok())
 }
 
 /// Whether `p` may see request `r`: read access to its target and its source.
-fn sees_request(p: &Principal, ds: &Dataset, r: &ChangeRequest) -> ApiResult<bool> {
+fn sees_request(p: &Principal, name: &str, ds: &Dataset, r: &ChangeRequest) -> ApiResult<bool> {
     let target = name_of(ds, r.target_id)?.unwrap_or_else(|| MAIN.to_string());
-    if check(p, &r.dataset, &target, Level::Read, None).is_err() {
+    if check(p, name, &target, Level::Read, None).is_err() {
         return Ok(false);
     }
     Ok(match name_of(ds, r.source_id)? {
-        Some(s) => check(p, &r.dataset, &s, Level::Read, None).is_ok(),
+        Some(s) => check(p, name, &s, Level::Read, None).is_ok(),
         None => true,
     })
 }
@@ -147,12 +179,12 @@ fn roles_of(p: &Principal, v: &Vocabulary) -> Vec<Role> {
         .collect()
 }
 
-fn vocabulary_json(p: &Principal, ds: &Dataset, v: &Vocabulary) -> ApiResult<J> {
+fn vocabulary_json(p: &Principal, name: &str, ds: &Dataset, v: &Vocabulary) -> ApiResult<J> {
     let branch = name_of(ds, v.branch_id)?;
     Ok(json!({
         "id": v.id,
         "title": v.title,
-        "dataset": v.dataset,
+        "dataset": name,
         "branch": branch,
         "branchId": v.branch_id,
         "graphs": v.graphs,
@@ -175,17 +207,39 @@ struct Now {
     head: Option<u64>,
     approvals: Approvals,
     state: &'static str,
+    /// a branch of the request could not be read; the request is not approved
+    unreadable: bool,
 }
 
-fn now_of(ds: &Dataset, r: &ChangeRequest, v: Option<&Vocabulary>) -> ApiResult<Now> {
-    let source = name_of(ds, r.source_id)?;
-    let target = name_of(ds, r.target_id)?;
-    let head = match &source {
-        Some(s) => Some(head_of(ds, s)?.0),
-        None => None,
+fn now_of(
+    st: &AppState,
+    p: &Principal,
+    ds: &Dataset,
+    r: &ChangeRequest,
+    v: Option<&Vocabulary>,
+) -> Now {
+    let mut unreadable = false;
+    let mut read = |id| {
+        name_of(ds, id).unwrap_or_else(|e| {
+            tracing::warn!(request = %r.id, branch = %id, error = ?e.into_response().status(), "a branch of a change request could not be read");
+            unreadable = true;
+            None
+        })
     };
+    let source = read(r.source_id);
+    let target = read(r.target_id);
+    let head = source.as_ref().and_then(|s| match head_of(ds, s) {
+        Ok((h, _)) => Some(h),
+        Err(e) => {
+            tracing::warn!(request = %r.id, branch = %s, error = ?e.into_response().status(), "the source of a change request could not be read");
+            unreadable = true;
+            None
+        }
+    });
     let approvals = match (v, head) {
-        (Some(v), Some(h)) if target.is_some() => r.approvals(v, h),
+        (Some(v), Some(h)) if target.is_some() && !unreadable => {
+            r.approvals(v, h, &verifier(st, p))
+        }
         _ => Approvals::default(),
     };
     let state = match r.status {
@@ -195,27 +249,30 @@ fn now_of(ds: &Dataset, r: &ChangeRequest, v: Option<&Vocabulary>) -> ApiResult<
         Status::Merged => "merged",
         Status::Rejected => "rejected",
     };
-    Ok(Now {
+    Now {
         source,
         target,
         head,
         approvals,
         state,
-    })
+        unreadable,
+    }
 }
 
 fn request_json(
+    st: &AppState,
     p: &Principal,
+    name: &str,
     ds: &Dataset,
     r: &ChangeRequest,
     v: Option<&Vocabulary>,
     events: bool,
-) -> ApiResult<J> {
-    let n = now_of(ds, r, v)?;
+) -> J {
+    let n = now_of(st, p, ds, r, v);
     let mut j = json!({
         "id": r.id,
         "vocabulary": r.vocabulary,
-        "dataset": r.dataset,
+        "dataset": name,
         "source": n.source.as_deref().unwrap_or(&r.source),
         "sourceId": r.source_id,
         "sourceHead": n.head,
@@ -231,6 +288,7 @@ fn request_json(
         "state": n.state,
         "approvals": n.approvals,
         "merging": r.merging.is_some(),
+        "unreadable": n.unreadable,
         "yourRoles": v.map(|v| roles_of(p, v)).unwrap_or_default(),
         "eventCount": r.events.len(),
     });
@@ -240,7 +298,7 @@ fn request_json(
     if events {
         j["events"] = json!(r.events);
     }
-    Ok(j)
+    j
 }
 
 /// The request `id` of `ds` and its vocabulary, when `p` may see the request.
@@ -255,18 +313,21 @@ fn find(
     let r = b
         .requests
         .iter()
-        .find(|r| r.id == id && r.dataset == name)
+        .find(|r| r.id == id && r.dataset_id == of_dataset(ds))
         .cloned()
         .ok_or_else(|| no_request(id))?;
-    if !sees_request(p, ds, &r)? {
+    if !sees_request(p, name, ds, &r)? {
         return Err(no_request(id));
     }
-    let v = b
-        .vocabularies
-        .iter()
-        .find(|v| v.id == r.vocabulary)
-        .cloned();
+    let v = vocabulary_of(&b, &r).cloned();
     Ok((r, v))
+}
+
+/// The vocabulary of request `r`.
+fn vocabulary_of<'a>(b: &'a Body, r: &ChangeRequest) -> Option<&'a Vocabulary> {
+    b.vocabularies
+        .iter()
+        .find(|v| v.id == r.vocabulary && v.dataset_id == r.dataset_id)
 }
 
 /// Settle a merge intent that no merge of this process holds: a crash between a merge
@@ -356,9 +417,13 @@ async fn list_vocabularies(
         }
         let b = st.governance.read()?;
         let mut out = Vec::new();
-        for v in b.vocabularies.iter().filter(|v| v.dataset == name) {
-            if sees_vocabulary(&p, &ds, v)? {
-                out.push(vocabulary_json(&p, &ds, v)?);
+        for v in b
+            .vocabularies
+            .iter()
+            .filter(|v| v.dataset_id == of_dataset(&ds))
+        {
+            if sees_vocabulary(&p, &name, &ds, v)? {
+                out.push(vocabulary_json(&p, &name, &ds, v)?);
             }
         }
         Ok(Json(json!({ "vocabularies": out })))
@@ -377,12 +442,12 @@ async fn get_vocabulary(
         let v = b
             .vocabularies
             .iter()
-            .find(|v| v.id == id && v.dataset == name)
+            .find(|v| v.id == id && v.dataset_id == of_dataset(&ds))
             .ok_or_else(|| no_vocabulary(&id))?;
-        if !sees_vocabulary(&p, &ds, v)? {
+        if !sees_vocabulary(&p, &name, &ds, v)? {
             return Err(no_vocabulary(&id));
         }
-        Ok(Json(vocabulary_json(&p, &ds, v)?))
+        Ok(Json(vocabulary_json(&p, &name, &ds, v)?))
     })
     .await
 }
@@ -446,24 +511,25 @@ async fn put_vocabulary(
         serde_json::from_slice(&body).map_err(|e| bad(format!("invalid request body: {e}")))?;
     blocking(move || {
         let ds = main_dataset(&st, &name)?;
+        if st.auth.is_none() {
+            return Err(conflict(
+                "governance-needs-auth",
+                "vocabulary roles need authentication: without it every caller is the server's operator, who cannot approve its own change requests",
+            ));
+        }
         if !valid_id(&id) {
             return Err(bad(format!(
                 "{id:?} is not a vocabulary id (1 to 64 letters, digits, '.', '_' and '-', starting with a letter or digit)"
             )));
         }
         let by = p.log_name().unwrap_or_else(|| "local".into());
+        let did = of_dataset(&ds);
         let existing = st
             .governance
             .read()?
             .vocabularies
             .into_iter()
-            .find(|v| v.id == id);
-        if existing.as_ref().is_some_and(|v| v.dataset != name) {
-            return Err(conflict(
-                "vocabulary-exists",
-                format!("vocabulary {id} governs another dataset"),
-            ));
-        }
+            .find(|v| v.id == id && v.dataset_id == did);
         let branch = match (&existing, &body.branch) {
             (Some(v), b) => {
                 let live = name_of(&ds, v.branch_id)?.ok_or_else(|| {
@@ -526,15 +592,28 @@ async fn put_vocabulary(
         let v = st.governance.update(|b| -> ApiResult<Vocabulary> {
             if b.vocabularies
                 .iter()
-                .any(|v| v.id != id && v.dataset == name && v.branch_id == info.id)
+                .any(|v| v.id != id && v.dataset_id == did && v.branch_id == info.id)
             {
                 return Err(conflict(
                     "vocabulary-exists",
                     format!("branch {branch} of /{name} is governed by another vocabulary"),
                 ));
             }
+            if b.requests
+                .iter()
+                .any(|r| r.vocabulary == id && r.dataset_id == did && r.merging.is_some())
+            {
+                return Err(conflict(
+                    "merge-in-progress",
+                    format!("a change request of vocabulary {id} is being merged"),
+                ));
+            }
             let stamp = Stamp::now(&by);
-            match b.vocabularies.iter_mut().find(|v| v.id == id) {
+            match b
+                .vocabularies
+                .iter_mut()
+                .find(|v| v.id == id && v.dataset_id == did)
+            {
                 Some(v) => {
                     if v.branch_id != info.id {
                         return Err(conflict(
@@ -547,6 +626,7 @@ async fn put_vocabulary(
                         || v.approvers != approvers
                         || v.required_approvals != required;
                     v.title = title;
+                    v.dataset = name.clone();
                     v.branch = branch.clone();
                     v.graphs = graphs;
                     v.editors = editors;
@@ -564,6 +644,7 @@ async fn put_vocabulary(
                         id: id.clone(),
                         title,
                         dataset: name.clone(),
+                        dataset_id: did,
                         branch: branch.clone(),
                         branch_id: info.id,
                         graphs,
@@ -595,7 +676,7 @@ async fn put_vocabulary(
         } else {
             StatusCode::OK
         };
-        Ok((status, Json(vocabulary_json(&p, &ds, &v)?)).into_response())
+        Ok((status, Json(vocabulary_json(&p, &name, &ds, &v)?)).into_response())
     })
     .await
 }
@@ -611,14 +692,15 @@ async fn delete_vocabulary(
     writable(&st)?;
     blocking(move || {
         let ds = main_dataset(&st, &name)?;
+        let did = of_dataset(&ds);
         let v = st
             .governance
             .read()?
             .vocabularies
             .into_iter()
-            .find(|v| v.id == id && v.dataset == name)
+            .find(|v| v.id == id && v.dataset_id == did)
             .ok_or_else(|| no_vocabulary(&id))?;
-        if !sees_vocabulary(&p, &ds, &v)? {
+        if !sees_vocabulary(&p, &name, &ds, &v)? {
             return Err(no_vocabulary(&id));
         }
         let branch = name_of(&ds, v.branch_id)?;
@@ -626,16 +708,18 @@ async fn delete_vocabulary(
         check(&p, &name, &at, Level::Admin, None)?;
         whole(&p, &name, &at)?;
         st.governance.update(|b| -> ApiResult<()> {
-            if b.requests
-                .iter()
-                .any(|r| r.vocabulary == id && (r.status.open() || r.merging.is_some()))
-            {
+            if b.requests.iter().any(|r| {
+                r.vocabulary == id
+                    && r.dataset_id == did
+                    && (r.status.open() || r.merging.is_some())
+            }) {
                 return Err(conflict(
                     "vocabulary-in-use",
                     format!("vocabulary {id} has open change requests; reject them first"),
                 ));
             }
-            b.vocabularies.retain(|v| v.id != id);
+            b.vocabularies
+                .retain(|v| !(v.id == id && v.dataset_id == did));
             Ok(())
         })?;
         if let Some(branch) = &branch {
@@ -703,10 +787,11 @@ async fn list_requests(
             ));
         }
         let b = st.governance.read()?;
+        let did = of_dataset(&ds);
         let mut rs: Vec<&ChangeRequest> = b
             .requests
             .iter()
-            .filter(|r| r.dataset == name)
+            .filter(|r| r.dataset_id == did)
             .filter(|r| q.vocabulary.as_deref().is_none_or(|v| v == r.vocabulary))
             .collect();
         rs.sort_by(|a, b| (&b.created, &b.id).cmp(&(&a.created, &a.id)));
@@ -717,14 +802,23 @@ async fn list_requests(
                 .map_or(rs.len(), |i| i + 1),
             None => 0,
         };
+        let deadline = Instant::now() + LIST_BUDGET;
         let mut out = Vec::new();
         let mut next = None;
-        for r in &rs[start..] {
-            if !sees_request(&p, &ds, r)? {
+        let mut partial = false;
+        for (scanned, r) in rs[start..].iter().enumerate() {
+            if scanned > 0 && (scanned >= MAX_SCAN || Instant::now() >= deadline) {
+                // the previous entry was the last one scanned
+                next = Some(rs[start + scanned - 1].id.clone());
+                partial = true;
+                break;
+            }
+            // a request whose visibility cannot be decided is left out
+            if !sees_request(&p, &name, &ds, r).unwrap_or(false) {
                 continue;
             }
-            let v = b.vocabularies.iter().find(|v| v.id == r.vocabulary);
-            let j = request_json(&p, &ds, r, v, false)?;
+            let v = vocabulary_of(&b, r);
+            let j = request_json(&st, &p, &name, &ds, r, v, false);
             let state = j["state"].as_str().unwrap_or("");
             let keep = match q.state.as_deref() {
                 None => true,
@@ -742,7 +836,9 @@ async fn list_requests(
             }
             out.push(j);
         }
-        Ok(Json(json!({ "changeRequests": out, "next": next })))
+        Ok(Json(
+            json!({ "changeRequests": out, "next": next, "partial": partial }),
+        ))
     })
     .await
 }
@@ -759,7 +855,15 @@ async fn get_request(
             reconcile(&st, &ds, &id)?;
         }
         let (r, v) = find(&st, &p, &ds, &name, &id)?;
-        Ok(Json(request_json(&p, &ds, &r, v.as_ref(), true)?))
+        Ok(Json(request_json(
+            &st,
+            &p,
+            &name,
+            &ds,
+            &r,
+            v.as_ref(),
+            true,
+        )))
     })
     .await
 }
@@ -806,14 +910,15 @@ async fn create_request(
         let ds = main_dataset(&st, &name)?;
         check_text(&body.title, &body.description)?;
         let me = who(&p)?;
+        let did = of_dataset(&ds);
         let v = st
             .governance
             .read()?
             .vocabularies
             .into_iter()
-            .find(|v| v.id == body.vocabulary && v.dataset == name)
+            .find(|v| v.id == body.vocabulary && v.dataset_id == did)
             .ok_or_else(|| no_vocabulary(&body.vocabulary))?;
-        if !sees_vocabulary(&p, &ds, &v)? {
+        if !sees_vocabulary(&p, &name, &ds, &v)? {
             return Err(no_vocabulary(&body.vocabulary));
         }
         let target = name_of(&ds, v.branch_id)?.ok_or_else(|| {
@@ -828,8 +933,7 @@ async fn create_request(
                 format!("opening a change request on {} needs the editor role", v.id),
             ));
         }
-        check(&p, &name, &body.source, Level::Write, None)?;
-        whole(&p, &name, &body.source)?;
+        writes_source(&p, &name, &body.source)?;
         check(&p, &name, &target, Level::Read, None)?;
         let (_, source_id) = head_of(&ds, &body.source)?;
         if source_id == v.branch_id {
@@ -842,6 +946,7 @@ async fn create_request(
             id: uuid::Uuid::new_v4().to_string(),
             vocabulary: v.id.clone(),
             dataset: name.clone(),
+            dataset_id: did,
             source: body.source.clone(),
             source_id,
             target_id: v.branch_id,
@@ -861,7 +966,10 @@ async fn create_request(
         push_event(&mut r, Event::new(EventKind::Created, &me))?;
         let r = st.governance.update(|b| -> ApiResult<ChangeRequest> {
             if b.requests.iter().any(|x| {
-                x.vocabulary == r.vocabulary && x.source_id == r.source_id && x.status.open()
+                x.dataset_id == r.dataset_id
+                    && x.vocabulary == r.vocabulary
+                    && x.source_id == r.source_id
+                    && x.status.open()
             }) {
                 return Err(conflict(
                     "change-request-exists",
@@ -876,7 +984,7 @@ async fn create_request(
         })?;
         Ok((
             StatusCode::CREATED,
-            Json(request_json(&p, &ds, &r, Some(&v), true)?),
+            Json(request_json(&st, &p, &name, &ds, &r, Some(&v), true)),
         )
             .into_response())
     })
@@ -909,8 +1017,29 @@ async fn patch_request(
         let (r, v) = find(&st, &p, &ds, &name, &id)?;
         let r = settle(&st, &ds, &r)?;
         let v = v.ok_or_else(|| no_vocabulary(&r.vocabulary))?;
+        // the author acts through write on the source (the release branch once the
+        // source is gone), an approver through write on the release branch
+        let source = name_of(&ds, r.source_id)?;
+        let target = name_of(&ds, r.target_id)?.unwrap_or_else(|| MAIN.to_string());
+        let author_access = match &source {
+            Some(s) => writes_source(&p, &name, s),
+            None => writes_release(&p, &name, &target),
+        };
+        let approver_access = writes_release(&p, &name, &target);
         let author = r.author == me && holds(&p, &v, Role::Editor);
         let approver = holds(&p, &v, Role::Approver);
+        let rejecting = body.status == Some(Status::Rejected) && body.status != Some(r.status);
+        match (author, approver && rejecting) {
+            (true, true) => {
+                if author_access.is_err() {
+                    approver_access?;
+                }
+            }
+            (true, false) => author_access?,
+            (false, true) => approver_access?,
+            // refused below with the role it needs
+            (false, false) => {}
+        }
         if (body.title.is_some() || body.description.is_some()) && !author {
             return Err(forbidden(
                 "vocabulary-role-required",
@@ -972,7 +1101,7 @@ async fn patch_request(
             }
             Ok(x.clone())
         })?;
-        Ok(Json(request_json(&p, &ds, &r, Some(&v), true)?))
+        Ok(Json(request_json(&st, &p, &name, &ds, &r, Some(&v), true)))
     })
     .await
 }
@@ -1028,8 +1157,17 @@ async fn review(
             )
         })?;
         let (head, _) = head_of(&ds, &source)?;
+        let target = name_of(&ds, r.target_id)?.ok_or_else(|| {
+            conflict(
+                "vocabulary-branch-gone",
+                format!("the release branch of change request {id} no longer exists"),
+            )
+        })?;
         match body.verdict {
             Verdict::Comment => {
+                if let Err(e) = writes_release(&p, &name, &target) {
+                    writes_source(&p, &name, &source).map_err(|_| e)?;
+                }
                 if role.is_none() && !holds(&p, &v, Role::Editor) && r.author != me {
                     return Err(forbidden(
                         "vocabulary-role-required",
@@ -1044,6 +1182,7 @@ async fn review(
                 }
             }
             verdict => {
+                writes_release(&p, &name, &target)?;
                 if role.is_none() {
                     return Err(forbidden(
                         "vocabulary-role-required",
@@ -1068,7 +1207,9 @@ async fn review(
                     }
                     match body.head {
                         None => {
-                            return Err(bad("an approval names the source head it approves (head)"));
+                            return Err(bad(
+                                "an approval names the source head it approves (head)",
+                            ));
                         }
                         Some(h) if h != head => {
                             return Err(conflict(
@@ -1106,6 +1247,9 @@ async fn review(
             e.role = role;
             e.head = Some(head);
             e.revision = Some(v.revision);
+            if role == Some(Role::Approver) {
+                e.via = entry(&p, &v.approvers);
+            }
             e.body = body.body.clone().filter(|b| !b.trim().is_empty());
             push_event(x, e)?;
             Ok(x.clone())
@@ -1122,33 +1266,9 @@ async fn review(
                 "a change request was reviewed"
             );
         }
-        Ok(Json(request_json(&p, &ds, &r, Some(&v), true)?))
+        Ok(Json(request_json(&st, &p, &name, &ds, &r, Some(&v), true)))
     })
     .await
-}
-
-/// Clears a request's merge in this process, and its intent unless it was recorded.
-struct Running<'a> {
-    st: &'a AppState,
-    id: String,
-    intent: Option<Merging>,
-}
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        if let Some(m) = self.intent.take() {
-            let id = self.id.clone();
-            let _ = self.st.governance.update(|b| -> Result<(), Refusal> {
-                if let Some(r) = b.requests.iter_mut().find(|r| r.id == id)
-                    && r.merging.as_ref() == Some(&m)
-                {
-                    r.merging = None;
-                }
-                Ok(())
-            });
-        }
-        self.st.governance.end_merge(&self.id);
-    }
 }
 
 /// `POST /$/change-requests/{ds}/{id}/merge`: merge an approved request into its
@@ -1203,13 +1323,23 @@ async fn merge(
         let (r, v) = find(&st2, &p2, &ds2, &name2, &id2)?;
         let r = settle(&st2, &ds2, &r)?;
         let v = v.ok_or_else(|| no_vocabulary(&r.vocabulary))?;
+        if let Some(t) = name_of(&ds2, r.target_id)? {
+            writes_release(&p2, &name2, &t)?;
+        }
         if !holds(&p2, &v, Role::Approver) {
             return Err(forbidden(
                 "vocabulary-role-required",
                 format!("merging change requests of {} needs the approver role", v.id),
             ));
         }
-        let n = now_of(&ds2, &r, Some(&v))?;
+        let n = now_of(&st2, &p2, &ds2, &r, Some(&v));
+        if n.unreadable {
+            return Err(err_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "branch-unreadable",
+                format!("a branch of change request {id2} cannot be read now"),
+            ));
+        }
         let (Some(source), Some(target), Some(head)) = (n.source, n.target, n.head) else {
             return Err(conflict(
                 "source-gone",
@@ -1229,46 +1359,6 @@ async fn merge(
     })
     .await?;
     let dry_run = body.get("dryRun").and_then(J::as_bool).unwrap_or(false);
-    let mut running = None;
-    if !dry_run {
-        if !st.governance.start_merge(&id) {
-            return Err(conflict(
-                "merge-in-progress",
-                format!("change request {id} is being merged"),
-            ));
-        }
-        let mut guard = Running {
-            st: &st,
-            id: id.clone(),
-            intent: None,
-        };
-        let m = Merging {
-            head,
-            by: me.clone(),
-            at: super::now(),
-        };
-        let (st3, id3, m3, status) = (st.clone(), id.clone(), m.clone(), r.status);
-        blocking(move || {
-            st3.governance.update(|b| -> ApiResult<()> {
-                let x = b
-                    .requests
-                    .iter_mut()
-                    .find(|x| x.id == id3)
-                    .ok_or_else(|| no_request(&id3))?;
-                if x.merging.is_some() || x.status != status {
-                    return Err(conflict(
-                        "request-changed",
-                        "the request changed meanwhile; read it again",
-                    ));
-                }
-                x.merging = Some(m3);
-                Ok(())
-            })
-        })
-        .await?;
-        guard.intent = Some(m);
-        running = Some(guard);
-    }
     let mut v_json = json!({
         "source": source,
         "target": target,
@@ -1294,64 +1384,233 @@ async fn merge(
         source: ask.source,
         target: ask.target,
     };
-    let res = branches::execute(&st, &p, &name, ds, &headers, &v_json, op, o, ask.dry_run).await;
-    let Some(mut running) = running else {
-        return res;
-    };
-    let res = res?;
-    if !res.status().is_success() {
-        return Ok(res);
+    if ask.dry_run || dry_run {
+        return branches::execute(&st, &p, &name, ds, &headers, &v_json, op, o, true).await;
     }
-    let (parts, b) = res.into_parts();
-    let bytes = axum::body::to_bytes(b, MAX_MERGE_ANSWER)
-        .await
-        .map_err(|e| err_code(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
-    let answer: J = serde_json::from_slice(&bytes).unwrap_or(J::Null);
-    let commit = answer["commit"]["seq"].as_u64();
-    let intent = running.intent.clone();
-    let (st4, id4, me4) = (st.clone(), id.clone(), me.clone());
-    let saved = blocking(move || {
-        st4.governance.update(|b| -> ApiResult<()> {
-            let Some(x) = b.requests.iter_mut().find(|x| x.id == id4) else {
-                return Ok(());
-            };
-            if x.merging != intent {
-                return Ok(());
-            }
-            x.merging = None;
-            x.status = Status::Merged;
-            let mut e = Event::new(EventKind::Merged, &me4);
-            e.head = Some(head);
-            e.commit = commit;
-            push_event(x, e)?;
-            Ok(())
+    if !st.governance.start_merge(&id) {
+        return Err(conflict(
+            "merge-in-progress",
+            format!("change request {id} is being merged"),
+        ));
+    }
+    let live = Live {
+        st: st.clone(),
+        id: id.clone(),
+    };
+    // The merge runs in a task of its own, which the request awaits. A client that goes
+    // away stops waiting but not the merge, so the task always records the outcome and
+    // ends the live mark only once the merge is over.
+    let task = Merge {
+        st: st.clone(),
+        p,
+        name,
+        ds,
+        id,
+        me,
+        vocabulary: v.id,
+        head,
+        headers,
+        v_json,
+        op,
+        o,
+    };
+    let work = task.run(live);
+    let work = tracing::Instrument::in_current_span(work);
+    let work = tracing::instrument::WithSubscriber::with_current_subscriber(work);
+    match tokio::spawn(work).await {
+        Ok(res) => res,
+        Err(e) => Err(err_code(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("the merge of a change request stopped: {e}"),
+        )),
+    }
+}
+
+/// Marks a request's merge as running in this process until it is dropped.
+struct Live {
+    st: Arc<AppState>,
+    id: String,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.st.governance.end_merge(&self.id);
+    }
+}
+
+/// Admit request `id` of dataset `did` to merge at source head `head`, and record the
+/// intent. This runs under the lock of the governance file, so no review, role change,
+/// state change or other merge comes between the decision and the intent: the request
+/// must still be in review with no intent, `p` must still hold the approver role, and
+/// the approvals must hold at `head` under the vocabulary's current revision.
+pub(super) fn admit(
+    b: &mut Body,
+    st: &AppState,
+    p: &Principal,
+    did: uuid::Uuid,
+    id: &str,
+    head: u64,
+    by: &str,
+) -> ApiResult<Merging> {
+    let x = b
+        .requests
+        .iter()
+        .find(|x| x.id == id && x.dataset_id == did)
+        .ok_or_else(|| no_request(id))?;
+    if x.merging.is_some() {
+        return Err(conflict(
+            "merge-in-progress",
+            format!("change request {id} is being merged"),
+        ));
+    }
+    let v = vocabulary_of(b, x).ok_or_else(|| no_vocabulary(&x.vocabulary))?;
+    if !holds(p, v, Role::Approver) {
+        return Err(forbidden(
+            "vocabulary-role-required",
+            format!(
+                "merging change requests of {} needs the approver role",
+                v.id
+            ),
+        ));
+    }
+    let a = x.approvals(v, head, &verifier(st, p));
+    if !a.approved {
+        return Err(conflict(
+            "not-approved",
+            format!(
+                "change request {id} changed meanwhile: it needs {} approval(s) at source commit {head} and no request for changes",
+                a.required
+            ),
+        ));
+    }
+    let m = Merging {
+        head,
+        by: by.to_string(),
+        at: super::now(),
+    };
+    let x = b
+        .requests
+        .iter_mut()
+        .find(|x| x.id == id && x.dataset_id == did)
+        .expect("found above");
+    x.merging = Some(m.clone());
+    Ok(m)
+}
+
+/// The merge of an admitted request, with what it needs owned.
+struct Merge {
+    st: Arc<AppState>,
+    p: Principal,
+    name: String,
+    ds: Arc<Dataset>,
+    id: String,
+    me: String,
+    vocabulary: String,
+    head: u64,
+    headers: HeaderMap,
+    v_json: J,
+    op: Op,
+    o: sparkles::branch::MergeOptions,
+}
+
+impl Merge {
+    async fn run(self, live: Live) -> ApiResult {
+        let Merge {
+            st,
+            p,
+            name,
+            ds,
+            id,
+            me,
+            vocabulary,
+            head,
+            headers,
+            v_json,
+            op,
+            o,
+        } = self;
+        let (st2, p2, id2, me2, did) = (
+            st.clone(),
+            p.clone(),
+            id.clone(),
+            me.clone(),
+            of_dataset(&ds),
+        );
+        let intent = blocking(move || {
+            st2.governance
+                .update(|b| admit(b, &st2, &p2, did, &id2, head, &me2))
         })
-    })
-    .await;
-    match saved {
-        // recorded: the intent is gone with it
-        Ok(()) => running.intent = None,
-        // the merge landed; the intent stays and is reconciled once no merge holds it
-        Err(e) => {
+        .await?;
+        let res =
+            branches::execute(&st, &p, &name, ds.clone(), &headers, &v_json, op, o, false).await;
+        let landed = match res {
+            Ok(r) if r.status().is_success() => r,
+            other => {
+                // Most refusals come before a commit; whether one landed is the store's
+                // to say, so the intent is settled from it once the live mark is gone.
+                drop(live);
+                let (st3, ds3, id3) = (st.clone(), ds.clone(), id.clone());
+                if let Err(e) = blocking(move || reconcile(&st3, &ds3, &id3)).await {
+                    let status = e.into_response().status();
+                    tracing::error!(dataset = %name, request = %id, %status, "the intent of a refused change-request merge was not settled; it is settled when read");
+                }
+                return other;
+            }
+        };
+        let (parts, b) = landed.into_parts();
+        let bytes = axum::body::to_bytes(b, MAX_MERGE_ANSWER).await.ok();
+        let answer: J = bytes
+            .as_ref()
+            .and_then(|b| serde_json::from_slice(b).ok())
+            .unwrap_or(J::Null);
+        let commit = answer["commit"]["seq"].as_u64();
+        let (st4, id4, me4) = (st.clone(), id.clone(), me.clone());
+        let saved = blocking(move || {
+            st4.governance.update(|b| -> ApiResult<()> {
+                let Some(x) = b.requests.iter_mut().find(|x| x.id == id4) else {
+                    return Ok(());
+                };
+                if x.merging.as_ref() != Some(&intent) {
+                    return Ok(());
+                }
+                x.merging = None;
+                x.status = Status::Merged;
+                let mut e = Event::new(EventKind::Merged, &me4);
+                e.head = Some(head);
+                e.commit = commit;
+                push_event(x, e)?;
+                Ok(())
+            })
+        })
+        .await;
+        if let Err(e) = saved {
+            // the merge landed; the intent stays and is reconciled once no merge holds it
             let status = e.into_response().status();
             tracing::error!(dataset = %name, request = %id, %status, "a merged change request was not recorded; it is reconciled when read");
-            running.intent = None;
         }
+        drop(live);
+        tracing::info!(
+            target: "sparkles::audit",
+            event = "change_request_merged",
+            principal = %me,
+            dataset = %name,
+            request = %id,
+            vocabulary = %vocabulary,
+            head,
+            commit = ?commit,
+            "a change request was merged"
+        );
+        let Some(bytes) = bytes else {
+            return Err(err_code(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the change request was merged, but its answer could not be read",
+            ));
+        };
+        let mut resp = Response::from_parts(parts, axum::body::Body::from(bytes));
+        resp.headers_mut()
+            .remove(axum::http::header::CONTENT_LENGTH);
+        Ok(resp)
     }
-    drop(running);
-    tracing::info!(
-        target: "sparkles::audit",
-        event = "change_request_merged",
-        principal = %me,
-        dataset = %name,
-        request = %id,
-        vocabulary = %v.id,
-        head,
-        commit = ?commit,
-        "a change request was merged"
-    );
-    let mut resp = Response::from_parts(parts, axum::body::Body::from(bytes));
-    resp.headers_mut()
-        .remove(axum::http::header::CONTENT_LENGTH);
-    Ok(resp)
 }

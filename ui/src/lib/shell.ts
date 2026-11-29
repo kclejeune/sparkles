@@ -30,6 +30,7 @@ const CARRIES_DATASET = new Set([
   '/workbench/ontology',
   '/workbench/thesaurus',
   '/workbench/shapes',
+  '/workbench/change-requests',
   '/similar',
   '/similar/map',
   '/memory',
@@ -49,6 +50,7 @@ export const WORKBENCH_PAGES: NavLink[] = [
   { href: '/workbench/ontology', label: 'Ontology', icon: 'tree' },
   { href: '/workbench/thesaurus', label: 'Thesaurus', icon: 'layers' },
   { href: '/workbench/shapes', label: 'SHACL shapes', icon: 'check' },
+  { href: '/workbench/change-requests', label: 'Change requests', icon: 'merge' },
 ];
 
 /** What the caller may see in the rail. */

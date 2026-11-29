@@ -423,6 +423,62 @@ appear after the follower bound a generation, the follower's names of hierarchy 
 that came and went, and the mail cases that C21's Outcome lists. `ui/src/lib/watches.test.ts`,
 `ui/tests/mock/watches.spec.ts` and `ui/tests/e2e/watches.spec.ts` cover the UI.
 
+### Vocabulary governance
+
+Item 627 adds governed vocabularies and change requests. A governed vocabulary names one
+protected release branch of a dataset, the graphs that hold the vocabulary there and the
+members of its editor, reviewer and approver roles. Editors open change requests from
+source branches, reviewers comment and ask for changes, and approvers approve, reject and
+merge. The routes are `/$/vocabularies/{ds}` and `/$/change-requests/{ds}`, which
+[API: Change requests](../../API.md#change-requests) describes, and the workbench's
+Change requests page lists the dataset's vocabularies and requests, shows a request's
+history and approvals, and offers the reviews and merges the caller's roles allow.
+
+These points settle what the candidate phase left open. The coordinator decided the
+`branches.json` format and the access level of changes.
+
+- Core enforces the requirement. Governing a branch sets its `changeRequests` flag in
+  `branches.json`, which a build with such a branch stamps format 5. Under the target's
+  writer lock a merge without a change-request approval answers
+  `403 change-request-required`, so the CLI, MCP, the bindings and plain HTTP merges are
+  refused with no code of their own, and older builds refuse the dataset. Governing sets
+  the flag before the vocabulary is written, and removing a vocabulary writes the file
+  before the flag is cleared, so a failure leaves the branch refusing merges.
+- The vocabularies and requests live in `<dataDir>/governance.json` as format 1, outside
+  every dataset, so they are neither committed nor exported. A file that does not parse
+  or has a newer format is refused and never rewritten. Records carry the dataset's id,
+  so they follow a rename, and a dataset made again under a deleted one's name starts
+  without them.
+- Roles narrow grants and never widen them. Every change needs write access, so a
+  read-only grant or token only reads. The author's actions need write on the whole
+  source branch through the branch routes, and approvals, requests for changes, an
+  approver's rejection and merges need write on the whole release branch through the
+  merge route. Without authentication every caller is the server's operator, who cannot
+  approve its own request, so such a server governs no branch.
+- An approval counts when it is the approver's latest verdict, at the source's current
+  head and the vocabulary's current revision, from an approver other than the author.
+  Each approval records the entry it rested on. An approval through a `group:` or
+  `role:` entry counts only while the membership can be read again, for the caller from
+  its live credentials and for a configured user from the auth configuration. The groups
+  of other OIDC and proxy accounts are known only from their own sign-in, so their group
+  approvals do not count, which fails closed. Item 1658 re-checks them where the provider
+  can be asked again.
+- The merge checks the approvals and the caller's role again while it records its
+  intent, under the file's lock, which reviews and role changes also take, so none of
+  them comes between the decision and the merge. The merge is bound to the approved
+  head and both branch incarnations and meets the branch's gate suites. It runs in a
+  task of its own that the request awaits, so a client that goes away stops waiting but
+  not the merge, and the task records the outcome. A refused merge settles its intent
+  from the store, and after a crash the next read does the same.
+- A page of requests stops after 2 seconds or 2000 scanned requests and says so, and a
+  request whose branch cannot be read is listed by its stored status and never as
+  approved.
+
+Graph-precise governance of several vocabularies on one branch (1655), a link to C30's
+catalog vocabularies (1656), notifications of reviews through C21 (1657), management
+through the CLI, MCP and the bindings (1658) and an inline diff in the review page (1659)
+remain.
+
 ### Pattern-based axiom generation
 
 Item 623 adds a **Patterns** tab to the ontology editor and a spreadsheet-to-axiom engine in `sparkles_owl::patterns` for the pattern-generation part of the "Patterns, imports, rendering and bulk edits" phase. The engine reads RFC 4180 CSV or TSV inputs with automatic or explicit delimiter detection and evaluates two declarative specification modes against the open ontology's vocabulary and prefixes.

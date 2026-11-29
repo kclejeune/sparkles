@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Vocabulary governance and change requests
+
+A governed vocabulary puts one protected release branch of a dataset under editor,
+reviewer and approver roles, set with `PUT /$/vocabularies/{ds}/{id}`. The branch then
+takes merges only through change requests that enough approvers other than the author
+approved at the source's current head. The requirement is kept in `branches.json`, which
+a build with a governed branch stamps format 5, so every merge surface refuses other
+merges with `403 change-request-required` and older builds refuse the dataset. Editors
+open requests with `POST /$/change-requests/{ds}`, reviewers comment and ask for changes,
+and an approver merges an approved request with
+`POST /$/change-requests/{ds}/{id}/merge`, which is bound to the approved head and both
+branch incarnations and meets the branch's gate suites. The merge checks the approvals
+and the caller's role again as it records its intent and runs to its end when the client
+goes away. Every change needs write access, approvals through `group:` and `role:`
+entries count only while the membership can be read again, and records are kept by
+dataset identity in `governance.json` format 1 in the data directory. A server without
+authentication governs no branch. The workbench's Change requests page lists and reviews
+them. This completes roadmap item 627.
+
 ### Required gate suites on protected branches
 
 A protected branch can require gate suites, each pinned at its revision with

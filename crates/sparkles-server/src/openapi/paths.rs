@@ -5109,7 +5109,7 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(PUT, "/$/vocabularies/{ds}/{id}", "putVocabulary", "Branches", "Govern a vocabulary")
-            .doc("Creates or changes a governed vocabulary: its protected release branch, its graphs, the members of its editor, reviewer and approver roles and the approvals a change request needs. Creating one makes the release branch take merges only through approved change requests, which every merge surface enforces (`403 change-request-required`), and the branch keeps its protection while it is governed. A branch has at most one vocabulary. A change of the roles or the required approvals raises the revision, so earlier reviews no longer count. Needs admin on the whole release branch.")
+            .doc("Creates or changes a governed vocabulary: its protected release branch, its graphs, the members of its editor, reviewer and approver roles and the approvals a change request needs. Creating one makes the release branch take merges only through approved change requests, which every merge surface enforces (`403 change-request-required`), and the branch keeps its protection while it is governed. A branch has at most one vocabulary. A change of the roles or the required approvals raises the revision, so earlier reviews no longer count. Needs admin on the whole release branch. A server without authentication answers `409 governance-needs-auth`, since every caller there is the server's operator, who cannot approve its own requests.")
             .see("change-requests")
             .json_body(true, "VocabularyPut")
             .json("200", "The changed vocabulary.", "Vocabulary")
@@ -5125,7 +5125,7 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(GET, "/$/change-requests/{ds}", "listChangeRequests", "Branches", "List change requests")
-            .doc("The change requests of the dataset whose source and release branches the caller can read, newest first and without their events.")
+            .doc("The change requests of the dataset whose source and release branches the caller can read, newest first and without their events. A page stops early at its time or scan budget with `partial` and a `next` that continues after the last request it scanned. A request whose branch cannot be read is listed with `unreadable` and its stored status.")
             .see("change-requests")
             .query("vocabulary", s(), "Only the requests of this vocabulary.")
             .query("state", json!({ "type": "string", "enum": ["draft", "review", "approved", "merged", "rejected", "open"] }), "Only the requests in this state. `open` is draft, review and approved.")
@@ -5136,7 +5136,7 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(POST, "/$/change-requests/{ds}", "createChangeRequest", "Branches", "Open a change request")
-            .doc("Proposes the edits of a source branch to a vocabulary's release branch. Needs the editor role, write on the whole source branch and read on the release branch. A source branch has at most one open request per vocabulary (`409 change-request-exists`).")
+            .doc("Proposes the edits of a source branch to a vocabulary's release branch. Needs the editor role, write on the whole source branch through the branch routes and read on the release branch. A read-only token or grant only reads requests. A source branch has at most one open request per vocabulary (`409 change-request-exists`).")
             .see("change-requests")
             .json_body(true, "ChangeRequestCreate")
             .json("201", "The new request.", "ChangeRequest")
@@ -5157,7 +5157,7 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(PATCH, "/$/change-requests/{ds}/{id}", "updateChangeRequest", "Branches", "Edit or move a change request")
-            .doc("The author, while an editor, changes the title and description and moves the request between `draft` and `review`. The author withdraws a request and an approver rejects one with `rejected`, which closes it. A request merges only through its merge route.")
+            .doc("The author, while an editor, changes the title and description and moves the request between `draft` and `review`, which needs write on the whole source branch. The author withdraws a request and an approver rejects one with `rejected`, which closes it. An approver's rejection needs write on the whole release branch through the merge route. A request merges only through its merge route.")
             .see("change-requests")
             .json_body(true, "ChangeRequestPatch")
             .json("200", "The request.", "ChangeRequest")
@@ -5165,7 +5165,7 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(POST, "/$/change-requests/{ds}/{id}/reviews", "reviewChangeRequest", "Branches", "Review a change request")
-            .doc("Records a comment, an approval or a request for changes at the source's current head. An approval or a request for changes needs the reviewer or approver role and a request in review, and an approval names the head it approves. Only an approver's approval counts, and never the author's. A request for changes blocks the merge until the same reviewer approves. A new source commit dismisses earlier approvals.")
+            .doc("Records a comment, an approval or a request for changes at the source's current head. An approval or a request for changes needs the reviewer or approver role and a request in review, and an approval names the head it approves. An approval or a request for changes needs write on the whole release branch through the merge route, and a comment needs write on the source or the release branch. Only an approver's approval counts, and never the author's. An approval through a `group:` or `role:` entry counts only while that membership can be read again, which holds for the caller and for configured users and not for other OIDC or proxy accounts. A request for changes blocks the merge until the same reviewer approves. A new source commit dismisses earlier approvals.")
             .see("change-requests")
             .json_body(true, "ChangeRequestReview")
             .json("200", "The request.", "ChangeRequest")
@@ -5173,7 +5173,7 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(POST, "/$/change-requests/{ds}/{id}/merge", "mergeChangeRequest", "Branches", "Merge an approved change request")
-            .doc("Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. The answer is the merge's.")
+            .doc("Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. The answer is the merge's.")
             .see("change-requests")
             .json_body(false, "ChangeRequestMerge")
             .json("200", "The merge.", "MergeResult")

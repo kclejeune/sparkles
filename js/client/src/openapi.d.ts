@@ -750,6 +750,94 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/change-requests/{ds}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List change requests
+         * @description The change requests of the dataset whose source and release branches the caller can read, newest first and without their events. A page stops early at its time or scan budget with `partial` and a `next` that continues after the last request it scanned. A request whose branch cannot be read is listed with `unreadable` and its stored status.
+         */
+        get: operations["listChangeRequests"];
+        put?: never;
+        /**
+         * Open a change request
+         * @description Proposes the edits of a source branch to a vocabulary's release branch. Needs the editor role, write on the whole source branch through the branch routes and read on the release branch. A read-only token or grant only reads requests. A source branch has at most one open request per vocabulary (`409 change-request-exists`).
+         */
+        post: operations["createChangeRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/change-requests/{ds}/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a change request
+         * @description A change request with its history and its approvals at the source's current head.
+         */
+        get: operations["getChangeRequest"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Edit or move a change request
+         * @description The author, while an editor, changes the title and description and moves the request between `draft` and `review`, which needs write on the whole source branch. The author withdraws a request and an approver rejects one with `rejected`, which closes it. An approver's rejection needs write on the whole release branch through the merge route. A request merges only through its merge route.
+         */
+        patch: operations["updateChangeRequest"];
+        trace?: never;
+    };
+    "/$/change-requests/{ds}/{id}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Merge an approved change request
+         * @description Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. The answer is the merge's.
+         */
+        post: operations["mergeChangeRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/change-requests/{ds}/{id}/reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Review a change request
+         * @description Records a comment, an approval or a request for changes at the source's current head. An approval or a request for changes needs the reviewer or approver role and a request in review, and an approval names the head it approves. An approval or a request for changes needs write on the whole release branch through the merge route, and a comment needs write on the source or the release branch. Only an approver's approval counts, and never the author's. An approval through a `group:` or `role:` entry counts only while that membership can be read again, which holds for the caller and for configured users and not for other OIDC or proxy accounts. A request for changes blocks the merge until the same reviewer approves. A new source commit dismisses earlier approvals.
+         */
+        post: operations["reviewChangeRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/cherry-pick/{ds}": {
         parameters: {
             query?: never;
@@ -2384,7 +2472,7 @@ export interface paths {
         put?: never;
         /**
          * Merge a branch
-         * @description A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: "replay"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.
+         * @description A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /$/change-requests/{ds}/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: "replay"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.
          */
         post: operations["merge"];
         delete?: never;
@@ -4512,6 +4600,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/vocabularies/{ds}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List governed vocabularies
+         * @description The governed vocabularies of the dataset whose release branch the caller can read, each with the roles the caller holds. A governance file that this server cannot read answers `503` with `governance-unavailable` and is left as it is.
+         */
+        get: operations["listVocabularies"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/vocabularies/{ds}/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a governed vocabulary
+         * @description A governed vocabulary whose release branch the caller can read.
+         */
+        get: operations["getVocabulary"];
+        /**
+         * Govern a vocabulary
+         * @description Creates or changes a governed vocabulary: its protected release branch, its graphs, the members of its editor, reviewer and approver roles and the approvals a change request needs. Creating one makes the release branch take merges only through approved change requests, which every merge surface enforces (`403 change-request-required`), and the branch keeps its protection while it is governed. A branch has at most one vocabulary. A change of the roles or the required approvals raises the revision, so earlier reviews no longer count. Needs admin on the whole release branch. A server without authentication answers `409 governance-needs-auth`, since every caller there is the server's operator, who cannot approve its own requests.
+         */
+        put: operations["putVocabulary"];
+        post?: never;
+        /**
+         * Stop governing a vocabulary
+         * @description Removes the vocabulary and the release branch's requirement of change requests. Refused with `409 vocabulary-in-use` while the vocabulary has open change requests. Needs admin on the whole release branch.
+         */
+        delete: operations["deleteVocabulary"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/watches": {
         parameters: {
             query?: never;
@@ -6193,6 +6329,8 @@ export interface components {
             ahead?: number;
             behind?: number;
             broken?: boolean;
+            /** @description Merges into the branch need an approved change request of the vocabulary that governs it. */
+            changeRequests?: boolean;
             created?: string;
             /** @description The commit the branch started from (`null` for `main`). */
             from?: {
@@ -6473,6 +6611,118 @@ export interface components {
             head: components["schemas"]["Commit"];
             /** @description The commit to ask after next. */
             next: number;
+        };
+        /** @description A change request. */
+        ChangeRequest: {
+            approvals: components["schemas"]["ChangeRequestApprovals"];
+            author: string;
+            created?: string;
+            dataset: string;
+            description?: string;
+            eventCount?: number;
+            events?: components["schemas"]["ChangeRequestEvent"][];
+            id: string;
+            mergedCommit?: number | null;
+            merging: boolean;
+            source: string;
+            sourceGone?: boolean;
+            sourceHead?: number | null;
+            sourceId: string;
+            /**
+             * @description `approved` while a request in review has enough approvals at the source's head and no request for changes.
+             * @enum {string}
+             */
+            state: "draft" | "review" | "approved" | "merged" | "rejected";
+            /** @enum {string} */
+            status: "draft" | "review" | "merged" | "rejected";
+            target?: string | null;
+            targetId: string;
+            title: string;
+            /** @description A branch of the request could not be read. The request then shows its stored status and is never approved. */
+            unreadable?: boolean;
+            updated?: string;
+            vocabulary: string;
+            yourRoles: ("editor" | "reviewer" | "approver")[];
+        };
+        /** @description How far a request is from approval at the source's head. */
+        ChangeRequestApprovals: {
+            approved: boolean;
+            approvedBy: string[];
+            changesBy: string[];
+            required: number;
+        };
+        /** @description A new change request. */
+        ChangeRequestCreate: {
+            /** @description At most 16 KiB. */
+            description?: string;
+            /** @description Open the request for review at once instead of as a draft. */
+            review?: boolean;
+            /** @description The branch whose edits the request proposes. */
+            source: string;
+            /** @description 1 to 256 bytes. */
+            title: string;
+            vocabulary: string;
+        };
+        /** @description An entry of a change request's history. */
+        ChangeRequestEvent: {
+            at: string;
+            body?: string;
+            by: string;
+            /** @description The merge commit on the release branch. */
+            commit?: number;
+            /** @description The source head a review is about, or the one a merge took. */
+            head?: number;
+            /** @enum {string} */
+            kind: "created" | "edited" | "status" | "review" | "merged";
+            revision?: number;
+            /** @enum {string} */
+            role?: "editor" | "reviewer" | "approver";
+            /** @enum {string} */
+            status?: "draft" | "review" | "merged" | "rejected";
+            /** @enum {string} */
+            verdict?: "approve" | "changes" | "comment";
+            /** @description The approver entry an approval rested on: the reviewer's identity, or the `group:` or `role:` entry it held the role through. An approval through a group or role counts only while that membership can be read again, for the caller and for configured users. */
+            via?: string;
+        };
+        /** @description A page of change requests, newest first, without their events. */
+        ChangeRequestList: {
+            changeRequests: components["schemas"]["ChangeRequest"][];
+            /** @description The `after` of the next page. */
+            next?: string | null;
+            /** @description The page stopped early at its time or scan budget. It may hold fewer requests than `limit`, and `next` continues after the last request it scanned. */
+            partial?: boolean;
+        };
+        /** @description The options of a change request's merge. */
+        ChangeRequestMerge: {
+            changes?: number;
+            dryRun?: boolean;
+            expect?: {
+                target?: number;
+            };
+            /** @description An administrator's override of a failing merge gate, as `POST /$/merge/{ds}` takes it. */
+            gateOverride?: {
+                [key: string]: unknown;
+            };
+            message?: string;
+        };
+        /** @description A change of a change request. */
+        ChangeRequestPatch: {
+            description?: string;
+            /**
+             * @description `review` or `draft` from the author, or `rejected` from the author or an approver.
+             * @enum {string}
+             */
+            status?: "draft" | "review" | "merged" | "rejected";
+            title?: string;
+        };
+        /** @description A review of a change request. */
+        ChangeRequestReview: {
+            /** @description At most 16 KiB. Required for a comment. */
+            body?: string;
+            /** @description The source head the reviewer read. Required for an approval, which is refused with `409 head-moved` when the source moved. */
+            head?: number;
+            /** @enum {string} */
+            verdict: "approve" | "changes" | "comment";
         };
         /** @description A quad added or removed. */
         ChangedQuad: {
@@ -14623,6 +14873,32 @@ export interface components {
             name: string;
             task: string;
         };
+        /** @description A governed vocabulary. */
+        Vocabulary: {
+            approvers?: string[];
+            /** @description The release branch's current name, `null` once it is deleted. */
+            branch?: string | null;
+            branchId: string;
+            /** @description Who created it, and when. */
+            created?: {
+                [key: string]: unknown;
+            };
+            dataset: string;
+            editors?: string[];
+            graphs?: string[];
+            id: string;
+            /** @description Who last changed it, and when. */
+            modified?: {
+                [key: string]: unknown;
+            };
+            requiredApprovals: number;
+            reviewers?: string[];
+            /** @description Counts every change of the roles or the required approvals. Reviews made under an earlier revision no longer count. */
+            revision: number;
+            title: string;
+            /** @description The roles the caller holds. */
+            yourRoles: ("editor" | "reviewer" | "approver")[];
+        };
         /** @description The header of each graph that holds a vocabulary. */
         VocabularyHeader: {
             graphs: {
@@ -14641,6 +14917,30 @@ export interface components {
             }[];
             resource: string;
             version: string | null;
+        };
+        /** @description The governed vocabularies of a dataset the caller can see. */
+        VocabularyList: {
+            vocabularies: components["schemas"]["Vocabulary"][];
+        };
+        /** @description A governed vocabulary's settings. */
+        VocabularyPut: {
+            /** @description The approvers, whose approvals count and who reject and merge: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
+            approvers?: string[];
+            /** @description The protected release branch. Required when the vocabulary is created, and it cannot change. */
+            branch?: string;
+            /** @description The editors, who open change requests: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
+            editors?: string[];
+            /** @description The graphs of the release branch that hold the vocabulary, as absolute IRIs. At most 64. */
+            graphs?: string[];
+            /**
+             * @description The approvals a request needs at the source's head.
+             * @default 1
+             */
+            requiredApprovals: number;
+            /** @description The reviewers, who comment and ask for changes: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
+            reviewers?: string[];
+            /** @description 1 to 256 bytes. The id when absent. */
+            title?: string;
         };
         /** @description A watch of the caller's. */
         Watch: {
@@ -16835,6 +17135,218 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listChangeRequests: {
+        parameters: {
+            query?: {
+                /** @description Only the requests of this vocabulary. */
+                vocabulary?: string;
+                /** @description Only the requests in this state. `open` is draft, review and approved. */
+                state?: "draft" | "review" | "approved" | "merged" | "rejected" | "open";
+                /** @description The most requests listed. */
+                limit?: number;
+                /** @description The `next` of the previous page. */
+                after?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requests. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequestList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createChangeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeRequestCreate"];
+            };
+        };
+        responses: {
+            /** @description The new request. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getChangeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequest"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    updateChangeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeRequestPatch"];
+            };
+        };
+        responses: {
+            /** @description The request. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    mergeChangeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ChangeRequestMerge"];
+            };
+        };
+        responses: {
+            /** @description The merge. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reviewChangeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeRequestReview"];
+            };
+        };
+        responses: {
+            /** @description The request. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -27440,6 +27952,138 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listVocabularies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The vocabularies. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VocabularyList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getVocabulary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The vocabulary. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Vocabulary"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putVocabulary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VocabularyPut"];
+            };
+        };
+        responses: {
+            /** @description The changed vocabulary. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Vocabulary"];
+                };
+            };
+            /** @description The new vocabulary. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Vocabulary"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteVocabulary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };

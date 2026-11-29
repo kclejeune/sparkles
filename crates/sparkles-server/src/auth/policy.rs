@@ -999,8 +999,8 @@ impl Auth {
 
     /// The configured user `name` as a principal, without a credential, for work the
     /// server does as that user, such as reading a GraphRAG build's projection as its
-    /// `principal` (spec C22 §6). `None` when the policy has no such user.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// `principal` (spec C22 §6), or re-checking a vocabulary approver's roles (spec
+    /// U12). `None` when the policy has no such user.
     pub fn user_principal(&self, name: &str) -> Option<Principal> {
         let policy = self.policy.load_full();
         let u = policy.users.get(name)?;

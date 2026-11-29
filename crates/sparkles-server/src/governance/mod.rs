@@ -20,6 +20,8 @@
 pub mod http;
 #[cfg(all(test, feature = "auth"))]
 mod tests;
+#[cfg(test)]
+mod tests_open;
 
 use crate::auth::{Kind, Principal};
 use crate::watches::Owner;
@@ -87,7 +89,11 @@ fn now() -> String {
 pub struct Vocabulary {
     pub id: String,
     pub title: String,
+    /// the dataset's name when the vocabulary was last written; a rename changes it
     pub dataset: String,
+    /// the dataset's id: records follow a rename, and a dataset made again under the
+    /// name starts without them
+    pub dataset_id: uuid::Uuid,
     /// the release branch's name when it was last read; a rename changes it
     pub branch: String,
     /// the release branch's id: a branch made again under the name is another branch
@@ -174,6 +180,10 @@ pub struct Event {
     /// the vocabulary's revision when it reviewed
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
+    /// the approver entry an approval rested on: the reviewer's identity, or the
+    /// `group:` or `role:` entry it held the role through
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +203,7 @@ impl Event {
             role: None,
             head: None,
             revision: None,
+            via: None,
             status: None,
             body: None,
             commit: None,
@@ -216,7 +227,9 @@ pub struct Merging {
 pub struct ChangeRequest {
     pub id: String,
     pub vocabulary: String,
+    /// the dataset's name when the request was opened
     pub dataset: String,
+    pub dataset_id: uuid::Uuid,
     /// the source branch's name when it was last read
     pub source: String,
     pub source_id: uuid::Uuid,
@@ -246,12 +259,58 @@ pub struct Approvals {
     pub approved: bool,
 }
 
+/// Whether an approval's membership holds now (see [`Verifier`]).
+pub trait Verify {
+    /// Whether `by`, which approved through the approver entry `via`, still holds the
+    /// approver role of `v`.
+    fn holds_now(&self, v: &Vocabulary, by: &str, via: &str) -> bool;
+}
+
+/// What re-checks the approvals of a request. An identity entry that is still listed
+/// holds. A `group:` or `role:` entry holds for the caller, whose principal is live, and
+/// for a configured user, whose roles the auth configuration gives now. The groups and
+/// roles of other OIDC and proxy accounts are known only from their own sign-in, so
+/// their approvals through such an entry do not count.
+pub struct Verifier<'a> {
+    pub caller: &'a Principal,
+    pub auth: Option<&'a crate::auth::Auth>,
+}
+
+impl Verify for Verifier<'_> {
+    fn holds_now(&self, v: &Vocabulary, by: &str, via: &str) -> bool {
+        if !v.approvers.iter().any(|m| m == via) {
+            return false;
+        }
+        if via == by {
+            return true;
+        }
+        if identity(self.caller).as_deref() == Some(by) {
+            return holds(self.caller, v, Role::Approver);
+        }
+        by.strip_prefix("user:")
+            .and_then(|name| configured_user(self.auth, name))
+            .is_some_and(|p| holds(&p, v, Role::Approver))
+    }
+}
+
+/// The configured user `name` as the auth configuration gives it now.
+#[cfg(feature = "auth")]
+fn configured_user(auth: Option<&crate::auth::Auth>, name: &str) -> Option<Principal> {
+    auth?.user_principal(name)
+}
+
+#[cfg(not(feature = "auth"))]
+fn configured_user(_: Option<&crate::auth::Auth>, _: &str) -> Option<Principal> {
+    None
+}
+
 impl ChangeRequest {
     /// The approvals that hold at source head `head` under vocabulary `v`. A verdict
     /// counts only when it is the reviewer's latest, at the vocabulary's current revision.
-    /// An approval also needs the approver role, this head, and a reviewer other than
-    /// the author. A request for changes blocks until the reviewer approves.
-    pub fn approvals(&self, v: &Vocabulary, head: u64) -> Approvals {
+    /// An approval also needs the approver role, this head, a reviewer other than the
+    /// author, and membership that `verify` confirms now. A request for changes blocks
+    /// until the reviewer approves.
+    pub fn approvals(&self, v: &Vocabulary, head: u64, verify: &dyn Verify) -> Approvals {
         let mut latest: BTreeMap<&str, &Event> = BTreeMap::new();
         for e in &self.events {
             if e.kind == EventKind::Review
@@ -270,7 +329,8 @@ impl ChangeRequest {
                 Some(Verdict::Approve)
                     if e.role == Some(Role::Approver)
                         && e.head == Some(head)
-                        && by != self.author =>
+                        && by != self.author
+                        && verify.holds_now(v, by, e.via.as_deref().unwrap_or(by)) =>
                 {
                     a.approved_by.push(by.to_string());
                 }
@@ -407,6 +467,23 @@ impl Governance {
         self.live.lock().remove(id);
     }
 
+    /// Drop the records of a deleted dataset. Its branches went with it, so nothing is
+    /// left to refuse merges; this keeps the file from holding records no route reaches.
+    pub(crate) fn forget(&self, dataset: uuid::Uuid) -> Result<(), Refusal> {
+        let held = |b: &Body| {
+            b.vocabularies.iter().any(|v| v.dataset_id == dataset)
+                || b.requests.iter().any(|r| r.dataset_id == dataset)
+        };
+        if !held(&self.read()?) {
+            return Ok(());
+        }
+        self.update(|b| -> Result<(), Refusal> {
+            b.vocabularies.retain(|v| v.dataset_id != dataset);
+            b.requests.retain(|r| r.dataset_id != dataset);
+            Ok(())
+        })
+    }
+
     /// Whether request `id`'s merge runs in this process now.
     pub(crate) fn merging_here(&self, id: &str) -> bool {
         self.live.lock().contains(id)
@@ -470,24 +547,32 @@ pub fn valid_member(m: &str) -> bool {
 /// groups and its configured roles are read from the live principal. An approver also
 /// holds the reviewer role.
 pub fn holds(p: &Principal, v: &Vocabulary, r: Role) -> bool {
-    let Some(me) = identity(p) else {
-        return false;
-    };
+    match r {
+        Role::Reviewer => {
+            entry(p, v.members(Role::Reviewer)).is_some()
+                || entry(p, v.members(Role::Approver)).is_some()
+        }
+        r => entry(p, v.members(r)).is_some(),
+    }
+}
+
+/// The entry of `list` that `p` is a member through: its identity when listed, else the
+/// first `group:` or `role:` entry it holds.
+pub fn entry(p: &Principal, list: &[String]) -> Option<String> {
+    let me = identity(p)?;
+    if list.contains(&me) {
+        return Some(me);
+    }
     let caller = p.caller();
-    let member = |list: &[String]| {
-        list.iter().any(|m| {
-            *m == me
-                || m.strip_prefix("group:")
-                    .is_some_and(|g| caller.groups.iter().any(|x| x == g))
+    list.iter()
+        .find(|m| {
+            m.strip_prefix("group:")
+                .is_some_and(|g| caller.groups.iter().any(|x| x == g))
                 || (p.kind != Kind::Anonymous
                     && m.strip_prefix("role:")
                         .is_some_and(|g| caller.roles.iter().any(|x| x == g)))
         })
-    };
-    match r {
-        Role::Reviewer => member(v.members(Role::Reviewer)) || member(v.members(Role::Approver)),
-        r => member(v.members(r)),
-    }
+        .cloned()
 }
 
 /// The strongest reviewing role `p` holds on `v`.
