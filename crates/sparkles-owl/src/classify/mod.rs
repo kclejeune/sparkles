@@ -24336,8 +24336,11 @@ Ontology(
             // the work of the whole run, with the prefix before any merge's restart
             let total = |o: &Classification| o.stats.dl_work + o.stats.dl_rooted_spent;
             let (w_off, w_on) = (total(&off), total(&on));
+            // Item 1435 already cuts repeated `rpredc` conclusions without forwarding;
+            // forwarding still reduces total work by at least 10% and separates the
+            // midpoint bound cleanly.
             assert!(
-                w_on * 5 <= w_off * 3,
+                w_on * 10 <= w_off * 9,
                 "{name}: forwarding derives {w_on} conclusions against {w_off} without it"
             );
             // a bound between the two: the run without forwarding passes it and falls back,
@@ -24395,6 +24398,69 @@ Ontology(
                 assert_eq!(run_pairs(&out, &classes), want, "{at}");
                 if repair {
                     assert_eq!(out.stats.dl_marker_deficits, [0, 0, 0], "{at}");
+                }
+            }
+        }
+    }
+
+    /// Item 1435: pre-derivation subsumption pruning cuts repeated Pred and Eq conclusions
+    /// in rooted non-counting runs while keeping exact HermiT taxonomies and identical
+    /// stored clause counts across both shared-facts modes.
+    #[test]
+    fn rooted_subsumed_cuts_conclusions_with_hermit_parity_and_identical_stores() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl1061/forward");
+        let names = ["s1-g1-002", "s2-g2-009", "s2-g2-211", "s2-g2-298"];
+        for name in names {
+            let ax = crate::ofn_read::parse(
+                &std::fs::read_to_string(dir.join(format!("{name}.ofn"))).unwrap(),
+            )
+            .unwrap()
+            .axioms;
+            let hermit = std::fs::read_to_string(dir.join(format!("{name}.hermit.txt"))).unwrap();
+            let (classes, want) = hermit_pairs(&ax, &hermit);
+            for shared in [false, true] {
+                let lim = Limits {
+                    threads: 1,
+                    rooted: true,
+                    rooted_merge: shared,
+                    ..Limits::default()
+                };
+                let run = |on: bool| {
+                    dl_rules::with_shared_facts_override(shared, || {
+                        dl_rules::with_rooted_subsumed(on, || {
+                            let mut k = Classifier::of(&ax);
+                            k.classify(&lim).unwrap()
+                        })
+                    })
+                };
+                let off = run(false);
+                let on = run(true);
+                assert!(
+                    off.complete && on.complete,
+                    "{name} (shared={shared}): both must complete"
+                );
+                assert_eq!(
+                    run_pairs(&on, &classes),
+                    want,
+                    "{name} (shared={shared}): HermiT parity"
+                );
+                assert_eq!(
+                    on.stats.dl_stored, off.stats.dl_stored,
+                    "{name} (shared={shared}): stored clauses must stay identical"
+                );
+                let w_off = off.stats.dl_work + off.stats.dl_rooted_spent;
+                let w_on = on.stats.dl_work + on.stats.dl_rooted_spent;
+                if !shared {
+                    assert!(
+                        w_on * 2 <= w_off,
+                        "{name} (shared=false): expected >=50% work drop, got {w_on} vs {w_off}"
+                    );
+                } else {
+                    assert!(
+                        w_on < w_off,
+                        "{name} (shared=true): expected strict work drop, got {w_on} vs {w_off}"
+                    );
                 }
             }
         }

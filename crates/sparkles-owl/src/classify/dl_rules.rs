@@ -1209,6 +1209,10 @@ pub struct DlRun {
     /// whether Eq leaves out a rewriting whose rewritten literal is a live unit of the
     /// context's store, item 1406 (on unless `SPARKLES_ROOTED_EQ_UNITS=0`)
     pub(super) eq_units: bool,
+    /// whether a rooted non-counting run leaves out conclusions (and partial fold unions)
+    /// that a derivation-stable live clause of the context's store already subsumes,
+    /// item 1435 (on unless `SPARKLES_ROOTED_SUBSUMED=0`)
+    pub(super) rooted_subsumed: bool,
     /// Give head literals extra weight in the rooted clause queue.
     pub(super) weight_clause_heads: bool,
     /// whether Eq scans every partner of `x ≈ u` instead of the ones the blocking admits,
@@ -1290,6 +1294,7 @@ impl DlRun {
             forward_facts: forward_facts_switch(),
             skip_known_eq_atoms: super::dl_eq::skip_known_atoms_switch(),
             eq_units: super::dl_eq::eq_units_switch(),
+            rooted_subsumed: rooted_subsumed_switch(),
             weight_clause_heads: false,
             full_eq_scan: !super::dl_eq::prescan_switch(),
             ..DlRun::default()
@@ -1321,6 +1326,7 @@ impl DlRun {
             shared_facts: self.shared_facts,
             forward_facts: self.forward_facts,
             eq_units: self.eq_units,
+            rooted_subsumed: self.rooted_subsumed,
             weight_clause_heads: self.weight_clause_heads,
             full_eq_scan: self.full_eq_scan,
             merge: std::sync::atomic::AtomicBool::new(self.merge.load(Ordering::Relaxed)),
@@ -4736,8 +4742,226 @@ fn shadow_tautological_union<D: Deriver>(
     assert_eq!(run.root_work(), root_work);
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROOTED_SUBSUMED_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_rooted_subsumed<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ROOTED_SUBSUMED_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ROOTED_SUBSUMED_OVERRIDE.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether a rooted non-counting run leaves out conclusions (and partial fold unions) that
+/// a derivation-stable live clause of the context's store already subsumes (item 1435).
+/// `SPARKLES_ROOTED_SUBSUMED=0` turns it off, restoring the previous derivations.
+pub(super) fn rooted_subsumed_switch() -> bool {
+    #[cfg(test)]
+    if let Some(v) = ROOTED_SUBSUMED_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_SUBSUMED").is_none_or(|v| v != "0"))
+}
+
+/// Whether item 1435's pre-derivation subsumption pruning is active in this context: rooted
+/// non-counting run, switch enabled, context not already bottom, and (outside the root) not
+/// currently taking a root fact whose arrival can upgrade provenance in place.
+#[inline]
+pub(super) fn rooted_subsumed_active<S: Sink + ?Sized>(
+    ix: &Index,
+    st: &State,
+    root: bool,
+    out: &S,
+) -> bool {
+    if st.bottom {
+        return false;
+    }
+    let Some(dx) = ix.dl.as_deref() else {
+        return false;
+    };
+    if dx.root.is_none() || dx.counting || !out.dl().rooted_subsumed {
+        return false;
+    }
+    if root {
+        !out.dl()
+            .root_empty
+            .load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        dl(st).is_some_and(|x| !x.taking_fact && x.taking_root_id.is_none())
+    }
+}
+
+/// Subsumption-check reads of skipped conclusions billed as one unit of Tier D work
+/// (item 1435): `8 * WORK_READS = 128`. Keeps fallback latency bounded on runaway ontologies
+/// while removing repeated and subsumed conclusions from the work count.
+pub(super) const SUBSUME_WORK_READS: usize = 8 * WORK_READS;
+
+/// Whether `st`'s store holds a live non-marker clause `s` that stably subsumes the sorted,
+/// deduplicated clause `(body, head)` in a rooted non-counting run (item 1435), so that
+/// deriving `(body, head)` — or any extension of it by additional body/head literals — is
+/// guaranteed to leave the stored clauses of every context unchanged.
+///
+/// Every candidate and literal comparison is read through `meter`, returning `None` once
+/// `meter` stops on cancellation or run bounds. When a check skips a conclusion, its reads
+/// accrue to the activation's carried remainder (`Sink::subsumed_reads`, falling back to
+/// `rem` for synthetic sinks) and bill one unit of work per [`SUBSUME_WORK_READS`] reads,
+/// polling `out.go_on()` whenever work is billed.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stably_subsumed_with<S: Sink>(
+    ix: &Index,
+    st: &State,
+    root: bool,
+    body: &[Lit],
+    head: &[Lit],
+    out: &mut S,
+    meter: &Meter,
+    rem: &mut usize,
+) -> Option<bool> {
+    if !rooted_subsumed_active(ix, st, root, out) {
+        return Some(false);
+    }
+    if !meter.read(1, out) {
+        return None;
+    }
+    let Some(x) = dl(st) else {
+        return Some(false);
+    };
+    let mut sig = 0u64;
+    meter.scan(body, out, |&l| {
+        sig |= l.sig_bit();
+        true
+    })?;
+    meter.scan(head, out, |&l| {
+        sig |= l.sig_bit();
+        true
+    })?;
+    let (hit, reads) = if root {
+        x.store
+            .subsumed_where_with(body, head, sig, meter, out, |s, _, _, _| {
+                Some(!super::dl_root::is_marker(&s.c))
+            })?
+    } else {
+        let dx = dix(ix);
+        let promotes = promotes(dx, st);
+        let cut = dx.order;
+        let lits = &out.dl().lits;
+        let inv = |r: Role| dx.inv(ix, r);
+        x.store
+            .subsumed_where_with(body, head, sig, meter, out, |s, m, o, r| {
+                if super::dl_root::is_marker(&s.c) {
+                    return Some(false);
+                }
+                for &l in s.c.body() {
+                    if !m.read(1, o) {
+                        return None;
+                    }
+                    *r += 1;
+                    if l.kind() == X && (l.atom() == TOP || st.subs.contains(&l.atom())) {
+                        return Some(false);
+                    }
+                }
+                if cut {
+                    for &l in s.c.head() {
+                        if !m.read(1, o) {
+                            return None;
+                        }
+                        *r += 1;
+                        if l.kind() == X
+                            && !st.subs.contains(&l.atom())
+                            && ix
+                                .disjoint_of(ix.head(l.atom()))
+                                .iter()
+                                .any(|set| st.disj.get(set).is_some_and(|&m| m != l.atom()))
+                        {
+                            return Some(false);
+                        }
+                    }
+                }
+                if promotes && s.c.body().is_empty() && !(s.fact || s.from_root) {
+                    let mut all_ground = true;
+                    for &l in s.c.head() {
+                        if !m.read(1, o) {
+                            return None;
+                        }
+                        *r += 1;
+                        if !(l.kind() == XL && no_xy(lits.view(l, inv))) {
+                            all_ground = false;
+                            break;
+                        }
+                    }
+                    if all_ground {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            })?
+    };
+    if hit {
+        let added = reads.max(1);
+        let total = match out.subsumed_reads() {
+            Some(cell) => cell.get().saturating_add(added),
+            None => rem.saturating_add(added),
+        };
+        let charge = total / SUBSUME_WORK_READS;
+        let carry = total % SUBSUME_WORK_READS;
+        match out.subsumed_reads() {
+            Some(cell) => cell.set(carry),
+            None => *rem = carry,
+        }
+        if charge > 0 {
+            if root {
+                out.dl().count_root(charge);
+            }
+            out.worked(charge);
+            if !out.go_on() {
+                return None;
+            }
+        }
+    }
+    Some(hit)
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn fold<S: Sink, D: Deriver>(
+    ix: &Index,
+    st: &mut State,
+    lists: &[Vec<Side>],
+    base: Side,
+    rule: &'static str,
+    root: bool,
+    trace: bool,
+    out: &mut S,
+    deriver: &D,
+) -> bool {
+    let sub_meter = Meter::checks();
+    let mut sub_rem = 0usize;
+    fold_with(
+        ix,
+        st,
+        lists,
+        base,
+        rule,
+        root,
+        trace,
+        &sub_meter,
+        &mut sub_rem,
+        out,
+        deriver,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_with<S: Sink, D: Deriver>(
     ix: &Index,
     st: &mut State,
     lists: &[Vec<Side>],
@@ -4745,6 +4969,8 @@ fn fold<S: Sink, D: Deriver>(
     rule: &'static str,
     root: bool,
     trace: bool,
+    sub_meter: &Meter,
+    sub_rem: &mut usize,
     out: &mut S,
     deriver: &D,
 ) -> bool {
@@ -4779,6 +5005,16 @@ fn fold<S: Sink, D: Deriver>(
         }
         return true;
     }
+    if rooted_subsumed_active(ix, st, root, out) {
+        match stably_subsumed_with(ix, st, root, &base.0, &base.1, out, sub_meter, sub_rem) {
+            Some(true) => return true,
+            Some(false) => {}
+            None => {
+                mark_interrupted(st);
+                return false;
+            }
+        }
+    }
     // Guard is declared before `acc` (and before every step's `seen`/`next`/`drained`) so
     // LIFO drop always frees the buffers before releasing their reservation, including on
     // panic unwind from a caller callback.
@@ -4793,6 +5029,8 @@ fn fold<S: Sink, D: Deriver>(
             root,
             trace,
             prune_tautologies,
+            sub_meter,
+            sub_rem,
             &mut guard,
             deriver,
         );
@@ -4873,12 +5111,26 @@ fn fold<S: Sink, D: Deriver>(
                 if tautology {
                     shadow_tautological_union(ix, st, &s, guard.dl(), deriver);
                 }
-                let hash = if !tautology && indexed {
+                let subsumed = if !tautology && rooted_subsumed_active(ix, st, root, &guard) {
+                    match stably_subsumed_with(
+                        ix, st, root, &s.0, &s.1, &mut guard, sub_meter, sub_rem,
+                    ) {
+                        Some(hit) => hit,
+                        None => {
+                            mark_interrupted(st);
+                            return false;
+                        }
+                    }
+                } else {
+                    false
+                };
+                let hash = if !tautology && !subsumed && indexed {
                     FxBuildHasher.hash_one(&s)
                 } else {
                     0
                 };
                 let unique = !tautology
+                    && !subsumed
                     && if indexed {
                         indices.find(hash, |&(_, at)| next[at] == s).is_none()
                     } else {
@@ -5072,8 +5324,24 @@ fn fold<S: Sink, D: Deriver>(
             mark_interrupted(st);
             return false;
         }
+        if acc.is_empty() {
+            break;
+        }
     }
+    let store_len_before = dl(st).map_or(0, |x| x.store.clauses.len());
     for s in acc {
+        if dl(st).map_or(0, |x| x.store.clauses.len()) != store_len_before
+            && rooted_subsumed_active(ix, st, root, &guard)
+        {
+            match stably_subsumed_with(ix, st, root, &s.0, &s.1, &mut guard, sub_meter, sub_rem) {
+                Some(true) => continue,
+                Some(false) => {}
+                None => {
+                    mark_interrupted(st);
+                    return false;
+                }
+            }
+        }
         emit(ix, st, s, rule, root, trace, &mut guard, deriver);
         if guard.stopped() {
             mark_interrupted(st);
@@ -5140,6 +5408,8 @@ fn fold_single<S: Sink, D: Deriver>(
     root: bool,
     trace: bool,
     prune_tautologies: bool,
+    sub_meter: &Meter,
+    sub_rem: &mut usize,
     guard: &mut Guard<'_, S>,
     deriver: &D,
 ) -> bool {
@@ -5205,6 +5475,16 @@ fn fold_single<S: Sink, D: Deriver>(
             }
         }
         return true;
+    }
+    if rooted_subsumed_active(ix, st, root, guard) {
+        match stably_subsumed_with(ix, st, root, &base.0, &base.1, guard, sub_meter, sub_rem) {
+            Some(true) => return true,
+            Some(false) => {}
+            None => {
+                mark_interrupted(st);
+                return false;
+            }
+        }
     }
     // a union that repeats literals moves to buffers of its length before delivery, as
     // fold's steps make each candidate from the union without repeats, so that the
@@ -5273,7 +5553,7 @@ fn emit<S: Sink, D: Deriver>(
 /// and marks the context's store interrupted, a store made for the mark if the context has
 /// none, so that the dependency record of a partial answer counts the context as open.
 pub(super) fn drain<S: Sink>(ix: &Index, st: &mut State, found: Found, out: &mut S) {
-    drain_with_covered(ix, st, found, out, &ContextDerive, 0);
+    drain_with_covered(ix, st, found, out, &ContextDerive, 0, None);
 }
 
 /// [`drain`], when `guard` already holds `guard.bytes()` of `found`'s `held_bytes()` (e.g.
@@ -5285,7 +5565,20 @@ pub(super) fn drain_admitted<S: Sink>(
     guard: &mut Guard<'_, S>,
 ) {
     let already = guard.bytes();
-    drain_with_covered(ix, st, found, guard, &ContextDerive, already);
+    drain_with_covered(ix, st, found, guard, &ContextDerive, already, None);
+}
+
+/// [`drain_admitted`], sharing the caller's read [`Meter`] so repeated flushes keep one
+/// check cadence even on sinks without an activation read counter.
+pub(super) fn drain_admitted_metered<S: Sink>(
+    ix: &Index,
+    st: &mut State,
+    found: Found,
+    meter: &Meter,
+    guard: &mut Guard<'_, S>,
+) {
+    let already = guard.bytes();
+    drain_with_covered(ix, st, found, guard, &ContextDerive, already, Some(meter));
 }
 
 /// [`drain`], with `deriver` adding each conclusion, which the root of a rooted run gives
@@ -5299,7 +5592,7 @@ pub(super) fn drain_with<S: Sink, D: Deriver>(
     out: &mut S,
     deriver: &D,
 ) {
-    drain_with_covered(ix, st, found, out, deriver, 0);
+    drain_with_covered(ix, st, found, out, deriver, 0, None);
 }
 
 /// Derives with `deriver` when `guard` already holds `guard.bytes()` of `found`'s `held_bytes()`.
@@ -5312,7 +5605,7 @@ pub(super) fn drain_with_admitted<S: Sink, D: Deriver>(
     deriver: &D,
 ) {
     let already = guard.bytes();
-    drain_with_covered(ix, st, found, guard, deriver, already);
+    drain_with_covered(ix, st, found, guard, deriver, already, None);
 }
 
 #[inline(always)]
@@ -5323,6 +5616,7 @@ fn drain_with_covered<S: Sink, D: Deriver>(
     out: &mut S,
     deriver: &D,
     held_admitted: usize,
+    shared_meter: Option<&Meter>,
 ) {
     debug_assert_eq!(found.extra_bytes, 0);
     if found.over {
@@ -5348,7 +5642,33 @@ fn drain_with_covered<S: Sink, D: Deriver>(
         return;
     }
     let trace = tracing();
-    for (c, rule) in one {
+    let local_meter = Meter::checks();
+    let sub_meter = shared_meter.unwrap_or(&local_meter);
+    let mut sub_rem = 0usize;
+    for (mut c, rule) in one {
+        if rooted_subsumed_active(ix, st, root, &held_guard) {
+            c.0.sort_unstable();
+            c.0.dedup();
+            c.1.sort_unstable();
+            c.1.dedup();
+            match stably_subsumed_with(
+                ix,
+                st,
+                root,
+                &c.0,
+                &c.1,
+                &mut held_guard,
+                sub_meter,
+                &mut sub_rem,
+            ) {
+                Some(true) => continue,
+                Some(false) => {}
+                None => {
+                    mark_interrupted(st);
+                    return;
+                }
+            }
+        }
         if trace {
             let lits = &held_guard.dl().lits;
             eprintln!(
@@ -5392,7 +5712,7 @@ fn drain_with_covered<S: Sink, D: Deriver>(
             return;
         }
         if !ground {
-            if !fold(
+            if !fold_with(
                 ix,
                 st,
                 &lists,
@@ -5400,6 +5720,8 @@ fn drain_with_covered<S: Sink, D: Deriver>(
                 rule,
                 root,
                 trace,
+                sub_meter,
+                &mut sub_rem,
                 &mut held_guard,
                 deriver,
             ) {
@@ -5498,6 +5820,27 @@ fn drain_with_covered<S: Sink, D: Deriver>(
                 s.0.dedup();
                 s.1.sort_unstable();
                 s.1.dedup();
+                if rooted_subsumed_active(ix, st, root, &guard) {
+                    match stably_subsumed_with(
+                        ix,
+                        st,
+                        root,
+                        &s.0,
+                        &s.1,
+                        &mut guard,
+                        sub_meter,
+                        &mut sub_rem,
+                    ) {
+                        Some(true) => fresh = false,
+                        Some(false) => {}
+                        None => {
+                            mark_interrupted(st);
+                            return;
+                        }
+                    }
+                }
+            }
+            if fresh {
                 if !seen.contains(&s) {
                     let Some((s_lits, key_lits)) = side_cap_checked(&s).zip(
                         s.0.len()
@@ -6117,11 +6460,11 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
         return;
     }
     // Only an exact empty-body unit delivered from the root via `rpred_c` in this run
-    // acquires `Stored::fact = true`; a local strengthening or conditional clause does not.
-    let incoming_unit_fact = out.dl().shared_facts
-        && dl(st).is_some_and(|x| x.taking_fact)
-        && body.is_empty()
-        && head.len() == 1;
+    // acquires `Stored::fact = true`; an exact unmodified empty-body root clause (unit or
+    // multi-head) acquires `Stored::from_root = true` (item 1435).
+    let incoming_root_clause =
+        dl(st).is_some_and(|x| x.taking_fact) && body.is_empty() && !head.is_empty();
+    let incoming_unit_fact = out.dl().shared_facts && incoming_root_clause && head.len() == 1;
     let dx = dix(ix);
     // a test context's denied class leaves the head
     if let Some(x) = dl(st)
@@ -6352,13 +6695,20 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
     }
     if let Some(x) = ds_admit(st, out) {
         let unit_fact = incoming_unit_fact && body.is_empty() && head.len() == 1;
-        // the root's id goes with the unit only when the stored clause is the root's own
+        // Exact unmodified root clause delivered by `rpred_c` (unit or multi-head).
+        let exact_root = incoming_root_clause
+            && body.is_empty()
+            && !head.is_empty()
+            && x.taking_root_id
+                .is_some_and(|id| out.dl().table.get(id).head() == head.as_slice());
+        // the root's id goes with the unit only when forwarding is on and the stored clause
+        // is the root's own unit
         let root_id = x
             .taking_root_id
-            .filter(|&id| unit_fact && out.dl().table.get(id).head() == head.as_slice());
+            .filter(|_| out.dl().forwards_facts() && unit_fact && exact_root);
         let _ = x
             .store
-            .add_parts_admitted_with_fact(body, head, unit_fact, root_id, out);
+            .add_parts_admitted_with_fact(body, head, unit_fact, exact_root, root_id, out);
     }
 }
 

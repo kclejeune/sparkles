@@ -1646,6 +1646,10 @@ pub(super) struct Cand {
     sig: u64,
     id: u32,
     dead: bool,
+    /// `c.body().len().min(u8::MAX)` — sound lower bound for fast subsumption rejection
+    body_len: u8,
+    /// `c.head().len().min(u8::MAX)` — sound lower bound for fast subsumption rejection
+    head_len: u8,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -1656,6 +1660,16 @@ impl Cand {
     #[inline]
     fn may_subsume(self, sig: u64) -> bool {
         !self.dead && self.sig & !sig == 0
+    }
+
+    /// Whether the entry's clause may subsume a clause whose signature is `sig`, body length
+    /// is `body_len`, and whose matching head prefix has length `max_head_len`.
+    #[inline]
+    fn may_subsume_len(self, sig: u64, body_len: usize, max_head_len: usize) -> bool {
+        !self.dead
+            && (self.sig & !sig) == 0
+            && (self.body_len as usize) <= body_len
+            && (self.head_len as usize) <= max_head_len
     }
 }
 
@@ -1725,6 +1739,10 @@ pub struct Stored {
     /// in a context other than the root of a rooted run, the clause is an exact empty-body
     /// unit delivered from the root in this run (`RPred`)
     pub fact: bool,
+    /// in a context other than the root of a rooted run, the clause is an exact unmodified
+    /// empty-body clause delivered from the root in this run (`RPred`), unit or multi-head,
+    /// so the root already holds it or a stronger clause (item 1435)
+    pub from_root: bool,
     /// the processed clause has a maximal equality between x and a successor term of a
     /// constant, so it counts in [`ByTerm::x_succ_eqs`] until it dies (item 1521)
     x_succ_eq: bool,
@@ -2308,6 +2326,122 @@ impl Store {
         Some(false)
     }
 
+    /// Whether a live clause `s` of the store subsumes `(body, head)` (sorted, without
+    /// repeats, signature `sig`) and satisfies `ok(s, meter, out)` (item 1435).
+    ///
+    /// Scans each candidate bucket in reverse (newest/strongest clauses first) in spans of
+    /// [`super::dl_rules::METER_CHECK`] via `meter.span`, avoiding per-entry virtual calls
+    /// while preserving bounded polling. Returns `Some((hit, reads))` or `None` once `meter`
+    /// stops on cancellation or run bounds.
+    pub(super) fn subsumed_where_with<S, F>(
+        &self,
+        body: &[Lit],
+        head: &[Lit],
+        sig: u64,
+        meter: &super::dl_rules::Meter,
+        out: &S,
+        mut ok: F,
+    ) -> Option<(bool, usize)>
+    where
+        S: Sink + ?Sized,
+        F: FnMut(&Stored, &super::dl_rules::Meter, &S, &mut usize) -> Option<bool>,
+    {
+        let mut reads = 0usize;
+        let check =
+            |ids: &[Cand], head_prefix: &[Lit], ok: &mut F, reads: &mut usize| -> Option<bool> {
+                let max_b = body.len();
+                let max_h = head_prefix.len();
+                let mut end = ids.len();
+                while end > 0 {
+                    let span = meter.span(end, out)?;
+                    let start = end - span;
+                    for i in (start..end).rev() {
+                        *reads += 1;
+                        let e = ids[i];
+                        if !e.may_subsume_len(sig, max_b, max_h) {
+                            continue;
+                        }
+                        let s = &self.clauses[e.id as usize];
+                        if !s.dead {
+                            let cmp_reads = s.c.body().len() + s.c.head().len();
+                            if cmp_reads > 0 {
+                                if !meter.read(cmp_reads, out) {
+                                    return None;
+                                }
+                                *reads += cmp_reads;
+                            }
+                            if subset(s.c.body(), body)
+                                && subset(s.c.head(), head_prefix)
+                                && ok(s, meter, out, reads)?
+                            {
+                                return Some(true);
+                            }
+                        }
+                    }
+                    end = start;
+                }
+                Some(false)
+            };
+        let mut empty_reads = 0usize;
+        #[cfg(test)]
+        anchor_probe::read(self.empty.len());
+        if check(&self.empty, &[], &mut ok, &mut empty_reads)? {
+            return Some((true, 1));
+        }
+        if !self.by_anchor.is_empty() {
+            for l in body {
+                if !meter.read(1, out) {
+                    return None;
+                }
+                if let Some(ids) = self.by_anchor.get(l) {
+                    #[cfg(test)]
+                    anchor_probe::read(ids.len());
+                    if check(ids, &[], &mut ok, &mut empty_reads)? {
+                        #[cfg(test)]
+                        anchor_probe::anchored_hit();
+                        return Some((true, 1));
+                    }
+                }
+            }
+        }
+        // Fast O(|head|) unit pass: a live unit `→ l` is always the last entry of `by_last[l]`.
+        for &l in head {
+            if !meter.read(1, out) {
+                return None;
+            }
+            reads += 1;
+            if let Some(&e) = self.by_last.get(&l).and_then(|ids| ids.last())
+                && e.body_len == 0
+                && e.head_len == 1
+                && !e.dead
+            {
+                let s = &self.clauses[e.id as usize];
+                if !s.dead
+                    && s.c.body().is_empty()
+                    && s.c.head() == [l]
+                    && ok(s, meter, out, &mut reads)?
+                {
+                    return Some((true, reads));
+                }
+            }
+        }
+        // Scan `by_last` in reverse head order so exact copies and large subsumers hit first,
+        // bounding each bucket by the prefix length `k + 1` (every literal of a clause in
+        // `by_last[head[k]]` is `<= head[k]`).
+        for (k, l) in head.iter().enumerate().rev() {
+            if !meter.read(1, out) {
+                return None;
+            }
+            reads += 1;
+            if let Some(ids) = self.by_last.get(l)
+                && check(ids, &head[..=k], &mut ok, &mut reads)?
+            {
+                return Some((true, reads));
+            }
+        }
+        Some((false, reads))
+    }
+
     /// Upper bound on peak index/container allocation (excluding the clause's own literal
     /// slice) needed by [`Store::add_unchecked`] for a clause with the sorted body `body`
     /// and head `head`.
@@ -2376,7 +2510,14 @@ impl Store {
 
     /// Inserts an unsubsumed clause `c` with signature `sig`, marking backward-subsumed
     /// clauses dead, and returns the exact retained byte increase.
-    fn add_unchecked(&mut self, c: Clause, sig: u64, fact: bool, weight_heads: bool) -> usize {
+    fn add_unchecked(
+        &mut self,
+        c: Clause,
+        sig: u64,
+        fact: bool,
+        from_root: bool,
+        weight_heads: bool,
+    ) -> usize {
         // the clauses it subsumes have every literal of its head
         match c.head().first() {
             Some(l) => {
@@ -2428,6 +2569,8 @@ impl Store {
             sig,
             id,
             dead: false,
+            body_len: c.body().len().min(u8::MAX as usize) as u8,
+            head_len: c.head().len().min(u8::MAX as usize) as u8,
         };
         match c.head().last() {
             None => match self.anchor(c.body()) {
@@ -2478,6 +2621,7 @@ impl Store {
                 sel: false,
                 gbody: false,
                 fact,
+                from_root,
                 x_succ_eq: false,
             },
         );
@@ -2493,7 +2637,7 @@ impl Store {
         if self.subsumed(&c, sig) {
             return None;
         }
-        Some(self.add_unchecked(c, sig, false, false))
+        Some(self.add_unchecked(c, sig, false, false, false))
     }
 
     /// Pre-admits peak growth against `out`, then adds `c` if not subsumed and commits its
@@ -2513,7 +2657,7 @@ impl Store {
             self.interrupted = true;
             return false;
         }
-        let delta = self.add_unchecked(c, sig, false, out.dl().weight_clause_heads);
+        let delta = self.add_unchecked(c, sig, false, false, out.dl().weight_clause_heads);
         out.commit_dl(bound, delta);
         out.dl().on_queue_push();
         true
@@ -2531,23 +2675,34 @@ impl Store {
         covered_payload: usize,
         out: &mut S,
     ) -> (bool, bool) {
-        self.add_parts_admitted_covered_with_fact(body, head, covered_payload, false, None, out)
+        self.add_parts_admitted_covered_with_fact(
+            body,
+            head,
+            covered_payload,
+            false,
+            false,
+            None,
+            out,
+        )
     }
 
     /// [`Store::add_parts_admitted_covered`], conferring exact root-unit provenance
     /// (`Stored::fact = true`) when `is_fact` is set and the normalized clause is an exact
-    /// empty-body unit. When a live exact duplicate unit already exists in the store (even
-    /// if still queued), marks it `fact = true` in place with zero allocation. With
-    /// `root_id`, the root's table id of that unit, the stored copy takes the root's id as
-    /// the id it goes to predecessors by, in place of any local id it was sent by before,
-    /// so that every forwarded copy carries the root's id whatever the arrival order (item
-    /// 1061).
+    /// empty-body unit, and root-clause provenance (`Stored::from_root = true`) when
+    /// `is_from_root` is set and the normalized clause is an exact empty-body clause. When a
+    /// live exact duplicate already exists in the store (even if still queued), marks its
+    /// root provenance flags in place with zero allocation. With `root_id`, the root's table
+    /// id of that unit, the stored copy takes the root's id as the id it goes to predecessors
+    /// by, in place of any local id it was sent by before, so that every forwarded copy
+    /// carries the root's id whatever the arrival order (item 1061).
+    #[allow(clippy::too_many_arguments)]
     fn add_parts_admitted_covered_with_fact<S: Sink>(
         &mut self,
         mut body: Vec<Lit>,
         mut head: Vec<Lit>,
         covered_payload: usize,
         is_fact: bool,
+        is_from_root: bool,
         root_id: Option<u32>,
         out: &mut S,
     ) -> (bool, bool) {
@@ -2556,18 +2711,27 @@ impl Store {
         head.sort_unstable();
         head.dedup();
         let unit_fact = is_fact && body.is_empty() && head.len() == 1;
+        let from_root = (is_from_root || unit_fact) && body.is_empty() && !head.is_empty();
         let sig = body
             .iter()
             .chain(head.iter())
             .fold(0u64, |s, l| s | l.sig_bit());
         if self.subsumed_parts(&body, &head, sig) {
-            if unit_fact && let Some(ids) = self.by_last.get(&head[0]) {
+            if (unit_fact || from_root)
+                && let Some(&last) = head.last()
+                && let Some(ids) = self.by_last.get(&last)
+            {
                 for e in ids {
                     let s = &mut self.clauses[e.id as usize];
                     if !s.dead && s.c.body().is_empty() && s.c.head() == head.as_slice() {
-                        s.fact = true;
-                        if root_id.is_some() {
-                            s.sent = root_id;
+                        if from_root {
+                            s.from_root = true;
+                        }
+                        if unit_fact {
+                            s.fact = true;
+                            if root_id.is_some() {
+                                s.sent = root_id;
+                            }
                         }
                     }
                 }
@@ -2600,7 +2764,7 @@ impl Store {
             return (false, false);
         }
         let c = Clause::from_sorted(body, head);
-        let delta = self.add_unchecked(c, sig, unit_fact, out.dl().weight_clause_heads);
+        let delta = self.add_unchecked(c, sig, unit_fact, from_root, out.dl().weight_clause_heads);
         if unit_fact && let Some(s) = self.clauses.last_mut() {
             s.sent = root_id;
         }
@@ -2620,23 +2784,33 @@ impl Store {
         head: Vec<Lit>,
         out: &mut S,
     ) -> bool {
-        self.add_parts_admitted_covered_with_fact(body, head, 0, false, None, out)
+        self.add_parts_admitted_covered_with_fact(body, head, 0, false, false, None, out)
             .0
     }
 
-    /// [`Store::add_parts_admitted`], with exact root-unit provenance when `is_fact` is set
-    /// and the root's table id `root_id` of the unit when the run forwards root units, as
+    /// [`Store::add_parts_admitted`], with exact root-unit provenance when `is_fact` is set,
+    /// root-clause provenance when `is_from_root` is set, and the root's table id `root_id`
+    /// of the unit when the run forwards root units, as
     /// [`Store::add_parts_admitted_covered_with_fact`] describes.
     pub fn add_parts_admitted_with_fact<S: Sink>(
         &mut self,
         body: Vec<Lit>,
         head: Vec<Lit>,
         is_fact: bool,
+        is_from_root: bool,
         root_id: Option<u32>,
         out: &mut S,
     ) -> bool {
-        self.add_parts_admitted_covered_with_fact(body, head, 0, is_fact, root_id, out)
-            .0
+        self.add_parts_admitted_covered_with_fact(
+            body,
+            head,
+            0,
+            is_fact,
+            is_from_root,
+            root_id,
+            out,
+        )
+        .0
     }
 
     /// Whether processed clause `id` with maximal literals `max` joins the Pred list of a
@@ -4593,5 +4767,131 @@ mod tests {
         );
         assert!(hit2, "live unprocessed D: P -> Q v G1 must block C");
         assert!(reads_hit >= 1);
+    }
+
+    #[test]
+    fn rooted_subsumed_store_index_and_from_root_provenance() {
+        use super::super::dl_rules::{DlRun, Meter};
+        use super::super::saturate::{Concl, Sink};
+
+        // Packing `body_len`, `head_len`, and `from_root` into existing padding must add
+        // zero bytes to either hot table struct.
+        assert_eq!(std::mem::size_of::<Cand>(), 16);
+        assert_eq!(std::mem::size_of::<Stored>(), 64);
+
+        struct DummySink<'a> {
+            run: &'a DlRun,
+            go: bool,
+        }
+        impl Sink for DummySink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn go_on(&self) -> bool {
+                self.go
+            }
+        }
+
+        let run = DlRun::default();
+        let mut sink = DummySink {
+            run: &run,
+            go: true,
+        };
+        let meter = Meter::checks();
+
+        let (a, b, c, d) = (Lit::x(1), Lit::x(2), Lit::x(3), Lit::x(4));
+        let mut store = Store::default();
+        // Store a local multi-head clause `→ a ∨ b` and a local unit `→ c`.
+        assert!(store.add_parts_admitted_with_fact(
+            vec![],
+            vec![a, b],
+            false,
+            false,
+            None,
+            &mut sink
+        ));
+        assert!(store.add_parts_admitted_with_fact(vec![], vec![c], false, false, None, &mut sink));
+        assert!(!store.clauses[0].from_root);
+        assert_eq!(store.clauses.len(), 2);
+
+        // Re-delivering `→ a ∨ b` with `from_root = true` upgrades provenance in place
+        // without allocating a duplicate stored clause.
+        assert!(store.add_parts_admitted_with_fact(
+            vec![],
+            vec![a, b],
+            false,
+            true,
+            None,
+            &mut sink
+        ));
+        assert!(store.clauses[0].from_root);
+        assert_eq!(store.clauses.len(), 2);
+
+        // Query `d → a ∨ b ∨ c`: the unit `→ c` fails `ok` (requires `from_root`), so
+        // `subsumed_where_with` must fall through to `by_last` and hit `→ a ∨ b`.
+        let q_body = [d];
+        let q_head = [a, b, c];
+        let sig = q_body
+            .iter()
+            .chain(&q_head)
+            .fold(0u64, |acc, l| acc | l.sig_bit());
+        let (hit, reads) = store
+            .subsumed_where_with(&q_body, &q_head, sig, &meter, &sink, |s, _, _, _| {
+                Some(s.from_root)
+            })
+            .expect("meter continues");
+        assert!(hit);
+        assert!(reads >= 1);
+
+        // If `ok` also rejects `from_root`, no subsumer matches.
+        let (miss, _) = store
+            .subsumed_where_with(&q_body, &q_head, sig, &meter, &sink, |_, _, _, _| {
+                Some(false)
+            })
+            .expect("meter continues");
+        assert!(!miss);
+
+        // Empty-head contradiction returns `reads == 1` identically with or without anchors.
+        for anchored in [false, true] {
+            with_anchor_contradictions(anchored, || {
+                let mut s2 = Store::default();
+                assert!(s2.add(Clause::new(vec![d], vec![])).is_some());
+                let (h, r) = s2
+                    .subsumed_where_with(&q_body, &q_head, sig, &meter, &sink, |_, _, _, _| {
+                        Some(true)
+                    })
+                    .expect("meter continues");
+                assert!(h);
+                assert_eq!(r, 1, "anchored={anchored}");
+            });
+        }
+
+        // Stopping on a refusing sink terminates the scan with `None`.
+        let mut s_big = Store::default();
+        for i in 10..(10 + super::super::dl_rules::METER_CHECK as Ex * 2) {
+            assert!(
+                s_big
+                    .add(Clause::new(vec![Lit::x(i)], vec![a, b]))
+                    .is_some()
+            );
+        }
+        let stop_sink = DummySink {
+            run: &run,
+            go: false,
+        };
+        let stop_meter = Meter::checks();
+        assert_eq!(
+            s_big.subsumed_where_with(
+                &[],
+                &[a, b],
+                a.sig_bit() | b.sig_bit(),
+                &stop_meter,
+                &stop_sink,
+                |_, _, _, _| Some(false)
+            ),
+            None
+        );
     }
 }

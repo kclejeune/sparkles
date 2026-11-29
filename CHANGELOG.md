@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Rooted runs omit stably subsumed conclusions before derivation
+
+Rooted OWL 2 DL runs without counting check each context's live clause store before
+deriving single conclusions, partial fold unions, ground product choices and equality
+rewritings, and omit candidates already subsumed by a derivation-stable live non-marker
+clause (roadmap item 1435). Unmodified empty-body root clauses carry `from_root`
+provenance so promoting contexts reuse them safely, and skipped subsumption checks bill
+one unit of Tier D work per 128 non-empty-head reads so bounded fallback remains
+responsive. `SPARKLES_ROOTED_SUBSUMED=0` disables the rule. On `s1-g1-112` with shared
+facts and merging on Boat `bx_dc4ft2az`, traced conclusions fall from 291,963 to 24,508
+(-91.6%), counted work falls from 292,638 to 93,569 (-68.0%) with identical stored
+clauses (21,975) and HermiT parity, five-run medians improve by 13% on one thread and
+four eager threads, and 4 to 12 more generated ontologies finish within 524,288
+conclusions. See the
+[measurements](docs/benchmarks/el-classification/RESULTS.md#pre-derivation-subsumption-pruning-in-rooted-runs).
+
 ### Object-key encoding per key
 
 Rooted classification chooses the reduction of each object key. Keys keep the pair

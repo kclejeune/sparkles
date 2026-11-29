@@ -43,8 +43,8 @@
 use super::dl_clause::{Lit, Lits, Made, RTerm, Rooted, XLit, admit_lit, rank, terms_of};
 use super::dl_root::{merge_parts_read, side_parts_bytes_read};
 use super::dl_rules::{
-    DlIx, Found, Meter, Side, dl, local, merge_parts, no_xy, side_exact_bytes, side_parts_bytes,
-    unit,
+    DlIx, Found, Meter, Side, dl, local, merge_parts, no_xy, rooted_subsumed_active,
+    side_exact_bytes, side_parts_bytes, stably_subsumed_with, unit,
 };
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
 use super::saturate::{Guard, Sink, State};
@@ -284,6 +284,8 @@ impl Eqs<'_> {
     ) -> bool {
         let v2 = XLit::Atom(me, RTerm::X);
         let mut made = Vec::new();
+        let scan = Meter::checks();
+        let mut sub_rem = 0usize;
         if !self.root && me != TOP && st.subs.contains(&me) && !(sel && !(local(v) || local(v2))) {
             if !self.rewrites(v2, s1, t1, &mut made, guard) {
                 return false;
@@ -299,6 +301,8 @@ impl Eqs<'_> {
                 &made,
                 no_xy(v) && no_xy(v2),
                 false,
+                &scan,
+                &mut sub_rem,
                 guard,
             ) {
                 return false;
@@ -333,6 +337,8 @@ impl Eqs<'_> {
                 &made,
                 pure,
                 s.fact,
+                &scan,
+                &mut sub_rem,
                 guard,
             ) {
                 return false;
@@ -557,6 +563,7 @@ impl Eqs<'_> {
                     }
                 }
                 // Targets read `st` immutably while `guard` may admit literals and `Found::one`.
+                let mut sub_rem = 0usize;
                 let ok = if !self.root {
                     match s1 {
                         RTerm::X => {
@@ -591,6 +598,8 @@ impl Eqs<'_> {
                                         &made,
                                         no_xy(v) && no_xy(v2),
                                         false,
+                                        &scan,
+                                        &mut sub_rem,
                                         guard,
                                     ) {
                                         ok = false;
@@ -604,6 +613,7 @@ impl Eqs<'_> {
                             let mut us = Vec::new();
                             unit_lits(self, st, e, &mut us);
                             let mut ok = true;
+                            let scan = Meter::checks();
                             for v2 in us {
                                 if (v2 == v && prem.0.is_empty() && prem.1.is_empty())
                                     || !self.admits_parts(s1, t1, v2, &[], &[], None)
@@ -627,6 +637,8 @@ impl Eqs<'_> {
                                     &made,
                                     no_xy(v) && no_xy(v2),
                                     false,
+                                    &scan,
+                                    &mut sub_rem,
                                     guard,
                                 ) {
                                     ok = false;
@@ -713,6 +725,8 @@ impl Eqs<'_> {
                                 result,
                                 pure,
                                 s.fact,
+                                &scan,
+                                &mut sub_rem,
                                 guard,
                             ) {
                                 return false;
@@ -811,6 +825,10 @@ impl Eqs<'_> {
                     }
                     continue;
                 }
+                let prune_subsumed = rooted_subsumed_active(self.ix, st, self.root, guard);
+                let mut dead_t1 = [RTerm::X; 16];
+                let mut dead_len = 0usize;
+                let mut sub_rem = 0usize;
                 for &i in by.eqs.get(&s1).into_iter().flatten() {
                     if poll_scan && !scan.read(1, guard) {
                         return false;
@@ -834,6 +852,12 @@ impl Eqs<'_> {
                         {
                             continue;
                         }
+                        if prune_subsumed && dead_t1[..dead_len].contains(&t1) {
+                            if !scan.read(1, guard) {
+                                return false;
+                            }
+                            continue;
+                        }
                         let clash = self.irreflexive_pair(s1, t1, v);
                         if !clash && !self.admits_parts(s1, t1, v, &prem.0, &prem.1, None) {
                             continue;
@@ -855,6 +879,41 @@ impl Eqs<'_> {
                             if !self.rewrites(v, s1, t1, &mut made, guard) {
                                 return false;
                             }
+                            if prune_subsumed && !made.is_empty() {
+                                let mut all_sub = true;
+                                for &m in &made {
+                                    let add = match m {
+                                        Made::Lit(l) => Some(l),
+                                        Made::False => None,
+                                        Made::True => continue,
+                                    };
+                                    match self.parts_stably_subsumed(
+                                        st,
+                                        prem,
+                                        &[],
+                                        &[],
+                                        None,
+                                        add,
+                                        guard,
+                                        &scan,
+                                        &mut sub_rem,
+                                    ) {
+                                        Some(true) => {}
+                                        Some(false) => {
+                                            all_sub = false;
+                                            break;
+                                        }
+                                        None => return false,
+                                    }
+                                }
+                                if all_sub {
+                                    if dead_len < dead_t1.len() {
+                                        dead_t1[dead_len] = t1;
+                                        dead_len += 1;
+                                    }
+                                    continue;
+                                }
+                            }
                             found.rule = shape("eqinto", s1, t1);
                             &made
                         };
@@ -868,6 +927,8 @@ impl Eqs<'_> {
                             result,
                             pure,
                             s.fact,
+                            &scan,
+                            &mut sub_rem,
                             guard,
                         ) {
                             return false;
@@ -988,6 +1049,73 @@ impl Eqs<'_> {
         !matches!(l.kind(), super::dl_clause::F if l.atom() == BOTTOM || l.atom() == TOP)
     }
 
+    /// Zero-allocation stack check of whether the merged conclusion of `prem`,
+    /// `(part_body, part_head \ without)` and `add` is already stably subsumed by a live
+    /// clause of `st`'s store (item 1435). Clauses wider than the stack buffer return
+    /// `Some(false)` and are checked after admission in `drain`.
+    #[allow(clippy::too_many_arguments)]
+    fn parts_stably_subsumed<S: Sink>(
+        &self,
+        st: &State,
+        prem: &Side,
+        part_body: &[Lit],
+        part_head: &[Lit],
+        without: Option<Lit>,
+        add: Option<Lit>,
+        guard: &mut Guard<'_, S>,
+        meter: &Meter,
+        rem: &mut usize,
+    ) -> Option<bool> {
+        const MAX_B: usize = 16;
+        const MAX_H: usize = 32;
+        if !rooted_subsumed_active(self.ix, st, self.root, guard) {
+            return Some(false);
+        }
+        let b_len = prem.0.len().saturating_add(part_body.len());
+        let h_len = prem
+            .1
+            .len()
+            .saturating_add(part_head.len())
+            .saturating_add(usize::from(add.is_some()));
+        if b_len > MAX_B || h_len > MAX_H {
+            return Some(false);
+        }
+        let mut b = [Lit::x(0); MAX_B];
+        let mut nb = 0usize;
+        for &l in prem.0.iter().chain(part_body.iter()) {
+            b[nb] = l;
+            nb += 1;
+        }
+        let nb = sort_dedup_slice(&mut b[..nb]);
+        let mut h = [Lit::x(0); MAX_H];
+        let mut nh = 0usize;
+        for &l in &prem.1 {
+            h[nh] = l;
+            nh += 1;
+        }
+        for &l in part_head {
+            if Some(l) != without {
+                h[nh] = l;
+                nh += 1;
+            }
+        }
+        if let Some(l) = add {
+            h[nh] = l;
+            nh += 1;
+        }
+        let nh = sort_dedup_slice(&mut h[..nh]);
+        stably_subsumed_with(
+            self.ix,
+            st,
+            self.root,
+            &b[..nb],
+            &h[..nh],
+            guard,
+            meter,
+            rem,
+        )
+    }
+
     /// The conclusions of rewriting with `prem` and borrowed `(part_body, part_head, without)`,
     /// one for each literal made: a false literal leaves the clause without it, and a true
     /// one makes no conclusion. The restriction on ground inferences applies when `ground`,
@@ -1004,12 +1132,13 @@ impl Eqs<'_> {
         made: &[Made],
         ground: bool,
         fact: bool,
+        scan: &Meter,
+        sub_rem: &mut usize,
         guard: &mut Guard<'_, S>,
     ) -> bool {
         let given_fact = !self.root && fact && dl(st).is_some_and(|x| x.given_fact);
         let units = self.held_units(st, guard.dl().eq_units);
         // a left-out rewriting reaches no admission, so its scan polls the bounds here
-        let scan = Meter::checks();
         for &m in made {
             let add = match m {
                 Made::Lit(l) => Some(l),
@@ -1053,6 +1182,13 @@ impl Eqs<'_> {
                 }
                 continue;
             }
+            match self.parts_stably_subsumed(
+                st, prem, part_body, part_head, without, add, guard, scan, sub_rem,
+            ) {
+                Some(true) => continue,
+                Some(false) => {}
+                None => return false,
+            }
             if matches!(m, Made::False) {
                 let meter = Meter::checks();
                 let Some(bytes) =
@@ -1087,6 +1223,22 @@ impl Eqs<'_> {
         }
         true
     }
+}
+
+/// Sorts `buf` in place and compacts adjacent duplicates, returning the unique length.
+fn sort_dedup_slice(buf: &mut [Lit]) -> usize {
+    if buf.len() <= 1 {
+        return buf.len();
+    }
+    buf.sort_unstable();
+    let mut w = 1;
+    for r in 1..buf.len() {
+        if buf[r] != buf[w - 1] {
+            buf[w] = buf[r];
+            w += 1;
+        }
+    }
+    w
 }
 
 /// The literals over `f_e(x)` that a unit existential restriction e holds, its role and its
