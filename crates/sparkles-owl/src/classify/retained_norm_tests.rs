@@ -3812,6 +3812,20 @@ fn extra_told_tombstones_preserve_resident_bytes_and_preadmit_grow() {
         counts_bytes_full,
         "tombstones must not shrink reported resident Counts::bytes()"
     );
+    let counts_cloned = counts_after.clone();
+    assert_eq!(counts_cloned.extra.len(), 14);
+    assert_eq!(counts_cloned.extra.capacity(), 14);
+    assert_eq!(counts_cloned.extra.phys_cap(), 28);
+    assert_eq!(
+        counts_cloned.bytes(),
+        counts_bytes_full,
+        "cloning a tombstoned PhysHashMap must preserve its physical-capacity byte estimate"
+    );
+    assert_eq!(
+        counts_cloned.extra.grow_bound(1),
+        counts_after.extra.grow_bound(1),
+        "cloning a tombstoned PhysHashMap must preserve its reallocation growth bound"
+    );
 
     // Inserting 1 new empty-role existential must grow 32 -> 64 buckets (`capacity == 56`)
     // and pre-admit the full 64-bucket table size, not 32 buckets.
@@ -4110,4 +4124,23 @@ fn patch_norm_toggles_in_place_and_polls_wide_edit() {
         .expect("must cancel inside toggles loop");
     sat2.interner.ranges.end();
     assert!(matches!(err, Error::Cancelled), "got {err:?}");
+}
+
+#[test]
+fn patch_fallback_refuses_oversized_full_build() {
+    let (mut sat, warm) = kept("SubClassOf(:A :B)\nDisjointClasses(:A :C)");
+    let next = kinds("SubClassOf(:A :B)\nDisjointClasses(:A :C)\nDisjointClasses(:B :D)");
+    let _miss = retained_norm::Scoped::set(&index::PATCH_MISS, true);
+    let _extra = retained_norm::Scoped::set(&index::BUILD_SPAN_EXTRA, u32::MAX as usize);
+    let err = edit_with(&mut sat, &warm, &next, &lim(1)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Memory {
+                used: usize::MAX,
+                ..
+            }
+        ),
+        "oversized full-build fallback must return a controlled memory refusal, got {err:?}"
+    );
 }

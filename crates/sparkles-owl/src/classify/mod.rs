@@ -3421,7 +3421,7 @@ pub(in crate::classify) struct PhysHashMap<K, V> {
 impl<K: Clone, V: Clone> Clone for PhysHashMap<K, V> {
     fn clone(&self) -> Self {
         let inner = self.inner.clone();
-        let phys_cap = inner.capacity();
+        let phys_cap = self.phys_cap.max(inner.capacity());
         Self { inner, phys_cap }
     }
 }

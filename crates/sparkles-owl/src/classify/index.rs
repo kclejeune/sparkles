@@ -2789,33 +2789,82 @@ const NO_HEAD: Head = Head {
     disj: Span { start: 0, len: 0 },
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Synthetic extra entries added to full-build flat-array length guards so tests
+    /// can exercise the `u32` overflow refusal through [`Index::build_counted`] and
+    /// the patch-fallback path without allocating 4 GiB+ of pairs.
+    pub(in crate::classify) static BUILD_SPAN_EXTRA: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Checks that `len` flat-array entries fit within 32-bit [`Span`] addressing
+/// (`start + len <= u32::MAX`), returning a controlled size refusal otherwise.
+fn checked_span_len(len: usize) -> Result<u32, Halt> {
+    #[cfg(test)]
+    let len = len
+        .checked_add(BUILD_SPAN_EXTRA.with(Cell::get))
+        .ok_or(Halt::Memory(usize::MAX))?;
+    u32::try_from(len).map_err(|_| Halt::Memory(usize::MAX))
+}
+
+/// Sums entry counts and refuses totals that cannot be addressed by 32-bit [`Span`]
+/// offsets (`> u32::MAX`) with `Halt::Memory(usize::MAX)`.
+fn checked_span_total(lengths: impl IntoIterator<Item = usize>) -> Result<usize, Halt> {
+    let mut total = 0usize;
+    for len in lengths {
+        total = total.checked_add(len).ok_or(Halt::Memory(usize::MAX))?;
+    }
+    checked_span_len(total)?;
+    Ok(total)
+}
+
+/// Converts per-head entry counts into checked 32-bit [`Span`] offsets and rewrites
+/// `counts` in place to each head's write cursor. Returns `Err(Halt::Memory(usize::MAX))`
+/// if any cumulative offset would exceed `u32::MAX`.
+fn assign_group_spans(
+    counts: &mut [u32],
+    span: impl Fn(&mut Head) -> &mut Span,
+    heads: &mut [Head],
+) -> Result<u32, Halt> {
+    let mut at = 0u32;
+    for (k, c) in counts.iter_mut().enumerate() {
+        let end = at.checked_add(*c).ok_or(Halt::Memory(usize::MAX))?;
+        *span(&mut heads[k]) = Span {
+            start: if *c == 0 { 0 } else { at },
+            len: *c,
+        };
+        let start = at;
+        at = end;
+        *c = start;
+    }
+    Ok(at)
+}
+
 /// Groups `(key, value)` pairs by key into one flat array, in the order of the pairs
-/// within a key, and sets each key's span.
+/// within a key, and sets each key's span. Refuses layouts whose flat array cannot be
+/// addressed by 32-bit [`Span`] offsets.
 fn group<T: Copy>(
     pairs: &[(Ex, T)],
     span: impl Fn(&mut Head) -> &mut Span,
     heads: &mut [Head],
-) -> Vec<T> {
+) -> Result<Vec<T>, Halt> {
+    checked_span_len(pairs.len())?;
     let Some(&(_, fill)) = pairs.first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut next = vec![0u32; heads.len()];
     for &(k, _) in pairs {
-        next[k as usize] += 1;
+        next[k as usize] = next[k as usize]
+            .checked_add(1)
+            .ok_or(Halt::Memory(usize::MAX))?;
     }
-    let mut at = 0u32;
-    for (k, c) in next.iter_mut().enumerate() {
-        *span(&mut heads[k]) = Span { start: at, len: *c };
-        let start = at;
-        at += *c;
-        *c = start;
-    }
+    assign_group_spans(&mut next, span, heads)?;
     let mut out = vec![fill; pairs.len()];
     for &(k, v) in pairs {
         out[next[k as usize] as usize] = v;
         next[k as usize] += 1;
     }
-    out
+    Ok(out)
 }
 
 /// Like [`group`], sorting each key's slice in place so [`Index::changed`] can compare
@@ -2824,8 +2873,8 @@ fn group_sorted<T: Copy + Ord>(
     pairs: &[(Ex, T)],
     span: impl Fn(&mut Head) -> &mut Span,
     heads: &mut [Head],
-) -> Vec<T> {
-    let mut out = group(pairs, &span, heads);
+) -> Result<Vec<T>, Halt> {
+    let mut out = group(pairs, &span, heads)?;
     for h in heads.iter_mut() {
         let s = *span(h);
         if s.len > 1 {
@@ -2833,7 +2882,7 @@ fn group_sorted<T: Copy + Ord>(
             out[start..start + s.len as usize].sort_unstable();
         }
     }
-    out
+    Ok(out)
 }
 
 impl Index {
@@ -3532,6 +3581,8 @@ impl Index {
         for &(a, _) in &ax.subs {
             b.negative_as(a, it, true);
         }
+        checked_span_len(ax.disjoint.len())?;
+        checked_span_total(ax.disjoint.iter().map(Vec::len))?;
         let mut disj: Vec<(Ex, u32)> = Vec::new();
         for (s, set) in ax.disjoint.iter().enumerate() {
             for &e in set {
@@ -3623,19 +3674,26 @@ impl Index {
         }
         // a reflexive role links every individual to itself, and a universal role every
         // individual to every one, so their ranges hold everywhere
-        let mut everywhere: Vec<Ex> = ix
-            .roles
-            .reflexive
-            .iter()
-            .filter_map(|&r| ix.roles.range[r as usize])
-            .collect();
+        let mut everywhere: Vec<Ex> = Vec::new();
+        for (i, &r) in ix.roles.reflexive.iter().enumerate() {
+            if i.is_multiple_of(patch::POLL_STEP) && stop() {
+                return Err(Halt::Stopped);
+            }
+            if let Some(c) = ix.roles.range[r as usize] {
+                everywhere.push(c);
+            }
+        }
+        let reflexive_range_count = everywhere.len();
         let top = it.role_id(&RoleName::Object(ObjectProperty::top()));
         if let Some(t) = top
             && let Some(c) = ix.roles.range[t as usize]
         {
             everywhere.push(c);
         }
-        for c in everywhere {
+        for (i, c) in everywhere.into_iter().enumerate() {
+            if i.is_multiple_of(patch::POLL_STEP) && stop() {
+                return Err(Halt::Stopped);
+            }
             b.positive(c, it, &mut ix);
             told.push((TOP, c));
         }
@@ -3766,10 +3824,10 @@ impl Index {
         // told superexpressions, sorted and without duplicates
         told.sort_unstable();
         told.dedup();
-        ix.told = group(&told, |h| &mut h.told, &mut ix.heads);
-        ix.conj = group_sorted(&b.conj, |h| &mut h.conj, &mut ix.heads);
-        ix.exist = group_sorted(&b.exist, |h| &mut h.exist, &mut ix.heads);
-        ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads);
+        ix.told = group(&told, |h| &mut h.told, &mut ix.heads)?;
+        ix.conj = group_sorted(&b.conj, |h| &mut h.conj, &mut ix.heads)?;
+        ix.exist = group_sorted(&b.exist, |h| &mut h.exist, &mut ix.heads)?;
+        ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads)?;
         ix.selfs = std::mem::take(&mut b.selfs);
         ix.selfs.sort_unstable();
         drop(told);
@@ -3815,16 +3873,13 @@ impl Index {
         let extra_told = std::mem::take(&mut b.told);
         drop(b);
         if counted && ix.tops.iter().all(Option::is_none) && ix.dt.is_none() {
+            if stop() {
+                return Err(Halt::Stopped);
+            }
             // Optional occurrence counts are pre-admitted on the build budget while the
             // built index, any handed-back index in the budget floor, and `extra_told`
             // are live. A budget or pool refusal leaves the index usable without counts.
-            let everywhere_count = ix
-                .roles
-                .reflexive
-                .iter()
-                .filter(|&&r| ix.roles.range[r as usize].is_some())
-                .count();
-            let max_extra = everywhere_count.checked_add(extra_told.len());
+            let max_extra = reflexive_range_count.checked_add(extra_told.len());
             let counts_bytes =
                 max_extra.and_then(|n| patch::Counts::build_bytes(it.nodes.len(), n));
             let extra_told_bytes = extra_told
@@ -6618,5 +6673,180 @@ mod minimal_roles_tests {
         drop((refire2, guard2));
         it2.ranges.end();
         assert_eq!(cap2.retained_storage().1, 0);
+    }
+}
+
+#[cfg(test)]
+mod full_build_guard_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct ResetSpanExtra(usize);
+
+    impl ResetSpanExtra {
+        fn set(extra: usize) -> Self {
+            let prev = BUILD_SPAN_EXTRA.with(|c| c.replace(extra));
+            Self(prev)
+        }
+    }
+
+    impl Drop for ResetSpanExtra {
+        fn drop(&mut self) {
+            BUILD_SPAN_EXTRA.with(|c| c.set(self.0));
+        }
+    }
+
+    #[test]
+    fn full_build_group_rejects_u32_span_overflow() {
+        let max = u32::MAX as usize;
+        // Exact total boundary fits; any sum above u32::MAX or usize::MAX is refused.
+        assert_eq!(checked_span_total([max - 32, 32]), Ok(max));
+        assert_eq!(
+            checked_span_total([max - 15, 32]),
+            Err(Halt::Memory(usize::MAX))
+        );
+        assert_eq!(checked_span_total([max, 1]), Err(Halt::Memory(usize::MAX)));
+        assert_eq!(
+            checked_span_total([usize::MAX - 4, 8]),
+            Err(Halt::Memory(usize::MAX))
+        );
+        if let Some(above_max) = max.checked_add(1) {
+            assert_eq!(
+                checked_span_total([above_max]),
+                Err(Halt::Memory(usize::MAX))
+            );
+        }
+
+        let mut heads = [NO_HEAD; 3];
+        // Exact boundary: cumulative total == u32::MAX fits and empty spans normalize start to 0.
+        let mut counts = [u32::MAX - 32, 0, 32];
+        assert_eq!(
+            assign_group_spans(&mut counts, |h| &mut h.disj, &mut heads),
+            Ok(u32::MAX)
+        );
+        assert_eq!((heads[0].disj.start, heads[0].disj.len), (0, u32::MAX - 32));
+        assert_eq!((heads[1].disj.start, heads[1].disj.len), (0, 0));
+        assert_eq!(
+            (heads[2].disj.start, heads[2].disj.len),
+            (u32::MAX - 32, 32)
+        );
+        assert_eq!(counts, [0, u32::MAX - 32, u32::MAX - 32]);
+
+        // Crossing u32::MAX must return a controlled size refusal instead of panicking or wrapping.
+        let mut heads = [NO_HEAD; 2];
+        let mut overflow_counts = [u32::MAX - 15, 32];
+        assert_eq!(
+            assign_group_spans(&mut overflow_counts, |h| &mut h.disj, &mut heads),
+            Err(Halt::Memory(usize::MAX))
+        );
+
+        let mut heads = [NO_HEAD; 2];
+        let mut one_past = [u32::MAX, 1];
+        assert_eq!(
+            assign_group_spans(&mut one_past, |h| &mut h.disj, &mut heads),
+            Err(Halt::Memory(usize::MAX))
+        );
+
+        // Synthetic length overflow through `Index::build_counted` refuses both oversized
+        // disjointness memberships and oversized told tables.
+        let mut it_disj = Interner::new();
+        let a = it_disj.class(&Class::new("urn:span:A"));
+        let b = it_disj.class(&Class::new("urn:span:B"));
+        let mut ax_disj = Axioms::default();
+        ax_disj.disjoint.push(vec![a, b]);
+        let _extra = ResetSpanExtra::set(max);
+        let res_disj = Index::build_counted(&ax_disj, &mut it_disj, None, &|| false, true);
+        assert_eq!(
+            res_disj.err(),
+            Some(Halt::Memory(usize::MAX)),
+            "oversized disjointness memberships must refuse in full build"
+        );
+
+        let mut it_told = Interner::new();
+        let c = it_told.class(&Class::new("urn:span:C"));
+        let d = it_told.class(&Class::new("urn:span:D"));
+        let mut ax_told = Axioms::default();
+        ax_told.subs.push((c, d));
+        let res_told = Index::build_counted(&ax_told, &mut it_told, None, &|| false, true);
+        assert_eq!(
+            res_told.err(),
+            Some(Halt::Memory(usize::MAX)),
+            "oversized told table must refuse in full build"
+        );
+    }
+
+    #[test]
+    fn counted_build_reflexive_scan_polls_cancellation() {
+        let make = || {
+            let mut it = Interner::new();
+            let mut ax = Axioms::default();
+            let n_roles = 200usize;
+            let n_ranged = 100usize;
+            for i in 0..n_roles {
+                let role = it.role(RoleName::Object(ObjectProperty::new(format!(
+                    "urn:refl:r{i}"
+                ))));
+                ax.reflexive.push(role);
+                if i < n_ranged {
+                    let c = it.class(&Class::new(format!("urn:refl:C{i}")));
+                    ax.ranges.push((role, c));
+                }
+            }
+            (it, ax, n_ranged)
+        };
+
+        // First establish the uncancelled baseline to measure the roles-only size and
+        // confirm the counted build records every reflexive-role range entry.
+        let (mut it_ok, ax_ok, n_ranged) = make();
+        let baseline = Index::build_counted(&ax_ok, &mut it_ok, None, &|| false, true)
+            .expect("uncancelled counted build succeeds");
+        let counts = baseline.counts.as_deref().expect("baseline keeps counts");
+        assert_eq!(counts.extra.len(), n_ranged);
+
+        // Choose a limit above `roles()` bytes but below `ix.bytes() + counts.bytes()` so
+        // `Counts` admission will refuse and `Counts::of` will never run.
+        let roles_bytes = baseline
+            .roles
+            .bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap();
+        let tight_limit = roles_bytes + 1024;
+        assert!(
+            tight_limit < baseline.bytes(),
+            "tight limit ({tight_limit}) must sit below full index bytes ({})",
+            baseline.bytes()
+        );
+
+        // Uncancelled build under the tight limit succeeds without optional counts.
+        let (mut it_refuse, ax_refuse, _) = make();
+        let refused = Index::build_counted(
+            &ax_refuse,
+            &mut it_refuse,
+            Some(tight_limit),
+            &|| false,
+            true,
+        )
+        .expect("tight limit refuses optional counts without failing build");
+        assert!(refused.counts.is_none(), "optional counts must be refused");
+
+        // Cancellation under the same tight limit must stop cooperatively during the
+        // reflexive-role scan before finishing all roles or reaching count admission.
+        let (mut it, ax, _) = make();
+        let polls = Cell::new(0usize);
+        let stop = || {
+            let next = polls.get() + 1;
+            polls.set(next);
+            next >= 3
+        };
+        let res = Index::build_counted(&ax, &mut it, Some(tight_limit), &stop, true);
+        assert!(
+            matches!(res, Err(Halt::Stopped)),
+            "expected Halt::Stopped during reflexive-role scan under tight cap, got {:?}",
+            res.err()
+        );
+        assert_eq!(
+            polls.get(),
+            3,
+            "must stop on the 3rd cooperative poll instead of completing the scan"
+        );
     }
 }

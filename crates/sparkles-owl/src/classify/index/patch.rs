@@ -417,7 +417,7 @@ struct Patch<'a> {
 }
 
 /// The work between two polls of a patch.
-const POLL_STEP: usize = if cfg!(test) { 16 } else { 4096 };
+pub(super) const POLL_STEP: usize = if cfg!(test) { 16 } else { 4096 };
 
 impl Patch<'_> {
     fn counts(&mut self) -> &mut Counts {
@@ -1429,8 +1429,11 @@ mod span_tests {
         assert!(checked_span(max - 15, 32).is_none());
         // Zero-length span normalizes start to 0 when start fits in u32.
         assert_eq!(checked_span(max, 0).map(|s| (s.start, s.len)), Some((0, 0)));
-        // Start above u32::MAX is rejected even for zero length.
-        assert!(checked_span(max.saturating_add(1), 0).is_none());
+        // Start above u32::MAX is rejected even for zero length when `usize` is wider
+        // than `u32`.
+        if let Some(above_max) = max.checked_add(1) {
+            assert!(checked_span(above_max, 0).is_none());
+        }
 
         // Ordinary append within capacity and u32 endpoint.
         assert_eq!(spill_plan(max - 32, max, 0, 32), SpillPlan::Append);
