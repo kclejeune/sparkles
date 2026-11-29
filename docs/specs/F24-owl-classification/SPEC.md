@@ -121,6 +121,9 @@ Item 1521 looks up the partners of a blocked rooted equality instead of scanning
 for them, as [equality partners from the blocked shapes](#equality-partners-from-the-blocked-shapes-item-1521)
 describes.
 
+Items 1606 and 950 measure [the cost of the completing counting run](#counting-cost-on-ore_ont_6485)
+and the step driver on the development file `ore_ont_6485`.
+
 Item 1284 checks the [rooted work bound on development files](#the-rooted-work-bound-on-development-files).
 Item 1410 records the [shared root atom experiment](#the-shared-root-atom-experiment).
 The equality cut preserves the conclusions of the implemented calculus and polls
@@ -6706,6 +6709,64 @@ build, and a run that falls back takes less, since it makes its attempt once. On
 thread the fallback of ore_ont_6485 takes 55 ms longer, and that of ore_ont_14817 takes
 10 s against 132 s without steps. The times above are from one host under load, and
 none is from the benchmark host.
+
+#### Counting cost on ore_ont_6485
+
+The version combining the counting default of item 896 at `03ec90bc` and the
+self-counting rules of item 1450 at `95d9de31` classifies the ORE development file
+`ore_ont_6485` in 31.1 ms with counting and 7.7 ms without it on one thread on Boat
+worker `bx_her43qgt`. These are medians of seven rotated rounds of five release
+classifications per process with Rust 1.99.1 and the standard limits. The paired ratio
+is 4.11. The counted run agrees with Konclude on 121 classes and 135 direct
+subsumptions, without incomplete classes or fallback.
+
+Counting with steps disabled takes 30.3 ms and gives the same taxonomy. Both counted
+runs apply 30,056 conclusions. The run in steps spends 38,429 units of disjunctive work
+and stores 15,164 clauses, against 38,380 work and 15,184 clauses with steps disabled.
+The elapsed difference includes the different saturation work of the two schedules.
+
+A separate user-cycle profile of the counted run puts 28.5% in building premise unions
+and their admission and 4.8% in pruning products. Pred's reaching and partner scans
+take 10.1%, with another 8.9% in constructing and replaying its inferences. Forward
+and backward subsumption take 8.8% together. The maximum and lazy rules and counting
+dispatch take 4.4%. Normalization takes 0.8%, and the step driver's dispatch and delivery
+take 0.6%. The cost of the successful run lies chiefly inside the activations.
+
+A separate instrumented run counted 78,179 Pred union candidates and 57,906 distinct
+intermediate unions. Its 29 steps delivered 10,313 messages. The serial driver trial
+reused the caller's buffers and delivered messages in append order. It kept the same
+work and taxonomy, with a paired time of 1.013 times the current driver over twenty
+one-thread rounds. Item 950 remains open for the cost of shared steps and small
+ontologies.
+
+The product fold now records the positions of buffered unions and compares the
+canonical sides at those positions. Equal-size distinct unions need no subset
+comparisons. A final stage that may stream keeps its own duplicate record. Pred
+reuses premise counts from admission when it builds its first eight lists.
+These changes reduce the allocation and scanning work without changing the
+derived conclusions or their order.
+
+The approximate Boat screens below use the same baseline on `bx_her43qgt`. It
+combines the counting default of item 896 at `03ec90bc` and the self-counting rules
+of item 1450 at `95d9de31`. The second binary adds the buffered union and Pred
+changes. The SHA-256 digests are
+`b7448729615918e9c46e04c5263bc98a6e409e8ee0f4c607b8d8792ce7856c1d` for the baseline and
+`14a7d2e8c8b831179c0b5481980d9c170e8d786fd9362311eb5072a36fdeed27` with the changes.
+
+| Interleaved rounds | Threads | Counted median, before and after | Uncounted median, before and after | Paired counted ratio with 95% interval |
+|---:|---:|---|---|---|
+| 12 | 1 | 33.00 to 30.55 ms | 8.04 to 8.01 ms | 0.925, 0.901 to 0.943 |
+| 16 | 1 | 33.86 to 31.85 ms | 10.02 to 10.71 ms | 0.925, 0.885 to 1.018 |
+| 16 | 4 | 67.69 to 62.15 ms | 31.68 to 28.18 ms | 0.973, 0.821 to 1.039 |
+
+Both intervals from the 16-round screen include parity. At four threads the
+paired ratio of counted time with steps enabled to counted time with steps
+disabled was 1.055 on the baseline and 1.073 with the changes. The respective
+intervals were 0.905 to 1.199 and 1.017 to 1.184. Counted work and the taxonomy
+agreed between the two binaries with steps enabled. In the 12-round screen,
+the paired cost of counting fell from 4.04 to 3.81 times the uncounted run.
+Item 1606 stays open because the counted run still takes more than twice as
+long on one thread.
 
 ### The datatype checker
 
