@@ -2329,10 +2329,10 @@ impl Store {
     /// Whether a live clause `s` of the store subsumes `(body, head)` (sorted, without
     /// repeats, signature `sig`) and satisfies `ok(s, meter, out)` (item 1435).
     ///
-    /// Scans each candidate bucket in reverse (newest/strongest clauses first) in spans of
-    /// [`super::dl_rules::METER_CHECK`] via `meter.span`, avoiding per-entry virtual calls
-    /// while preserving bounded polling. Returns `Some((hit, reads))` or `None` once `meter`
-    /// stops on cancellation or run bounds.
+    /// Scans each candidate bucket in reverse (newest/strongest clauses first), debiting
+    /// each visited entry via `meter.read(1, out)` so nested `subset_with` and stability
+    /// polls stay strictly within the [`super::dl_rules::METER_CHECK`] cadence. Returns
+    /// `Some((hit, reads))` or `None` once `meter` stops on cancellation or run bounds.
     pub(super) fn subsumed_where_with<S, F>(
         &self,
         body: &[Lit],
@@ -2351,34 +2351,30 @@ impl Store {
             |ids: &[Cand], head_prefix: &[Lit], ok: &mut F, reads: &mut usize| -> Option<bool> {
                 let max_b = body.len();
                 let max_h = head_prefix.len();
-                let mut end = ids.len();
-                while end > 0 {
-                    let span = meter.span(end, out)?;
-                    let start = end - span;
-                    for i in (start..end).rev() {
-                        *reads += 1;
-                        let e = ids[i];
-                        if !e.may_subsume_len(sig, max_b, max_h) {
-                            continue;
-                        }
-                        let s = &self.clauses[e.id as usize];
-                        if !s.dead {
-                            let mut step = |n| {
-                                if !meter.read(n, out) {
-                                    return false;
-                                }
-                                *reads += n;
-                                true
-                            };
-                            if subset_with(s.c.body(), body, &mut step)?
-                                && subset_with(s.c.head(), head_prefix, &mut step)?
-                                && ok(s, meter, out, reads)?
-                            {
-                                return Some(true);
+                for &e in ids.iter().rev() {
+                    if !meter.read(1, out) {
+                        return None;
+                    }
+                    *reads += 1;
+                    if !e.may_subsume_len(sig, max_b, max_h) {
+                        continue;
+                    }
+                    let s = &self.clauses[e.id as usize];
+                    if !s.dead {
+                        let mut step = |n| {
+                            if !meter.read(n, out) {
+                                return false;
                             }
+                            *reads += n;
+                            true
+                        };
+                        if subset_with(s.c.body(), body, &mut step)?
+                            && subset_with(s.c.head(), head_prefix, &mut step)?
+                            && ok(s, meter, out, reads)?
+                        {
+                            return Some(true);
                         }
                     }
-                    end = start;
                 }
                 Some(false)
             };
@@ -2443,12 +2439,6 @@ impl Store {
                 {
                     let s = &self.clauses[e.id as usize];
                     if !s.dead && s.c.body().is_empty() && s.c.head() == [*l] {
-                        debug_assert!(
-                            ids[..ids.len() - 1]
-                                .iter()
-                                .all(|prev| self.clauses[prev.id as usize].dead),
-                            "live unit in by_last[l] must have retired all earlier entries"
-                        );
                         continue;
                     }
                 }
@@ -2473,24 +2463,20 @@ impl Store {
     ) -> Option<Option<u32>> {
         let find_in = |ids: &[Cand], head_prefix: &[Lit]| -> Option<Option<u32>> {
             let max_h = head_prefix.len();
-            let mut end = ids.len();
-            while end > 0 {
-                let span = meter.span(end, out)?;
-                let start = end - span;
-                for i in (start..end).rev() {
-                    let e = ids[i];
-                    if !e.may_subsume_len(sig, 0, max_h) {
-                        continue;
-                    }
-                    let s = &self.clauses[e.id as usize];
-                    if !s.dead
-                        && s.c.body().is_empty()
-                        && subset_with(s.c.head(), head_prefix, &mut |n| meter.read(n, out))?
-                    {
-                        return Some(Some(e.id));
-                    }
+            for &e in ids.iter().rev() {
+                if !meter.read(1, out) {
+                    return None;
                 }
-                end = start;
+                if !e.may_subsume_len(sig, 0, max_h) {
+                    continue;
+                }
+                let s = &self.clauses[e.id as usize];
+                if !s.dead
+                    && s.c.body().is_empty()
+                    && subset_with(s.c.head(), head_prefix, &mut |n| meter.read(n, out))?
+                {
+                    return Some(Some(e.id));
+                }
             }
             Some(None)
         };
@@ -2831,7 +2817,10 @@ impl Store {
             };
             if let Some(id) = found {
                 let s = &mut self.clauses[id as usize];
-                if s.c.body().is_empty() && s.c.head() == head.as_slice() {
+                // `subsumer_empty_body_metered` already proved `s.c.body().is_empty()` and
+                // `s.c.head()` is a subset of normalized `head`, so equal lengths imply an
+                // exact match in O(1) without a second pass over `head`.
+                if s.c.body().is_empty() && s.c.head().len() == head.len() {
                     if from_root {
                         s.from_root = true;
                     }
@@ -2841,18 +2830,6 @@ impl Store {
                             s.sent = root_id;
                         }
                     }
-                } else {
-                    // Forward and backward subsumption on insertion preclude any live exact
-                    // duplicate whenever a strict live subsumer exists.
-                    debug_assert!(
-                        head.last()
-                            .and_then(|last| self.by_last.get(last))
-                            .is_none_or(|ids| ids.iter().all(|e| {
-                                let c = &self.clauses[e.id as usize];
-                                c.dead || !c.c.body().is_empty() || c.c.head() != head.as_slice()
-                            })),
-                        "strict live subsumer must preclude any live exact duplicate"
-                    );
                 }
                 return (true, false);
             }
@@ -5109,31 +5086,68 @@ mod tests {
             ok_sink.polls.get()
         );
 
-        // 3. A live unit rejected by `ok` in the unit fast path must not be re-checked in
-        //    the reverse `by_last` loop.
-        let (u_a, u_b, u_c, u_d) = (Lit::x(1), Lit::x(2), Lit::x(3), Lit::x(4));
+        // 3. A live unit rejected by `ok` in the unit fast path must not be re-checked or
+        //    traverse its retired `by_last` bucket in the reverse `by_last` loop. Put `u_a`
+        //    as the largest head literal so the reverse `by_last` loop reaches `by_last[u_a]`
+        //    before hitting `→ u_b ∨ u_c` in `by_last[u_c]`.
+        let (u_b, u_c, u_a) = (Lit::x(1), Lit::x(2), Lit::x(3));
+        let wide_unit = METER_CHECK * 2 + 64;
         let mut s_unit = Store::default();
-        assert!(s_unit.add(Clause::new(vec![u_d], vec![u_a])).is_some());
+        for i in 10..(10 + wide_unit as Ex) {
+            assert!(
+                s_unit
+                    .add(Clause::new(vec![Lit::x(i)], vec![u_a]))
+                    .is_some()
+            );
+        }
         assert!(s_unit.add(Clause::new(vec![], vec![u_a])).is_some());
         assert!(s_unit.add(Clause::new(vec![], vec![u_b, u_c])).is_some());
-        let mut u_head = vec![u_a, u_b, u_c];
+        let u_bucket = &s_unit.by_last[&u_a];
+        assert_eq!(u_bucket.len(), wide_unit + 1);
+        assert!(
+            u_bucket[..wide_unit]
+                .iter()
+                .all(|prev| s_unit.clauses[prev.id as usize].dead),
+            "live unit in by_last[u_a] must have retired all earlier entries"
+        );
+        let mut u_head = vec![u_b, u_c, u_a];
         u_head.sort_unstable();
-        let u_sig = u_d.sig_bit() | u_a.sig_bit() | u_b.sig_bit() | u_c.sig_bit();
+        let u_sig = u_a.sig_bit() | u_b.sig_bit() | u_c.sig_bit() | Lit::x(10).sig_bit();
+        let u_sink = CountSink {
+            run: &run,
+            go: false,
+            reads: Default::default(),
+            polls: Default::default(),
+        };
+        let u_meter = Meter::checks();
         let mut unit_checks = 0usize;
-        let (u_hit, _) = s_unit
-            .subsumed_where_with(&[u_d], &u_head, u_sig, &ok_meter, &ok_sink, |s, _, _, _| {
-                if s.c.body().is_empty() && s.c.head() == [u_a] {
-                    unit_checks += 1;
-                    return Some(false);
-                }
-                Some(true)
-            })
-            .expect("meter continues");
+        let (u_hit, u_reads) = s_unit
+            .subsumed_where_with(
+                &[Lit::x(10)],
+                &u_head,
+                u_sig,
+                &u_meter,
+                &u_sink,
+                |s, _, _, _| {
+                    if s.c.body().is_empty() && s.c.head() == [u_a] {
+                        unit_checks += 1;
+                        return Some(false);
+                    }
+                    Some(true)
+                },
+            )
+            .expect("rejected-unit fast path must skip wide retired bucket without polling");
         assert!(u_hit);
         assert_eq!(
             unit_checks, 1,
             "rejected live unit must not be checked a second time in by_last"
         );
+        assert!(
+            u_reads < 32 && u_sink.reads.get() < 32,
+            "rejected-unit fast path must avoid bucket traversal, got {u_reads} reads ({} metered)",
+            u_sink.reads.get()
+        );
+        assert_eq!(u_sink.polls.get(), 0);
     }
 
     #[test]
@@ -5227,6 +5241,13 @@ mod tests {
                     .is_some()
             );
         }
+        assert!(
+            s_strict.by_last[&b].iter().all(|e| {
+                let c = &s_strict.clauses[e.id as usize];
+                c.dead || !c.c.body().is_empty() || c.c.head() != [a, b]
+            }),
+            "strict live subsumer must preclude any live exact duplicate"
+        );
         let strict_before = s_strict.clauses.len();
         let mut strict_sink = BoundSink {
             run: &run,
@@ -5253,5 +5274,198 @@ mod tests {
             "expected bounded metered hit on strict subsumer, got {} reads",
             strict_sink.reads.get()
         );
+        assert_eq!(strict_sink.polls.get(), 0);
+
+        // 3. Wide-head exact match upgrades in place by constant-time head-length equality,
+        //    while a strictly wider delivery leaves the stored subsumer unupgraded.
+        let wide_head: Vec<Lit> = (1..=(METER_CHECK as Ex * 2)).map(Lit::x).collect();
+        let mut wider_head = wide_head.clone();
+        wider_head.push(Lit::x((METER_CHECK * 2 + 1) as Ex));
+        let mut s_wide = Store::default();
+        assert!(s_wide.add(Clause::new(vec![], wide_head.clone())).is_some());
+        let mut wide_sink = BoundSink {
+            run: &run,
+            go: true,
+            reads: Default::default(),
+            polls: Default::default(),
+        };
+        assert!(s_wide.add_parts_admitted_with_fact(
+            vec![],
+            wider_head,
+            false,
+            true,
+            None,
+            &mut wide_sink,
+        ));
+        assert!(!s_wide.clauses[0].from_root);
+        assert_eq!(s_wide.clauses.len(), 1);
+        assert!(s_wide.add_parts_admitted_with_fact(
+            vec![],
+            wide_head,
+            false,
+            true,
+            None,
+            &mut wide_sink,
+        ));
+        assert!(s_wide.clauses[0].from_root);
+        assert_eq!(s_wide.clauses.len(), 1);
+    }
+
+    #[test]
+    fn bucket_loop_metering_keeps_nested_comparisons_within_meter_check() {
+        use super::super::dl_rules::{DlRun, METER_CHECK, Meter};
+        use super::super::saturate::{Concl, Sink};
+
+        struct CadenceSink<'a> {
+            run: &'a DlRun,
+            go: bool,
+            reads: std::cell::Cell<usize>,
+            polls: std::cell::Cell<usize>,
+        }
+        impl Sink for CadenceSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn meter_reads(&self) -> Option<&std::cell::Cell<usize>> {
+                Some(&self.reads)
+            }
+            fn go_on(&self) -> bool {
+                self.polls.set(self.polls.get() + 1);
+                self.go
+            }
+        }
+
+        let run = DlRun::default();
+        let body_len = METER_CHECK - 4;
+        let q_body: Vec<Lit> = (1..=(body_len as Ex)).map(Lit::x).collect();
+        let (h1, h2) = (Lit::x(5000), Lit::x(5001));
+        let q_head = [h1, h2];
+        let sig = q_body
+            .iter()
+            .chain(&q_head)
+            .fold(0u64, |acc, l| acc | l.sig_bit());
+
+        // Populate `by_last[h2]` with `METER_CHECK` entries: oldest matches at the end of
+        // `q_body`, middle entries have 3-literal heads (filtered out by `may_subsume_len`),
+        // and newest matches immediately on `q_body[0]`.
+        let mut store = Store::default();
+        assert!(
+            store
+                .add(Clause::new(vec![Lit::x(body_len as Ex)], vec![h2]))
+                .is_some()
+        );
+        for i in 0..(METER_CHECK - 2) {
+            assert!(
+                store
+                    .add(Clause::new(
+                        vec![],
+                        vec![Lit::x(2000 + i as Ex), Lit::x(3500 + i as Ex), h2],
+                    ))
+                    .is_some()
+            );
+        }
+        assert!(store.add(Clause::new(vec![Lit::x(1)], vec![h2])).is_some());
+        assert_eq!(store.by_last[&h2].len(), METER_CHECK);
+
+        // 1. An immediate hit on the newest entry must not be stopped by upfront span
+        //    reservation when `go_on()` refuses.
+        let stop_sink = CadenceSink {
+            run: &run,
+            go: false,
+            reads: Default::default(),
+            polls: Default::default(),
+        };
+        let stop_meter = Meter::checks();
+        let (early_hit, early_reads) = store
+            .subsumed_where_with(
+                &q_body,
+                &q_head,
+                sig,
+                &stop_meter,
+                &stop_sink,
+                |_, _, _, _| Some(true),
+            )
+            .expect("newest entry hit must not trigger an upfront span poll");
+        assert!(early_hit);
+        assert!(early_reads < 32);
+        assert_eq!(stop_sink.polls.get(), 0);
+
+        // 2. Rejecting the newest entry and scanning through the bucket to the oldest entry
+        //    must poll at every `METER_CHECK` reads rather than leaving unread span entries
+        //    unaccounted after an early poll.
+        let ok_sink = CadenceSink {
+            run: &run,
+            go: true,
+            reads: Default::default(),
+            polls: Default::default(),
+        };
+        let ok_meter = Meter::checks();
+        let mut first = None;
+        let mut last = None;
+        let (hit, total_reads) = store
+            .subsumed_where_with(
+                &q_body,
+                &q_head,
+                sig,
+                &ok_meter,
+                &ok_sink,
+                |s, _, _, reads| {
+                    if s.c.body() == [Lit::x(1)] {
+                        first = Some((ok_sink.polls.get(), *reads));
+                        return Some(false);
+                    }
+                    last = Some((ok_sink.polls.get(), *reads));
+                    Some(true)
+                },
+            )
+            .expect("meter continues");
+        assert!(hit);
+        let (polls_first, reads_first) = first.expect("newest entry visited");
+        let (polls_last, reads_last) = last.expect("oldest entry visited");
+        assert_eq!(polls_first, 0, "newest entry must not poll prematurely");
+        assert!(reads_first < 32);
+        assert!(
+            reads_last - reads_first >= METER_CHECK * 2 - 16,
+            "expected ~2*METER_CHECK reads between first and last check, got {}",
+            reads_last - reads_first
+        );
+        assert!(
+            polls_last >= 2 && polls_last >= total_reads / METER_CHECK,
+            "nested comparisons and bucket entries must stay within METER_CHECK cadence \
+             (total_reads={total_reads}, polls_last={polls_last})"
+        );
+
+        // 3. `subsumer_empty_body_metered` likewise debits entries as visited rather than
+        //    reserving a whole span before hitting an exact match at the tail of `by_last[b]`.
+        let (a, b) = (Lit::x(1), Lit::x(2));
+        let mut s_empty = Store::default();
+        for i in 10..(10 + (METER_CHECK - 1) as Ex) {
+            assert!(s_empty.add(Clause::new(vec![Lit::x(i)], vec![b])).is_some());
+        }
+        assert!(s_empty.add(Clause::new(vec![], vec![a, b])).is_some());
+        let newest_id = s_empty.clauses.len() - 1;
+        let mut empty_sink = CadenceSink {
+            run: &run,
+            go: false,
+            reads: Default::default(),
+            polls: Default::default(),
+        };
+        assert!(
+            s_empty.add_parts_admitted_with_fact(
+                vec![],
+                vec![a, b],
+                false,
+                true,
+                None,
+                &mut empty_sink,
+            ),
+            "newest exact-match hit in `subsumer_empty_body_metered` must not poll upfront"
+        );
+        assert!(!s_empty.interrupted);
+        assert!(s_empty.clauses[newest_id].from_root);
+        assert_eq!(empty_sink.polls.get(), 0);
+        assert!(empty_sink.reads.get() < 32);
     }
 }

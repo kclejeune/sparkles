@@ -8927,9 +8927,11 @@ changing any live clause set or taxonomy.
    `root_empty` is set.
 4. In a context that promotes empty-body ground clauses to the root (`promotes(dx, st)`),
    an empty-body all-ground subsumer `s` is accepted only when `s.fact` or `s.from_root`
-   holds. `Stored::from_root` is set, or upgraded in place on an exact live match, only
-   in promoting contexts when `rooted_subsumed` is active and `rpred_c` delivers an
-   unmodified empty-body clause whose head matches its entry in `DlRun::table`. Because
+   holds. For multi-head empty-body clauses, `Stored::from_root` is set or upgraded in
+   place on an exact live match only in promoting contexts when `rooted_subsumed` is
+   active and `rpred_c` delivers an unmodified clause whose head matches its entry in
+   `DlRun::table`. Shared root units still set or upgrade `Stored::from_root` through
+   `unit_fact` outside promoting contexts and when pruning is disabled. Because
    the root already holds `s` or a stronger clause that retired it, item 1228's root
    subsumption check discards the promoted fact. Pruning is disabled while `taking_fact`
    or `taking_root_id.is_some()` holds so incoming root facts still reach the store and
@@ -8946,18 +8948,22 @@ padding without changing its 64-byte size. `Store::subsumed_where_with` checks e
 clauses through `self.empty` and `self.by_anchor`, tests live units in `O(|head|)` using
 the tail entry of `by_last[l]`, skips buckets whose live tail unit already failed `ok`,
 and scans the remaining `by_last` buckets in reverse head order bounded by
-`head_len <= k + 1` and `body_len <= body.len()`. Every bucket scan, `subset_with`
-query-side advance and disjoint-set stability lookup runs through `Meter` so cancellation
-and deadlines stop long checks promptly and account for the reads actually performed.
+`head_len <= k + 1` and `body_len <= body.len()`. Every visited bucket entry, `subset_with`
+query-side advance and disjoint-set stability lookup debits `Meter` as it runs via
+`Meter::read` so cancellation and deadlines stay strictly within the 1,024-read polling
+cadence and account for the reads actually performed.
 Exact-root provenance upgrades in `Store::add_parts_admitted_covered_with_fact` reuse a
 single metered empty-body lookup (`subsumer_empty_body_metered`) that stops on the first
 live subsumer, distinguishing the unique live exact duplicate from a strict live subsumer
-without a second scan and propagating any refused check through `Store::interrupted`.
+in constant time via normalized head length (`s.c.head().len() == head.len()`) without a
+second pass and propagating any refused check through `Store::interrupted`.
 Skipped subsumption checks and `dead_t1` cached equality skips accrue their reads
-(independent of `anchor_contradictions`) in per-activation `ActivationMeter::sub_reads`
+in per-activation `ActivationMeter::sub_reads`
 and bill one unit of counted work per `SUBSUME_WORK_READS = 128` reads (`8 * WORK_READS`),
-preserving root work accounting and polling `out.go_on()` on each billed charge so
-runaway ontologies remain bounded without stalling.
+except that hits on empty-head subsumers in `self.empty` or `self.by_anchor` contribute
+a fixed one-read debit independent of `anchor_contradictions` while still metering every
+visited entry for cancellation polling. Billing preserves root work accounting and polls
+`out.go_on()` on each billed charge so runaway ontologies remain bounded without stalling.
 
 On Boat worker `bx_dc4ft2az` (Rust 1.99.1, Boxington 1.29.1), a census comparing baseline
 `99691a71` against commit `e807f626` (`crates` tree `9e0f1b92`) with shared facts and

@@ -345,7 +345,10 @@ completion coverage and HermiT agreement for item 1435. Published benchmark-host
 keep their own run records. Release builds of `el_classify` used Rust 1.99.1 and
 Boxington 1.29.1 on Boat worker `bx_dc4ft2az`, comparing baseline `99691a71` against
 commit `e807f626` (`crates` tree `9e0f1b92`) under the default 524,288 counted-work cap
-against HermiT 1.4.5.519.
+against HermiT 1.4.5.519. The raw per-file census logs, five-run timing samples and
+taxonomy comparison outputs from this working run were not archived as a retained run
+record, so the summary tables below cannot be independently audited from checked-in raw
+artifacts.
 
 On `s1-g1-112` with shared facts and constant merging, traced derived conclusions drop
 from 291,963 to 24,508 (91.6% fewer), including `rpredc` from 63,320 to 2,304,
