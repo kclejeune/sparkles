@@ -880,8 +880,9 @@ Declaration(AnnotationProperty(swrl:body))
     /// The rule triples that a search of an ontology read from axioms counts from the terms
     /// of its header and axioms are those that the writer writes for them, as a set, here
     /// for a nested annotation of the ontology, an assertion of an inverse property, an
-    /// annotated SWRL class assertion, an annotated equivalence of three, whose pairs the
-    /// writer annotates each, a data property assertion, and one triple that two annotated
+    /// annotated SWRL class assertion, an annotated equivalence of three whose sibling
+    /// annotations differ only in their nesting, a data property assertion, an anonymous
+    /// annotation value and source blank node subject, and one triple that two annotated
     /// axioms write.
     #[test]
     fn the_rule_triples_counted_from_axioms_are_those_the_writer_writes() {
@@ -901,14 +902,21 @@ Declaration(Class(:C))
 Declaration(Class(swrl:Imp))
 Declaration(ObjectProperty(swrl:argument1))
 Declaration(DataProperty(swrl:argument2))
+Declaration(AnnotationProperty(rdf:type))
 Declaration(AnnotationProperty(swrl:body))
 Declaration(AnnotationProperty(swrl:head))
 ObjectPropertyAssertion(Annotation(rdfs:label \"i\") ObjectInverseOf(swrl:argument1) :x :y)
-ClassAssertion(Annotation(swrl:body \"c\") Annotation(swrl:head \"second\") swrl:Imp :r)
-EquivalentClasses(Annotation(swrl:body \"e\") :A :B :C)
+ClassAssertion(Annotation(swrl:body _:rule1) Annotation(swrl:head \"second\") swrl:Imp :r)
+EquivalentClasses(
+  Annotation(Annotation(rdfs:label \"one\") rdf:type swrl:Imp)
+  Annotation(Annotation(rdfs:label \"two\") rdf:type swrl:Imp)
+  Annotation(Annotation(swrl:head \"nested-a\") swrl:body \"e\")
+  Annotation(Annotation(swrl:head \"nested-b\") swrl:body \"e\")
+  :A :B :C)
 DataPropertyAssertion(Annotation(rdfs:label \"d\") swrl:argument2 :x \"v\")
 AnnotationAssertion(Annotation(rdfs:label \"one\") swrl:body :rule rdf:nil)
 AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
+AnnotationAssertion(swrl:body _:rule2 _:rule1)
 )
 ",
         )
@@ -932,28 +940,48 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
         let opts = QueryOptions::default();
         let work = super::super::classify::file_working(&opts);
         let found = super::super::classify::file_rule_triples(o, &opts, &work).unwrap();
-        // 2 of the header, 1 inverse, 3 of the class assertion, 2 of the equivalence's
-        // pairs, 1 data and 1 shared
-        assert_eq!(written.len(), 10, "{written:#?}");
+        // 2 of the header, 1 inverse, 3 of the class assertion, 8 of the equivalence's
+        // two pairs (each pair: 1 rdf:type swrl:Imp + 1 swrl:body "e" on the axiom node
+        // + 2 nested swrl:head on distinct annotation nodes), 1 data, 1 shared named,
+        // and 1 source blank-node assertion
+        assert_eq!(written.len(), 17, "{written:#?}");
         assert_eq!(found.count, written.len(), "{:#?}", found.triples);
         assert_eq!(found.triples.len(), written.len());
-        // the triples of nodes the ontology names agree exactly, and the writer's own blank
-        // nodes are counted as many times
-        let named = |ts: &mut dyn Iterator<Item = &oxrdf::Triple>| -> Vec<String> {
+        let source_blanks: std::collections::BTreeSet<&str> = ["rule1", "rule2"].into();
+        let is_source_subject = |s: &oxrdf::NamedOrBlankNode| match s {
+            oxrdf::NamedOrBlankNode::NamedNode(_) => true,
+            oxrdf::NamedOrBlankNode::BlankNode(b) => source_blanks.contains(b.as_str()),
+        };
+        // the triples of nodes the ontology names (IRIs and source blank nodes) agree
+        // verbatim across both subject and object positions
+        let source_triples = |ts: &mut dyn Iterator<Item = &oxrdf::Triple>| -> Vec<String> {
             let mut v: Vec<String> = ts
-                .filter(|t| matches!(t.subject, oxrdf::NamedOrBlankNode::NamedNode(_)))
+                .filter(|t| is_source_subject(&t.subject))
                 .map(|t| t.to_string())
                 .collect();
             v.sort();
             v
         };
-        assert_eq!(named(&mut found.triples.iter()), named(&mut written.iter()));
-        // the triples of each of the writer's blank nodes agree up to the nodes' labels, so
-        // the two annotations of the class assertion share one node
-        let groups = |ts: &mut dyn Iterator<Item = &oxrdf::Triple>| -> Vec<Vec<String>> {
+        assert_eq!(
+            source_triples(&mut found.triples.iter()),
+            source_triples(&mut written.iter())
+        );
+        // the triples of each generated blank node agree up to node label bijection, and
+        // no generated blank-node subject aliases any source blank node in subject or
+        // object position
+        let generated_groups = |ts: &mut dyn Iterator<Item = &oxrdf::Triple>| -> Vec<Vec<String>> {
             let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for t in ts {
-                if let oxrdf::NamedOrBlankNode::BlankNode(b) = &t.subject {
+                if !is_source_subject(&t.subject)
+                    && let oxrdf::NamedOrBlankNode::BlankNode(b) = &t.subject
+                {
+                    assert!(
+                        !source_blanks.contains(b.as_str()),
+                        "generated subject aliased source blank node: {t}"
+                    );
+                    if let oxrdf::Term::BlankNode(obj) = &t.object {
+                        assert_ne!(b, obj, "false self-loop on generated blank node: {t}");
+                    }
                     by.entry(b.as_str().to_string())
                         .or_default()
                         .push(format!("{} {}", t.predicate, t.object));
@@ -969,9 +997,175 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
             v.sort();
             v
         };
-        let blank = groups(&mut written.iter());
+        let blank = generated_groups(&mut written.iter());
         assert!(blank.iter().any(|g| g.len() == 2), "{blank:?}");
-        assert_eq!(groups(&mut found.triples.iter()), blank);
+        assert_eq!(generated_groups(&mut found.triples.iter()), blank);
+    }
+
+    /// Sibling annotations on a generated blank node that share a property and value and
+    /// differ only in their nested annotations write one main triple to the RDF graph
+    /// while each nested set keeps its own annotation node. Both `file_rule_triples` and
+    /// a chained classification count the main triple once per generated subject.
+    #[test]
+    fn sibling_annotations_with_distinct_nesting_count_once_per_generated_subject() {
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("o.ofn");
+        std::fs::write(
+            &input,
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+  Declaration(AnnotationProperty(rdf:type))
+  Declaration(Class(:A))
+  Declaration(Class(:B))
+  SubClassOf(
+    Annotation(Annotation(rdfs:label \"one\") rdf:type swrl:Imp)
+    Annotation(Annotation(rdfs:label \"two\") rdf:type swrl:Imp)
+    :A :B)
+)
+",
+        )
+        .unwrap();
+        let opts = QueryOptions::default();
+        let file = read(&input).to_file().unwrap();
+        let work = super::super::classify::file_working(&opts);
+        let found =
+            super::super::classify::file_rule_triples(&file.ontology, &opts, &work).unwrap();
+        assert_eq!(found.count, 1, "{:#?}", found.triples);
+        assert_eq!(found.triples.len(), 1, "{:#?}", found.triples);
+        let k = file
+            .classify(&ClassifyRequest::default(), &opts)
+            .unwrap()
+            .classification;
+        assert!(!k.complete);
+        assert_eq!(k.unmapped.count, 1, "{:#?}", k.unmapped.triples);
+        assert_eq!(k.unmapped.triples.len(), 1, "{:#?}", k.unmapped.triples);
+
+        // Same sibling duplication on a 3-class equivalence (2 adjacent pairs -> 2 triples).
+        let eq_input = d.path().join("eq.ofn");
+        std::fs::write(
+            &eq_input,
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+  Declaration(AnnotationProperty(rdf:type))
+  Declaration(Class(:A))
+  Declaration(Class(:B))
+  Declaration(Class(:C))
+  EquivalentClasses(
+    Annotation(Annotation(rdfs:label \"one\") rdf:type swrl:Imp)
+    Annotation(Annotation(rdfs:label \"two\") rdf:type swrl:Imp)
+    :A :B :C)
+)
+",
+        )
+        .unwrap();
+        let eq_file = read(&eq_input).to_file().unwrap();
+        let eq_work = super::super::classify::file_working(&opts);
+        let eq_found =
+            super::super::classify::file_rule_triples(&eq_file.ontology, &opts, &eq_work).unwrap();
+        assert_eq!(eq_found.count, 2, "{:#?}", eq_found.triples);
+        assert_eq!(eq_found.triples.len(), 2, "{:#?}", eq_found.triples);
+        assert_ne!(eq_found.triples[0].subject, eq_found.triples[1].subject);
+    }
+
+    /// Generated blank-node labels for reported rule triples avoid every source blank
+    /// node in the report (in both subject and object positions, including assertions
+    /// reported alongside terminology rule triples), preventing false self-loops and
+    /// accidental node aliasing.
+    #[test]
+    fn generated_rule_blank_nodes_avoid_input_blank_node_labels() {
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("anon.ofn");
+        std::fs::write(
+            &input,
+            "Prefix(:=<http://ex.org/>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(
+  Declaration(AnnotationProperty(swrl:body))
+  Declaration(Class(:A))
+  Declaration(Class(:B))
+  SubClassOf(Annotation(swrl:body _:rule2) :A :B)
+)
+",
+        )
+        .unwrap();
+        let opts = QueryOptions::default();
+        let file = read(&input).to_file().unwrap();
+        let work = super::super::classify::file_working(&opts);
+        let found =
+            super::super::classify::file_rule_triples(&file.ontology, &opts, &work).unwrap();
+        assert_eq!(found.count, 1, "{:#?}", found.triples);
+        assert_eq!(found.triples.len(), 1);
+        let t = &found.triples[0];
+        assert_eq!(t.object, oxrdf::BlankNode::new_unchecked("rule2").into());
+        assert_ne!(
+            t.subject,
+            oxrdf::BlankNode::new_unchecked("rule2").into(),
+            "generated subject must not form a self-loop with source _:rule2: {t}"
+        );
+
+        // Colliding source blank nodes in both object and subject positions, including
+        // a streamed assertion (`assertions: true` via unread, `assertions: false` via seen).
+        let multi = d.path().join("multi.ofn");
+        std::fs::write(
+            &multi,
+            "Prefix(:=<http://ex.org/>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(
+  Declaration(AnnotationProperty(swrl:body))
+  Declaration(AnnotationProperty(swrl:head))
+  Declaration(Class(:A))
+  Declaration(Class(:B))
+  SubClassOf(
+    Annotation(swrl:body _:rule1)
+    Annotation(swrl:head _:rule2)
+    :A :B)
+  AnnotationAssertion(swrl:body _:rule3 \"a\")
+)
+",
+        )
+        .unwrap();
+        let multi_file = read(&multi).to_file().unwrap();
+        for assertions in [false, true] {
+            let k = multi_file
+                .classify(
+                    &ClassifyRequest {
+                        assertions,
+                        ..Default::default()
+                    },
+                    &opts,
+                )
+                .unwrap()
+                .classification;
+            assert!(!k.complete, "assertions={assertions}");
+            let mut gen_subjects = std::collections::BTreeSet::new();
+            for t in &k.unmapped.triples {
+                if t.object == oxrdf::BlankNode::new_unchecked("rule1").into()
+                    || t.object == oxrdf::BlankNode::new_unchecked("rule2").into()
+                {
+                    let oxrdf::NamedOrBlankNode::BlankNode(b) = &t.subject else {
+                        panic!("expected generated blank subject: {t}");
+                    };
+                    assert!(
+                        !matches!(b.as_str(), "rule1" | "rule2" | "rule3"),
+                        "assertions={assertions}: generated subject aliased source blank node: {t}"
+                    );
+                    gen_subjects.insert(b.as_str().to_string());
+                }
+            }
+            // Both annotations on the single SubClassOf share one generated blank node.
+            assert_eq!(
+                gen_subjects.len(),
+                1,
+                "assertions={assertions}: {:#?}",
+                k.unmapped.triples
+            );
+        }
     }
 
     /// The working read takes a header annotation by `rdf:type` with a SWRL class as its

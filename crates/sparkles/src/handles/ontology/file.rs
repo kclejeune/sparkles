@@ -443,23 +443,30 @@ impl OntologyFile {
         // the triples of SWRL rules that the terminology mapped to axioms count as
         // unmapped too, found and kept under the classification's memory budget
         let work = super::classify::file_working(&opts);
-        let rules = super::classify::file_rule_triples(&self.ontology, &opts, &work)?;
+        let rules = super::classify::file_rule_triples_for_report(
+            &self.ontology,
+            &opts,
+            &work,
+            &[&unread.triples, &self.carried.triples],
+        )?;
         super::classify::stage_file_unmapped(
             &self.ontology,
-            &rules,
+            &rules.unmapped,
             &unread,
             &self.carried,
             &work,
         )?;
         let unmapped = || {
-            super::classify::classified_unmapped(
+            let mut out = super::classify::classified_unmapped(
                 &self.ontology,
-                rules.count,
-                rules.triples.iter(),
+                rules.unmapped.count,
+                rules.unmapped.triples.iter(),
                 &unread,
                 &seen,
             )
-            .merge(&self.carried)
+            .merge(&self.carried);
+            rules.avoid_collision(&mut out, seen.borrow().as_ref());
+            out
         };
         let (classification, excluded) =
             super::classify::classify_once_working(&axioms, c, &opts, dropped, &unmapped, &work)?;

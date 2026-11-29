@@ -2851,6 +2851,120 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
         assert_eq!(rules.sample.len(), 1);
     }
 
+    /// A waiter that times out on `rules_search`, passes its control check, and is then
+    /// cancelled or passes its deadline while the searcher finishes publishing `rules`
+    /// must still stop with its error rather than returning the newly published result.
+    #[test]
+    fn a_waiter_for_swrl_triples_respects_cancellation_and_deadline_when_publication_arrives() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let make = || {
+            let ds = Dataset::memory();
+            ds.update(&format!(
+                "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{
+                    :A a owl:Class . swrl:body a owl:AnnotationProperty . :rule swrl:body rdf:nil .
+                }}"
+            ))
+            .unwrap();
+            ds.ontology()
+                .open(&OntologyRequest::default(), &opts())
+                .unwrap()
+                .ontology
+        };
+
+        // Case 1: caller cancellation arrives while publication finishes.
+        {
+            let shared = make();
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (publish_tx, publish_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let searcher_shared = Arc::clone(&shared);
+            let searcher = std::thread::spawn(move || {
+                let guard = searcher_shared.rules_search.lock();
+                locked_tx.send(()).unwrap();
+                publish_rx.recv().unwrap();
+                let found =
+                    classify::rule_triples_of(&searcher_shared.value, &QueryOptions::default())
+                        .unwrap();
+                let _ = searcher_shared.rules.get_or_init(|| found);
+                drop(guard);
+                done_tx.send(()).unwrap();
+            });
+            locked_rx.recv().unwrap();
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let hook_cancel = Arc::clone(&cancel);
+            let hook_flag = Arc::clone(&hook_ran);
+            AFTER_RULES_WAIT_CHECK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    publish_tx.send(()).unwrap();
+                    done_rx.recv().unwrap();
+                    hook_cancel.store(true, Ordering::Relaxed);
+                    hook_flag.store(true, Ordering::Relaxed);
+                }));
+            });
+            let cancelled = QueryOptions {
+                cancel: Some(cancel),
+                ..opts()
+            };
+            let out = shared.rule_triples(&cancelled);
+            searcher.join().unwrap();
+            assert!(hook_ran.load(Ordering::Relaxed));
+            assert!(shared.rules.get().is_some());
+            assert!(matches!(out, Err(Error::Cancelled)), "{:?}", out.err());
+            let rules = shared.rule_triples(&opts()).unwrap();
+            assert_eq!(rules.count, 1);
+            assert_eq!(rules.sample.len(), 1);
+        }
+
+        // Case 2: caller deadline expires while publication finishes.
+        {
+            let shared = make();
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (publish_tx, publish_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let searcher_shared = Arc::clone(&shared);
+            let searcher = std::thread::spawn(move || {
+                let guard = searcher_shared.rules_search.lock();
+                locked_tx.send(()).unwrap();
+                publish_rx.recv().unwrap();
+                let found =
+                    classify::rule_triples_of(&searcher_shared.value, &QueryOptions::default())
+                        .unwrap();
+                let _ = searcher_shared.rules.get_or_init(|| found);
+                drop(guard);
+                done_tx.send(()).unwrap();
+            });
+            locked_rx.recv().unwrap();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            let hook_ran = Arc::new(AtomicBool::new(false));
+            let hook_flag = Arc::clone(&hook_ran);
+            AFTER_RULES_WAIT_CHECK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    publish_tx.send(()).unwrap();
+                    done_rx.recv().unwrap();
+                    while std::time::Instant::now() <= deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    hook_flag.store(true, Ordering::Relaxed);
+                }));
+            });
+            let timed = QueryOptions {
+                deadline: Some(deadline),
+                ..opts()
+            };
+            let out = shared.rule_triples(&timed);
+            searcher.join().unwrap();
+            assert!(hook_ran.load(Ordering::Relaxed));
+            assert!(shared.rules.get().is_some());
+            assert!(matches!(out, Err(Error::Timeout)), "{:?}", out.err());
+            let rules = shared.rule_triples(&opts()).unwrap();
+            assert_eq!(rules.count, 1);
+            assert_eq!(rules.sample.len(), 1);
+        }
+    }
+
     /// An assertion triple that maps to no axiom, here a class assertion of a blank node
     /// that no triple describes, makes a default run read the assertions, both when it
     /// scans them for want of a kept run and when the kept run of the terminology at its

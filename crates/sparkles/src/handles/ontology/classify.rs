@@ -48,7 +48,7 @@ use crate::sparql::QueryOptions;
 use crate::store::Snapshot;
 use crate::{Budget, BudgetKind};
 use oxrdf::{Literal, NamedNode, Term, Triple};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::algo::Control;
 use sparkles_core::algo::pool::Par;
 use sparkles_owl::classify::{
@@ -1480,6 +1480,99 @@ pub(crate) fn rule_triples_of(
     Ok(rules)
 }
 
+/// The rule triples found for a file ([`file_rule_triples_for_report`]), together with
+/// which entries in [`unmapped`](Self::unmapped) carry generated blank-node subjects so
+/// that later report additions can avoid aliasing them.
+pub(crate) struct FileRules {
+    pub(crate) unmapped: Unmapped,
+    fresh: [Option<u64>; UNMAPPED_LISTED],
+}
+
+impl FileRules {
+    /// Re-assigns generated blank-node labels in `out` when `extra` (such as an unmapped
+    /// assertion noticed after the rule scan) carries a blank node that could alias one
+    /// already chosen for the leading rule triples.
+    pub(crate) fn avoid_collision(&self, out: &mut Unmapped, extra: Option<&Triple>) {
+        let Some(extra) = extra else {
+            return;
+        };
+        let rules_len = self.unmapped.triples.len().min(out.triples.len());
+        if rules_len == 0 || !self.fresh[..rules_len].iter().any(Option::is_some) {
+            return;
+        }
+        let extra_has_blank = matches!(extra.subject, oxrdf::NamedOrBlankNode::BlankNode(_))
+            || matches!(extra.object, oxrdf::Term::BlankNode(_));
+        if !extra_has_blank {
+            return;
+        }
+        let (rule_part, rest) = out.triples.split_at_mut(rules_len);
+        assign_fresh_labels(
+            rule_part,
+            &self.fresh[..rules_len],
+            &[rest, std::slice::from_ref(extra)],
+        );
+    }
+}
+
+/// Assigns `rule{k}` blank-node labels to generated subjects in `triples`, preserving
+/// grouping by fresh ID while avoiding every source blank-node label present in
+/// `triples` (both subject and object positions) and in `extra_avoid`.
+fn assign_fresh_labels(
+    triples: &mut [Triple],
+    fresh_subjects: &[Option<u64>],
+    extra_avoid: &[&[Triple]],
+) {
+    if !fresh_subjects.iter().any(Option::is_some) {
+        return;
+    }
+    let labels: Vec<Option<oxrdf::BlankNode>> = {
+        let mut used: FxHashSet<&str> = FxHashSet::default();
+        for (t, fresh) in triples.iter().zip(fresh_subjects.iter()) {
+            if fresh.is_none()
+                && let oxrdf::NamedOrBlankNode::BlankNode(b) = &t.subject
+            {
+                used.insert(b.as_str());
+            }
+            if let oxrdf::Term::BlankNode(b) = &t.object {
+                used.insert(b.as_str());
+            }
+        }
+        for extra in extra_avoid {
+            for t in *extra {
+                if let oxrdf::NamedOrBlankNode::BlankNode(b) = &t.subject {
+                    used.insert(b.as_str());
+                }
+                if let oxrdf::Term::BlankNode(b) = &t.object {
+                    used.insert(b.as_str());
+                }
+            }
+        }
+        let mut assigned: FxHashMap<u64, oxrdf::BlankNode> = FxHashMap::default();
+        let mut next: u64 = 1;
+        fresh_subjects
+            .iter()
+            .map(|fresh| {
+                let id = (*fresh)?;
+                let bnode = assigned.entry(id).or_insert_with(|| {
+                    loop {
+                        let label = format!("rule{next}");
+                        next += 1;
+                        if !used.contains(label.as_str()) {
+                            return oxrdf::BlankNode::new_unchecked(label);
+                        }
+                    }
+                });
+                Some(bnode.clone())
+            })
+            .collect()
+    };
+    for (t, bnode) in triples.iter_mut().zip(labels) {
+        if let Some(bnode) = bnode {
+            t.subject = bnode.into();
+        }
+    }
+}
+
 /// The triples of SWRL rules that the terminology of a file mapped to axioms, counted,
 /// with copies of the first [`UNMAPPED_LISTED`] of them, as a classification of the file
 /// reports them. An ontology read from triples gives them by [`rule_triples_of`]. An
@@ -1489,11 +1582,23 @@ pub(crate) fn rule_triples_of(
 /// would, without writing them. The search and the copies it keeps are charged to `work`
 /// before they are made, and it checks the request's cancellation and deadline as it
 /// goes.
+#[cfg(test)]
 pub(crate) fn file_rule_triples(
     o: &sparkles_owl::read::Ontology,
     opts: &QueryOptions,
     work: &Working,
 ) -> Result<Unmapped> {
+    file_rule_triples_for_report(o, opts, work, &[]).map(|r| r.unmapped)
+}
+
+/// [`file_rule_triples`] for a file classification report, choosing generated blank-node
+/// labels that also avoid any source blank-node labels in `avoid`.
+pub(crate) fn file_rule_triples_for_report(
+    o: &sparkles_owl::read::Ontology,
+    opts: &QueryOptions,
+    work: &Working,
+    avoid: &[&[Triple]],
+) -> Result<FileRules> {
     if !o.triples.is_empty() {
         let mut out = Unmapped::default();
         work.lock().grow(RuleTriples::BYTES)?;
@@ -1508,7 +1613,10 @@ pub(crate) fn file_rule_triples(
         let mut work = work.lock();
         let kept = work.bytes().saturating_sub(RuleTriples::BYTES);
         work.shrink_to(kept);
-        return Ok(out);
+        return Ok(FileRules {
+            unmapped: out,
+            fresh: [None; UNMAPPED_LISTED],
+        });
     }
     let mut rules = AxiomRules {
         opts,
@@ -1517,6 +1625,7 @@ pub(crate) fn file_rule_triples(
         seen: FxHashSet::default(),
         seen_bytes: 0,
         nodes: 0,
+        fresh_subjects: [None; UNMAPPED_LISTED],
         out: Unmapped::default(),
     };
     let header = &o.header;
@@ -1526,8 +1635,10 @@ pub(crate) fn file_rule_triples(
             rules.annotations(&header.annotations, Subject::Shared(node))?;
         }
         None => {
-            let node = rules.node();
-            rules.annotations(&header.annotations, node)?;
+            if !header.annotations.is_empty() {
+                let node = rules.node();
+                rules.annotations(&header.annotations, node)?;
+            }
         }
     }
     for ax in o.axioms.keys() {
@@ -1539,14 +1650,21 @@ pub(crate) fn file_rule_triples(
     let AxiomRules {
         seen,
         seen_bytes,
-        out,
+        fresh_subjects,
+        mut out,
         ..
     } = rules;
     drop(seen);
     let mut work = work.lock();
     let kept = work.bytes().saturating_sub(seen_bytes);
     work.shrink_to(kept);
-    Ok(out)
+    drop(work);
+    let len = out.triples.len();
+    assign_fresh_labels(&mut out.triples, &fresh_subjects[..len], avoid);
+    Ok(FileRules {
+        unmapped: out,
+        fresh: fresh_subjects,
+    })
 }
 
 /// The subject of the triples that a set of annotations writes: a node of the ontology,
@@ -1565,9 +1683,10 @@ enum Subject<'a> {
 /// once, as a graph holds it once, however many annotated axioms write it. The table of
 /// those seen is charged to `work` before it grows, with the old table still charged
 /// while the new one is made. A triple of the blank node that the writer makes for an
-/// annotated axiom or annotation is the writer's own, so each counts, and the copies
-/// that a report keeps share a label for each such node. A kept copy is charged to `work`
-/// before it is made.
+/// annotated axiom or annotation is the writer's own, so each distinct property and value
+/// on that node counts once, and the copies that a report keeps share a label for each
+/// such node that avoids source blank-node labels in the report. A kept copy is charged
+/// to `work` before it is made.
 struct AxiomRules<'a, 'o> {
     opts: &'a QueryOptions,
     work: &'a Working,
@@ -1578,6 +1697,9 @@ struct AxiomRules<'a, 'o> {
     seen_bytes: u64,
     /// the writer's blank nodes numbered so far
     nodes: u64,
+    /// for each listed copy in `out.triples`, `Some(n)` when its subject is
+    /// `Subject::Fresh(n)` and `None` for a source subject
+    fresh_subjects: [Option<u64>; UNMAPPED_LISTED],
     out: Unmapped,
 }
 
@@ -1665,10 +1787,12 @@ impl<'a, 'o> AxiomRules<'a, 'o> {
             .saturating_add(p.as_str().len() as u64)
             .saturating_add(term_ref_bytes(o));
         self.work.lock().grow(bytes)?;
-        let subject: oxrdf::NamedOrBlankNode = match s {
-            Subject::Shared(s) => s.into_owned(),
-            Subject::Fresh(n) => oxrdf::BlankNode::new_unchecked(format!("rule{n}")).into(),
+        let idx = self.out.triples.len();
+        let (subject, fresh_id): (oxrdf::NamedOrBlankNode, Option<u64>) = match s {
+            Subject::Shared(s) => (s.into_owned(), None),
+            Subject::Fresh(n) => (oxrdf::BlankNode::new_unchecked("r").into(), Some(n)),
         };
+        self.fresh_subjects[idx] = fresh_id;
         #[cfg(test)]
         RULE_COPIES.with(|n| n.set(n.get() + 1));
         self.out
@@ -1678,15 +1802,24 @@ impl<'a, 'o> AxiomRules<'a, 'o> {
     }
 
     /// The rule triples of `annotations` on `s`, and of the annotations of each, which
-    /// the writer puts on a blank node of its own.
+    /// the writer puts on a blank node of its own. The set orders siblings by property
+    /// and value, so repeating the same property and value with distinct nested
+    /// annotations writes that main triple once to the graph while each nested set keeps
+    /// its own annotation node.
     fn annotations(
         &mut self,
         annotations: &'o std::collections::BTreeSet<sparkles_owl::Annotation>,
         s: Subject<'o>,
     ) -> Result<()> {
+        let mut prev: Option<(&'o str, oxrdf::TermRef<'o>)> = None;
         for a in annotations {
             self.step()?;
-            self.triple(s, a.property.as_str(), annotation_value_ref(&a.value))?;
+            let prop = a.property.as_str();
+            let val = annotation_value_ref(&a.value);
+            if prev != Some((prop, val)) {
+                prev = Some((prop, val));
+                self.triple(s, prop, val)?;
+            }
             if !a.annotations.is_empty() {
                 let node = self.node();
                 self.annotations(&a.annotations, node)?;

@@ -198,6 +198,7 @@ impl SharedOntology {
         if let Some(rules) = self.rules.get() {
             return Ok(rules);
         }
+        check(opts)?;
         loop {
             if let Some(_search) = self
                 .rules_search
@@ -213,11 +214,21 @@ impl SharedOntology {
                 return Ok(self.rules.get_or_init(|| found));
             }
             check(opts)?;
-            if let Some(rules) = self.rules.get() {
-                return Ok(rules);
+            #[cfg(test)]
+            if let Some(after) = AFTER_RULES_WAIT_CHECK.with(|h| h.borrow_mut().take()) {
+                after();
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread just after a waiting [`SharedOntology::rule_triples`]
+    /// checks its request controls after a timed lock miss.
+    #[allow(clippy::type_complexity)]
+    static AFTER_RULES_WAIT_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl std::ops::Deref for SharedOntology {
