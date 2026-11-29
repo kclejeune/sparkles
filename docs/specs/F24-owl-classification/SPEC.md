@@ -2042,6 +2042,24 @@ one-thread costs on GO and EL-only `ore_ont_10951`. The
 [benchmark report](../../benchmarks/el-classification/RESULTS.md#guarded-horn-rules-with-individuals)
 gives the stages, controls and evidence.
 
+Item 1025 then measured where the Horn rules with individuals derive more than the EL
+rules on `ore_ont_4510`. Of 898 thousand extra conclusions on one thread, 463 thousand are
+realness notifications, 61 thousand are the at-most restriction that every context reads
+from `owl:Thing`, 14 thousand are singular contexts, and most of the rest are universal
+restrictions and repeated subsumers. The Horn rules now send realness only where R7 can
+read it, as the [Horn rules with individuals](#the-horn-rules-with-individuals) describe.
+On one thread `ore_ont_4510` applies 1.76 against 2.04 million conclusions and a
+classification takes 4.7% fewer instructions. On a Boat worker the four
+assertion-heavy files classify in 0.95 to 0.97 times the base's time on one thread and
+near the same time on four. The 206 development files that both builds classify give the
+same taxonomies on one and four threads, and 600 generated Horn ontologies with nominals
+give the same taxonomies on one and eight threads.
+A narrower propagation of singular contexts measured no faster and was reverted. Item
+1620 follows the at-most restriction from `owl:Thing` and the other extra subsumers, and
+item 1621 repeats the timings on `atlas`. The
+[benchmark report](../../benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules-with-individuals)
+gives the attribution, the levels and the evidence.
+
 Item 693 reduces the automata by which a run with the Horn rules unfolds its universal
 and negative existential restrictions, as [the Horn rules](#the-horn-rules) describe. It
 merges the states that accept the same words, drops a transition that a superproperty
@@ -3577,10 +3595,29 @@ at most sixteen successors. If the broader link arrives first, it stays.
 R6 also omits a repeated core at a predecessor that is itself the successor,
 whose core was scheduled when that context was initialized.
 
+**Realness where R7 reads it.** R7 is the only rule that reads which predecessors of a
+context are real, and it reads only the predecessors that an at-most restriction `≤1 S.B`
+of the context counts, through a backward link by a role whose inverse is under `S`. Every
+at-most restriction that a context can hold is an expression of the index, so the index
+lists the roles that none of its restrictions counts in this way, and a link by such a
+role carries no `RealBack`. A link by any other role carries it as before, from the rule
+of an existential restriction and from the Horn rules when a real context makes the link,
+and from the context when it becomes real, in the saturation and in a world. A context
+that stands for the same element as the successor takes the backward link with its role,
+and the realness of the link's source with it, so R7 reads the same pairs there. A run of
+the Horn rules over an index with individuals makes `owl:Thing` and every individual real
+as it initializes their contexts, and a context is initialized before it applies a
+conclusion, so in that saturation the rule of an existential restriction sends them no
+`Real`. A world and a run of the EL rules over the index still send it, since a world can
+reach an individual that the global saturation never initialized and makes it real only
+then. Neither change removes a conclusion that a rule reads.
+
 `SPARKLES_HORN_RULES` selects the comparison level. Level 0 uses the earlier
 rule bodies. Level 1 adds guarded R7 and reads restrictions without copying
-the list. Level 2 also uses covered links and omits the repeated core. Level
-2 is the default.
+the list. Level 2 also uses covered links and omits the repeated core. Level 3
+also sends `RealBack` only along a link that a restriction can count, and level
+4 also sends `owl:Thing` and the individuals no `Real` from the rule of an
+existential restriction. Level 4 is the default.
 
 **Witnesses and worlds.** The reachability condition of the EL rules of individuals stays
 the mechanism that makes a conclusion that depends on a class having an instance hold

@@ -1,0 +1,28 @@
+ore_ont_4510 base per-classify 1963707452 process1 5878956485
+ore_ont_4510 tip9d15 per-classify 1859917935 process1 5820156502
+ore_ont_12901 base per-classify 1523136428 process1 4642236381
+ore_ont_12901 tip9d15 per-classify 1444701615 process1 4599627263
+ore_ont_14375 base per-classify 297837344 process1 908327356
+ore_ont_14375 tip9d15 per-classify 282845530 process1 900362391
+ore_ont_10951 base per-classify 141512226 process1 423243195
+ore_ont_10951 tip9d15 per-classify 134324523 process1 419241638
+ore_ont_16444 base per-classify 1921967748 process1 3937398996
+ore_ont_16444 tip9d15 per-classify 1932055168 process1 3968558072
+ore_ont_10016 base per-classify 1661754966 process1 5513676068
+ore_ont_10016 tip9d15 per-classify 1661483700 process1 5553843751
+ore_ont_5566 base per-classify 1270127811 process1 4266926268
+ore_ont_5566 tip9d15 per-classify 1272477620 process1 4302395383
+ore_ont_9855 base per-classify 10974406293 process1 11266472271
+ore_ont_9855 tip9d15 per-classify 10951727821 process1 11247026554
+ore_ont_12414 base per-classify 690524085 process1 2213405994
+ore_ont_12414 tip9d15 per-classify 684073004 process1 2223777687
+ore_ont_10073 base per-classify 1334353718 process1 4428647953
+ore_ont_10073 tip9d15 per-classify 1318094510 process1 4446180371
+ore_ont_4755 base per-classify 1900252275 process1 3990243005
+ore_ont_4755 tip9d15 per-classify 1902380409 process1 4015325909
+ore_ont_16444 L2 3968561471 13628009968
+ore_ont_16444 L5 3968561307 13628249596
+ore_ont_5566 L2 4302398700 10664203307
+ore_ont_5566 L5 4302398353 10664203018
+ore_ont_4755 L2 4015330137 13526367354
+ore_ont_4755 L5 4015329103 13526367456

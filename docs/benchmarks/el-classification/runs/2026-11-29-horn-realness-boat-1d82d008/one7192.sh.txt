@@ -1,0 +1,7 @@
+D=$HOME/lanes/wc-1025; O=$D/out/f7192; mkdir -p $O; : > $O/log.txt
+for t in 1 4; do for arm in A B; do
+  if [ $arm = A ]; then bin=base; e=X=1; else bin=tip9d15; e=SPARKLES_HORN_RULES=5; fi
+  /usr/bin/time -f "%e s %M KiB" -o $O/$arm$t.time env $e systemd-run --user --scope -q -p MemoryMax=13G -p MemorySwapMax=0 -p OOMPolicy=continue timeout 1800 $D/bin/$bin --threads $t --taxonomy $O/$arm$t.tax $D/data/dev/ore_ont_7192.owl > $O/$arm$t.json 2> $O/$arm$t.err
+  st=$?; sha=$(LC_ALL=C sort $O/$arm$t.tax 2>/dev/null | sha256sum | cut -c1-16); rm -f $O/$arm$t.tax
+  echo "ore_ont_7192 t$t $arm $st $sha $(grep "^{" $O/$arm$t.json | jq -c "[.tier,.conclusions,.complete,.contexts,.classifyMs[0]]") $(cat $O/$arm$t.time)" >> $O/log.txt
+done; done; echo SWEEP-DONE >> $O/log.txt

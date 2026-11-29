@@ -2090,6 +2090,182 @@ two, and the world for the same named class is selected in both paths on
 both thread counts. The [witness record](runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json) retains
 the class sets and the diagnostic patch.
 
+### Realness in the Horn rules with individuals
+
+Roadmap item 1025 measured where the Horn rules with individuals derive more conclusions
+than the EL rules on the four assertion-heavy ORE 2015 DL development files, and removed
+the realness notifications that no rule reads, as
+[F24](../../specs/F24-owl-classification/SPEC.md#the-horn-rules-with-individuals)
+describes. All measurements below come from Boat worker `bx_zx96ejd8`, an eight-vCPU AMD
+EPYC sandbox with 16 GB of memory. Its timings are approximate, and roadmap item 1621
+repeats them on `atlas`. Each binary was built on the worker from clean source at its
+commit with Rust 1.99.1 and Mr. Boxington 1.29.1 by
+`mbx build --release -p sparkles-owl --example el_classify`.
+
+A diagnostic build of the base, commit `e45808db`, counted every conclusion that the
+saturation applies by kind and by whether it was new. It was never committed. On
+`ore_ont_4510` on one thread the Horn rules apply 2,043,911 conclusions and the EL rules
+1,146,258.
+
+| Kind of conclusion | Horn new | Horn repeated | EL new | EL repeated |
+|---|---:|---:|---:|---:|
+| Subsumer | 644,533 | 693,666 | 455,146 | 445,301 |
+| Backward link | 201,747 | 0 | 175,508 | 5,321 |
+| Successor | 12,117 | 14,631 | 0 | 0 |
+| Forward link | 0 | 0 | 64,982 | 0 |
+| A predecessor is real | 60,663 | 201,628 | 0 | 0 |
+| The source of a link is real | 187,666 | 13,713 | 0 | 0 |
+| The context is singular | 13,547 | 0 | 0 | 0 |
+
+Realness accounts for 463 thousand of the 898 thousand extra conclusions. The rule of an
+existential restriction sent 188,694 `Real` and as many `RealBack` notifications. Of the
+`Real`, 142,275 went to `owl:Thing` or an individual, which the saturation makes real when
+it initializes their contexts. Of the `RealBack`, 130,853 went along a role whose inverse
+is under the role of no at-most restriction, so R7 never reads them. The other files show
+the same shape, with 114 thousand and 100 thousand such notifications on `ore_ont_12901`,
+20 and 19 thousand on `ore_ont_14375`, and 10 and 9 thousand on `ore_ont_10951`.
+
+Singular propagation from a new predecessor costs little. A backward link reached a
+singular context 114,957 times, once per property assertion, and the propagation ran
+175,300 times, read 167,926 groups of backward links and sent 13,547 `Singular`
+conclusions. The one fact that every context reads from `owl:Thing` is an at-most
+restriction, which adds 60,990 subsumers, one per context. The Horn rules apply 438
+thousand more subsumers than the EL rules in all. Besides that restriction they include
+87 thousand universal restrictions, which the EL rules do not have, and 248 thousand more
+repeats of a known subsumer. Item 1620 follows them.
+
+Level 3 of `SPARKLES_HORN_RULES` sends `RealBack` only along links that an at-most
+restriction can count, and level 4, the default, also sends `owl:Thing` and the
+individuals no `Real` from the rule of an existential restriction. The table gives the
+conclusions on one thread and the instructions of one classification on one thread, from
+`perf stat -e instructions:u` over one process with one classification and one with six,
+for the same binary at commit `9d15a0b5` at each level.
+
+| Ontology | Conclusions at level 2 | Level 3 | Level 4 | Instructions at level 2 | Level 3 | Level 4 |
+|---|---:|---:|---:|---:|---:|---:|
+| `ore_ont_4510` | 2,043,911 | 1,900,663 | 1,758,388 | 1,964.2M | 1,893.5M | 1,873.8M |
+| `ore_ont_12901` | 1,553,184 | 1,448,473 | 1,334,139 | 1,523.7M | 1,471.4M | 1,455.8M |
+| `ore_ont_14375` | 319,084 | 298,393 | 277,984 | 298.0M | 287.6M | 284.8M |
+| `ore_ont_10951` | 156,262 | 146,180 | 136,176 | 141.7M | 136.7M | 135.3M |
+
+The final build at commit `1d82d008` was counted the same way against the base, over
+the four files, the five further development files whose conclusions changed the most and
+seven files whose conclusions do not change. The first process of each pair, which also
+reads the file, is given beside the classification.
+
+| Ontology | Conclusions change | Base per classification | Final | Final / base | Final at level 2 / base | First process, final / base |
+|---|---|---:|---:|---:|---:|---:|
+| `ore_ont_4510` | Yes | 1,963.7M | 1,872.1M | 0.953 | 0.999 | 0.992 |
+| `ore_ont_12901` | Yes | 1,523.0M | 1,454.4M | 0.955 | 1.000 | 0.993 |
+| `ore_ont_14375` | Yes | 297.8M | 284.6M | 0.955 | 1.000 | 0.993 |
+| `ore_ont_10951` | Yes | 141.5M | 135.2M | 0.955 | 1.000 | 0.993 |
+| `ore_ont_3914` | Yes | 8,316.1M | 7,637.6M | 0.918 | 0.989 | 0.971 |
+| `ore_ont_4572` | Yes | 2,729.9M | 2,661.4M | 0.975 | 1.004 | 0.996 |
+| `ore_ont_9654` | Yes | 7,516.1M | 7,298.5M | 0.971 | 1.000 | 0.992 |
+| `ore_ont_9151` | Yes | 1,656.2M | 1,589.6M | 0.960 | 1.012 | 0.968 |
+| `ore_ont_11378` | Yes | 922.1M | 878.4M | 0.953 | 1.016 | 0.964 |
+| `ore_ont_16444` | No | 1,922.5M | 1,932.4M | 1.005 | 1.005 | 1.008 |
+| `ore_ont_10016` | No | 1,661.5M | 1,661.3M | 1.000 | 1.000 | 1.007 |
+| `ore_ont_5566` | No | 1,270.1M | 1,272.4M | 1.002 | 1.002 | 1.008 |
+| `ore_ont_9855` | No | 10,974.4M | 10,951.2M | 0.998 | 0.998 | 0.998 |
+| `ore_ont_12414` | No | 690.5M | 684.0M | 0.991 | 0.991 | 1.005 |
+| `ore_ont_10073` | No | 1,334.3M | 1,318.0M | 0.988 | 0.988 | 1.004 |
+| `ore_ont_4755` | No | 1,900.1M | 1,902.2M | 1.001 | 1.001 | 1.006 |
+
+On the files whose conclusions do not change, levels 2, 3 and 4 of the final binary count
+within 0.003% of each other per classification and per process. Their differences from
+the base, from 1.2% fewer to 0.5% more instructions per classification and up to 0.8% more
+in the first process, therefore come from the layout of the code and not from the rules,
+as in item 1028. Level 2 of the final binary, which sends the notifications that the base
+sends, differs from the base by the same kind of amount on the changed files, from 1.1%
+fewer to 1.6% more instructions per classification.
+
+In ten rounds of the levels of the binary at commit `9d15a0b5`, with the order of the arms reversed in every
+other round and eleven classifications a process, level 4 against level 2 on one thread
+took a median paired ratio of 0.906 on `ore_ont_4510`, 0.959 on `ore_ont_12901`, 0.953 on
+`ore_ont_14375` and 0.942 on `ore_ont_10951`. It was faster in all ten rounds on the first
+and last of these and in eight or nine on the others. On four threads the ratios were
+0.975 to 0.992 with rounds on both sides of 1.
+
+The final build at commit `1d82d008` ran eight such rounds against the base, with a run of
+the EL rules alone and a run at level 2 of the final binary beside them. Each time is the
+median over all classifications of a side, the ratio is the median of the rounds' paired
+ratios, and the saturation ratio divides a build's median Horn saturation of the last
+classification of a process by the median EL-only saturation of the final binary, whose
+EL rules the change leaves as they are.
+
+| Ontology | Threads | Base ms | Final ms | Final / base | Faster rounds | Base Horn/EL saturation | Final Horn/EL saturation |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ore_ont_10951` | 1 | 9.91 | 9.48 | 0.961 | 6 of 8 | 2.50 | 2.28 |
+| `ore_ont_10951` | 4 | 6.87 | 7.18 | 1.056 | 4 of 8 | 2.38 | 2.25 |
+| `ore_ont_12901` | 1 | 159.66 | 150.21 | 0.967 | 5 of 8 | 2.63 | 2.39 |
+| `ore_ont_12901` | 4 | 100.52 | 99.80 | 0.974 | 5 of 8 | 2.63 | 2.49 |
+| `ore_ont_14375` | 1 | 23.63 | 22.74 | 0.952 | 6 of 8 | 2.84 | 2.35 |
+| `ore_ont_14375` | 4 | 16.37 | 17.03 | 0.988 | 5 of 8 | 2.20 | 2.61 |
+| `ore_ont_4510` | 1 | 213.87 | 203.46 | 0.949 | 6 of 8 | 2.38 | 2.18 |
+| `ore_ont_4510` | 4 | 130.23 | 127.67 | 0.996 | 5 of 8 | 2.40 | 2.25 |
+
+On this worker most of an EL-only classification lies outside the saturation, in the
+index and the taxonomy, so the ratio of classification times stays near 1 and the
+saturation ratio is the one that shows the Horn rules' extra work. The five further
+development files whose conclusions changed the most ran six rounds of the base and the
+final build.
+
+| Ontology | Conclusions, base | Final | One thread, final / base | Faster rounds | Four threads, final / base | Faster rounds |
+|---|---:|---:|---:|---:|---:|---:|
+| `ore_ont_11378` | 566,108 | 553,538 | 0.921 | 6 of 6 | 0.886 | 6 of 6 |
+| `ore_ont_9151` | 1,042,576 | 1,018,241 | 0.939 | 6 of 6 | 0.887 | 6 of 6 |
+| `ore_ont_3914` | 9,328,224 | 7,733,754 | 0.916 | 4 of 6 | 0.968 | 6 of 6 |
+| `ore_ont_9654` | 7,679,551 | 7,087,591 | 0.980 | 3 of 6 | 0.998 | 4 of 6 |
+| `ore_ont_4572` | 1,300,486 | 1,055,672 | 1.025 | 3 of 6 | 0.998 | 3 of 6 |
+
+Seven development files whose conclusions do not change ran six rounds of the base and the
+final build with five classifications a process. On these files the times of a round
+spread widely on this worker, with single rounds from 0.59 to 1.63 times the base.
+
+| Ontology | One thread, final / base | Range of round ratios | Four threads, final / base | Range of round ratios |
+|---|---:|---:|---:|---:|
+| `ore_ont_16444` | 0.998 | 0.768–1.057 | 0.996 | 0.958–1.022 |
+| `ore_ont_10016` | 0.996 | 0.743–1.292 | 0.988 | 0.736–1.083 |
+| `ore_ont_5566` | 1.003 | 0.932–1.155 | 0.974 | 0.808–1.167 |
+| `ore_ont_9855` | 1.086 | 1.026–1.344 | 0.981 | 0.969–1.005 |
+| `ore_ont_12414` | 1.093 | 0.890–1.419 | 0.960 | 0.726–1.027 |
+| `ore_ont_10073` | 0.971 | 0.622–1.008 | 0.908 | 0.591–1.261 |
+| `ore_ont_4755` | 1.015 | 0.595–1.174 | 1.108 | 1.031–1.628 |
+
+`ore_ont_9855` on one thread and `ore_ont_4755` on four were slower in all six rounds. A
+rerun of both files with ten rounds and eleven classifications a process gave 1.006 with
+rounds from 0.929 to 1.184 for `ore_ont_9855` on one thread and 0.934 with rounds from
+0.667 to 1.193 for `ore_ont_4755` on four, so neither stayed above 1 in every round. Both
+files apply the same conclusions and count within 0.3% of the base's instructions per
+classification. Item 1621 times them on `atlas`.
+
+The base and the final build classified each of the 207 development files on one and
+four threads in a 5 GiB scope. The 410 pairs that both builds finished have the same
+sorted taxonomy hash, tier and completeness. The reader rejects an invalid IRI in
+`ore_ont_9881` in both builds, and `ore_ont_7192` passes the 5 GiB cap in both.
+In a 13 GiB scope `ore_ont_7192` gives the same taxonomy and 80,566,604 conclusions on
+one and four threads in both builds. 51 files derive fewer conclusions on one thread with
+the final build, with 0.72 to 1.00 times the base's conclusions, and none derives more. Two generated sets of
+300 Horn ontologies with nominals and property assertions ran on one and eight threads.
+The first comes from the item 692 generator with seed 692, and the second from a
+generator of R7 cases with roles that an at-most restriction counts beside roles that none
+counts, with seed 1025. All 1,200 pairs give the same taxonomies, and 160 and 258 of the
+ontologies derive fewer conclusions. A build of the final commit with debug assertions,
+which check the `RealBack` roles in R7 and that every initialized `owl:Thing` or
+individual context is real or unsatisfiable at the end of a global Horn run, ran both
+generated sets and the 51 changed development files. None of its assertions failed, and
+it gave the taxonomies and conclusions of the release build on all 1,302 pairs.
+
+Each of three mutations fails the tests. Sending no `RealBack` along any role fails 2
+unit and 10 integration tests, and sending no `Real` to any successor in the global
+saturation fails 3 integration tests. Before level 5 was reverted, making its propagation
+tell no predecessor that a context is singular failed 7. Level 5 told only the new predecessor of a singular context that it is
+singular. It took 0.7 to 0.8% fewer instructions per classification with the same
+conclusions, and its times against level 4 lay on both sides of 1 on every file and
+thread count, so it was reverted, as
+[the performance experiments](../../PERFORMANCE-EXPERIMENTS.md) record.
+
 ### The default Uberon attempt with unchanged automata
 
 A separate four-round Atlas comparison of `eda22fce` against `48344bca`
@@ -2316,6 +2492,10 @@ The eager merge-only run of shoi-022 takes 532,653 conclusions under a raised bo
 Its trace contains roughly 16,000 M-return products. Item 1425 tracks the excess.
 
 ## Records
+
+The [record of the realness rules](runs/2026-11-29-horn-realness-boat-1d82d008/record.json)
+identifies the Boat worker, the binaries and their digests, and holds the timing summaries,
+instruction counts, parity logs, mutation log, input digests and scripts of item 1025.
 
 The [record of the guarded Horn rules](runs/sha256-e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548/record.json) holds the Atlas process reports and taxonomy hashes, the HermiT comparison summary, the original count-only witness diagnostics and the separate four-round Atlas control of the default Uberon attempt. The [same-snapshot witness record](runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json) holds the later correctness comparison of the named-class sets.
 ### Left-linear chains of transitive roles

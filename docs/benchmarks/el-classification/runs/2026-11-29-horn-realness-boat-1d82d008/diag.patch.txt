@@ -1,0 +1,233 @@
+diff --git a/crates/sparkles-owl/src/classify/diag.rs b/crates/sparkles-owl/src/classify/diag.rs
+new file mode 100644
+index 00000000..bcb405eb
+--- /dev/null
++++ b/crates/sparkles-owl/src/classify/diag.rs
+@@ -0,0 +1,104 @@
++//! Diagnostic counters for roadmap item 1025 (never committed).
++use super::index::{Ex, Index, Node};
++use super::saturate::Concl;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++pub static ON: std::sync::LazyLock<bool> =
++    std::sync::LazyLock::new(|| std::env::var("SPARKLES_DIAG").is_ok());
++pub static KIND: [[AtomicU64; 2]; 32] = [const { [const { AtomicU64::new(0) }, const { AtomicU64::new(0) }] }; 32];
++pub static SUBS: Mutex<Option<rustc_hash::FxHashMap<Ex, [u64; 2]>>> = Mutex::new(None);
++pub static C: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
++pub const NAMES: [&str; 16] = [
++    "ps_calls", "ps_preds_scanned", "ps_sends", "r7_calls", "r7_only_real", "backfull_singular",
++    "real_sent_exist", "realback_sent_exist", "real_sent_became", "realback_sent_became",
++    "real_sent_horn_succ", "realback_sent_succ_new", "counted_full_calls", "real_to_init_real", "realback_uncounted_role", "preds_back_groups",
++];
++pub fn bump(i: usize, n: u64) {
++    if *ON {
++        C[i].fetch_add(n, Relaxed);
++    }
++}
++
++fn kind(c: &Concl) -> usize {
++    match c {
++        Concl::Sub(_) => 0,
++        Concl::TopChainSub(_) => 1,
++        Concl::Back(..) => 2,
++        Concl::Fwd(..) => 3,
++        Concl::Loop(_) => 4,
++        Concl::Nom(_) => 5,
++        Concl::Real(_) => 6,
++        Concl::LinkTo(..) => 7,
++        Concl::SuccIn(..) => 8,
++        Concl::PredIn(..) => 9,
++        Concl::Succ(..) => 10,
++        Concl::RealBack(_) => 11,
++        Concl::Singular => 12,
++        Concl::Same(_) => 13,
++        _ => 14,
++    }
++}
++const KN: [&str; 15] = [
++    "Sub", "TopChainSub", "Back", "Fwd", "Loop", "Nom", "Real", "LinkTo", "SuccIn", "PredIn",
++    "Succ", "RealBack", "Singular", "Same", "Dl",
++];
++
++pub fn note(c: &Concl, new: bool) {
++    if !*ON {
++        return;
++    }
++    KIND[kind(c)][new as usize].fetch_add(1, Relaxed);
++    if let Concl::Sub(d) = c {
++        let mut g = SUBS.lock().unwrap();
++        g.get_or_insert_with(Default::default).entry(*d).or_default()[new as usize] += 1;
++    }
++}
++
++pub fn dump(ix: &Index, tag: &str) {
++    if !*ON {
++        return;
++    }
++    eprintln!("DIAG {tag}");
++    for (i, n) in KN.iter().enumerate() {
++        let a = KIND[i][1].load(Relaxed);
++        let b = KIND[i][0].load(Relaxed);
++        if a + b > 0 {
++            eprintln!("DIAG kind {n} new={a} repeat={b}");
++        }
++    }
++    for (i, n) in NAMES.iter().enumerate() {
++        let v = C[i].load(Relaxed);
++        if v > 0 {
++            eprintln!("DIAG ctr {n} {v}");
++        }
++    }
++    let g = SUBS.lock().unwrap();
++    if let Some(m) = g.as_ref() {
++        let mut v: Vec<_> = m.iter().map(|(d, c)| (*d, *c)).collect();
++        v.sort_by_key(|(_, c)| std::cmp::Reverse(c[1] + c[0]));
++        for (d, c) in v.into_iter().take(1000000) {
++            let node = match ix.head(d).node {
++                Node::Exist(r, f) => format!("Exist({r},{f})"),
++                Node::Forall(r, f) => format!("Forall({r},{f})"),
++                Node::AtMost1(r, f) => format!("AtMost1({r},{f})"),
++                Node::Nominal(_) => "Nominal".into(),
++                Node::Conj(a, b) => format!("Conj({a},{b})"),
++                ref o => format!("{:?}", std::mem::discriminant(o)),
++            };
++            eprintln!("DIAG sub {d} {node} new={} repeat={}", c[1], c[0]);
++        }
++    }
++}
++
++static AM: Mutex<Option<Vec<super::index::Role>>> = Mutex::new(None);
++pub fn pred_counted(ix: &Index, r: super::index::Role) -> bool {
++    let Some(i) = ix.roles.inv(r) else { return false };
++    let mut g = AM.lock().unwrap();
++    let am = g.get_or_insert_with(|| {
++        let v: Vec<_> = (0..4_000_000 as Ex).filter_map(|e| match ix.head(e).node { Node::AtMost1(s, _) => Some(s), _ => None }).collect();
++        eprintln!("DIAG atmost roles {v:?}");
++        v
++    });
++    am.iter().any(|&s| ix.roles.sub(i, s))
++}
+diff --git a/crates/sparkles-owl/src/classify/horn_rules.rs b/crates/sparkles-owl/src/classify/horn_rules.rs
+index 4043f1c4..d60526d4 100644
+--- a/crates/sparkles-owl/src/classify/horn_rules.rs
++++ b/crates/sparkles-owl/src/classify/horn_rules.rs
+@@ -405,6 +405,7 @@ fn preds(ix: &Index, st: &State, s: Role, b: Ex) -> Vec<(Ex, Role)> {
+     let roles = &ix.roles;
+     let mut out = Vec::new();
+     for (r, srcs) in &st.back {
++        super::diag::bump(15, 1);
+         if roles.inv(*r).is_some_and(|i| roles.sub(i, s)) {
+             for &m in &srcs.list {
+                 if held_pred(st, m, b) {
+@@ -1261,6 +1262,7 @@ pub fn became_real<S: Sink>(me: Ex, st: &State, out: &mut S) {
+         }
+         for &(_, n) in &x.horn.succ.list {
+             out.send(n, Concl::RealBack(me));
++            super::diag::bump(9, 1);
+         }
+     }
+ }
+@@ -1319,11 +1321,14 @@ fn propagate_singular<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+         }
+         return;
+     }
++    super::diag::bump(0, 1);
+     let mut i = 0;
+     while let Some((s, b)) = atmost_at(st, i) {
+         for (m, _) in preds(ix, st, s, b) {
++            super::diag::bump(1, 1);
+             if hs(st).told_singular.insert(m) {
+                 out.send(m, Concl::Singular);
++                super::diag::bump(2, 1);
+             }
+         }
+         i += 1;
+@@ -1338,6 +1343,7 @@ fn r7<S: Sink>(ix: &Index, me: Ex, st: &mut State, only: Option<Ex>, out: &mut S
+     if !is_singular(st) {
+         return;
+     }
++    super::diag::bump(3, 1);
+     if spare() >= 1 {
+         return r7_spare(ix, me, st, only, out);
+     }
+@@ -1609,6 +1615,7 @@ pub fn same<S: Sink>(_ix: &Index, me: Ex, st: &mut State, k: Ex, out: &mut S) ->
+ pub fn back_full<S: Sink>(ix: &Index, me: Ex, st: &mut State, e: Ex, r: Role, out: &mut S) {
+     spread(st, Concl::Back(e, r), true, false, out);
+     if is_singular(st) {
++        super::diag::bump(5, 1);
+         propagate_singular(ix, st, out);
+         r7(ix, me, st, Some(e), out);
+         let _ = r8_back(ix, me, st, e, r, out);
+@@ -1633,6 +1640,7 @@ pub fn succ_full<S: Sink>(ix: &Index, _me: Ex, st: &mut State, r: Role, n: Ex, o
+ /// with individuals: the predecessors it counts learn that they are singular, and R7 runs.
+ pub fn counted_full<S: Sink>(ix: &Index, me: Ex, st: &mut State, only: Option<Ex>, out: &mut S) {
+     if is_singular(st) {
++        super::diag::bump(12, 1);
+         propagate_singular(ix, st, out);
+         r7(ix, me, st, only, out);
+     }
+diff --git a/crates/sparkles-owl/src/classify/mod.rs b/crates/sparkles-owl/src/classify/mod.rs
+index 3ad1a4ed..f86e0521 100644
+--- a/crates/sparkles-owl/src/classify/mod.rs
++++ b/crates/sparkles-owl/src/classify/mod.rs
+@@ -77,6 +77,7 @@ mod admission_test;
+ #[cfg(test)]
+ mod coverage_memory_tests;
+ mod data;
++mod diag;
+ mod dl;
+ mod dl_clause;
+ mod dl_data;
+diff --git a/crates/sparkles-owl/src/classify/saturate.rs b/crates/sparkles-owl/src/classify/saturate.rs
+index 43e0b905..da88a324 100644
+--- a/crates/sparkles-owl/src/classify/saturate.rs
++++ b/crates/sparkles-owl/src/classify/saturate.rs
+@@ -2113,6 +2113,7 @@ pub fn saturate_counted_tracked(
+         STOP_SPLIT => Some(Stop::Split { used: peak }),
+         _ => None,
+     };
++    super::diag::dump(ix, "saturate");
+     (totals, stop)
+ }
+ 
+@@ -4874,6 +4875,7 @@ impl<'a> Run<'a> {
+                     let prepaid = debit.is_some();
+                     let stored =
+                         apply_rules_owned::<_, R>(self.ix, me, &mut st, c, &mut out, debit);
++                    super::diag::note(&c, stored);
+                     if stored {
+                         ctx_changed = true;
+                         if !prepaid {
+@@ -5257,8 +5259,16 @@ fn apply_rules_owned<S: Sink, R: Rules>(
+                     }
+                     if R::FULL && st.real {
+                         out.send(succ, Concl::Real(me));
++                        super::diag::bump(6, 1);
++                        if succ == TOP || matches!(ix.head(succ).node, Node::Nominal(_)) {
++                            super::diag::bump(13, 1);
++                        }
+                         if R::HORN {
+                             out.send(succ, Concl::RealBack(me));
++                            super::diag::bump(7, 1);
++                            if !super::diag::pred_counted(ix, r) {
++                                super::diag::bump(14, 1);
++                            }
+                         }
+                     }
+                     if R::HORN {
+@@ -5549,12 +5559,14 @@ fn apply_real<S: Sink>(ix: &Index, me: Ex, st: &mut State, from: Ex, out: &mut S
+     for &s in &st.subs {
+         if let Node::Exist(..) = ix.head(s).node {
+             out.send(ix.head(s).succ, Concl::Real(me));
++            super::diag::bump(8, 1);
+         }
+     }
+     if let Some(x) = &st.extra {
+         // the successors the Horn rules made (roadmap item 692)
+         for &(_, n) in &x.horn.succ.list {
+             out.send(n, Concl::Real(me));
++            super::diag::bump(10, 1);
+         }
+         for &n in &x.noms {
+             for &s in &st.subs {
