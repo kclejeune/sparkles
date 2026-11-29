@@ -2503,6 +2503,35 @@ classifies within 8 GiB on one thread with the attempt bounded at 1, with 219.2 
 million. The [benchmark report](../../benchmarks/el-classification/RESULTS.md#range-universals-that-the-links-cover)
 holds the rounds and the sweeps.
 
+Item 693 then took the two candidates that its row left. The negative existential
+restrictions that the automata unfold leave the table of existentials when the reduced
+automaton keeps the word of one letter, as [the Horn rules](#the-horn-rules) argue. Every
+unfolded restriction of GO, ore_ont_14817 and ore_ont_9663 does, 691, 1,129 and 1,567 of
+them. On one thread on Boat worker `bx_hdzfcc8d` the three runs derive 4.1%, 7.7% and 7.1%
+fewer conclusions and take 0.39%, 1.14% and 0.70% fewer instructions per classification
+than the same binary with every entry kept. Five paired rounds on the worker are not below
+1 in every round on any of the three files, so the worker shows no change in time. On the
+benchmark host, an Intel Core i5-13500, five paired rounds on one performance core are below
+1 in every round on all three files, with median ratios of 0.995, 0.990 and 0.992, so the
+change is kept. The
+taxonomies are the same on the three files on one, four and eight threads, on the 205 ORE
+2015 DL development files that
+both sides classify and on the 3,537 generated Horn ontologies of the range universals,
+of which the 853 with a stored output of HermiT from that sweep give HermiT's taxonomy. The other candidate had a conjunction context
+read the conclusions of its largest member instead of deriving them again. A count with
+every entry kept found that the largest member's context holds 67%, 49% and 60% of the subsumers of the
+conjunction contexts, which apply 6.6%, 67% and 69% of the conclusions. A context that
+took those subsumers from its member would still apply each of them once, and it would
+skip only the told subsumers and conjunctions of those subsumers. On the Uberon files
+that is 2.45 and 4.88 million conclusions against 2.21 and 4.56 million messages from the
+member, 1.2% and 1.0% of the conclusions before the cost of sending them between
+contexts, and on GO 0.06%. A member could leave out the classes that no rule takes as a
+premise, which in a conjunction context only give their told subsumers, and then the
+bound is 0.6%, 4.2% and 5.2% of the conclusions, before that cost and that of the record
+of which contexts read which member. That candidate was not built. The
+[benchmark report](../../benchmarks/el-classification/RESULTS.md#unfolded-negative-existentials-out-of-the-table)
+holds the counts.
+
 Item 868 asked for a cheaper criterion for the witnesses of a run of the Horn rules with
 individuals, whose worlds can find nothing. A diagnostic build counted the witnesses and
 timed the worlds on the 207 files of the ORE 2015 DL development set on four threads on
@@ -3695,6 +3724,28 @@ Horn rules normalizes them again, so a removed range that covered a universal br
 universal back.
 Tier D makes its own range universals and keeps them all. `SPARKLES_HORN_RANGES=keep`
 keeps every range universal for a comparison.
+
+A negative existential restriction `∃t.F ⊑ G` that the automaton of `t⁻` unfolds leaves
+the index's table of existentials (item 693). The table's rule gives the node `∃t.F` to
+the source of each link by a property under `t` whose target holds `F`, when the link or
+`F` arrives. The unfolding gives `F` the universal `∀l.q` of each transition from the
+start of the automaton, and the rule for a universal on an inverse gives `q` to the
+source of each link by a property under `l⁻` at the same two moments. The entry leaves
+the table when the reduced automaton keeps a transition from its start by a property `l`
+above `t⁻` into a final state. Every link that the entry reads then runs under `l⁻`, and
+the final state's told subsumers give the node, so the universal sends each conclusion
+that the entry would. Loops, composed links and the links of individuals reach both rules
+through the same pairs of a property and a conclusion, so the argument covers them too.
+The unfolding makes the restriction's node a positive existential restriction, so the
+property `t` has links of its own and the pruning keeps the transition. A restriction that
+stays on composed links keeps its entry, and so does one whose transition is by a
+universal property, since R4 passes over the universals of a universal property, which a
+later build over the same interner marks as facts. Every saturation of an index with the Horn rules
+applies the rule for universals, since the build gives the Horn axioms and those of Tier
+D to different runs, and a run over its budget builds a new index for the EL rules alone.
+An edit that moves a restriction between composed links and its automaton normalizes the
+axioms again and rebuilds the table. `SPARKLES_HORN_UNFOLDED=keep` keeps every entry for a
+comparison.
 
 Item 693 also fixed a gap in completeness that phase 3 left. A chain
 `r_1 ∘ … ∘ r_n ⊑ s` entails its mirror image `r_n⁻ ∘ … ∘ r_1⁻ ⊑ s⁻`, and the rules of
