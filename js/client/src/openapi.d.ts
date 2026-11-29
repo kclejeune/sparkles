@@ -1291,12 +1291,12 @@ export interface paths {
         };
         /**
          * Get git sync configuration
-         * @description Needs `admin` on the dataset. Returns the dataset's versioned `git-sync.json` configuration (`formatVersion: 1`) with secret references only.
+         * @description Needs `admin` on the dataset. Returns `git-sync.json`, which holds secret references only.
          */
         get: operations["getGitSyncConfig"];
         /**
          * Set git sync configuration
-         * @description Needs `admin` on the dataset. Validates and atomically persists `git-sync.json` (`formatVersion: 1`, refusing unknown versions and inline secrets) and registers the `git-import` durable job definition on the dataset.
+         * @description Needs `admin` on the dataset. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.
          */
         put: operations["putGitSyncConfig"];
         post?: never;
@@ -1317,7 +1317,7 @@ export interface paths {
         put?: never;
         /**
          * Enqueue a git ref import
-         * @description Needs `write` on the dataset through the update endpoint. Enqueues a durable `git-import` job to import the configured git ref onto `git/<remote>/<ref>` and apply the remote's F09 merge policy without blocking the HTTP request.
+         * @description Needs unrestricted `write` on the dataset and on the tracking branch, and F09's merge grants on the tracking and target branches when the remote's policy merges. The grants are checked again when the run executes, so the credential must be one the server can resolve later. Enqueues a durable `git-import` run that imports an allowed ref onto `git/<remote>/<ref>` and applies the remote's merge policy.
          */
         post: operations["triggerGitSync"];
         delete?: never;
@@ -1337,7 +1337,7 @@ export interface paths {
         put?: never;
         /**
          * Inbound git sync webhook
-         * @description Authenticated by constant-time HMAC-SHA256 (`X-Hub-Signature-256` for GitHub or Standard Webhooks `webhook-id`, `webhook-timestamp`, and `webhook-signature`). Validates the ref against the remote's allowlist, deduplicates deliveries by durable job idempotency key, and enqueues an asynchronous `git-import` durable job.
+         * @description Authenticated by HMAC-SHA256: GitHub's `X-Hub-Signature-256` over the body, or Standard Webhooks' `webhook-id`, `webhook-timestamp` and `webhook-signature` within the configured timestamp window. Every failure before a verified signature answers the same `401`. A delivery is deduplicated by a key derived from what its signature covers. An allowed push enqueues a `git-import` run of the ref's current tip.
          */
         post: operations["gitSyncWebhook"];
         delete?: never;
@@ -9559,6 +9559,100 @@ export interface components {
             };
             /** @enum {string} */
             state: "ready" | "building" | "failed" | "over-budget";
+        };
+        /** @description A dataset's Git sync configuration (`git-sync.json`). */
+        GitSyncConfig: {
+            /**
+             * @description The version of `git-sync.json`. Other versions are refused.
+             * @constant
+             */
+            formatVersion: 1;
+            /** @description The remotes by name. */
+            remotes?: {
+                [key: string]: components["schemas"]["GitSyncRemote"];
+            };
+        };
+        /** @description The receipt of an accepted sync. */
+        GitSyncReceipt: {
+            /** @description The full ref the run imports. */
+            gitRef: string;
+            remote: string;
+            /** @description Whether the trigger or delivery was already accepted. */
+            replayed: boolean;
+            /**
+             * Format: uuid
+             * @description The durable job run.
+             */
+            run: string;
+            /** @description The `git/<remote>/<ref>` branch the run updates. */
+            trackingBranch: string;
+        };
+        /** @description One remote of a dataset's Git sync configuration. */
+        GitSyncRemote: {
+            /** @description The refs triggers may import. A trailing `*` makes a prefix. When empty, only `defaultRef`. */
+            allowedRefs?: string[];
+            /**
+             * @description The conflict granularity of a `merge`.
+             * @enum {string}
+             */
+            conflictScope?: "cell" | "subject" | "quad";
+            /** @description The ref a trigger imports when it names none (default `main`, meaning `refs/heads/main`). */
+            defaultRef?: string;
+            /** @description The name of a remote configured in that repository, fetched before each import. URLs are refused. */
+            fetchRemote?: string;
+            /**
+             * @description What follows the tracking branch's update. `fast-forward` merges only while the target has no change of its own since the merge base, and `merge` makes an F09 three-way merge.
+             * @enum {string}
+             */
+            mergePolicy?: "none" | "fast-forward" | "merge";
+            /**
+             * @description The rule that settles conflicts. Without it, a conflicting merge fails.
+             * @enum {string}
+             */
+            onConflict?: "ours" | "theirs" | "union";
+            /** @description The repository, relative to the server's `--git-sync-root`, without `.` or `..`. */
+            repoPath: string;
+            /** @description The Sparkles branch merged into (default `main`). It cannot be a `git/` branch. */
+            targetBranch?: string;
+            webhook?: components["schemas"]["GitSyncWebhook"];
+        };
+        /** @description A manual sync of a remote. */
+        GitSyncTrigger: {
+            /** @description The ref to import, which the remote must allow (default its `defaultRef`). */
+            gitRef?: string;
+            /** @description Scoped to the caller and the remote. A repeated key answers the first run. */
+            idempotencyKey?: string;
+        };
+        /** @description A remote's inbound webhook. */
+        GitSyncWebhook: {
+            /** @description Whether deliveries are accepted (default true). */
+            enabled?: boolean;
+            /** @description The durable job definition of the remote's runs (default `git-sync`). */
+            jobDefinition?: string;
+            /** @description The replay window of a Standard Webhooks timestamp (default 300). */
+            maxTimestampSkewSecs?: number;
+            /**
+             * @description GitHub `X-Hub-Signature-256`, Standard Webhooks, or either (default `auto`).
+             * @enum {string}
+             */
+            signatureScheme?: "auto" | "github" | "standard";
+            signingSecret: {
+                /** @description The name of a server secret. Inline secret values are refused. */
+                secret: string;
+            };
+        };
+        /** @description The answer to an authenticated delivery that makes no run: a ping, an event other than a push, a deleted ref or a ref outside the allowlist. */
+        GitSyncWebhookAck: {
+            /** @description The GitHub event of a ping or an ignored event. */
+            event?: string;
+            gitRef?: string;
+            ignored?: boolean;
+            ok?: boolean;
+            /**
+             * @description Why no run was made.
+             * @enum {string}
+             */
+            reason?: "unsupported-event" | "ref-deleted" | "ref-not-allowed";
         };
         /** @description A build or a refresh of a dataset's community reports. */
         GraphragBuildRequest: {
@@ -19032,7 +19126,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["GitSyncConfig"];
                 };
             };
             401: components["responses"]["Unauthorized"];
@@ -19052,10 +19146,9 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description The git sync configuration. */
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["GitSyncConfig"];
             };
         };
         responses: {
@@ -19065,7 +19158,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["GitSyncConfig"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -19090,20 +19183,21 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description Optional ref, merge policy, and idempotency key. */
         requestBody?: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["GitSyncTrigger"];
             };
         };
         responses: {
-            /** @description An existing run for a replayed idempotency key. */
+            /** @description The run of a repeated idempotency key. */
             200: {
                 headers: {
+                    /** @description The durable job run route. */
+                    Location?: string;
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["GitSyncReceipt"];
                 };
             };
             /** @description The durable job receipt. */
@@ -19114,7 +19208,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["GitSyncReceipt"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -19139,20 +19233,24 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description The GitHub or Standard Webhooks push payload. */
+        /** @description The GitHub or Standard Webhooks push payload, with `ref`, `after` and `deleted`. */
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    after?: string;
+                    deleted?: boolean;
+                    ref?: string;
+                };
             };
         };
         responses: {
-            /** @description Ping, ignored event/ref, or replayed delivery. */
+            /** @description A replayed delivery's receipt, or the answer to a delivery that makes no run. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["GitSyncReceipt"] | components["schemas"]["GitSyncWebhookAck"];
                 };
             };
             /** @description The durable job receipt. */
@@ -19163,7 +19261,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["GitSyncReceipt"];
                 };
             };
             400: components["responses"]["BadRequest"];

@@ -21,8 +21,9 @@ pub use export::{
     export_branch_to_git,
 };
 pub use import::{
-    GitImportMergeSummary, GitImportOptions, GitImportReport, GitMergePolicy, import_git_ref,
-    tracking_branch_name, validate_git_ref,
+    DEFAULT_GIT_TIMEOUT, DEFAULT_MAX_TREE_ENTRIES, GitEffectHook, GitImportMergeSummary,
+    GitImportOptions, GitImportReport, GitImportStage, GitMergePolicy, canonical_git_ref,
+    import_git_ref, tracking_branch_name, validate_git_ref,
 };
 pub use profile::{
     CANONICALIZATION_ALGORITHM, CanonicalGraphEntry, CanonicalGraphKind, CanonicalManifest,
@@ -76,6 +77,11 @@ pub enum GitError {
     NotFastForward(String),
     /// An F09 merge stopped with unresolved conflicts.
     MergeConflict(Box<crate::branch::ConflictReport>),
+    /// A `git` subprocess ran past its deadline and was stopped.
+    Timeout(String),
+    /// A check run before a dataset change refused it (see
+    /// [`GitEffectHook`](crate::git::import::GitEffectHook)).
+    Aborted(String),
     /// An error from the underlying Sparkles store or dataset.
     Store(Error),
     /// A filesystem I/O error.
@@ -100,8 +106,30 @@ impl GitError {
             GitError::InvalidConfig(_) => "invalid-config",
             GitError::NotFastForward(_) => "not-fast-forward",
             GitError::MergeConflict(_) => "merge-conflict",
+            GitError::Timeout(_) => "timeout",
+            GitError::Aborted(_) => "aborted",
             GitError::Store(_) => "store",
             GitError::Io { .. } => "io",
+        }
+    }
+
+    /// A description that is safe to show to callers who may not read the import's
+    /// configuration: a failed `git` command is named by its subcommand and exit status,
+    /// without its arguments or standard error, which can hold remote URLs.
+    pub fn public_reason(&self) -> String {
+        match self {
+            GitError::GitCommand { args, status, .. } => {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let code = status
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string());
+                format!(
+                    "git {} failed (exit {code})",
+                    crate::git::import::subcommand(&args)
+                )
+            }
+            GitError::Io { source, .. } => format!("I/O error: {}", source.kind()),
+            other => other.to_string(),
         }
     }
 
@@ -156,6 +184,8 @@ impl fmt::Display for GitError {
                 "merge conflict ({} conflict(s) in scope {:?}): {}",
                 report.conflicts, report.scope, report.error
             ),
+            GitError::Timeout(msg) => write!(f, "git command timed out: {msg}"),
+            GitError::Aborted(msg) => write!(f, "import aborted: {msg}"),
             GitError::Store(e) => write!(f, "{e}"),
             GitError::Io {
                 path: Some(p),

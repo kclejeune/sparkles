@@ -312,6 +312,7 @@ pub fn run(cmd: GitCmd, opts: StoreOptions) -> Result<()> {
                 },
                 author,
                 message,
+                ..GitImportOptions::default()
             };
             let report = ds.import_git_ref(&repo, &import_opts)?;
             match format {

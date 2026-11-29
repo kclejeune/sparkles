@@ -148,26 +148,52 @@ impl Dataset {
 
     /// Create branch `name` (see [`Store::create_branch`](crate::store::Store::create_branch)).
     pub fn create_branch(&self, name: &str, o: &BranchOptions) -> Result<BranchInfo> {
+        self.create_branch_checked(name, o, false)
+    }
+
+    /// Create the `git/<remote>/<ref>` tracking branch `name`, a name ordinary creation
+    /// refuses. Only the Git importer creates these (F25 Phase 3).
+    pub(crate) fn create_git_tracking_branch(
+        &self,
+        name: &str,
+        o: &BranchOptions,
+    ) -> Result<BranchInfo> {
+        self.create_branch_checked(name, o, true)
+    }
+
+    fn create_branch_checked(
+        &self,
+        name: &str,
+        o: &BranchOptions,
+        tracking: bool,
+    ) -> Result<BranchInfo> {
         let _use = self
             .inner
             .reference
             .link
             .enter()
             .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
-        self.store()
-            .create_branch_with_memory_init(name, o, |upstream, store| {
-                let source = self.branch(&upstream.branch_name())?;
-                if source.store().branch_id() != upstream.branch_id() {
-                    return Err(crate::Error::invalid(
-                        "the upstream branch changed during creation",
-                    ));
-                }
-                let ds = self.open_branch_store(store, &source)?;
-                // Keep racing opens behind the cache lock from core publication
-                // until they can see the fully initialized handle.
-                let mut branches = self.state().branches.lock();
-                Ok(move || self.cache_branch(&mut branches, name, &ds))
-            })
+        let prepare = |upstream: &crate::store::Store,
+                       store: std::sync::Arc<crate::store::Store>| {
+            let source = self.branch(&upstream.branch_name())?;
+            if source.store().branch_id() != upstream.branch_id() {
+                return Err(crate::Error::invalid(
+                    "the upstream branch changed during creation",
+                ));
+            }
+            let ds = self.open_branch_store(store, &source)?;
+            // Keep racing opens behind the cache lock from core publication
+            // until they can see the fully initialized handle.
+            let mut branches = self.state().branches.lock();
+            Ok(move || self.cache_branch(&mut branches, name, &ds))
+        };
+        if tracking {
+            self.store()
+                .create_git_tracking_branch_with_memory_init(name, o, prepare)
+        } else {
+            self.store()
+                .create_branch_with_memory_init(name, o, prepare)
+        }
     }
 
     /// Relink a persistent linked branch to main's current immutable index without

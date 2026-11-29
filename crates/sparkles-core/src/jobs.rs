@@ -126,6 +126,12 @@ pub const KIND_QUADS: &str = "quads";
 /// The registered kind for asynchronous Git ref imports onto `git/<remote>/<ref>` tracking
 /// branches with optional F09 merges (spec F25 Phase 3).
 pub const KIND_GIT_IMPORT: &str = "git-import";
+/// The worker principal that claims `git-import` runs.
+pub const GIT_IMPORT_WORKER: &str = "urn:x-sparkles:jobs:worker:git-sync";
+/// The submitter principal of `git-import` runs.
+pub const GIT_IMPORT_SUBMITTER: &str = "urn:x-sparkles:jobs:submitter:git-sync";
+/// The lease of a `git-import` run, longer than one Git subprocess may take.
+pub const GIT_IMPORT_LEASE_MS: u64 = 10 * 60 * 1000;
 
 /// The kinds this build registers, with the versions it accepts.
 pub const KINDS: &[(&str, &[u32])] = &[(KIND_QUADS, &[1]), (KIND_GIT_IMPORT, &[1])];
@@ -298,18 +304,20 @@ impl Definition {
     }
 
     /// A definition of the `git-import` kind for asynchronous Git ref imports (F25 Phase 3).
+    /// Only the server's Git sync routes submit its runs and only its worker claims them,
+    /// under principals outside the namespace of authenticated callers.
     pub fn git_import() -> Definition {
         Definition {
             kind: KIND_GIT_IMPORT.into(),
             version: 1,
             enabled: true,
             graphs: Vec::new(),
-            workers: Vec::new(),
-            submitters: Vec::new(),
+            workers: vec![GIT_IMPORT_WORKER.into()],
+            submitters: vec![GIT_IMPORT_SUBMITTER.into()],
             attempts: default_attempts(),
             retry_horizon_ms: default_retry_horizon_ms(),
-            lease_ms: default_lease_ms(),
-            max_lease_extension_ms: default_max_lease_extension_ms(),
+            lease_ms: GIT_IMPORT_LEASE_MS,
+            max_lease_extension_ms: GIT_IMPORT_LEASE_MS,
             max_input_bytes: default_max_input_bytes(),
             max_output_quads: default_max_output_quads(),
             concurrency: 1,

@@ -45,8 +45,17 @@ pub fn bnode_ordinal(payload: u64) -> u64 {
     payload >> BNODE_COUNTER_BITS
 }
 
-/// Maximum byte length of a hierarchical `git/<remote>/<ref>` tracking branch name.
-pub const MAX_GIT_TRACKING_BRANCH_BYTES: usize = 128;
+/// Maximum byte length of a hierarchical `git/<remote>/<ref>` tracking branch name. It
+/// matches the limit `branch.json` enforces on every branch name.
+pub const MAX_GIT_TRACKING_BRANCH_BYTES: usize = 64;
+
+/// The prefix of the branch names that only the Git importer creates (F25 Phase 3).
+pub const GIT_TRACKING_PREFIX: &str = "git/";
+
+/// Whether `name` is a `git/<remote>/<ref>` tracking branch name.
+pub fn is_git_tracking_name(name: &str) -> bool {
+    name.starts_with(GIT_TRACKING_PREFIX)
+}
 
 /// Whether `name` is a valid branch name:
 /// - a single segment matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, with at least one letter
@@ -533,8 +542,18 @@ pub(crate) fn protected(name: &str) -> Error {
     )
 }
 
-/// Check a branch name for creation.
-pub(crate) fn check_name(name: &str) -> Result<()> {
+/// Check a branch name for creation or as the new name of a rename. Names under
+/// [`GIT_TRACKING_PREFIX`] are reserved for the Git importer, which passes
+/// `tracking = true`.
+pub(crate) fn check_name(name: &str, tracking: bool) -> Result<()> {
+    if is_git_tracking_name(name) != tracking {
+        return Err(invalid_branch(if tracking {
+            format!("{name:?} is not a git/<remote>/<ref> tracking branch name")
+        } else {
+            "branch names under git/ are reserved for Git tracking branches, which imports create"
+                .to_string()
+        }));
+    }
     if name == MAIN {
         return Err(conflict(
             "branch-exists",

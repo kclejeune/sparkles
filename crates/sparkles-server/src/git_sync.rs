@@ -1,16 +1,21 @@
-//! Git ref sync configuration, inbound webhooks, and durable job worker (F25 Phase 3).
+//! Git ref sync configuration, inbound webhooks and the durable job worker (F25 Phase 3).
 //!
 //! Routes:
-//! - `GET  /$/git-sync/{ds}/config` — read the dataset's versioned `git-sync.json` config (admin).
-//! - `PUT  /$/git-sync/{ds}/config` — validate and persist `git-sync.json` (`formatVersion: 1`)
-//!   and ensure the dataset's `git-import` durable job definition is registered (admin).
-//! - `POST /$/git-sync/{ds}/remotes/{remote}/sync` — enqueue an async durable job (`339`) to
-//!   import a configured git ref onto `git/<remote>/<ref>` and apply its F09 merge policy (write).
-//! - `POST /$/git-sync/{ds}/webhook/{remote}` — inbound webhook authenticated by constant-time
-//!   HMAC-SHA256 (`X-Hub-Signature-256` or Standard Webhooks `webhook-signature`), with replay
-//!   protection via durable job idempotency keys, enqueueing the import job without blocking.
+//! - `GET  /$/git-sync/{ds}/config` reads the dataset's versioned `git-sync.json` (admin).
+//! - `PUT  /$/git-sync/{ds}/config` validates and saves it, and registers the dataset's
+//!   `git-import` durable job definitions (admin).
+//! - `POST /$/git-sync/{ds}/remotes/{remote}/sync` enqueues a durable job that imports a
+//!   configured ref onto `git/<remote>/<ref>` and applies the configured merge policy. The
+//!   caller needs unrestricted write on the dataset, and F09's merge grants when the policy
+//!   merges, and the grants are checked again when the job runs.
+//! - `POST /$/git-sync/{ds}/webhook/{remote}` takes a push delivery authenticated by
+//!   HMAC-SHA256 (`X-Hub-Signature-256` or Standard Webhooks `webhook-signature`) and
+//!   enqueues the same job, deduplicated by a key derived from the signed content.
+//!
+//! Repositories are read only under the operator's `serve --git-sync-root` directory, and a
+//! remote fetches only from a remote name configured in that repository.
 
-use crate::auth::{Level, Principal};
+use crate::auth::{Endpoint, Level, Principal};
 use crate::http::{AdminBody, ApiResult, blocking, err, err_code, main_dataset};
 use crate::notify::config::SecretRef;
 use crate::notify::sign::{hmac_sha256, key_of};
@@ -24,24 +29,26 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use oxrdf::NamedNode;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as J, json};
 use sha2::{Digest, Sha256};
 use sparkles::branch::{ConflictScope, MAIN, Take, valid_name as valid_branch_name};
 use sparkles::git::{
-    GitImportOptions, GitMergePolicy, ReadOptions, tracking_branch_name, validate_git_ref,
+    GitEffectHook, GitError, GitImportOptions, GitImportStage, GitMergePolicy, ReadOptions,
+    canonical_git_ref, tracking_branch_name, validate_git_ref,
 };
 use sparkles::jobs::{
-    Caller, Definition, Failure, KIND_GIT_IMPORT, MAX_IDEMPOTENCY_KEY_BYTES, Publication, Settings,
-    Submission,
+    Caller, Claimed, Definition, Failure, GIT_IMPORT_SUBMITTER, GIT_IMPORT_WORKER, KIND_GIT_IMPORT,
+    ListFilter, MAX_IDEMPOTENCY_KEY_BYTES, Publication, Settings, State as RunState, Submission,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::{Path as FsPath, PathBuf};
+use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 type St = State<Arc<AppState>>;
@@ -62,17 +69,34 @@ pub const DEFAULT_JOB_DEFINITION: &str = "git-sync";
 pub const DEFAULT_MAX_TIMESTAMP_SKEW_SECS: u64 = 300;
 /// Maximum allowed timestamp skew configuration (1 hour).
 pub const MAX_TIMESTAMP_SKEW_SECS: u64 = 3600;
+/// Deadline of one `git` subprocess of a sync run, below the run's lease.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(240);
+/// How often the dispatcher looks for due runs when nothing wakes it.
+const TICK: Duration = Duration::from_secs(2);
 
-/// Process-local state for git-sync config fallback (in-memory datasets) and coalesced
-/// background durable-job drainers.
+/// Process-local state of Git sync: the operator's repository root, the config of
+/// in-memory datasets, and the dispatcher's wake-up and in-flight datasets.
 #[derive(Default)]
 pub struct GitSyncState {
-    /// Fallback config store for in-memory datasets (persistent datasets use `<root>/git-sync.json`).
-    memory_configs: Mutex<HashMap<String, GitSyncConfig>>,
-    /// Datasets currently running a background drainer task.
-    active_drainers: Mutex<HashSet<String>>,
-    /// Datasets that received new work while a drainer was already running.
-    pending_recheck: Mutex<HashSet<String>>,
+    /// Config of in-memory datasets by dataset id (persistent ones use `<root>/git-sync.json`).
+    memory_configs: Mutex<HashMap<Uuid, GitSyncConfig>>,
+    /// The canonical `serve --git-sync-root` directory (`None`: server-side sync is off).
+    root: RwLock<Option<PathBuf>>,
+    /// Wakes the dispatcher after a submission.
+    wake: Arc<tokio::sync::Notify>,
+    /// Datasets whose runs this process is executing.
+    busy: Mutex<HashSet<String>>,
+}
+
+impl GitSyncState {
+    /// Set the directory under which server-side imports may read repositories.
+    pub fn set_root(&self, root: Option<PathBuf>) {
+        *self.root.write() = root;
+    }
+
+    fn root(&self) -> Option<PathBuf> {
+        self.root.read().clone()
+    }
 }
 
 /// Supported HMAC signature verification schemes for inbound webhooks.
@@ -171,16 +195,16 @@ impl From<SyncConflictRule> for Take {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GitSyncRemoteConfig {
-    /// Local path to the Git repository (normal or bare) containing the canonical tree.
+    /// The repository (normal or bare), relative to the server's `--git-sync-root`.
     pub repo_path: PathBuf,
-    /// Optional Git remote name or URL to fetch from before importing.
+    /// Optional name of a remote configured in that repository, fetched before importing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_remote: Option<String>,
-    /// Default Git ref imported when a trigger does not specify one (default: `"main"`).
+    /// Default Git ref imported when a trigger does not name one (default: `"main"`).
     #[serde(default = "default_ref")]
     pub default_ref: String,
-    /// Allowed Git refs for webhook/manual triggers. When empty, only `default_ref` (and
-    /// `refs/heads/<default_ref>`) is permitted. Supports trailing `*` prefix wildcards.
+    /// Allowed Git refs for webhook and manual triggers. When empty, only `default_ref` is
+    /// permitted. A trailing `*` makes a prefix pattern. Short names mean `refs/heads/…`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_refs: Vec<String>,
     /// Target Sparkles branch for F09 merges (default: `"main"`).
@@ -218,10 +242,16 @@ impl Default for GitSyncConfig {
     }
 }
 
+type ConfigError = (StatusCode, &'static str, String);
+
+fn bad(msg: String) -> ConfigError {
+    (StatusCode::BAD_REQUEST, "invalid-request", msg)
+}
+
 impl GitSyncConfig {
-    /// Parse and validate `bytes`, refusing unknown `formatVersion` and inline credentials
+    /// Parse and validate `bytes`, refusing an unknown `formatVersion` and inline secrets
     /// before deserializing into the typed struct.
-    pub fn from_slice(bytes: &[u8]) -> Result<Self, (StatusCode, &'static str, String)> {
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, ConfigError> {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -229,30 +259,15 @@ impl GitSyncConfig {
                 format!("git-sync config holds at most {MAX_CONFIG_BYTES} bytes"),
             ));
         }
-        let value: J = serde_json::from_slice(bytes).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid-request",
-                format!("invalid git-sync config JSON: {e}"),
-            )
-        })?;
-        let obj = value.as_object().ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid-request",
-                "git-sync config must be a JSON object".into(),
-            )
-        })?;
+        let value: J = serde_json::from_slice(bytes)
+            .map_err(|e| bad(format!("invalid git-sync config JSON: {e}")))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| bad("git-sync config must be a JSON object".into()))?;
         let version = obj
             .get("formatVersion")
             .and_then(J::as_u64)
-            .ok_or_else(|| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "invalid-request",
-                    "git-sync config requires integer formatVersion".into(),
-                )
-            })?;
+            .ok_or_else(|| bad("git-sync config requires integer formatVersion".into()))?;
         if version != u64::from(GIT_SYNC_CONFIG_VERSION) {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -262,8 +277,8 @@ impl GitSyncConfig {
                 ),
             ));
         }
-        // Reject inline signing secrets before serde deserialization so secret values are
-        // never echoed in error messages.
+        // Refuse inline signing secrets before serde, so secret values are never echoed
+        // in error messages.
         if let Some(remotes) = obj.get("remotes").and_then(J::as_object) {
             for (name, r) in remotes {
                 if let Some(wh) = r.get("webhook").and_then(J::as_object)
@@ -273,29 +288,20 @@ impl GitSyncConfig {
                         .as_object()
                         .is_some_and(|m| m.len() == 1 && m.get("secret").is_some_and(J::is_string));
                     if !valid_ref {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            "invalid-request",
-                            format!(
-                                "remotes.{name}.webhook.signingSecret must be a secret reference {{\"secret\": \"NAME\"}}; inline secrets are refused"
-                            ),
-                        ));
+                        return Err(bad(format!(
+                            "remotes.{name}.webhook.signingSecret must be a secret reference {{\"secret\": \"NAME\"}}; inline secrets are refused"
+                        )));
                     }
                 }
             }
         }
-        let cfg: GitSyncConfig = serde_json::from_value(value).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid-request",
-                format!("invalid git-sync config: {e}"),
-            )
-        })?;
+        let cfg: GitSyncConfig = serde_json::from_value(value)
+            .map_err(|e| bad(format!("invalid git-sync config: {e}")))?;
         cfg.validate()?;
         Ok(cfg)
     }
 
-    pub fn validate(&self) -> Result<(), (StatusCode, &'static str, String)> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.format_version != GIT_SYNC_CONFIG_VERSION {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -307,104 +313,63 @@ impl GitSyncConfig {
             ));
         }
         if self.remotes.len() > MAX_REMOTES {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "invalid-request",
-                format!("at most {MAX_REMOTES} git-sync remotes may be configured per dataset"),
-            ));
+            return Err(bad(format!(
+                "at most {MAX_REMOTES} git-sync remotes may be configured per dataset"
+            )));
         }
         for (remote, cfg) in &self.remotes {
             if !sparkles::history::valid_name(remote) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid-request",
-                    format!("invalid remote name {remote:?}"),
-                ));
+                return Err(bad(format!("invalid remote name {remote:?}")));
             }
-            if cfg.repo_path.as_os_str().is_empty() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid-request",
-                    format!("remotes.{remote}.repoPath must not be empty"),
-                ));
+            relative_repo_path(&cfg.repo_path)
+                .map_err(|why| bad(format!("remotes.{remote}.repoPath {why}")))?;
+            if let Some(ref f) = cfg.fetch_remote
+                && !sparkles::history::valid_name(f)
+            {
+                return Err(bad(format!(
+                    "remotes.{remote}.fetchRemote must name a remote configured in the repository ([A-Za-z0-9][A-Za-z0-9._-]{{0,63}}); URLs are refused"
+                )));
             }
-            if let Some(ref f) = cfg.fetch_remote {
-                let lower = f.to_ascii_lowercase();
-                if f.is_empty()
-                    || f.starts_with('-')
-                    || lower.starts_with("ext::")
-                    || lower.contains("::ext::")
-                {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "invalid-request",
-                        format!("remotes.{remote}.fetchRemote is invalid"),
-                    ));
-                }
-            }
-            validate_git_ref(&cfg.default_ref).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "invalid-request",
-                    format!("remotes.{remote}.defaultRef: {e}"),
-                )
-            })?;
-            tracking_branch_name(remote, &cfg.default_ref).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "invalid-request",
-                    format!("remotes.{remote}.defaultRef: {e}"),
-                )
-            })?;
+            tracking_branch_name(remote, &cfg.default_ref)
+                .map_err(|e| bad(format!("remotes.{remote}.defaultRef: {e}")))?;
             for pat in &cfg.allowed_refs {
-                let probe = pat.trim_end_matches('*');
-                if pat.is_empty() || probe.contains('*') || pat.len() > 256 || pat.starts_with('-')
-                {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "invalid-request",
-                        format!("remotes.{remote}.allowedRefs contains invalid pattern {pat:?}"),
-                    ));
+                let valid = match pat.strip_suffix('*') {
+                    Some(prefix) => {
+                        !prefix.contains('*')
+                            && pat.len() <= 256
+                            && (prefix.is_empty() || validate_git_ref(prefix).is_ok())
+                    }
+                    None => canonical_git_ref(pat).is_ok(),
+                };
+                if !valid {
+                    return Err(bad(format!(
+                        "remotes.{remote}.allowedRefs contains invalid pattern {pat:?}"
+                    )));
                 }
             }
             if let Some(ref target) = cfg.target_branch
                 && target != MAIN
-                && !valid_branch_name(target)
+                && (!valid_branch_name(target) || sparkles::branch::is_git_tracking_name(target))
             {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "invalid-request",
-                    format!("remotes.{remote}.targetBranch {target:?} is not a valid branch name"),
-                ));
+                return Err(bad(format!(
+                    "remotes.{remote}.targetBranch {target:?} is not a valid target branch"
+                )));
             }
             if let Some(ref wh) = cfg.webhook {
-                crate::models::check_secret_name(&wh.signing_secret.secret).map_err(|e| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "invalid-request",
-                        format!("remotes.{remote}.webhook.signingSecret: {e}"),
-                    )
-                })?;
+                crate::models::check_secret_name(&wh.signing_secret.secret)
+                    .map_err(|e| bad(format!("remotes.{remote}.webhook.signingSecret: {e}")))?;
                 if wh.max_timestamp_skew_secs == 0
                     || wh.max_timestamp_skew_secs > MAX_TIMESTAMP_SKEW_SECS
                 {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "invalid-request",
-                        format!(
-                            "remotes.{remote}.webhook.maxTimestampSkewSecs must be between 1 and {MAX_TIMESTAMP_SKEW_SECS}"
-                        ),
-                    ));
+                    return Err(bad(format!(
+                        "remotes.{remote}.webhook.maxTimestampSkewSecs must be between 1 and {MAX_TIMESTAMP_SKEW_SECS}"
+                    )));
                 }
                 if !sparkles::jobs::valid_name(&wh.job_definition) {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "invalid-request",
-                        format!(
-                            "remotes.{remote}.webhook.jobDefinition {:?} is invalid",
-                            wh.job_definition
-                        ),
-                    ));
+                    return Err(bad(format!(
+                        "remotes.{remote}.webhook.jobDefinition {:?} is invalid",
+                        wh.job_definition
+                    )));
                 }
             }
         }
@@ -412,21 +377,61 @@ impl GitSyncConfig {
     }
 }
 
+/// `repo_path` as plain relative components, or why it is not one.
+fn relative_repo_path(repo_path: &FsPath) -> Result<(), &'static str> {
+    if repo_path.as_os_str().is_empty() {
+        return Err("must not be empty");
+    }
+    if repo_path.to_str().is_none_or(|s| s.len() > 1024) {
+        return Err("must be UTF-8 of at most 1024 bytes");
+    }
+    if !repo_path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err("must be relative to the server's --git-sync-root, without '.' or '..'");
+    }
+    Ok(())
+}
+
+/// The repository `repo_path` names under `root`: canonical, and inside the root.
+fn resolve_repo(root: &FsPath, repo_path: &FsPath) -> Result<PathBuf, String> {
+    relative_repo_path(repo_path).map_err(|why| format!("repoPath {why}"))?;
+    let root = fs::canonicalize(root).map_err(|e| format!("the git-sync root: {e}"))?;
+    let repo = fs::canonicalize(root.join(repo_path))
+        .map_err(|_| format!("repository {} does not exist", repo_path.display()))?;
+    if !repo.starts_with(&root) || repo == root {
+        return Err(format!(
+            "repository {} is outside the git-sync root",
+            repo_path.display()
+        ));
+    }
+    Ok(repo)
+}
+
 impl GitSyncRemoteConfig {
-    /// Whether `git_ref` is permitted by `allowed_refs` (or `default_ref` when `allowed_refs`
-    /// is empty).
+    /// Whether `git_ref` is permitted by `allowed_refs` (or is `default_ref` when
+    /// `allowed_refs` is empty). Refs compare as full refs.
     pub fn allows_ref(&self, git_ref: &str) -> bool {
+        let Ok(full) = canonical_git_ref(git_ref) else {
+            return false;
+        };
         if self.allowed_refs.is_empty() {
-            let full_default = format!("refs/heads/{}", self.default_ref);
-            return git_ref == self.default_ref || git_ref == full_default;
+            return canonical_git_ref(&self.default_ref).is_ok_and(|d| d == full);
         }
-        self.allowed_refs.iter().any(|pat| {
-            if let Some(prefix) = pat.strip_suffix('*') {
-                git_ref.starts_with(prefix)
-            } else {
-                git_ref == pat
-            }
-        })
+        self.allowed_refs
+            .iter()
+            .any(|pat| match pat.strip_suffix('*') {
+                Some(prefix) => {
+                    let prefix = if prefix.starts_with("refs/") || prefix.is_empty() {
+                        prefix.to_string()
+                    } else {
+                        format!("refs/heads/{prefix}")
+                    };
+                    full.starts_with(&prefix)
+                }
+                None => canonical_git_ref(pat).is_ok_and(|p| p == full),
+            })
     }
 
     pub fn job_definition(&self) -> &str {
@@ -495,7 +500,7 @@ fn read_config_from_disk(root: &FsPath) -> ApiResult<GitSyncConfig> {
     }
 }
 
-fn write_config_to_disk(root: &FsPath, cfg: &GitSyncConfig) -> ApiResult<()> {
+fn write_config_to_disk(root: &FsPath, bytes: &[u8]) -> ApiResult<()> {
     let path = root.join(GIT_SYNC_CONFIG_FILE);
     if let Ok(meta) = fs::symlink_metadata(&path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
@@ -506,12 +511,6 @@ fn write_config_to_disk(root: &FsPath, cfg: &GitSyncConfig) -> ApiResult<()> {
             "git-sync.json target is not a regular file",
         ));
     }
-    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| {
-        err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("serialize git-sync.json: {e}"),
-        )
-    })?;
     let tmp_path = root.join(format!(".{GIT_SYNC_CONFIG_FILE}.tmp.{}", Uuid::new_v4()));
     let mut f = fs::OpenOptions::new()
         .write(true)
@@ -523,7 +522,7 @@ fn write_config_to_disk(root: &FsPath, cfg: &GitSyncConfig) -> ApiResult<()> {
                 format!("create tmp: {e}"),
             )
         })?;
-    if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -538,10 +537,19 @@ fn write_config_to_disk(root: &FsPath, cfg: &GitSyncConfig) -> ApiResult<()> {
             format!("install git-sync.json: {e}"),
         ));
     }
+    // the rename lasts once the directory entry is on disk
+    fs::File::open(root)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("sync the dataset directory: {e}"),
+            )
+        })?;
     Ok(())
 }
 
-fn load_config(st: &AppState, name: &str, ds: &sparkles::Dataset) -> ApiResult<GitSyncConfig> {
+fn load_config(st: &AppState, ds: &sparkles::Dataset) -> ApiResult<GitSyncConfig> {
     if let Some(root) = ds.store().root() {
         read_config_from_disk(root)
     } else {
@@ -549,7 +557,7 @@ fn load_config(st: &AppState, name: &str, ds: &sparkles::Dataset) -> ApiResult<G
             .git_sync
             .memory_configs
             .lock()
-            .get(name)
+            .get(&ds.store().dataset_id())
             .cloned()
             .unwrap_or_default())
     }
@@ -557,23 +565,24 @@ fn load_config(st: &AppState, name: &str, ds: &sparkles::Dataset) -> ApiResult<G
 
 fn save_config(
     st: &AppState,
-    name: &str,
     ds: &sparkles::Dataset,
     cfg: &GitSyncConfig,
+    bytes: &[u8],
 ) -> ApiResult<()> {
     if let Some(root) = ds.store().root() {
-        write_config_to_disk(root, cfg)
+        write_config_to_disk(root, bytes)
     } else {
         st.git_sync
             .memory_configs
             .lock()
-            .insert(name.to_string(), cfg.clone());
+            .insert(ds.store().dataset_id(), cfg.clone());
         Ok(())
     }
 }
 
 /// Ensure durable jobs (`339`) are enabled on `ds` and every `git-import` definition named
-/// by `cfg` is registered without disturbing other definitions.
+/// by `cfg` is registered with the pinned worker and submitter, without disturbing other
+/// definitions. Definitions of remotes removed from the config stay registered.
 fn ensure_job_definitions(ds: &sparkles::Dataset, cfg: &GitSyncConfig) -> ApiResult<()> {
     if cfg.remotes.is_empty() {
         return Ok(());
@@ -589,9 +598,9 @@ fn ensure_job_definitions(ds: &sparkles::Dataset, cfg: &GitSyncConfig) -> ApiRes
         settings.enabled = true;
         changed = true;
     }
+    let wanted = Definition::git_import();
     for def_name in needed {
         match settings.definitions.get(&def_name) {
-            Some(existing) if existing.kind == KIND_GIT_IMPORT && existing.enabled => {}
             Some(existing) if existing.kind != KIND_GIT_IMPORT => {
                 return Err(err_code(
                     StatusCode::CONFLICT,
@@ -602,10 +611,9 @@ fn ensure_job_definitions(ds: &sparkles::Dataset, cfg: &GitSyncConfig) -> ApiRes
                     ),
                 ));
             }
+            Some(existing) if *existing == wanted => {}
             _ => {
-                settings
-                    .definitions
-                    .insert(def_name, Definition::git_import());
+                settings.definitions.insert(def_name, wanted.clone());
                 changed = true;
             }
         }
@@ -619,8 +627,7 @@ fn ensure_job_definitions(ds: &sparkles::Dataset, cfg: &GitSyncConfig) -> ApiRes
 async fn get_config(State(st): St, Path(name): Path<String>) -> ApiResult<Json<GitSyncConfig>> {
     let ds = main_dataset(&st, &name)?;
     let st_clone = Arc::clone(&st);
-    let name_clone = name.clone();
-    let cfg = blocking(move || load_config(&st_clone, &name_clone, &ds.dataset)).await?;
+    let cfg = blocking(move || load_config(&st_clone, &ds.dataset)).await?;
     Ok(Json(cfg))
 }
 
@@ -632,13 +639,49 @@ async fn put_config(
     writable(&st)?;
     let cfg = GitSyncConfig::from_slice(&bytes)
         .map_err(|(status, code, msg)| err_code(status, code, msg))?;
+    // What is saved is what later reads must accept, so its size is checked as written.
+    let saved = serde_json::to_vec_pretty(&cfg)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if saved.len() > MAX_CONFIG_BYTES {
+        return Err(err_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "config-too-large",
+            format!("the saved git-sync config would exceed {MAX_CONFIG_BYTES} bytes"),
+        ));
+    }
+    if !cfg.remotes.is_empty() {
+        let Some(root) = st.git_sync.root() else {
+            return Err(err_code(
+                StatusCode::FORBIDDEN,
+                "git-sync-disabled",
+                "server-side Git sync needs the operator to start the server with --git-sync-root",
+            ));
+        };
+        for (remote, r) in &cfg.remotes {
+            resolve_repo(&root, &r.repo_path).map_err(|why| {
+                err_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-request",
+                    format!("remotes.{remote}: {why}"),
+                )
+            })?;
+        }
+    }
     let ds = main_dataset(&st, &name)?;
     let st_clone = Arc::clone(&st);
-    let name_clone = name.clone();
     let cfg_clone = cfg.clone();
     blocking(move || {
+        // A file this release cannot read is not replaced: its writer may hold settings
+        // that this config would silently drop.
+        load_config(&st_clone, &ds.dataset).map_err(|_| {
+            err_code(
+                StatusCode::CONFLICT,
+                "unsupported-format-version",
+                "the saved git-sync.json cannot be read by this release and is not replaced",
+            )
+        })?;
         ensure_job_definitions(&ds.dataset, &cfg_clone)?;
-        save_config(&st_clone, &name_clone, &ds.dataset, &cfg_clone)?;
+        save_config(&st_clone, &ds.dataset, &cfg_clone, &saved)?;
         Ok(())
     })
     .await?;
@@ -652,21 +695,89 @@ struct SyncTriggerRequest {
     git_ref: Option<String>,
     #[serde(default)]
     idempotency_key: Option<String>,
-    #[serde(default)]
-    merge_policy: Option<GitMergePolicy>,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GitImportJobPayload {
     remote: String,
     git_ref: String,
+    /// The principal of a manual trigger, whose grants are checked again when the run
+    /// executes. Webhook runs carry the configured signing secret's authority instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_by: Option<String>,
+    /// The commit a webhook delivery announced. The run imports the ref's current tip,
+    /// and its result names both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_sha: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    delivery_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    merge_policy: Option<GitMergePolicy>,
+}
+
+fn submitter() -> Caller {
+    Caller::admin(NamedNode::new_unchecked(GIT_IMPORT_SUBMITTER))
+}
+
+fn worker() -> Caller {
+    Caller::admin(NamedNode::new_unchecked(GIT_IMPORT_WORKER))
+}
+
+/// The grants a manual trigger needs: unrestricted write on the dataset and the tracking
+/// branch, and F09's merge grants on the tracking and target branches when `policy` merges.
+fn authorize_trigger(
+    p: &Principal,
+    ds: &str,
+    tracking: &str,
+    target: &str,
+    policy: GitMergePolicy,
+) -> ApiResult<()> {
+    use crate::http::branches::{check, whole};
+    check(p, ds, MAIN, Level::Write, Some(Endpoint::Update))?;
+    whole(p, ds, MAIN)?;
+    check(p, ds, tracking, Level::Write, Some(Endpoint::Update))?;
+    whole(p, ds, tracking)?;
+    if policy != GitMergePolicy::None {
+        check(p, ds, tracking, Level::Read, Some(Endpoint::Merge))?;
+        check(p, ds, target, Level::Write, Some(Endpoint::Merge))?;
+        whole(p, ds, target)?;
+    }
+    Ok(())
+}
+
+fn receipt(
+    name: &str,
+    submitted: &sparkles::jobs::Submitted,
+    remote: &str,
+    git_ref: &str,
+    tracking_branch: &str,
+) -> axum::response::Response {
+    let location = format!("/$/jobs/{name}/{}", submitted.run);
+    let status = if submitted.replayed {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    (
+        status,
+        [(header::LOCATION, location)],
+        Json(json!({
+            "run": submitted.run,
+            "replayed": submitted.replayed,
+            "remote": remote,
+            "gitRef": git_ref,
+            "trackingBranch": tracking_branch,
+        })),
+    )
+        .into_response()
+}
+
+/// A job idempotency key from `parts`, collision-resistant and within the key limit.
+fn derived_key(kind: &str, parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for part in parts {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part);
+    }
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("git-sync:{kind}:{hex}")
 }
 
 async fn trigger_sync(
@@ -687,19 +798,21 @@ async fn trigger_sync(
             )
         })?
     };
-
+    if !crate::jobs::has_durable_identity(&p) {
+        return Err(err_code(
+            StatusCode::FORBIDDEN,
+            "durable-identity-required",
+            "a sync runs later, so it needs a credential whose grants the server can check again then (a user, a configured token or the local principal)",
+        ));
+    }
     let ds = main_dataset(&st, &name)?;
     let st_clone = Arc::clone(&st);
     let name_clone = name.clone();
     let remote_clone = remote.clone();
-    let caller = Caller {
-        principal: crate::evidence::principal_iri(&p),
-        admin: p.can(&name, Level::Admin),
-        write: p.view(&name, crate::auth::Endpoint::Update),
-    };
+    let requester = crate::evidence::principal_iri(&p);
 
-    let (submitted, git_ref, tracking_branch, def_name) = blocking(move || {
-        let cfg = load_config(&st_clone, &name_clone, &ds.dataset)?;
+    let (submitted, git_ref, tracking_branch) = blocking(move || {
+        let cfg = load_config(&st_clone, &ds.dataset)?;
         let remote_cfg = cfg.remotes.get(&remote_clone).ok_or_else(|| {
             err_code(
                 StatusCode::NOT_FOUND,
@@ -710,65 +823,62 @@ async fn trigger_sync(
         let git_ref = req
             .git_ref
             .unwrap_or_else(|| remote_cfg.default_ref.clone());
-        validate_git_ref(&git_ref)
+        let full = canonical_git_ref(&git_ref)
             .map_err(|e| err_code(StatusCode::BAD_REQUEST, e.code(), e.to_string()))?;
-        if !remote_cfg.allows_ref(&git_ref) {
+        if !remote_cfg.allows_ref(&full) {
             return Err(err_code(
                 StatusCode::FORBIDDEN,
                 "ref-not-allowed",
-                format!("git ref {git_ref:?} is not allowed for remote {remote_clone:?}"),
+                format!("git ref {full:?} is not allowed for remote {remote_clone:?}"),
             ));
         }
-        let tracking = tracking_branch_name(&remote_clone, &git_ref)
+        let tracking = tracking_branch_name(&remote_clone, &full)
             .map_err(|e| err_code(StatusCode::BAD_REQUEST, e.code(), e.to_string()))?;
-        let def_name = remote_cfg.job_definition().to_string();
-        let idem_key = req
-            .idempotency_key
-            .unwrap_or_else(|| format!("git-sync:{remote_clone}:{}", Uuid::new_v4()));
-        if idem_key.is_empty() || idem_key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
-            return Err(err_code(
-                StatusCode::BAD_REQUEST,
-                "invalid-request",
-                format!("idempotencyKey must be 1..={MAX_IDEMPOTENCY_KEY_BYTES} bytes"),
-            ));
-        }
+        let target = remote_cfg.target_branch.as_deref().unwrap_or(MAIN);
+        authorize_trigger(&p, &name_clone, &tracking, target, remote_cfg.merge_policy)?;
+        let idem_key = match req.idempotency_key {
+            Some(k) if k.is_empty() || k.len() > MAX_IDEMPOTENCY_KEY_BYTES => {
+                return Err(err_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-request",
+                    format!("idempotencyKey must be 1..={MAX_IDEMPOTENCY_KEY_BYTES} bytes"),
+                ));
+            }
+            // the caller's key, scoped to the caller and the remote
+            Some(k) => derived_key(
+                "manual",
+                &[
+                    requester.as_str().as_bytes(),
+                    remote_clone.as_bytes(),
+                    k.as_bytes(),
+                ],
+            ),
+            None => format!("git-sync:manual:{}", Uuid::new_v4()),
+        };
         let payload = serde_json::to_value(GitImportJobPayload {
             remote: remote_clone.clone(),
-            git_ref: git_ref.clone(),
+            git_ref: full.clone(),
+            requested_by: Some(requester.as_str().to_string()),
             expected_sha: None,
-            delivery_id: None,
-            merge_policy: req.merge_policy,
         })
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let mut sub = Submission::new(&def_name, payload, &idem_key);
-        sub.message = Some(format!("git sync {remote_clone}/{git_ref}"));
-        let s = ds.dataset.jobs().submit(&sub, &caller)?;
-        Ok((s, git_ref, tracking, def_name))
+        let mut sub = Submission::new(remote_cfg.job_definition(), payload, &idem_key);
+        sub.message = Some(format!("git sync {remote_clone} {full}"));
+        let s = ds.dataset.jobs().submit(&sub, &submitter())?;
+        Ok((s, full, tracking))
     })
     .await?;
 
     if !submitted.replayed {
-        spawn_drainer(Arc::clone(&st), name.clone(), def_name);
+        st.git_sync.wake.notify_one();
     }
-
-    let location = format!("/$/jobs/{name}/{}", submitted.run);
-    let status = if submitted.replayed {
-        StatusCode::OK
-    } else {
-        StatusCode::ACCEPTED
-    };
-    Ok((
-        status,
-        [(header::LOCATION, location)],
-        Json(json!({
-            "run": submitted.run,
-            "replayed": submitted.replayed,
-            "remote": remote,
-            "gitRef": git_ref,
-            "trackingBranch": tracking_branch,
-        })),
-    )
-        .into_response())
+    Ok(receipt(
+        &name,
+        &submitted,
+        &remote,
+        &git_ref,
+        &tracking_branch,
+    ))
 }
 
 /// Constant-time byte-slice equality (no early exit on mismatch).
@@ -795,6 +905,15 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
         out[i] = ((hi << 4) | lo) as u8;
     }
     Some(out)
+}
+
+/// What a verified delivery's signature covers, from which its job key is derived.
+#[derive(Debug, PartialEq, Eq)]
+enum Signed {
+    /// A GitHub delivery: the body alone is signed, so the key comes from the body.
+    Body,
+    /// A Standard Webhooks delivery: its signed `webhook-id`.
+    Id(String),
 }
 
 fn verify_github_signature(
@@ -828,7 +947,7 @@ fn verify_standard_signature(
     let id = headers
         .get("webhook-id")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
         .ok_or("missing or invalid webhook-id header")?;
     let ts_str = headers
         .get("webhook-timestamp")
@@ -865,41 +984,21 @@ fn verify_webhook_signature(
     headers: &HeaderMap,
     body: &[u8],
     now_secs: i64,
-) -> Result<Option<String>, &'static str> {
+) -> Result<Signed, &'static str> {
+    let github =
+        |headers: &HeaderMap| verify_github_signature(secret, headers, body).map(|()| Signed::Body);
+    let standard = |headers: &HeaderMap| {
+        verify_standard_signature(secret, headers, body, wh.max_timestamp_skew_secs, now_secs)
+            .map(Signed::Id)
+    };
     match wh.signature_scheme {
-        WebhookSignatureScheme::Github => {
-            verify_github_signature(secret, headers, body)?;
-            Ok(headers
-                .get("x-github-delivery")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string))
-        }
-        WebhookSignatureScheme::Standard => {
-            let id = verify_standard_signature(
-                secret,
-                headers,
-                body,
-                wh.max_timestamp_skew_secs,
-                now_secs,
-            )?;
-            Ok(Some(id))
-        }
+        WebhookSignatureScheme::Github => github(headers),
+        WebhookSignatureScheme::Standard => standard(headers),
         WebhookSignatureScheme::Auto => {
             if headers.contains_key("x-hub-signature-256") {
-                verify_github_signature(secret, headers, body)?;
-                Ok(headers
-                    .get("x-github-delivery")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string))
+                github(headers)
             } else if headers.contains_key("webhook-signature") {
-                let id = verify_standard_signature(
-                    secret,
-                    headers,
-                    body,
-                    wh.max_timestamp_skew_secs,
-                    now_secs,
-                )?;
-                Ok(Some(id))
+                standard(headers)
             } else {
                 Err("missing webhook signature header")
             }
@@ -914,19 +1013,6 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn sanitize_idempotency_key(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'))
-        .take(MAX_IDEMPOTENCY_KEY_BYTES)
-        .collect();
-    if cleaned.is_empty() {
-        format!("git-webhook:{}", Uuid::new_v4())
-    } else {
-        cleaned
-    }
-}
-
 #[derive(Deserialize)]
 struct WebhookPushPayload {
     #[serde(rename = "ref", default)]
@@ -935,6 +1021,16 @@ struct WebhookPushPayload {
     after: Option<String>,
     #[serde(default)]
     deleted: bool,
+}
+
+/// The one answer to an unauthenticated delivery, whatever was wrong: an unknown dataset
+/// or remote, a disabled webhook, an unresolvable secret or a bad signature.
+fn unauthenticated() -> crate::http::ApiError {
+    err_code(
+        StatusCode::UNAUTHORIZED,
+        "invalid-webhook-signature",
+        "the webhook delivery could not be authenticated",
+    )
 }
 
 async fn inbound_webhook(
@@ -951,50 +1047,34 @@ async fn inbound_webhook(
             format!("webhook body exceeds {MAX_WEBHOOK_BODY_BYTES} bytes"),
         ));
     }
-    let ds = main_dataset(&st, &name)?;
+    let ds = main_dataset(&st, &name).map_err(|_| unauthenticated())?;
 
-    // Load remote config and resolve signing secret without leaking details on failure.
     let st_clone = Arc::clone(&st);
-    let name_clone = name.clone();
     let remote_clone = remote.clone();
     let ds_clone = Arc::clone(&ds);
-    let (remote_cfg, secret) = blocking(move || {
-        let cfg = load_config(&st_clone, &name_clone, &ds_clone.dataset)?;
-        let remote_cfg = cfg.remotes.get(&remote_clone).cloned().ok_or_else(|| {
-            err_code(
-                StatusCode::NOT_FOUND,
-                "no-such-remote",
-                "git-sync remote is not configured",
-            )
-        })?;
-        let wh = remote_cfg
-            .webhook
-            .as_ref()
-            .filter(|w| w.enabled)
-            .ok_or_else(|| {
-                err_code(
-                    StatusCode::FORBIDDEN,
-                    "webhook-disabled",
-                    "inbound webhook is not enabled for this remote",
-                )
-            })?;
-        let secret =
-            crate::notify::read_secret(&st_clone, &wh.signing_secret.secret).map_err(|_| {
-                err_code(
-                    StatusCode::UNAUTHORIZED,
-                    "webhook-secret-unavailable",
-                    "webhook signing secret could not be resolved",
-                )
-            })?;
-        Ok((remote_cfg, secret))
+    let found = blocking(move || {
+        let cfg = load_config(&st_clone, &ds_clone.dataset)?;
+        let Some(remote_cfg) = cfg.remotes.get(&remote_clone).cloned() else {
+            return Ok(None);
+        };
+        let Some(wh) = remote_cfg.webhook.as_ref().filter(|w| w.enabled) else {
+            return Ok(None);
+        };
+        let Ok(secret) = crate::notify::read_secret(&st_clone, &wh.signing_secret.secret) else {
+            return Ok(None);
+        };
+        Ok(Some((remote_cfg, secret)))
     })
-    .await?;
-
+    .await
+    .map_err(|_| unauthenticated())?;
+    let Some((remote_cfg, secret)) = found else {
+        return Err(unauthenticated());
+    };
     let wh = remote_cfg.webhook.as_ref().expect("checked above");
-    let delivery_id = verify_webhook_signature(wh, &secret, &headers, &body, unix_now_secs())
-        .map_err(|why| err_code(StatusCode::UNAUTHORIZED, "invalid-webhook-signature", why))?;
+    let signed = verify_webhook_signature(wh, &secret, &headers, &body, unix_now_secs())
+        .map_err(|_| unauthenticated())?;
 
-    // Handle GitHub event header filtering after signature verification.
+    // Event filtering, after the signature is verified.
     if let Some(event) = headers.get("x-github-event").and_then(|v| v.to_str().ok()) {
         if event == "ping" {
             return Ok(
@@ -1034,17 +1114,15 @@ async fn inbound_webhook(
     let git_ref = push
         .git_ref
         .unwrap_or_else(|| remote_cfg.default_ref.clone());
-    validate_git_ref(&git_ref)
+    let full = canonical_git_ref(&git_ref)
         .map_err(|e| err_code(StatusCode::BAD_REQUEST, e.code(), e.to_string()))?;
-
-    if !remote_cfg.allows_ref(&git_ref) {
+    if !remote_cfg.allows_ref(&full) {
         return Ok((
             StatusCode::OK,
-            Json(json!({ "ignored": true, "reason": "ref-not-allowed", "gitRef": git_ref })),
+            Json(json!({ "ignored": true, "reason": "ref-not-allowed", "gitRef": full })),
         )
             .into_response());
     }
-
     if let Some(ref sha) = push.after
         && (sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
     {
@@ -1054,243 +1132,331 @@ async fn inbound_webhook(
             "webhook 'after' field must be a 40-hex commit SHA",
         ));
     }
-
-    let tracking_branch = tracking_branch_name(&remote, &git_ref)
+    let tracking_branch = tracking_branch_name(&remote, &full)
         .map_err(|e| err_code(StatusCode::BAD_REQUEST, e.code(), e.to_string()))?;
 
-    // Deterministic idempotency key for durable replay / dedupe protection.
-    let idem_key = if let Some(ref id) = delivery_id {
-        sanitize_idempotency_key(&format!("git-webhook:{remote}:{id}"))
-    } else if let Some(ref sha) = push.after {
-        sanitize_idempotency_key(&format!("git-webhook:{remote}:{git_ref}:{sha}"))
-    } else {
-        let digest = Sha256::digest(&body);
-        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        sanitize_idempotency_key(&format!("git-webhook:{remote}:{hex}"))
+    // The replay key covers only what the signature authenticates: a GitHub body, or a
+    // Standard Webhooks id. A changed unsigned header cannot make a new run.
+    let idem_key = match &signed {
+        Signed::Body => derived_key("github", &[remote.as_bytes(), &body]),
+        Signed::Id(id) => derived_key("standard", &[remote.as_bytes(), id.as_bytes()]),
     };
-
-    let def_name = wh.job_definition.clone();
     let payload = serde_json::to_value(GitImportJobPayload {
         remote: remote.clone(),
-        git_ref: git_ref.clone(),
-        expected_sha: push.after.clone(),
-        delivery_id: delivery_id.clone(),
-        merge_policy: None,
+        git_ref: full.clone(),
+        requested_by: None,
+        expected_sha: push.after.map(|s| s.to_ascii_lowercase()),
     })
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let principal_iri =
-        NamedNode::new_unchecked(format!("urn:x-sparkles:principal:git-webhook:{remote}"));
-    let webhook_caller = Caller::admin(principal_iri);
-    let mut submission = Submission::new(&def_name, payload, &idem_key);
-    submission.message = Some(format!("git webhook {remote}/{git_ref}"));
-
+    let mut submission = Submission::new(remote_cfg.job_definition(), payload, &idem_key);
+    submission.message = Some(format!("git webhook {remote} {full}"));
     let submitted =
-        blocking(move || Ok(ds.dataset.jobs().submit(&submission, &webhook_caller)?)).await?;
+        blocking(move || Ok(ds.dataset.jobs().submit(&submission, &submitter())?)).await?;
 
     if !submitted.replayed {
-        spawn_drainer(Arc::clone(&st), name.clone(), def_name);
+        st.git_sync.wake.notify_one();
     }
-
-    let location = format!("/$/jobs/{name}/{}", submitted.run);
-    let status = if submitted.replayed {
-        StatusCode::OK
-    } else {
-        StatusCode::ACCEPTED
-    };
-    Ok((
-        status,
-        [(header::LOCATION, location)],
-        Json(json!({
-            "run": submitted.run,
-            "replayed": submitted.replayed,
-            "remote": remote,
-            "gitRef": git_ref,
-            "trackingBranch": tracking_branch,
-        })),
-    )
-        .into_response())
+    Ok(receipt(&name, &submitted, &remote, &full, &tracking_branch))
 }
 
-/// Spawn (or wake) a coalesced background drainer task for `dataset_name` so HTTP handlers
-/// return immediately while durable `git-import` jobs execute asynchronously.
-pub fn spawn_drainer(st: Arc<AppState>, dataset_name: String, def_name: String) {
-    {
-        let mut active = st.git_sync.active_drainers.lock();
-        if !active.insert(dataset_name.clone()) {
-            st.git_sync.pending_recheck.lock().insert(dataset_name);
-            return;
-        }
+/// Start the dispatcher that runs every dataset's due `git-import` runs: after a
+/// submission, every [`TICK`], at startup for runs accepted before a restart, and when a
+/// retry comes due.
+pub fn spawn(st: &Arc<AppState>) {
+    if st.read_only {
+        return;
     }
+    let weak = Arc::downgrade(st);
+    let wake = st.git_sync.wake.clone();
     tokio::spawn(async move {
         loop {
-            let _ = drain_once(Arc::clone(&st), &dataset_name, &def_name).await;
-            let recheck = st.git_sync.pending_recheck.lock().remove(&dataset_name);
-            if !recheck {
-                st.git_sync.active_drainers.lock().remove(&dataset_name);
-                // Re-check pending once more to avoid missed wakeups across lock boundaries.
-                let again = st.git_sync.pending_recheck.lock().remove(&dataset_name);
-                if again
-                    && st
-                        .git_sync
-                        .active_drainers
-                        .lock()
-                        .insert(dataset_name.clone())
-                {
-                    continue;
+            let notified = wake.notified();
+            {
+                let Some(st) = weak.upgrade() else { break };
+                if st.phase() == crate::obs::Phase::Draining {
+                    break;
                 }
-                break;
+                if st.phase() == crate::obs::Phase::Ready {
+                    dispatch(&st).await;
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(TICK) => {}
+                _ = notified => {}
             }
         }
     });
 }
 
-async fn drain_once(st: Arc<AppState>, dataset_name: &str, def_name: &str) -> Result<(), String> {
-    let ds = match main_dataset(&st, dataset_name) {
-        Ok(ds) => ds,
-        Err(_) => return Ok(()),
-    };
-    let worker_caller = Caller::admin(NamedNode::new_unchecked(
-        "urn:x-sparkles:jobs:worker:git-sync",
-    ));
-    let defs = vec![def_name.to_string()];
-
-    loop {
-        let ds_claim = Arc::clone(&ds);
-        let defs_claim = defs.clone();
-        let caller_claim = worker_caller.clone();
-        let claimed = tokio::task::spawn_blocking(move || {
-            ds_claim.dataset.jobs().claim(&defs_claim, &caller_claim)
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-
-        let Some(job) = claimed else {
-            break;
-        };
-
-        let st_run = Arc::clone(&st);
-        let ds_run = Arc::clone(&ds);
-        let ds_name_owned = dataset_name.to_string();
-        let caller_run = worker_caller.clone();
-
+/// Find the datasets with due runs and start a drain for each one not already running.
+async fn dispatch(st: &Arc<AppState>) {
+    let probe = Arc::clone(st);
+    let due = tokio::task::spawn_blocking(move || {
+        let mut due = Vec::new();
+        for (name, ds) in probe.datasets() {
+            if probe.git_sync.busy.lock().contains(&name) {
+                continue;
+            }
+            match due_definitions(&ds.dataset) {
+                Ok(defs) if !defs.is_empty() => due.push((name, ds, defs)),
+                Ok(_) => {}
+                Err(e) => tracing::debug!(dataset = %name, error = %e, "git sync: no due check"),
+            }
+        }
+        due
+    })
+    .await
+    .unwrap_or_default();
+    for (name, ds, defs) in due {
+        if !st.git_sync.busy.lock().insert(name.clone()) {
+            continue;
+        }
+        let st = Arc::clone(st);
         tokio::task::spawn_blocking(move || {
-            execute_claimed_job(&st_run, &ds_name_owned, &ds_run.dataset, job, &caller_run);
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+            drain(&st, &name, &ds.dataset, &defs);
+            st.git_sync.busy.lock().remove(&name);
+        });
     }
-    Ok(())
 }
 
-fn execute_claimed_job(
-    st: &AppState,
-    dataset_name: &str,
+/// The `git-import` definitions of `ds` that have a run to claim now, read without
+/// writing: a queued run, a retry whose wait is over, or a lease that expired.
+fn due_definitions(ds: &sparkles::Dataset) -> sparkles::Result<Vec<String>> {
+    let jobs = ds.jobs();
+    let settings = jobs.settings()?.settings;
+    if !settings.enabled {
+        return Ok(Vec::new());
+    }
+    let defs: Vec<String> = settings
+        .definitions
+        .iter()
+        .filter(|(_, d)| d.kind == KIND_GIT_IMPORT && d.enabled)
+        .map(|(n, _)| n.clone())
+        .collect();
+    if defs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = unix_now_ms();
+    let w = worker();
+    for def in &defs {
+        for state in [RunState::Queued, RunState::RetryWait, RunState::Leased] {
+            let runs = jobs.list(
+                &ListFilter {
+                    state: Some(state),
+                    definition: Some(def.clone()),
+                    limit: Some(16),
+                },
+                &w,
+            )?;
+            let due = runs.iter().any(|r| match state {
+                RunState::Queued => true,
+                RunState::RetryWait => r.next_eligible_ms.is_none_or(|t| t <= now),
+                _ => r
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|a| a.lease_expires_ms <= now),
+            });
+            if due {
+                return Ok(defs);
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Claim and run `defs`' runs of `ds` until none is due.
+fn drain(st: &Arc<AppState>, name: &str, ds: &sparkles::Dataset, defs: &[String]) {
+    let w = worker();
+    loop {
+        if st.phase() != crate::obs::Phase::Ready {
+            return;
+        }
+        match ds.jobs().claim(defs, &w) {
+            Ok(Some(job)) => execute_claimed_job(st, name, ds, job),
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(dataset = %name, error = %e, "git sync: claim failed");
+                return;
+            }
+        }
+    }
+}
+
+/// How a run ended, before it is recorded.
+enum Ending {
+    Done(Box<sparkles::git::GitImportReport>),
+    Failed { transient: bool, reason: String },
+}
+
+fn fail_now(reason: impl Into<String>) -> Ending {
+    Ending::Failed {
+        transient: false,
+        reason: reason.into(),
+    }
+}
+
+fn execute_claimed_job(st: &Arc<AppState>, name: &str, ds: &sparkles::Dataset, job: Claimed) {
+    let version = Arc::new(AtomicU64::new(job.version));
+    let ending = run_job(st, name, ds, &job, &version);
+    let w = worker();
+    let expected = Some(version.load(Ordering::Acquire));
+    match ending {
+        Ending::Done(report) => {
+            let mut p = Publication::new(Uuid::new_v4());
+            p.expected_version = expected;
+            p.checkpoint = Some(report.git_sha.clone());
+            let requested = job
+                .payload
+                .get("expectedSha")
+                .and_then(J::as_str)
+                .filter(|s| *s != report.git_sha)
+                .map(|s| format!(", delivery announced {}", &s[..12.min(s.len())]))
+                .unwrap_or_default();
+            p.message = Some(format!(
+                "git-import {} {} -> {} (head {}{requested})",
+                report.git_ref,
+                &report.git_sha[..12],
+                report.tracking_branch,
+                report.tracking_head_seq,
+            ));
+            if let Err(e) = ds.jobs().publish(job.run, &job.token, &p, &w) {
+                tracing::warn!(dataset = %name, run = %job.run, error = %e, "git sync: the result was not recorded");
+            }
+        }
+        Ending::Failed { transient, reason } => {
+            let f = Failure {
+                transient,
+                reason: truncate_diagnostic(&reason),
+                retry_after_ms: None,
+            };
+            if let Err(e) = ds.jobs().fail(job.run, &job.token, &f, expected, &w) {
+                tracing::warn!(dataset = %name, run = %job.run, error = %e, "git sync: the failure was not recorded");
+            }
+        }
+    }
+}
+
+fn run_job(
+    st: &Arc<AppState>,
+    name: &str,
     ds: &sparkles::Dataset,
-    job: sparkles::jobs::Claimed,
-    worker_caller: &Caller,
-) {
+    job: &Claimed,
+    version: &Arc<AtomicU64>,
+) -> Ending {
+    if job.kind != KIND_GIT_IMPORT || job.kind_version != 1 {
+        return fail_now(format!(
+            "the git sync worker does not run kind {} version {}",
+            job.kind, job.kind_version
+        ));
+    }
     let payload: GitImportJobPayload = match serde_json::from_value(job.payload.clone()) {
         Ok(p) => p,
-        Err(e) => {
-            let _ = ds.jobs().fail(
-                job.run,
-                &job.token,
-                &Failure {
-                    transient: false,
-                    reason: truncate_diagnostic(&format!("invalid git-import job payload: {e}")),
-                    retry_after_ms: None,
-                },
-                Some(job.version),
-                worker_caller,
-            );
-            return;
-        }
+        Err(e) => return fail_now(format!("invalid git-import job payload: {e}")),
     };
-
-    let cfg = match load_config(st, dataset_name, ds) {
+    // Everything the run does comes from the current configuration, not the payload.
+    let cfg = match load_config(st, ds) {
         Ok(c) => c,
         Err(_) => {
-            let _ = ds.jobs().fail(
-                job.run,
-                &job.token,
-                &Failure {
-                    transient: true,
-                    reason: "failed to load git-sync.json".into(),
-                    retry_after_ms: None,
-                },
-                Some(job.version),
-                worker_caller,
-            );
-            return;
+            return Ending::Failed {
+                transient: true,
+                reason: "failed to load git-sync.json".into(),
+            };
         }
     };
-
     let Some(remote_cfg) = cfg.remotes.get(&payload.remote) else {
-        let _ = ds.jobs().fail(
-            job.run,
-            &job.token,
-            &Failure {
-                transient: false,
-                reason: truncate_diagnostic(&format!(
-                    "git-sync remote {:?} is no longer configured",
-                    payload.remote
-                )),
-                retry_after_ms: None,
-            },
-            Some(job.version),
-            worker_caller,
-        );
-        return;
+        return fail_now(format!(
+            "git-sync remote {:?} is no longer configured",
+            payload.remote
+        ));
+    };
+    if remote_cfg.job_definition() != job.definition {
+        return fail_now("the remote no longer uses this job definition");
+    }
+    let Ok(full) = canonical_git_ref(&payload.git_ref) else {
+        return fail_now("the run's git ref is invalid");
+    };
+    if !remote_cfg.allows_ref(&full) {
+        return fail_now(format!(
+            "git ref {full:?} is no longer allowed for this remote"
+        ));
+    }
+    let target = remote_cfg
+        .target_branch
+        .clone()
+        .unwrap_or_else(|| MAIN.to_string());
+    if let Some(requester) = &payload.requested_by {
+        let Ok(tracking) = tracking_branch_name(&payload.remote, &full) else {
+            return fail_now("the run's git ref has no tracking branch");
+        };
+        let allowed = crate::jobs::durable_principal(st, requester).is_some_and(|p| {
+            authorize_trigger(&p, name, &tracking, &target, remote_cfg.merge_policy).is_ok()
+        });
+        if !allowed {
+            return fail_now("the requester no longer holds the grants this sync needs");
+        }
+    }
+    let Some(root) = st.git_sync.root() else {
+        return fail_now("server-side Git sync is off (no --git-sync-root)");
+    };
+    let repo = match resolve_repo(&root, &remote_cfg.repo_path) {
+        Ok(r) => r,
+        Err(why) => return fail_now(why),
     };
 
-    let import_opts = GitImportOptions {
+    // Before each dataset change the lease is renewed, which also fails when the run was
+    // cancelled or its lease expired, and the renewed version is the one later
+    // publication and failure expect.
+    let (run, token) = (job.run, job.token.clone());
+    let renew_jobs = ds.jobs();
+    let renew_version = Arc::clone(version);
+    let hook = GitEffectHook(Arc::new(move |_stage: GitImportStage| {
+        let v = renew_version.load(Ordering::Acquire);
+        match renew_jobs.renew(run, &token, None, Some(v), &worker()) {
+            Ok(r) => {
+                renew_version.store(r.version, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => Err(GitError::Aborted(format!("the run's lease is gone: {e}"))),
+        }
+    }));
+    let opts = GitImportOptions {
         remote: payload.remote.clone(),
-        git_ref: payload.git_ref.clone(),
+        git_ref: full,
         tracking_ref_name: None,
         fetch_remote: remote_cfg.fetch_remote.clone(),
-        target_branch: remote_cfg.target_branch.clone(),
-        merge_policy: payload.merge_policy.unwrap_or(remote_cfg.merge_policy),
+        target_branch: Some(target),
+        merge_policy: remote_cfg.merge_policy,
         conflict_scope: remote_cfg.conflict_scope.into(),
         on_conflict: remote_cfg.on_conflict.map(Into::into),
         read_options: ReadOptions::default(),
-        author: None,
-        message: None,
+        git_timeout: GIT_TIMEOUT,
+        before_effect: Some(hook),
+        ..GitImportOptions::default()
     };
-
-    match ds.import_git_ref(&remote_cfg.repo_path, &import_opts) {
-        Ok(report) => {
-            let mut pub_req = Publication::new(Uuid::new_v4());
-            pub_req.expected_version = Some(job.version);
-            pub_req.checkpoint = Some(report.git_sha.clone());
-            pub_req.message = Some(format!(
-                "git-import {} ({}) -> {} (head {})",
-                report.git_ref,
-                &report.git_sha[..12.min(report.git_sha.len())],
-                report.tracking_branch,
-                report.tracking_head_seq
-            ));
-            let _ = ds
-                .jobs()
-                .publish(job.run, &job.token, &pub_req, worker_caller);
-        }
+    match sparkles::git::import_git_ref(ds, &repo, &opts) {
+        Ok(report) => Ending::Done(Box::new(report)),
         Err(e) => {
-            let transient = matches!(
-                e.code(),
-                "git-command-failed" | "io" | "conflict" | "timeout"
-            );
-            let _ = ds.jobs().fail(
-                job.run,
-                &job.token,
-                &Failure {
-                    transient,
-                    reason: truncate_diagnostic(&format!("{}: {e}", e.code())),
-                    retry_after_ms: None,
-                },
-                Some(job.version),
-                worker_caller,
-            );
+            let transient = match &e {
+                GitError::GitCommand { .. } | GitError::Timeout(_) | GitError::Io { .. } => true,
+                GitError::Store(s) => matches!(
+                    s,
+                    sparkles::Error::Conflict(_)
+                        | sparkles::Error::PreconditionFailed(_)
+                        | sparkles::Error::WriterBusy
+                ),
+                _ => false,
+            };
+            Ending::Failed {
+                transient,
+                reason: format!("{}: {}", e.code(), e.public_reason()),
+            }
         }
     }
 }
@@ -1302,50 +1468,248 @@ fn truncate_diagnostic(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::router;
     use crate::notify::sign::standard;
+    use crate::state::DbType;
+    use axum::body::Body;
+    use axum::extract::Request;
     use axum::http::HeaderValue;
+    use oxrdf::{GraphName, Literal, Quad};
+    use sparkles::git::{
+        GitExportOptions, collect_dataset_quads, datasets_isomorphic, export_branch_to_git,
+    };
+    use sparkles::store::{Store, StoreOptions};
+    use tower::ServiceExt;
 
-    #[test]
-    fn config_refuses_unknown_format_version_and_inline_secret() {
-        let bad_ver = br#"{"formatVersion": 99, "remotes": {}}"#;
-        let (_, code, _) = GitSyncConfig::from_slice(bad_ver).unwrap_err();
-        assert_eq!(code, "unsupported-format-version");
+    const SECRET: &str = "whsec_test_git_sync_secret";
 
-        let inline_secret = br#"{
-            "formatVersion": 1,
-            "remotes": {
-                "origin": {
-                    "repoPath": "/tmp/repo",
-                    "webhook": {
-                        "enabled": true,
-                        "signingSecret": "super-secret-plaintext"
+    fn quad(s: &str, label: &str) -> Quad {
+        Quad::new(
+            NamedNode::new_unchecked(s),
+            NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#label"),
+            Literal::new_simple_literal(label),
+            GraphName::DefaultGraph,
+        )
+    }
+
+    /// A source dataset and its export to `<root>/<rel>`.
+    struct Source {
+        _dir: tempfile::TempDir,
+        ds: sparkles::Dataset,
+        repo: PathBuf,
+    }
+
+    impl Source {
+        fn new(root: &FsPath, rel: &str, quads: &[Quad]) -> Source {
+            let dir = tempfile::tempdir().unwrap();
+            let ds = sparkles::Dataset::from_store(
+                Store::open(&dir.path().join("src"), StoreOptions::default()).unwrap(),
+            );
+            let repo = root.join(rel);
+            fs::create_dir_all(&repo).unwrap();
+            let s = Source {
+                _dir: dir,
+                ds,
+                repo,
+            };
+            s.add(quads);
+            s
+        }
+
+        fn add(&self, quads: &[Quad]) -> String {
+            self.ds
+                .transaction(|tx| {
+                    for q in quads {
+                        tx.insert(q.as_ref())?;
                     }
-                }
+                    Ok(())
+                })
+                .unwrap();
+            export_branch_to_git(&self.ds, &self.repo, &GitExportOptions::default())
+                .unwrap()
+                .head_git_sha
+        }
+    }
+
+    struct Server {
+        _dir: tempfile::TempDir,
+        root: tempfile::TempDir,
+        state: Arc<AppState>,
+        app: Router,
+    }
+
+    fn server_with(state: AppState, dir: tempfile::TempDir) -> Server {
+        let root = tempfile::tempdir().unwrap();
+        state
+            .git_sync
+            .set_root(Some(fs::canonicalize(root.path()).unwrap()));
+        state.attach("vocab", DbType::Persistent, None).unwrap();
+        let secrets_dir = state.settings.server.secrets_dir().unwrap();
+        fs::create_dir_all(&secrets_dir).unwrap();
+        fs::write(secrets_dir.join("gh-vocab-hook"), SECRET).unwrap();
+        state.set_phase(crate::obs::Phase::Ready);
+        let state = Arc::new(state);
+        let app = router(state.clone());
+        Server {
+            _dir: dir,
+            root,
+            state,
+            app,
+        }
+    }
+
+    fn server() -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        server_with(state, dir)
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, String)],
+        body: Vec<u8>,
+    ) -> (StatusCode, J, Option<String>) {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        if !body.is_empty() {
+            req = req.header("content-type", "application/json");
+        }
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let loc = res
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(J::Null),
+            loc,
+        )
+    }
+
+    fn remote(rel: &str) -> J {
+        json!({
+            "repoPath": rel,
+            "defaultRef": "main",
+            "mergePolicy": "fast-forward",
+            "webhook": {
+                "enabled": true,
+                "signingSecret": { "secret": "gh-vocab-hook" },
+                "signatureScheme": "auto"
             }
-        }"#;
-        let (_, code, msg) = GitSyncConfig::from_slice(inline_secret).unwrap_err();
-        assert_eq!(code, "invalid-request");
-        assert!(
-            !msg.contains("super-secret-plaintext"),
-            "error message must never echo inline secret: {msg}"
-        );
+        })
+    }
+
+    async fn put_config(app: &Router, remotes: J) -> (StatusCode, J) {
+        let body = json!({ "formatVersion": 1, "remotes": remotes }).to_string();
+        let (s, j, _) = call(
+            app,
+            "PUT",
+            "/$/git-sync/vocab/config",
+            &[],
+            body.into_bytes(),
+        )
+        .await;
+        (s, j)
+    }
+
+    fn github_headers(body: &[u8], delivery: &str) -> Vec<(&'static str, String)> {
+        let mac = hmac_sha256(SECRET.as_bytes(), body);
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        vec![
+            ("x-github-event", "push".into()),
+            ("x-github-delivery", delivery.into()),
+            ("x-hub-signature-256", format!("sha256={hex}")),
+        ]
+    }
+
+    async fn push(
+        app: &Router,
+        remote: &str,
+        sha: &str,
+        delivery: &str,
+    ) -> (StatusCode, J, Option<String>) {
+        let body = json!({"ref": "refs/heads/main", "after": sha})
+            .to_string()
+            .into_bytes();
+        let h = github_headers(&body, delivery);
+        call(
+            app,
+            "POST",
+            &format!("/$/git-sync/vocab/webhook/{remote}"),
+            &h,
+            body,
+        )
+        .await
+    }
+
+    async fn wait_run(app: &Router, loc: &str) -> J {
+        for _ in 0..400 {
+            let (s, j, _) = call(app, "GET", loc, &[], Vec::new()).await;
+            assert_eq!(s, StatusCode::OK, "{j}");
+            if matches!(
+                j["state"].as_str(),
+                Some("succeeded" | "failed" | "retry-wait")
+            ) {
+                return j;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("run {loc} did not finish");
     }
 
     #[test]
-    fn github_and_standard_hmac_verification() {
-        let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    fn config_refuses_unknown_version_inline_secret_urls_and_escapes() {
+        let (_, code, _) =
+            GitSyncConfig::from_slice(br#"{"formatVersion": 99, "remotes": {}}"#).unwrap_err();
+        assert_eq!(code, "unsupported-format-version");
+        let inline = br#"{"formatVersion": 1, "remotes": {"origin": {"repoPath": "r",
+            "webhook": {"enabled": true, "signingSecret": "super-secret-plaintext"}}}}"#;
+        let (_, code, msg) = GitSyncConfig::from_slice(inline).unwrap_err();
+        assert_eq!(code, "invalid-request");
+        assert!(!msg.contains("super-secret-plaintext"), "{msg}");
+        for remote in [
+            json!({"repoPath": "/abs/repo"}),
+            json!({"repoPath": "../up"}),
+            json!({"repoPath": "a/../b"}),
+            json!({"repoPath": "r", "fetchRemote": "https://user:pw@example.org/x.git"}),
+            json!({"repoPath": "r", "fetchRemote": "ext::sh -c id"}),
+            json!({"repoPath": "r", "targetBranch": "git/origin/main"}),
+            json!({"repoPath": "r", "defaultRef": "refs/notes/x"}),
+            json!({"repoPath": "r", "allowedRefs": ["refs/heads/*x*"]}),
+        ] {
+            let body = json!({"formatVersion": 1, "remotes": {"origin": remote}}).to_string();
+            assert!(
+                GitSyncConfig::from_slice(body.as_bytes()).is_err(),
+                "{remote}"
+            );
+        }
+        let ok = json!({"formatVersion": 1, "remotes": {"origin": {"repoPath": "team/vocab",
+            "fetchRemote": "upstream", "allowedRefs": ["main", "refs/tags/*"]}}});
+        let cfg = GitSyncConfig::from_slice(ok.to_string().as_bytes()).unwrap();
+        let r = &cfg.remotes["origin"];
+        assert!(r.allows_ref("main") && r.allows_ref("refs/heads/main"));
+        assert!(r.allows_ref("refs/tags/v1"));
+        assert!(!r.allows_ref("refs/heads/tags/v1") && !r.allows_ref("dev"));
+    }
+
+    #[test]
+    fn signatures_and_derived_keys() {
         let body =
             br#"{"ref":"refs/heads/main","after":"0123456789abcdef0123456789abcdef01234567"}"#;
-
-        // GitHub signature
-        let mac = hmac_sha256(secret.as_bytes(), body);
-        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-        let mut h = HeaderMap::new();
-        h.insert(
-            "x-hub-signature-256",
-            HeaderValue::from_str(&format!("sha256={hex}")).unwrap(),
-        );
-        h.insert("x-github-delivery", HeaderValue::from_static("deliv-1"));
         let wh = GitWebhookConfig {
             enabled: true,
             signing_secret: SecretRef {
@@ -1355,17 +1719,17 @@ mod tests {
             max_timestamp_skew_secs: 300,
             job_definition: DEFAULT_JOB_DEFINITION.into(),
         };
+        let mut h = HeaderMap::new();
+        for (k, v) in github_headers(body, "deliv-1") {
+            h.insert(k, HeaderValue::from_str(&v).unwrap());
+        }
         assert_eq!(
-            verify_webhook_signature(&wh, secret, &h, body, 1_700_000_000).unwrap(),
-            Some("deliv-1".into())
+            verify_webhook_signature(&wh, SECRET, &h, body, 1_700_000_000).unwrap(),
+            Signed::Body
         );
-
-        // Tampered body fails
-        assert!(verify_webhook_signature(&wh, secret, &h, b"{}", 1_700_000_000).is_err());
-
-        // Standard Webhooks signature
+        assert!(verify_webhook_signature(&wh, SECRET, &h, b"{}", 1_700_000_000).is_err());
         let now = 1_700_000_000i64;
-        let sig = standard(&key_of(secret), "msg_1", now, body);
+        let sig = standard(&key_of(SECRET), "msg_1", now, body);
         let mut sh = HeaderMap::new();
         sh.insert("webhook-id", HeaderValue::from_static("msg_1"));
         sh.insert(
@@ -1374,294 +1738,443 @@ mod tests {
         );
         sh.insert("webhook-signature", HeaderValue::from_str(&sig).unwrap());
         assert_eq!(
-            verify_webhook_signature(&wh, secret, &sh, body, now + 10).unwrap(),
-            Some("msg_1".into())
+            verify_webhook_signature(&wh, SECRET, &sh, body, now + 10).unwrap(),
+            Signed::Id("msg_1".into())
         );
-        // Expired timestamp fails replay window
-        assert!(verify_webhook_signature(&wh, secret, &sh, body, now + 301).is_err());
+        assert!(verify_webhook_signature(&wh, SECRET, &sh, body, now + 301).is_err());
+        // keys never collide by truncation or dropped characters
+        let long = "x".repeat(300);
+        assert_ne!(
+            derived_key("standard", &[b"origin", format!("{long}a").as_bytes()]),
+            derived_key("standard", &[b"origin", format!("{long}b").as_bytes()])
+        );
+        assert_ne!(
+            derived_key("standard", &[b"origin", b"a b"]),
+            derived_key("standard", &[b"origin", b"ab"])
+        );
+        assert_ne!(
+            derived_key("standard", &[b"ori", b"gin:x"]),
+            derived_key("standard", &[b"origin", b":x"])
+        );
+        assert!(derived_key("github", &[b"o", &[0u8; 2048]]).len() <= MAX_IDEMPOTENCY_KEY_BYTES);
     }
 
+    /// Webhooks and manual triggers over HTTP: refusal, replay keyed by the signed body,
+    /// a dispatcher that runs the queued work, and repeated fast-forward syncs.
     #[tokio::test]
     async fn webhook_and_sync_end_to_end_over_http() {
-        use crate::http::router;
-        use crate::state::DbType;
-        use axum::body::Body;
-        use axum::extract::Request;
-        use oxrdf::{GraphName, Quad};
-        use sparkles::git::{
-            GitExportOptions, collect_dataset_quads, datasets_isomorphic, export_branch_to_git,
-        };
-        use sparkles::store::{Store, StoreOptions};
-        use std::time::Duration;
-        use tower::ServiceExt;
-
-        // 1. Export a source dataset to a temporary Git repository.
-        let src_dir = tempfile::tempdir().unwrap();
-        let src_store = Store::open(&src_dir.path().join("src"), StoreOptions::default()).unwrap();
-        let src_ds = sparkles::Dataset::from_store(src_store);
-        src_ds
-            .transaction(|tx| {
-                tx.insert(
-                    Quad::new(
-                        NamedNode::new_unchecked("http://example.org/vocab/Term1"),
-                        NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#label"),
-                        oxrdf::Literal::new_simple_literal("Term One"),
-                        GraphName::DefaultGraph,
-                    )
-                    .as_ref(),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let repo_dir = tempfile::tempdir().unwrap();
-        let exported =
-            export_branch_to_git(&src_ds, repo_dir.path(), &GitExportOptions::default()).unwrap();
-
-        // 2. Start server state with a persistent target dataset and signing secret.
-        let srv_dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(
-            AppState::new(
-                srv_dir.path(),
-                StoreOptions::default(),
-                Duration::from_secs(30),
-            )
-            .unwrap(),
+        let srv = server();
+        let src = Source::new(
+            srv.root.path(),
+            "vocab-repo",
+            &[quad("http://example.org/T1", "one")],
         );
-        state.attach("vocab", DbType::Persistent, None).unwrap();
-        let secrets_dir = state.settings.server.secrets_dir().unwrap();
-        fs::create_dir_all(&secrets_dir).unwrap();
-        let secret = "whsec_test_git_sync_secret";
-        fs::write(secrets_dir.join("gh-vocab-hook"), secret).unwrap();
+        let (s, j) = put_config(&srv.app, json!({ "origin": remote("vocab-repo") })).await;
+        assert_eq!(s, StatusCode::OK, "{j}");
 
-        let app = router(state.clone());
-
-        // 3. PUT /$/git-sync/vocab/config
-        let cfg_body = json!({
-            "formatVersion": 1,
-            "remotes": {
-                "origin": {
-                    "repoPath": repo_dir.path().to_string_lossy(),
-                    "defaultRef": "main",
-                    "targetBranch": "main",
-                    "mergePolicy": "fast-forward",
-                    "webhook": {
-                        "enabled": true,
-                        "signingSecret": { "secret": "gh-vocab-hook" },
-                        "signatureScheme": "github"
-                    }
-                }
-            }
-        });
-        let res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/$/git-sync/vocab/config")
-                    .header("content-type", "application/json")
-                    .body(Body::from(cfg_body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-
-        // 4. Unsigned / bad signature webhook is rejected with 401.
-        let push_payload = json!({
-            "ref": "refs/heads/main",
-            "after": exported.head_git_sha,
-            "deleted": false
-        })
-        .to_string();
-        let bad_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/$/git-sync/vocab/webhook/origin")
-                    .header("content-type", "application/json")
-                    .header("x-github-event", "push")
-                    .header(
-                        "x-hub-signature-256",
-                        "sha256=0000000000000000000000000000000000000000000000000000000000000000",
-                    )
-                    .body(Body::from(push_payload.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(bad_res.status(), StatusCode::UNAUTHORIZED);
-
-        // 5. Valid GitHub HMAC webhook enqueues durable job (202) and runs async.
-        let mac = hmac_sha256(secret.as_bytes(), push_payload.as_bytes());
-        let sig = format!(
-            "sha256={}",
-            mac.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
-        let ok_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/$/git-sync/vocab/webhook/origin")
-                    .header("content-type", "application/json")
-                    .header("x-github-event", "push")
-                    .header("x-github-delivery", "delivery-100")
-                    .header("x-hub-signature-256", &sig)
-                    .body(Body::from(push_payload.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ok_res.status(), StatusCode::ACCEPTED);
-        let loc = ok_res
-            .headers()
-            .get("location")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        let body_bytes = axum::body::to_bytes(ok_res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body_json: J = serde_json::from_slice(&body_bytes).unwrap();
-        assert_eq!(body_json["replayed"], false);
-        assert_eq!(body_json["trackingBranch"], "git/origin/main");
-
-        // 6. Replaying the same delivery ID returns 200 OK with replayed: true and same run.
-        let replay_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/$/git-sync/vocab/webhook/origin")
-                    .header("content-type", "application/json")
-                    .header("x-github-event", "push")
-                    .header("x-github-delivery", "delivery-100")
-                    .header("x-hub-signature-256", &sig)
-                    .body(Body::from(push_payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(replay_res.status(), StatusCode::OK);
-        let replay_bytes = axum::body::to_bytes(replay_res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let replay_json: J = serde_json::from_slice(&replay_bytes).unwrap();
-        assert_eq!(replay_json["replayed"], true);
-        assert_eq!(replay_json["run"], body_json["run"]);
-
-        // 7. Poll durable job until succeeded and verify quads on main and git/origin/main.
-        let mut final_state = String::new();
-        for _ in 0..200 {
-            let job_res = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("GET")
-                        .uri(&loc)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(job_res.status(), StatusCode::OK);
-            let jbytes = axum::body::to_bytes(job_res.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            let jj: J = serde_json::from_slice(&jbytes).unwrap();
-            final_state = jj["state"].as_str().unwrap_or("").to_string();
-            if final_state == "succeeded" || final_state == "failed" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        // a bad signature, an unknown remote and an unknown dataset look the same
+        let body = json!({"ref": "refs/heads/main"}).to_string().into_bytes();
+        let bad = vec![
+            ("x-github-event", "push".to_string()),
+            ("x-hub-signature-256", format!("sha256={}", "0".repeat(64))),
+        ];
+        for uri in [
+            "/$/git-sync/vocab/webhook/origin",
+            "/$/git-sync/vocab/webhook/nope",
+            "/$/git-sync/nope/webhook/origin",
+        ] {
+            let (s, j, _) = call(&srv.app, "POST", uri, &bad, body.clone()).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(j["code"], "invalid-webhook-signature", "{uri}: {j}");
         }
-        assert_eq!(final_state, "succeeded");
 
-        let dst_ds = state.get("vocab").unwrap();
-        let src_quads = collect_dataset_quads(&src_ds).unwrap();
-        let dst_main_quads = collect_dataset_quads(&dst_ds.dataset).unwrap();
-        let dst_track_quads =
-            collect_dataset_quads(&dst_ds.dataset.branch("git/origin/main").unwrap()).unwrap();
-        assert!(datasets_isomorphic(src_quads.clone(), dst_main_quads));
-        assert!(datasets_isomorphic(src_quads, dst_track_quads));
+        // accepted before the dispatcher runs, as across a restart
+        let head = run_git_head(&src.repo);
+        let (s, j, loc) = push(&srv.app, "origin", &head, "delivery-100").await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+        assert_eq!(j["trackingBranch"], "git/origin/main");
+        let loc = loc.unwrap();
+        // the same signed body under another delivery id is a replay
+        let (s, j2, _) = push(&srv.app, "origin", &head, "delivery-other").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(j2["replayed"], true);
+        assert_eq!(j2["run"], j["run"]);
 
-        // 8. Ping and unallowed-ref webhooks return 200 without enqueueing a job.
-        let ping_body = b"{}";
-        let ping_mac = hmac_sha256(secret.as_bytes(), ping_body);
-        let ping_sig = format!(
-            "sha256={}",
-            ping_mac
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+        spawn(&srv.state);
+        let run = wait_run(&srv.app, &loc).await;
+        assert_eq!(run["state"], "succeeded", "{run}");
+        let dst = srv.state.get("vocab").unwrap();
+        assert!(datasets_isomorphic(
+            collect_dataset_quads(&src.ds).unwrap(),
+            collect_dataset_quads(&dst.dataset).unwrap()
+        ));
+
+        // a second and third push both fast-forward the untouched target (Sol 6)
+        for (i, label) in ["two", "three"].iter().enumerate() {
+            let sha = src.add(&[quad(&format!("http://example.org/T{}", i + 2), label)]);
+            let (s, j, loc) = push(&srv.app, "origin", &sha, &format!("d-{label}")).await;
+            assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+            let run = wait_run(&srv.app, &loc.unwrap()).await;
+            assert_eq!(run["state"], "succeeded", "{run}");
+        }
+        assert!(datasets_isomorphic(
+            collect_dataset_quads(&src.ds).unwrap(),
+            collect_dataset_quads(&dst.dataset).unwrap()
+        ));
+
+        // the tracking branch is reachable through the encoded name (Sol 14)
+        let (s, j, _) = call(
+            &srv.app,
+            "GET",
+            "/$/branches/vocab/git%2Forigin%2Fmain",
+            &[],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{j}");
+        // and no caller creates a branch under git/ (Opus P2-10)
+        let (s, _, _) = call(
+            &srv.app,
+            "POST",
+            "/$/branches/vocab",
+            &[],
+            json!({"name": "git/origin/evil"}).to_string().into_bytes(),
+        )
+        .await;
+        assert!(s.is_client_error(), "{s}");
+
+        // ping and a ref outside the allowlist are acknowledged without a run
+        let ping = b"{}".to_vec();
+        let mut h = github_headers(&ping, "ping-1");
+        h[0].1 = "ping".into();
+        let (s, j, _) = call(
+            &srv.app,
+            "POST",
+            "/$/git-sync/vocab/webhook/origin",
+            &h,
+            ping,
+        )
+        .await;
+        assert_eq!((s, j["event"].clone()), (StatusCode::OK, json!("ping")));
+        let other = json!({"ref": "refs/heads/feature-x", "after": head})
+            .to_string()
+            .into_bytes();
+        let h = github_headers(&other, "other-1");
+        let (s, j, _) = call(
+            &srv.app,
+            "POST",
+            "/$/git-sync/vocab/webhook/origin",
+            &h,
+            other,
+        )
+        .await;
+        assert_eq!(
+            (s, j["reason"].clone()),
+            (StatusCode::OK, json!("ref-not-allowed"))
         );
-        let ping_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/$/git-sync/vocab/webhook/origin")
-                    .header("content-type", "application/json")
-                    .header("x-github-event", "ping")
-                    .header("x-hub-signature-256", &ping_sig)
-                    .body(Body::from(&ping_body[..]))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ping_res.status(), StatusCode::OK);
 
-        let other_ref_body =
-            json!({"ref": "refs/heads/feature-x", "after": exported.head_git_sha}).to_string();
-        let other_mac = hmac_sha256(secret.as_bytes(), other_ref_body.as_bytes());
-        let other_sig = format!(
-            "sha256={}",
-            other_mac
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
-        let other_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/$/git-sync/vocab/webhook/origin")
-                    .header("content-type", "application/json")
-                    .header("x-github-event", "push")
-                    .header("x-hub-signature-256", &other_sig)
-                    .body(Body::from(other_ref_body))
-                    .unwrap(),
-            )
-            .await
+        // a manual sync, replayed by its key, and refused with a merge-policy override
+        let body = json!({"idempotencyKey": "manual-1"})
+            .to_string()
+            .into_bytes();
+        let (s, j, loc) = call(
+            &srv.app,
+            "POST",
+            "/$/git-sync/vocab/remotes/origin/sync",
+            &[],
+            body.clone(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+        let (s, j2, _) = call(
+            &srv.app,
+            "POST",
+            "/$/git-sync/vocab/remotes/origin/sync",
+            &[],
+            body,
+        )
+        .await;
+        assert_eq!((s, j2["run"].clone()), (StatusCode::OK, j["run"].clone()));
+        let run = wait_run(&srv.app, &loc.unwrap()).await;
+        assert_eq!(run["state"], "succeeded", "{run}");
+        let (s, _, _) = call(
+            &srv.app,
+            "POST",
+            "/$/git-sync/vocab/remotes/origin/sync",
+            &[],
+            json!({"mergePolicy": "merge"}).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    fn run_git_head(repo: &FsPath) -> String {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo)
+            .output()
             .unwrap();
-        assert_eq!(other_res.status(), StatusCode::OK);
-        let other_json: J = serde_json::from_slice(
-            &axum::body::to_bytes(other_res.into_body(), usize::MAX)
-                .await
-                .unwrap(),
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// Generic `/$/jobs` routes neither submit, claim nor retry Git sync runs (Sol 2).
+    #[tokio::test]
+    async fn generic_jobs_routes_refuse_git_import_runs() {
+        let srv = server();
+        let src = Source::new(srv.root.path(), "r", &[quad("http://example.org/a", "a")]);
+        let (s, _) = put_config(&srv.app, json!({ "origin": remote("r") })).await;
+        assert_eq!(s, StatusCode::OK);
+        let head = run_git_head(&src.repo);
+        let (s, _, loc) = push(&srv.app, "origin", &head, "d1").await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+        let sub = json!({"definition": "git-sync", "idempotencyKey": "k1",
+            "payload": {"remote": "origin", "gitRef": "refs/tags/anything"}});
+        let (s, j, _) = call(
+            &srv.app,
+            "POST",
+            "/$/jobs/vocab",
+            &[],
+            sub.to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+        let (s, _, _) = call(
+            &srv.app,
+            "POST",
+            "/$/jobs/vocab/claim",
+            &[],
+            json!({}).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let (s, _, _) = call(
+            &srv.app,
+            "POST",
+            "/$/jobs/vocab/claim",
+            &[],
+            json!({"definitions": ["git-sync"]})
+                .to_string()
+                .into_bytes(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // the queued webhook run is still there for the worker
+        spawn(&srv.state);
+        let run = wait_run(&srv.app, &loc.unwrap()).await;
+        assert_eq!(run["state"], "succeeded", "{run}");
+        let run_id = run["id"].as_str().unwrap();
+        let (s, _, _) = call(
+            &srv.app,
+            "POST",
+            &format!("/$/jobs/vocab/{run_id}/retry"),
+            &[],
+            json!({"idempotencyKey": "again"}).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    /// Repositories stay under the operator's root, fetches name configured remotes,
+    /// failures keep transport details out of the job ledger, and two remotes with their
+    /// own definitions both run (Sol 3, 4, 15 and 16).
+    #[tokio::test]
+    async fn repository_policy_diagnostics_and_two_definitions() {
+        let srv = server();
+        let a = Source::new(srv.root.path(), "a", &[quad("http://example.org/a", "a")]);
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), srv.root.path().join("escape")).unwrap();
+        let (s, j) = put_config(&srv.app, json!({ "origin": remote("escape") })).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+        let (s, _) = put_config(&srv.app, json!({ "origin": remote("missing") })).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // a fetch from a remote whose URL holds a credential fails without echoing it
+        let sentinel = "SENTINEL-c4f1e";
+        let st = std::process::Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "up",
+                &format!("https://user:{sentinel}@127.0.0.1:9/x.git"),
+            ])
+            .current_dir(&a.repo)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let mut broken = remote("a");
+        broken["fetchRemote"] = json!("up");
+        broken["webhook"]["jobDefinition"] = json!("git-sync-up");
+        let (s, j) = put_config(&srv.app, json!({ "origin": remote("a"), "up": broken })).await;
+        assert_eq!(s, StatusCode::OK, "{j}");
+        let head = run_git_head(&a.repo);
+        let (_, _, loc_a) = push(&srv.app, "origin", &head, "a1").await;
+        let (_, _, loc_up) = push(&srv.app, "up", &head, "up1").await;
+        spawn(&srv.state);
+        let run = wait_run(&srv.app, &loc_a.unwrap()).await;
+        assert_eq!(run["state"], "succeeded", "{run}");
+        let run = wait_run(&srv.app, &loc_up.unwrap()).await;
+        assert_eq!(run["state"], "retry-wait", "{run}");
+        let text = run.to_string();
+        assert!(text.contains("git fetch failed"), "{text}");
+        assert!(
+            !text.contains(sentinel) && !text.contains("127.0.0.1"),
+            "{text}"
+        );
+
+        // a config this release cannot read is not replaced, and GET reports it
+        let ds = srv.state.get("vocab").unwrap();
+        let path = ds
+            .dataset
+            .store()
+            .root()
+            .unwrap()
+            .join(GIT_SYNC_CONFIG_FILE);
+        fs::write(&path, br#"{"formatVersion": 2, "remotes": {}}"#).unwrap();
+        let (s, j) = put_config(&srv.app, json!({})).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{j}");
+        let (s, _, _) = call(&srv.app, "GET", "/$/git-sync/vocab/config", &[], Vec::new()).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+        // and a config that would exceed the limit once saved is refused
+        fs::remove_file(&path).unwrap();
+        let body = |refs: usize| {
+            let many: serde_json::Map<String, J> = (0..MAX_REMOTES)
+                .map(|i| {
+                    let mut r = remote("a");
+                    r["allowedRefs"] = json!(
+                        (0..refs)
+                            .map(|k| format!("refs/heads/b{i}-{k}-{}", "x".repeat(180)))
+                            .collect::<Vec<_>>()
+                    );
+                    (format!("r{i}"), r)
+                })
+                .collect();
+            json!({"formatVersion": 1, "remotes": many})
+        };
+        // The most refs per remote whose compact body fits, so that only the saved,
+        // indented form is over the limit.
+        let refs = (1..200)
+            .rev()
+            .find(|&n| body(n).to_string().len() <= MAX_CONFIG_BYTES)
+            .unwrap();
+        let config = body(refs);
+        let compact = config.to_string();
+        assert!(compact.len() <= MAX_CONFIG_BYTES);
+        assert!(serde_json::to_vec_pretty(&config).unwrap().len() > MAX_CONFIG_BYTES);
+        let (s, j, _) = call(
+            &srv.app,
+            "PUT",
+            "/$/git-sync/vocab/config",
+            &[],
+            compact.into_bytes(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{j}");
+        assert_eq!(j["code"], "config-too-large", "{j}");
+        assert!(!path.exists(), "a refused config is not written");
+    }
+
+    /// Without `--git-sync-root`, no remote can be configured.
+    #[tokio::test]
+    async fn sync_is_off_without_a_root() {
+        let srv = server();
+        srv.state.git_sync.set_root(None);
+        let (s, j) = put_config(&srv.app, json!({ "origin": remote("r") })).await;
+        assert_eq!(
+            (s, j["code"].clone()),
+            (StatusCode::FORBIDDEN, json!("git-sync-disabled"))
+        );
+    }
+
+    /// A writer whose grants are limited to some graphs or branches cannot trigger a
+    /// whole-dataset import and merge, while a full writer can (Sol 1, Opus P1-4).
+    #[cfg(feature = "auth")]
+    #[tokio::test]
+    async fn scoped_writers_cannot_trigger_sync() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("auth.toml");
+        let hash = crate::auth::hash_password_with("pw", 8, 1, 1).unwrap();
+        fs::write(
+            &cfg,
+            format!(
+                r#"version = 1
+[[users]]
+name = "admin"
+password = "{hash}"
+datasets = {{ vocab = "admin" }}
+
+[[users]]
+name = "full"
+password = "{hash}"
+datasets = {{ vocab = "write" }}
+
+[[users]]
+name = "graphs"
+password = "{hash}"
+[[users.grants]]
+dataset = "vocab"
+level = "write"
+graphs = ["urn:g:one"]
+
+[[users]]
+name = "branchy"
+password = "{hash}"
+[[users.grants]]
+dataset = "vocab"
+level = "write"
+branches = ["dev"]
+"#
+            ),
         )
         .unwrap();
-        assert_eq!(other_json["ignored"], true);
-        assert_eq!(other_json["reason"], "ref-not-allowed");
-
-        // 9. Manual POST /$/git-sync/vocab/remotes/origin/sync enqueues and succeeds.
-        let sync_res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/$/git-sync/vocab/remotes/origin/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({"idempotencyKey": "manual-1"}).to_string(),
-                    ))
-                    .unwrap(),
+        let mut state =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        state.auth = Some(Arc::new(
+            crate::auth::Auth::open(&cfg, dir.path()).unwrap().0,
+        ));
+        let srv = server_with(state, dir);
+        let _src = Source::new(srv.root.path(), "r", &[quad("http://example.org/a", "a")]);
+        let basic = |u: &str| {
+            vec![(
+                "authorization",
+                format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode(format!("{u}:pw"))
+                ),
+            )]
+        };
+        let body = json!({ "formatVersion": 1, "remotes": { "origin": remote("r") } }).to_string();
+        let (s, j, _) = call(
+            &srv.app,
+            "PUT",
+            "/$/git-sync/vocab/config",
+            &basic("admin"),
+            body.into_bytes(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{j}");
+        for user in ["graphs", "branchy"] {
+            let (s, j, _) = call(
+                &srv.app,
+                "POST",
+                "/$/git-sync/vocab/remotes/origin/sync",
+                &basic(user),
+                Vec::new(),
             )
-            .await
-            .unwrap();
-        assert_eq!(sync_res.status(), StatusCode::ACCEPTED);
+            .await;
+            assert!(
+                s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND,
+                "{user}: {s} {j}"
+            );
+        }
+        let (s, j, _) = call(
+            &srv.app,
+            "POST",
+            "/$/git-sync/vocab/remotes/origin/sync",
+            &basic("full"),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{j}");
     }
 }

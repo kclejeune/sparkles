@@ -2095,7 +2095,7 @@ fn kept_scratch_marks_need_table_format_three() {
     // a release that reads format 2 refuses the table instead of expiring the branch
     crate::formats::check_settings(BRANCHES_FILE, &t).unwrap();
     let mut newer = t.clone();
-    newer["format"] = 4.into();
+    newer["format"] = 5.into();
     assert!(matches!(
         crate::formats::check_settings(BRANCHES_FILE, &newer),
         Err(Error::Unsupported(_))

@@ -840,7 +840,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("quota.json", 1),
     ds("changelog.json", 1),
     ds("history.json", 3),
-    ds("branches.json", 3),
+    ds("branches.json", 4),
     ds("branch.json", 2),
     ds("queries.json", 1),
     ds("mappings.json", 1),
@@ -867,6 +867,8 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("graphrag.json", 1),
     ds("paths.json", 1),
     ds("forms.json", 1),
+    // Git ref sync remotes and webhooks (`sparkles-server`'s `git_sync`, F25 Phase 3)
+    named(ds("git-sync.json", 1), "formatVersion"),
     // the import map of the ontology editor (spec U12, import resolution)
     ds("ontology-imports.json", 1),
     // the managed-graph registry and its owners' settings (see `crate::managed`)

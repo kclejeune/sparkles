@@ -1088,6 +1088,13 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("updatePolicy", Schedulers),
         server_only!("deletePolicy", Schedulers),
         server_only!("listPolicyRuns", Schedulers),
+        // ------------------------------------------------------------------- git sync
+        // The server's git-sync dispatcher runs durable `git-import` jobs. The step it
+        // takes is `Dataset::import_git_ref`, and the webhook checks a caller's HMAC.
+        server_only!("getGitSyncConfig", Schedulers),
+        server_only!("putGitSyncConfig", Schedulers),
+        server_only!("triggerGitSync", Schedulers),
+        server_only!("gitSyncWebhook", Credentials),
         // -------------------------------------------------------- stateless utilities
         op!("validateQuery", "sparql.parse_query", |_| {
             sparkles::sparql::parse_query("ASK {}", None, &[]);

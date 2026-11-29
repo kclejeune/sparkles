@@ -129,8 +129,10 @@ pub(crate) struct MainEntry {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableFile {
     /// 1, 2 while the table lists retired branches, which an older build that reads
-    /// format 1 would remove, and 3 while a scratch branch is kept from expiry, which an
-    /// older build that reads format 2 would expire (see [`TableFile::stamped_format`])
+    /// format 1 would remove, 3 while a scratch branch is kept from expiry, which an
+    /// older build that reads format 2 would expire, and 4 while a `git/<remote>/<ref>`
+    /// tracking branch exists, whose name older builds refuse (see
+    /// [`TableFile::stamped_format`])
     pub format: u32,
     pub dataset_id: uuid::Uuid,
     pub next_ordinal: u32,
@@ -160,7 +162,14 @@ impl TableFile {
             .branches
             .iter()
             .any(|e| e.scratch.as_ref().is_some_and(|s| s.keep));
-        if kept {
+        // a `git/<remote>/<ref>` tracking branch, whose name older builds do not read
+        let tracking = self
+            .branches
+            .iter()
+            .any(|e| branch::is_git_tracking_name(&e.name));
+        if tracking {
+            4
+        } else if kept {
             3
         } else if self.retired.is_empty() {
             1
@@ -2261,8 +2270,31 @@ impl Store {
         o: &BranchOptions,
         prepare: impl FnOnce(&Store, Arc<Store>) -> Result<F>,
     ) -> Result<BranchInfo> {
+        self.create_branch_checked(name, o, prepare, false)
+    }
+
+    /// [`create_branch_with_memory_init`](Self::create_branch_with_memory_init) for a
+    /// `git/<remote>/<ref>` tracking branch, the names that ordinary creation and renames
+    /// refuse. Only the Git importer calls it (F25 Phase 3).
+    #[doc(hidden)]
+    pub fn create_git_tracking_branch_with_memory_init<F: FnOnce()>(
+        &self,
+        name: &str,
+        o: &BranchOptions,
+        prepare: impl FnOnce(&Store, Arc<Store>) -> Result<F>,
+    ) -> Result<BranchInfo> {
+        self.create_branch_checked(name, o, prepare, true)
+    }
+
+    fn create_branch_checked<F: FnOnce()>(
+        &self,
+        name: &str,
+        o: &BranchOptions,
+        prepare: impl FnOnce(&Store, Arc<Store>) -> Result<F>,
+        tracking: bool,
+    ) -> Result<BranchInfo> {
         let _family = self.shared_family(&Default::default())?;
-        branch::check_name(name)?;
+        branch::check_name(name, tracking)?;
         if o.note.as_ref().is_some_and(|n| n.len() > 1024) {
             return Err(branch::invalid_branch("the note is longer than 1024 bytes"));
         }
@@ -3077,7 +3109,7 @@ impl Store {
         if name == MAIN {
             return Err(branch::invalid_branch("branch main cannot be renamed"));
         }
-        branch::check_name(new)?;
+        branch::check_name(new, false)?;
         let set = self.owned_set()?.clone();
         let id = {
             let mut t = set.table.lock();

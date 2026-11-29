@@ -1,11 +1,20 @@
 //! Git ref import onto `git/<remote>/<ref>` tracking branches with F09 merges
 //! (F25 Phase 3, roadmap item 460).
 //!
-//! Imports a canonical tree ([`crate::git::profile`]) from any Git commit or ref into a
+//! Imports a canonical tree ([`crate::git::profile`]) from a Git commit or ref into a
 //! Sparkles tracking branch named `git/<remote>/<ref>` as a net-change commit, without
-//! mutating the Git repository's working tree or index. Optionally merges the tracking
-//! branch into a target Sparkles branch using [F09](crate::branch) with a configurable
-//! fast-forward or three-way merge policy.
+//! touching the Git repository's working tree or index. Optionally merges the tracking
+//! branch into a target Sparkles branch using [F09](crate::branch) with a fast-forward or
+//! three-way merge policy.
+//!
+//! A tracking branch starts at the genesis commit of its target branch, so it holds only
+//! what the repository holds. A first import is therefore additive on the target: data
+//! the repository does not hold stays, and later imports delete only what the repository
+//! itself deleted.
+//!
+//! The importer reads the tracking branch's quads and the repository's tree into memory
+//! to compute the net change, so an import holds about three copies of the larger of the
+//! two. [`ReadOptions`] bounds the repository side.
 
 use crate::Dataset;
 use crate::branch::{
@@ -13,18 +22,22 @@ use crate::branch::{
     valid_name as valid_branch_name,
 };
 use crate::git::profile::{
-    ReadOptions, collect_dataset_quads, read_git_tree_with, try_datasets_isomorphic,
-    validate_relative_path,
+    ReadOptions, read_git_tree_with, try_datasets_isomorphic, validate_relative_path,
 };
 use crate::git::{GitError, GitResult};
-use crate::guard::WriteOptions;
+use crate::guard::{Precondition, WriteOptions};
+use crate::history::At;
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const GIT_ENV_SCRUB: &[&str] = &[
@@ -38,17 +51,36 @@ const GIT_ENV_SCRUB: &[&str] = &[
     "GIT_SUPER_PREFIX",
     "GIT_PREFIX",
     "GIT_CEILING_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXEC_PATH",
 ];
+
+/// Default deadline of one `git` subprocess of an import.
+pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default largest number of entries under `.sparkles-git/` and `graphs/` of an imported tree.
+pub const DEFAULT_MAX_TREE_ENTRIES: usize = 100_000;
+/// The most bytes of a `git` subprocess's standard error that an import keeps.
+const MAX_STDERR_BYTES: usize = 64 << 10;
+/// The most bytes of commit metadata an import reads.
+const MAX_META_BYTES: usize = 64 << 10;
+/// The longest tree path an import reads, in bytes.
+const MAX_TREE_PATH_BYTES: usize = 4096;
+/// The private ref namespace that fetches write to (one ref per attempt).
+const FETCH_REF_PREFIX: &str = "refs/sparkles/fetch/";
 
 /// Merge policy applied to the target Sparkles branch after updating `git/<remote>/<ref>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GitMergePolicy {
-    /// Update `git/<remote>/<ref>` only; do not merge into a target branch.
+    /// Update `git/<remote>/<ref>` only and leave the target branch alone.
     #[default]
     None,
-    /// Merge `git/<remote>/<ref>` into `target_branch` only when it can fast-forward.
-    /// Fails with [`GitError::NotFastForward`] if the target branch has diverged.
+    /// Merge `git/<remote>/<ref>` into `target_branch` only when the target has no change
+    /// of its own since the merge base. Fails with [`GitError::NotFastForward`] otherwise.
     FastForward,
     /// Perform an F09 three-way merge from `git/<remote>/<ref>` into `target_branch`.
     Merge,
@@ -73,21 +105,41 @@ impl GitMergePolicy {
     }
 }
 
+/// The dataset change an import is about to make, passed to [`GitEffectHook`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitImportStage {
+    /// The net-change commit and prefix updates of the tracking branch.
+    TrackingCommit,
+    /// The F09 merge into the target branch.
+    Merge,
+}
+
+/// A check run right before each dataset change of an import. An error aborts the import
+/// before that change. A durable job uses it to renew and verify its lease.
+#[derive(Clone)]
+pub struct GitEffectHook(pub Arc<dyn Fn(GitImportStage) -> GitResult<()> + Send + Sync>);
+
+impl std::fmt::Debug for GitEffectHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitEffectHook")
+    }
+}
+
 /// Options for [`import_git_ref`] and [`Dataset::import_git_ref`].
 #[derive(Clone, Debug)]
 pub struct GitImportOptions {
     /// Logical remote name used in `git/<remote>/<ref>` (default: `"origin"`).
     pub remote: String,
-    /// Git ref or commit SHA to import (e.g. `"main"`, `"refs/heads/main"`, `"refs/tags/v1"`).
+    /// Git ref or 40-hex commit SHA to import. A short name such as `main` means
+    /// `refs/heads/main`, and only `refs/heads/…` and `refs/tags/…` full refs are read.
     pub git_ref: String,
-    /// Optional override for the `<ref>` suffix of `git/<remote>/<ref>`.
-    /// When `None`, derived by stripping `refs/heads/` or `refs/remotes/<remote>/` from `git_ref`.
+    /// Optional override for the ref that names `git/<remote>/<ref>`, given like `git_ref`.
     pub tracking_ref_name: Option<String>,
-    /// Optional Git remote name or URL to fetch from before resolving `git_ref`.
-    /// When `None`, `git_ref` is resolved directly from the local repository.
+    /// Optional Git remote name or URL to fetch `git_ref` from before resolving it. The
+    /// fetch writes a private ref for this import only.
     pub fetch_remote: Option<String>,
-    /// Target Sparkles branch for F09 merge (default: `Some("main")`).
-    /// Also used as the upstream branch when creating `git/<remote>/<ref>` for the first time.
+    /// Target Sparkles branch for the F09 merge (default: `Some("main")`). A new tracking
+    /// branch starts at this branch's genesis commit.
     pub target_branch: Option<String>,
     /// Merge policy after updating the tracking branch (default: [`GitMergePolicy::None`]).
     pub merge_policy: GitMergePolicy,
@@ -95,11 +147,17 @@ pub struct GitImportOptions {
     pub conflict_scope: ConflictScope,
     /// Automatic conflict resolution rule for [`GitMergePolicy::Merge`] (`None`: fail on conflicts).
     pub on_conflict: Option<Take>,
-    /// Strict canonical tree reader options (format version, checksums, size/quad limits).
+    /// Strict canonical tree reader options (format version, checksums, size and quad limits).
     pub read_options: ReadOptions,
+    /// Largest number of entries under `.sparkles-git/` and `graphs/`.
+    pub max_tree_entries: usize,
+    /// Deadline of each `git` subprocess.
+    pub git_timeout: Duration,
+    /// Run right before each dataset change.
+    pub before_effect: Option<GitEffectHook>,
     /// Optional commit author override (default: derived from the Git commit author).
     pub author: Option<String>,
-    /// Optional commit message override (default: derived from the Git commit subject + trailers).
+    /// Optional commit message override (default: derived from the Git commit subject).
     pub message: Option<String>,
 }
 
@@ -115,6 +173,9 @@ impl Default for GitImportOptions {
             conflict_scope: ConflictScope::Cell,
             on_conflict: None,
             read_options: ReadOptions::default(),
+            max_tree_entries: DEFAULT_MAX_TREE_ENTRIES,
+            git_timeout: DEFAULT_GIT_TIMEOUT,
+            before_effect: None,
             author: None,
             message: None,
         }
@@ -165,19 +226,68 @@ struct GitCommitMeta {
     subject: String,
 }
 
-/// Normalize a Git ref and remote name into a valid Sparkles tracking branch name
-/// `git/<remote>/<ref>`.
+fn is_commit_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The full ref `git_ref` names: `refs/heads/<name>` for a short name, the ref itself for
+/// `refs/heads/…` and `refs/tags/…`, and the SHA itself for a 40-hex commit. Other ref
+/// namespaces are refused.
+pub fn canonical_git_ref(git_ref: &str) -> GitResult<String> {
+    validate_git_ref(git_ref)?;
+    if is_commit_sha(git_ref) {
+        return Ok(git_ref.to_ascii_lowercase());
+    }
+    let full = if git_ref.starts_with("refs/") {
+        git_ref.to_string()
+    } else {
+        format!("refs/heads/{git_ref}")
+    };
+    let rest = full
+        .strip_prefix("refs/heads/")
+        .or_else(|| full.strip_prefix("refs/tags/"))
+        .ok_or_else(|| {
+            GitError::InvalidConfig(format!(
+                "git ref {git_ref:?} is outside refs/heads/ and refs/tags/"
+            ))
+        })?;
+    if rest.is_empty() || rest.starts_with('/') || rest.ends_with('/') || rest.contains("//") {
+        return Err(GitError::InvalidConfig(format!(
+            "git ref {git_ref:?} has an empty segment"
+        )));
+    }
+    Ok(full)
+}
+
+/// Normalize a Git ref and remote name into the tracking branch name `git/<remote>/<ref>`.
+/// Distinct refs map to distinct names. `refs/heads/<name>` maps to `<name>`, or to
+/// `heads/<name>` when its first segment is `heads`, `tags` or `commits`.
+/// `refs/tags/<name>` maps to `tags/<name>`, and a commit SHA to `commits/<sha>`.
 pub fn tracking_branch_name(remote: &str, git_ref: &str) -> GitResult<String> {
     if !sparkles_core::history::valid_name(remote) {
         return Err(GitError::InvalidConfig(format!(
             "invalid remote name {remote:?}: expected [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}"
         )));
     }
-    let normalized = normalize_tracking_ref(remote, git_ref)?;
-    let branch = format!("git/{remote}/{normalized}");
+    let full = canonical_git_ref(git_ref)?;
+    let suffix = if is_commit_sha(&full) {
+        format!("commits/{full}")
+    } else if let Some(tag) = full.strip_prefix("refs/tags/") {
+        format!("tags/{tag}")
+    } else {
+        let head = full.strip_prefix("refs/heads/").expect("canonical ref");
+        let first = head.split('/').next().unwrap_or("");
+        if matches!(first, "heads" | "tags" | "commits") {
+            format!("heads/{head}")
+        } else {
+            head.to_string()
+        }
+    };
+    let branch = format!("git/{remote}/{suffix}");
     if !valid_branch_name(&branch) {
         return Err(GitError::InvalidConfig(format!(
-            "tracking branch name {branch:?} is not a valid Sparkles branch name"
+            "tracking branch name {branch:?} is not a valid Sparkles branch name (segments of [A-Za-z0-9][A-Za-z0-9._-]*, at most {} bytes)",
+            sparkles_core::branch::MAX_GIT_TRACKING_BRANCH_BYTES
         )));
     }
     Ok(branch)
@@ -219,20 +329,18 @@ pub fn validate_git_ref(git_ref: &str) -> GitResult<()> {
     Ok(())
 }
 
-fn normalize_tracking_ref(remote: &str, raw_ref: &str) -> GitResult<String> {
-    validate_git_ref(raw_ref)?;
-    let remote_prefix = format!("refs/remotes/{remote}/");
-    let stripped = raw_ref
-        .strip_prefix("refs/heads/")
-        .or_else(|| raw_ref.strip_prefix(&remote_prefix))
-        .or_else(|| raw_ref.strip_prefix("refs/"))
-        .unwrap_or(raw_ref);
-    if stripped.is_empty() || stripped.starts_with('/') || stripped.ends_with('/') {
-        return Err(GitError::InvalidConfig(format!(
-            "git ref {raw_ref:?} cannot be mapped to a tracking branch"
-        )));
-    }
-    Ok(stripped.to_string())
+type ImportLocks = Mutex<HashMap<(Uuid, String), Arc<Mutex<()>>>>;
+
+/// The locks that serialize imports of one tracking branch within this process.
+static IMPORT_LOCKS: LazyLock<ImportLocks> = LazyLock::new(Default::default);
+
+fn import_lock(dataset_id: Uuid, branch: &str) -> Arc<Mutex<()>> {
+    let mut locks = IMPORT_LOCKS.lock();
+    locks.retain(|_, l| Arc::strong_count(l) > 1);
+    locks
+        .entry((dataset_id, branch.to_string()))
+        .or_default()
+        .clone()
 }
 
 /// Import a Git ref from `repo_dir` onto `git/<remote>/<ref>` as a net-change commit,
@@ -247,7 +355,7 @@ pub fn import_git_ref(
             "import_git_ref must be invoked on the dataset's main handle".into(),
         ));
     }
-    validate_git_ref(&options.git_ref)?;
+    let full_ref = canonical_git_ref(&options.git_ref)?;
     let tracking_ref = options
         .tracking_ref_name
         .as_deref()
@@ -260,208 +368,216 @@ pub fn import_git_ref(
             "invalid target branch {target_branch:?}"
         )));
     }
-    if options.merge_policy != GitMergePolicy::None && target_branch == tracking_branch {
+    if target_branch == tracking_branch {
         return Err(GitError::InvalidConfig(
             "target_branch cannot equal the tracking branch".into(),
         ));
     }
 
-    // Verify repo_dir is a valid Git repository (supports both non-bare and bare repos).
-    verify_git_repo(repo_dir)?;
+    let repo = GitRepo::open(repo_dir, options.git_timeout)?;
 
-    // Optional fetch before resolving ref.
+    // Fetch into a private ref of this import, so concurrent fetches into the same
+    // repository cannot hand one import another's commit.
+    let mut fetched: Option<FetchRef<'_>> = None;
     let resolve_ref = if let Some(fetch_from) = options.fetch_remote.as_deref() {
         validate_fetch_remote(fetch_from)?;
-        run_git(
-            repo_dir,
+        let private = format!("{FETCH_REF_PREFIX}{}", Uuid::new_v4().simple());
+        let refspec = format!("+{full_ref}:{private}");
+        repo.run(
             &[
                 "-c",
                 "protocol.ext.allow=never",
                 "fetch",
                 "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
                 "--",
                 fetch_from,
-                &options.git_ref,
+                &refspec,
             ],
+            MAX_STDERR_BYTES,
         )?;
-        "FETCH_HEAD".to_string()
+        fetched = Some(FetchRef {
+            repo: &repo,
+            name: private.clone(),
+        });
+        private
     } else {
-        options.git_ref.clone()
+        full_ref.clone()
     };
 
-    let meta = resolve_commit_meta(repo_dir, &resolve_ref)?;
+    let meta = resolve_commit_meta(&repo, &resolve_ref)?;
+    drop(fetched);
 
-    // Extract the canonical tree from the Git commit object into a private temp directory
-    // without touching the repository's working tree or index.
+    // Extract the canonical tree from the commit into a private temp directory without
+    // touching the repository's working tree or index.
     let tmp = tempfile::tempdir().map_err(|e| GitError::io(repo_dir, e))?;
-    extract_canonical_tree_from_commit(repo_dir, &meta.sha, tmp.path(), &options.read_options)?;
-
-    // Strictly validate and parse the canonical tree (version check, checksums, RDF, bnodes).
+    extract_canonical_tree_from_commit(&repo, &meta.sha, tmp.path(), options)?;
     let tree = read_git_tree_with(tmp.path(), &options.read_options)?;
+    drop(tmp);
 
-    // Ensure the tracking branch `git/<remote>/<ref>` exists, creating it from `target_branch`
-    // so that F09 merges have a common merge base.
+    let lock = import_lock(dataset.store().dataset_id(), &tracking_branch);
+    let _held = lock.lock();
+
+    // A new tracking branch starts at the target's genesis commit, so it holds only what
+    // the repository holds and its first merge into the target adds and never deletes.
     let (tracking_info, branch_created) = match dataset.branch_info(&tracking_branch) {
         Ok(info) => (info, false),
         Err(crate::Error::Branch(ref b)) if b.code == "no-such-branch" => {
-            let info = dataset.create_branch(
-                &tracking_branch,
-                &BranchOptions {
-                    from: target_branch.to_string(),
-                    note: Some(format!(
-                        "Git tracking branch for {}/{}",
-                        options.remote, options.git_ref
+            let info = dataset
+                .create_git_tracking_branch(
+                    &tracking_branch,
+                    &BranchOptions {
+                        from: target_branch.to_string(),
+                        at: At::Commit(0),
+                        note: Some(format!(
+                            "Git tracking branch for {} {full_ref}",
+                            options.remote
+                        )),
+                        ..BranchOptions::default()
+                    },
+                )
+                .map_err(|e| match e {
+                    crate::Error::Branch(_) => GitError::Store(e),
+                    other => GitError::HistoryUnavailable(format!(
+                        "the genesis commit of {target_branch} cannot be read to start {tracking_branch}: {other}"
                     )),
-                    ..BranchOptions::default()
-                },
-            )?;
+                })?;
             (info, true)
         }
         Err(e) => return Err(GitError::Store(e)),
     };
 
     let tracking_ds = dataset.branch(&tracking_branch)?;
-    let current_quads = collect_dataset_quads(&tracking_ds)?;
-    let current_prefixes = tracking_ds.prefixes();
-
-    // Check if the tracking branch already holds an isomorphic dataset and identical prefixes.
-    let (already_imported, tracking_head_seq, quads_inserted, quads_deleted, prefixes_updated) = {
-        let same_quads =
-            try_datasets_isomorphic(current_quads.iter().cloned(), tree.quads.iter().cloned())?;
-        let same_prefixes = current_prefixes == tree.prefixes;
-        if same_quads && same_prefixes {
-            let head_seq = tracking_info.head.as_ref().map(|h| h.seq).unwrap_or(0);
-            (true, head_seq, 0, 0, 0)
-        } else {
-            let (to_delete, to_insert) = compute_net_change(&current_quads, &tree.quads)?;
-            let mut write_opts = WriteOptions::default();
-            let sanitize_single_line = |s: &str| -> String {
-                s.chars()
-                    .map(|c| if c.is_control() { ' ' } else { c })
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
-            write_opts.author = Some(
-                options
-                    .author
-                    .clone()
-                    .unwrap_or_else(|| {
-                        let raw = if meta.author_email.is_empty() {
-                            meta.author_name.clone()
-                        } else {
-                            format!("{} <{}>", meta.author_name, meta.author_email)
-                        };
-                        sanitize_single_line(&raw)
-                    })
-                    .into(),
-            );
-            write_opts.message = Some(
-                options
-                    .message
-                    .clone()
-                    .unwrap_or_else(|| {
-                        let subj = if meta.subject.is_empty() {
-                            format!("Import {}/{}", options.remote, options.git_ref)
-                        } else {
-                            sanitize_single_line(&meta.subject)
-                        };
-                        let short_sha = &meta.sha[..12.min(meta.sha.len())];
-                        format!(
-                            "{subj} [git-remote={} git-ref={} git-commit={short_sha}]",
-                            options.remote, options.git_ref
-                        )
-                    })
-                    .into(),
-            );
-
-            let prefixes_changed = count_prefix_changes(&current_prefixes, &tree.prefixes);
-            let del_count = to_delete.len() as u64;
-            let ins_count = to_insert.len() as u64;
-            let (_, receipt) = tracking_ds.transaction_receipt_with(write_opts, |tx| {
-                for q in &to_delete {
-                    tx.remove(q.as_ref())?;
-                }
-                for q in &to_insert {
-                    tx.insert(q.as_ref())?;
-                }
-                if !same_prefixes {
-                    tx.stage_prefixes(tree.prefixes.clone());
-                }
-                Ok(())
-            })?;
-            (
-                false,
-                receipt.commit.seq,
-                ins_count,
-                del_count,
-                prefixes_changed,
-            )
-        }
+    let author = Some(
+        options
+            .author
+            .clone()
+            .unwrap_or_else(|| {
+                let raw = if meta.author_email.is_empty() {
+                    meta.author_name.clone()
+                } else {
+                    format!("{} <{}>", meta.author_name, meta.author_email)
+                };
+                single_line(&raw)
+            })
+            .into(),
+    );
+    let message = Some(
+        options
+            .message
+            .clone()
+            .unwrap_or_else(|| {
+                let subj = if meta.subject.is_empty() {
+                    format!("Import {}/{}", options.remote, full_ref)
+                } else {
+                    single_line(&meta.subject)
+                };
+                let short_sha = &meta.sha[..12];
+                format!(
+                    "{subj} [git-remote={} git-ref={full_ref} git-commit={short_sha}]",
+                    options.remote
+                )
+            })
+            .into(),
+    );
+    let write_opts = WriteOptions {
+        author,
+        message,
+        ..WriteOptions::default()
     };
 
-    // Optional F09 merge onto `target_branch`.
+    // Bind the net change to the tracking head it was computed from. A write to the
+    // tracking branch in between makes the commit fail its precondition, and the
+    // import computes the change again.
+    let mut outcome = None;
+    let mut tracking_size = 0usize;
+    for _attempt in 0..3 {
+        let snap = tracking_ds.snapshot();
+        let head = snap.commit;
+        let current_quads = snapshot_quads(&snap)?;
+        drop(snap);
+        tracking_size = current_quads.len();
+        let same_quads =
+            try_datasets_isomorphic(current_quads.iter().cloned(), tree.quads.iter().cloned())?;
+        if same_quads {
+            outcome = Some((true, head, 0, 0));
+            break;
+        }
+        let (to_delete, to_insert) = compute_net_change(&current_quads, &tree.quads)?;
+        drop(current_quads);
+        hook(options, GitImportStage::TrackingCommit)?;
+        let mut opts = write_opts.clone();
+        opts.precondition = Some(Precondition::new(move |s| {
+            if s.commit == head {
+                Ok(())
+            } else {
+                Err(crate::Error::PreconditionFailed(format!(
+                    "the tracking branch moved from commit {head} to {}",
+                    s.commit
+                )))
+            }
+        }));
+        let (del, ins) = (to_delete.len() as u64, to_insert.len() as u64);
+        match tracking_ds.transaction_receipt_with(opts, |tx| {
+            for q in &to_delete {
+                tx.remove(q.as_ref())?;
+            }
+            for q in &to_insert {
+                tx.insert(q.as_ref())?;
+            }
+            Ok(())
+        }) {
+            Ok((_, receipt)) => {
+                outcome = Some((false, receipt.commit.seq, ins, del));
+                break;
+            }
+            Err(crate::Error::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(GitError::Store(e)),
+        }
+    }
+    let Some((same_quads, tracking_head_seq, quads_inserted, quads_deleted)) = outcome else {
+        return Err(GitError::Store(crate::Error::Conflict(format!(
+            "{tracking_branch} kept changing during the import; try again"
+        ))));
+    };
+
+    // Prefixes are replaced, not merged: removals and rebinds reach the tracking branch.
+    // They are written after the quads, and a repeat import finishes an interrupted update.
+    let current_prefixes = tracking_ds.prefixes();
+    let same_prefixes = current_prefixes == tree.prefixes;
+    let mut prefixes_updated = 0usize;
+    if !same_prefixes {
+        if same_quads {
+            hook(options, GitImportStage::TrackingCommit)?;
+        }
+        prefixes_updated = replace_prefixes(&tracking_ds, &current_prefixes, &tree.prefixes)?;
+    }
+    let already_imported = same_quads && same_prefixes;
+
     let merge_summary = match options.merge_policy {
         GitMergePolicy::None => None,
-        GitMergePolicy::FastForward | GitMergePolicy::Merge => {
-            let mut merge_opts = MergeOptions {
-                ff_only: options.merge_policy == GitMergePolicy::FastForward,
-                scope: options.conflict_scope,
-                on_conflict: options.on_conflict.clone(),
-                ..MergeOptions::default()
-            };
-            merge_opts.write.message = Some(
-                format!(
-                    "Merge {tracking_branch} ({}) into {target_branch}",
-                    &meta.sha[..12.min(meta.sha.len())]
-                )
-                .into(),
-            );
-            let outcome = match dataset.merge(&tracking_branch, target_branch, &merge_opts) {
-                Ok(outcome) => outcome,
-                Err(crate::Error::Branch(ref b)) if b.code == "not-fast-forward" => {
-                    return Err(GitError::NotFastForward(b.message.clone()));
-                }
-                Err(e) => return Err(GitError::Store(e)),
-            };
-            match outcome {
-                MergeOutcome::UpToDate(r) => Some(GitImportMergeSummary {
-                    target_branch: target_branch.to_string(),
-                    merged: false,
-                    up_to_date: true,
-                    fast_forward: r.fast_forward,
-                    target_head_seq: r.target.seq,
-                    inserted: 0,
-                    deleted: 0,
-                    conflicts_found: 0,
-                    conflicts_resolved: 0,
-                }),
-                MergeOutcome::Merged(r) => Some(GitImportMergeSummary {
-                    target_branch: target_branch.to_string(),
-                    merged: true,
-                    up_to_date: false,
-                    fast_forward: r.fast_forward,
-                    target_head_seq: r
-                        .commit
-                        .as_ref()
-                        .map(|c| c.commit.seq)
-                        .unwrap_or(r.target.seq),
-                    inserted: r.inserted,
-                    deleted: r.deleted,
-                    conflicts_found: r.conflicts_found,
-                    conflicts_resolved: r.conflicts_resolved,
-                }),
-                MergeOutcome::Conflicts(report) => {
-                    return Err(GitError::MergeConflict(report));
-                }
-            }
-        }
+        policy => Some(merge_tracking(
+            dataset,
+            &MergeStep {
+                tracking: &tracking_branch,
+                target: target_branch,
+                // the head this import read or wrote, so a later write is not merged
+                source_seq: tracking_head_seq,
+                policy,
+                sha: &meta.sha,
+                // the pristine check's diff holds at most the sizes already in memory
+                diff_cap: u64::try_from(tracking_size.saturating_add(tree.quads.len()))
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(16),
+            },
+            options,
+        )?),
     };
 
     Ok(GitImportReport {
         remote: options.remote.clone(),
-        git_ref: options.git_ref.clone(),
+        git_ref: full_ref,
         git_sha: meta.sha,
         tracking_branch,
         tracking_branch_id: tracking_info.id,
@@ -474,6 +590,175 @@ pub fn import_git_ref(
         merge_policy: options.merge_policy,
         merge: merge_summary,
     })
+}
+
+fn hook(options: &GitImportOptions, stage: GitImportStage) -> GitResult<()> {
+    match &options.before_effect {
+        Some(h) => (h.0)(stage),
+        None => Ok(()),
+    }
+}
+
+fn single_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn snapshot_quads(snap: &crate::store::Snapshot) -> GitResult<Vec<Quad>> {
+    let mut quads = Vec::new();
+    snap.for_each_quad(|q| {
+        if let Some(quad) = snap.quad_to_terms(q) {
+            quads.push(quad);
+        }
+        Ok(())
+    })?;
+    Ok(quads)
+}
+
+fn replace_prefixes(
+    ds: &Dataset,
+    current: &BTreeMap<String, String>,
+    target: &BTreeMap<String, String>,
+) -> GitResult<usize> {
+    let mut changed = 0usize;
+    for k in current.keys() {
+        if !target.contains_key(k) && ds.remove_prefix(k)? {
+            changed += 1;
+        }
+    }
+    for (k, v) in target {
+        match current.get(k) {
+            Some(old) if old == v => {}
+            Some(_) => {
+                // adding keeps an existing binding, so a rebind removes it first
+                ds.remove_prefix(k)?;
+                ds.set_prefix(k, v)?;
+                changed += 1;
+            }
+            None => {
+                ds.set_prefix(k, v)?;
+                changed += 1;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Merge the tracking branch at commit `source_seq` into `target`.
+///
+/// F09 records a fast-forward as a merge commit on the target, so the next import's
+/// merge base is the previous tracking head while the target's head is that merge
+/// commit, and F09 refuses an `ff_only` merge. Under [`GitMergePolicy::FastForward`] the
+/// importer then checks that the target holds no change of its own since the merge base
+/// and runs the three-way merge, which equals the tracking branch, bound to both heads.
+struct MergeStep<'a> {
+    tracking: &'a str,
+    target: &'a str,
+    source_seq: u64,
+    policy: GitMergePolicy,
+    sha: &'a str,
+    diff_cap: u64,
+}
+
+fn merge_tracking(
+    dataset: &Dataset,
+    step: &MergeStep<'_>,
+    options: &GitImportOptions,
+) -> GitResult<GitImportMergeSummary> {
+    let MergeStep {
+        tracking,
+        target,
+        source_seq,
+        policy,
+        sha,
+        diff_cap,
+    } = *step;
+    let mut merge_opts = MergeOptions {
+        ff_only: policy == GitMergePolicy::FastForward,
+        scope: options.conflict_scope,
+        on_conflict: options.on_conflict.clone(),
+        expect_source: Some(source_seq),
+        ..MergeOptions::default()
+    };
+    merge_opts.write.message =
+        Some(format!("Merge {tracking} ({}) into {target}", &sha[..12]).into());
+    hook(options, GitImportStage::Merge)?;
+    let outcome = match dataset.merge(tracking, target, &merge_opts) {
+        Ok(outcome) => outcome,
+        Err(crate::Error::Branch(ref b)) if b.code == "not-fast-forward" => {
+            let message = b.message.clone();
+            let preview_opts = MergeOptions {
+                ff_only: false,
+                ..merge_opts.clone()
+            };
+            let preview = dataset.preview_merge(tracking, target, &preview_opts)?;
+            let base = preview
+                .base
+                .as_ref()
+                .filter(|b| b.branch.is_some())
+                .ok_or_else(|| GitError::NotFastForward(message.clone()))?;
+            let diff = dataset.store().branch_diff(
+                base.branch.as_deref().unwrap_or(MAIN),
+                &At::Commit(base.seq),
+                target,
+                &At::Commit(preview.target.seq),
+                &crate::store::DiffOptions {
+                    max_quads: diff_cap,
+                    ..Default::default()
+                },
+            );
+            let pristine = matches!(&diff, Ok(d) if d.added == 0 && d.removed == 0);
+            if !pristine {
+                return Err(GitError::NotFastForward(message));
+            }
+            let opts = MergeOptions {
+                ff_only: false,
+                expect_target: Some(preview.target.seq),
+                ..merge_opts
+            };
+            match dataset.merge(tracking, target, &opts) {
+                Ok(o) => o,
+                Err(crate::Error::Branch(ref b)) if b.code == "head-moved" => {
+                    return Err(GitError::NotFastForward(b.message.clone()));
+                }
+                Err(e) => return Err(GitError::Store(e)),
+            }
+        }
+        Err(e) => return Err(GitError::Store(e)),
+    };
+    match outcome {
+        MergeOutcome::UpToDate(r) => Ok(GitImportMergeSummary {
+            target_branch: target.to_string(),
+            merged: false,
+            up_to_date: true,
+            fast_forward: r.fast_forward,
+            target_head_seq: r.target.seq,
+            inserted: 0,
+            deleted: 0,
+            conflicts_found: 0,
+            conflicts_resolved: 0,
+        }),
+        MergeOutcome::Merged(r) => Ok(GitImportMergeSummary {
+            target_branch: target.to_string(),
+            merged: true,
+            up_to_date: false,
+            fast_forward: r.fast_forward || policy == GitMergePolicy::FastForward,
+            target_head_seq: r
+                .commit
+                .as_ref()
+                .map(|c| c.commit.seq)
+                .unwrap_or(r.target.seq),
+            inserted: r.inserted,
+            deleted: r.deleted,
+            conflicts_found: r.conflicts_found,
+            conflicts_resolved: r.conflicts_resolved,
+        }),
+        MergeOutcome::Conflicts(report) => Err(GitError::MergeConflict(report)),
+    }
 }
 
 fn validate_fetch_remote(remote: &str) -> GitResult<()> {
@@ -496,38 +781,204 @@ fn validate_fetch_remote(remote: &str) -> GitResult<()> {
     Ok(())
 }
 
-fn verify_git_repo(repo_dir: &Path) -> GitResult<()> {
-    if !repo_dir.exists() {
-        return Err(GitError::InvalidConfig(format!(
-            "git repository {} does not exist",
-            repo_dir.display()
-        )));
-    }
-    let out = run_git(repo_dir, &["rev-parse", "--git-dir"])?;
-    if out.trim().is_empty() {
-        return Err(GitError::InvalidConfig(format!(
-            "{} is not a git repository",
-            repo_dir.display()
-        )));
-    }
-    Ok(())
+/// A repository that is its own top level (or a bare repository), with the deadline of
+/// each `git` subprocess.
+struct GitRepo {
+    dir: PathBuf,
+    ceiling: Option<PathBuf>,
+    timeout: Duration,
 }
 
-fn resolve_commit_meta(repo_dir: &Path, git_ref: &str) -> GitResult<GitCommitMeta> {
+impl GitRepo {
+    /// Open `repo_dir`, refusing a directory that is only inside an enclosing repository.
+    fn open(repo_dir: &Path, timeout: Duration) -> GitResult<GitRepo> {
+        let dir = fs::canonicalize(repo_dir).map_err(|e| {
+            GitError::InvalidConfig(format!(
+                "git repository {} cannot be opened: {e}",
+                repo_dir.display()
+            ))
+        })?;
+        let repo = GitRepo {
+            ceiling: dir.parent().map(Path::to_path_buf),
+            dir,
+            timeout,
+        };
+        let not_repo = || {
+            GitError::InvalidConfig(format!(
+                "{} is not the top level of a git repository",
+                repo_dir.display()
+            ))
+        };
+        // A probe that git refuses means no repository here. A deadline or an I/O
+        // failure stays itself, so that a caller can retry it.
+        let refused = |e: GitError| match e {
+            GitError::GitCommand { .. } => not_repo(),
+            other => other,
+        };
+        let bare = repo
+            .run_text(&["rev-parse", "--is-bare-repository"])
+            .map_err(refused)?;
+        let probe = if bare.trim() == "true" {
+            repo.run_text(&["rev-parse", "--absolute-git-dir"])
+        } else {
+            repo.run_text(&["rev-parse", "--show-toplevel"])
+        }
+        .map_err(refused)?;
+        let found = fs::canonicalize(probe.trim()).map_err(|_| not_repo())?;
+        if found != repo.dir {
+            return Err(not_repo());
+        }
+        Ok(repo)
+    }
+
+    fn run_text(&self, args: &[&str]) -> GitResult<String> {
+        let bytes = self.run(args, MAX_META_BYTES)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Run `git args` in the repository with a deadline, keeping at most `max_out` bytes
+    /// of its output: a longer output fails the command.
+    fn run(&self, args: &[&str], max_out: usize) -> GitResult<Vec<u8>> {
+        let failed = |status: Option<i32>, stderr: String| GitError::GitCommand {
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            status,
+            stderr,
+        };
+        let mut cmd = Command::new("git");
+        for var in GIT_ENV_SCRUB {
+            cmd.env_remove(var);
+        }
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(c) = &self.ceiling {
+            cmd.env("GIT_CEILING_DIRECTORIES", c);
+        }
+        cmd.current_dir(&self.dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| failed(None, e.to_string()))?;
+        let over = Arc::new(AtomicBool::new(false));
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let out_over = over.clone();
+        let out = std::thread::spawn(move || bounded_read(&mut stdout, max_out, &out_over));
+        let err_over = Arc::new(AtomicBool::new(false));
+        let err =
+            std::thread::spawn(move || bounded_read(&mut stderr, MAX_STDERR_BYTES, &err_over));
+        // A timeout too large to add to the clock means no deadline.
+        let deadline = Instant::now().checked_add(self.timeout);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(failed(None, e.to_string()));
+                }
+            }
+            if over.load(Ordering::Acquire) || deadline.is_some_and(|d| Instant::now() >= d) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let stdout = out.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
+        let Some(status) = status else {
+            if over.load(Ordering::Acquire) {
+                return Err(GitError::InvalidManifest(format!(
+                    "git {} wrote more than {max_out} bytes",
+                    args.first().copied().unwrap_or("")
+                )));
+            }
+            return Err(GitError::Timeout(format!(
+                "git {} took longer than {} s",
+                subcommand(args),
+                self.timeout.as_secs()
+            )));
+        };
+        if !status.success() {
+            return Err(failed(status.code(), stderr));
+        }
+        Ok(stdout)
+    }
+}
+
+/// The git subcommand of `args`, after any `-c NAME=VALUE` options.
+pub(crate) fn subcommand<'a>(args: &[&'a str]) -> &'a str {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-c" {
+            i += 2;
+            continue;
+        }
+        return args[i];
+    }
+    ""
+}
+
+/// Read `r` to its end, keeping at most `max` bytes. Past `max` it sets `over` and drains
+/// the rest so the writer never blocks.
+fn bounded_read(r: &mut impl Read, max: usize, over: &AtomicBool) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len().saturating_add(n) > max {
+                    over.store(true, Ordering::Release);
+                    let room = max - kept.len();
+                    kept.extend_from_slice(&buf[..room]);
+                    let _ = std::io::copy(r, &mut std::io::sink());
+                    break;
+                }
+                kept.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+    kept
+}
+
+/// Deletes the private fetch ref of an import when dropped.
+struct FetchRef<'a> {
+    repo: &'a GitRepo,
+    name: String,
+}
+
+impl Drop for FetchRef<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .repo
+            .run(&["update-ref", "-d", "--", &self.name], MAX_STDERR_BYTES);
+    }
+}
+
+fn resolve_commit_meta(repo: &GitRepo, git_ref: &str) -> GitResult<GitCommitMeta> {
     let spec = format!("{git_ref}^{{commit}}");
-    let sha = run_git(
-        repo_dir,
-        &["rev-parse", "--verify", "--end-of-options", &spec],
-    )?
-    .trim()
-    .to_string();
-    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let sha = repo
+        .run_text(&["rev-parse", "--verify", "--end-of-options", &spec])?
+        .trim()
+        .to_string();
+    if !is_commit_sha(&sha) {
         return Err(GitError::InvalidConfig(format!(
             "resolved git object {sha:?} is not a 40-hex commit SHA"
         )));
     }
-    // Use NUL delimiters so commit subjects/names with newlines cannot break parsing.
-    let raw = run_git_bytes(repo_dir, &["show", "-s", "--format=%an%x00%ae%x00%s", &sha])?;
+    // NUL delimiters, so subjects and names with newlines cannot break parsing.
+    let raw = repo.run(
+        &[
+            "show",
+            "-s",
+            "--format=%an%x00%ae%x00%s",
+            "--end-of-options",
+            &sha,
+        ],
+        MAX_META_BYTES,
+    )?;
     let text = String::from_utf8_lossy(&raw);
     let mut parts = text.split('\0');
     let author_name = parts.next().unwrap_or("Sparkles").trim().to_string();
@@ -541,68 +992,128 @@ fn resolve_commit_meta(repo_dir: &Path, git_ref: &str) -> GitResult<GitCommitMet
     })
 }
 
-/// Extract `.sparkles-git/` and `graphs/` from `commit_sha` into `dest_dir` safely using
-/// `git ls-tree -r -z` + `git cat-file blob`, refusing symlinks, submodules, path traversal,
-/// and oversized trees.
+/// One record of `git ls-tree -z`: mode, kind, object id, size (with `-l`) and path.
+struct TreeEntry<'a> {
+    mode: &'a str,
+    kind: &'a str,
+    oid: &'a str,
+    size: &'a str,
+    path: &'a str,
+}
+
+fn parse_tree_entry(record: &[u8]) -> GitResult<TreeEntry<'_>> {
+    let tab = record
+        .iter()
+        .position(|&b| b == b'\t')
+        .ok_or_else(|| GitError::InvalidManifest("malformed git ls-tree output".into()))?;
+    let header = std::str::from_utf8(&record[..tab])
+        .map_err(|_| GitError::InvalidManifest("non-UTF-8 git ls-tree header".into()))?;
+    let path = std::str::from_utf8(&record[tab + 1..]).map_err(|_| GitError::UnsafePath {
+        path: "<non-utf8>".into(),
+        reason: "git tree path is not valid UTF-8".into(),
+    })?;
+    let mut fields = header.split_whitespace();
+    Ok(TreeEntry {
+        mode: fields.next().unwrap_or(""),
+        kind: fields.next().unwrap_or(""),
+        oid: fields.next().unwrap_or(""),
+        size: fields.next().unwrap_or("-"),
+        path,
+    })
+}
+
+/// Extract `.sparkles-git/` and `graphs/` from `commit_sha` into `dest_dir` with
+/// `git ls-tree` and `git cat-file blob`, refusing non-directory roots, symlinks,
+/// submodules, path traversal, too many entries and oversized trees.
 fn extract_canonical_tree_from_commit(
-    repo_dir: &Path,
+    repo: &GitRepo,
     commit_sha: &str,
     dest_dir: &Path,
-    read_options: &ReadOptions,
+    options: &GitImportOptions,
 ) -> GitResult<()> {
-    let listing = run_git_bytes(repo_dir, &["ls-tree", "-r", "-l", "-z", commit_sha])?;
+    let read_options = &options.read_options;
+    // The two roots themselves must be directories when present.
+    let roots = repo.run(
+        &[
+            "ls-tree",
+            "-z",
+            "--end-of-options",
+            commit_sha,
+            "--",
+            ".sparkles-git",
+            "graphs",
+        ],
+        4 * MAX_TREE_PATH_BYTES,
+    )?;
+    for record in roots.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let e = parse_tree_entry(record)?;
+        if e.mode != "040000" || e.kind != "tree" {
+            return Err(GitError::UnsafePath {
+                path: e.path.to_string(),
+                reason: format!("the canonical root is not a directory (mode {:?})", e.mode),
+            });
+        }
+    }
+    let max_listing = options
+        .max_tree_entries
+        .saturating_mul(MAX_TREE_PATH_BYTES + 128)
+        .min(256 << 20);
+    let listing = repo.run(
+        &[
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            "--end-of-options",
+            commit_sha,
+            "--",
+            ".sparkles-git",
+            "graphs",
+        ],
+        max_listing,
+    )?;
     let mut total_bytes: u64 = 0;
     let mut saw_manifest = false;
+    let mut entries = 0usize;
 
-    for record in listing.split(|&b| b == 0) {
-        if record.is_empty() {
-            continue;
+    for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        entries += 1;
+        if entries > options.max_tree_entries {
+            return Err(GitError::InvalidManifest(format!(
+                "the canonical tree holds more than {} entries",
+                options.max_tree_entries
+            )));
         }
-        let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
-            return Err(GitError::InvalidManifest(
-                "malformed git ls-tree output".into(),
-            ));
-        };
-        let header = std::str::from_utf8(&record[..tab_pos])
-            .map_err(|_| GitError::InvalidManifest("non-UTF-8 git ls-tree header".into()))?;
-        let rel_path =
-            std::str::from_utf8(&record[tab_pos + 1..]).map_err(|_| GitError::UnsafePath {
-                path: "<non-utf8>".into(),
-                reason: "git tree path is not valid UTF-8".into(),
-            })?;
-
-        // Only extract files under `.sparkles-git/` or `graphs/`. Other repo files
-        // (such as README.md, .github/workflows, LICENSE) are ignored cleanly.
-        let in_profile = rel_path.starts_with(".sparkles-git/") || rel_path.starts_with("graphs/");
-        if !in_profile {
-            continue;
+        let e = parse_tree_entry(record)?;
+        let rel_path = e.path;
+        if !(rel_path.starts_with(".sparkles-git/") || rel_path.starts_with("graphs/")) {
+            return Err(GitError::UnsafePath {
+                path: rel_path.to_string(),
+                reason: "git listed a path outside the canonical roots".into(),
+            });
         }
-
-        // Validate relative path syntax (no .., no leading /, no NUL, no backslashes).
+        if rel_path.len() > MAX_TREE_PATH_BYTES {
+            return Err(GitError::UnsafePath {
+                path: rel_path.chars().take(64).collect(),
+                reason: format!("tree path is longer than {MAX_TREE_PATH_BYTES} bytes"),
+            });
+        }
         validate_relative_path(rel_path)?;
-
-        let mut fields = header.split_whitespace();
-        let mode = fields.next().unwrap_or("");
-        let kind = fields.next().unwrap_or("");
-        let oid = fields.next().unwrap_or("");
-        let size_str = fields.next().unwrap_or("-");
-
-        if mode != "100644" && mode != "100755" {
+        if e.mode != "100644" && e.mode != "100755" {
             return Err(GitError::UnsafePath {
                 path: rel_path.to_string(),
-                reason: format!("git tree entry has non-regular mode {mode:?}"),
+                reason: format!("git tree entry has non-regular mode {:?}", e.mode),
             });
         }
-        if kind != "blob" {
+        if e.kind != "blob" || e.oid.is_empty() || !e.oid.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(GitError::UnsafePath {
                 path: rel_path.to_string(),
-                reason: format!("git tree entry has non-blob object type {kind:?}"),
+                reason: format!("git tree entry has non-blob object type {:?}", e.kind),
             });
         }
-        let blob_size: u64 = size_str.parse().map_err(|_| {
-            GitError::InvalidManifest(format!("invalid blob size {size_str:?} for {rel_path}"))
+        let blob_size: u64 = e.size.parse().map_err(|_| {
+            GitError::InvalidManifest(format!("invalid blob size {:?} for {rel_path}", e.size))
         })?;
-
         if rel_path == ".sparkles-git/manifest.json" {
             saw_manifest = true;
             if blob_size > read_options.max_manifest_bytes {
@@ -617,7 +1128,6 @@ fn extract_canonical_tree_from_commit(
                 read_options.max_graph_file_bytes
             )));
         }
-
         total_bytes = total_bytes
             .checked_add(blob_size)
             .ok_or_else(|| GitError::InvalidManifest("git tree total byte size overflow".into()))?;
@@ -627,14 +1137,15 @@ fn extract_canonical_tree_from_commit(
                 read_options.max_total_bytes
             )));
         }
-
-        let blob = run_git_bytes(repo_dir, &["cat-file", "blob", oid])?;
+        let blob = repo.run(
+            &["cat-file", "blob", e.oid],
+            usize::try_from(blob_size).unwrap_or(usize::MAX),
+        )?;
         if blob.len() as u64 != blob_size {
             return Err(GitError::InvalidManifest(format!(
                 "git blob size mismatch for {rel_path}"
             )));
         }
-
         let out_path = dest_dir.join(rel_path);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| GitError::io(parent, e))?;
@@ -655,40 +1166,11 @@ fn extract_canonical_tree_from_commit(
     Ok(())
 }
 
-fn run_git(repo_dir: &Path, args: &[&str]) -> GitResult<String> {
-    let bytes = run_git_bytes(repo_dir, args)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn run_git_bytes(repo_dir: &Path, args: &[&str]) -> GitResult<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    for var in GIT_ENV_SCRUB {
-        cmd.env_remove(var);
-    }
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    cmd.current_dir(repo_dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = cmd.output().map_err(|e| GitError::GitCommand {
-        args: args.iter().map(|s| (*s).to_string()).collect(),
-        status: None,
-        stderr: e.to_string(),
-    })?;
-    if !output.status.success() {
-        return Err(GitError::GitCommand {
-            args: args.iter().map(|s| (*s).to_string()).collect(),
-            status: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
-    }
-    Ok(output.stdout)
-}
-
 fn term_has_blank_node(term: &Term) -> bool {
     match term {
         Term::BlankNode(_) => true,
+        // a composite literal can name blank nodes (`cdt:List`, `cdt:Map`)
+        Term::Literal(l) => sparkles_core::sparql::cdt::may_name_bnodes(l),
         Term::Triple(t) => {
             matches!(&t.subject, NamedOrBlankNode::BlankNode(_)) || term_has_blank_node(&t.object)
         }
@@ -702,10 +1184,10 @@ fn quad_has_blank_node(quad: &Quad) -> bool {
         || matches!(&quad.graph_name, GraphName::BlankNode(_))
 }
 
-/// Compute the minimal net-change `(to_delete, to_insert)` from `current` to `target`.
-/// Ground quads use exact set difference; blank-node quads are skipped when the blank-node
-/// subsets are already isomorphic, and otherwise replaced atomically as a set to preserve
-/// exact cross-graph blank-node isomorphism.
+/// Compute the minimal net change `(to_delete, to_insert)` from `current` to `target`.
+/// Ground quads use exact set difference. Quads that name blank nodes, directly or inside
+/// composite literals, are kept when their subsets are isomorphic and otherwise replaced
+/// as one set, which preserves blank-node identity across graphs and literals.
 fn compute_net_change(current: &[Quad], target: &[Quad]) -> GitResult<(Vec<Quad>, Vec<Quad>)> {
     let mut cur_ground = HashSet::new();
     let mut cur_bnode = Vec::new();
@@ -746,32 +1228,19 @@ fn compute_net_change(current: &[Quad], target: &[Quad]) -> GitResult<(Vec<Quad>
     Ok((to_delete, to_insert))
 }
 
-fn count_prefix_changes(
-    current: &std::collections::BTreeMap<String, String>,
-    target: &std::collections::BTreeMap<String, String>,
-) -> usize {
-    let mut changed = 0usize;
-    for (k, v) in target {
-        if current.get(k) != Some(v) {
-            changed += 1;
-        }
-    }
-    for k in current.keys() {
-        if !target.contains_key(k) {
-            changed += 1;
-        }
-    }
-    changed
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::profile::collect_dataset_quads;
     use crate::git::{
         CanonicalSyntax, GitExportMode, GitExportOptions, datasets_isomorphic, export_branch_to_git,
     };
     use crate::store::{Store, StoreOptions};
     use oxrdf::{BlankNode, Literal, NamedNode};
+
+    fn run_git(dir: &Path, args: &[&str]) -> GitResult<String> {
+        GitRepo::open(dir, DEFAULT_GIT_TIMEOUT)?.run_text(args)
+    }
 
     fn open_temp_dataset() -> (tempfile::TempDir, Dataset) {
         let dir = tempfile::tempdir().unwrap();
@@ -1233,5 +1702,449 @@ mod tests {
             "http://example.org/ours",
             None
         )));
+    }
+
+    fn ground(s: &str, o: &str) -> Quad {
+        q(s, "http://example.org/p", o, None)
+    }
+
+    fn insert_all(ds: &Dataset, quads: &[Quad]) {
+        ds.transaction(|tx| {
+            for x in quads {
+                tx.insert(x.as_ref())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn remove_all(ds: &Dataset, quads: &[Quad]) {
+        ds.transaction(|tx| {
+            for x in quads {
+                tx.remove(x.as_ref())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn ff_opts() -> GitImportOptions {
+        GitImportOptions {
+            remote: "origin".into(),
+            git_ref: "main".into(),
+            merge_policy: GitMergePolicy::FastForward,
+            ..GitImportOptions::default()
+        }
+    }
+
+    /// Sol 6: two distinct Git pushes with no target writes both fast-forward.
+    #[test]
+    fn r1_fast_forward_twice_on_pristine_target() {
+        let (_s, src) = open_temp_dataset();
+        insert_all(
+            &src,
+            &[ground("http://example.org/a", "http://example.org/1")],
+        );
+        let repo = tempfile::tempdir().unwrap();
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let (_d, dst) = open_temp_dataset();
+        dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        insert_all(
+            &src,
+            &[ground("http://example.org/b", "http://example.org/2")],
+        );
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let second = dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        assert!(second.merge.unwrap().merged);
+        insert_all(
+            &src,
+            &[ground("http://example.org/c", "http://example.org/3")],
+        );
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let third = dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        assert!(third.merge.unwrap().merged);
+        assert!(datasets_isomorphic(
+            collect_dataset_quads(&src).unwrap(),
+            collect_dataset_quads(&dst).unwrap()
+        ));
+    }
+
+    /// Pure F09: a branch merged by fast-forward, advanced, and merged again with
+    /// `ff_only` is refused, which the importer's fast-forward policy works around.
+    #[test]
+    fn r1_pure_f09_refuses_a_second_ff_only_merge() {
+        let (_d, dst) = open_temp_dataset();
+        dst.create_branch("dev", &BranchOptions::default()).unwrap();
+        let dev = dst.branch("dev").unwrap();
+        insert_all(
+            &dev,
+            &[ground("http://example.org/a", "http://example.org/1")],
+        );
+        let only = MergeOptions {
+            ff_only: true,
+            ..MergeOptions::default()
+        };
+        dst.merge("dev", MAIN, &only).unwrap();
+        insert_all(
+            &dev,
+            &[ground("http://example.org/b", "http://example.org/2")],
+        );
+        // F09 records the first fast-forward as a merge commit, so it refuses the second
+        let second = dst.merge("dev", MAIN, &only).unwrap_err();
+        assert!(second.to_string().contains("fast-forward"), "{second}");
+    }
+
+    /// Opus P1-5: a first import into a populated target keeps the target's own data.
+    #[test]
+    fn r1_first_import_keeps_populated_target_data() {
+        let (_s, src) = open_temp_dataset();
+        insert_all(
+            &src,
+            &[ground("http://example.org/a", "http://example.org/1")],
+        );
+        let repo = tempfile::tempdir().unwrap();
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let (_d, dst) = open_temp_dataset();
+        let local = ground("http://example.org/local", "http://example.org/keep");
+        insert_all(&dst, std::slice::from_ref(&local));
+        let r = dst.import_git_ref(repo.path(), &ff_opts());
+        let all: HashSet<Quad> = collect_dataset_quads(&dst).unwrap().into_iter().collect();
+        assert!(all.contains(&local), "target data was deleted: {r:?}");
+    }
+
+    /// Commit 0 of a populated dataset is readable and empty, the tracking branches' base.
+    #[test]
+    fn r1_genesis_commit_is_readable_and_empty() {
+        let (_d, dst) = open_temp_dataset();
+        assert_eq!(dst.store().head_commit().seq, 0);
+        insert_all(
+            &dst,
+            &[ground("http://example.org/a", "http://example.org/1")],
+        );
+        dst.create_branch(
+            "genesis",
+            &BranchOptions {
+                at: crate::history::At::Commit(0),
+                ..BranchOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            collect_dataset_quads(&dst.branch("genesis").unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Sol 9 and Opus P1-6: a composite literal linked to a direct blank node stays
+    /// linked after a re-import forced by an unrelated ground change.
+    #[test]
+    fn r1_composite_literal_link_survives_ground_change() {
+        let (_s, src) = open_temp_dataset();
+        let g1 = GraphName::NamedNode(NamedNode::new_unchecked("http://example.org/g1"));
+        let g2 = GraphName::NamedNode(NamedNode::new_unchecked("http://example.org/g2"));
+        src.transaction(|tx| {
+            tx.insert(
+                Quad::new(
+                    BlankNode::new_unchecked("x"),
+                    NamedNode::new_unchecked("http://example.org/label"),
+                    Literal::new_simple_literal("x"),
+                    g1.clone(),
+                )
+                .as_ref(),
+            )?;
+            tx.insert(
+                Quad::new(
+                    NamedNode::new_unchecked("http://example.org/holder"),
+                    NamedNode::new_unchecked("http://example.org/list"),
+                    Literal::new_typed_literal(
+                        "[_:x]",
+                        NamedNode::new_unchecked(sparkles_core::sparql::cdt::LIST),
+                    ),
+                    g2.clone(),
+                )
+                .as_ref(),
+            )?;
+            tx.insert(ground("http://example.org/a", "http://example.org/1").as_ref())?;
+            Ok(())
+        })
+        .unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let (_d, dst) = open_temp_dataset();
+        let none = GitImportOptions {
+            merge_policy: GitMergePolicy::None,
+            ..ff_opts()
+        };
+        dst.import_git_ref(repo.path(), &none).unwrap();
+        insert_all(
+            &src,
+            &[ground("http://example.org/b", "http://example.org/2")],
+        );
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        dst.import_git_ref(repo.path(), &none).unwrap();
+        let tracking = collect_dataset_quads(&dst.branch("git/origin/main").unwrap()).unwrap();
+        assert!(
+            try_datasets_isomorphic(collect_dataset_quads(&src).unwrap(), tracking).unwrap(),
+            "the composite literal no longer names the stored blank node"
+        );
+    }
+
+    /// Sol 12: prefix removals and rebinds reach the tracking branch, and a repeat
+    /// import is a no-op.
+    #[test]
+    fn r1_prefix_removal_and_rebind_apply() {
+        let (_s, src) = open_temp_dataset();
+        insert_all(
+            &src,
+            &[ground("http://example.org/a", "http://example.org/1")],
+        );
+        src.set_prefix("ex", "http://example.org/").unwrap();
+        src.set_prefix("old", "http://old.example/").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let (_d, dst) = open_temp_dataset();
+        let none = GitImportOptions {
+            merge_policy: GitMergePolicy::None,
+            ..ff_opts()
+        };
+        dst.import_git_ref(repo.path(), &none).unwrap();
+        src.remove_prefix("old").unwrap();
+        src.remove_prefix("ex").unwrap();
+        src.set_prefix("ex", "http://example.com/").unwrap();
+        insert_all(
+            &src,
+            &[ground("http://example.org/b", "http://example.org/2")],
+        );
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        dst.import_git_ref(repo.path(), &none).unwrap();
+        let tracking = dst.branch("git/origin/main").unwrap();
+        assert_eq!(tracking.prefixes(), src.prefixes());
+        let again = dst.import_git_ref(repo.path(), &none).unwrap();
+        assert!(again.already_imported);
+    }
+
+    /// Sol 13 and Opus P2-4: distinct refs never share a tracking branch.
+    #[test]
+    fn r1_distinct_refs_map_to_distinct_tracking_branches() {
+        let a = tracking_branch_name("origin", "refs/heads/tags/v1").unwrap();
+        let b = tracking_branch_name("origin", "refs/tags/v1").unwrap();
+        assert_ne!(a, b);
+    }
+
+    /// New finding: tracking names stay within the 64 bytes `branch.json` allows, and
+    /// only the importer creates names under `git/`.
+    #[test]
+    fn r1_tracking_names_are_bounded_and_reserved() {
+        assert!(tracking_branch_name("origin", &"a".repeat(60)).is_err());
+        assert!(!crate::branch::valid_name(&format!(
+            "git/origin/{}",
+            "a".repeat(60)
+        )));
+        let (_d, dst) = open_temp_dataset();
+        let err = dst
+            .create_branch("git/origin/main", &BranchOptions::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("reserved"), "{err}");
+        dst.create_branch("plain", &BranchOptions::default())
+            .unwrap();
+        assert!(
+            dst.store()
+                .rename_branch("plain", "git/origin/main")
+                .is_err()
+        );
+    }
+
+    fn exported_repo(quads: &[Quad]) -> (tempfile::TempDir, Dataset, tempfile::TempDir) {
+        let (s, src) = open_temp_dataset();
+        insert_all(&src, quads);
+        let repo = tempfile::tempdir().unwrap();
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        (s, src, repo)
+    }
+
+    /// Sol 5: an import interrupted between the tracking commit and the merge finishes
+    /// the merge on retry, and a write to the tracking branch is undone by the next
+    /// import (Sol 7).
+    #[test]
+    fn r1_interrupted_stages_and_tracking_writes_reconcile() {
+        let a = ground("http://example.org/a", "http://example.org/1");
+        let (_s, src, repo) = exported_repo(std::slice::from_ref(&a));
+        let (_d, dst) = open_temp_dataset();
+        let stop_at_merge = GitImportOptions {
+            before_effect: Some(GitEffectHook(Arc::new(|stage| {
+                if stage == GitImportStage::Merge {
+                    Err(GitError::Aborted("lease lost".into()))
+                } else {
+                    Ok(())
+                }
+            }))),
+            ..ff_opts()
+        };
+        let err = dst.import_git_ref(repo.path(), &stop_at_merge).unwrap_err();
+        assert!(err.to_string().contains("lease lost"), "{err}");
+        assert!(collect_dataset_quads(&dst).unwrap().is_empty());
+        let retry = dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        assert!(retry.already_imported);
+        assert!(retry.merge.unwrap().merged);
+        let stray = ground("http://example.org/stray", "http://example.org/x");
+        insert_all(
+            &dst.branch("git/origin/main").unwrap(),
+            std::slice::from_ref(&stray),
+        );
+        remove_all(
+            &dst.branch("git/origin/main").unwrap(),
+            std::slice::from_ref(&a),
+        );
+        let none = GitImportOptions {
+            merge_policy: GitMergePolicy::None,
+            ..ff_opts()
+        };
+        let fixed = dst.import_git_ref(repo.path(), &none).unwrap();
+        assert_eq!((fixed.quads_inserted, fixed.quads_deleted), (1, 1));
+        assert!(datasets_isomorphic(
+            collect_dataset_quads(&src).unwrap(),
+            collect_dataset_quads(&dst.branch("git/origin/main").unwrap()).unwrap()
+        ));
+        let stopped = GitImportOptions {
+            before_effect: Some(GitEffectHook(Arc::new(|_| {
+                Err(GitError::Aborted("cancelled".into()))
+            }))),
+            ..none
+        };
+        insert_all(
+            &src,
+            &[ground("http://example.org/b", "http://example.org/2")],
+        );
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let head = dst
+            .branch("git/origin/main")
+            .unwrap()
+            .store()
+            .head_commit()
+            .seq;
+        let err = import_git_ref(&dst, repo.path(), &stopped).unwrap_err();
+        assert_eq!(err.code(), "aborted", "{err}");
+        assert_eq!(
+            dst.branch("git/origin/main")
+                .unwrap()
+                .store()
+                .head_commit()
+                .seq,
+            head
+        );
+    }
+
+    /// Opus P2-2, Sol 3 and Sol 18: a directory inside an enclosing repository, a
+    /// `graphs` symlink at the root, and a stalled command are refused.
+    #[test]
+    fn r1_repository_shape_and_deadline_refusals() {
+        let a = ground("http://example.org/a", "http://example.org/1");
+        let (_s, _src, repo) = exported_repo(std::slice::from_ref(&a));
+        let (_d, dst) = open_temp_dataset();
+        let inner = repo.path().join("sub");
+        fs::create_dir_all(&inner).unwrap();
+        let err = dst.import_git_ref(&inner, &ff_opts()).unwrap_err();
+        assert!(err.to_string().contains("top level"), "{err}");
+
+        let fast = GitImportOptions {
+            git_timeout: Duration::from_nanos(1),
+            ..ff_opts()
+        };
+        let err = import_git_ref(&dst, repo.path(), &fast).unwrap_err();
+        assert_eq!(err.code(), "timeout", "{err}");
+
+        // a tree with more entries than the cap is refused before any write
+        let capped = GitImportOptions {
+            max_tree_entries: 1,
+            ..ff_opts()
+        };
+        let err = import_git_ref(&dst, repo.path(), &capped).unwrap_err();
+        assert_eq!(err.code(), "invalid-manifest", "{err}");
+        assert!(err.to_string().contains("more than 1 entries"), "{err}");
+        assert!(
+            dst.branch_info(&tracking_branch_name("origin", "refs/heads/main").unwrap())
+                .is_err()
+        );
+
+        // an empty manifest beside a `graphs` symlink
+        let (_e, empty) = open_temp_dataset();
+        let repo2 = tempfile::tempdir().unwrap();
+        export_branch_to_git(&empty, repo2.path(), &GitExportOptions::default()).unwrap();
+        let _ = fs::remove_dir_all(repo2.path().join("graphs"));
+        std::os::unix::fs::symlink("/etc", repo2.path().join("graphs")).unwrap();
+        run_git(repo2.path(), &["add", "-A"]).unwrap();
+        run_git(
+            repo2.path(),
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.org",
+                "commit",
+                "-q",
+                "-m",
+                "link",
+            ],
+        )
+        .unwrap();
+        let err = import_git_ref(&dst, repo2.path(), &ff_opts()).unwrap_err();
+        assert_eq!(err.code(), "unsafe-path", "{err}");
+    }
+
+    /// Sol 8: a fetch writes a private ref that is gone afterwards, and never `FETCH_HEAD`.
+    #[test]
+    fn r1_fetch_uses_a_private_ref() {
+        let a = ground("http://example.org/a", "http://example.org/1");
+        let (_s, src, upstream) = exported_repo(std::slice::from_ref(&a));
+        let local = tempfile::tempdir().unwrap();
+        run_git(upstream.path(), &["rev-parse", "HEAD"]).unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(local.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (_d, dst) = open_temp_dataset();
+        let opts = GitImportOptions {
+            fetch_remote: Some(upstream.path().to_string_lossy().into_owned()),
+            ..ff_opts()
+        };
+        dst.import_git_ref(local.path(), &opts).unwrap();
+        assert!(datasets_isomorphic(
+            collect_dataset_quads(&src).unwrap(),
+            collect_dataset_quads(&dst).unwrap()
+        ));
+        let refs = run_git(local.path(), &["for-each-ref", "--format=%(refname)"]).unwrap();
+        assert!(!refs.contains(FETCH_REF_PREFIX), "{refs}");
+        assert!(!local.path().join("FETCH_HEAD").exists());
+    }
+
+    /// Sol 7: the merge takes exactly the tracking head the import wrote. A write to the
+    /// tracking branch after the import's commit is refused at the merge, not merged.
+    #[test]
+    fn r1_merge_is_bound_to_the_imported_tracking_head() {
+        let a = ground("http://example.org/a", "http://example.org/1");
+        let (_s, _src, repo) = exported_repo(std::slice::from_ref(&a));
+        let (_d, dst) = open_temp_dataset();
+        let handle = dst.clone();
+        let stray = ground("http://example.org/stray", "http://example.org/x");
+        let stray_in_hook = stray.clone();
+        let opts = GitImportOptions {
+            before_effect: Some(GitEffectHook(Arc::new(move |stage| {
+                if stage == GitImportStage::Merge {
+                    insert_all(
+                        &handle.branch("git/origin/main").unwrap(),
+                        std::slice::from_ref(&stray_in_hook),
+                    );
+                }
+                Ok(())
+            }))),
+            ..ff_opts()
+        };
+        let err = dst.import_git_ref(repo.path(), &opts).unwrap_err();
+        assert!(err.to_string().contains("head"), "{err}");
+        let main: HashSet<Quad> = collect_dataset_quads(&dst).unwrap().into_iter().collect();
+        assert!(!main.contains(&stray));
     }
 }

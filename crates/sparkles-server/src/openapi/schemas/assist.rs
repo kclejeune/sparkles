@@ -14,6 +14,115 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     graphrag(put);
     evidence(put);
     jobs(put);
+    git_sync(put);
+}
+
+/// The bodies of F25 Phase 3: Git sync configuration, triggers and webhook answers.
+fn git_sync(put: &mut dyn FnMut(&str, J)) {
+    let policy = with_desc(
+        string_enum(&["none", "fast-forward", "merge"]),
+        "What follows the tracking branch's update. `fast-forward` merges only while the target has no change of its own since the merge base, and `merge` makes an F09 three-way merge.",
+    );
+    put(
+        "GitSyncWebhook",
+        doc(
+            closed(
+                &["signingSecret"],
+                json!({
+                    "enabled": with_desc(boolean(), "Whether deliveries are accepted (default true)."),
+                    "signingSecret": closed(&["secret"], json!({ "secret": with_desc(string(), "The name of a server secret. Inline secret values are refused.") })),
+                    "signatureScheme": with_desc(string_enum(&["auto", "github", "standard"]), "GitHub `X-Hub-Signature-256`, Standard Webhooks, or either (default `auto`)."),
+                    "maxTimestampSkewSecs": with_desc(json!({ "type": "integer", "minimum": 1, "maximum": 3600 }), "The replay window of a Standard Webhooks timestamp (default 300)."),
+                    "jobDefinition": with_desc(string(), "The durable job definition of the remote's runs (default `git-sync`)."),
+                }),
+            ),
+            "A remote's inbound webhook.",
+            "git-sync",
+        ),
+    );
+    put(
+        "GitSyncRemote",
+        doc(
+            closed(
+                &["repoPath"],
+                json!({
+                    "repoPath": with_desc(string(), "The repository, relative to the server's `--git-sync-root`, without `.` or `..`."),
+                    "fetchRemote": with_desc(string(), "The name of a remote configured in that repository, fetched before each import. URLs are refused."),
+                    "defaultRef": with_desc(string(), "The ref a trigger imports when it names none (default `main`, meaning `refs/heads/main`)."),
+                    "allowedRefs": with_desc(strings(), "The refs triggers may import. A trailing `*` makes a prefix. When empty, only `defaultRef`."),
+                    "targetBranch": with_desc(string(), "The Sparkles branch merged into (default `main`). It cannot be a `git/` branch."),
+                    "mergePolicy": policy.clone(),
+                    "conflictScope": with_desc(string_enum(&["cell", "subject", "quad"]), "The conflict granularity of a `merge`."),
+                    "onConflict": with_desc(string_enum(&["ours", "theirs", "union"]), "The rule that settles conflicts. Without it, a conflicting merge fails."),
+                    "webhook": sref("GitSyncWebhook"),
+                }),
+            ),
+            "One remote of a dataset's Git sync configuration.",
+            "git-sync",
+        ),
+    );
+    put(
+        "GitSyncConfig",
+        doc(
+            closed(
+                &["formatVersion"],
+                json!({
+                    "formatVersion": with_desc(json!({ "const": 1 }), "The version of `git-sync.json`. Other versions are refused."),
+                    "remotes": with_desc(json!({ "type": "object", "maxProperties": 64, "additionalProperties": sref("GitSyncRemote") }), "The remotes by name."),
+                }),
+            ),
+            "A dataset's Git sync configuration (`git-sync.json`).",
+            "git-sync",
+        ),
+    );
+    put(
+        "GitSyncTrigger",
+        doc(
+            closed(
+                &[],
+                json!({
+                    "gitRef": with_desc(string(), "The ref to import, which the remote must allow (default its `defaultRef`)."),
+                    "idempotencyKey": with_desc(json!({ "type": "string", "minLength": 1, "maxLength": 256 }), "Scoped to the caller and the remote. A repeated key answers the first run."),
+                }),
+            ),
+            "A manual sync of a remote.",
+            "git-sync",
+        ),
+    );
+    put(
+        "GitSyncReceipt",
+        doc(
+            closed(
+                &["run", "replayed", "remote", "gitRef", "trackingBranch"],
+                json!({
+                    "run": with_desc(json!({ "type": "string", "format": "uuid" }), "The durable job run."),
+                    "replayed": with_desc(boolean(), "Whether the trigger or delivery was already accepted."),
+                    "remote": string(),
+                    "gitRef": with_desc(string(), "The full ref the run imports."),
+                    "trackingBranch": with_desc(string(), "The `git/<remote>/<ref>` branch the run updates."),
+                }),
+            ),
+            "The receipt of an accepted sync.",
+            "git-sync",
+        ),
+    );
+    put(
+        "GitSyncWebhookAck",
+        doc(
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": boolean(),
+                    "event": with_desc(string(), "The GitHub event of a ping or an ignored event."),
+                    "ignored": boolean(),
+                    "reason": with_desc(string_enum(&["unsupported-event", "ref-deleted", "ref-not-allowed"]), "Why no run was made."),
+                    "gitRef": string(),
+                },
+            }),
+            "The answer to an authenticated delivery that makes no run: a ping, an event other than a push, a deleted ref or a ref outside the allowlist.",
+            "git-sync",
+        ),
+    );
 }
 
 pub(super) fn jobs(put: &mut dyn FnMut(&str, J)) {

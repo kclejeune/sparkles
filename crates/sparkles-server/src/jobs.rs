@@ -76,7 +76,60 @@ fn caller(st: &AppState, name: &str, p: &Principal) -> Caller {
     }
 }
 
-fn has_durable_identity(p: &Principal) -> bool {
+/// Git sync runs (kind `git-import`) are submitted and claimed only by the Git sync
+/// routes and their worker (F25 Phase 3), never through the generic routes.
+fn reserved_kind() -> crate::http::ApiError {
+    err_code(
+        StatusCode::FORBIDDEN,
+        "reserved-job-kind",
+        "runs of kind git-import are submitted through /$/git-sync and run by the server",
+    )
+}
+
+fn refuse_reserved_definition(ds: &sparkles::Dataset, definition: &str) -> ApiResult<()> {
+    let settings = ds.jobs().settings()?.settings;
+    if settings
+        .definitions
+        .get(definition)
+        .is_some_and(|d| d.kind == sparkles::jobs::KIND_GIT_IMPORT)
+    {
+        return Err(reserved_kind());
+    }
+    Ok(())
+}
+
+/// The definitions a generic claim may take: those it names or, when it names none,
+/// every definition that is not reserved. `None` when nothing is left to claim.
+fn generic_claim_definitions(
+    jobs: &sparkles::jobs::Jobs,
+    asked: &[String],
+) -> ApiResult<Option<Vec<String>>> {
+    let settings = jobs.settings()?.settings;
+    let reserved = |name: &String| {
+        settings
+            .definitions
+            .get(name)
+            .is_some_and(|d| d.kind == sparkles::jobs::KIND_GIT_IMPORT)
+    };
+    if asked.iter().any(reserved) {
+        return Err(reserved_kind());
+    }
+    if !asked.is_empty() {
+        return Ok(Some(asked.to_vec()));
+    }
+    if !settings.definitions.keys().any(reserved) {
+        return Ok(Some(Vec::new()));
+    }
+    let open: Vec<String> = settings
+        .definitions
+        .keys()
+        .filter(|n| !reserved(n))
+        .cloned()
+        .collect();
+    Ok((!open.is_empty()).then_some(open))
+}
+
+pub(crate) fn has_durable_identity(p: &Principal) -> bool {
     p.info.static_token
         || (p.info.token_id.is_none()
             && matches!(p.kind, Kind::Local | Kind::Anonymous | Kind::User))
@@ -226,6 +279,7 @@ async fn submit(
         retry_of: None,
     };
     let s = blocking(move || {
+        refuse_reserved_definition(&ds.dataset, &submission.definition)?;
         Ok(ds.dataset.jobs().submit_with_delivery_authority(
             &submission,
             &c,
@@ -305,7 +359,14 @@ async fn claim(
     };
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
-    let claimed = blocking(move || Ok(ds.dataset.jobs().claim(&r.definitions, &c)?)).await?;
+    let claimed = blocking(move || {
+        let jobs = ds.dataset.jobs();
+        let Some(definitions) = generic_claim_definitions(&jobs, &r.definitions)? else {
+            return Ok(None);
+        };
+        Ok(jobs.claim(&definitions, &c)?)
+    })
+    .await?;
     match claimed {
         Some(claimed) => Ok(Json(json!(claimed)).into_response()),
         None => Ok(StatusCode::NO_CONTENT.into_response()),
@@ -558,6 +619,12 @@ async fn retry(
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
     let s = blocking(move || {
+        let jobs = ds.dataset.jobs();
+        if let Some(view) = jobs.get(id, &c)?
+            && view.kind == sparkles::jobs::KIND_GIT_IMPORT
+        {
+            return Err(reserved_kind());
+        }
         Ok(ds.dataset.jobs().retry_with_delivery_authority(
             id,
             &r.idempotency_key,
@@ -740,7 +807,7 @@ async fn delete_recurring(
 
 /// Only identities whose grants can be resolved without a submitted credential
 /// may authorize work when the submitting request is gone.
-fn durable_principal(st: &AppState, id: &str) -> Option<Principal> {
+pub(crate) fn durable_principal(st: &AppState, id: &str) -> Option<Principal> {
     #[cfg(feature = "auth")]
     if let Some(auth) = &st.auth {
         let name = id.strip_prefix("urn:x-sparkles:principal:")?;
