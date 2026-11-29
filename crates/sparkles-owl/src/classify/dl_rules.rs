@@ -3158,10 +3158,12 @@ pub fn promote() -> bool {
 /// conclusion with an empty body over constants to the root in place of storing it, item
 /// 804's promotion: the run has the root, promotion is on, and the context has the empty
 /// core, takes no fact and holds no negative assumption.
+pub(super) fn can_promote(dx: &DlIx, st: &State) -> bool {
+    dx.root.is_some() && promote() && dl(st).is_some_and(|x| x.empty_core && x.neg.is_empty())
+}
+
 fn promotes(dx: &DlIx, st: &State) -> bool {
-    dx.root.is_some()
-        && promote()
-        && dl(st).is_some_and(|x| x.empty_core && !x.taking_fact && x.neg.is_empty())
+    can_promote(dx, st) && dl(st).is_some_and(|x| !x.taking_fact)
 }
 
 /// Whether the at-least conjunctions of item 728's clauses rank below every class, which
@@ -4805,6 +4807,41 @@ pub(super) fn rooted_subsumed_active<S: Sink + ?Sized>(
 /// while removing repeated and subsumed conclusions from the work count.
 pub(super) const SUBSUME_WORK_READS: usize = 8 * WORK_READS;
 
+/// Accrues `reads` from a skipped subsumed candidate (or a cached `dead_t1` equality skip)
+/// into the activation's carried remainder (`Sink::subsumed_reads`, falling back to `rem`
+/// for synthetic sinks), billing one unit of Tier D work per [`SUBSUME_WORK_READS`] reads
+/// (and counting root work when `root` is set), then polling `out.go_on()` when work is
+/// billed. Returns `false` if the run stops.
+#[inline]
+pub(super) fn bill_subsumed_reads<S: Sink>(
+    root: bool,
+    reads: usize,
+    out: &mut S,
+    rem: &mut usize,
+) -> bool {
+    let added = reads.max(1);
+    let total = match out.subsumed_reads() {
+        Some(cell) => cell.get().saturating_add(added),
+        None => rem.saturating_add(added),
+    };
+    let charge = total / SUBSUME_WORK_READS;
+    let carry = total % SUBSUME_WORK_READS;
+    match out.subsumed_reads() {
+        Some(cell) => cell.set(carry),
+        None => *rem = carry,
+    }
+    if charge > 0 {
+        if root {
+            out.dl().count_root(charge);
+        }
+        out.worked(charge);
+        if !out.go_on() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether `st`'s store holds a live non-marker clause `s` that stably subsumes the sorted,
 /// deduplicated clause `(body, head)` in a rooted non-counting run (item 1435), so that
 /// deriving `(body, head)` — or any extension of it by additional body/head literals — is
@@ -4875,14 +4912,16 @@ pub(super) fn stably_subsumed_with<S: Sink>(
                             return None;
                         }
                         *r += 1;
-                        if l.kind() == X
-                            && !st.subs.contains(&l.atom())
-                            && ix
-                                .disjoint_of(ix.head(l.atom()))
-                                .iter()
-                                .any(|set| st.disj.get(set).is_some_and(|&m| m != l.atom()))
-                        {
-                            return Some(false);
+                        if l.kind() == X && !st.subs.contains(&l.atom()) {
+                            for set in ix.disjoint_of(ix.head(l.atom())) {
+                                if !m.read(1, o) {
+                                    return None;
+                                }
+                                *r += 1;
+                                if st.disj.get(set).is_some_and(|&member| member != l.atom()) {
+                                    return Some(false);
+                                }
+                            }
                         }
                     }
                 }
@@ -4905,27 +4944,8 @@ pub(super) fn stably_subsumed_with<S: Sink>(
                 Some(true)
             })?
     };
-    if hit {
-        let added = reads.max(1);
-        let total = match out.subsumed_reads() {
-            Some(cell) => cell.get().saturating_add(added),
-            None => rem.saturating_add(added),
-        };
-        let charge = total / SUBSUME_WORK_READS;
-        let carry = total % SUBSUME_WORK_READS;
-        match out.subsumed_reads() {
-            Some(cell) => cell.set(carry),
-            None => *rem = carry,
-        }
-        if charge > 0 {
-            if root {
-                out.dl().count_root(charge);
-            }
-            out.worked(charge);
-            if !out.go_on() {
-                return None;
-            }
-        }
+    if hit && !bill_subsumed_reads(root, reads, out, rem) {
+        return None;
     }
     Some(hit)
 }
@@ -5476,7 +5496,7 @@ fn fold_single<S: Sink, D: Deriver>(
         }
         return true;
     }
-    if rooted_subsumed_active(ix, st, root, guard) {
+    if !lists.is_empty() && rooted_subsumed_active(ix, st, root, guard) {
         match stably_subsumed_with(ix, st, root, &base.0, &base.1, guard, sub_meter, sub_rem) {
             Some(true) => return true,
             Some(false) => {}
@@ -6695,20 +6715,30 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
     }
     if let Some(x) = ds_admit(st, out) {
         let unit_fact = incoming_unit_fact && body.is_empty() && head.len() == 1;
-        // Exact unmodified root clause delivered by `rpred_c` (unit or multi-head).
+        // Exact unmodified root clause delivered by `rpred_c` (unit or multi-head);
+        // `Stored::from_root` is needed only in promoting contexts with `rooted_subsumed`
+        // enabled (item 1435), while forwarded units also verify `exact_root` (item 1061).
+        let need_from_root = out.dl().rooted_subsumed
+            && !dx.counting
+            && dx.root.is_some()
+            && promote()
+            && x.empty_core
+            && x.neg.is_empty();
         let exact_root = incoming_root_clause
             && body.is_empty()
             && !head.is_empty()
+            && (need_from_root || (out.dl().forwards_facts() && unit_fact))
             && x.taking_root_id
                 .is_some_and(|id| out.dl().table.get(id).head() == head.as_slice());
+        let is_from_root = exact_root && need_from_root;
         // the root's id goes with the unit only when forwarding is on and the stored clause
         // is the root's own unit
         let root_id = x
             .taking_root_id
             .filter(|_| out.dl().forwards_facts() && unit_fact && exact_root);
-        let _ = x
-            .store
-            .add_parts_admitted_with_fact(body, head, unit_fact, exact_root, root_id, out);
+        let _ =
+            x.store
+                .add_parts_admitted_with_fact(body, head, unit_fact, is_from_root, root_id, out);
     }
 }
 

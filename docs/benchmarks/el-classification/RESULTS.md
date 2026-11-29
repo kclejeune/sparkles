@@ -340,28 +340,30 @@ describes the key and promotion reductions.
 
 ## Pre-derivation subsumption pruning in rooted runs
 
-This Boat census is an approximate working development measurement of derived work,
+This Boat census is an approximate working development measurement of counted work,
 completion coverage and HermiT agreement for item 1435. Published benchmark-host numbers
 keep their own run records. Release builds of `el_classify` used Rust 1.99.1 and
-Boxington 1.29.1 on Boat worker `bx_dc4ft2az`, comparing baseline `99691a71` against the
-item 1435 build under the default 524,288-conclusion cap against HermiT 1.4.5.519.
+Boxington 1.29.1 on Boat worker `bx_dc4ft2az`, comparing baseline `99691a71` against
+commit `e807f626` (`crates` tree `9e0f1b92`) under the default 524,288 counted-work cap
+against HermiT 1.4.5.519.
 
 On `s1-g1-112` with shared facts and constant merging, traced derived conclusions drop
 from 291,963 to 24,508 (91.6% fewer), including `rpredc` from 63,320 to 2,304,
 `eq:fc>c` from 47,596 to 447, `eq:fx>c` from 17,040 to 560 and `onrole` from 32,225 to
-1,503. Five-run median times and counts match HermiT's taxonomy and hold 21,975 stored
-clauses in both arms.
+1,503. Classifier outputs match HermiT's taxonomy and were observed to hold 21,975 stored
+clauses in both arms. The table reports counted work and five-run median wall times.
 
-| Mode on `s1-g1-112` | Baseline work | Item 1435 work | Baseline median, ms | Item 1435 median, ms | Stored clauses |
+| Mode on `s1-g1-112` | Baseline counted work | `e807f626` counted work | Baseline median, ms | `e807f626` median, ms | Observed `dl_stored` |
 |---|---:|---:|---:|---:|---:|
 | Shared facts and merge, 1T | 292,638 | 93,569 | 256.7 | 222.4 | 21,975 in both |
 | Shared facts and merge, 4T eager | 292,638 | 93,569 | 260.1 | 226.0 | 21,975 in both |
 
-Across the rooted cohorts (2,228 runs in total), zero completed runs lose HermiT
-agreement, zero one-thread cohort runs change `dl_stored`, and `SPARKLES_ROOTED_SUBSUMED=0`
-restores exact baseline counts.
+Across the 2,052 displayed rooted cohort runs (450 × 4 on `gen`, 50 × 2 on `shoi` and
+76 × 2 on the `dl1061` family), zero completed runs lose HermiT agreement, zero
+one-thread cohort runs were observed to change `dl_stored`, and
+`SPARKLES_ROOTED_SUBSUMED=0` restores exact baseline counts.
 
-| Cohort and mode | Completed, base -> tip | Total work change | HermiT diffs |
+| Cohort and mode | Completed, base -> `e807f626` | Counted work change | HermiT diffs |
 |---|---:|---:|---:|
 | `gen` (450 files), shared facts and merge, 1T | 416 -> 420 | -64.1% | 0 new |
 | `gen` (450 files), shared facts and merge, 4T eager | 416 -> 420 | -64.4% | 0 new |
@@ -373,10 +375,10 @@ restores exact baseline counts.
 | `dl1061` family (76 files), plain rooted, 1T | 76 -> 76 | -46.7% | 0 |
 
 On the 206 readable ORE 2015 DL development files, default classification keeps all 130
-completions with identical work (11,014,292) and zero taxonomy differences. Forced rooted
-classification with shared facts and merging keeps all 141 completions and zero taxonomy
-differences while cutting total work from 16,054,421 to 15,259,228 (-5.0%). On GO and
-ChEBI lite, taxonomies are identical. The [F24 argument](../../specs/F24-owl-classification/SPEC.md#item-1435-pre-derivation-subsumption-pruning-in-rooted-runs)
+completions with identical counted work (11,014,292) and zero taxonomy differences.
+Forced rooted classification with shared facts and merging keeps all 141 completions and
+zero taxonomy differences while cutting total counted work from 16,054,421 to 15,259,228
+(-5.0%). On GO and ChEBI lite, taxonomies are identical. The [F24 argument](../../specs/F24-owl-classification/SPEC.md#item-1435-pre-derivation-subsumption-pruning-in-rooted-runs)
 records the soundness proof and billing rule.
 
 The public fixture comparison ran one cautious thread and four eager threads.

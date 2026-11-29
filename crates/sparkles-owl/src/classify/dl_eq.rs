@@ -789,6 +789,7 @@ impl Eqs<'_> {
         let mut seen = [RTerm::X; 4];
         let mut seen_len = 0usize;
         let mut made = Vec::new();
+        let mut sub_rem = 0usize;
         for &t in &ts[..n] {
             let mut look = [t, RTerm::X];
             let mut look_len = 1usize;
@@ -828,7 +829,6 @@ impl Eqs<'_> {
                 let prune_subsumed = rooted_subsumed_active(self.ix, st, self.root, guard);
                 let mut dead_t1 = [RTerm::X; 16];
                 let mut dead_len = 0usize;
-                let mut sub_rem = 0usize;
                 for &i in by.eqs.get(&s1).into_iter().flatten() {
                     if poll_scan && !scan.read(1, guard) {
                         return false;
@@ -853,7 +853,14 @@ impl Eqs<'_> {
                             continue;
                         }
                         if prune_subsumed && dead_t1[..dead_len].contains(&t1) {
-                            if !scan.read(1, guard) {
+                            if !scan.read(1, guard)
+                                || !super::dl_rules::bill_subsumed_reads(
+                                    self.root,
+                                    1,
+                                    guard,
+                                    &mut sub_rem,
+                                )
+                            {
                                 return false;
                             }
                             continue;

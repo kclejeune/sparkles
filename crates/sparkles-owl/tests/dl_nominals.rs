@@ -6028,7 +6028,7 @@ fn split_export_edge_cases_hidden_nominals_declared_individuals_and_leaves() {
     }
 
     // 2. Hidden-only nominal inconsistency (anonymous witness `_:w` forced into an
-    //    unsatisfiable class inside leaf `a1 == a2` while consistent in leaf `a1 != a2`),
+    //    unsatisfiable class inside leaf `a2 == a3` while consistent in leaf `a2 != a3`),
     //    AND branch-specific all-inconsistent ontology (0 consistent leaves AFTER a real
     //    fork!) where declared-only `:ghost` belongs to every class (including `owl:Nothing`).
     {

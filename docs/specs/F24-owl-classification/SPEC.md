@@ -8887,25 +8887,39 @@ caches `t1` for that premise so further equalities with the same `t1` are skippe
 constant time. The rule is on by default in rooted runs without counting, and
 `SPARKLES_ROOTED_SUBSUMED=0` turns it off so the run restores the earlier derivations.
 
-In a saturation that completes, the rule leaves the stored clauses of every context
-unchanged. Let `(body, head)` be a sorted, deduplicated candidate clause and let
-`s = (B_s → H_s)` be a live non-marker clause of the context's store with `B_s ⊆ body`
-and `H_s ⊆ head`. Leaving `(body, head)` out leaves every store unchanged when
-`derive` cannot simplify `(body, head)` into a clause that `s` fails to subsume and
-cannot trigger an external side effect that `s` does not already cover.
+In a saturation that completes, the rule preserves the live stored clause set and
+taxonomic outputs of every context. Let `(body, head)` be a sorted, deduplicated
+candidate clause and let `s = (B_s → H_s)` be a live non-marker clause of the context's
+store with `B_s ⊆ body` and `H_s ⊆ head`. Leaving `(body, head)` out preserves the live
+clauses of every store when `derive` cannot simplify `(body, head)` into a clause that
+`s` fails to subsume and cannot trigger an external side effect that `s` does not
+already cover. Because omitting subsumed choices happens before a product stage enters
+`next`, it can keep a stage at or below the 4,096-choice buffering threshold so pairwise
+`prune` drops wider choices before store insertion rather than letting later smaller
+clauses retire them. That can change retired slot counts in `dl_stored` without
+changing any live clause set or taxonomy.
 
-1. In the root, `dl_root::derive` removes only `⊥` head atoms and `⊤` body atoms and
-   drops tautologies. Stored non-marker clauses hold no `⊥` head atom and no `⊤` body
-   atom, so `B_s` and `H_s` survive intact and `s` subsumes the simplified clause before
-   store insertion.
-2. In a non-root context, `dl_rules::derive` removes `X(⊤)` and `X(a)` with `a ∈ st.subs`
-   from the body, and under `dx.order` removes `X(a)` with `a ∉ st.subs` from the head
-   when a disjoint class already lies in `st.disj`. The check rejects any subsumer `s`
-   whose body holds `X(⊤)` or `X(a)` with `a ∈ st.subs`, or whose head holds such a
-   disjoint `X(a)` when `dx.order` is set. Every literal of `B_s` and `H_s` therefore
-   survives `derive`'s simplifications. Because `st.subs` and `st.disj` grow
-   monotonically and every checked conclusion is derived in the same step, the stability
-   test holds until the clause would reach the store.
+1. In the root, `dl_root::derive` strips irreflexive role loops via
+   `simplify_irreflexive`, removes `XLit::Atom(TOP, _)` body atoms and
+   `XLit::Atom(BOTTOM, _)` head atoms, and drops tautologies and `XLit::Atom(TOP, _)`
+   heads. Live stored non-marker clauses hold none of those stripped literals, so `B_s`
+   and `H_s` survive intact and `s` subsumes the simplified clause before store
+   insertion.
+2. In a non-root context, `dl_rules::derive` strips irreflexive role loops via
+   `simplify_irreflexive`, removes `x.neg` classes from the head, removes `X(⊤)`,
+   `XLit::Atom(TOP, _)` and `X(a)` with `a ∈ st.subs` from the body, drops `BOTTOM` and
+   `XLit::Atom(BOTTOM, _)` from the head, drops tautologies and `TOP` or
+   `XLit::Atom(TOP, _)` heads, and under `dx.order` removes `X(a)` with `a ∉ st.subs`
+   from the head when a disjoint class already lies in `st.disj`. Negative assumptions
+   in `x.neg` are fixed at context initialization in `init_test` before any clause enters
+   `x.store`, so live non-marker stored clauses hold no `x.neg` literal, no irreflexive
+   role loop, no `BOTTOM` atom and no `XLit::Atom(TOP, _)` or `XLit::Atom(BOTTOM, _)`
+   atom. The stability check also rejects any subsumer `s` whose body holds `X(⊤)` or
+   `X(a)` with `a ∈ st.subs`, or whose head holds a disjoint `X(a)` when `dx.order` is
+   set. Every literal of `B_s` and `H_s` therefore survives `derive`'s simplifications.
+   Because `st.subs` and `st.disj` grow monotonically and every checked conclusion is
+   derived in the same step, the stability test holds until the clause would reach the
+   store.
 3. For exits outside the store, a candidate that simplifies to the empty clause `→ ⊥` or
    a unit over `x` (`→ X(a)`) can be subsumed only by `→ ⊥` or `→ X(a)` itself. Neither
    resides in a live non-bottom store once `derive` records units over `x` in `st.subs`
@@ -8914,11 +8928,12 @@ cannot trigger an external side effect that `s` does not already cover.
 4. In a context that promotes empty-body ground clauses to the root (`promotes(dx, st)`),
    an empty-body all-ground subsumer `s` is accepted only when `s.fact` or `s.from_root`
    holds. `Stored::from_root` is set, or upgraded in place on an exact live match, only
-   when `rpred_c` delivers an unmodified empty-body clause whose head matches its entry
-   in `DlRun::table`. Because the root already holds `s` or a stronger clause that
-   retired it, item 1228's root subsumption check discards the promoted fact. Pruning is
-   disabled while `taking_fact` or `taking_root_id.is_some()` holds so incoming root
-   facts still reach the store and upgrade `fact`, `from_root` and `root_id` in place.
+   in promoting contexts when `rooted_subsumed` is active and `rpred_c` delivers an
+   unmodified empty-body clause whose head matches its entry in `DlRun::table`. Because
+   the root already holds `s` or a stronger clause that retired it, item 1228's root
+   subsumption check discards the promoted fact. Pruning is disabled while `taking_fact`
+   or `taking_root_id.is_some()` holds so incoming root facts still reach the store and
+   upgrade `fact`, `from_root` and `root_id` in place.
 5. Counting runs disable the rule because counting's `derive` can strengthen a clause
    with a witness inequality before store lookup.
 6. Across `fold` stages, any live clause `s` that stably subsumes a partial union
@@ -8929,37 +8944,47 @@ Each `Cand` entry packs saturating `u8` body and head lengths into its existing 
 without changing its 16-byte size, and `Stored` packs `from_root` into its existing
 padding without changing its 64-byte size. `Store::subsumed_where_with` checks empty-head
 clauses through `self.empty` and `self.by_anchor`, tests live units in `O(|head|)` using
-the tail entry of `by_last[l]`, and scans `by_last` in reverse head order bounded by
-`head_len <= k + 1` and `body_len <= body.len()`. Every probe runs through `Meter` so
-cancellation and deadlines stop long checks promptly. Skipped checks accrue their
-non-empty-head reads (independent of `anchor_contradictions`) in per-activation
-`ActivationMeter::sub_reads` and bill one unit of work per `SUBSUME_WORK_READS = 128`
-reads (`8 * WORK_READS`), polling `out.go_on()` on each billed charge so runaway
-ontologies remain bounded without stalling.
+the tail entry of `by_last[l]`, skips buckets whose live tail unit already failed `ok`,
+and scans the remaining `by_last` buckets in reverse head order bounded by
+`head_len <= k + 1` and `body_len <= body.len()`. Every bucket scan, `subset_with`
+query-side advance and disjoint-set stability lookup runs through `Meter` so cancellation
+and deadlines stop long checks promptly and account for the reads actually performed.
+Exact-root provenance upgrades in `Store::add_parts_admitted_covered_with_fact` reuse a
+single metered empty-body lookup (`subsumer_empty_body_metered`) that stops on the first
+live subsumer, distinguishing the unique live exact duplicate from a strict live subsumer
+without a second scan and propagating any refused check through `Store::interrupted`.
+Skipped subsumption checks and `dead_t1` cached equality skips accrue their reads
+(independent of `anchor_contradictions`) in per-activation `ActivationMeter::sub_reads`
+and bill one unit of counted work per `SUBSUME_WORK_READS = 128` reads (`8 * WORK_READS`),
+preserving root work accounting and polling `out.go_on()` on each billed charge so
+runaway ontologies remain bounded without stalling.
 
-On Boat worker `bx_dc4ft2az` (Rust 1.99.1, Boxington 1.29.1, baseline `99691a71`), with
-shared facts and constant merging enabled on `s1-g1-112`, the traced conclusions drop
-from 291,963 to 24,508 (91.6% fewer), with `rpredc` falling from 63,320 to 2,304,
-`eq:fc>c` from 47,596 to 447, `eq:fx>c` from 17,040 to 560 and `onrole` from 32,225 to
-1,503. Counted work drops from 292,638 to 93,569 (-68.0%) on both one thread and four
-eager threads while `dl_stored` remains 21,975, HermiT parity holds, and the five-run
-median classification time drops from 256.7 to 222.4 ms on one thread (-13.4%) and from
-260.1 to 226.0 ms on four eager threads (-13.1%). Setting `SPARKLES_ROOTED_SUBSUMED=0`
-restores 292,638 work and 21,975 stored clauses. Across the 450 generated inputs of item
-805, completions within the 524,288 bound rise from 416 to 420 (+4: `s1-g1-016`,
-`s1-g1-065`, `s2-g2-184`, `s2-g2-266`) under shared facts and merging on both one thread
-and four eager threads with 64.1% to 64.4% less work, and from 401 to 411 (+10) on one
-thread and 398 to 410 (+12) on four eager threads without shared facts or merging with
-71.8% to 72.0% less work. All 50 `shoi` fixtures (with merging and splitting) and all 76
-`dl1061` family files finish with HermiT's taxonomies and 11.0% to 46.7% less work, with
-zero stored-clause differences on one thread and zero new HermiT differences across all
-2,228 cohort runs. On the 206 readable ORE 2015 DL development files, default
-classification is unchanged (130 complete, identical work and taxonomies), and forced
-rooted classification with shared facts and merging keeps all 141 completions and zero
-taxonomy differences while reducing work by 5.0%; on `ore_ont_15421.owl`, every one of
-the 110,418 processed clauses and 83,686 sent clauses matches baseline identically (with
-`dl_stored` identical at 119,926 without merge restarts and differing only in retired
-pre-merge slots when merging restarts). GO and ChEBI lite remain taxonomy-identical.
+On Boat worker `bx_dc4ft2az` (Rust 1.99.1, Boxington 1.29.1), a census comparing baseline
+`99691a71` against commit `e807f626` (`crates` tree `9e0f1b92`) with shared facts and
+constant merging enabled on `s1-g1-112` reduced traced conclusions from 291,963 to
+24,508 (91.6% fewer), with `rpredc` falling from 63,320 to 2,304, `eq:fc>c` from 47,596
+to 447, `eq:fx>c` from 17,040 to 560 and `onrole` from 32,225 to 1,503. Counted work
+dropped from 292,638 to 93,569 (-68.0%) on both one thread and four eager threads while
+observed `dl_stored` stayed at 21,975, HermiT parity held, and the five-run median
+classification time dropped from 256.7 to 222.4 ms on one thread (-13.4%) and from 260.1
+to 226.0 ms on four eager threads (-13.1%). Setting `SPARKLES_ROOTED_SUBSUMED=0` restored
+292,638 counted work and 21,975 stored clauses. Across the 450 generated inputs of item
+805, completions within the 524,288 counted-work bound rose from 416 to 420 (+4:
+`s1-g1-016`, `s1-g1-065`, `s2-g2-184`, `s2-g2-266`) under shared facts and merging on
+both one thread and four eager threads with 64.1% to 64.4% less counted work, and from
+401 to 411 (+10) on one thread and 398 to 410 (+12) on four eager threads without shared
+facts or merging with 71.8% to 72.0% less counted work. All 50 `shoi` fixtures (with
+merging and splitting) and all 76 `dl1061` family files finished with HermiT's taxonomies
+and 11.0% to 46.7% less counted work, with zero observed `dl_stored` differences on one
+thread and zero new HermiT differences across all 2,052 displayed cohort runs
+(450 × 4 on `gen`, 50 × 2 on `shoi` and 76 × 2 on `dl1061`). On the 206 readable ORE 2015
+DL development files, default classification was unchanged (130 complete, identical
+counted work and taxonomies), and forced rooted classification with shared facts and
+merging kept all 141 completions and zero taxonomy differences while reducing counted
+work by 5.0%. On `ore_ont_15421.owl`, every one of the 110,418 processed clauses and
+83,686 sent clauses matched baseline identically (with `dl_stored` observed identical at
+119,926 without merge restarts and differing only in retired pre-merge slots when merging
+restarted). GO and ChEBI lite remained taxonomy-identical.
 
 #### Item 1075: binary splitting over disjunctive equalities of constants
 
