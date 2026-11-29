@@ -260,6 +260,8 @@ thread_local! {
     static ROOTED_MERGE_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
     static ROOTED_TOP_CASES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// how many times [`top_case_plan`] read the axioms for one that needs counting
+    static TOP_CASES_COUNTING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROOTED_EQ_SPLIT_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
     static ROOTED_EQ_SPLIT_PROBE_TEST: std::cell::Cell<Option<usize>> =
@@ -542,6 +544,39 @@ fn rooted_eq_split_switch() -> bool {
 }
 
 /// Opt in to OWL class-expression cases over the universal object property.
+/// The universal-property cases that split a rooted run under
+/// `SPARKLES_ROOTED_TOP_CASES=1`, within the planner's bounds. They split a run without
+/// counting, and a run that may count but has no axiom that needs counting is such a run
+/// (roadmap item 896). The axioms are read for one that needs counting only after the
+/// planner has accepted them, so the read stays within the planner's bounds on axioms and
+/// entities, and it polls the limits before each axiom.
+fn top_case_plan<'a>(
+    axioms: &[&'a AxiomKind],
+    limits: &Limits,
+) -> Result<Option<dl_top_cases::Plan<'a>>, Error> {
+    if !rooted_top_cases_switch() {
+        return Ok(None);
+    }
+    let Some(plan) = dl_top_cases::Plan::prepare(axioms, limits)?
+        .filter(|p| p.depth() <= split_max_depth() && p.leaves() <= split_max_leaves())
+    else {
+        return Ok(None);
+    };
+    if limits.counting {
+        #[cfg(test)]
+        TOP_CASES_COUNTING_SCANS.with(|n| n.set(n.get() + 1));
+        for &k in axioms {
+            poll(limits)?;
+            if dl_norm::axiom_counts(k, true, &|| poll(limits).is_err())
+                .map_err(|_| poll(limits).err().unwrap_or(Error::Cancelled))?
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(plan))
+}
+
 fn rooted_top_cases_switch() -> bool {
     #[cfg(test)]
     if let Some(on) = ROOTED_TOP_CASES_TEST.with(|c| c.get()) {
@@ -755,8 +790,8 @@ const HORN_MEMORY_FACTOR: usize = 64;
 
 /// What bounds a run: the worker threads, a deadline, a memory budget and a cancellation
 /// check, and the rules it may use. The default has every option off except
-/// [`coverage`](Limits::coverage), [`number_order`](Limits::number_order),
-/// [`dl_steps`](Limits::dl_steps) and
+/// [`coverage`](Limits::coverage), [`counting`](Limits::counting),
+/// [`number_order`](Limits::number_order), [`dl_steps`](Limits::dl_steps) and
 /// [`rooted_marker_repair`](Limits::rooted_marker_repair).
 #[derive(Clone)]
 pub struct Limits {
@@ -847,12 +882,16 @@ pub struct Limits {
     /// starts again in full, as past the bound, and a kept run whose products stay within
     /// it can answer in full where a run that starts again passes it.
     pub dl_attempt_width: Option<usize>,
-    /// whether Tier D counts, which is off by default. A run that counts takes number
-    /// restrictions, functional and inverse functional properties, disjoint properties and
-    /// asymmetric properties into the case analysis, and it is complete for them when it
-    /// finishes within [`dl_work`](Limits::dl_work). On real ontologies it rarely does, so
-    /// a run that does not count leaves those axioms out and reports them, as the
-    /// classifier did before it counted, and costs what that run costs.
+    /// whether Tier D counts, which is on by default (roadmap item 896). A run that counts
+    /// takes number restrictions, functional and inverse functional properties, disjoint
+    /// properties and asymmetric properties into the case analysis, and it is complete for
+    /// them when it finishes within [`dl_work`](Limits::dl_work). An attempt that passes
+    /// that bound or the memory budget starts again without counting, with the attempt
+    /// policy of a run without counting, which leaves those axioms out and reports them,
+    /// so such a classification costs the failed attempt beside what the run without
+    /// counting costs. An ontology without such axioms has no counting attempt, and its
+    /// run is the run without counting. False turns counting off, and
+    /// `SPARKLES_COUNTING=0` turns the default off for diagnostics.
     pub counting: bool,
     /// whether Tier D takes an ontology with individuals or nominals through the root of a
     /// rooted run (F24, "Nominals in the disjunctive rules"), which is off by default. A
@@ -907,7 +946,7 @@ pub struct Limits {
     /// `SPARKLES_ROOTED_EQ_SPLIT=1` turns it on).
     #[doc(hidden)]
     pub rooted_eq_split: bool,
-    /// whether a run without counting that Tier D refuses only for its data
+    /// whether a run that counts no axiom, which Tier D refuses only for its data
     /// properties, or whose Tier D would leave out axioms for their data restrictions,
     /// starts again with every data component on the datatype checker (roadmap item 768,
     /// default on; `SPARKLES_TIERD_DATA=0` turns it off).
@@ -984,7 +1023,7 @@ impl Default for Limits {
             dl_work: None,
             dl_attempt_work: None,
             dl_attempt_width: None,
-            counting: false,
+            counting: counting_on(),
             rooted: false,
             rooted_decline: false,
             rooted_marker_repair: true,
@@ -4524,6 +4563,13 @@ enum DeclineCause {
     Other,
 }
 
+/// Whether [`Limits::default`] counts (roadmap item 896), `SPARKLES_COUNTING=0` turning
+/// the default off for diagnostics.
+fn counting_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_COUNTING").is_none_or(|v| v != "0"))
+}
+
 /// Whether runs may try Tier D with their data on the checker, `SPARKLES_TIERD_DATA=0`
 /// turning it off for comparisons.
 fn tierd_data_on() -> bool {
@@ -5016,11 +5062,18 @@ impl Saturation {
             );
         }
 
-        let top_cases = if rooted_top_cases_switch() && !limits.counting {
-            dl_top_cases::Plan::prepare(axioms, limits)?
-                .filter(|p| p.depth() <= split_max_depth() && p.leaves() <= split_max_leaves())
+        // the leaves of the universal-property cases run without counting, as before the
+        // default counted (roadmap item 896)
+        let top_cases = top_case_plan(axioms, limits)?;
+        let uncounted;
+        let limits = if top_cases.is_some() && limits.counting {
+            uncounted = Limits {
+                counting: false,
+                ..limits.clone()
+            };
+            &uncounted
         } else {
-            None
+            limits
         };
         if !limits.rooted_eq_split && top_cases.is_none() {
             return self.run_merging(
@@ -9612,7 +9665,6 @@ impl Saturation {
         let probe_data = self.dl_data == DataMode::Probe
             && probe_on
             && limits.tierd_data
-            && !limits.counting
             && reduction.is_none()
             && !candidates.is_empty()
             && !limits.el_only
@@ -9622,7 +9674,6 @@ impl Saturation {
         // definitions count only for an unrooted attempt.
         let rooted_capable = allow_rooted
             && (data_attempt || probe_data)
-            && !limits.counting
             && ax.keys.is_empty()
             && horn_share::has_individual(&candidates, &self.interner, &stop).map_err(halt)?;
         // A property disjointness or a datatype definition outside OWL 2 EL counts when an
@@ -9772,8 +9823,16 @@ impl Saturation {
             );
         }
         if (!tier_d || data_candidates) && has_data {
+            // A run that may count but has no axiom that needs counting is a run without
+            // counting, so it keeps the attempt (roadmap item 896).
+            let counts = limits.counting
+                && !self.no_counting
+                && dl_norm::any_counts(candidates.iter().copied(), rooted_data, &stop)
+                    .map_err(halt)?;
             // the refusal, and whether it read what the interner holds
-            let (refused, read_interner) = if !rooted_data && !self.disj_allowed_data(&ax) {
+            let (refused, read_interner) = if counts {
+                (Some("counting"), false)
+            } else if !rooted_data && !self.disj_allowed_data(&ax) {
                 (
                     Some("individuals, functional object properties or top properties"),
                     true,
@@ -9876,7 +9935,9 @@ impl Saturation {
                 limits.max_memory,
                 &stop,
                 dl_norm::Allowed {
-                    counting: limits.counting && !self.no_counting,
+                    // the probe asks for a data attempt only without an axiom that
+                    // counts, and the attempt keeps to that
+                    counting: limits.counting && !self.no_counting && !data_attempt,
                     rooted,
                     order: limits.number_order,
                     automata: limits.dl_automata_level(),
@@ -21549,6 +21610,7 @@ mod tests {
         for dl_steps in [true, false] {
             let (steps, without, answer) = run(Limits {
                 dl_steps,
+                counting: false,
                 ..Limits::default()
             });
             assert!(!steps && without, "steps {dl_steps}");
@@ -28234,6 +28296,7 @@ mod tests {
                 threads: 1,
                 dl_attempt_work: attempt_work,
                 dl_attempt_width: width,
+                counting: false,
                 ..Limits::default()
             };
             let with = Limits {
@@ -29933,6 +29996,7 @@ mod tests {
         let limits = |cap: Option<usize>, rooted: bool| Limits {
             threads: 1,
             rooted,
+            counting: false,
             partial: false,
             // Measure each tier through taxonomy construction. Coverage scratch
             // can put the EL peak above the caps that refuse the Horn build.

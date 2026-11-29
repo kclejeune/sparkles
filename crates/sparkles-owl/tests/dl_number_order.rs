@@ -215,10 +215,12 @@ fn the_order_is_on_by_default_and_the_field_turns_it_off() {
     }
     let (plain, left) = classify(Limits {
         threads: 1,
+        counting: false,
         ..Limits::default()
     });
     let (plain_off, left_off) = classify(Limits {
         threads: 1,
+        counting: false,
         number_order: false,
         ..Limits::default()
     });
@@ -848,10 +850,6 @@ fn check_strategies(body: &str, yes: &[(&str, &str)], no: &[(&str, &str)]) -> Cl
 /// `X ⊑ A`; keeping R1c disabled and certifying filler inclusions preserves `X ⊑ A`.
 #[test]
 fn astra_two_element_countermodel_preserves_x_subsumes_a() {
-    assert!(
-        !Limits::default().counting,
-        "counting must remain opt-in in Phase 1"
-    );
     for transitive in [true, false] {
         let tr = if transitive {
             "TransitiveObjectProperty(:r)"

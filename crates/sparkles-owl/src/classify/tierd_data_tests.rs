@@ -27,6 +27,8 @@ struct Opts {
     all_body: bool,
     cap: Option<usize>,
     threads: usize,
+    /// `counting: false`, where the default counts (roadmap item 896)
+    without_counting: bool,
 }
 
 fn fresh(o: Opts) -> Saturation {
@@ -38,9 +40,11 @@ fn fresh(o: Opts) -> Saturation {
 }
 
 fn limits(o: Opts) -> Limits {
+    let l = Limits::default();
     Limits {
         threads: o.threads.max(1),
-        ..Limits::default()
+        counting: l.counting && !o.without_counting,
+        ..l
     }
 }
 
@@ -150,6 +154,166 @@ fn functional_data_properties_no_longer_keep_tier_d_from_object_unions() {
     let b = baseline(body);
     assert!(!holds(&b, "A", "D"));
     assert!(!b.excluded.is_empty());
+}
+
+/// The default counts (roadmap item 896), and a run with no axiom that needs counting is
+/// a run without counting, so it keeps the data attempt as `counting: false` does. A
+/// maximum inside the filler of a minimum of zero is no such axiom, since the
+/// normalization reads that minimum as `⊤` and never reads its filler. Neither is a
+/// maximum among disjoint classes, which the normalization reads in negative positions
+/// only, though the check of the Horn share still refuses the attempt for such an axiom
+/// with or without counting. Nor is a minimum above one that a disjointness never reads,
+/// since a class that occurs twice is read as `X ⊑ ⊥` and leaves the minimum the only
+/// class that occurs once.
+#[test]
+fn the_default_of_counting_keeps_the_attempt_without_an_axiom_that_counts() {
+    let union = "FunctionalDataProperty(:d)\n\
+         SubClassOf(:A ObjectUnionOf(:B :C))\n\
+         SubClassOf(:B :D)\n\
+         SubClassOf(:C :D)";
+    let ignored = "SubClassOf(:X ObjectSomeValuesFrom(:s \
+         ObjectMinCardinality(0 :r ObjectMaxCardinality(2 :t :Y))))";
+    let disjoint = "DisjointClasses(:X ObjectMaxCardinality(2 :t :Y))";
+    let skipped = "DisjointClasses(:X :X ObjectMinCardinality(2 :r :Y))";
+    match &axioms(skipped)[..] {
+        [AxiomKind::DisjointClasses(cs)] => assert_eq!(cs.len(), 3, "{skipped}"),
+        other => panic!("{skipped}: {other:?}"),
+    }
+    for body in [
+        union.to_string(),
+        format!("{union}\n{ignored}"),
+        format!("{union}\n{skipped}"),
+    ] {
+        let ax = axioms(&body);
+        let all: Vec<&AxiomKind> = ax.iter().collect();
+        let mut answers = Vec::new();
+        for counting in [true, false] {
+            let mut sat = fresh(Opts::default());
+            let l = Limits {
+                counting,
+                ..limits(Opts::default())
+            };
+            let out = sat.saturate(&all, None, &l).unwrap();
+            assert!(
+                sat.dl_data_last,
+                "counting {counting}: the data attempt answers {body}"
+            );
+            assert!(sat.dl_data_why.is_none(), "counting {counting}: {body}");
+            answers.push(answer(&sat, out.consistent, &classes(&body)));
+        }
+        assert!(holds(&answers[0], "A", "D"), "{body}");
+        assert!(answers[0].excluded.is_empty(), "{:?}", answers[0].excluded);
+        assert_eq!(answers[0], answers[1], "{body}");
+        if body.contains(skipped) {
+            assert!(answers[0].unsat.contains("X"), "{:?}", answers[0].unsat);
+        }
+    }
+    for one in [ignored, disjoint, skipped] {
+        let ax = axioms(one);
+        assert!(!counts(&ax[0], false), "{one}");
+    }
+    for one in [ignored, skipped] {
+        assert!(!counts(&axioms(one)[0], true), "{one}");
+    }
+    // the operands that the normalization does read still count
+    for one in [
+        "DisjointClasses(:X :Z ObjectMinCardinality(2 :r :Y))",
+        "DisjointClasses(:X ObjectMinCardinality(2 :r :Y) ObjectMinCardinality(2 :r :Y))",
+        "DisjointClasses(:Z ObjectMinCardinality(2 :r :Y))",
+        "DisjointClasses(:A :Z ObjectMinCardinality(2 :r :Y) :W)",
+        // the minimum sorts first, and its answer waits for the second class that occurs once
+        "DisjointClasses(ObjectMinCardinality(2 :r :Y) ObjectMaxCardinality(1 :t :Z))",
+        "DisjointUnion(:U :X :X ObjectMaxCardinality(2 :t :Y))",
+        "DisjointUnion(:U :X ObjectMaxCardinality(2 :t :Y))",
+        "EquivalentClasses(:X ObjectMaxCardinality(2 :t :Y))",
+    ] {
+        assert!(counts(&axioms(one)[0], false), "{one}");
+    }
+    // a repeated class of a disjoint union is read as `X ⊑ ⊥` only, and an equivalence of
+    // one class reads nothing, nor does a minimum that sorts first and stays the only class
+    // that occurs once beside a repeated one
+    for one in [
+        "DisjointClasses(ObjectMinCardinality(2 :r :Y) \
+         ObjectMaxCardinality(1 :t :Z) ObjectMaxCardinality(1 :t :Z))",
+        "DisjointUnion(:U :X ObjectMaxCardinality(2 :t :Y) ObjectMaxCardinality(2 :t :Y))",
+        "EquivalentClasses(ObjectMaxCardinality(2 :t :Y) ObjectMaxCardinality(2 :t :Y))",
+    ] {
+        assert!(!counts(&axioms(one)[0], false), "{one}");
+    }
+}
+
+/// Whether an axiom needs counting, with a stop check that never stops.
+fn counts(ax: &AxiomKind, rooted: bool) -> bool {
+    dl_norm::axiom_counts(ax, rooted, &|| false).expect("no stop")
+}
+
+/// The test that an axiom needs counting reads the operands of a disjointness in one pass
+/// and calls its stop check inside one wide axiom, both while it reads distinct operands
+/// and while it compares two large repeated ones, so a stop ends it there (roadmap item
+/// 896). The data probe and the normalization of Tier D call it outside the bounds of the
+/// top-case planner.
+#[test]
+fn the_counting_test_stops_inside_a_wide_disjointness() {
+    use ClassExpression as C;
+    use std::cell::Cell;
+    let named = |i: usize| C::Class(Class::new(format!("urn:dt:C{i}")));
+    let wide: Multiset<ClassExpression> = (0..20_000).map(named).collect();
+    let repeat = |c: C| -> Multiset<ClassExpression> { [c.clone(), c].into_iter().collect() };
+    let big = C::ObjectIntersectionOf((0..20_000).map(named).collect());
+    // `(≥2 r.⊤) ⊓ (C0 ⊔ … ⊔ C19999)`, whose minimum the selector reads in a few nodes
+    // and whose comparison with itself reads every class of the union
+    let min = C::ObjectMinCardinality(2, ObjectProperty::new("urn:dt:r").into(), None);
+    let early = C::ObjectIntersectionOf(
+        [
+            C::ObjectIntersectionOf([min].into()),
+            C::ObjectUnionOf((0..20_000).map(named).collect()),
+        ]
+        .into(),
+    );
+    let cases = [
+        (AxiomKind::DisjointClasses(wide.clone()), false),
+        (
+            AxiomKind::DisjointUnion(Class::new("urn:dt:U"), wide),
+            false,
+        ),
+        (AxiomKind::DisjointClasses(repeat(big)), false),
+        (AxiomKind::DisjointClasses(repeat(early)), true),
+    ];
+    for (i, (ax, expected)) in cases.iter().enumerate() {
+        for rooted in [false, true] {
+            let calls = Cell::new(0usize);
+            let never = || {
+                calls.set(calls.get() + 1);
+                false
+            };
+            assert_eq!(
+                dl_norm::axiom_counts(ax, rooted, &never),
+                Ok(*expected),
+                "case {i}"
+            );
+            assert!(calls.get() >= 10, "case {i}: {} stop checks", calls.get());
+            let calls = Cell::new(0usize);
+            let now = || {
+                calls.set(calls.get() + 1);
+                true
+            };
+            assert_eq!(
+                dl_norm::axiom_counts(ax, rooted, &now),
+                Err(super::index::Halt::Stopped),
+                "case {i}"
+            );
+            assert_eq!(calls.get(), 1, "case {i}");
+        }
+    }
+    // the check is shared across the axioms of a probe
+    let few: Vec<AxiomKind> = axioms("SubClassOf(:A :B)\nDisjointClasses(:X :Y)");
+    let calls = Cell::new(0usize);
+    let never = || {
+        calls.set(calls.get() + 1);
+        false
+    };
+    assert_eq!(dl_norm::any_counts(few.iter(), false, &never), Ok(false));
+    assert_eq!(calls.get(), 0);
 }
 
 #[test]
@@ -982,9 +1146,20 @@ fn removing_an_object_maximum_after_a_decline_lets_the_attempt_take_the_run() {
         ),
     ] {
         let body = format!("{body}\n{max}");
-        let seen = edits(&body, Opts::default(), &[(&[], &[max])]);
+        let without = Opts {
+            without_counting: true,
+            ..Opts::default()
+        };
+        let seen = edits(&body, without, &[(&[], &[max])]);
         assert!(!seen[0].0 && seen[0].1.is_some(), "{seen:?}");
         assert!(seen[1].0, "{seen:?}");
+        // a run that counts the maximum asks for no attempt, and so declines none, until
+        // the edit removes it (roadmap item 896)
+        if Limits::default().counting {
+            let seen = edits(&body, Opts::default(), &[(&[], &[max])]);
+            assert!(!seen[0].0 && seen[0].1.is_none(), "{seen:?}");
+            assert!(seen[1].0, "{seen:?}");
+        }
     }
 }
 

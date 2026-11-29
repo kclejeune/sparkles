@@ -1160,12 +1160,14 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     // HermiT and JFact are strict by default, and --strict false answers as before.
     // `reduce` classifies ROBOT's subset of the subclass axioms and the property
     // characteristics, which in irl1 the classifier takes whole, so its input holds a
-    // maximum of two, which needs counting.
+    // maximum on a transitive property, which OWL 2 DL does not allow and the classifier
+    // leaves out.
     std::fs::write(
         dir.join("count.ofn"),
         "Prefix(:=<http://example.org/c#>)
 Ontology(<http://example.org/c>
 Declaration(Class(:A)) Declaration(Class(:B)) Declaration(ObjectProperty(:r))
+TransitiveObjectProperty(:r)
 SubClassOf(:A ObjectMaxCardinality(2 :r :B))
 )
 ",
@@ -2915,4 +2917,50 @@ fn entities_entity_and_inferences_remote_prefix_failure_does_not_fall_through() 
         "expected prefix error on stderr, got: {}",
         err(&o)
     );
+}
+
+/// A minimum of three and a maximum of two `:r` to `:B` on `:A`, which only a run that
+/// counts finds unsatisfiable.
+const COUNTING_CLASH: &str = "Prefix(:=<http://ex.org/>)
+Ontology(<http://ex.org/o>
+Declaration(Class(:A)) Declaration(Class(:B)) Declaration(ObjectProperty(:r))
+SubClassOf(:A ObjectMinCardinality(3 :r :B))
+SubClassOf(:A ObjectMaxCardinality(2 :r :B))
+)
+";
+
+/// The default of counting (roadmap item 896): `sparkles ontology classify` counts, and
+/// `SPARKLES_COUNTING=0` turns the default off for diagnostics, which leaves the number
+/// restrictions out.
+#[test]
+fn classify_counts_by_default() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::write(dir.join("count.ofn"), COUNTING_CLASH).unwrap();
+    let classify = |off: bool| {
+        let mut c = Command::new(BIN);
+        c.args([
+            "ontology",
+            "classify",
+            "count.ofn",
+            "--allow-unsatisfiable",
+            "--format",
+            "json",
+        ])
+        .current_dir(dir)
+        .env_remove("SPARKLES_SERVER")
+        .env_remove("SPARKLES_COUNTING");
+        if off {
+            c.env("SPARKLES_COUNTING", "0");
+        }
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+    };
+    let j = classify(false);
+    assert_eq!(j["complete"], true, "{j}");
+    assert_eq!(j["unsatisfiableCount"], 1, "{j}");
+    let j = classify(true);
+    assert_eq!(j["complete"], false, "{j}");
+    assert_eq!(j["unsatisfiableCount"], 0, "{j}");
 }
