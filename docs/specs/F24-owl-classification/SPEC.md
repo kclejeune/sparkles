@@ -77,6 +77,36 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+Item 1283 builds the journal's Nom rule for the at-most restrictions of a rooted run with
+counting, as [the Nom rule](#the-nom-rule) describes, and lifts the refusal of a nominal,
+an inverse property and an at-most restriction or a functional property that meet in such a
+run. Both minimum and exact cardinalities in negative positions translate through at-most
+restrictions in a rooted run, so Nom handles them too. Without counting the refusal stays.
+With counting off every fixture of items 603,
+712, 897 and 1324 and the `horn_ranges` cases gives the answer it gave before. The census
+of item 1272 found 41 fixtures that the refusal left out, and with counting the rooted run
+now takes 32 of them on one and four threads under both strategies. Every answer is sound
+against HermiT. Seventeen are taken whole within the bounds with HermiT's taxonomy, among
+them `nominal-bounded-count`, `nominal-predecessor-cases` and `sroiq-014`, whose
+inconsistency the run finds. Six leave out other axioms and give HermiT's subsumptions
+between the classes they answer, and nine pass the rooted or counting bound, which item
+1284 follows. The other nine give the same consistency as before and miss
+as many of HermiT's subsumptions. Seven have self restrictions, whose counting item 1285 follows, and `mixed-002` and
+`mixed-007` have data properties beside counting. `sroiq-034` now leaves out an axiom and reports its consistency
+as unknown, where the run that declined found it consistent.
+
+On the ORE 2015 DL development and final sets, the census found 12 and 7 files whose
+rooted run with counting the refusal declined. On four threads with a deadline of 300 s,
+the rooted run of all 19 now starts and passes its rooted or counting bound, which item 1284
+follows. It then starts again without counting and leaves out as many axioms as before on
+16 of them. On `ore_ont_3250` it leaves out 15 axioms in place of 19, and on `ore_ont_10006`
+and `ore_ont_1938` it leaves out the two functional properties in place of 12 axioms and
+answers every class. With the data axioms and the axioms with anonymous individuals
+dropped, the census found 43 files in each set that the refusal declined. Of those 86,
+`ore_ont_178` and `ore_ont_7517` finish within their bounds, whole and complete, where the
+default run left out 2 and 7 axioms; 84 pass a bound, and `ore_ont_13912` is then taken
+whole and complete without counting.
+
 Item 1325 checks the written arity of functional-style class unions and intersections
 independently of operand deduplication. A construct with fewer than two written operands
 is invalid. When the set has one distinct operand, the reader returns that
@@ -992,8 +1022,9 @@ more axioms in a rooted run than by default, and `sroiq-032` was consistent wher
 default run and HermiT find it inconsistent. At 17674a34 they left out 2, 1, 2 and 5 more,
 and the consistency of `sroiq-030` and `sroiq-032` was unknown. All four now give the
 default run's answer on one and four threads under both strategies, and `sroiq-030` and
-`sroiq-032` agree with HermiT on inconsistency and taxonomy. With counting, the three `sroiq`
-fixtures meet the refusal for the Nom rule and give the same answer.
+`sroiq-032` agree with HermiT on inconsistency and taxonomy. With counting, the Nom rule
+opens the rooted run of all three, which finds the inconsistency that HermiT finds, and the
+runs of `sroiq-030` and `sroiq-032` still leave out axioms with self restrictions.
 
 Across the 640 fixtures of item 603, a rooted run at 17674a34 left out an axiom that the
 default run takes on 27 fixtures and missed 1,349 of HermiT's subsumptions, against the
@@ -6654,9 +6685,11 @@ rules above do. When one of them is Horn, the Horn rules take it in a run withou
 option, so a rooted run does not trade that share for its disjunctive axioms. Every axiom
 outside OWL 2 EL then goes to the Horn rules, and the disjunctive axioms are left out and
 reported instead (roadmap item 1286). A run asked to count that passes its bound starts
-again without counting and keeps its disjunctive axioms, as before counting was built. The
-Nom rule with its generated nominals is not built. Nom fires only when a nominal,
-an inverse property and an at-most restriction meet, so the run refuses that interaction. A
+again without counting and keeps its disjunctive axioms, as before counting was built. A
+rooted run with counting has the journal's Nom rule for its at-most restrictions, as
+[the Nom rule](#the-nom-rule) below describes. Nom fires only when a nominal, an inverse
+property and an at-most restriction meet, and the run still refuses that interaction
+without counting. A
 symmetric or inverse functional property counts as an inverse for this test, and so does
 the symmetric property that replaces the universal property.
 
@@ -6705,6 +6738,45 @@ its head is greater.
 | Pred | A successor's clause carries its ground body atoms and its ground head literals to the predecessor unchanged and resolves its other body atoms there. Along an edge that records a constant the predecessor reads `y` as the constant and `x` as `f(u)`, and also resolves the successor's core atoms against its own maximal premises, since such an edge holds only for its constant. |
 | r-Succ | Not used. A context reasons about its own ground literals, as the departure below says, so the root holds no markers. |
 | r-Pred | Only for the root's processed clauses with an empty body, which reach the contexts registered for one of their constants, as below. A root clause with a body stays in the root, where Join resolves its ground body literals. |
+
+#### The Nom rule
+
+An at-most restriction `B ⊑ ≤n S.C` gives the clause `B(x) ∧ S_C(x, z_1) ∧ … ∧ S_C(x,
+z_{n+1}) → ⋁ z_i ≈ z_j` over its qualified role `S_C`, and the ground at-most rule counts
+the neighbours of a constant that one context sees. An element in another context that
+reaches the constant by `S⁻` is one of those neighbours, which no context counts. The
+journal's rule Nom handles it in the context of that element. A premise `Γ₁ → Δ₁ ∨ B(u)`
+with `B(u)` maximal and a premise `Γ₂ → Δ₂ ∨ S_C(u, x)` with the role atom maximal give
+`Γ₁ ∧ Γ₂ → Δ₁ ∨ Δ₂ ∨ x ≈ u_{S·1} ∨ … ∨ x ≈ u_{S·n}`. Each auxiliary constant `u_{S·i}`
+stands for the i-th `S_C`-successor of u, and the clause is sound for that reading, as the
+journal's Definition 6 says. When B is `owl:Thing`, as for a functional or inverse
+functional property, the rule has the second premise alone. The root has no element x and
+takes no Nom inference. Its ground at-most rule counts the auxiliary constants with the
+named ones.
+
+The run numbers the auxiliary constants by their nominal labels, the words over the letters
+`(S_C, i)` of its at-most restrictions whose bound is at most 12, with i up to the largest
+such bound over `S_C`. The
+constants of each depth take the ids after those of every shallower depth, so that a deeper
+constant is greater in the order of constants, as Definition 7 asks, and a constant's id is
+a function of its parent, its role and i alone. Every context thus names one constant with
+one id, the run allocates nothing for the constants and every schedule derives the same
+clauses. An auxiliary constant has no singleton class, is no individual of the answer and
+never takes part in the merge of item 1061 or the split of item 1075. When an auxiliary
+constant first reaches the root through a registration or a promoted ground fact, the root
+seeds the ontology's `owl:Thing` consequences at that constant once so functional,
+inverse-functional and global axioms apply to it as they do to original constants.
+
+The journal bounds the depth of the auxiliary constants by a parameter Λ and proves
+completeness when Λ is at least `2^τ_Su · 2^τ_Pr · ω`, which is far too large to use. The
+run takes Λ = 4, or less when the ids of four levels pass 2^30. A Nom inference whose
+constant has depth Λ is left out, and the run then passes its counting bound and starts
+again without counting, as for any other bound of the counting rules, so that its answer
+never claims a completeness it may lack. The journal's system Sequoia skips a Nom inference
+when the context already holds a clause that equates x with a constant. The run does not
+skip it, since that test has no proof. A bound above 12 on one at-most restriction also
+passes the counting bound, as the ground at-most rule does. The variable
+`SPARKLES_ROOTED_NOM_DEPTH` sets Λ for tests.
 
 The journal's r-Pred sends a root clause without a body to every context. The rooted run
 sends it only to the contexts that hold one of its constants in a maximal literal or in a
@@ -6806,13 +6878,15 @@ The phase's gate is the `dl-o` stratum of the ORE 2015 DL development set, the n
 fixtures that need no counting and the hand cases. Of the six development files in `dl-o`,
 ore_ont_15803 and ore_ont_14924 have no data properties and both name the top object
 property. The other four use data properties and join the gate with item 768. The `dl-oiq`
-stratum needs counting and the Nom rule and joins the gate after item 896. The fixtures in
+stratum needs counting and the Nom rule, which item 1283 builds, and joins the gate after
+item 896. The fixtures in
 the gate are the 50 `shoi` cases, `sroiq-048` and the hand cases `nominal-disjunction`,
 `nominal-ripple`, `nominal-ripple-conditional`, `key-disjunction`, `top-forall` and
 `top-forall-conditional`, each on the rules that take it. Those hand cases that are Horn
 or EL also get a copy with one disjunctive axiom added, so that the rooted run takes them.
 The hand cases `nominal-inverse-max`, `nominal-bounded-count` and
-`nominal-predecessor-cases` need the Nom rule. Every case in the gate runs with counting
+`nominal-predecessor-cases` need the Nom rule and run with counting in the tests of item
+1283. Every other case in the gate runs with counting
 off, on one and four threads, under both strategies, and must equal HermiT's taxonomy and
 consistency. Regressions with one disjunctive axiom added check that an irreflexive
 property beside a nominal is left out while the run takes the rest, that a minimum above

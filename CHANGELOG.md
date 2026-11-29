@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### The Nom rule in rooted classification
+
+A rooted run with counting takes ontologies in which a nominal, an inverse property and an
+at-most restriction or a functional property meet. The journal's Nom rule names the
+elements that reach a bounded constant by auxiliary constants, numbered by depth so that
+every context and schedule names each with one id, and the root seeds the `owl:Thing`
+consequences at each auxiliary constant on its first arrival. A Nom inference past the
+depth bound of four passes the counting bound, and the run then starts again without
+counting. Across the 41 fixtures that the census found refused for this reason, 32 now
+take the rooted run, and 17 of them are taken whole with HermiT's taxonomy.
+
 ### Universal restriction lookup on ordinary edges
 
 The disjunctive OWL classifier skips processed clause holders that cannot

@@ -137,6 +137,137 @@ pub struct DlIx {
     pub witnesses: FxHashMap<Ex, Ex>,
     /// by expression, whether it is a minimum's name, for the order of atoms
     least: Vec<bool>,
+    /// in a rooted run with counting and at-most restrictions, the numbering of the
+    /// auxiliary constants that the Nom rule introduces (roadmap item 1283)
+    pub(super) nom: Option<Box<NomIx>>,
+}
+
+/// The default bound Λ on the depth of the auxiliary constants of the Nom rule.
+const NOM_DEPTH: u32 = 4;
+/// The constants of a rooted run stay below this bound, so that every id fits a `u32`
+/// with room to spare.
+const NOM_IDS: u64 = 1 << 30;
+
+fn nom_depth() -> u32 {
+    static D: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        std::env::var("SPARKLES_ROOTED_NOM_DEPTH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(NOM_DEPTH)
+    })
+}
+
+/// The auxiliary constants `o_{ρ·S·i}` of the journal's Nom rule. A constant's nominal
+/// label `ρ` is a word over the letters `(S, i)` of the at-most restrictions, one for
+/// each qualified role `S` and each `i` up to the largest bound over `S`. The ids number
+/// the constants of each depth after those of every shallower depth, so that a deeper
+/// constant is greater in the order of constants, as Definition 7 asks. The numbering is
+/// a function of the parent, the role and `i` alone, so that every context names one
+/// constant with one id and the run allocates nothing for it.
+#[derive(Default, Debug)]
+pub(super) struct NomIx {
+    /// the first id of each depth, and after the last the end of the deepest
+    bases: Vec<u32>,
+    /// the qualified roles of the at-most restrictions, ascending, with the offset of
+    /// their first letter and their largest bound
+    letters: Vec<(Role, u32, u32)>,
+    /// the number of letters
+    width: u32,
+}
+
+impl NomIx {
+    fn new(consts: u32, bounds: &[(Role, u32)], cap: u32) -> NomIx {
+        let mut by_role: Vec<(Role, u32)> = bounds
+            .iter()
+            .copied()
+            .filter(|&(_, n)| n > 0 && n as usize <= AT_MOST_WIDEST)
+            .collect();
+        by_role.sort_unstable();
+        let mut letters: Vec<(Role, u32, u32)> = Vec::new();
+        let mut width = 0u64;
+        let mut most: Vec<(Role, u32)> = Vec::new();
+        for (q, n) in by_role {
+            match most.last_mut() {
+                Some((r, m)) if *r == q => *m = (*m).max(n),
+                _ => most.push((q, n)),
+            }
+        }
+        for (q, n) in most {
+            let Some(next) = width.checked_add(u64::from(n)).filter(|&w| w <= NOM_IDS) else {
+                width = 0;
+                letters.clear();
+                break;
+            };
+            letters.push((q, width as u32, n));
+            width = next;
+        }
+        let width = width as u32;
+        let mut bases = vec![0u32];
+        let (mut at, mut count) = (0u64, u64::from(consts));
+        for _ in 0..=cap {
+            let Some(end) = at.checked_add(count).filter(|&e| e <= NOM_IDS) else {
+                break;
+            };
+            bases.push(end as u32);
+            at = end;
+            let Some(next) = count.checked_mul(u64::from(width)) else {
+                break;
+            };
+            if next == 0 {
+                break;
+            }
+            count = next;
+        }
+        NomIx {
+            bases,
+            letters,
+            width,
+        }
+    }
+
+    /// The depth Λ: constants of this depth are not parents.
+    #[cfg(test)]
+    pub(super) fn limit(&self) -> u32 {
+        self.bases.len().saturating_sub(2) as u32
+    }
+
+    /// The first auxiliary constant: every constant below it is an original one.
+    pub(super) fn first(&self) -> u32 {
+        self.bases.get(1).copied().unwrap_or(u32::MAX)
+    }
+
+    /// The depth of constant u, the length of its nominal label.
+    pub(super) fn depth(&self, u: u32) -> u32 {
+        self.bases.partition_point(|&b| b <= u).saturating_sub(1) as u32
+    }
+
+    /// The offset of the letters of qualified role q and its largest bound, if any.
+    fn offset(&self, q: Role) -> Option<(u32, u32)> {
+        let i = self.letters.binary_search_by_key(&q, |&(r, ..)| r).ok()?;
+        Some((self.letters[i].1, self.letters[i].2))
+    }
+
+    /// The constant `u_{ρ·q·i}` for i from 1, or none at the depth bound.
+    pub(super) fn child(&self, u: u32, q: Role, i: u32) -> Option<u32> {
+        let d = self.depth(u) as usize;
+        if d + 2 >= self.bases.len() || i == 0 {
+            return None;
+        }
+        let (off, most) = self.offset(q)?;
+        if i > most {
+            return None;
+        }
+        let at = u64::from(u - self.bases[d])
+            .checked_mul(u64::from(self.width))?
+            .checked_add(u64::from(off) + u64::from(i - 1))?;
+        let id = u64::from(self.bases[d + 1]).checked_add(at)?;
+        (id < u64::from(self.bases[d + 2])).then_some(id as u32)
+    }
+
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<NomIx>() + self.bases.capacity() * 4 + self.letters.capacity() * 12
+    }
 }
 
 impl DlIx {
@@ -289,6 +420,11 @@ impl DlIx {
             d.lazy
                 .push((*guard, *k, q, head.clone().into_boxed_slice()));
         }
+        if d.root.is_some() && d.counting && !d.atmosts.is_empty() {
+            let consts = d.consts.iter().map(|&(u, _)| u + 1).max().unwrap_or(0);
+            let bounds: Vec<(Role, u32)> = d.atmosts.iter().map(|&(_, n, q)| (q, n)).collect();
+            d.nom = Some(Box::new(NomIx::new(consts, &bounds, nom_depth())));
+        }
         d.order = dl.order;
         d.blockers = dl
             .blockers
@@ -357,6 +493,7 @@ impl DlIx {
             && self.blockers.is_empty()
             && self.skip_weaken.is_empty()
             && self.witnesses.is_empty()
+            && self.nom.is_none()
     }
 
     /// Upper bound on peak scratch bytes that [`DlIx::changed`] allocates for the
@@ -509,6 +646,7 @@ impl DlIx {
             + self.irreflexive.capacity()
             + self.carry.capacity()
             + self.consts.capacity() * 8
+            + self.nom.as_deref().map_or(0, NomIx::bytes)
             + table_bytes(self.ne_of.capacity(), 32)
             + table_bytes(self.blockers.capacity(), 24)
             + table_bytes(self.skip_weaken.capacity(), 24)
@@ -598,6 +736,7 @@ impl DlIx {
             + self.irreflexive.len()
             + self.carry.len()
             + self.consts.len() * 8
+            + self.nom.as_deref().map_or(0, NomIx::bytes)
             + table_bytes(self.ne_of.len(), 32)
             + self.ne_of.values().map(|v| v.len() * 4).sum::<usize>()
             + table_bytes(self.blockers.len(), 24)
@@ -12355,4 +12494,54 @@ pub(super) fn pred_audit(ix: &Index, me: Ex, st: &State, iso: &DlRun) -> PredAud
     audit.facts = out.facts;
     audit.first = first;
     audit
+}
+
+#[cfg(test)]
+mod nom_ix_tests {
+    use super::NomIx;
+
+    #[test]
+    fn auxiliary_constants_number_each_depth_after_the_shallower_ones() {
+        // three constants, roles 10 (bound 2) and 12 (bounds 1 and 3, so 3 letters)
+        let n = NomIx::new(3, &[(10, 2), (12, 1), (12, 3)], 4);
+        assert_eq!(n.first(), 3);
+        assert_eq!(n.limit(), 4);
+        assert_eq!((n.depth(0), n.depth(2), n.depth(3)), (0, 0, 1));
+        // five letters: (10, 1), (10, 2), (12, 1), (12, 2), (12, 3)
+        assert_eq!(n.child(0, 10, 1), Some(3));
+        assert_eq!(n.child(0, 12, 3), Some(7));
+        assert_eq!(n.child(2, 12, 3), Some(17));
+        assert_eq!(n.child(0, 12, 4), None);
+        let deep = n.child(17, 10, 1).unwrap();
+        assert_eq!(n.depth(deep), 2);
+        assert!(deep > 17);
+        // a role without a bound and the index zero have no constant
+        assert_eq!(n.child(0, 14, 1), None);
+        assert_eq!(n.child(0, 10, 0), None);
+        // the deepest constants are no parents
+        let mut u = 0;
+        for _ in 0..4 {
+            u = n.child(u, 10, 1).unwrap();
+        }
+        assert_eq!(n.depth(u), 4);
+        assert_eq!(n.child(u, 10, 1), None);
+    }
+
+    #[test]
+    fn the_depth_bound_shrinks_to_the_id_space() {
+        let n = NomIx::new(1 << 20, &[(10, 12)], 8);
+        assert!(n.limit() < 8);
+        assert!(n.limit() >= 1);
+        let none = NomIx::new(1 << 30, &[(10, 2)], 4);
+        assert_eq!(none.limit(), 0);
+        assert_eq!(none.child(0, 10, 1), None);
+        // an unused bound above AT_MOST_WIDEST does not shrink Λ for smaller bounds
+        let wide = NomIx::new(3, &[(10, 1), (12, 1_000_000_000)], 4);
+        assert_eq!(wide.limit(), 4);
+        assert!(wide.child(0, 10, 1).is_some());
+        assert_eq!(wide.child(0, 12, 1), None);
+        // when even original constants pass NOM_IDS, no constant is treated as auxiliary
+        let huge = NomIx::new((1 << 30) + 1, &[(10, 1)], 4);
+        assert_eq!(huge.first(), u32::MAX);
+    }
 }

@@ -2065,8 +2065,13 @@ fn normalize_within(
     if disjunctive == 0 {
         return Ok(None);
     }
-    // The Nom rule is needed when nominals, inverses and upper bounds meet.
-    let needs_nom = rooted && all.inverse && (!all.atmost.is_empty() || !all.lazy.is_empty());
+    // The Nom rule is needed when nominals, inverses and upper bounds meet. A rooted run
+    // with counting has it for its at-most restrictions (roadmap item 1283), which cover
+    // negative cardinalities too since rooted normalization translates them to at-most
+    // restrictions; keep the defensive check on `all.lazy`.
+    let nom_built = counting && super::dl_root::count::enabled();
+    let needs_nom =
+        rooted && all.inverse && ((!nom_built && !all.atmost.is_empty()) || !all.lazy.is_empty());
     let self_roles = if diagonals_allowed {
         active_self_roles(it, ax, &all, limit, stop)?
     } else {
@@ -3811,30 +3816,40 @@ mod tests {
     }
 
     #[test]
-    fn a_nominal_an_inverse_and_a_maximum_together_take_nothing() {
-        let with = |extra: AxiomKind| {
-            run_rooted(&[
-                union(),
-                AxiomKind::ClassAssertion(c("D"), ind("a")),
-                AxiomKind::SubClassOf(
-                    c("F"),
-                    ClassExpression::ObjectMaxCardinality(1, role("s"), None),
-                ),
-                extra,
-            ])
+    fn a_nominal_an_inverse_and_a_maximum_need_counting_for_the_nom_rule() {
+        let with = |counting: bool, extra: AxiomKind| {
+            run_rooted_counting(
+                &[
+                    union(),
+                    AxiomKind::ClassAssertion(c("D"), ind("a")),
+                    AxiomKind::SubClassOf(
+                        c("F"),
+                        ClassExpression::ObjectMaxCardinality(1, role("s"), None),
+                    ),
+                    extra,
+                ],
+                counting,
+            )
         };
         let inv = ObjectPropertyExpression::InverseOf(ObjectProperty::new("http://ex.org/r"));
-        assert!(
-            with(AxiomKind::SubClassOf(
+        let inverse = [
+            AxiomKind::SubClassOf(
                 c("G"),
                 ClassExpression::ObjectSomeValuesFrom(inv, Box::new(c("H"))),
-            ))
-            .is_none()
-        );
-        assert!(with(AxiomKind::SymmetricObjectProperty(role("r"))).is_none());
-        assert!(with(AxiomKind::InverseFunctionalObjectProperty(role("r"))).is_none());
+            ),
+            AxiomKind::SymmetricObjectProperty(role("r")),
+            AxiomKind::InverseFunctionalObjectProperty(role("r")),
+        ];
+        for extra in inverse {
+            // with counting the Nom rule takes the interaction (item 1283)
+            let (taken, ..) = with(true, extra.clone()).expect("taken with counting");
+            assert!(taken[2], "{extra:?}");
+            // without counting the rooted rules leave the maximum out and take the rest
+            let (taken, ..) = with(false, extra.clone()).expect("taken without counting");
+            assert!(!taken[2] && taken[0], "{extra:?}");
+        }
         // without the inverse the maximum is taken
-        assert!(with(AxiomKind::SubClassOf(c("G"), c("H"))).is_some());
+        assert!(with(true, AxiomKind::SubClassOf(c("G"), c("H"))).is_some());
     }
 
     #[test]

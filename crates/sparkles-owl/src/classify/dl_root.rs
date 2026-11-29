@@ -106,6 +106,9 @@ pub struct RootSt {
     /// cached constants-only successor clauses that arrived before any eligible edge and
     /// have not yet been delivered, by successor
     pub(super) pred_pending: FxHashMap<Ex, Vec<u32>>,
+    /// in the root, auxiliary constants of the Nom rule whose `owl:Thing` consequences
+    /// have already been seeded
+    seeded_aux: FxHashSet<u32>,
 }
 
 /// What a context keeps for row 1231's marker repair (PLAN v3.1's rule M), in the run's
@@ -485,6 +488,7 @@ impl RootSt {
             + hash_table_bytes(self.succ_set.capacity(), std::mem::size_of::<(Ex, u32)>())
             + map_vec_bytes(&self.by_succ)
             + map_vec_bytes(&self.pred_pending)
+            + hash_table_bytes(self.seeded_aux.capacity(), std::mem::size_of::<u32>())
     }
 
     /// Pre-admits and inserts `v` into `set`. Returns `Some(true)` when inserted,
@@ -632,32 +636,16 @@ fn atom_admitted<S: Sink>(ix: &Index, out: &mut S, a: Ex, u: u32) -> Option<Lit>
     }
 }
 
-/// Starts the root: `⊤ → N_u(u)` for every constant u, and what the ontology's clauses with
-/// the body `owl:Thing` give u, streamed directly through [`derive`] with pre-admission of
-/// `Lits` and `Store` growth so large constants-times-TOP inputs never accumulate an
-/// unbounded `Found` collection before checking bounds.
-pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+/// Seeds the `owl:Thing`-bodied consequences (inequalities, subsumptions, conjunctions, and
+/// empty/`owl:Thing`-bodied clauses) at constant `u` in the root context. Returns `false` if
+/// the root derived the empty clause or the run stopped/hit its budget.
+fn seed_top<S: Sink>(ix: &Index, st: &mut State, u: u32, out: &mut S) -> bool {
     const INIT_POLL: usize = 256;
-    st.init = true;
-    let Some(x) = ds_admit(st, out) else {
-        return;
-    };
-    if root_admit(x, out).is_none() {
-        x.store.interrupted = true;
-        return;
-    }
-    if out.dl().mrepair & MREPAIR_ON != 0 {
-        let Some(mut m) = mrep_admit(x, out) else {
-            x.store.interrupted = true;
-            return;
-        };
-        m.reached = true;
-    }
     let dx = dix(ix);
     let top_h = ix.head(TOP);
     let trace = super::dl_rules::tracing();
     let poll_init = |st: &mut State, out: &mut S| -> bool {
-        st.dl_choices += 1;
+        st.dl_choices = st.dl_choices.saturating_add(1);
         if st.dl_choices as usize >= INIT_POLL {
             st.dl_choices = 0;
             if !out.go_on() {
@@ -698,6 +686,189 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
         }
         poll_init(st, out)
     };
+    if let Some(es) = dx.ne_of.get(&TOP) {
+        for (i, &a) in es.iter().enumerate() {
+            for &b in &es[i + 1..] {
+                let Some(m) = lit_admitted(ix, out, XLit::Ne(RTerm::Fc(a, u), RTerm::Fc(b, u)))
+                else {
+                    ds(st).store.interrupted = true;
+                    return false;
+                };
+                if let Made::Lit(l) = m
+                    && !emit(st, vec![l], "hyperc", out)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    for &t in ix.told_of(top_h) {
+        let Some(l) = atom_admitted(ix, out, t, u) else {
+            ds(st).store.interrupted = true;
+            return false;
+        };
+        if !emit(st, vec![l], "hyperc", out) {
+            return false;
+        }
+    }
+    for &(p, k) in ix.conj_of(top_h) {
+        if p == TOP {
+            let Some(l) = atom_admitted(ix, out, k, u) else {
+                ds(st).store.interrupted = true;
+                return false;
+            };
+            if !emit(st, vec![l], "hyperc", out) {
+                return false;
+            }
+        } else if !poll_init(st, out) {
+            return false;
+        }
+    }
+    if let Some(ids) = dx.by_body.get(&TOP) {
+        for &cl in ids {
+            let (body, head) = &dx.clauses[cl as usize];
+            // Only empty/`TOP`-only bodies fire unconditionally at every constant.
+            if !body.iter().all(|&a| a == TOP) {
+                if !poll_init(st, out) {
+                    return false;
+                }
+                continue;
+            }
+            let Some(head_bytes) = head.len().checked_mul(std::mem::size_of::<Lit>()) else {
+                out.speculative_overflow();
+                ds(st).store.interrupted = true;
+                return false;
+            };
+            let mut head_guard = DlGuard::new(out);
+            if head_bytes > 0 && !head_guard.admit_add(head_bytes) {
+                ds(st).store.interrupted = true;
+                return false;
+            }
+            let mut lits = Vec::with_capacity(head.len());
+            for &a in head.iter() {
+                let Some(l) = atom_admitted(ix, &mut head_guard, a, u) else {
+                    ds(st).store.interrupted = true;
+                    return false;
+                };
+                lits.push(l);
+                st.dl_choices = st.dl_choices.saturating_add(1);
+                if st.dl_choices as usize >= INIT_POLL {
+                    st.dl_choices = 0;
+                    if !head_guard.go_on() {
+                        ds(st).store.interrupted = true;
+                        return false;
+                    }
+                }
+            }
+            if st.bottom {
+                return false;
+            }
+            if head_guard.stopped() {
+                ds(st).store.interrupted = true;
+                return false;
+            }
+            if trace {
+                let dl_lits = &head_guard.dl().lits;
+                eprintln!(
+                    "TR R hyperc [] -> {}",
+                    super::dl_rules::tr(ix, dl_lits, &lits)
+                );
+            }
+            let consumed = derive_covered(
+                ix,
+                st,
+                (Vec::new(), lits),
+                head_guard.bytes(),
+                &mut head_guard,
+            );
+            if consumed {
+                let _ = head_guard.take();
+            }
+            drop(head_guard);
+            if ended(st, out) {
+                return false;
+            }
+            if out.stopped() {
+                ds(st).store.interrupted = true;
+                return false;
+            }
+            if !poll_init(st, out) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// When an auxiliary constant of the Nom rule first reaches the root, seeds its
+/// `owl:Thing` consequences once so functional, inverse-functional, and global axioms
+/// hold of auxiliary constants as they do of original constants.
+fn seed_aux<S: Sink>(ix: &Index, st: &mut State, u: u32, out: &mut S) -> bool {
+    let dx = dix(ix);
+    let Some(nom) = dx.nom.as_deref() else {
+        return true;
+    };
+    if u < nom.first()
+        || st.bottom
+        || out
+            .dl()
+            .root_empty
+            .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return true;
+    }
+    if out.stopped() {
+        mark_interrupted(st);
+        return false;
+    }
+    let Some(x) = ds_admit(st, out) else {
+        return false;
+    };
+    let Some(r) = root_admit(x, out) else {
+        x.store.interrupted = true;
+        return false;
+    };
+    match RootSt::ins_admit(&mut r.seeded_aux, u, out) {
+        Some(true) => {}
+        Some(false) => return true,
+        None => {
+            x.store.interrupted = true;
+            return false;
+        }
+    }
+    seed_top(ix, st, u, out)
+}
+
+/// Starts the root: `⊤ → N_u(u)` for every constant u, and what the ontology's clauses with
+/// the body `owl:Thing` give u, streamed directly through [`derive`] with pre-admission of
+/// `Lits` and `Store` growth so large constants-times-TOP inputs never accumulate an
+/// unbounded `Found` collection before checking bounds.
+pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+    const INIT_POLL: usize = 256;
+    st.init = true;
+    let Some(x) = ds_admit(st, out) else {
+        return;
+    };
+    if root_admit(x, out).is_none() {
+        x.store.interrupted = true;
+        return;
+    }
+    if out.dl().mrepair & MREPAIR_ON != 0 {
+        let Some(mut m) = mrep_admit(x, out) else {
+            x.store.interrupted = true;
+            return;
+        };
+        m.reached = true;
+    }
+    let dx = dix(ix);
+    let trace = super::dl_rules::tracing();
+    let ended = |st: &State, out: &S| {
+        st.bottom
+            || out
+                .dl()
+                .root_empty
+                .load(std::sync::atomic::Ordering::Relaxed)
+    };
     for &(u, n) in &dx.consts {
         if ended(st, out) {
             break;
@@ -710,119 +881,28 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
             ds(st).store.interrupted = true;
             return;
         };
-        if !emit(st, vec![nu], "init", out) {
+        if trace {
+            let lits = &out.dl().lits;
+            eprintln!("TR R init [] -> {}", super::dl_rules::tr(ix, lits, &[nu]));
+        }
+        derive(ix, st, (Vec::new(), vec![nu]), out);
+        if ended(st, out) {
             return;
         }
-        if let Some(es) = dx.ne_of.get(&TOP) {
-            for (i, &a) in es.iter().enumerate() {
-                for &b in &es[i + 1..] {
-                    let Some(m) = lit_admitted(ix, out, XLit::Ne(RTerm::Fc(a, u), RTerm::Fc(b, u)))
-                    else {
-                        ds(st).store.interrupted = true;
-                        return;
-                    };
-                    if let Made::Lit(l) = m
-                        && !emit(st, vec![l], "hyperc", out)
-                    {
-                        return;
-                    }
-                }
-            }
+        if out.stopped() {
+            ds(st).store.interrupted = true;
+            return;
         }
-        for &t in ix.told_of(top_h) {
-            let Some(l) = atom_admitted(ix, out, t, u) else {
+        st.dl_choices = st.dl_choices.saturating_add(1);
+        if st.dl_choices as usize >= INIT_POLL {
+            st.dl_choices = 0;
+            if !out.go_on() {
                 ds(st).store.interrupted = true;
                 return;
-            };
-            if !emit(st, vec![l], "hyperc", out) {
-                return;
             }
         }
-        for &(p, k) in ix.conj_of(top_h) {
-            if p == TOP {
-                let Some(l) = atom_admitted(ix, out, k, u) else {
-                    ds(st).store.interrupted = true;
-                    return;
-                };
-                if !emit(st, vec![l], "hyperc", out) {
-                    return;
-                }
-            } else if !poll_init(st, out) {
-                return;
-            }
-        }
-        if let Some(ids) = dx.by_body.get(&TOP) {
-            for &cl in ids {
-                let (body, head) = &dx.clauses[cl as usize];
-                // During init no clause has been processed yet, so only `TOP` has a partner.
-                if !body.iter().all(|&a| a == TOP) {
-                    if !poll_init(st, out) {
-                        return;
-                    }
-                    continue;
-                }
-                let Some(head_bytes) = head.len().checked_mul(std::mem::size_of::<Lit>()) else {
-                    out.speculative_overflow();
-                    ds(st).store.interrupted = true;
-                    return;
-                };
-                let mut head_guard = DlGuard::new(out);
-                if head_bytes > 0 && !head_guard.admit_add(head_bytes) {
-                    ds(st).store.interrupted = true;
-                    return;
-                }
-                let mut lits = Vec::with_capacity(head.len());
-                for &a in head.iter() {
-                    let Some(l) = atom_admitted(ix, &mut head_guard, a, u) else {
-                        ds(st).store.interrupted = true;
-                        return;
-                    };
-                    lits.push(l);
-                    st.dl_choices += 1;
-                    if st.dl_choices as usize >= INIT_POLL {
-                        st.dl_choices = 0;
-                        if !head_guard.go_on() {
-                            ds(st).store.interrupted = true;
-                            return;
-                        }
-                    }
-                }
-                if st.bottom {
-                    return;
-                }
-                if head_guard.stopped() {
-                    ds(st).store.interrupted = true;
-                    return;
-                }
-                if trace {
-                    let dl_lits = &head_guard.dl().lits;
-                    eprintln!(
-                        "TR R hyperc [] -> {}",
-                        super::dl_rules::tr(ix, dl_lits, &lits)
-                    );
-                }
-                let consumed = derive_covered(
-                    ix,
-                    st,
-                    (Vec::new(), lits),
-                    head_guard.bytes(),
-                    &mut head_guard,
-                );
-                if consumed {
-                    let _ = head_guard.take();
-                }
-                drop(head_guard);
-                if ended(st, out) {
-                    return;
-                }
-                if out.stopped() {
-                    ds(st).store.interrupted = true;
-                    return;
-                }
-                if !poll_init(st, out) {
-                    return;
-                }
-            }
+        if !seed_top(ix, st, u, out) {
+            return;
         }
     }
 }
@@ -838,6 +918,7 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
 pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) -> usize {
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
+    let aux = dx.nom.as_deref().map_or(u32::MAX, |n| n.first());
     let mut n = 0;
     // the activation applied the root's own conclusions before its flush, the empty clause
     // of an earlier derivation among them
@@ -913,9 +994,9 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
             break;
         }
         if max_guard.dl().merge_enabled()
-            && const_eq(&max_guard, &x.store.clauses[id as usize].c, inv).is_some()
+            && const_eq(&max_guard, &x.store.clauses[id as usize].c, inv, aux).is_some()
         {
-            if !harvest_and_halt_merge(x, inv, &mut max_guard) {
+            if !harvest_and_halt_merge(x, inv, aux, &mut max_guard) {
                 x.store.interrupted = true;
             }
             break;
@@ -1019,6 +1100,7 @@ fn const_eq<S: Sink>(
     out: &S,
     c: &Clause,
     inv: impl Fn(Role) -> Option<Role> + Copy,
+    aux: u32,
 ) -> Option<(u32, u32)> {
     if !c.body().is_empty() || c.head().len() != 1 {
         return None;
@@ -1026,7 +1108,8 @@ fn const_eq<S: Sink>(
     let XLit::Eq(RTerm::C(u), RTerm::C(v)) = out.dl().lits.view(c.head()[0], inv) else {
         return None;
     };
-    if u == v {
+    // an auxiliary constant of the Nom rule names no individual to merge
+    if u == v || u >= aux || v >= aux {
         return None;
     }
     if let Some(skip) = out.dl().merge_skip
@@ -1048,6 +1131,7 @@ fn const_eq<S: Sink>(
 fn harvest_and_halt_merge<S: Sink>(
     x: &mut DlSt,
     inv: impl Fn(Role) -> Option<Role> + Copy,
+    aux: u32,
     out: &mut S,
 ) -> bool {
     let mut count = 0usize;
@@ -1056,7 +1140,7 @@ fn harvest_and_halt_merge<S: Sink>(
         if !scan.read(1, out) {
             return false;
         }
-        if !s.dead && const_eq(out, &s.c, inv).is_some() {
+        if !s.dead && const_eq(out, &s.c, inv, aux).is_some() {
             count += 1;
         }
     }
@@ -1079,7 +1163,7 @@ fn harvest_and_halt_merge<S: Sink>(
             return false;
         }
         if !s.dead
-            && let Some(p) = const_eq(&pair_guard, &s.c, inv)
+            && let Some(p) = const_eq(&pair_guard, &s.c, inv, aux)
         {
             debug_assert!(pairs.len() < count);
             pairs.push(p);
@@ -1398,6 +1482,13 @@ fn at_consts<S: Sink>(
 ) -> bool {
     let dx = dix(ix);
     if dx.counting && count::enabled() && !count::on_max(ix, st, v, prem, gbody, found, out) {
+        return false;
+    }
+    if dx.counting
+        && count::enabled()
+        && !dx.is_root(me)
+        && !count::nom(ix, st, v, prem, found, out)
+    {
         return false;
     }
     let (ts, n) = terms_of(v);
@@ -3399,9 +3490,31 @@ pub fn rfact<S: Sink>(ix: &Index, st: &mut State, cid: u32, out: &mut S) -> bool
     }
     let c = out.dl().table.get(cid);
     debug_assert!(c.body().is_empty(), "a promoted fact has no body");
-    // The sender normalized the clause before promotion. The root already holds it
-    // if a live root clause subsumes it, so there is no conclusion to construct.
+    // The sender normalized the clause before promotion. Seed `owl:Thing` consequences
+    // for any new auxiliary constants of the Nom rule before checking subsumption.
     let meter = Meter::checks();
+    if let Some(nom) = dix(ix).nom.as_deref() {
+        let aux = nom.first();
+        let inv = inv_of(ix, dix(ix));
+        let len = out.dl().table.get(cid).head().len();
+        for k in 0..len {
+            if !meter.read(1, &*out) {
+                mark_interrupted(st);
+                return true;
+            }
+            let l = out.dl().table.get(cid).head()[k];
+            let (ts, n) = terms_of(out.dl().lits.view(l, inv));
+            for &t in &ts[..n] {
+                if let RTerm::C(u) | RTerm::Fc(_, u) = t
+                    && u >= aux
+                    && !seed_aux(ix, st, u, out)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let c = out.dl().table.get(cid);
     if let Some(x) = dl(st) {
         let mut sig = 0;
         let scanned = meter.scan(c.head(), out, |l| {
@@ -3451,8 +3564,18 @@ pub fn rfact<S: Sink>(ix: &Index, st: &mut State, cid: u32, out: &mut S) -> bool
 
 /// The context v registers with the root for the constant u, which a maximal literal of
 /// one of its clauses or a ground literal in one of its bodies mentions.
+#[cfg(test)]
 pub fn redge<S: Sink>(st: &mut State, v: Ex, u: u32, out: &mut S) -> bool {
     register(st, v, vec![u], out)
+}
+
+/// [`redge`], seeding `owl:Thing` consequences at a new auxiliary constant of the Nom rule.
+pub fn redge_at<S: Sink>(ix: &Index, st: &mut State, v: Ex, u: u32, out: &mut S) -> bool {
+    if !register(st, v, vec![u], out) {
+        return false;
+    }
+    seed_aux(ix, st, u, out);
+    true
 }
 
 /// The root registers v for the constants `us`, and v gets the root's facts over the new
@@ -17680,37 +17803,57 @@ Ontology(<http://example.org/g6>
 
         // Genuine unconditional unit constant equality -> accepted.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_uv]), inv),
+            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_uv]), inv, u32::MAX),
             Some((1, 2))
         );
         // Disjunctive equality -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_uv, atom_c]), inv),
+            const_eq(
+                &probe,
+                &Clause::new(Vec::new(), vec![eq_uv, atom_c]),
+                inv,
+                u32::MAX
+            ),
             None
         );
         // Conditional equality (non-empty body) -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(vec![atom_c], vec![eq_uv]), inv),
+            const_eq(
+                &probe,
+                &Clause::new(vec![atom_c], vec![eq_uv]),
+                inv,
+                u32::MAX
+            ),
             None
         );
         // Inequality -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![ne_uv]), inv),
+            const_eq(&probe, &Clause::new(Vec::new(), vec![ne_uv]), inv, u32::MAX),
             None
         );
         // Function term equality -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_fn]), inv),
+            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_fn]), inv, u32::MAX),
             None
         );
         // Variable equality -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_var]), inv),
+            const_eq(
+                &probe,
+                &Clause::new(Vec::new(), vec![eq_var]),
+                inv,
+                u32::MAX
+            ),
             None
         );
         // Skipped constant -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_skip]), inv),
+            const_eq(
+                &probe,
+                &Clause::new(Vec::new(), vec![eq_skip]),
+                inv,
+                u32::MAX
+            ),
             None
         );
     }
@@ -17831,7 +17974,12 @@ Ontology(<http://example.org/g6>
             committed_kept: 0,
             committed_released: 0,
         };
-        assert!(!harvest_and_halt_merge(&mut x, inv, &mut s_refuse));
+        assert!(!harvest_and_halt_merge(
+            &mut x,
+            inv,
+            u32::MAX,
+            &mut s_refuse
+        ));
         assert_eq!(s_refuse.admitted_total, 0);
         assert_eq!(s_refuse.committed_kept, 0);
         assert!(run.take_merged().is_none());
@@ -17847,7 +17995,7 @@ Ontology(<http://example.org/g6>
             committed_kept: 0,
             committed_released: 0,
         };
-        assert!(!harvest_and_halt_merge(&mut x, inv, &mut s_race));
+        assert!(!harvest_and_halt_merge(&mut x, inv, u32::MAX, &mut s_race));
         let want_bytes = 2 * std::mem::size_of::<(u32, u32)>();
         assert_eq!(s_race.admitted_total, want_bytes);
         assert_eq!(s_race.committed_kept, 0);
@@ -17864,7 +18012,7 @@ Ontology(<http://example.org/g6>
             committed_kept: 0,
             committed_released: 0,
         };
-        assert!(harvest_and_halt_merge(&mut x, inv, &mut s_win));
+        assert!(harvest_and_halt_merge(&mut x, inv, u32::MAX, &mut s_win));
         assert!(
             s_win.go_on_calls.get() >= 4,
             "both passes must poll via Scan plus once before publication"
