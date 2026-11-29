@@ -4107,107 +4107,7 @@ impl<'a> Run<'a> {
     /// sorted. The bound on derived conclusions is compared between steps, where the
     /// count is a sum over the step's activations. A stop by the memory budget, the
     /// deadline or a cancellation still comes when its check sees it.
-    /// Add the next roots and, when the active queue empties, resume the contexts
-    /// that gave way without another message.
-    fn refill_step(
-        &self,
-        queue: &mut VecDeque<Ex>,
-        later: &mut Vec<Ex>,
-        root: &mut usize,
-    ) -> usize {
-        while queue.len() < STEP_CONTEXTS && *root < self.roots.len() {
-            let e = self.roots[*root];
-            let c = self.get(e);
-            if !c.started.load(Ordering::Acquire) && self.mark(c) {
-                queue.push_back(e);
-            }
-            *root += 1;
-        }
-        if queue.is_empty() {
-            later.sort_unstable();
-            queue.extend(later.drain(..));
-        }
-        queue.len().min(STEP_CONTEXTS)
-    }
-
-    /// Queue the contexts woken by delivery in context order, then check the work
-    /// bound once the step has finished.
-    fn finish_step(
-        &self,
-        queue: &mut VecDeque<Ex>,
-        later: &mut Vec<Ex>,
-        woke: &mut Vec<Ex>,
-    ) -> bool {
-        later.retain(|&e| {
-            let waits = self.get(e).todo.lock().is_empty();
-            if !waits {
-                woke.push(e);
-            }
-            waits
-        });
-        woke.sort_unstable();
-        woke.dedup();
-        queue.extend(woke.drain(..));
-        if !self.stopped() && self.bounds.dl.is_some_and(|d| d.over_work()) {
-            self.halt(STOP_WORK);
-        }
-        !self.stopped()
-    }
-
-    fn serial_steps<R: Rules>(&self, mut queue: VecDeque<Ex>) {
-        let mut out = StepOut::default();
-        let mut woke = Vec::new();
-        let mut later = Vec::new();
-        let mut root = 0;
-        #[cfg(test)]
-        WORKER.with(|at| at.set(STEP_CALLER));
-        loop {
-            let n = self.refill_step(&mut queue, &mut later, &mut root);
-            if n == 0 {
-                break;
-            }
-            for e in queue.drain(..n) {
-                if self.stopped() {
-                    break;
-                }
-                self.process::<R>(
-                    e,
-                    &mut out.again,
-                    &mut out.tally,
-                    &mut out.local,
-                    &mut out.outbox,
-                    &mut out.marks,
-                );
-            }
-            self.flush(&mut out.tally);
-            // One worker appends messages in frontier order, so delivery can read
-            // the outbox directly.
-            for (to, c) in out.outbox.steps.drain(..) {
-                let ctx = self.get(to);
-                ctx.todo.lock().push(c);
-                if self.mark(ctx) {
-                    woke.push(to);
-                }
-            }
-            later.extend(out.again.drain(..));
-            if !self.finish_step(&mut queue, &mut later, &mut woke) {
-                break;
-            }
-        }
-        #[cfg(test)]
-        WORKER.with(|at| at.set(0));
-    }
-
     fn steps<R: Rules>(&self, threads: usize) {
-        let mut queue: VecDeque<Ex> = {
-            let mut seeds = std::mem::take(&mut *self.queue.lock());
-            seeds.sort_unstable();
-            seeds.into()
-        };
-        if threads == 1 {
-            self.serial_steps::<R>(queue);
-            return;
-        }
         let sh = Steps {
             frontier: RwLock::new(Vec::new()),
             next: AtomicUsize::new(0),
@@ -4223,6 +4123,11 @@ impl<'a> Run<'a> {
             opened: Condvar::new(),
             left: Condvar::new(),
         };
+        let mut queue: VecDeque<Ex> = {
+            let mut seeds = std::mem::take(&mut *self.queue.lock());
+            seeds.sort_unstable();
+            seeds.into()
+        };
         let mut root = 0;
         #[cfg(test)]
         let late = super::dl_rules::late_unit_mode_test();
@@ -4237,10 +4142,21 @@ impl<'a> Run<'a> {
             // `Run::process` says of a context that gives way.
             let mut later: Vec<Ex> = Vec::new();
             loop {
-                let n = self.refill_step(&mut queue, &mut later, &mut root);
-                if n == 0 {
+                while queue.len() < STEP_CONTEXTS && root < self.roots.len() {
+                    let c = self.get(self.roots[root]);
+                    if !c.started.load(Ordering::Acquire) && self.mark(c) {
+                        queue.push_back(self.roots[root]);
+                    }
+                    root += 1;
+                }
+                if queue.is_empty() {
+                    later.sort_unstable();
+                    queue.extend(later.drain(..));
+                }
+                if queue.is_empty() {
                     break;
                 }
+                let n = queue.len().min(STEP_CONTEXTS);
                 {
                     let mut f = sh.frontier.write();
                     f.clear();
@@ -4250,7 +4166,7 @@ impl<'a> Run<'a> {
                 // Which workers take a phase does not change what it does, so the clock
                 // may decide it: the helpers join for a long frontier, for one whose
                 // contexts were slow in the last step, and for many messages.
-                let together = n >= 2 && (n >= STEP_PARALLEL || heavy);
+                let together = threads > 1 && n >= 2 && (n >= STEP_PARALLEL || heavy);
                 if together && !helpers {
                     helpers = true;
                     for w in 1..threads {
@@ -4340,7 +4256,21 @@ impl<'a> Run<'a> {
                     o.segs.clear();
                     woke.append(&mut w.lock());
                 }
-                if !self.finish_step(&mut queue, &mut later, &mut woke) {
+                // a context that gave way and has messages goes on with the others
+                later.retain(|&e| {
+                    let waits = self.get(e).todo.lock().is_empty();
+                    if !waits {
+                        woke.push(e);
+                    }
+                    waits
+                });
+                woke.sort_unstable();
+                woke.dedup();
+                queue.extend(woke);
+                if !self.stopped() && self.bounds.dl.is_some_and(|d| d.over_work()) {
+                    self.halt(STOP_WORK);
+                }
+                if self.stopped() {
                     break;
                 }
             }
