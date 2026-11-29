@@ -29,7 +29,7 @@
 //! property, is used as far as the calculus goes and reported as partial. Every
 //! subsumption the classifier answers is entailed. It derives every entailed subsumption
 //! between named classes when no axiom is reported as partial or left out, except in a
-//! rooted run ([`Limits::rooted`], off by default), whose calculus departs from the
+//! rooted run ([`Limits::rooted`], on by default), whose calculus departs from the
 //! published rules and whose completeness is not proved, so that its finished answer and
 //! `complete` say only that the run ended and left nothing out.
 //!
@@ -1247,13 +1247,18 @@ pub struct Classification {
     /// axiom out or used one only in part ([`Saturation::excluded`]) and for the partial
     /// answer of a run that stopped ([`Limits::partial`]). Every subsumption the taxonomy
     /// holds is entailed either way, and the classes not in
-    /// [`incomplete`](Classification::incomplete) have their complete answer.
+    /// [`incomplete`](Classification::incomplete) have their complete answer. In a
+    /// rooted run ([`Limits::rooted`], on by default), whose calculus's completeness is
+    /// not yet proved, `complete` records only that the run terminated and left no axiom
+    /// out or partial.
     pub complete: bool,
     /// whether the answer is complete for the axioms the run took: false only for the
     /// partial answer of a run that stopped. This is what
     /// [`complete`](Classification::complete) meant before it covered the axioms left
     /// out, and it is the meaning of a profile reasoner such as ELK, which ignores the
-    /// axioms outside its fragment.
+    /// axioms outside its fragment. In a rooted run ([`Limits::rooted`]), whose
+    /// completeness is not yet proved, this records only that the run terminated on the
+    /// axioms it took.
     pub complete_for_taken: bool,
     /// the classes whose superclasses, equivalent classes or satisfiability the answer
     /// may miss, in IRI order: those a partial answer leaves open and those whose
@@ -3992,6 +3997,25 @@ fn el_break(ax: &AxiomKind) -> Option<profiles::Broken> {
         return None;
     }
     profiles::el_first(ax)
+}
+
+/// Scans every axiom in parallel and returns the indices and EL profile violations of
+/// logical axioms outside OWL 2 EL.
+fn scan_outside_el(axioms: &[&AxiomKind], threads: usize) -> Vec<(usize, (String, String))> {
+    par_map(axioms, threads, MIN_AXIOMS, |at, chunk| {
+        let mut out = Vec::new();
+        for (i, k) in chunk.iter().enumerate() {
+            if logical(k)
+                && let Some(b) = el_break(k)
+            {
+                out.push((at + i, (b.rule.to_string(), b.message)));
+            }
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Allocation-free, cooperatively polled equivalent of `el_break(ax).is_some()`.
@@ -10503,7 +10527,53 @@ impl Saturation {
                     .saturating_add(self.canon_live_bytes()),
             )
         });
-        if limits.rooted && !self.no_rooted && !limits.el_only && !self.skip_dl {
+        let mut pre_outside: Option<Vec<(usize, (String, String))>> = None;
+        let mut pre_start: Option<Instant> = None;
+        let run_planner = if limits.rooted && !self.no_rooted && !limits.el_only && !self.skip_dl {
+            if let Err(e) = poll(limits) {
+                self.dirty = true;
+                return Err(e);
+            }
+            // Item 805's rewrite planner returns `Plan::NotNeeded` whenever every axiom is
+            // Horn, and every axiom inside OWL 2 EL (or a top-property inclusion) is Horn.
+            // Run the parallel EL profile scan once and skip the planner when no outside-EL
+            // axiom is disjunctive, reusing the scan result in `run_once_with`.
+            let scan_t0 = Instant::now();
+            let scanned = scan_outside_el(axioms, threads_of(limits));
+            let mut has_disj = false;
+            for &(i, _) in &scanned {
+                match dl::is_horn_polled(axioms[i], &mut || poll(limits)) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        has_disj = true;
+                        break;
+                    }
+                    Err(e) => {
+                        self.dirty = true;
+                        return Err(e);
+                    }
+                }
+            }
+            if !has_disj {
+                #[cfg(test)]
+                {
+                    let _plan_guard = admission_test::enter_plan(self.merge.restarts);
+                    admission_test::emit_merge_phase(admission_test::MergePhase::PlanDone {
+                        restarts: self.merge.restarts,
+                        outcome: admission_test::PlanKind::NotNeeded,
+                    });
+                }
+                pre_outside = Some(scanned);
+                pre_start = Some(scan_t0);
+                false
+            } else {
+                drop(scanned);
+                true
+            }
+        } else {
+            false
+        };
+        if run_planner {
             let plan_base = self.pre_plan_live_bytes(held_bytes);
             let mut paid = admitted.load(Ordering::Relaxed);
             let charge_fn = limits
@@ -10816,7 +10886,7 @@ impl Saturation {
                 ..limits.clone()
             };
             let had_changes = changes.is_some();
-            let out = self.run_once(
+            let out = self.run_once_with(
                 axioms,
                 None,
                 changes.take(),
@@ -10824,6 +10894,8 @@ impl Saturation {
                 &pass_limits,
                 with_taxonomy,
                 attempt,
+                pre_outside.take(),
+                pre_start.take(),
             );
             self.dl_data_direct = false;
             let out = match out {
@@ -10895,8 +10967,34 @@ impl Saturation {
         with_taxonomy: bool,
         attempt: AttemptProvenance,
     ) -> Result<RunOutcome, Error> {
+        self.run_once_with(
+            axioms,
+            reduction,
+            changes,
+            held_bytes,
+            limits,
+            with_taxonomy,
+            attempt,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_once_with(
+        &mut self,
+        axioms: &[&AxiomKind],
+        reduction: Option<(&dl_reduce::Reduction, &[&AxiomKind])>,
+        changes: Option<Changes<'_>>,
+        held_bytes: usize,
+        limits: &Limits,
+        with_taxonomy: bool,
+        attempt: AttemptProvenance,
+        pre_outside: Option<Vec<(usize, (String, String))>>,
+        pre_start: Option<Instant>,
+    ) -> Result<RunOutcome, Error> {
         let mut stats = Stats::default();
-        let start = Instant::now();
+        let start = pre_start.unwrap_or_else(Instant::now);
         let threads = threads_of(limits);
         stats.threads = threads;
         match changes {
@@ -10920,20 +11018,7 @@ impl Saturation {
         self.rewritten_excluded = false;
         // the profile check of each axiom, which depends on it alone
         let outside: Vec<(usize, (String, String))> =
-            par_map(axioms, threads, MIN_AXIOMS, |at, chunk| {
-                let mut out = Vec::new();
-                for (i, k) in chunk.iter().enumerate() {
-                    if logical(k)
-                        && let Some(b) = el_break(k)
-                    {
-                        out.push((at + i, (b.rule.to_string(), b.message)));
-                    }
-                }
-                out
-            })
-            .into_iter()
-            .flatten()
-            .collect();
+            pre_outside.unwrap_or_else(|| scan_outside_el(axioms, threads));
         poll(limits)?;
         self.reused = false;
         let changes = changes.filter(|_| !again);

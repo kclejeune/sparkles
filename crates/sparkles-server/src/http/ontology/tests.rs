@@ -3262,7 +3262,6 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
         r#"@prefix : <http://ex.org/> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 :o a owl:Ontology .
 :A a owl:Class . :B a owl:Class . :X a owl:Class . :Y a owl:Class .
 :r a owl:ObjectProperty , owl:TransitiveProperty .

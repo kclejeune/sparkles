@@ -84,30 +84,45 @@ differential comparison until item 1430 consolidates the switches. Default roote
 `AttemptProvenance::OriginalDefault` rather than `Ineligible` so item 663's named-domain
 top-property projection stays active on the default path when no disjunctive rewrite runs.
 
-On Boat worker `bx_azx7qhs7`, four-thread release `el_classify` runs across all 206 readable
+On Boat worker `bx_azx7qhs7`, four-thread release `el_classify` runs built from commit
+`65d0e0e2` (tree `4ea2de5d`, Rust 1.99.1 and Boxington) across all 206 readable
 unsealed ORE 2015 DL development files (`ore_ont_9881` fails to parse in both arms; 120 files
 name individuals, nominals, keys or value restrictions) show five files becoming complete
 under the default (`ore_ont_10321`, `ore_ont_10362`, `ore_ont_15803`, `ore_ont_5857` and
 `ore_ont_9904`), zero files losing completeness, and two files (`ore_ont_3250` and
-`ore_ont_10006`) taking more axioms soundly without completing. Across all 96
-HermiT 1.4.5.519-completed development files with individuals or changed answers, Sparkles
-produces zero taxonomy differences (49 of 49 complete files match HermiT exactly, with zero
-unsound extra pairs or extra unsatisfiable classes across all 96); `ore_ont_15803` times out
-in HermiT at 120 s on Boat and matches its previously recorded HermiT taxonomy and the
-unrooted output byte for byte while completing all 398,583 classes. Across 3,040 fresh
-generated fixtures (250 per family across 12 families plus 40 hand cases, seed `8232026`),
-all 3,019 HermiT-completed cases show zero taxonomy differences (2,554 of 2,554 complete
-cases exact match, zero unsound extra pairs across all 3,019), alongside all `shoi`, nominal,
-`dl_nom`, `dl_root`, `dl603`, `dl712`, `dl897`, `dl1324`, `dl_repair_bounds` and
+`ore_ont_10006`) taking more axioms soundly without completing. Across the 96
+HermiT 1.4.5.519-completed development files with individuals or changed answers, all 49
+complete Sparkles runs match HermiT exactly (65 of 96 match exactly overall including 16 of
+47 partial runs), and all 96 produce zero unsound extra subsumptions, zero extra
+unsatisfiable classes and zero false inconsistencies (raw summary in
+`.artifacts/lanes/wc-823-rooted-default/ore-dev-hermit-summary.json`). `ore_ont_15803` times
+out in HermiT at 120 s on Boat, completes all 398,583 classes, and matches the unrooted
+output and its prior HermiT-exact record in
+[EL classification results](../../benchmarks/el-classification/RESULTS.md#factored-object-keys-in-rooted-classification)
+byte for byte. Across 3,040 fresh generated fixtures (250 per family across 12 families plus
+40 hand cases, seed `8232026`, raw report in
+`.artifacts/lanes/wc-823-rooted-default/gen3000-report.json`), all 2,554 complete Sparkles
+runs match HermiT 1.4.5.519 exactly (2,891 of 3,019 exact overall including 337 of 465
+partial runs), and all 3,019 HermiT-completed cases produce zero unsound extra subsumptions,
+zero extra unsatisfiable classes and zero false inconsistencies, alongside all `shoi`,
+nominal, `dl_nom`, `dl_root`, `dl603`, `dl712`, `dl897`, `dl1324`, `dl_repair_bounds` and
 `horn_ranges` test suites. All 361 EL runs (298 `ore-el` files, 59 EL-tier development files,
 `go.ofn` and `chebi_lite.ofn` at one and four threads) produce byte-for-byte identical
-taxonomies. Approximate Boat ABBA EL timings show ratios spanning 1.0 (`go.ofn` 0.976x on
-four threads and 1.056x on one; `chebi_lite.ofn` 0.955x on four threads and 1.021x on one),
-with quiet Intel confirmation queued on `atlas` under item 1690. Four-thread development
-screens also record slowdowns on files whose rooted attempt fails and falls back, including
-`ore_ont_16462` (623 ms to 10.1 s), `ore_ont_1673` (1.05 s to 8.96 s), `ore_ont_10754`
-(21.1 ms to 805 ms, peak estimate 16 MiB to 724 MiB) and `ore_ont_15288` (74.0 ms to
-1.26 s), which item 1691 tracks.
+taxonomies. On quiet Intel host `atlas` (13th Gen Intel Core i5-13500, pinned to physical
+P-cores, one release `el_classify` binary built on `wally` with `rustc 1.99.1`, `mbx 1.31.0`,
+`clang 21.1.8` and `MBX_LEARNED_INCREMENTAL=false`, SHA-256 `3420908d099537e9`, raw record
+`.artifacts/lanes/wc-823-rooted-default/intel-el-atlas-r2.json`), same-binary interleaved
+`A,B,B,A` EL qualification with the fused EL profile scan fast-path places nine of ten
+benchmark cells within the Intel noise floor (`go.ofn` 0.9978x at 1t and 0.9963x at 4t,
+`chebi_lite.ofn` 1.0002x at 1t and 0.9977x at 4t, `ore_ont_15059.owl` 1.0026x,
+`ore_ont_1559.owl` 1.0000x, `ore_ont_3836.owl` 1.0002x, `ore_ont_3524.owl` 0.9972x and
+`ore_ont_868.owl` 1.0026x, every 95% interval covering `1.0`). Only `ore_ont_13482.owl` at
+one thread measures `1.0043x` (`914.84` to `918.88 ms`, `+4.04 ms`, 95% interval `1.0010` to
+`1.0060`), which item 1690 tracks alongside quiet Intel confirmation of the ORE 2015 DL
+development corpus. Four-thread development screens also record slowdowns on
+files whose rooted attempt fails and falls back, including `ore_ont_16462` (623 ms to 10.1 s),
+`ore_ont_1673` (1.05 s to 8.96 s), `ore_ont_10754` (21.1 ms to 805 ms, peak estimate
+15.4 MiB to 690.5 MiB) and `ore_ont_15288` (74.0 ms to 1.26 s), which item 1691 tracks.
 
 Item 1283 builds the journal's Nom rule for the at-most restrictions of a rooted run with
 counting, as [the Nom rule](#the-nom-rule) describes, and lifts the refusal of a nominal,
@@ -1469,7 +1484,7 @@ construction or how its literal is discharged. The fifth is a live clause in mod
 subsumes a producer and drops the returned body literal. The sixth is that counting is not
 covered and that the filter of the return is checked only against the uses of the return
 that the argument names. No measured run loses an entailment to any of them. Item 1220's
-proof, which item 823 waits for, takes them up, and the next paragraphs record which of them
+proof takes them up, and the next paragraphs record which of them
 it closes. An earlier design also proposed
 selecting one ground body literal for Join and pruning a product early against the store.
 The consult on the design found that the first needs the holder argument above, which is

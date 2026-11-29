@@ -6,22 +6,25 @@ each result.
 
 ## Rooted classification by default
 
-The item 823 development measurements use release `el_classify` binaries built with Rust
-1.99.1 and Boxington on Boat worker `bx_azx7qhs7` (8 vCPU, 15 GiB RAM). Boat timings are
-approximate development measurements and do not replace a quiet Intel comparison; quiet Intel
-confirmation on `atlas` or `forge` is tracked under roadmap item 1690. All ORE runs use only
-the unsealed ORE 2015 DL development corpus (207 files, of which `ore_ont_9881` fails to parse
-in both arms, leaving 206 readable files), the ORE EL corpus (298 files), `go.ofn` and
-`chebi_lite.ofn`.
+The item 823 development corpus measurements use release `el_classify` binaries built from
+commit `65d0e0e2` (tree `4ea2de5d`) with Rust 1.99.1 and Boxington on Boat worker
+`bx_azx7qhs7` (8 vCPU, 15 GiB RAM). Boat timings are approximate development measurements
+and do not replace a quiet Intel comparison. All ORE runs use only the unsealed ORE 2015 DL
+development corpus (207 files, of which `ore_ont_9881` fails to parse in both arms, leaving
+206 readable files), the ORE EL corpus (298 files), `go.ofn` and `chebi_lite.ofn`. Raw
+sweep records are retained under `.artifacts/lanes/wc-823-rooted-default/ore-dev-hermit-summary.json`,
+`.artifacts/lanes/wc-823-rooted-default/gen3000-report.json` and
+`.artifacts/lanes/wc-823-rooted-default/el-parity-boat-timing.json`.
 
 In a four-thread sweep of all 206 readable ORE 2015 DL development files comparing
 `--no-rooted` against default (`Limits::rooted == true`), 120 files name individuals,
 nominals, keys or value restrictions. Five files become complete under the default, zero lose
 completeness, two change taxonomies (`ore_ont_3250` and `ore_ont_5857`), and all 59 EL-tier
 development files produce byte-for-byte identical taxonomies. HermiT 1.4.5.519 completed on
-96 of the 120 files with individuals or changed answers within 120 s per file, showing zero
-taxonomy differences across all 96 (49 of 49 complete files match HermiT exactly, with zero
-unsound extra pairs or extra unsatisfiable classes across all 96).
+96 of the 120 files with individuals or changed answers within 120 s per file. All 49
+complete Sparkles classifications match HermiT exactly (65 of 96 match exactly overall
+including 16 of 47 partial runs), and all 96 produce zero unsound extra subsumptions, zero
+extra unsatisfiable classes and zero false inconsistencies.
 
 | File | Outside (`--no-rooted` to default) | `--no-rooted` 4t ms | Default 4t ms | HermiT 1.4.5.519 parity |
 |---|---:|---:|---:|---|
@@ -29,7 +32,7 @@ unsound extra pairs or extra unsatisfiable classes across all 96).
 | `ore_ont_10362` | 3 to 0 | 1.0 | 12.6 | Exact match, complete |
 | `ore_ont_5857` | 38 to 0 | 770.4 | 1,819.3 | Exact match, complete |
 | `ore_ont_9904` | 6 to 0 | 0.9 | 38.6 | Exact match, complete |
-| `ore_ont_15803` | 16 to 0 | 941.1 | 3,117.2 | Complete; HermiT timeout at 120 s (byte-equal to unrooted and prior HermiT record) |
+| `ore_ont_15803` | 16 to 0 | 941.1 | 3,117.2 | Complete; HermiT timeout at 120 s (byte-equal to unrooted and [prior HermiT record](#factored-object-keys-in-rooted-classification)) |
 | `ore_ont_3250` | 19 to 15 | 0.5 | 118.5 | Sound partial (0 extra pairs) |
 | `ore_ont_10006` | 12 to 2 | 69.4 | 1,817.9 | Sound partial (byte-equal to unrooted) |
 
@@ -37,34 +40,52 @@ In the same four-thread Boat screen, development files whose rooted attempt hits
 falls back during rooted setup show slowdowns tracked under roadmap item 1691, including
 `ore_ont_16462` (622.8 ms to 10,117.0 ms, `dl_counting_over` and `dl_rooted_over`),
 `ore_ont_1673` (1,045.4 ms to 8,958.8 ms, `dl_counting_over` and `dl_rooted_over`),
-`ore_ont_10754` (21.1 ms to 804.6 ms, peak estimate 16.2 MB to 724.1 MB, fallback without
-`dl_rooted_over`) and `ore_ont_15288` (74.0 ms to 1,262.3 ms, fallback without
-`dl_rooted_over`).
+`ore_ont_10754` (21.1 ms to 804.6 ms, peak estimate 15.4 MiB to 690.5 MiB from 16,174,399
+to 724,088,029 bytes, fallback without `dl_rooted_over`) and `ore_ont_15288` (74.0 ms to
+1,262.3 ms, fallback without `dl_rooted_over`).
 
 Against HermiT 1.4.5.519 on 3,040 fresh generated ontologies (`dl603/generate.py`, 250 per
-family across 12 families plus 40 hand cases, seed `8232026`), HermiT completed on 3,019
-cases (21 HermiT timeouts or errors, zero Sparkles errors). All 2,554 complete Sparkles
-classifications matched HermiT exactly, and all 3,019 cases produced zero unsound extra pairs,
-zero extra unsatisfiable classes and zero false inconsistencies.
+family across 12 families plus 40 hand cases, seed `8232026`, one thread per file), HermiT
+completed on 3,019 cases (21 HermiT timeouts or errors, zero Sparkles errors). All 2,554
+complete Sparkles classifications matched HermiT exactly (2,891 of 3,019 exact overall
+including 337 of 465 partial runs), and all 3,019 cases produced zero unsound extra
+subsumptions, zero extra unsatisfiable classes and zero false inconsistencies.
 
 Across 302 EL parity runs (all 298 `ore-el` files at one thread plus `go.ofn` and
 `chebi_lite.ofn` at one and four threads) and all 59 EL-tier ORE 2015 DL development files,
 default rooted classification produces zero byte-for-byte taxonomy differences against
-`--no-rooted`. Approximate ABBA interleaved timings (`--repeat 5`, median ms) on Boat worker
-`bx_azx7qhs7` are recorded below; quiet Intel confirmation follows under item 1690.
+`--no-rooted`.
 
-| File | Threads | `--no-rooted` median ms | Default median ms | Ratio (default / `--no-rooted`) |
-|---|---:|---:|---:|---:|
-| `go.ofn` | 1 | 366.82 | 387.33 | 1.056x |
-| `go.ofn` | 4 | 136.69 | 133.47 | 0.976x |
-| `chebi_lite.ofn` | 1 | 891.70 | 910.38 | 1.021x |
-| `chebi_lite.ofn` | 4 | 335.46 | 320.49 | 0.955x |
-| `ore_ont_15059.owl` | 1 | 1,344.13 | 1,308.27 | 0.973x |
-| `ore_ont_1559.owl` | 1 | 1,568.96 | 1,842.73 | 1.174x |
-| `ore_ont_3836.owl` | 1 | 788.76 | 919.57 | 1.166x |
-| `ore_ont_3524.owl` | 1 | 768.93 | 792.99 | 1.031x |
-| `ore_ont_13482.owl` | 1 | 1,854.97 | 1,746.22 | 0.941x |
-| `ore_ont_868.owl` | 1 | 2,089.20 | 2,228.03 | 1.066x |
+Quiet Intel EL timing qualification ran on `atlas` (13th Gen Intel Core i5-13500, running
+alone under both `.heavy.lock` and `.bench.lock`) using one release `el_classify` binary
+built on `wally` (`rustc 1.99.1`, `mbx 1.31.0`, `clang 21.1.8`,
+`MBX_LEARNED_INCREMENTAL=false`, SHA-256 `3420908d099537e9c67f755a75266e76e5ac4ed6a75550eab072d520fcf23201`)
+from the item 823 source with the fused EL profile scan fast-path that skips the rewrite
+planner on Horn and EL ontologies. Each target verified byte-for-byte identical taxonomy
+output and identical tier between `--no-rooted` and default rooted before interleaved
+`A,B,B,A` rounds (`--repeat 5` for six rounds on `go.ofn` and `chebi_lite.ofn`, `--repeat 3`
+for four rounds on the six largest `ore-el` files), pinned to physical P-cores
+(`taskset -c 0` for one thread, `taskset -c 0,2,4,6` for four threads). The raw run record is
+retained in `.artifacts/lanes/wc-823-rooted-default/intel-el-atlas-r2.json`. Nine of ten
+benchmark cells stay within the Intel noise floor (95% bootstrap interval includes `1.0`),
+including `go.ofn`, `chebi_lite.ofn`, `ore_ont_15059.owl`, `ore_ont_1559.owl`,
+`ore_ont_3836.owl`, `ore_ont_3524.owl` and `ore_ont_868.owl`. Only `ore_ont_13482.owl` at one
+thread measures above the floor at `1.0043x` (`+4.04 ms`, 95% interval `1.0010` to `1.0060`,
+round ratios `1.0012` to `1.0057`), which item 1690 tracks alongside quiet Intel confirmation
+of the ORE 2015 DL development corpus.
+
+| File | Threads | `--no-rooted` median ms | Default median ms | Paired median ratio | 95% bootstrap interval | Delta ms |
+|---|---:|---:|---:|---:|---|---:|
+| `go.ofn` | 1 | 314.49 | 314.30 | 0.9978x | `[0.9945, 1.0040]` | -0.19 |
+| `go.ofn` | 4 | 110.06 | 109.91 | 0.9963x | `[0.9936, 1.0036]` | -0.15 |
+| `chebi_lite.ofn` | 1 | 767.28 | 767.61 | 1.0002x | `[0.9988, 1.0021]` | +0.33 |
+| `chebi_lite.ofn` | 4 | 291.16 | 290.24 | 0.9977x | `[0.9921, 1.0007]` | -0.92 |
+| `ore_ont_15059.owl` | 1 | 1,012.86 | 1,017.97 | 1.0026x | `[0.9980, 1.0133]` | +5.11 |
+| `ore_ont_1559.owl` | 1 | 927.63 | 925.94 | 1.0000x | `[0.9945, 1.0171]` | -1.69 |
+| `ore_ont_3836.owl` | 1 | 464.67 | 465.21 | 1.0002x | `[0.9990, 1.0018]` | +0.53 |
+| `ore_ont_3524.owl` | 1 | 533.96 | 533.22 | 0.9972x | `[0.9921, 1.0005]` | -0.74 |
+| `ore_ont_13482.owl` | 1 | 914.84 | 918.88 | 1.0043x | `[1.0010, 1.0060]` | +4.04 |
+| `ore_ont_868.owl` | 1 | 1,443.54 | 1,445.08 | 1.0026x | `[0.9980, 1.0141]` | +1.54 |
 
 ## Data attempts in counting classification
 
