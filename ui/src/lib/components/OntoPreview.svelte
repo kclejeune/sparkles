@@ -1,10 +1,19 @@
 <script lang="ts">
-  // The preview of an ontology edit (docs/specs/U12-ontology-workbench/SPEC.md): the edit
-  // runs as a dry run with `If-Match` naming the commit the editor shows, the dialog lists
-  // the axioms it adds and removes and the triples that would change, and Commit writes it
-  // with the same precondition, so another writer's commit in between is refused. An undo or
-  // a redo is a revert of one commit, which expects the head the editor shows instead.
+  // The preview of an ontology edit (docs/specs/U12-ontology-workbench/SPEC.md): by default
+  // the edit runs as a dry run with `If-Match` naming the commit the editor shows, the dialog
+  // lists the axioms it adds and removes and the triples that would change, and Commit writes
+  // it with the same precondition, so another writer's commit in between is refused. When a
+  // Workbench frame caller opts in via `coedit`, axiom operations instead use concurrent
+  // axiom-level merge (`merge: true`, `ifHead`) and surface `409 coedit-conflict` with a
+  // choice to review on the latest head or reload. An undo or a redo is a revert of one
+  // commit, which expects the head the editor shows instead.
   import { ApiError, errorMessage } from '$lib/api';
+  import {
+    parseCoeditConflict,
+    writeCoeditOpts,
+    type CoeditConflictBody,
+    type CoeditMergeTarget,
+  } from '$lib/coedit';
   import { splitTarget } from '$lib/branches';
   import { fmtCount, fmtInt } from '$lib/format';
   import {
@@ -29,6 +38,7 @@
     op,
     etag,
     head,
+    coedit = null,
     pin,
     describe,
     oncommitted,
@@ -43,6 +53,8 @@
     etag: string | null;
     /** The head commit the editor shows, which a revert expects. */
     head: number | null;
+    /** Explicit Workbench frame co-editing merge opt-in (entity + base commit). */
+    coedit?: CoeditMergeTarget | null;
     /** Captured synchronously when the edit was accepted, before reactive refresh. */
     pin?: {
       op: Op;
@@ -51,6 +63,7 @@
       etag: string | null;
       head: number | null;
       sourceId?: string;
+      coedit?: CoeditMergeTarget | null;
     } | null;
     /** An axiom as the editor shows it. */
     describe: (a: AxiomInput) => string;
@@ -68,12 +81,15 @@
   let message = $state('');
   /** The dry run of a revert found that the head moved on. */
   let movedOn = $state(false);
+  /** Structured concurrent co-edit conflict returned with 409 `coedit-conflict`. */
+  let coeditConflict = $state<CoeditConflictBody | null>(null);
   let ran: Op | null = null;
   let dryCtl: AbortController | null = null;
   /** The tag and head of the state the dry run read, which the commit names too. */
   let tag: string | null = null;
   let at: number | null = null;
   let sourceId: string | undefined;
+  let ranCoedit: CoeditMergeTarget | null = null;
   /** The target and graphs the dry run ran on, which the commit writes to. */
   let ranTarget = '';
   let ranSel: Selection = { graph: null, imports: true };
@@ -95,6 +111,7 @@
     tag = origin ? origin.etag : etag;
     at = origin ? origin.head : head;
     sourceId = origin?.sourceId;
+    ranCoedit = origin ? (origin.coedit ?? null) : (coedit ?? null);
     ranTarget = origin ? origin.target : target;
     ranSel = { ...(origin ? origin.sel : sel) };
     message = title;
@@ -117,13 +134,16 @@
     preview = null;
     error = null;
     movedOn = false;
+    coeditConflict = null;
     busy = true;
     try {
+      const mergeOpts = writeCoeditOpts(ranCoedit, o.kind);
       const r = await runOp(ranTarget, ranSel, o, {
         dryRun: true,
         etag: tag,
-        head: at,
+        head: mergeOpts.head ?? at,
         sourceId,
+        ...(mergeOpts.merge ? { merge: true, entity: mergeOpts.entity } : {}),
         signal: ctl.signal,
       });
       if (ran !== o || ctl.signal.aborted) return;
@@ -131,11 +151,22 @@
       else error = 'The server answered a dry run without its preview.';
     } catch (e) {
       if (ran !== o || ctl.signal.aborted) return;
-      if (isStale(e)) movedOn = true;
+      const conflict = parseCoeditConflict(e);
+      if (conflict) coeditConflict = conflict;
+      else if (isStale(e)) movedOn = true;
       else error = problemOf(e);
     } finally {
       if (ran === o) busy = false;
     }
+  }
+
+  function reviewOnLatest() {
+    if (!op || !coeditConflict) return;
+    const nextHead = coeditConflict.headCommit;
+    at = nextHead;
+    if (ranCoedit) ranCoedit = { ...ranCoedit, base: nextHead };
+    coeditConflict = null;
+    void dry(op);
   }
 
   async function commit() {
@@ -150,10 +181,12 @@
     committing = true;
     error = null;
     try {
+      const mergeOpts = writeCoeditOpts(ranCoedit, operation.kind);
       const r = await runOp(ranTarget, ranSel, operation, {
         etag: tag,
-        head: at,
+        head: mergeOpts.head ?? at,
         sourceId,
+        ...(mergeOpts.merge ? { merge: true, entity: mergeOpts.entity } : {}),
         message: message.trim() || title,
       });
       if (ran !== operation || !open) return;
@@ -162,7 +195,11 @@
       oncommitted(operation, r, message.trim() || title);
     } catch (e) {
       if (ran !== operation || !open) return;
-      if (isStale(e)) {
+      const conflict = parseCoeditConflict(e);
+      if (conflict) {
+        preview = null;
+        coeditConflict = conflict;
+      } else if (isStale(e)) {
         open = false;
         onstale();
       } else error = problemOf(e);
@@ -214,6 +251,40 @@
 
     {#if busy && !preview}
       <p class="faint"><span class="spinner"></span> Running the edit as a dry run…</p>
+    {/if}
+    {#if coeditConflict}
+      <div class="conflict-panel" role="alert" data-coedit-conflict-dialog>
+        <p class="warn-text">
+          <strong
+            >Concurrent edit conflict (commit {coeditConflict.baseCommit} → commit {coeditConflict.headCommit})</strong
+          >
+        </p>
+        <p class="faint">
+          Another editor concurrently changed or removed an axiom touched by this edit.
+        </p>
+        {#if coeditConflict.conflicts.length}
+          <ul class="axioms del">
+            {#each coeditConflict.conflicts as c, i (i)}
+              <li>{c.message}</li>
+            {/each}
+          </ul>
+        {/if}
+        {#if coeditConflict.remoteAdded.length}
+          <h3>Remote additions</h3>
+          <ul class="axioms ins">
+            {#each coeditConflict.remoteAdded as a, i (i)}<li>{a.ofn}</li>{/each}
+          </ul>
+        {/if}
+        {#if coeditConflict.remoteRemoved.length}
+          <h3>Remote removals</h3>
+          <ul class="axioms del">
+            {#each coeditConflict.remoteRemoved as a, i (i)}<li>{a.ofn}</li>{/each}
+          </ul>
+        {/if}
+        {#if coeditConflict.remoteTruncated}
+          <p class="faint">Additional remote changes were omitted from this summary.</p>
+        {/if}
+      </div>
     {/if}
     {#if movedOn}
       <p class="outcome warn-text" data-outcome="precondition-failed">
@@ -270,13 +341,22 @@
   </div>
   {#snippet actions()}
     <button class="btn" disabled={committing} onclick={() => (open = false)}>Cancel</button>
-    {#if stale}
+    {#if coeditConflict && op}
+      <button
+        class="btn"
+        onclick={() => {
+          open = false;
+          onstale();
+        }}>Reload latest</button
+      >
+      <button class="btn primary" disabled={busy} onclick={reviewOnLatest}>Review on latest</button>
+    {:else if stale}
       <button
         class="btn primary"
         onclick={() => {
           open = false;
           onstale();
-        }}>Reload</button
+        }}>Reload latest</button
       >
     {:else if spent && op}
       <button

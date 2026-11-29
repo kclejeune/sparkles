@@ -511,12 +511,23 @@ frame/usage/history/discussion segmented control on the entity panel.
   hierarchy beside the asserted tree with its tier and outcome
   ([screenshot](../images/ontology-inferred.png)), while **Classify tree** explicitly
   computes a full taxonomy through bounded POST pages.
-* **Previews, sessions, and stale drafts.** Every edit, undo, and redo runs a dry-run
-  preview pinned to the displayed commit ([screenshot](../images/ontology-preview.png)),
-  either on the active branch or on a session branch created via **Start session**. If
-  another writer commits while a frame draft is open, the editor retains the draft beside
-  a stale-draft notice and blocks submission until discarded and reloaded; accepted
-  previews keep their original `If-Match` precondition.
+* **Previews, sessions, and real-time co-editing.** Every edit, undo, and redo runs a
+  dry-run preview pinned to the displayed commit
+  ([screenshot](../images/ontology-preview.png)), either on the active branch or on a
+  session branch created via **Start session**. Bulk, tree, header, Browse, Thesaurus,
+  and Shapes previews keep strict `If-Match` preconditions so a concurrent commit refuses
+  the write with `412`. Entity frame edits in the Ontology Workbench opt into concurrent
+  axiom-level merge (`merge: true`, `ifHead`) against the frame's base commit. Active
+  co-editors on the open entity appear as presence badges showing viewing or editing mode
+  through `/$/ontology/{ds}/coedit/presence` and `/$/ontology/{ds}/coedit/stream`, which
+  isolate rooms by branch and graph and recompute deltas under restricted views.
+  Non-conflicting remote updates merge into the open frame while preserving unsaved
+  drafts. When a remote commit changes or removes an axiom being edited, or when a preview
+  or commit returns `409 coedit-conflict`, the editor offers to keep and review the edit on
+  the latest commit or discard and reload. Live co-editing deltas cover the Workbench axiom
+  and entity-removal routes, while other writes reach open pages through the commit feed;
+  store-wide delta broadcasts are tracked in roadmap item 1630, and query-pool memory
+  charging for historical delta recomputation is tracked in roadmap item 1631.
 * **Entity history.** The entity frame's **History** view pages commits touching triples
   that name the entity (200 change-log entries per position per page,
   [screenshot](../images/entity-history.png)), expands each commit via

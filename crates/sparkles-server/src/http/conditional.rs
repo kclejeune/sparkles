@@ -104,6 +104,27 @@ fn names_commit(opaque: &str, id: DatasetId, seq: u64) -> bool {
     FORMATS.contains(&fmt) && s.parse() == Ok(seq) && d.parse::<DatasetId>() == Ok(id)
 }
 
+/// Extract the commit number from a single-tag `If-Match` header naming dataset `id`.
+#[cfg(feature = "ontology")]
+pub(super) fn if_match_commit(headers: &HeaderMap, id: DatasetId) -> Option<u64> {
+    let Tags::List(list) = tags(headers, header::IF_MATCH)? else {
+        return None;
+    };
+    if list.len() != 1 {
+        return None;
+    }
+    let mut parts = list[0].rsplitn(3, ':');
+    let (Some(fmt), Some(s), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    let fmt = fmt.split_once('.').map_or(fmt, |(base, _)| base);
+    if FORMATS.contains(&fmt) && d.parse::<DatasetId>() == Ok(id) {
+        s.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
 /// Like [`names_commit`], but for ontology tags (`owl*`) requires the optional `.<hex>`
 /// digest to match `expected_import_digest`, and for `owl-patterns` tags requires the
 /// combined `(import_targets, prefixes)` digest to match `expected_pattern_digest`.

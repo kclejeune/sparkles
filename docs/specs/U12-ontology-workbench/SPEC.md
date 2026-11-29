@@ -28,7 +28,7 @@ The workbench edits entities, axioms and annotations through the axiom model of
 
 **SKOS and SKOS-XL thesaurus editor.** Edit concept schemes, top concepts, collections, broader, narrower and related links, multilingual labels, SKOS-XL labels and mapping relations in a tree. SKOS is more common than OWL in enterprise taxonomies. No support exists. It depends on item 21.
 
-**Ontology editor UI.** Add editable class, object, data and annotation property and individual trees, an entity frame with axioms, an annotation editor with language tags and annotated axioms, a header editor, an axiom-level usage view, side-by-side asserted and inferred trees, IRI policy hookup, create, rename and delete, a session undo stack, and live refresh of open views from the change feed, all writing previewed commits on a branch. Real-time co-editing stays with the U05 §1 open question. Protégé and WebProtégé users expect these views. Property hierarchies are missing entirely. It depends on items 21 and 71.
+**Ontology editor UI.** Add editable class, object, data and annotation property and individual trees, an entity frame with axioms, an annotation editor with language tags and annotated axioms, a header editor, an axiom-level usage view, side-by-side asserted and inferred trees, IRI policy hookup, create, rename and delete, a session undo stack, and live refresh of open views from the change feed, all writing previewed commits on a branch. Real-time co-editing for the Ontology Workbench is covered below under [Real-time co-editing](#real-time-co-editing), while notebook co-editing stays out of scope in [U05 §1](../U05-notebooks.md#1-summary-goals-non-goals). Protégé and WebProtégé users expect these views. Property hierarchies are missing entirely. It depends on items 21 and 71.
 
 **DL Query tab.** Evaluate a Manchester class expression for sub- and superclasses, equivalents and instances, first under an RL approximation through demand reasoning, then under the EL or DL classifier. Protégé users expect it. It depends on item 71.
 
@@ -44,7 +44,7 @@ The workbench edits entities, axioms and annotations through the axiom model of
 
 **Patterns, imports, rendering and bulk edits.** Generate axioms from spreadsheet rows through templates and design patterns, as Cellfie, ROBOT template and DOSDP do. Resolve `owl:imports` through local copies, the resource catalog and XML catalogs. Let users choose rendering by label, prefixed name or IRI with a language order, and apply find-and-replace and annotation changes to many entities in one commit.
 
-**Governance, tagging and co-editing.** Add vocabulary roles and change requests that gather edits on a branch for review and approval, suggest a thesaurus's concepts for ingested documents, and show other editors' presence with live merging of concurrent edits, which the U05 §1 open question leaves undecided.
+**Governance, tagging and co-editing.** Add vocabulary roles and change requests that gather edits on a branch for review and approval, suggest a thesaurus's concepts for ingested documents, and show other editors' presence with live merging of concurrent edits in the Ontology Workbench (covered in [Real-time co-editing](#real-time-co-editing), while notebooks stay out of scope in [U05 §1](../U05-notebooks.md#1-summary-goals-non-goals)).
 
 ## Dependencies
 
@@ -823,8 +823,8 @@ unchanged main branch against a real server.
 The editor reuses neither the shape-driven forms of U02 nor their field editors. Its
 annotation and axiom editors are its own components, so editing an entity's terms
 through a form remains for later. Rename covers the one graph the page
-reads and does not reach IRIs inside triple terms. Real-time co-editing stays with the
-U05 §1 open question. The page decides whether the caller can write from its level on
+reads and does not reach IRIs inside triple terms. Real-time co-editing is covered
+below under [Real-time co-editing](#real-time-co-editing). The page decides whether the caller can write from its level on
 the dataset, so write grants on a branch alone leave the page read-only, roadmap item
 611. Roadmap item 1380 adds kept property and individual entailments to the trees of
 item 609, and item 610 adds an IRI
@@ -1370,3 +1370,66 @@ whole ontology, and later previews took 0.16 to 0.4 s.
 editor, and property assertions, keys and chains have no form of their own, 706.
 The first preview's wait on a large ontology is 707. Phone dialogs dock as bottom
 sheets after the design review of item 633.
+
+### Real-time co-editing
+
+Item 629 adds real-time co-editing to the Ontology Workbench for one entity at a time.
+The server tracks active editor sessions per `(branch_id, graph, entity)` in a bounded
+in-memory hub (`CoeditHub`) keyed by the store's branch UUID so distinct branches and
+deleted-then-recreated branches never share rooms. The hub enforces a 45-second heartbeat
+TTL, up to 256 active rooms, 32 editors per room, 1,024 total sessions, 64 sessions per
+authenticated principal, 256 active SSE streams, 32 streams per room, 16 streams per
+authenticated principal, a 256 KiB per-delta serialized byte limit, a 16 MiB retained
+delta byte budget across room rings, and a four-slot concurrency semaphore with
+stream-owned cancellation and a 20-second deadline for historical recomputations.
+`GET /$/ontology/{ds}/coedit/presence` lists active editors,
+`POST /$/ontology/{ds}/coedit/presence` joins or refreshes a session and broadcasts
+updates, `DELETE /$/ontology/{ds}/coedit/presence` removes a session owned by the
+caller or any session as dataset admin, and `GET /$/ontology/{ds}/coedit/stream` streams
+`presence`, `delta`, `resync` and `error` events over Server-Sent Events. Every route
+enforces dataset, branch and graph read authorization, and presence lists are visible to
+every reader of the graph. Presence carries only viewing or editing mode with no axiom
+text so protected literals cannot leak through presence. Announcing `mode: "editing"`
+requires write access to the dataset, branch and target graph. For authenticated
+principals, display names come from the principal record and one principal cannot
+heartbeat over or remove another principal's session without dataset admin rights;
+anonymous callers share one identity when anonymous access is enabled, and callers share
+`local` when authentication is off. Streams check credential, policy and evidence
+visibility revocation before receiving and again before emitting each event, prune
+expired sessions on their periodic tick, preserve bound sessions across clean stream
+rotation while fencing drop guards by binding generation, drain cleanly on server
+shutdown, and recompute entity deltas through the subscriber's own view whenever the
+subscriber is restricted or a write spans multiple graphs so hidden graphs, triples and
+evidence never leak.
+
+`POST /$/ontology/{ds}/axioms` accepts optional `merge`, `ifHead` and `entity` fields.
+When `merge` is true, the handler computes a lock-free merge plan comparing `ifHead` (or a
+single commit `If-Match` tag) against the published head across the write's mutation scope
+(the named graphs and the target graph), then verifies under the writer lock that the
+opened head still matches the checked head before committing, waiting briefly for
+publication and retrying up to five times if another commit lands first. Non-conflicting
+concurrent edits to different axioms rebase and commit cleanly with `merged: true`, while
+concurrent edits that remove an axiom present at the base and gone at the head, add an
+axiom whose core matches a remotely added axiom with different annotations, or add axioms
+to an entity whose declaration was removed remotely are refused with `409 Conflict`
+(`coedit-conflict`) and a deterministic conflict report without writing. An axiom absent
+at both base and head remains an ordinary `absent` outcome. Remote addition and removal
+lists in both success and conflict replies, as well as remote axiom content in conflicts,
+are drawn from the caller's `diff` endpoint read view and capped with `remoteTruncated`
+when larger than the per-side limit.
+
+In the Ontology Workbench, `PresenceBadges` shows other active editors on the open
+entity with their viewing or editing state, and `OntoFrame` uses stable per-axiom row keys
+so non-conflicting remote updates merge live without unmounting unsaved drafts. When a
+remote commit alters or removes an axiom being edited locally, the frame retains the
+active draft row while letting the user keep the draft against its original base commit
+or discard it. `OntoPreview` opts into concurrent merge only for Workbench frame axiom
+edits while Browse, Thesaurus, Shapes and Workbench bulk, tree and header previews retain
+strict `If-Match` preconditions. When `OntoPreview` receives `409 coedit-conflict`, it
+keeps the operation open and offers **Review on latest** to re-run the dry run against
+the conflict's head commit beside **Reload latest**. Live delta broadcasts currently cover
+`POST /$/ontology/{ds}/axioms` and `DELETE /$/ontology/{ds}/entity` while other writes
+reach open pages through the commit feed (roadmap item 1630), and charging historical
+recomputations to the query memory pool grant is tracked in roadmap item 1631. Real-time
+co-editing for notebooks stays out of scope for
+[U05](../U05-notebooks.md#1-summary-goals-non-goals).

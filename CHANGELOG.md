@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Real-time co-editing in the Ontology Workbench (item 629)
+
+The Ontology Workbench supports live editor presence and concurrent axiom-level merging
+for one entity. `/$/ontology/{ds}/coedit/presence` and `/$/ontology/{ds}/coedit/stream`
+track active editors per branch, graph and entity with branch-ID isolation, read/write
+and graph authorization, masked delta recomputation under graph, triple and evidence
+restrictions, global and per-principal caps, delta byte budgets, heartbeat TTL expiry,
+access revocation checks and clean shutdown drain. `POST /$/ontology/{ds}/axioms`
+accepts opt-in `merge`, `ifHead` and `entity` to plan non-conflicting concurrent edits
+lock-free across the write's mutation scope, verify the opened head under the writer lock,
+and return `diff`-scoped remote lists or `409 coedit-conflict` with a deterministic
+conflict report. The Workbench UI displays active co-editor presence badges, applies
+non-conflicting remote updates live without unmounting unsaved drafts, keeps Browse and
+non-frame previews on strict `If-Match`, and offers conflict resolution controls to
+review on the latest commit or reload.
+
 ### Vocabulary governance and change requests
 
 A governed vocabulary puts one protected release branch of a dataset under editor,

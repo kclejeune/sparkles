@@ -108,6 +108,15 @@
   import OntoPatterns from '$components/OntoPatterns.svelte';
   import { PatternCommitCoordinator, patternCommitToast } from '$lib/ontology-patterns';
   import OntoImports from '$components/OntoImports.svelte';
+  import PresenceBadges from '$components/PresenceBadges.svelte';
+  import {
+    canEditFrame,
+    frameMountKey,
+    startCoeditRoom,
+    type CoeditEditor,
+    type CoeditMergeTarget,
+    type CoeditRoomHandle,
+  } from '$lib/coedit';
   import { isDiscussionGraph } from '$lib/discussions';
   import TreeCrumbs from '$components/TreeCrumbs.svelte';
 
@@ -864,6 +873,7 @@
   let frameCommit = $state<number | null>(null);
   let frameKinds = $state<EntityKind[]>([]);
   let frameError = $state<string | null>(null);
+  let frameMissing = $state(false);
   let frameFor = $state<string | null>(null);
   let frameScope = '';
   let framePending: { key: string; promise: Promise<void> } | null = null;
@@ -882,6 +892,7 @@
       frameKinds = [];
       frameFor = null;
       frameCommit = null;
+      frameMissing = false;
       return;
     }
     const key = JSON.stringify([scope, iri, commit]);
@@ -894,6 +905,7 @@
     if (frameScope !== scope || frameFor !== iri) {
       frameFor = null;
       frameCommit = null;
+      frameMissing = false;
     }
     frameError = null;
     const pending = { key, promise: Promise.resolve() };
@@ -919,9 +931,13 @@
         frameCommit = commit;
         frameScope = scope;
         frameFor = iri;
+        frameMissing = !report;
         frameError = report ? null : 'The ontology neither declares nor uses this IRI.';
       } catch (e) {
-        if (my === frameSeq) frameError = api.errorMessage(e);
+        if (my === frameSeq) {
+          frameMissing = false;
+          frameError = api.errorMessage(e);
+        }
       } finally {
         if (framePending === pending) framePending = null;
         if (frameAbort === abort) frameAbort = null;
@@ -1138,12 +1154,22 @@
     etag: string;
     head: number | null;
     frameContext: string | null;
+    coedit: CoeditMergeTarget | null;
   } | null>(null);
   const frameContext = $derived(
-    JSON.stringify([target, sel.graph, sel.imports, importsRev, selected, frameKind]),
+    JSON.stringify([target, sel.graph, sel.imports, importsRev, selected]),
   );
   const frameSource = $derived(
-    JSON.stringify([target, sel.graph, sel.imports, importsRev, selected, frameKind, frameCommit]),
+    JSON.stringify([
+      target,
+      sel.graph,
+      sel.imports,
+      importsRev,
+      selected,
+      frameKind,
+      frameCommit,
+      frameMissing,
+    ]),
   );
   const session = new EditSession({
     reload: async () => {
@@ -1191,28 +1217,51 @@
     after?: () => void,
     fromFrame: string | null = null,
     selection: Selection = sel,
-  ) => {
+    coedit: CoeditMergeTarget | null = null,
+  ): boolean => {
     // an edit names the commit the summary read, which a large ontology's summary may still be reading
-    if (readonly || !etag)
-      return void toasts.push('info', 'The ontology is still being read', 'Try again in a moment.');
+    if (readonly || !etag) {
+      toasts.push('info', 'The ontology is still being read', 'Try again in a moment.');
+      return false;
+    }
     const origin = { target, sel: { ...selection }, etag, head: summary?.commit ?? null };
     session.edit(op, label, after);
-    previewPin = { ...origin, op: session.previewOp!, frameContext: fromFrame };
+    previewPin = { ...origin, op: session.previewOp!, frameContext: fromFrame, coedit };
+    return true;
   };
-  const editFrame = (op: Op, label: string, origin: string) => {
+  const editFrame = (
+    op: Op,
+    label: string,
+    origin: string,
+    mergeBase?: number | null,
+    keptDraft = false,
+  ): boolean => {
     if (
-      readonly ||
-      origin !== frameSource ||
-      frameCommit !== summary?.commit ||
-      frameFor !== selected ||
-      frameError
-    )
-      return void toasts.push(
+      !canEditFrame({
+        readonly,
+        origin,
+        frameSource,
+        frameCommit,
+        summaryCommit: summary?.commit ?? null,
+        frameFor,
+        selected,
+        frameError,
+        frameMissing,
+        mergeBase: mergeBase ?? null,
+        keptDraft,
+      })
+    ) {
+      toasts.push(
         'info',
         'The frame source changed',
         'The draft must be reviewed on the current frame.',
       );
-    return edit(op, label, undefined, frameContext);
+      return false;
+    }
+    const base = mergeBase ?? frameCommit;
+    const coedit: CoeditMergeTarget | null =
+      selected && base != null ? { entity: selected, base } : null;
+    return edit(op, label, undefined, frameContext, sel, coedit);
   };
   $effect(() => {
     const pin = previewPin;
@@ -1360,6 +1409,78 @@
     savePolicy(name, policy);
     policyOpen = false;
   }
+
+  // --- real-time co-editing presence and live entity delta stream (item 629) ------------------
+  let coeditEditors = $state<CoeditEditor[]>([]);
+  let coeditStatus = $state<string | null>(null);
+  let coeditActiveSessionId = $state<string | null>(null);
+  let coeditRetiringSessions = $state<ReadonlySet<string>>(new Set());
+  const coeditSelfSessions = $derived.by(() => {
+    const ids = new Set(coeditRetiringSessions);
+    if (coeditActiveSessionId) ids.add(coeditActiveSessionId);
+    return ids;
+  });
+  let coeditDrafting = false;
+  let coeditRoom: CoeditRoomHandle | null = null;
+
+  function onFrameDraftChange(drafting: boolean) {
+    if (coeditDrafting === drafting) return;
+    coeditDrafting = drafting;
+    coeditRoom?.setDrafting(drafting);
+  }
+
+  $effect(() => {
+    const canEdit = !readonly;
+    untrack(() => coeditRoom?.setCanEdit(canEdit));
+  });
+
+  $effect(() => {
+    const t = target;
+    const entity = selected;
+    const g = graph;
+    coeditStatus = null;
+    if (!name || !entity) {
+      coeditEditors = [];
+      coeditActiveSessionId = null;
+      coeditRoom = null;
+      return;
+    }
+    const handle = startCoeditRoom({
+      target: t,
+      entity,
+      graph: g,
+      canEdit: untrack(() => !readonly),
+      drafting: coeditDrafting,
+      getDisplayName: () => untrack(() => auth.who?.principal?.name ?? undefined),
+      getFrameCommit: () => untrack(() => frameCommit),
+      ownCommits: session.own,
+      onEditors: (editors) => {
+        coeditEditors = editors;
+      },
+      onStatus: (status) => {
+        coeditStatus = status;
+      },
+      onReload: () => {
+        void loadAll();
+        void loadFrame();
+      },
+    });
+    coeditRoom = handle;
+    coeditActiveSessionId = handle.sessionId;
+
+    return () => {
+      if (coeditRoom === handle) coeditRoom = null;
+      if (coeditActiveSessionId === handle.sessionId) coeditActiveSessionId = null;
+      const retiring = handle.sessionId;
+      coeditRetiringSessions = new Set([...coeditRetiringSessions, retiring]);
+      void handle.stop().finally(() => {
+        if (!pageMounted || !coeditRetiringSessions.has(retiring)) return;
+        const next = new Set(coeditRetiringSessions);
+        next.delete(retiring);
+        coeditRetiringSessions = next;
+      });
+    };
+  });
 
   // --- live refresh ---------------------------------------------------------------------------
   /** Bumped to follow the change feed again after it stopped. */
@@ -2077,6 +2198,10 @@
                 title="Open this entity's page in Browse"
                 ><Icon name="book" size={13} /> Open page</a
               >
+              <PresenceBadges editors={coeditEditors} selfSessionId={coeditSelfSessions} />
+              {#if coeditStatus}
+                <span class="faint small" role="status" data-coedit-status>{coeditStatus}</span>
+              {/if}
               <WatchButton dataset={name} branch={branch ?? MAIN} {graph} entity={selected!} />
               {#if !readonly && frameKinds.length}
                 <button class="btn sm" onclick={() => openRename(selected!)}
@@ -2135,12 +2260,13 @@
                 {/if}
               {/if}
               {#if frameFor === selected && view === 'frame'}
-                {#key `${target}|${graph}|${selected}|${frameKind}`}
+                {#key frameMountKey(target, graph, selected)}
                   {#if frameCommit !== summary?.commit}<p class="faint">
                       Displaying frame commit {frameCommit}; reading commit {summary?.commit}.
                     </p>{/if}
                   <OntoFrame
                     kind={frameKind}
+                    entityMissing={frameMissing}
                     iri={selected}
                     items={frameItems}
                     source={frameSource}
@@ -2155,6 +2281,7 @@
                     {parse}
                     onedit={editFrame}
                     onopen={(iri) => nav({ iri, view: null })}
+                    ondraftchange={onFrameDraftChange}
                   />
                   {#if frameKind === 'Class'}
                     {#key importsRev}
@@ -2254,6 +2381,7 @@
   op={session.previewOp}
   {etag}
   head={summary?.commit ?? null}
+  coedit={previewPin?.op === session.previewOp ? previewPin.coedit : null}
   pin={previewPin}
   {describe}
   oncommitted={(op, a) => void session.committed(op, a)}

@@ -90,6 +90,10 @@ mod ontology {
     pub(super) use self::summary as imports_patch;
     pub(super) use self::summary as patterns_apply;
     pub(super) use self::summary as patterns_preview;
+    pub(super) use self::summary as coedit_presence_get;
+    pub(super) use self::summary as coedit_presence_post;
+    pub(super) use self::summary as coedit_presence_delete;
+    pub(super) use self::summary as coedit_stream;
 
     pub(super) async fn axioms() -> ApiResult {
         not_built()
@@ -246,6 +250,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/$/ontology/{ds}/patterns/apply",
             post(ontology::patterns_apply),
+        )
+        .route(
+            "/$/ontology/{ds}/coedit/presence",
+            get(ontology::coedit_presence_get)
+                .post(ontology::coedit_presence_post)
+                .delete(ontology::coedit_presence_delete),
+        )
+        .route(
+            "/$/ontology/{ds}/coedit/stream",
+            get(ontology::coedit_stream),
         )
         .route("/$/graph/{ds}/groups", post(graph::groups))
         .route("/$/graph/{ds}/facets", post(graph::facets))

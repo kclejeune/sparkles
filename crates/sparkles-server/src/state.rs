@@ -650,6 +650,9 @@ pub struct AppState {
     /// governed vocabularies and their change requests (spec U12, item 627,
     /// `<dataDir>/governance.json`)
     pub governance: crate::governance::Governance,
+    /// active Ontology Workbench co-editing presence rooms and live SSE streams (spec U12, item 629)
+    #[cfg(feature = "ontology")]
+    pub coedit: Arc<crate::http::ontology::coedit::CoeditHub>,
     /// ingestion tasks and the PDF workers (spec C18 Phase 4)
     #[cfg(feature = "mcp")]
     pub ingest: crate::ingest::Runtime,
@@ -983,6 +986,8 @@ impl AppState {
             notifier: Default::default(),
             git_sync: Default::default(),
             watches: Default::default(),
+            #[cfg(feature = "ontology")]
+            coedit: Arc::new(crate::http::ontology::coedit::CoeditHub::default()),
             #[cfg(feature = "mcp")]
             ingest: Default::default(),
             #[cfg(all(test, feature = "ontology"))]
@@ -1065,6 +1070,8 @@ impl AppState {
             notifier: Default::default(),
             git_sync: Default::default(),
             watches: Default::default(),
+            #[cfg(feature = "ontology")]
+            coedit: Arc::new(crate::http::ontology::coedit::CoeditHub::default()),
             #[cfg(feature = "mcp")]
             ingest: Default::default(),
             #[cfg(any(feature = "backup", feature = "mcp"))]

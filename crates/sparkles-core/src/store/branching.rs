@@ -752,6 +752,8 @@ pub struct BranchSet {
     merges: parking_lot::RwLock<HashMap<uuid::Uuid, Vec<MergeRec>>>,
     /// listed branches whose directory is missing or unreadable
     broken: Mutex<HashSet<uuid::Uuid>>,
+    /// monotonic per-branch rename counters updated under `table` at each rename commit point
+    rename_epochs: parking_lot::RwLock<HashMap<uuid::Uuid, u64>>,
     /// a branch released its holds: upstream stores may collect
     pub(crate) unlinked: AtomicBool,
     /// the dataset's own store's current state, whose generation a linked branch shares
@@ -851,6 +853,7 @@ impl BranchSet {
             opening: Mutex::new(()),
             merges: Default::default(),
             broken: Default::default(),
+            rename_epochs: Default::default(),
             unlinked: AtomicBool::new(false),
             main_current: Default::default(),
             me: super::lifecycle::WeakLink::new(me.clone()),
@@ -956,6 +959,7 @@ impl BranchSet {
             opening: Mutex::new(()),
             merges: Default::default(),
             broken: Mutex::new(broken),
+            rename_epochs: Default::default(),
             unlinked: AtomicBool::new(false),
             main_current: Mutex::new(Weak::new()),
             me: super::lifecycle::WeakLink::new(me.clone()),
@@ -1730,6 +1734,26 @@ impl Store {
             Some(_) => self.branching.name.read().clone(),
             None => MAIN.to_string(),
         }
+    }
+
+    /// The current committed name and monotonic rename epoch of this store's branch,
+    /// read atomically from the branch table. Returns `None` if this branch is no longer
+    /// listed (deleted or retired) or if its owning dataset was closed. For `main`, returns
+    /// `Some(("main", 0))`.
+    pub fn branch_identity(&self) -> Option<(String, u64)> {
+        if self.branching.ident.is_none() {
+            return Some((MAIN.to_string(), 0));
+        }
+        let set = self.branching.set()?;
+        let t = set.table.lock();
+        let entry = t.by_id(self.dataset_id)?;
+        let epoch = set
+            .rename_epochs
+            .read()
+            .get(&self.dataset_id)
+            .copied()
+            .unwrap_or(0);
+        Some((entry.name.clone(), epoch))
     }
 
     /// The id of this store's branch: the dataset id for `main`.
@@ -3045,6 +3069,7 @@ impl Store {
         let undo = |set: &BranchSet| {
             let mut t = set.table.lock();
             t.branches.retain(|e| e.id != id);
+            set.rename_epochs.write().remove(&id);
             drop(t);
             set.refresh_holds(self);
         };
@@ -3662,6 +3687,13 @@ impl Store {
         let pruned = next.prune_retired();
         set.save(&next)?;
         *t = next;
+        {
+            let mut epochs = set.rename_epochs.write();
+            epochs.remove(&e.id);
+            for id in &pruned {
+                epochs.remove(id);
+            }
+        }
         if let Some(writer) = writer.as_mut()
             && !retire
         {
@@ -3785,6 +3817,9 @@ impl Store {
             // the commit point
             set.save(&next)?;
             *t = next;
+            let mut epochs = set.rename_epochs.write();
+            let epoch = epochs.entry(id).or_insert(0);
+            *epoch = epoch.wrapping_add(1);
             id
         };
         self.failpoint("branch-rename-committed");
@@ -4299,6 +4334,58 @@ mod source_tests {
             main.listed_with(dev.id, &timed_out),
             Err(Error::Timeout)
         ));
+    }
+
+    #[test]
+    fn rename_epochs_removed_on_branch_delete_and_retire() {
+        let main = Store::in_memory(Default::default());
+        let b1 = main
+            .create_branch("ep-a", &BranchOptions::default())
+            .unwrap();
+        main.rename_branch("ep-a", "ep-b").unwrap();
+        let set = main.owned_set().unwrap();
+        assert_eq!(set.rename_epochs.read().get(&b1.id).copied(), Some(1));
+        main.delete_branch("ep-b", false).unwrap();
+        assert!(
+            !set.rename_epochs.read().contains_key(&b1.id),
+            "deleted branch UUID must be removed from rename_epochs"
+        );
+
+        let parent = main
+            .create_branch("ep-parent", &BranchOptions::default())
+            .unwrap();
+        main.rename_branch("ep-parent", "ep-parent-r").unwrap();
+        let child = main
+            .create_branch(
+                "ep-child",
+                &BranchOptions {
+                    from: "ep-parent-r".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        main.rename_branch("ep-child", "ep-child-r").unwrap();
+        assert_eq!(set.rename_epochs.read().get(&parent.id).copied(), Some(1));
+        assert_eq!(set.rename_epochs.read().get(&child.id).copied(), Some(1));
+
+        main.delete_branch_with(
+            "ep-parent-r",
+            &branch::DeleteOptions {
+                force: true,
+                reparent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !set.rename_epochs.read().contains_key(&parent.id),
+            "retired branch UUID must be removed from rename_epochs"
+        );
+        main.delete_branch("ep-child-r", false).unwrap();
+        assert!(
+            set.rename_epochs.read().is_empty(),
+            "rename_epochs must be empty after all renamed branches are deleted and pruned"
+        );
     }
 }
 
