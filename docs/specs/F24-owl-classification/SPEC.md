@@ -4385,7 +4385,7 @@ dispatch hooks keep cold `WorldSink` instantiations of `horn_rules::{sync, succ,
 in ordinary `.text`. On Linux, the hot EL and Horn saturation functions carry
 `.text.sparkles_sat` and the hot index functions carry `.text.sparkles_idx`, and on Linux
 x86-64 and AArch64 `pin_page_layout()` requests 4 KiB input-section alignment via
-`.p2align 12, , 1` inside `worker_sat` and `Index::build`; under `sparkles-owl`'s single
+`.p2align 12, , 1` inside `worker_sat` and `Index::build_counted`; under `sparkles-owl`'s single
 codegen unit, all 20 attributed hot symbols kept identical virtual addresses across five
 cold-code perturbations in `worker_disj`, `dl_rules::drain` and `WorldSink`. `has()`
 checks `Subs::List` four elements at a time (`as_chunks::<4>()`) to match `SUBS_LIST = 12`,
