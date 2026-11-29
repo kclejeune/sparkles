@@ -2617,7 +2617,52 @@ from 22.4 to 8.9 ms with one thread and from 18.3 to 8.5 ms with four. The kept 
 one thread, and with four it took more than the base's time in every round, from 1.004 to
 1.29. Both runs leave the `atlas` check of item 1365 open.
 
+### Incremental EL index and assertion edits (item 1365)
+
+Manual report from three A/Bs on Boat worker `bx_z8s55a5v`, cataloged in the
+[incremental index record](runs/2026-11-29-el-incr-index-boat/record.json). The base
+binary in every run was built from commit `e45808db`. The Stage 1 run built commit
+`cb52c6e0` over the 52,668-axiom synthetic EL ontology of item 1254. The Stage 2b and 2e
+runs built the working tree matching commit `c351c8ed` (crates tree `d615ed7d`) and ran
+both the 52,668-axiom ontology and a second file that adds 5,000 named individuals, 5,000
+class assertions and 3,000 object property assertions over a role without a range. Boat
+timings are approximate, and the `atlas` check of a fresh run beside a kept classifier
+stays open under roadmap item 1365.
+
+Each process made 10 edits with seed 7 and checked every kept run against a fresh
+classifier, and all 24 processes in each run passed that check with 20 of 20 kept runs
+incremental. Three rounds ran the arms in the order base, tip, tip, base with one and four
+threads.
+
+| Run | Threads | Kept edit, base | Kept edit, tip | Kept index stage, base | Kept index stage, tip |
+|---|---:|---:|---:|---:|---:|
+| Stage 1 (`cb52c6e0`, TBox) | 1 | 18.1 ms | 16.6 ms | 6.6 ms | 5.4 ms |
+| Stage 1 (`cb52c6e0`, TBox) | 4 | 12.9 ms | 10.8 ms | 5.8 ms | 3.7 ms |
+| Stage 2b/2e (`c351c8ed`, TBox) | 1 | 26.9 ms | 22.2 ms | 10.7 ms | 6.1 ms |
+| Stage 2b/2e (`c351c8ed`, TBox) | 4 | 19.0 ms | 18.2 ms | 9.0 ms | 6.9 ms |
+| Stage 2b/2e (`c351c8ed`, ABox) | 1 | 50.5 ms | 22.5 ms | 33.2 ms | 13.9 ms |
+| Stage 2b/2e (`c351c8ed`, ABox) | 4 | 56.5 ms | 20.3 ms | 31.2 ms | 12.7 ms |
+
+In the Stage 1 run at `cb52c6e0`, the kept edit took 0.83 to 0.96 of the base's time per
+round with one thread and 0.81 to 0.85 with four. Kept memory grew by 258,099 bytes,
+0.60% with one thread and 0.56% with four, and a fresh classifier run beside the kept one
+took 0.90 to 1.05 of the base's time.
+
+The worker ran slower during the `c351c8ed` session. On the ontology without assertions,
+the kept edit took 0.67 to 0.89 of the base's time per round with one thread and 0.87 to
+0.98 with four, and a fresh run took 0.72 to 0.96 and 0.98 to 1.09. On the ontology with
+8,000 assertions, assertion edits took 0.38 to 0.53 of the base's time per round with one
+thread and 0.31 to 0.44 with four, kept memory grew by 364,620 bytes (0.78% with one
+thread and 0.72% with four), and a fresh run beside the kept classifier took 1.03 to 1.30
+of the base's time with one thread, above it in every round, and 0.82 to 1.13 with four.
+That one-thread fresh-run reading is recorded in roadmap item 1365 for the `atlas` check.
+
 ## Records
+
+The [incremental index record](runs/2026-11-29-el-incr-index-boat/record.json) holds the
+raw logs of the Stage 1 TBox run and of the Stage 2b and 2e TBox and ABox runs, the build
+log, the runner, input-generator and summary scripts, and the digests of the binaries and
+inputs.
 
 The [incremental normalization record](runs/2026-11-28-el-incr-norm-boat/record.json)
 holds the raw logs of both runs of three A/B rounds and of the first-edit runs, the scripts
