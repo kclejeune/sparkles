@@ -4841,6 +4841,12 @@ impl<'a> Run<'a> {
         // give the context itself come first, as they did when the batch went onto
         // `local` reversed (roadmap item 889).
         let top_chain = self.ix.top_chain.is_some();
+        // An activation of a run with named-domain rules, or of a rooted run of Tier D, ends
+        // at the first conclusion after a stop of the run, where another activation ends at
+        // its next check of the bounds, so that a rooted run neither derives nor allocates
+        // past a refused bound (roadmap item 1260).
+        let end_at_stop =
+            top_chain || (R::DISJ && self.ix.dl.as_deref().is_some_and(|d| d.root.is_some()));
         let mut taken = Taken {
             batch: Vec::new(),
             at: 0,
@@ -4881,7 +4887,7 @@ impl<'a> Run<'a> {
                         }
                     }
                     tally.applied += 1;
-                    if top_chain && self.stopped() {
+                    if end_at_stop && self.stopped() {
                         break 'outer;
                     }
                     if tally.applied >= CHECK_EVERY || out.sent >= SEND_EVERY {
@@ -8462,6 +8468,73 @@ mod horn_accounting_tests {
         want.extend(std::iter::repeat_n(Concl::Sub(TOP), 9));
         assert_eq!(*root.todo.lock(), want);
         assert!(root.st.lock().interrupted);
+    }
+
+    /// An activation of a rooted run of Tier D ends at the first conclusion after a stop of
+    /// the run, where it went on to its next check of the bounds and applied and stored up
+    /// to [`CHECK_EVERY`] conclusions past the stop (roadmap item 1260). The same activation
+    /// of a run that does not stop applies every conclusion of its batch.
+    #[test]
+    fn a_rooted_activation_ends_at_the_first_conclusion_after_a_stop() {
+        use crate::classify::dl_norm::DlAx;
+        use crate::classify::dl_rules::DlRun;
+        const N: usize = CHECK_EVERY + 4;
+        let activate = |stop: bool| -> (usize, usize) {
+            let mut it = Interner::new();
+            let root = it.class(&Class::new("urn:t:root"));
+            let k = it.class(&Class::new("urn:t:k"));
+            let atoms: Vec<Ex> = (0..N)
+                .map(|i| it.class(&Class::new(format!("urn:t:A{i}"))))
+                .collect();
+            let ax = Axioms {
+                dl: Some(Box::new(DlAx {
+                    root: Some(root),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+            let dl = DlRun::new(false, Default::default());
+            let ctx: Contexts = (0..it.len()).map(|_| OnceLock::new()).collect();
+            let context = ctx[k as usize].get_or_init(Box::default);
+            context.st.lock().init = true;
+            context
+                .todo
+                .lock()
+                .extend(atoms.iter().map(|&a| Concl::Sub(a)));
+            let mut b = bounds(false);
+            b.dl = Some(&dl);
+            let mut r = run(&ix, &ctx, &b);
+            r.disj = true;
+            r.horn = false;
+            r.set_queued(N as isize);
+            if stop {
+                r.stop.store(STOP_CANCEL, Ordering::SeqCst);
+            }
+            let mut tally = Tally::default();
+            r.process::<Disj>(
+                k,
+                &mut VecDeque::new(),
+                &mut tally,
+                &mut Vec::new(),
+                &mut Outbox::default(),
+                &mut Marks::default(),
+            );
+            // a check of the bounds moves the activation's count to the run's
+            let applied = r.applied.load(Ordering::Relaxed) + tally.applied;
+            let stored = context.st.lock().subs.len();
+            (applied, stored)
+        };
+        assert_eq!(
+            activate(false),
+            (N, N),
+            "a run that goes on applies its batch"
+        );
+        let (applied, stored) = activate(true);
+        assert!(
+            applied <= 1 && stored <= 1,
+            "{applied} conclusions applied and {stored} stored after the stop"
+        );
     }
 
     /// A stopped partial activation whose `flush_links` exceeds `SEND_EVERY` breaks promptly

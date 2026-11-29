@@ -14995,12 +14995,18 @@ impl Saturation {
                     }
                     true
                 };
+                // the pass's copies and its count check the run's deadline and cancellation
+                // as they read, and a stop ends the pass with the stop's error (item 1260)
+                let stop = std::cell::Cell::new(None);
+                let mut mpoll = |_: usize| poll(limits).map_err(|e| stop.set(Some(e))).is_ok();
                 // the copies' own vector, reserved for every context before any copy
                 let n = self.ctx.len() + dynamic.as_ref().map_or(0, |dy| dy.len());
                 let mut ok = admit((n * std::mem::size_of::<dl_root::MarkerCtx>()) as isize);
                 let mut cs = Vec::with_capacity(if ok { n } else { 0 });
                 let diag = dl_root::marker_diag();
                 let mut refs = Vec::new();
+                // the counts that size the search, added up as each copy is made
+                let mut size = dl_root::MarkerSize::default();
                 for (e, c) in self
                     .ctx
                     .iter()
@@ -15012,8 +15018,9 @@ impl Saturation {
                         break;
                     }
                     let st = c.st.lock();
-                    match dl_root::marker_ctx(&ix, e, &st, &d.lits, &mut admit) {
+                    match dl_root::marker_ctx(&ix, e, &st, &d.lits, &mut admit, &mut mpoll) {
                         Ok(Some(m)) => {
+                            size.add(&m);
                             cs.push(m);
                             if diag {
                                 refs.push(c);
@@ -15026,7 +15033,10 @@ impl Saturation {
                         }
                     }
                 }
-                ok = ok && admit(dl_root::marker_search_bytes(&cs) as isize);
+                if let Some(e) = stop.take() {
+                    return Err(e);
+                }
+                ok = ok && admit(dl_root::marker_search_bytes(size) as isize);
                 drop(admit);
                 // the deficits' copies, outside the run's memory budget, as the diagnostic's
                 // sets are: the root's live clauses with ground bodies first, which each
@@ -15035,7 +15045,6 @@ impl Saturation {
                 // the deficits' work is counted apart from the run's, whose count a later
                 // run that keeps these contexts carries, and the run's deadline and
                 // cancellation stop it
-                let stop = std::cell::Cell::new(None);
                 let dwork = std::cell::Cell::new(0usize);
                 let mut dpoll = |n: usize| {
                     dwork.set(dwork.get().saturating_add(n));
@@ -15084,8 +15093,11 @@ impl Saturation {
                         used: refused.unwrap_or(held),
                     });
                 }
-                let (trips, pr) =
-                    dl_root::marker_trips(&ix, &cs, &d.lits, decline.filter(|_| !diag));
+                let Some((trips, pr)) =
+                    dl_root::marker_trips(&ix, &cs, &d.lits, decline.filter(|_| !diag), &mut mpoll)
+                else {
+                    return Err(stop.take().unwrap_or(Error::Cancelled));
+                };
                 if diag {
                     let t: Vec<String> = trips
                         .iter()
@@ -21504,6 +21516,95 @@ mod tests {
             assert!(!out.stats.dl_rooted_declined, "{name}");
             assert!(!out.stats.dl_rooted_over, "{name}");
             assert!(out.stats.peak_memory >= extra, "{name}");
+        }
+    }
+
+    /// The marker pass that item 1231's decline runs after a rooted run saturates checks the
+    /// run's cancellation as it copies the contexts, so that a cancellation that comes as
+    /// the pass starts ends it before it copies a context, where the pass copied every
+    /// context and searched them first (roadmap item 1260). Each copy admits its bytes once,
+    /// which the scan's hook sees, and the same run without the cancellation copies the 64
+    /// contexts of the disjunctions and more. A run that answers in part fails with the
+    /// cancellation too, as the stages after the pass fail it once its saturation finished.
+    #[test]
+    fn the_marker_pass_ends_at_a_cancellation() {
+        use super::admission_test::{Attempt, with_attempt};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut text = String::from(
+            "Prefix(:=<http://ex.org/>)
+             Ontology(
+             SubClassOf(:K ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:w) :G)))
+             SubClassOf(:K ObjectHasValue(:q :v))
+             SubClassOf(ObjectSomeValuesFrom(:q :Y) :Ans)
+             ClassAssertion(ObjectSomeValuesFrom(:p :D) :u)
+             SubClassOf(:D ObjectSomeValuesFrom(:r :E))
+             SubClassOf(:E ObjectHasValue(:r2 :w))
+             SubClassOf(ObjectSomeValuesFrom(:r2 :G) :C2)
+             SubClassOf(:C2 ObjectHasValue(:s :v))
+             SubClassOf(:C2 ObjectAllValuesFrom(:s :Y))
+             SubClassOf(:Q ObjectUnionOf(:Q1 :Q2))
+",
+        );
+        for i in 0..64 {
+            text.push_str(&format!("SubClassOf(:P{i} ObjectUnionOf(:P{i}a :P{i}b))\n"));
+        }
+        text.push(')');
+        let doc = crate::ofn_read::parse(&text).unwrap();
+        // the answer, the passes that started, and the copies admitted after the first
+        let pass = |cancel_at_pass: bool, partial: bool| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let seen = Arc::new(parking_lot::Mutex::new((0usize, 0usize)));
+            let flag = cancel.clone();
+            let limits = Limits {
+                threads: 1,
+                rooted: true,
+                rooted_decline: true,
+                rooted_marker_repair: false,
+                partial,
+                cancelled: Some(Arc::new(move || flag.load(Ordering::SeqCst))),
+                ..Limits::default()
+            };
+            let hook = seen.clone();
+            let out = with_attempt(
+                None,
+                false,
+                move |e| match e {
+                    Attempt::Marker { .. } => {
+                        let mut h = hook.lock();
+                        h.0 += 1;
+                        if cancel_at_pass {
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Attempt::Scan { .. } => {
+                        let mut h = hook.lock();
+                        if h.0 == 1 {
+                            h.1 += 1;
+                        }
+                    }
+                    _ => {}
+                },
+                || Classifier::of(&doc.axioms).classify(&limits),
+            );
+            let (passes, copies) = *seen.lock();
+            (out, passes, copies)
+        };
+        let (out, passes, copies) = pass(false, false);
+        assert!(out.is_ok());
+        assert!(passes >= 1);
+        assert!(copies > 64, "{copies} copies without a cancellation");
+        for partial in [false, true] {
+            let (out, passes, copies) = pass(true, partial);
+            assert!(
+                matches!(out, Err(Error::Cancelled)),
+                "partial {partial}: {:?}",
+                out.err()
+            );
+            assert_eq!(passes, 1, "partial {partial}");
+            assert!(
+                copies <= 1,
+                "partial {partial}: {copies} copies after the cancellation"
+            );
         }
     }
 

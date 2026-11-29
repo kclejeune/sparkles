@@ -1162,6 +1162,12 @@ pub struct DlRun {
     /// the repair's counts, for measurements: the notices of held triggers the root took,
     /// the markers it sent and the clauses it returned
     pub mcount: [AtomicUsize; 3],
+    /// in a rooted run, whether the root derived the empty clause, which waits on the
+    /// root's own list until its activation applies it. The root's flush clears it as it
+    /// starts and ends at it, and the root derives nothing more while it is set, since the
+    /// empty clause makes the root unsatisfiable and its other clauses moot (item 1260).
+    /// Only the root's activation, which holds the root's lock, reads or writes it.
+    pub(super) root_empty: std::sync::atomic::AtomicBool,
     /// Option 2 (`rawQ`) adaptive stopping / observe-only diagnostic state (`None` when off).
     adaptive: Option<Box<AdaptiveState>>,
 }
@@ -1419,6 +1425,7 @@ impl DlRun {
         *self.work_limit.get_mut() = 0;
         *self.width_limit.get_mut() = 0;
         *self.exhausted.get_mut() = false;
+        *self.root_empty.get_mut() = false;
         *self.merge.get_mut() = false;
         self.merge_skip = None;
         *self.merged.get_mut() = None;
@@ -4240,6 +4247,14 @@ const FOLD_PRUNE: usize = 4096;
 /// reservation [`Guard`] wrappers pass through without locking the closure to one sink type.
 pub(super) trait Deriver {
     fn derive<S: Sink>(&self, ix: &Index, st: &mut State, s: Side, out: &mut S);
+    /// Whether what the deriver derived ends the inference, as the empty clause of the root
+    /// of a rooted run does, which waits on the root's list and leaves nothing that the
+    /// inference derives after it to matter (roadmap item 1260). The drain and its products
+    /// then end without marking the context interrupted.
+    #[inline]
+    fn ended<S: Sink>(&self, _out: &S) -> bool {
+        false
+    }
 }
 
 struct ContextDerive;
@@ -4255,6 +4270,12 @@ impl Deriver for RootDerive {
     #[inline]
     fn derive<S: Sink>(&self, ix: &Index, st: &mut State, s: Side, out: &mut S) {
         super::dl_root::derive(ix, st, s, out);
+    }
+    #[inline]
+    fn ended<S: Sink>(&self, out: &S) -> bool {
+        out.dl()
+            .root_empty
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -4433,6 +4454,9 @@ fn fold<S: Sink, D: Deriver>(
                             mark_interrupted(st);
                             return false;
                         }
+                        if deriver.ended(&guard) {
+                            return true;
+                        }
                     } else if next.len() >= FOLD_PRUNE {
                         // Switch to streaming before doubling `next` past FOLD_PRUNE: keep
                         // `drained` charged until every buffered union and `s` have been
@@ -4447,6 +4471,9 @@ fn fold<S: Sink, D: Deriver>(
                                 mark_interrupted(st);
                                 return false;
                             }
+                            if deriver.ended(&guard) {
+                                return true;
+                            }
                             st.dl_choices += 1;
                             if st.dl_choices as usize >= PRODUCT_POLL {
                                 st.dl_choices = 0;
@@ -4460,6 +4487,9 @@ fn fold<S: Sink, D: Deriver>(
                         if guard.stopped() {
                             mark_interrupted(st);
                             return false;
+                        }
+                        if deriver.ended(&guard) {
+                            return true;
                         }
                         let live_after = (acc.capacity() * SIDE + acc_lits)
                             + (hash_table_bytes(seen.capacity(), SIDE) + seen_lits);
@@ -4513,6 +4543,9 @@ fn fold<S: Sink, D: Deriver>(
         if guard.stopped() {
             mark_interrupted(st);
             return false;
+        }
+        if deriver.ended(&guard) {
+            return true;
         }
         st.dl_choices += 1;
         if st.dl_choices as usize >= PRODUCT_POLL {
@@ -4648,6 +4681,9 @@ fn drain_with_covered<S: Sink, D: Deriver>(
             mark_interrupted(st);
             return;
         }
+        if deriver.ended(&held_guard) {
+            return;
+        }
         st.dl_choices += 1;
         if st.dl_choices as usize >= PRODUCT_POLL {
             st.dl_choices = 0;
@@ -4660,6 +4696,10 @@ fn drain_with_covered<S: Sink, D: Deriver>(
     let dx = ix.dl.as_deref();
     let inv = |r: Role| dx.and_then(|d| d.inv(ix, r));
     for (lists, base, ground, rule) in prods {
+        // the empty clause of the root ends the inference before its next product (item 1260)
+        if deriver.ended(&held_guard) {
+            return;
+        }
         // a product past the run's limit on choices ends the run as its bound does, before
         // the product spends its work (roadmap item 1011)
         if held_guard.dl().too_wide(&lists) {
@@ -4809,6 +4849,10 @@ fn drain_with_covered<S: Sink, D: Deriver>(
                 deriver.derive(ix, st, s, &mut guard);
                 if guard.stopped() {
                     mark_interrupted(st);
+                    return;
+                }
+                // `seen` and `at` drop before `guard`, as at the product's end
+                if deriver.ended(&guard) {
                     return;
                 }
             }
@@ -9392,6 +9436,68 @@ mod tests {
         assert!(out.reserved < 16 << 20, "{}", out.reserved);
     }
 
+    /// A last step of more than [`FOLD_PRUNE`] unions that turns to deriving them as it
+    /// makes them checks the bounds after every [`PRODUCT_POLL`] unions it derives, the
+    /// 4,096 it held when it turned among them, so that a stop of the run ends the step
+    /// within a check's unions (roadmap items 1260 and 1291).
+    #[test]
+    fn a_streamed_last_step_checks_the_bounds_between_its_unions() {
+        use std::cell::Cell;
+        struct Gap<'a> {
+            since: &'a Cell<usize>,
+            most: &'a Cell<usize>,
+            checks: &'a Cell<usize>,
+        }
+        impl Sink for Gap<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn commit_dl(&mut self, _: usize, _: usize) {}
+            fn worked(&mut self, _: usize) {}
+            fn go_on(&self) -> bool {
+                self.most.set(self.most.get().max(self.since.get()));
+                self.since.set(0);
+                self.checks.set(self.checks.get() + 1);
+                true
+            }
+        }
+        struct Count<'a>(&'a Cell<usize>, &'a Cell<usize>);
+        impl Deriver for Count<'_> {
+            fn derive<S: Sink>(&self, _: &Index, _: &mut State, _: Side, _: &mut S) {
+                self.0.set(self.0.get() + 1);
+                self.1.set(self.1.get() + 1);
+            }
+        }
+        let ix = index();
+        let mut st = State::default();
+        let (since, most, checks, derived) =
+            (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0));
+        let mut out = Gap {
+            since: &since,
+            most: &most,
+            checks: &checks,
+        };
+        const N: Ex = 6000;
+        let lists = vec![(1..=N).map(|a| side(&[a])).collect::<Vec<_>>()];
+        assert!(fold(
+            &ix,
+            &mut st,
+            &lists,
+            side(&[]),
+            "test",
+            false,
+            false,
+            &mut out,
+            &Count(&since, &derived)
+        ));
+        assert_eq!(derived.get(), N as usize);
+        let most = most.get().max(since.get());
+        assert!(
+            most <= PRODUCT_POLL + 1,
+            "{most} unions derived between two checks, {} checks",
+            checks.get()
+        );
+    }
+
     /// A last step that turns to deriving its unions as it makes them releases the
     /// charge of the list it drains, so that the charge follows the unions that live.
     #[test]
@@ -10712,6 +10818,10 @@ pub(super) fn pred_audit(ix: &Index, me: Ex, st: &State, iso: &DlRun) -> PredAud
             if !refused {
                 if root {
                     drain_with_admitted(ix, &mut copy, found, &mut guard, &RootDerive);
+                    // the census's copy applies none of the root's own conclusions, so the
+                    // mark of an empty clause that the replay derived ends no later replay
+                    // (item 1260)
+                    iso.root_empty.store(false, Ordering::Relaxed);
                 } else {
                     drain_admitted(ix, &mut copy, found, &mut guard);
                 }
