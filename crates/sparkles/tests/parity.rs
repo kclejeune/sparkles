@@ -1259,6 +1259,18 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("createWatch", Process),
         server_only!("deleteWatch", Process),
         server_only!("listWatchMatches", Process),
+        // U12 vocabulary governance and change requests (item 627): kept in
+        // `<dataDir>/governance.json` per authenticated principal and role
+        server_only!("listVocabularies", Process),
+        server_only!("getVocabulary", Process),
+        server_only!("putVocabulary", Process),
+        server_only!("deleteVocabulary", Process),
+        server_only!("listChangeRequests", Process),
+        server_only!("createChangeRequest", Process),
+        server_only!("getChangeRequest", Process),
+        server_only!("updateChangeRequest", Process),
+        server_only!("reviewChangeRequest", Process),
+        server_only!("mergeChangeRequest", Process),
         server_only!("markWatchSeen", Process),
         // C30: the resource catalog is a file of the server's data directory, and its
         // header read and install act on the server's datasets through their HTTP state

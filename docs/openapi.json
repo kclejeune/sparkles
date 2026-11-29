@@ -3597,6 +3597,10 @@
           "broken": {
             "type": "boolean"
           },
+          "changeRequests": {
+            "description": "Merges into the branch need an approved change request of the vocabulary that governs it.",
+            "type": "boolean"
+          },
           "created": {
             "type": "string"
           },
@@ -4560,6 +4564,410 @@
           "next",
           "head",
           "commits"
+        ],
+        "type": "object"
+      },
+      "ChangeRequest": {
+        "description": "A change request.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "approvals": {
+            "$ref": "#/components/schemas/ChangeRequestApprovals"
+          },
+          "author": {
+            "type": "string"
+          },
+          "created": {
+            "type": "string"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "eventCount": {
+            "type": "integer"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/ChangeRequestEvent"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "mergedCommit": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "merging": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          },
+          "sourceGone": {
+            "type": "boolean"
+          },
+          "sourceHead": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sourceId": {
+            "type": "string"
+          },
+          "state": {
+            "description": "`approved` while a request in review has enough approvals at the source's head and no request for changes.",
+            "enum": [
+              "draft",
+              "review",
+              "approved",
+              "merged",
+              "rejected"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "draft",
+              "review",
+              "merged",
+              "rejected"
+            ],
+            "type": "string"
+          },
+          "target": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "unreadable": {
+            "description": "A branch of the request could not be read. The request then shows its stored status and is never approved.",
+            "type": "boolean"
+          },
+          "updated": {
+            "type": "string"
+          },
+          "vocabulary": {
+            "type": "string"
+          },
+          "yourRoles": {
+            "items": {
+              "enum": [
+                "editor",
+                "reviewer",
+                "approver"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "vocabulary",
+          "dataset",
+          "source",
+          "sourceId",
+          "targetId",
+          "title",
+          "author",
+          "status",
+          "state",
+          "approvals",
+          "merging",
+          "yourRoles"
+        ],
+        "type": "object"
+      },
+      "ChangeRequestApprovals": {
+        "description": "How far a request is from approval at the source's head.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "approved": {
+            "type": "boolean"
+          },
+          "approvedBy": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "changesBy": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "required": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "approvedBy",
+          "changesBy",
+          "required",
+          "approved"
+        ],
+        "type": "object"
+      },
+      "ChangeRequestCreate": {
+        "additionalProperties": false,
+        "description": "A new change request.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "description": {
+            "description": "At most 16 KiB.",
+            "type": "string"
+          },
+          "review": {
+            "description": "Open the request for review at once instead of as a draft.",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "The branch whose edits the request proposes.",
+            "type": "string"
+          },
+          "title": {
+            "description": "1 to 256 bytes.",
+            "type": "string"
+          },
+          "vocabulary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "vocabulary",
+          "source",
+          "title"
+        ],
+        "type": "object"
+      },
+      "ChangeRequestEvent": {
+        "description": "An entry of a change request's history.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "by": {
+            "type": "string"
+          },
+          "commit": {
+            "description": "The merge commit on the release branch.",
+            "type": "integer"
+          },
+          "head": {
+            "description": "The source head a review is about, or the one a merge took.",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "created",
+              "edited",
+              "status",
+              "review",
+              "merged"
+            ],
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "role": {
+            "enum": [
+              "editor",
+              "reviewer",
+              "approver"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "draft",
+              "review",
+              "merged",
+              "rejected"
+            ],
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "approve",
+              "changes",
+              "comment"
+            ],
+            "type": "string"
+          },
+          "via": {
+            "description": "The approver entry an approval rested on: the reviewer's identity, or the `group:` or `role:` entry it held the role through. An approval through a group or role counts only while that membership can be read again, for the caller and for configured users.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "by",
+          "at"
+        ],
+        "type": "object"
+      },
+      "ChangeRequestList": {
+        "description": "A page of change requests, newest first, without their events.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "changeRequests": {
+            "items": {
+              "$ref": "#/components/schemas/ChangeRequest"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "The `after` of the next page.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "partial": {
+            "description": "The page stopped early at its time or scan budget. It may hold fewer requests than `limit`, and `next` continues after the last request it scanned.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "changeRequests"
+        ],
+        "type": "object"
+      },
+      "ChangeRequestMerge": {
+        "additionalProperties": false,
+        "description": "The options of a change request's merge.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "changes": {
+            "type": "integer"
+          },
+          "dryRun": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "expect": {
+            "additionalProperties": false,
+            "properties": {
+              "target": {
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "gateOverride": {
+            "additionalProperties": true,
+            "description": "An administrator's override of a failing merge gate, as `POST /$/merge/{ds}` takes it.",
+            "type": "object"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ChangeRequestPatch": {
+        "additionalProperties": false,
+        "description": "A change of a change request.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "status": {
+            "description": "`review` or `draft` from the author, or `rejected` from the author or an approver.",
+            "enum": [
+              "draft",
+              "review",
+              "merged",
+              "rejected"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ChangeRequestReview": {
+        "additionalProperties": false,
+        "description": "A review of a change request.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "body": {
+            "description": "At most 16 KiB. Required for a comment.",
+            "type": "string"
+          },
+          "head": {
+            "description": "The source head the reviewer read. Required for an approval, which is refused with `409 head-moved` when the source moved.",
+            "type": "integer"
+          },
+          "verdict": {
+            "enum": [
+              "approve",
+              "changes",
+              "comment"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict"
         ],
         "type": "object"
       },
@@ -18355,6 +18763,138 @@
         },
         "required": [
           "dataset"
+        ],
+        "type": "object"
+      },
+      "MergePreview": {
+        "description": "The write preview of a dry-run merge, with the merge report under `merge`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "changes": {
+            "additionalProperties": true,
+            "description": "Sampled candidate quad changes when `changes` is positive.",
+            "type": "object"
+          },
+          "code": {
+            "type": "string"
+          },
+          "commit": {
+            "oneOf": [
+              {
+                "additionalProperties": true,
+                "description": "The candidate commit.",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "committed": {
+            "type": "boolean"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "datasetId": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "entailments": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EntailmentDiff"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entailmentsUnavailable": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "graphs": {
+            "items": {
+              "properties": {
+                "deleted": {
+                  "type": "integer"
+                },
+                "graph": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "inserted": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "graph",
+                "inserted",
+                "deleted"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "head": {
+            "type": "integer"
+          },
+          "merge": {
+            "$ref": "#/components/schemas/MergeResult"
+          },
+          "outcome": {
+            "enum": [
+              "commit",
+              "no-change",
+              "precondition-failed",
+              "rejected",
+              "storage-refused"
+            ],
+            "type": "string"
+          },
+          "precondition": {
+            "additionalProperties": true,
+            "description": "Precondition outcome, when checked.",
+            "type": "object"
+          },
+          "storage": {
+            "additionalProperties": true,
+            "description": "Storage quota assessment for the candidate commit.",
+            "type": "object"
+          },
+          "validation": {
+            "additionalProperties": true,
+            "description": "Write-guard validation report, when present and visible.",
+            "type": "object"
+          },
+          "wouldCommit": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dryRun",
+          "dataset",
+          "datasetId",
+          "committed",
+          "wouldCommit",
+          "outcome",
+          "head",
+          "graphs",
+          "storage",
+          "merge"
         ],
         "type": "object"
       },
@@ -32891,6 +33431,100 @@
         ],
         "type": "object"
       },
+      "Vocabulary": {
+        "description": "A governed vocabulary.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "approvers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "branch": {
+            "description": "The release branch's current name, `null` once it is deleted.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "branchId": {
+            "type": "string"
+          },
+          "created": {
+            "additionalProperties": true,
+            "description": "Who created it, and when.",
+            "type": "object"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "editors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "graphs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "modified": {
+            "additionalProperties": true,
+            "description": "Who last changed it, and when.",
+            "type": "object"
+          },
+          "requiredApprovals": {
+            "type": "integer"
+          },
+          "reviewers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "Counts every change of the roles or the required approvals. Reviews made under an earlier revision no longer count.",
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "yourRoles": {
+            "description": "The roles the caller holds.",
+            "items": {
+              "enum": [
+                "editor",
+                "reviewer",
+                "approver"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "dataset",
+          "branchId",
+          "requiredApprovals",
+          "revision",
+          "yourRoles"
+        ],
+        "type": "object"
+      },
       "VocabularyHeader": {
         "description": "The header of each graph that holds a vocabulary.",
         "externalDocs": {
@@ -33124,6 +33758,77 @@
           "iri",
           "receipt"
         ],
+        "type": "object"
+      },
+      "VocabularyList": {
+        "description": "The governed vocabularies of a dataset the caller can see.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "vocabularies": {
+            "items": {
+              "$ref": "#/components/schemas/Vocabulary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "vocabularies"
+        ],
+        "type": "object"
+      },
+      "VocabularyPut": {
+        "additionalProperties": false,
+        "description": "A governed vocabulary's settings.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "properties": {
+          "approvers": {
+            "description": "The approvers, whose approvals count and who reject and merge: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "branch": {
+            "description": "The protected release branch. Required when the vocabulary is created, and it cannot change.",
+            "type": "string"
+          },
+          "editors": {
+            "description": "The editors, who open change requests: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "graphs": {
+            "description": "The graphs of the release branch that hold the vocabulary, as absolute IRIs. At most 64.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "requiredApprovals": {
+            "default": 1,
+            "description": "The approvals a request needs at the source's head.",
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "reviewers": {
+            "description": "The reviewers, who comment and ask for changes: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "description": "1 to 256 bytes. The id when absent.",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "Watch": {
@@ -37123,6 +37828,489 @@
           "Datasets"
         ],
         "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/change-requests/{ds}": {
+      "get": {
+        "description": "The change requests of the dataset whose source and release branches the caller can read, newest first and without their events. A page stops early at its time or scan budget with `partial` and a `next` that continues after the last request it scanned. A request whose branch cannot be read is listed with `unreadable` and its stored status.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "operationId": "listChangeRequests",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "Only the requests of this vocabulary.",
+            "in": "query",
+            "name": "vocabulary",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only the requests in this state. `open` is draft, review and approved.",
+            "in": "query",
+            "name": "state",
+            "schema": {
+              "enum": [
+                "draft",
+                "review",
+                "approved",
+                "merged",
+                "rejected",
+                "open"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "The most requests listed.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next` of the previous page.",
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeRequestList"
+                }
+              }
+            },
+            "description": "The requests."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List change requests",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "post": {
+        "description": "Proposes the edits of a source branch to a vocabulary's release branch. Needs the editor role, write on the whole source branch through the branch routes and read on the release branch. A read-only token or grant only reads requests. A source branch has at most one open request per vocabulary (`409 change-request-exists`).",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "operationId": "createChangeRequest",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeRequestCreate"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeRequest"
+                }
+              }
+            },
+            "description": "The new request."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Open a change request",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/change-requests/{ds}/{id}": {
+      "get": {
+        "description": "A change request with its history and its approvals at the source's current head.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "operationId": "getChangeRequest",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeRequest"
+                }
+              }
+            },
+            "description": "The request."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get a change request",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "patch": {
+        "description": "The author, while an editor, changes the title and description and moves the request between `draft` and `review`, which needs write on the whole source branch. The author withdraws a request and an approver rejects one with `rejected`, which closes it. An approver's rejection needs write on the whole release branch through the merge route. A request merges only through its merge route.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "operationId": "updateChangeRequest",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeRequestPatch"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeRequest"
+                }
+              }
+            },
+            "description": "The request."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Edit or move a change request",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/change-requests/{ds}/{id}/merge": {
+      "post": {
+        "description": "Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. A `dryRun` value that is neither a boolean nor `null` answers `400 invalid-merge`. The answer is a `MergeResult` for a real merge or an already-up-to-date dry run (`upToDate: true`), and a `MergePreview` with the merge report under `merge` when `dryRun` is `true` and changes would be merged.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "operationId": "mergeChangeRequest",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeRequestMerge"
+              }
+            }
+          },
+          "description": "",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/MergeResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MergePreview"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "A `MergeResult` for a real merge or an already-up-to-date dry run, or a `MergePreview` when `dryRun` is `true` and changes would be merged."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Merge an approved change request",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/change-requests/{ds}/{id}/reviews": {
+      "post": {
+        "description": "Records a comment, an approval or a request for changes at the source's current head. An approval or a request for changes needs the reviewer or approver role and a request in review, and an approval names the head it approves. An approval or a request for changes needs write on the whole release branch through the merge route, and a comment needs write on the source or the release branch. Only an approver's approval counts, and never the author's. An approval through a `group:` or `role:` entry counts only while that membership can be read again, which holds for the caller and for configured users and not for other OIDC or proxy accounts. A request for changes blocks the merge until the same reviewer approves. A new source commit dismisses earlier approvals.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "operationId": "reviewChangeRequest",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeRequestReview"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeRequest"
+                }
+              }
+            },
+            "description": "The request."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Review a change request",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
       }
     },
     "/$/cherry-pick/{ds}": {
@@ -47935,7 +49123,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.",
+        "description": "A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /$/change-requests/{ds}/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#merges"
         },
@@ -65063,6 +66251,254 @@
           "Views"
         ],
         "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/vocabularies/{ds}": {
+      "get": {
+        "description": "The governed vocabularies of the dataset whose release branch the caller can read, each with the roles the caller holds. A governance file that this server cannot read answers `503` with `governance-unavailable` and is left as it is.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "operationId": "listVocabularies",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VocabularyList"
+                }
+              }
+            },
+            "description": "The vocabularies."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List governed vocabularies",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/vocabularies/{ds}/{id}": {
+      "delete": {
+        "description": "Removes the vocabulary and the release branch's requirement of change requests. Refused with `409 vocabulary-in-use` while the vocabulary has open change requests. Needs admin on the whole release branch.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "operationId": "deleteVocabulary",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Stop governing a vocabulary",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "get": {
+        "description": "A governed vocabulary whose release branch the caller can read.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "operationId": "getVocabulary",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vocabulary"
+                }
+              }
+            },
+            "description": "The vocabulary."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get a governed vocabulary",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "put": {
+        "description": "Creates or changes a governed vocabulary: its protected release branch, its graphs, the members of its editor, reviewer and approver roles and the approvals a change request needs. Creating one makes the release branch take merges only through approved change requests, which every merge surface enforces (`403 change-request-required`), and the branch keeps its protection while it is governed. A branch has at most one vocabulary. A change of the roles or the required approvals raises the revision, so earlier reviews no longer count. Needs admin on the whole release branch. A server without authentication answers `409 governance-needs-auth`, since every caller there is the server's operator, who cannot approve its own requests.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#change-requests"
+        },
+        "operationId": "putVocabulary",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VocabularyPut"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vocabulary"
+                }
+              }
+            },
+            "description": "The changed vocabulary."
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vocabulary"
+                }
+              }
+            },
+            "description": "The new vocabulary."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Govern a vocabulary",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
       }
     },
     "/$/watches": {
