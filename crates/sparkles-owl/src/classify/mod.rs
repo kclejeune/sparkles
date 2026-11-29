@@ -21929,6 +21929,10 @@ mod tests {
             }
         };
         saturate::STARTED_IN.set(Some(started));
+        // a pool of the test's own with no thread, so that the first start creates all of
+        // its threads and records a spawn whatever other tests of the process left
+        helpers::POOL_IN
+            .with(|p| *p.borrow_mut() = Some(helpers::Pool::with_idle(Duration::from_secs(3600))));
         let out = Saturation::new().classify(
             &kinds,
             None,
@@ -21939,8 +21943,9 @@ mod tests {
             },
         );
         saturate::STARTED_IN.set(None);
+        helpers::POOL_IN.with(|p| *p.borrow_mut() = None);
         out.unwrap();
-        assert!(started.recorded());
+        assert!(started.spawn_ns() > 0);
         assert!(seen.load(std::sync::atomic::Ordering::Relaxed));
     }
 

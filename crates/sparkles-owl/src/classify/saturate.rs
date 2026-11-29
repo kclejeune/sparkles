@@ -1072,7 +1072,19 @@ impl Starts {
     /// Whether a start has been recorded.
     #[cfg(test)]
     pub(super) fn recorded(&self) -> bool {
-        self.wake.load(Ordering::Relaxed) > 0 || self.spawn.load(Ordering::Relaxed) > 0
+        self.wake_ns() > 0 || self.spawn_ns() > 0
+    }
+
+    /// The record of the last wake.
+    #[cfg(test)]
+    pub(super) fn wake_ns(&self) -> u64 {
+        self.wake.load(Ordering::Relaxed)
+    }
+
+    /// The record of the last spawn.
+    #[cfg(test)]
+    pub(super) fn spawn_ns(&self) -> u64 {
+        self.spawn.load(Ordering::Relaxed)
     }
 
     /// The waits of [`lazy_waits`] for the records and `helpers` helpers.
@@ -1157,6 +1169,8 @@ struct LazyClock {
     next: u32,
     /// the activations and the time since `began` at the last look
     looked: (u32, Duration),
+    /// the time since `began` at the last look, also at the look that came due
+    seen: Duration,
 }
 
 impl LazyClock {
@@ -1169,6 +1183,7 @@ impl LazyClock {
             done: 0,
             next: 1,
             looked: (0, Duration::ZERO),
+            seen: Duration::ZERO,
         }
     }
 
@@ -1186,6 +1201,7 @@ impl LazyClock {
             return false;
         }
         let spent = spent();
+        self.seen = spent;
         if spent >= self.wait {
             return true;
         }
@@ -1200,9 +1216,10 @@ impl LazyClock {
         false
     }
 
-    /// Whether the wait in force is the wait before a spawn.
+    /// Whether the last look came after the wait before a spawn, so that a look past both
+    /// waits starts the helpers at once rather than one activation later.
     fn at_spawn(&self) -> bool {
-        self.wait >= self.spawn
+        self.seen >= self.spawn
     }
 
     /// Puts the wait before a spawn in force, and looks at the clock again after the
@@ -1380,8 +1397,36 @@ mod lazy_clock_tests {
             }
         }
         assert_eq!(due, vec![(42 * US, false), (90 * US, true)]);
-        // a clock whose waits are equal is at the spawn wait from the start
-        assert!(LazyClock::new(lazy_waits(0, 90_000, 7, RELEASE)).at_spawn());
+        // a clock whose waits are equal comes due at the spawn wait
+        let mut c = LazyClock::new(lazy_waits(0, 90_000, 7, RELEASE));
+        assert!(c.tick(|| 90 * US));
+        assert!(c.at_spawn());
+        // one look past both waits, as after a slow first activation, is at the spawn
+        // wait, so that the first worker starts new threads without waiting on
+        let mut c = LazyClock::new(lazy_waits(17_000, 90_000, 7, RELEASE));
+        assert!(c.tick(|| 120 * US));
+        assert!(c.at_spawn());
+        // and one look between them is not
+        let mut c = LazyClock::new(lazy_waits(17_000, 90_000, 7, RELEASE));
+        assert!(c.tick(|| 60 * US));
+        assert!(!c.at_spawn());
+    }
+
+    /// Only a start whose helpers all woke kept threads, or all started new ones, sets a
+    /// record, so that a mixed start's time misleads neither wait.
+    #[test]
+    fn lazy_records_keep_pure_starts_only() {
+        let s = Starts::new();
+        s.record((true, true), 30 * US);
+        assert_eq!((s.wake_ns(), s.spawn_ns()), (0, 0));
+        s.record((true, false), 17 * US);
+        assert_eq!((s.wake_ns(), s.spawn_ns()), (17_000, 0));
+        s.record((false, true), 90 * US);
+        assert_eq!((s.wake_ns(), s.spawn_ns()), (17_000, 90_000));
+        s.record((true, true), 40 * US);
+        s.record((false, false), 40 * US);
+        assert_eq!((s.wake_ns(), s.spawn_ns()), (17_000, 90_000));
+        assert!(s.recorded());
     }
 }
 
@@ -4210,38 +4255,48 @@ impl<'a> Run<'a> {
         #[cfg(test)]
         let late = super::dl_rules::late_unit_mode_test();
         super::helpers::scope(|s| {
-            // starts the helpers and tells whether it did: `false` starts them only when
-            // enough kept threads wait for them all
-            let start = |anyway: bool| {
-                if !anyway && s.waiting() < threads - 1 {
-                    return false;
-                }
-                // counted while the first worker is busy, so that the count cannot reach 0
-                // before they start
-                self.pending.fetch_add(threads - 1, Ordering::SeqCst);
-                let called = Instant::now();
-                let mut found = (false, false);
-                for _ in 1..threads {
-                    let how = s.spawn(move || {
-                        #[cfg(test)]
-                        {
-                            self.helper_ran.store(true, Ordering::Relaxed);
-                            WORKER.with(|w| w.set(HELPER));
-                            super::dl_rules::set_late_unit_mode_test(late);
-                        }
-                        self.worker::<R>(None);
-                        // a kept thread runs the helpers of later saturations
-                        #[cfg(test)]
-                        {
-                            WORKER.with(|w| w.set(0));
-                            super::dl_rules::set_late_unit_mode_test(None);
-                        }
-                    });
-                    match how {
-                        super::helpers::Start::Woke => found.0 = true,
-                        super::helpers::Start::Spawned => found.1 = true,
+            // a helper's closure
+            let helper = move || {
+                move || {
+                    #[cfg(test)]
+                    {
+                        self.helper_ran.store(true, Ordering::Relaxed);
+                        WORKER.with(|w| w.set(HELPER));
+                        super::dl_rules::set_late_unit_mode_test(late);
+                    }
+                    self.worker::<R>(None);
+                    // a kept thread runs the helpers of later saturations
+                    #[cfg(test)]
+                    {
+                        WORKER.with(|w| w.set(0));
+                        super::dl_rules::set_late_unit_mode_test(None);
                     }
                 }
+            };
+            // counted while the first worker is busy, so that the count cannot reach 0
+            // before they start
+            let claim = || {
+                self.pending.fetch_add(threads - 1, Ordering::SeqCst);
+            };
+            // starts the helpers and tells whether it did: `false` starts them only on
+            // kept threads that wait, all of them at once or none
+            let start = |anyway: bool| {
+                let called = Instant::now();
+                let found = if anyway {
+                    claim();
+                    let mut found = (false, false);
+                    for _ in 1..threads {
+                        match s.spawn(helper()) {
+                            super::helpers::Start::Woke => found.0 = true,
+                            super::helpers::Start::Spawned => found.1 = true,
+                        }
+                    }
+                    found
+                } else if s.spawn_woken(threads - 1, claim, helper) {
+                    (true, false)
+                } else {
+                    return false;
+                };
                 // the saturations that start after this one wait as long, also while
                 // this one runs
                 self.started.record(found, called.elapsed());
