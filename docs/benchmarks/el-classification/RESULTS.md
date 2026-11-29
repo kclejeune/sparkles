@@ -278,6 +278,67 @@ sample contains no object-key axioms. Both builds classify
 nominals or named individual declarations used as controls give the same
 incomplete outcomes in both builds.
 
+## Object-key encoding per key
+
+The comparison ran on Boat worker `bx_azx7qhs7` with release builds of base
+`e45808db` and of the item 1545 tip, on one and four workers with the same rooted
+limits. The base arm uses the pair encoding. The tip runs with
+`SPARKLES_ROOTED_FACTORED_KEYS` unset, which chooses the encoding per key, and with the
+switch forcing the pair or the factored encoding. HermiT 1.4.5.519 checked the named
+signature, consistency, bottom classes, equivalences and subsumptions in both directions,
+and every incomplete answer was checked for subsumptions that HermiT does not derive.
+
+The 95 generated ontologies with keys extend item 1522's sparse and paired families to
+96 names and fill the paired family from 17 to 32 names. They add keys bounded by a named
+enumeration and ontologies with two keys. In the `mixed3` family a key whose class is
+bounded to three or four of its instances sits beside an unbounded sparse key over 64 or
+96 names.
+
+| Arm | Runs with HermiT's exact taxonomy of 190 |
+| --- | ---: |
+| Pair encoding at the base | 110 |
+| Per-key choice | 124 |
+| Pair encoding forced | 110 |
+| Factored encoding forced | 94 |
+
+The per-key choice finishes every run that the base finishes, with the same derived
+conclusions, because every one of those ontologies fits the pair limit. It adds the
+sparse keys with 64 and 96 names, which the pair limit refuses, and the three `mixed3`
+ontologies. There the bounded key keeps the pair encoding and the wide key is factored,
+and the runs derive 44,182 to 135,707 conclusions against 130,320 to 315,806 with both
+keys factored. The forced pair arm matches the base on every run. No incomplete answer in
+any arm holds a subsumption that HermiT does not derive.
+
+The paired family finishes with pairs through 21 names, at 465,789 derived conclusions,
+and reaches the rooted work bound from 22 names in every arm. Bounded keys over
+enumerations of six or more names, and the two-property key over four, give no exact
+taxonomy in any arm. Each such run either reaches the work bound or, when the pair limit
+refuses the key, takes the default answer. Controls with the same enumerations and no key
+reach the work bound alone from eight names.
+
+The following approximate timings come from one Boat run per configuration with one
+worker. They are not a published measurement.
+
+| Case | Derived conclusions, base and per-key | Classification time, base and per-key | Peak RSS, base and per-key |
+| --- | ---: | --- | --- |
+| Sparse, 48 names and 2 properties | 1,383 and 1,383 | 292 ms and 310 ms | 394 MiB and 394 MiB |
+| Sparse, 96 names and 2 properties | refused and 49,361 | 0.4 ms and 24 ms | 13.6 MiB and 26.3 MiB |
+| Paired, 64 names and 2 properties | refused and work bound | 1.3 ms and 244 ms | 13.7 MiB and 136 MiB |
+
+Both arms use pairs for the sparse case with 48 names, so its time difference is noise.
+The forced factored encoding finishes that case in 14 to 18 ms at 22 MiB, with HermiT's
+taxonomy. Item 1625 follows such keys, which keep the pair encoding
+because it fits. When the pair limit refuses a dense key, the factored attempt reaches the
+work bound before the same taxonomy and report as the base. On the generated cases it
+adds 0.2 to 1.3 s and up to 130 MiB, and item 1626 follows it.
+
+The 50 `shoi`, nine `dl1061` and 12 smaller ORE 2015 DL development files with
+nominals or individual declarations give the same outcome and derived conclusions in the
+base and per-key arms on both worker counts, with merging and equality splitting for
+`shoi-022` and `shoi-042`. The ORE development files contain no keys. `ore_ont_15803`
+gives HermiT's taxonomy after 3,778,885 conclusions and 303,372 stored clauses in the
+base, per-key and forced factored arms on both worker counts.
+
 ## Agreement
 
 <a id="agreement"></a>

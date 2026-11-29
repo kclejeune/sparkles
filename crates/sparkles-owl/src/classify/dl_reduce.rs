@@ -11,22 +11,31 @@
 //! irreflexivity or disjointness of it has no replacement, which leaves the ontology to the
 //! run without the reductions.
 //!
-//! An object key holds of named subjects with shared named values. For each key, a fresh
-//! class `N` marks every original named individual. For each named subject `b` and key
-//! property `r_j`, `{b} ⊓ C ⊑ ∀r_j.V_jb` marks the values of `b` when it belongs to `C`.
-//! The axiom `N ⊓ C ⊓ ⋂_j ∃r_j.(N ⊓ V_jb) ⊑ {b}` then identifies each named instance of
-//! `C` that shares a named value with `b` for every property. Each property can have a
-//! different witness. A model of the original ontology extends to these axioms by taking
-//! `N` to be exactly the denotations of the original named individuals and each `V_jb` to
-//! be the values forced by the corresponding universal restriction. The generated axioms
-//! also entail the original key. For `m ≥ 1` object properties and `n ≥ 2` names, the
-//! factored encoding uses `n(m + 2)` class inclusions, subject to admission limits. Set
-//! `SPARKLES_ROOTED_FACTORED_KEYS=1` to select it.
+//! An object key holds of named subjects with shared named values. Its subjects are the
+//! `n` original named individuals, or the `s` canonical members of one named enumeration
+//! that bounds the key class (item 1227). The values always range over all `n` names.
 //!
-//! The default pair encoding anchors each match to two named subjects. It marks a
-//! match per property when both subjects share a value denoted by one of the names,
-//! then joins those marks to force equality. It emits
-//! `m(n−1) + (mn+1)n(n−1)/2` class inclusions for the same key.
+//! The pair encoding anchors each match to two named subjects. It marks a match per
+//! property when both subjects share a value denoted by one of the names, then joins
+//! those marks to force equality. It emits `m(s−1) + (mn+1)s(s−1)/2` class inclusions
+//! for `m` object properties.
+//!
+//! The factored encoding of item 1522 gives each key a fresh class `N` that marks every
+//! original named individual. For each subject `b` and key property `r_j`,
+//! `{b} ⊓ C ⊑ ∀r_j.V_jb` marks the values of `b` when it belongs to `C`. The axiom
+//! `N ⊓ C ⊓ ⋂_j ∃r_j.(N ⊓ V_jb) ⊑ {b}` then identifies each named instance of `C` that
+//! shares a named value with `b` for every property. Each property can have a different
+//! witness. A model of the original ontology extends to these axioms by taking `N` to be
+//! exactly the denotations of the original named individuals and each `V_jb` to be the
+//! values forced by the corresponding universal restriction. The generated axioms entail
+//! the original key, using the bound to name the second instance when there is one. For
+//! at least two subjects the factored encoding uses `n + s(m + 1)` class inclusions.
+//!
+//! Item 1545 chooses the encoding per key before any key is emitted. Every key takes the
+//! pair encoding when the pair encodings of all keys fit the axiom limit. Otherwise keys
+//! move to the factored encoding in order of the inclusions that the move saves, largest
+//! first, until the total fits. `SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored
+//! encoding and `SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding.
 //!
 //! Every fresh name has the IRI prefix [`PREFIX`], and an ontology that names anything with
 //! it is left to the run without the reductions. The run hides the classes among them from
@@ -2483,6 +2492,14 @@ fn key_subjects<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     Ok(Some((sorted, bytes)))
 }
 
+/// The factored encoding's inclusions, `n` markers and `m + 1` inclusions per subject.
+fn factored_key_count(subjects: usize, values: usize, roles: usize) -> Option<usize> {
+    if subjects < 2 {
+        return Some(0);
+    }
+    values.checked_add(subjects.checked_mul(roles.checked_add(1)?)?)
+}
+
 fn key_axiom_count(subjects: usize, values: usize, roles: usize) -> Option<usize> {
     if subjects < 2 {
         return Some(0);
@@ -2531,11 +2548,191 @@ pub fn plan_budgeted<'a, E>(
     poll: &mut impl FnMut() -> Result<(), E>,
     admit: &mut impl FnMut(usize) -> bool,
 ) -> Result<Plan, E> {
-    static FACTORED_KEYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let factored_keys = *FACTORED_KEYS.get_or_init(|| {
-        std::env::var_os("SPARKLES_ROOTED_FACTORED_KEYS").is_some_and(|v| v == "1")
-    });
-    plan_with_keys(axioms, memory, canon, live_base, poll, admit, factored_keys)
+    static KEY_ENCODING: std::sync::OnceLock<KeyEncoding> = std::sync::OnceLock::new();
+    let encoding =
+        *KEY_ENCODING.get_or_init(|| match std::env::var_os("SPARKLES_ROOTED_FACTORED_KEYS") {
+            Some(v) if v == "1" => KeyEncoding::Factored,
+            Some(v) if v == "0" => KeyEncoding::Pair,
+            _ => KeyEncoding::Auto,
+        });
+    plan_with_keys(axioms, memory, canon, live_base, poll, admit, encoding)
+}
+
+/// How a plan encodes its object keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyEncoding {
+    /// Pair encoding while every key's pair encoding fits, and factoring by savings after.
+    Auto,
+    /// Pair encoding for every key.
+    Pair,
+    /// Factored encoding for every key.
+    Factored,
+}
+
+/// The inclusions of one key under each encoding, `None` past `usize`, and its choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyCost {
+    pair: Option<usize>,
+    factored: Option<usize>,
+    use_factored: bool,
+}
+
+impl KeyCost {
+    fn new(subjects: usize, values: usize, roles: usize) -> Self {
+        KeyCost {
+            pair: key_axiom_count(subjects, values, roles),
+            factored: factored_key_count(subjects, values, roles),
+            use_factored: false,
+        }
+    }
+
+    fn chosen(&self) -> Option<usize> {
+        if self.use_factored {
+            self.factored
+        } else {
+            self.pair
+        }
+    }
+
+    /// The inclusions that moving this pair key to factoring saves.
+    fn saving(&self) -> Option<usize> {
+        let factored = self.factored?;
+        match self.pair {
+            None => Some(usize::MAX - factored),
+            Some(pair) => pair.checked_sub(factored).filter(|&s| s > 0),
+        }
+    }
+}
+
+/// Calls `each` with the counts of every object key, over the subjects of its bound when
+/// one applies. Returns `Ok(false)` when `budget` declines a key's subject list.
+#[allow(clippy::too_many_arguments)]
+fn key_costs_polled<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    axioms: &[&'a AxiomKind],
+    bounds: &KeyBounds<'a>,
+    canon: Option<&'a super::index::CanonMap>,
+    n: usize,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+    mut each: impl FnMut(KeyCost),
+) -> Result<bool, E> {
+    for &k in axioms {
+        poller.tick()?;
+        let AxiomKind::HasKey(c, ops, _) = k else {
+            continue;
+        };
+        if ops.is_empty() {
+            continue;
+        }
+        let mut subjects = n;
+        if let Some(bound) = key_bound(c, bounds, poller)? {
+            let Some((names, bytes)) = key_subjects(bound.individuals, canon, budget, poller)?
+            else {
+                return Ok(false);
+            };
+            subjects = subjects.min(names.len());
+            drop(names);
+            budget.release(bytes);
+        }
+        each(KeyCost::new(subjects, n, ops.len()));
+    }
+    Ok(true)
+}
+
+/// Admits and fills the count table of a mixed choice. Returns `Ok(None)` when `budget`
+/// declines the table or a key's subject list.
+#[allow(clippy::too_many_arguments)]
+fn key_table_polled<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    axioms: &[&'a AxiomKind],
+    bounds: &KeyBounds<'a>,
+    canon: Option<&'a super::index::CanonMap>,
+    n: usize,
+    key_count: usize,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<Option<(Vec<KeyCost>, usize)>, E> {
+    let Some(bytes) = key_count.checked_mul(std::mem::size_of::<KeyCost>()) else {
+        return Ok(None);
+    };
+    if !budget.try_add(bytes) {
+        return Ok(None);
+    }
+    let mut costs = Vec::with_capacity(key_count);
+    if !key_costs_polled(axioms, bounds, canon, n, budget, poller, |cost| {
+        costs.push(cost)
+    })? {
+        drop(costs);
+        budget.release(bytes);
+        return Ok(None);
+    }
+    Ok(Some((costs, bytes)))
+}
+
+/// A count as a weight that a sum of `usize` weights cannot overflow, with `None` above
+/// every count.
+fn key_weight(count: Option<usize>) -> u128 {
+    count.map_or(usize::MAX as u128 + 1, |c| c as u128)
+}
+
+/// Chooses an encoding for each key so that the keys' total fits `limit`. Returns
+/// `Ok(false)` when no allowed choice fits or `budget` declines the scratch order. The
+/// order of the moves depends on each key's own counts and not on the axioms' order,
+/// apart from ties.
+fn choose_key_encodings<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    costs: &mut [KeyCost],
+    encoding: KeyEncoding,
+    limit: usize,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<bool, E> {
+    let limit = limit as u128;
+    let mut total = 0u128;
+    let mut floor = 0u128;
+    for cost in costs.iter_mut() {
+        poller.tick()?;
+        cost.use_factored = encoding == KeyEncoding::Factored;
+        total += key_weight(cost.chosen());
+        floor += key_weight(cost.pair).min(key_weight(cost.factored));
+    }
+    if total <= limit || encoding != KeyEncoding::Auto {
+        return Ok(total <= limit);
+    }
+    // Moving every key that saves inclusions reaches the floor, so a floor past the limit
+    // declines before the order is made.
+    if floor > limit {
+        return Ok(false);
+    }
+    let mut moves = 0usize;
+    for cost in costs.iter() {
+        poller.tick()?;
+        moves += usize::from(cost.saving().is_some());
+    }
+    let Some(bytes) = moves.checked_mul(std::mem::size_of::<usize>()) else {
+        return Ok(false);
+    };
+    if !budget.try_add(bytes) {
+        return Ok(false);
+    }
+    let mut order = Vec::with_capacity(moves);
+    for (i, cost) in costs.iter().enumerate() {
+        poller.tick()?;
+        if cost.saving().is_some() {
+            order.push(i);
+        }
+    }
+    poller.tick()?;
+    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(costs[i].saving()), i));
+    for i in order.iter().copied() {
+        poller.tick()?;
+        if total <= limit {
+            break;
+        }
+        costs[i].use_factored = true;
+        total = total - key_weight(costs[i].pair) + key_weight(costs[i].factored);
+    }
+    drop(order);
+    budget.release(bytes);
+    Ok(total <= limit)
 }
 
 fn plan_with_keys<'a, E>(
@@ -2545,7 +2742,7 @@ fn plan_with_keys<'a, E>(
     live_base: usize,
     poll: &mut impl FnMut() -> Result<(), E>,
     admit: &mut impl FnMut(usize) -> bool,
-    factored_keys: bool,
+    encoding: KeyEncoding,
 ) -> Result<Plan, E> {
     let mut poller = Poller { steps: 0, poll };
     // an inclusion in the top property alone needs no rewriting, since the run takes it
@@ -2586,10 +2783,7 @@ fn plan_with_keys<'a, E>(
             Blocked::Ineligible => return Ok(Plan::NotNeeded),
             Blocked::BudgetDeclined => return Ok(Plan::Declined),
         }
-        if has_keys
-            && !factored_keys
-            && !index_key_bounds(k, i, &mut bounds, &mut budget, &mut poller)?
-        {
+        if has_keys && !index_key_bounds(k, i, &mut bounds, &mut budget, &mut poller)? {
             return Ok(Plan::Declined);
         }
     }
@@ -2659,6 +2853,61 @@ fn plan_with_keys<'a, E>(
     if !budget.try_add(axioms.len()) {
         return Ok(Plan::Declined);
     }
+    // Item 1545 counts every key under both encodings and chooses before emitting. A
+    // uniform choice needs only the totals, and only a mixed choice keeps a table.
+    let mut key_count = 0usize;
+    let mut pair_total = 0usize;
+    let mut factored_total = 0usize;
+    let counted = key_costs_polled(
+        axioms,
+        &bounds,
+        canon,
+        n,
+        &mut budget,
+        &mut poller,
+        |cost| {
+            key_count += 1;
+            pair_total = pair_total.saturating_add(cost.pair.unwrap_or(usize::MAX));
+            factored_total = factored_total.saturating_add(cost.factored.unwrap_or(usize::MAX));
+        },
+    )?;
+    if !counted {
+        return Ok(Plan::Declined);
+    }
+    let uniform = match encoding {
+        KeyEncoding::Pair => Some(false),
+        KeyEncoding::Factored => Some(true),
+        KeyEncoding::Auto => (pair_total <= limit).then_some(false),
+    };
+    let mut costs = Vec::new();
+    let mut costs_bytes = 0;
+    match uniform {
+        Some(factored) => {
+            let total = if factored { factored_total } else { pair_total };
+            if total > limit {
+                return Ok(Plan::Declined);
+            }
+        }
+        None => {
+            let Some((table, bytes)) = key_table_polled(
+                axioms,
+                &bounds,
+                canon,
+                n,
+                key_count,
+                &mut budget,
+                &mut poller,
+            )?
+            else {
+                return Ok(Plan::Declined);
+            };
+            costs = table;
+            costs_bytes = bytes;
+            if !choose_key_encodings(&mut costs, encoding, limit, &mut budget, &mut poller)? {
+                return Ok(Plan::Declined);
+            }
+        }
+    }
     let mut cx = Cx::default();
     let mut out = Reduction {
         axioms: Vec::new(),
@@ -2680,8 +2929,8 @@ fn plan_with_keys<'a, E>(
             let mut subject_storage = Vec::new();
             let mut subject_bytes = 0;
             let mut subjects = inds.as_slice();
-            // The factored encoding of item 1522 keeps every named individual as a subject.
-            if !factored_keys && let Some(bound) = key_bound(c, &bounds, &mut poller)? {
+            let use_factored = uniform.unwrap_or_else(|| costs[keys].use_factored);
+            if let Some(bound) = key_bound(c, &bounds, &mut poller)? {
                 let Some((names, bytes)) =
                     key_subjects(bound.individuals, canon, &mut budget, &mut poller)?
                 else {
@@ -2702,18 +2951,10 @@ fn plan_with_keys<'a, E>(
                     }
                 }
             }
-            let count = if factored_keys {
-                if n < 2 {
-                    Some(0)
-                } else {
-                    ops.len()
-                        .checked_add(2)
-                        .and_then(|per_name| per_name.checked_mul(n))
-                }
-            } else {
-                key_axiom_count(subjects.len(), n, ops.len())
-            };
-            let Some(count) = count else {
+            let mut cost = KeyCost::new(subjects.len(), n, ops.len());
+            cost.use_factored = use_factored;
+            debug_assert!(uniform.is_some() || costs[keys] == cost);
+            let Some(count) = cost.chosen() else {
                 return Ok(Plan::Declined);
             };
             let Some(next) = total.checked_add(count).filter(|&n| n <= limit) else {
@@ -2804,7 +3045,7 @@ fn plan_with_keys<'a, E>(
                 }
             };
             let key_c = owned_name.as_ref().unwrap_or(c);
-            let emit_key = if factored_keys {
+            let emit_key = if cost.use_factored {
                 factored_key_budgeted
             } else {
                 pair_key_budgeted
@@ -2848,6 +3089,8 @@ fn plan_with_keys<'a, E>(
         out.replaced[i] = true;
         any_replaced = true;
     }
+    drop(costs);
+    budget.release(costs_bytes);
     drop(inds);
     budget.release(inds_vec_bytes);
     let bounds_bytes = btree_map_bytes::<(u64, usize), KeyBound<'_>>(bounds.len());
@@ -2975,8 +3218,9 @@ fn key_property(property: &ObjectPropertyExpression) -> ObjectPropertyExpression
     }
 }
 
-/// Emits the class axioms that stand for the key `HasKey(c (ops) ())`, number `k`, over the
-/// named individuals `inds`, admitting every axiom and temporary buffer against `budget`
+/// Emits the factored class axioms that stand for the key `HasKey(c (ops) ())`, number `k`,
+/// with markers over the named individuals `inds` and value marks and identifying
+/// inclusions over `subjects`, admitting every axiom and temporary buffer against `budget`
 /// and polling `poller` cooperatively on every emitted axiom and every key role inside the
 /// final key-body construction. Returns `Ok(false)` when `budget` declines.
 #[allow(clippy::too_many_arguments)]
@@ -2992,9 +3236,8 @@ fn factored_key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>
     poller: &mut Poller<'_, E, P>,
 ) -> Result<bool, E> {
     use ClassExpression as C;
-    // the plan does not bound the subjects of a factored key
-    debug_assert_eq!(subjects.len(), inds.len());
-    if inds.len() < 2 {
+    // With at most one subject, two named instances of `C` already denote one element.
+    if subjects.len() < 2 {
         return Ok(true);
     }
     let one_node = btree_set_bytes::<Individual>(1);
@@ -3019,8 +3262,10 @@ fn factored_key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>
         }
     }
 
+    // The markers range over all original names, and the value marks and identifying
+    // inclusions over the subjects that the bound leaves.
     let body_node = btree_set_bytes::<ClassExpression>(2usize.saturating_add(ops.len()));
-    for (b, &ib) in inds.iter().enumerate() {
+    for (b, &ib) in subjects.iter().enumerate() {
         let ib_len = ib.as_str().len();
         let mut body_heap = body_node
             .saturating_add(n_len)
@@ -3446,7 +3691,7 @@ mod tests {
             0,
             &mut || Ok::<(), ()>(()),
             &mut |_| true,
-            true,
+            KeyEncoding::Factored,
         )
         .unwrap()
     }
@@ -3486,7 +3731,7 @@ mod tests {
                     admitted_peak = admitted_peak.max(bytes);
                     true
                 },
-                true,
+                KeyEncoding::Factored,
             )
             .unwrap()
         });
@@ -3516,7 +3761,7 @@ mod tests {
                 0,
                 &mut || Ok::<(), Error>(()),
                 &mut |bytes| bytes <= cap,
-                true,
+                KeyEncoding::Factored,
             )
             .unwrap()
         });
@@ -3556,13 +3801,430 @@ mod tests {
                         }
                     },
                     &mut |_| true,
-                    true,
+                    KeyEncoding::Factored,
                 )
             },
         );
         assert!(entered.get(), "the factored body must start");
         assert!(matches!(result, Err(Error::Cancelled)));
         assert!(!finished.get(), "cancellation must stop inside the body");
+    }
+
+    fn encoded_plan(axioms: &[&AxiomKind], memory: Option<usize>, encoding: KeyEncoding) -> Plan {
+        plan_with_keys(
+            axioms,
+            memory,
+            None,
+            0,
+            &mut || Ok::<(), ()>(()),
+            &mut |_| true,
+            encoding,
+        )
+        .unwrap()
+    }
+
+    /// Whether the reduction made the fresh class of a key's factored encoding.
+    fn factored_key(red: &Reduction, k: usize) -> bool {
+        let named = ClassExpression::Class(Class::new(format!("{PREFIX}n{k}")));
+        red.axioms
+            .iter()
+            .any(|ax| matches!(ax, AxiomKind::SubClassOf(_, rhs) if *rhs == named))
+    }
+
+    /// Whether the reduction made a pair mark of a key's pair encoding.
+    fn paired_key(red: &Reduction, k: usize) -> bool {
+        let prefix = format!("{PREFIX}m{k}-");
+        red.axioms.iter().any(|ax| {
+            matches!(ax, AxiomKind::SubClassOf(_, ClassExpression::Class(c))
+                if c.as_str().starts_with(&prefix))
+        })
+    }
+
+    #[test]
+    fn a_factored_key_takes_the_subject_bound_and_keeps_every_named_value() {
+        // four names, two bounded subjects and two properties make n + s(m + 1) = 10
+        for (bound, expected, bounded) in [
+            ("SubClassOf(:K ObjectOneOf(:a :b))", 10, true),
+            ("EquivalentClasses(:K ObjectOneOf(:a :b))", 10, true),
+            ("SubClassOf(ObjectOneOf(:a :b) :K)", 16, false),
+        ] {
+            let input = key_input(":K", bound);
+            let axioms: Vec<_> = input.iter().map(|a| &a.kind).collect();
+            let Plan::Ready(red) = encoded_plan(&axioms, None, KeyEncoding::Factored) else {
+                panic!("the factored key must be admitted: {bound}");
+            };
+            assert_eq!(key_rules(&red), expected, "{bound}");
+            assert_eq!(red.key_bounds.get(&0) == Some(&1), bounded, "{bound}");
+            assert!(!red.replaced[1], "the bound is retained: {bound}");
+            let markers = red
+                .axioms
+                .iter()
+                .filter(|ax| {
+                    matches!(ax, AxiomKind::SubClassOf(_, ClassExpression::Class(c))
+                        if c.as_str() == format!("{PREFIX}n0"))
+                })
+                .count();
+            assert_eq!(markers, 4, "every original name stays a value: {bound}");
+            let identified: BTreeSet<_> = red
+                .axioms
+                .iter()
+                .filter_map(|ax| match ax {
+                    AxiomKind::SubClassOf(
+                        ClassExpression::ObjectIntersectionOf(_),
+                        rhs @ ClassExpression::ObjectOneOf(_),
+                    ) => Some(rhs.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(identified.len(), if bounded { 2 } else { 4 }, "{bound}");
+
+            // the plan admits exactly the inclusions that the factored key emits
+            let exact = Some(expected * AXIOM_BYTES);
+            let short = Some((expected - 1) * AXIOM_BYTES);
+            assert!(matches!(
+                encoded_plan(&axioms, exact, KeyEncoding::Factored),
+                Plan::Ready(_)
+            ));
+            assert!(matches!(
+                encoded_plan(&axioms, short, KeyEncoding::Factored),
+                Plan::Declined
+            ));
+        }
+    }
+
+    #[test]
+    fn a_factored_key_bound_checks_its_report() {
+        let input = key_input(":K", "SubClassOf(:K ObjectOneOf(:a :b))");
+        let axioms: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let Plan::Ready(red) = encoded_plan(&axioms, None, KeyEncoding::Factored) else {
+            panic!("the factored key must be admitted");
+        };
+        let mut excluded = vec![Excluded {
+            axiom: axioms[1].clone(),
+            gap: Gap::Partial("test unreplaced bound gap"),
+        }];
+        assert!(
+            red.restore(&axioms, &mut excluded, &mut |_| Ok(()))
+                .unwrap()
+        );
+        assert!(
+            excluded
+                .iter()
+                .any(|e| e.axiom == *axioms[0] && matches!(e.gap, Gap::Partial(_))),
+            "{excluded:?}"
+        );
+    }
+
+    #[test]
+    fn a_factored_bound_with_one_canonical_subject_needs_no_key_rule() {
+        let input = key_input(":K", "SubClassOf(:K ObjectOneOf(:a :b))");
+        let axioms: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let [a, b] = ["urn:test:a", "urn:test:b"].map(NamedIndividual::new);
+        let canon = super::super::index::CanonMap::new_from_parts(
+            vec![a.clone()],
+            [(a, 0), (b, 0)].into_iter().collect(),
+            None,
+            0,
+            0,
+        );
+        let Plan::Ready(red) = plan_with_keys(
+            &axioms,
+            None,
+            Some(&canon),
+            0,
+            &mut || Ok::<(), ()>(()),
+            &mut |_| true,
+            KeyEncoding::Factored,
+        )
+        .unwrap() else {
+            panic!("the key must be rewritten");
+        };
+        assert_eq!(key_rules(&red), 0);
+        assert!(red.replaced[0] && !red.replaced[1]);
+        assert_eq!(red.key_bounds.get(&0), Some(&1));
+    }
+
+    fn chosen_total(costs: &[KeyCost]) -> usize {
+        costs.iter().fold(0usize, |total, cost| {
+            total.saturating_add(cost.chosen().unwrap_or(usize::MAX))
+        })
+    }
+
+    #[test]
+    fn choosing_key_encodings_admits_its_order_and_polls() {
+        let mut costs = [cost(Some(100), Some(30)), cost(Some(900), Some(60))];
+        let mut poller = Poller {
+            steps: 0,
+            poll: &mut || Ok::<_, ()>(()),
+        };
+        let mut requested = 0;
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |bytes| {
+                requested = requested.max(bytes);
+                false
+            },
+        };
+        let chosen =
+            choose_key_encodings(&mut costs, KeyEncoding::Auto, 200, &mut budget, &mut poller);
+        assert_eq!(chosen, Ok(false), "a refused order declines");
+        assert_eq!(budget.held, 0);
+        assert!(
+            requested >= std::mem::size_of::<usize>(),
+            "the order is admitted"
+        );
+
+        // a floor past the limit declines before the order is admitted
+        let mut asked = false;
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |_| {
+                asked = true;
+                true
+            },
+        };
+        let chosen =
+            choose_key_encodings(&mut costs, KeyEncoding::Auto, 89, &mut budget, &mut poller);
+        assert_eq!(chosen, Ok(false));
+        assert!(!asked, "no order is made when the floor cannot fit");
+
+        let mut wide = vec![cost(Some(10), Some(5)); 3 * POLL_WORK];
+        let mut poller = Poller {
+            steps: 0,
+            poll: &mut || Err::<(), _>(()),
+        };
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |_| true,
+        };
+        let limit = 5 * wide.len();
+        assert_eq!(
+            choose_key_encodings(
+                &mut wide,
+                KeyEncoding::Auto,
+                limit,
+                &mut budget,
+                &mut poller
+            ),
+            Err(()),
+            "the choice polls for stops"
+        );
+    }
+
+    #[test]
+    fn the_key_table_admits_its_bytes_and_declines_cleanly() {
+        let mut input = String::from("Prefix(:=<urn:test:>) Ontology(");
+        for i in 0..3 * POLL_WORK {
+            input.push_str(&format!(" HasKey(:K{i} (:p) ())"));
+        }
+        input.push(')');
+        let doc = crate::ofn_read::parse(&input).unwrap();
+        let axioms: Vec<_> = doc.axioms.iter().map(|ax| &ax.kind).collect();
+        let keys = axioms.len();
+        let bounds = KeyBounds::new();
+        let mut poller = Poller {
+            steps: 0,
+            poll: &mut || Ok::<_, ()>(()),
+        };
+        let mut requested = 0;
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |bytes| {
+                requested = requested.max(bytes);
+                true
+            },
+        };
+        let (table, bytes) =
+            key_table_polled(&axioms, &bounds, None, 4, keys, &mut budget, &mut poller)
+                .unwrap()
+                .expect("the table is admitted");
+        assert_eq!(table.len(), keys);
+        assert_eq!(bytes, keys * std::mem::size_of::<KeyCost>());
+        assert_eq!(budget.held, bytes);
+        assert!(
+            requested >= bytes,
+            "the table is admitted before it is filled"
+        );
+        assert!(table.iter().all(|c| *c == KeyCost::new(4, 4, 1)));
+
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |_| false,
+        };
+        assert!(
+            key_table_polled(&axioms, &bounds, None, 4, keys, &mut budget, &mut poller)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(budget.held, 0);
+
+        let mut poller = Poller {
+            steps: 0,
+            poll: &mut || Err::<(), _>(()),
+        };
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |_| true,
+        };
+        assert!(
+            key_table_polled(&axioms, &bounds, None, 4, keys, &mut budget, &mut poller).is_err(),
+            "filling the table polls for stops"
+        );
+    }
+
+    fn cost(pair: Option<usize>, factored: Option<usize>) -> KeyCost {
+        KeyCost {
+            pair,
+            factored,
+            use_factored: false,
+        }
+    }
+
+    fn choose(costs: &mut [KeyCost], encoding: KeyEncoding, limit: usize) -> bool {
+        let mut poller = Poller {
+            steps: 0,
+            poll: &mut || Ok::<_, ()>(()),
+        };
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |_| true,
+        };
+        let ok = choose_key_encodings(costs, encoding, limit, &mut budget, &mut poller).unwrap();
+        assert_eq!(budget.held, 0, "the move order is released");
+        ok
+    }
+
+    #[test]
+    fn key_encodings_keep_pairs_that_fit_and_move_the_largest_savings_first() {
+        let base = [
+            cost(Some(100), Some(30)),
+            cost(Some(900), Some(60)),
+            cost(Some(50), Some(80)),
+            cost(None, Some(40)),
+            cost(Some(0), Some(0)),
+        ];
+        let mut all_fit = base;
+        all_fit[3] = cost(Some(10), Some(40));
+        assert!(choose(&mut all_fit, KeyEncoding::Auto, 1_100));
+        assert!(all_fit.iter().all(|c| !c.use_factored), "{all_fit:?}");
+
+        // the overflowing key moves first, then the 900-inclusion key, and the cheap pair
+        // keys stay paired
+        let mut costs = base;
+        assert!(choose(&mut costs, KeyEncoding::Auto, 300));
+        let moved: Vec<_> = costs.iter().map(|c| c.use_factored).collect();
+        assert_eq!(moved, [false, true, false, true, false]);
+        assert_eq!(chosen_total(&costs), 100 + 60 + 50 + 40);
+
+        // the same keys in the opposite order make the same choices
+        let mut reversed = base;
+        reversed.reverse();
+        assert!(choose(&mut reversed, KeyEncoding::Auto, 300));
+        let mut back: Vec<_> = reversed.iter().map(|c| c.use_factored).collect();
+        back.reverse();
+        assert_eq!(back, moved);
+
+        let mut tight = base;
+        assert!(!choose(
+            &mut tight,
+            KeyEncoding::Auto,
+            30 + 60 + 50 + 40 - 1
+        ));
+        let mut forced = base;
+        assert!(!choose(&mut forced, KeyEncoding::Pair, usize::MAX - 1));
+        let mut forced = base;
+        assert!(choose(&mut forced, KeyEncoding::Factored, 210));
+        assert!(forced.iter().all(|c| c.use_factored));
+        assert!(!choose(&mut forced, KeyEncoding::Factored, 209));
+    }
+
+    #[test]
+    fn mixed_keys_choose_their_encodings_per_key() {
+        let mut input = String::from(
+            "Prefix(:=<urn:test:>) Ontology(
+             SubClassOf(:Z ObjectUnionOf(:X :Y))
+             HasKey(:K (:p) ())
+             SubClassOf(:K ObjectOneOf(:a :b :c))
+             HasKey(:L (:p :q) ())",
+        );
+        for i in 0..64 {
+            input.push_str(&format!(" Declaration(NamedIndividual(:i{i}))"));
+        }
+        input.push(')');
+        let doc = crate::ofn_read::parse(&input).unwrap();
+        let axioms: Vec<_> = doc.axioms.iter().map(|ax| &ax.kind).collect();
+        let n = 67;
+        let bounded = key_axiom_count(3, n, 1).unwrap();
+        let wide = factored_key_count(n, n, 2).unwrap();
+        assert!(key_axiom_count(n, n, 2).unwrap() > KEY_AXIOMS);
+        let Plan::Ready(red) = encoded_plan(&axioms, None, KeyEncoding::Auto) else {
+            panic!("the mixed keys must be admitted");
+        };
+        assert!(paired_key(&red, 0) && !factored_key(&red, 0));
+        assert!(factored_key(&red, 1) && !paired_key(&red, 1));
+        let inclusions = |origin| {
+            red.axioms
+                .iter()
+                .zip(&red.origin)
+                .filter(|(ax, i)| **i == origin && matches!(ax, AxiomKind::SubClassOf(..)))
+                .count()
+        };
+        assert_eq!(inclusions(1), bounded);
+        assert_eq!(inclusions(3), wide);
+        assert_eq!(red.key_bounds.get(&1), Some(&2));
+
+        // the exact allowance keeps the mixed choice, one inclusion less also moves the
+        // bounded key, and less than both factored keys declines
+        let exact = (bounded + wide) * AXIOM_BYTES;
+        let Plan::Ready(red) = encoded_plan(&axioms, Some(exact), KeyEncoding::Auto) else {
+            panic!("the exact allowance must admit the mixed keys");
+        };
+        assert!(paired_key(&red, 0) && factored_key(&red, 1));
+        let Plan::Ready(red) = encoded_plan(&axioms, Some(exact - AXIOM_BYTES), KeyEncoding::Auto)
+        else {
+            panic!("a smaller allowance must factor both keys");
+        };
+        assert!(factored_key(&red, 0) && factored_key(&red, 1));
+        let both = factored_key_count(3, n, 1).unwrap() + wide;
+        assert!(matches!(
+            encoded_plan(&axioms, Some((both - 1) * AXIOM_BYTES), KeyEncoding::Auto),
+            Plan::Declined
+        ));
+        assert!(matches!(
+            encoded_plan(&axioms, None, KeyEncoding::Pair),
+            Plan::Declined
+        ));
+        let Plan::Ready(red) = encoded_plan(&axioms, None, KeyEncoding::Factored) else {
+            panic!("forced factoring must admit both keys");
+        };
+        assert!(factored_key(&red, 0) && factored_key(&red, 1));
+        assert_eq!(inclusions_of(&red, 1), factored_key_count(3, n, 1).unwrap());
+    }
+
+    fn inclusions_of(red: &Reduction, origin: usize) -> usize {
+        red.axioms
+            .iter()
+            .zip(&red.origin)
+            .filter(|(ax, i)| **i == origin && matches!(ax, AxiomKind::SubClassOf(..)))
+            .count()
+    }
+
+    #[test]
+    fn a_small_key_keeps_the_pair_encoding_by_default() {
+        let input = key_input(":K", "");
+        let axioms: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let Plan::Ready(red) = encoded_plan(&axioms, None, KeyEncoding::Auto) else {
+            panic!("the key must be rewritten");
+        };
+        assert!(paired_key(&red, 0) && !factored_key(&red, 0));
+        assert_eq!(key_rules(&red), key_axiom_count(4, 4, 2).unwrap());
     }
 
     #[test]

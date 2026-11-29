@@ -573,17 +573,28 @@ fn a_key_with_a_disjunction_of_its_class_still_merges_the_individuals() {
     );
 }
 
+const KEY_SWITCH: &str = "SPARKLES_ROOTED_FACTORED_KEYS";
+
+/// Whether the key encoding switch forces one encoding for this process.
+fn key_encoding_forced(value: &str) -> bool {
+    std::env::var_os(KEY_SWITCH).is_some_and(|v| v == value)
+}
+
 /// Test the diagnostic switch in an isolated process so parallel tests keep their own
 /// configuration and use the same entry point as callers.
 fn with_factored_keys(test_name: &str, test: impl FnOnce()) {
-    const SWITCH: &str = "SPARKLES_ROOTED_FACTORED_KEYS";
-    if std::env::var_os(SWITCH).is_some_and(|value| value == "1") {
+    with_key_encoding(test_name, "1", test);
+}
+
+/// Runs `test` in a process whose key encoding switch is `value`.
+fn with_key_encoding(test_name: &str, value: &str, test: impl FnOnce()) {
+    if key_encoding_forced(value) {
         test();
         return;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test_name])
-        .env(SWITCH, "1")
+        .env(KEY_SWITCH, value)
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -792,6 +803,18 @@ fn an_existential_over_the_universal_property_reaches_a_nominal() {
 
 #[test]
 fn a_nominal_key_bound_keeps_both_class_guards_and_all_named_values() {
+    nominal_key_bound_guards();
+}
+
+#[test]
+fn a_factored_nominal_key_bound_keeps_both_class_guards_and_all_named_values() {
+    with_factored_keys(
+        "a_factored_nominal_key_bound_keeps_both_class_guards_and_all_named_values",
+        nominal_key_bound_guards,
+    );
+}
+
+fn nominal_key_bound_guards() {
     let common = "HasKey(:K (:r :s) ())
                   SubClassOf(:K ObjectOneOf(:a :b))
                   DifferentIndividuals(:a :b)
@@ -817,6 +840,18 @@ fn a_nominal_key_bound_keeps_both_class_guards_and_all_named_values() {
 
 #[test]
 fn a_nominal_key_bound_matches_alias_only_edges_from_disjoint_spellings() {
+    nominal_key_bound_aliases();
+}
+
+#[test]
+fn a_factored_nominal_key_bound_matches_alias_only_edges_from_disjoint_spellings() {
+    with_factored_keys(
+        "a_factored_nominal_key_bound_matches_alias_only_edges_from_disjoint_spellings",
+        nominal_key_bound_aliases,
+    );
+}
+
+fn nominal_key_bound_aliases() {
     let common = "HasKey(:K (:r :s) ())
                   SubClassOf(:K ObjectOneOf(:a :b))
                   SubClassOf(:K ObjectOneOf(:alias_a :alias_b))
@@ -1242,22 +1277,98 @@ fn a_functional_property_above_the_universal_property_goes_to_the_horn_rules() {
 }
 
 #[test]
-fn a_key_past_the_budget_of_the_default_reduction_is_left_as_it_is() {
-    if std::env::var_os("SPARKLES_ROOTED_FACTORED_KEYS").is_some_and(|value| value == "1") {
+fn a_key_past_the_budget_of_the_pair_reduction_is_left_as_it_is_when_pairs_are_forced() {
+    with_key_encoding(
+        "a_key_past_the_budget_of_the_pair_reduction_is_left_as_it_is_when_pairs_are_forced",
+        "0",
+        || {
+            let mut body = String::from("HasKey(:K (:p) ())\n");
+            for i in 0..70 {
+                body.push_str(&format!("ClassAssertion(:K :i{i})\n"));
+            }
+            let left = declined(&body, true);
+            assert_eq!(left.len(), 1, "{left:?}");
+            assert!(left[0].contains("ObjectUnionOf"), "{left:?}");
+        },
+    );
+}
+
+#[test]
+fn a_key_past_the_budget_of_the_pair_reduction_takes_the_factored_reduction() {
+    // 71 names and one property make 171,534 pair inclusions and 213 factored ones
+    if key_encoding_forced("0") {
         return;
     }
-    let mut body = String::from("HasKey(:K (:p) ())\n");
+    let mut body = String::from(
+        "HasKey(:K (:p) ())
+         ObjectPropertyAssertion(:p :i0 :v)
+         ObjectPropertyAssertion(:p :i1 :v)
+         ClassAssertion(:G :i0)
+         EquivalentClasses(:B ObjectOneOf(:i1))
+         EquivalentClasses(:C ObjectOneOf(:i2))\n",
+    );
     for i in 0..70 {
         body.push_str(&format!("ClassAssertion(:K :i{i})\n"));
     }
-    let left = declined(&body, true);
-    assert_eq!(left.len(), 1, "{left:?}");
-    assert!(left[0].contains("ObjectUnionOf"), "{left:?}");
+    check(&body, &[("B", "G")], &[("G", "B"), ("C", "G")]);
+}
+
+#[test]
+fn a_dense_key_and_a_wide_sparse_key_choose_their_own_encodings() {
+    // The bounded key keeps the pair encoding and the 64-name key is factored.
+    if key_encoding_forced("0") {
+        return;
+    }
+    let mut body = String::from(
+        "HasKey(:K (:p) ())
+         SubClassOf(:K ObjectOneOf(:a :b :c))
+         ClassAssertion(:K :a)
+         ClassAssertion(:K :b)
+         ClassAssertion(:K :c)
+         ObjectPropertyAssertion(:p :a :v)
+         ObjectPropertyAssertion(:p :b :v)
+         ObjectPropertyAssertion(:p :c :w)
+         ClassAssertion(:Ga :a)
+         EquivalentClasses(:Bb ObjectOneOf(:b))
+         EquivalentClasses(:Bc ObjectOneOf(:c))
+         HasKey(:L (:p :q) ())
+         ClassAssertion(:L :d)
+         ClassAssertion(:L :e)
+         ObjectPropertyAssertion(:p :d :x)
+         ObjectPropertyAssertion(:p :e :x)
+         ObjectPropertyAssertion(:q :d :y)
+         ObjectPropertyAssertion(:q :e :y)
+         ClassAssertion(:Gd :d)
+         EquivalentClasses(:Be ObjectOneOf(:e))",
+    );
+    for i in 0..56 {
+        body.push_str(&format!("\nDeclaration(NamedIndividual(:spare{i}))"));
+    }
+    check(
+        &body,
+        &[("Bb", "Ga"), ("Be", "Gd")],
+        &[("Bc", "Ga"), ("Ga", "Bb"), ("Gd", "Be")],
+    );
+}
+
+#[test]
+fn an_object_key_over_sixty_four_names_completes_by_default() {
+    if key_encoding_forced("0") {
+        return;
+    }
+    sixty_four_name_key();
 }
 
 #[test]
 fn an_object_key_over_sixty_four_names_completes() {
-    with_factored_keys("an_object_key_over_sixty_four_names_completes", || {
+    with_factored_keys(
+        "an_object_key_over_sixty_four_names_completes",
+        sixty_four_name_key,
+    );
+}
+
+fn sixty_four_name_key() {
+    {
         let mut body = String::from(
             "HasKey(:K (:p :q) ())
              ClassAssertion(:K :a)
@@ -1273,7 +1384,7 @@ fn an_object_key_over_sixty_four_names_completes() {
             body.push_str(&format!("\nDeclaration(NamedIndividual(:spare{i}))"));
         }
         check(&body, &[("B", "G")], &[("G", "B")]);
-    });
+    }
 }
 
 #[test]
@@ -2737,8 +2848,8 @@ fn a_key_beside_an_assertion_outside_owl_2_el_keeps_the_run_from_being_rooted() 
 
 #[test]
 fn a_key_past_the_budget_of_its_reduction_keeps_the_run_from_being_rooted() {
-    // Both encodings exceed the axiom cap. The default pair reduction declines
-    // before emitting any inclusions.
+    // Both encodings exceed the axiom cap, so the plan declines before it emits any
+    // inclusion, whichever encoding it would choose.
     let mut body = format!("{KEYED}\nHasKey(:B (");
     for i in 0..1850 {
         body.push_str(&format!(" :r{i}"));
@@ -5157,6 +5268,12 @@ fn asserted_anonymous_same_individual_followed_by_root_derived_named_merge() {
 /// matching a fresh run on the original axioms and never leaking `urn:sparkles:internal:hub`.
 #[test]
 fn post_merge_reduction_decline_clears_derived_aliases_and_never_leaks_hub() {
+    // The cap below is calibrated to the pair encoding of the 8-name key. A forced
+    // factored key is smaller, so Pass 1 admits it and the capped run then reaches the
+    // memory limit instead of declining.
+    if key_encoding_forced("1") {
+        return;
+    }
     // Part A (Sol P1 #2): Anonymous witness equality `_:w0 ≈ _:w1` derived ONLY from a
     // disjunctive axiom beside `HasKey` over 8 long-IRI named individuals `:k00..:k07`.
     // Merging the two 256 KiB anonymous witnesses leaves `n = 8` unchanged while adding

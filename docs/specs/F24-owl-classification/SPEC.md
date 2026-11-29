@@ -114,15 +114,53 @@ generates `n(m + 2)` inclusions per key over `n` names and `m` properties, subje
 to the memory and axiom limits. Each generated inclusion retains the source
 key's provenance.
 
-The default remains pair enumeration. The factored run agrees with HermiT on
+Item 1522 kept pair enumeration as the default. The factored run agrees with HermiT on
 the completed generated cases, including sparse keys newly admitted at 64
 names. It derives more conclusions even where the reduction in the input
 makes classification faster. On the paired two-property case with nine names,
 it reaches the rooted work bound while the pair encoding finishes. The
 [comparison](../../benchmarks/el-classification/RESULTS.md#factored-object-keys-in-rooted-classification)
 records the approximate crossover and controls.
-[Item 1545](../../ROADMAP.md#tier-3-big-bets) follows encoding selection for dense
-keys and integration with item 1227's nominal subject bound.
+
+Item 1545 chooses the encoding per key and gives the factored encoding item 1227's
+subject bound. When one named enumeration bounds the key class to `s` canonical
+subjects, the factored key still marks all `n` original named individuals with
+`{i} ⊑ N`, because shared values range over the whole signature. Only the `s`
+subjects get the value marks `{b} ⊓ C ⊑ ∀r_j.V_jb` and the identifying inclusions.
+This gives `n + s(m + 1)` inclusions for at least two subjects and none for fewer.
+The extension of an original model does not use the bound. The converse direction
+uses it to name the second of two named instances of `C` that share their values, as
+one of the subjects. The key therefore records the bound's axiom exactly as the pair
+encoding does, and a report that leaves the bound out or uses it in part marks the key
+as partially used. Two named instances can denote one subject through aliases, as in
+item 1227's proof.
+
+The plan counts every key under both encodings before it emits any key. Every key takes
+the pair encoding while the pair encodings of all keys fit the axiom limit, so every
+ontology that the pair default rewrote gets the same reduction and keeps its answer.
+Otherwise the plan moves keys to the factored encoding in order of the inclusions each
+move saves, largest first, with ties in axiom order, until the total fits. The plan
+declines only when no such choice fits. The order depends on the keys' own counts, so
+an early key cannot crowd out a later one. A uniform choice keeps only the two totals.
+A mixed choice keeps a count table and a move order, which are admitted against the
+memory budget, and the loops that fill them poll for stops.
+`SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored encoding and
+`SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding.
+
+On 95 generated ontologies with keys and one and four workers, the choice gives
+HermiT's exact taxonomy on 124 runs against 110 for the pair default. It finishes every
+run the pair default finishes with the same derived conclusions. It adds the sparse keys
+with 64 and 96 names that the pair limit refuses, and three ontologies in which a key
+bounded to three or four subjects keeps pairs beside a factored key over 64 or 96 names. No incomplete run in any arm holds a
+subsumption that HermiT does not derive. The 50 `shoi`, nine `dl1061` and 12 ORE
+development controls keep their outcomes and derived conclusions. When the pair
+encodings pass the limit and the factored attempt reaches the work bound, as for the
+paired key with 64 names, the run spends that attempt before the same default answer.
+On the generated cases this adds 0.2 to 1.3 s and up to 130 MiB of peak memory, and
+item 1626 follows it. A sparse key whose pair encoding fits
+keeps it even where factoring is faster, which item 1625 follows. The
+[comparison](../../benchmarks/el-classification/RESULTS.md#object-key-encoding-per-key)
+records the families and controls.
 
 **Item 1523** filters ordinary-edge universal holders.
 
@@ -6571,11 +6609,12 @@ extends to them, with `V_jb` the `r_j`-values of b when b is a C and empty other
 `M_jab` the set `{a}` when a has a named `r_j`-value in `V_jb`. A model of the rewritten
 axioms satisfies the key, since two named instances of C that share a named value for each
 property make every marker hold. The reduction has about m·n³/2 axioms for n named
-individuals. When the keys' reductions pass the smaller of 131,072 axioms and one axiom
-per 2 KiB of the memory budget, the ontology is not rewritten at all and takes its default
-answer, which is about 60 individuals for a key with one property. This is the default
-encoding. [Item 1522](#outcome) describes the diagnostic factored encoding. Keys over
-data properties wait on item 1385.
+individuals. The axiom limit is the smaller of 131,072 axioms and one axiom per 2 KiB of
+the memory budget, which the pair encoding passes at about 60 individuals for a key with
+one property. Every key takes this encoding while the pair encodings of all keys fit the
+limit. Otherwise [item 1545](#outcome) moves keys to the factored encoding of item 1522,
+and the ontology is not rewritten at all and takes its default answer only when no such
+choice fits. Keys over data properties wait on item 1385.
 
 The first reduction gave each named individual b a fresh property `W_b` with `⊤ ⊑
 ∃W_b.{b}`, so that any element could see b, and marked shared values through
