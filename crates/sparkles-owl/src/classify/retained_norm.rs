@@ -68,6 +68,10 @@ thread_local! {
     /// it with `Some(Premise::default())`.
     pub(super) static PREMISE: std::cell::Cell<Option<Premise>> =
         const { std::cell::Cell::new(None) };
+    /// Set by a test to make the states that runs keep on this thread take their
+    /// individual counts as out of step with the held axioms, as a base whose met
+    /// individuals differ from those its axioms name does.
+    pub(super) static INEXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What [`PREMISE`] records of a normalization of premises.
@@ -772,6 +776,10 @@ impl RetainedNorm {
             } else if met != (*c > 0) {
                 exact = false;
             }
+        }
+        #[cfg(test)]
+        if INEXACT.with(|c| c.get()) {
+            exact = false;
         }
         if !exact {
             for (id, c) in individuals.iter_mut().enumerate() {

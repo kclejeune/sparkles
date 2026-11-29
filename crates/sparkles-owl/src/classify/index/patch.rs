@@ -239,6 +239,35 @@ thread_local! {
     /// The admissions of index patches on this thread that the build's budget refused.
     pub(in crate::classify) static PATCH_BUDGET_REFUSALS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Set while an index patch on this thread reads the individuals that the
+    /// normalization meets after an edit that names one.
+    static IN_REREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The polls of index patches on this thread inside the read of the met individuals.
+    pub(in crate::classify) static REREAD_POLLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Set by a test to make the next admission inside the read of the met individuals
+    /// refuse, as a memory budget does.
+    pub(in crate::classify) static REREAD_REFUSE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Marks the read of the met individuals for the test hooks until it drops.
+#[cfg(test)]
+struct Reread;
+
+#[cfg(test)]
+impl Reread {
+    fn enter() -> Self {
+        IN_REREAD.with(|c| c.set(true));
+        Reread
+    }
+}
+
+#[cfg(test)]
+impl Drop for Reread {
+    fn drop(&mut self) {
+        IN_REREAD.with(|c| c.set(false));
+    }
 }
 
 impl Ctl<'_> {
@@ -248,7 +277,12 @@ impl Ctl<'_> {
         self.work = self.work.saturating_add(n);
         if self.work / POLL_STEP != before {
             #[cfg(test)]
-            PATCH_POLLS.with(|c| c.set(c.get() + 1));
+            {
+                PATCH_POLLS.with(|c| c.set(c.get() + 1));
+                if IN_REREAD.with(|c| c.get()) {
+                    REREAD_POLLS.with(|c| c.set(c.get() + 1));
+                }
+            }
             (self.poll)().map_err(Miss::Halt)?;
         }
         Ok(())
@@ -263,7 +297,9 @@ impl Ctl<'_> {
         }
         #[cfg(test)]
         {
-            if PATCH_REFUSE.with(|c| c.replace(false)) {
+            if PATCH_REFUSE.with(|c| c.replace(false))
+                || (IN_REREAD.with(|c| c.get()) && REREAD_REFUSE.with(|c| c.replace(false)))
+            {
                 return Err(Miss::Halt(Error::Memory {
                     limit: 0,
                     used: bytes,
@@ -978,6 +1014,8 @@ impl Index {
         // that it no longer meets
         let mut dead_nominals = Vec::new();
         if edit.nominals {
+            #[cfg(test)]
+            let _reread = Reread::enter();
             let mut nominals: Vec<Ex> = Vec::new();
             let mut anonymous: Vec<Ex> = Vec::new();
             for (i, &m) in it.met_individuals.iter().enumerate() {

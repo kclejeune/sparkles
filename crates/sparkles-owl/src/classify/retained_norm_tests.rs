@@ -53,7 +53,24 @@ fn edit(sat: &mut Saturation, before: &[AxiomKind], now: &[AxiomKind], threads: 
     assert_eq!(out.consistent, fresh.consistent);
     // the instances of each class of the signature, which a stale context of an
     // individual would change (roadmap item 1365)
-    assert_eq!(answers(sat, &other), answers(&other, &other), "instances");
+    let kept = answers(sat, &other);
+    assert_eq!(kept, answers(&other, &other), "instances");
+    // the comparison reads instances: a consistent run that meets a named individual
+    // lists it among the instances of owl:Thing
+    let named = other
+        .interner
+        .met_individuals
+        .iter()
+        .enumerate()
+        .any(|(i, &m)| m && !index::is_anonymous(&other.interner.individuals[i]));
+    if fresh.consistent && named {
+        assert!(
+            kept.iter().any(
+                |(c, d)| *c == Class::thing() && d.as_ref().is_some_and(|(_, i)| !i.is_empty())
+            ),
+            "owl:Thing has instances"
+        );
+    }
 }
 
 /// A class with its satisfiability and instances, when the run describes it.
@@ -3151,4 +3168,195 @@ fn randomized_assertion_edits_match_a_fresh_run() {
         "the edits read their changes from the patch ({read})"
     );
     assert!(back > 0, "some edits hand the index back ({back})");
+}
+
+/// Individual counts that do not follow the held axioms keep the state: class edits
+/// still patch it and the index, while an edit that names an individual normalizes every
+/// axiom, and the runs answer as fresh ones (roadmap item 1365).
+#[test]
+fn inexact_individual_counts_patch_class_edits_and_not_individual_ones() {
+    let _inexact = retained_norm::Scoped::set(&retained_norm::INEXACT, true);
+    let (mut sat, warm) = kept(ABOX);
+    assert!(
+        !sat.retained_norm.as_ref().unwrap().individual_counts().1,
+        "the counts are not exact"
+    );
+    let class = kinds(&abox_with(&["SubClassOf(:H :A)", "SubClassOf(:I :H)"]));
+    let (p, ix) = (patches(), index_patches());
+    edit(&mut sat, &warm, &class, 1);
+    assert_eq!(patches(), p + 1, "a class edit patches the state");
+    assert_eq!(index_patches(), ix + 1, "and the index");
+    let named = kinds(&abox_with(&[
+        "SubClassOf(:H :A)",
+        "SubClassOf(:I :H)",
+        "ClassAssertion(:B :g)",
+    ]));
+    let (p, ix) = (patches(), index_patches());
+    edit(&mut sat, &class, &named, 1);
+    assert_eq!(
+        patches(),
+        p,
+        "an edit that names an individual does not patch"
+    );
+    assert_eq!(index_patches(), ix);
+    let back = kinds(&abox_with(&["SubClassOf(:H :A)", "ClassAssertion(:B :g)"]));
+    let p = patches();
+    edit(&mut sat, &named, &back, 1);
+    assert_eq!(patches(), p + 1, "the class edit after it patches");
+}
+
+/// What [`RetainedNorm::apply`] allocates for an edit of hundreds of assertions over
+/// new individuals stays within [`RetainedNorm::apply_bound`] (roadmap item 1365).
+#[test]
+fn the_apply_bound_covers_a_wide_assertion_edit() {
+    let (mut sat, _) = kept(ABOX);
+    let mut r = sat.retained_norm.take().unwrap();
+    let lines: Vec<String> = (0..300)
+        .flat_map(|i| {
+            [
+                format!("ClassAssertion(:B :w{i})"),
+                format!("ObjectPropertyAssertion(:p :w{i} :v{i})"),
+                format!("SameIndividual(:w{i} :u{i})"),
+            ]
+        })
+        .collect();
+    let add = kinds(&lines.join("\n"));
+    let added: Vec<&AxiomKind> = add.iter().collect();
+    let gone = Normalized::default();
+    let mut new = Normalized::default();
+    normalize_axioms(
+        &added,
+        0,
+        &vec![false; added.len()],
+        &mut sat.interner,
+        &mut new,
+        &lim(1),
+        None,
+    )
+    .unwrap();
+    assert!(
+        new.ax.individuals.len() >= 300,
+        "the edit asserts individuals"
+    );
+    let bound = r.apply_bound(
+        &gone.ax,
+        &new.ax,
+        sat.interner.classes.len(),
+        sat.interner.individuals.len(),
+    );
+    let (ok, sample) =
+        numeric::tests::measure(|| r.apply(&gone.ax, &[], &new.ax, &added, &sat.interner, &lim(1)));
+    assert_eq!(
+        ok.unwrap(),
+        Some(true),
+        "the edit applies and names individuals"
+    );
+    assert!(sample.peak > 0);
+    assert!(
+        sample.peak <= bound,
+        "the bound {bound} covers the {} bytes that the patch allocated",
+        sample.peak
+    );
+}
+
+/// An edit of assertions over new individuals admits the growth of the kept state
+/// through a kept run.
+#[test]
+fn a_wide_assertion_edit_admits_the_growth_of_the_state() {
+    let (mut sat, warm) = kept(ABOX);
+    let lines: Vec<String> = (0..60)
+        .map(|i| format!("ClassAssertion(:B :w{i})"))
+        .collect();
+    let mut refs: Vec<&str> = vec!["SubClassOf(:H :A)"];
+    refs.extend(lines.iter().map(String::as_str));
+    let now = kinds(&abox_with(&refs));
+    let before = patches();
+    let _growth = retained_norm::Scoped::set(&retained_norm::GROWTH, (0, 0));
+    edit(&mut sat, &warm, &now, 1);
+    assert_eq!(patches(), before + 1, "the wide edit patches");
+    let (bound, grown) = retained_norm::GROWTH.with(|g| g.get());
+    assert!(grown > 0, "the state grows");
+    assert!(
+        bound >= grown,
+        "the admitted bound {bound} covers the growth {grown}"
+    );
+}
+
+/// [`ABOX`] with enough named individuals that the index patch's read of the met
+/// individuals polls and allocates, and `lines`.
+fn abox_many(lines: &[&str]) -> String {
+    let many: Vec<String> = (0..40)
+        .map(|i| format!("ClassAssertion(:B :m{i})"))
+        .collect();
+    let mut refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    refs.extend_from_slice(lines);
+    abox_with(&refs)
+}
+
+/// A cancellation at a poll inside the index patch's read of the met individuals stops
+/// the run, which keeps no index and no changes, and the edits after it match a fresh
+/// run and read their changes from the patch again.
+#[test]
+fn a_stop_inside_the_read_of_the_individuals_starts_again() {
+    let (mut sat, warm) = kept(&abox_many(&[]));
+    let now = kinds(&abox_many(&["SubClassOf(:H :A)", "ClassAssertion(:B :g)"]));
+    let _polls = retained_norm::Scoped::set(&index::REREAD_POLLS, 0);
+    let ix = index_patches();
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(|| {
+            index::REREAD_POLLS.with(|c| c.get()) >= 1
+        })),
+        ..lim(1)
+    };
+    let out = edit_with(&mut sat, &warm, &now, &limits);
+    assert!(matches!(out, Err(Error::Cancelled)), "{:?}", out.err());
+    assert!(
+        index::REREAD_POLLS.with(|c| c.get()) >= 1,
+        "the stop came at a poll inside the read of the individuals"
+    );
+    assert_eq!(index_patches(), ix, "a stopped patch is not a patch");
+    assert!(sat.patch_ix.is_none() && sat.index.is_none());
+    assert!(sat.patch_changed.is_none() && sat.patch_back.is_none());
+    edit(&mut sat, &warm, &now, 1);
+    let next = kinds(&abox_many(&[
+        "SubClassOf(:H :A)",
+        "ClassAssertion(:B :g)",
+        "ClassAssertion(:C :g)",
+    ]));
+    let read = patched_invalidations();
+    edit(&mut sat, &now, &next, 1);
+    edit(&mut sat, &next, &now, 1);
+    assert!(
+        patched_invalidations() > read,
+        "the edits after it read their changes from the patch"
+    );
+}
+
+/// A memory budget that refuses an admission inside the index patch's read of the met
+/// individuals stops the patch, and the kept run starts again with the answer of a fresh
+/// run.
+#[test]
+fn a_refusal_inside_the_read_of_the_individuals_starts_again() {
+    let (mut sat, warm) = kept(&abox_many(&[]));
+    let now = kinds(&abox_many(&["SubClassOf(:H :A)", "ClassAssertion(:B :g)"]));
+    let ix = index_patches();
+    let _refuse = retained_norm::Scoped::set(&index::REREAD_REFUSE, true);
+    edit(&mut sat, &warm, &now, 1);
+    assert!(
+        !index::REREAD_REFUSE.with(|c| c.get()),
+        "the read of the individuals reached an admission"
+    );
+    assert_eq!(index_patches(), ix, "the refused patch is not a patch");
+    let next = kinds(&abox_many(&[
+        "SubClassOf(:H :A)",
+        "ClassAssertion(:B :g)",
+        "ClassAssertion(:C :g)",
+    ]));
+    let read = patched_invalidations();
+    edit(&mut sat, &now, &next, 1);
+    edit(&mut sat, &next, &now, 1);
+    assert!(
+        patched_invalidations() > read,
+        "the edits after it read their changes from the patch"
+    );
 }

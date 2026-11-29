@@ -23,6 +23,7 @@ mod patch;
 #[cfg(test)]
 pub(super) use patch::{
     CHECK_CHANGED, PATCH_ADMITTED, PATCH_BUDGET_REFUSALS, PATCH_MISS, PATCH_POLLS, PATCH_REFUSE,
+    REREAD_POLLS, REREAD_REFUSE,
 };
 pub(super) use patch::{Edit, Miss, Patched};
 
