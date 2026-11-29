@@ -16339,3 +16339,98 @@ write over such a file.
 Feedback also counts in the routing counters, so `GET /$/models/usage` shows how often
 each pair's answers were kept. It works for the recent asks of the process when history
 is off.
+
+## Git sync
+
+A dataset imports a canonical Git tree onto a `git/<remote>/<ref>` tracking branch as a
+net-change commit and can merge it into a target branch with F09. The tracking branch
+starts at the target's empty genesis commit, so it holds only what the repository holds,
+and a first merge into a populated target adds the repository's data. Later imports
+delete what the repository deleted. A merge with `onConflict: theirs` also replaces the
+target's own values in the cells where they conflict with the repository's. A tracking branch
+starts only from a first commit of the target that the import can read and that holds no
+quads. A first commit that holds quads, as a clone's does, refuses with
+`tracking-base-not-empty`, and one that history can no longer reconstruct refuses with
+`history-unavailable`, both before the branch is created. A restore keeps its commit
+sequence, so it starts a tracking branch only when its first commit is still readable and
+empty. The `fast-forward` policy merges while the target holds exactly the quads of the
+last import, compared by stored identity, which suits a dataset that mirrors its
+repository. A target that replaced a blank node, even with an isomorphic copy, has changed
+and refuses with `not-fast-forward`. The `merge` policy runs a three-way merge, which suits a target
+that also takes other writes. Prefixes stay on the tracking branch, since F09 merges
+quads only.
+
+The server reads repositories only under the directory that the operator names with
+`serve --git-sync-root`, and without that flag it refuses remotes. A remote's `repoPath`
+is relative to that directory and must be a repository's top level, and `fetchRemote`
+must name a remote that the operator configured in that repository. A name that is not
+one of its remotes is refused, even when a directory or URL has that spelling. The fetch resolves the remote's effective URL and transport settings from the
+configuration snapshot it reads and pins them through Git's environment rather than
+`git fetch` process arguments, so a relative URL that matches another remote's name still names a
+directory and later configuration or URL rewrite changes cannot redirect the fetch. Every repository under
+the directory is visible to each dataset administrator who configures a remote, so an
+operator who serves several tenants gives each one its own server or keeps their
+repositories apart.
+
+Each persistent dataset keeps its configuration in `git-sync.json`. The file has
+`formatVersion` 1, and a server that finds another version refuses to read it and does
+not replace it. It holds a `remotes` object of at most 64 remotes, each with these members.
+
+| Member | Default | Meaning |
+|---|---|---|
+| `repoPath` | | The repository, relative to `--git-sync-root`. |
+| `fetchRemote` | none | A remote of that repository to fetch before each import. URLs are refused. |
+| `defaultRef` | `main` | The ref a trigger imports when it names none. A short name means `refs/heads/<name>`. |
+| `allowedRefs` | `defaultRef` only | The refs triggers may import. A trailing `*` makes a prefix. |
+| `targetBranch` | `main` | The branch merged into, where `null` also means `main`. It cannot be a `git/` branch. |
+| `mergePolicy` | `fast-forward` | `none`, `fast-forward` or `merge`. |
+| `conflictScope` | `cell` | The conflict granularity of `merge`. |
+| `onConflict` | none | `ours`, `theirs` or `union`. Without it, a conflicting merge fails. |
+| `webhook` | none | `signingSecret` as `{"secret": "NAME"}`, `signatureScheme`, `maxTimestampSkewSecs` and `jobDefinition`. |
+
+Runs are durable jobs of the `git-import` kind. Their definitions admit only the server's
+own submitter and worker, the jobs settings refuse any other definition of the kind, no
+schedule stages their runs, and the generic `/$/jobs` routes refuse to submit, claim or
+retry them. The worker runs only a run that Git sync submitted. A dispatcher runs them
+in the background, including runs accepted before a restart and retries that come due,
+and it renews the run's lease while git commands run, between git phases and before it
+creates a tracking branch. A failed renewal stops the running command and the run. A failed run records the error code and the failing
+Git subcommand, never the command's arguments or output. Remote branches appear in
+branch URLs with `/` encoded as `%2F`, as in `/$/branches/{ds}/git%2Forigin%2Fmain`.
+
+| Method and path | Needs | Effect |
+|---|---|---|
+| `GET /$/git-sync/{ds}/config` | `admin` | Returns `git-sync.json`, which holds secret references only. |
+| `PUT /$/git-sync/{ds}/config` | `admin` on every branch and graph | Validates and saves `git-sync.json` and registers each remote's job definition. |
+| `POST /$/git-sync/{ds}/remotes/{remote}/sync` | `write`, see below | Enqueues a run for an allowed ref and answers `202` with the run's `Location`, or `200` for a repeated `idempotencyKey`. |
+| `GET /$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=` | the requester | Shows a manual run to the caller who asked for it and to admins of every branch and graph. |
+| `POST /$/git-sync/{ds}/webhook/{remote}` | HMAC signature | Verifies a GitHub or Standard Webhooks delivery and enqueues a run of the pushed ref. |
+
+A webhook run writes the tracking and target branches under Git sync's own authority, so
+configuring remotes needs `admin` on every branch and graph of the dataset. An admin
+whose grants name some branches cannot configure them. The `Location` of a manual sync
+names the Git sync run route, which recognizes the requester's run by the digest of its
+payload. Other callers, and webhook runs, answer `404` there.
+
+The manual sync route needs write on the dataset and on the tracking branch from grants
+that no graph or triple restriction limits. When the remote's policy merges, it also needs
+F09's merge grants, which are read on the tracking branch and write on the target. The
+run checks these grants again before it imports, so a sync needs a credential whose grants
+the server can resolve later, such as a configured user, a configured token or the local
+principal.
+
+The webhook route answers every delivery it cannot authenticate with the same `401`,
+whether the dataset or remote is unknown, the webhook is disabled, the secret cannot be
+resolved or the signature is wrong. A GitHub signature covers the body alone, so a
+delivery's key comes from the body, and a replayed body makes no new run whatever its
+`X-GitHub-Delivery` header says. A Standard Webhooks delivery's key comes from its signed
+`webhook-id`, and its timestamp must fall within `maxTimestampSkewSecs`. A key is scoped to
+the remote's job definition, so a replayed delivery makes no new run while the remote
+keeps its `jobDefinition`. Renaming the definition starts a new scope, and a replay can
+then sync the ref's current tip once. A run imports the ref's tip when it runs, and its
+result names the commit the delivery announced when that differs.
+
+A GitHub delivery makes a run only as a `push` event whose body names `ref` and `after`,
+since the signature does not cover the event header. A Standard Webhooks body without
+`ref` syncs the remote's `defaultRef`. Pings, other events, bodies that are not pushes,
+deleted refs and refs outside `allowedRefs` answer `200` without a run.

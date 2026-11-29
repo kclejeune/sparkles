@@ -17,7 +17,7 @@
 pub mod config;
 pub mod events;
 pub mod http;
-mod sign;
+pub(crate) mod sign;
 mod smtp;
 #[cfg(test)]
 pub(crate) mod tests;

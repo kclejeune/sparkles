@@ -1326,6 +1326,90 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/git-sync/{ds}/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get git sync configuration
+         * @description Needs `admin` on the dataset. Returns `git-sync.json`, which holds secret references only.
+         */
+        get: operations["getGitSyncConfig"];
+        /**
+         * Set git sync configuration
+         * @description Needs `admin` on every branch and graph of the dataset, since webhook runs write the tracking and target branches under Git sync's own authority. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.
+         */
+        put: operations["putGitSyncConfig"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/git-sync/{ds}/remotes/{remote}/runs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect a manual git sync run
+         * @description Needs `read` on the dataset. Shows a manual sync's run to the caller who asked for it, recognized by the run's payload digest, and to admins of every branch and graph. Other callers and webhook runs answer `404`.
+         */
+        get: operations["getGitSyncRun"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/git-sync/{ds}/remotes/{remote}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enqueue a git ref import
+         * @description Needs unrestricted `write` on the dataset and on the tracking branch, and F09's merge grants on the tracking and target branches when the remote's policy merges. The grants are checked again when the run executes, so the credential must be one the server can resolve later. Enqueues a durable `git-import` run that imports an allowed ref onto `git/<remote>/<ref>` and applies the remote's merge policy.
+         */
+        post: operations["triggerGitSync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/git-sync/{ds}/webhook/{remote}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inbound git sync webhook
+         * @description Authenticated by HMAC-SHA256: GitHub's `X-Hub-Signature-256` over the body, or Standard Webhooks' `webhook-id`, `webhook-timestamp` and `webhook-signature` within the configured timestamp window. Every failure before a verified signature answers the same `401`. A delivery is deduplicated by a key derived from what its signature covers. An allowed push enqueues a `git-import` run of the ref's current tip.
+         */
+        post: operations["gitSyncWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/graph/{ds}/facets": {
         parameters: {
             query?: never;
@@ -9714,6 +9798,109 @@ export interface components {
             /** @enum {string} */
             state: "ready" | "building" | "failed" | "over-budget";
         };
+        /** @description A dataset's Git sync configuration (`git-sync.json`). */
+        GitSyncConfig: {
+            /**
+             * @description The version of `git-sync.json`. Other versions are refused.
+             * @constant
+             */
+            formatVersion: 1;
+            /** @description The remotes by name. */
+            remotes?: {
+                [key: string]: components["schemas"]["GitSyncRemote"];
+            };
+        };
+        /** @description The receipt of an accepted sync. */
+        GitSyncReceipt: {
+            /** @description The full ref the run imports. */
+            gitRef: string;
+            remote: string;
+            /** @description Whether the trigger or delivery was already accepted. */
+            replayed: boolean;
+            /**
+             * Format: uuid
+             * @description The durable job run.
+             */
+            run: string;
+            /** @description The `git/<remote>/<ref>` branch the run updates. */
+            trackingBranch: string;
+        };
+        /** @description One remote of a dataset's Git sync configuration. */
+        GitSyncRemote: {
+            /** @description The refs triggers may import. A trailing `*` makes a prefix. When empty, only `defaultRef`. */
+            allowedRefs?: string[];
+            /**
+             * @description The conflict granularity of a `merge`.
+             * @enum {string}
+             */
+            conflictScope?: "cell" | "subject" | "quad";
+            /** @description The ref a trigger imports when it names none (default `main`, meaning `refs/heads/main`). */
+            defaultRef?: string;
+            /** @description The name of a remote configured in that repository, fetched before each import. URLs are refused. */
+            fetchRemote?: string;
+            /**
+             * @description What follows the tracking branch's update. `fast-forward` merges only while the target has no change of its own since the merge base, and `merge` makes an F09 three-way merge.
+             * @enum {string}
+             */
+            mergePolicy?: "none" | "fast-forward" | "merge";
+            /**
+             * @description The rule that settles conflicts. Without it, a conflicting merge fails.
+             * @enum {string}
+             */
+            onConflict?: "ours" | "theirs" | "union";
+            /** @description The repository, relative to the server's `--git-sync-root`, without `.` or `..`. */
+            repoPath: string;
+            /** @description The Sparkles branch merged into (default `main`, and `null` also means `main`). It cannot be a `git/` branch. */
+            targetBranch?: string | null;
+            webhook?: components["schemas"]["GitSyncWebhook"];
+        };
+        /** @description A manual sync of a remote. */
+        GitSyncTrigger: {
+            /** @description The ref to import, which the remote must allow (default its `defaultRef`). */
+            gitRef?: string;
+            /** @description Scoped to the caller and the remote. A repeated key answers the first run. */
+            idempotencyKey?: string;
+        };
+        /** @description A remote's inbound webhook. */
+        GitSyncWebhook: {
+            /** @description Whether deliveries are accepted (default true). */
+            enabled?: boolean;
+            /** @description The durable job definition of the remote's runs (default `git-sync`). */
+            jobDefinition?: string;
+            /** @description The replay window of a Standard Webhooks timestamp (default 300). */
+            maxTimestampSkewSecs?: number;
+            /**
+             * @description GitHub `X-Hub-Signature-256`, Standard Webhooks, or either (default `auto`).
+             * @enum {string}
+             */
+            signatureScheme?: "auto" | "github" | "standard";
+            signingSecret: {
+                /** @description The name of a server secret. Inline secret values are refused. */
+                secret: string;
+            };
+        };
+        /** @description The answer to an authenticated delivery that makes no run: a ping, an event other than a push, a body that is not a push, a deleted ref or a ref outside the allowlist. */
+        GitSyncWebhookAck: {
+            /**
+             * @description A GitHub ping.
+             * @constant
+             */
+            event: "ping";
+            /** @constant */
+            ok: true;
+        } | {
+            /** @description The GitHub event that was ignored. */
+            event?: string;
+            /** @description The ref outside the allowlist. */
+            gitRef?: string;
+            /** @constant */
+            ignored: true;
+            /**
+             * @description Why no run was made. A GitHub delivery makes a run only as a push event whose body names `ref` and `after`.
+             * @enum {string}
+             */
+            reason: "unsupported-event" | "not-a-push" | "ref-deleted" | "ref-not-allowed";
+        };
         /** @description A build or a refresh of a dataset's community reports. */
         GraphragBuildRequest: {
             /** @description Start without waiting for a confirmation of the estimate. The default is `false`, and the task then waits for `POST /$/graphrag/{ds}/confirm`. */
@@ -16069,6 +16256,8 @@ export interface components {
         reference: string;
         /** @description The asserted hierarchy traversal. */
         relation: "parents" | "children" | "ancestors" | "descendants";
+        /** @description The configured git sync remote name. */
+        remote: string;
         /** @description The backup repository. */
         repo: string;
         /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
@@ -19353,6 +19542,220 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getGitSyncConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The git sync configuration. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncConfig"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putGitSyncConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GitSyncConfig"];
+            };
+        };
+        responses: {
+            /** @description The saved git sync configuration. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncConfig"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getGitSyncRun: {
+        parameters: {
+            query: {
+                /** @description The full ref the run imports, as the receipt names it. */
+                ref: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The configured git sync remote name. */
+                remote: components["parameters"]["remote"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The redacted state of the run. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobRun"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    triggerGitSync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The configured git sync remote name. */
+                remote: components["parameters"]["remote"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["GitSyncTrigger"];
+            };
+        };
+        responses: {
+            /** @description The run of a repeated idempotency key. */
+            200: {
+                headers: {
+                    /** @description The route of the run, `/$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`, which its requester can read. */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncReceipt"];
+                };
+            };
+            /** @description The durable job receipt. */
+            202: {
+                headers: {
+                    /** @description The route of the run, `/$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`, which its requester can read. */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncReceipt"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    gitSyncWebhook: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description GitHub's `sha256=` HMAC of the body. */
+                "X-Hub-Signature-256"?: string;
+                /** @description GitHub's event. A GitHub delivery makes a run only as `push`. */
+                "X-GitHub-Event"?: string;
+                /** @description The Standard Webhooks delivery id, which the signature covers and which deduplicates the delivery. */
+                "webhook-id"?: string;
+                /** @description The Standard Webhooks timestamp, in Unix seconds within the remote's skew window. */
+                "webhook-timestamp"?: string;
+                /** @description The Standard Webhooks `v1,` signatures. */
+                "webhook-signature"?: string;
+            };
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The configured git sync remote name. */
+                remote: components["parameters"]["remote"];
+            };
+            cookie?: never;
+        };
+        /** @description The GitHub or Standard Webhooks push payload, with `ref`, `after` and `deleted`. A Standard Webhooks body without `ref` syncs the remote's `defaultRef`. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    after?: string;
+                    deleted?: boolean;
+                    ref?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description A replayed delivery's receipt, or the answer to a delivery that makes no run. */
+            200: {
+                headers: {
+                    /** @description The durable job run route, present on a replayed delivery's receipt. */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncReceipt"] | components["schemas"]["GitSyncWebhookAck"];
+                };
+            };
+            /** @description The durable job receipt. */
+            202: {
+                headers: {
+                    /** @description The durable job run route. */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncReceipt"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };

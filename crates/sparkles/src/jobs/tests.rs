@@ -3421,3 +3421,80 @@ mod classify_kind {
         );
     }
 }
+
+/// Astra r2 3: a `git-import` definition is the one Git sync registers, and no schedule
+/// stages its runs, whatever principal it names.
+#[test]
+fn git_import_definitions_are_pinned_and_never_scheduled() {
+    let ds = Dataset::memory();
+    let mut s = settings();
+    s.definitions
+        .insert("git-sync".into(), Definition::git_import());
+    ds.jobs().configure(&s).unwrap();
+    let mut opened = s.clone();
+    opened
+        .definitions
+        .get_mut("git-sync")
+        .unwrap()
+        .submitters
+        .clear();
+    assert_eq!(code(ds.jobs().configure(&opened)), "invalid");
+    let mut paused = s.clone();
+    paused.definitions.get_mut("git-sync").unwrap().enabled = false;
+    assert_eq!(code(ds.jobs().configure(&paused)), "invalid");
+    let recurring: RecurringDefinition = serde_json::from_value(serde_json::json!({
+        "definition": "git-sync",
+        "principal": GIT_IMPORT_SUBMITTER,
+        "schedule": {"kind": "interval", "everyMs": 1000}
+    }))
+    .unwrap();
+    assert_eq!(
+        code(ds.jobs().put_recurring("sneaky", &recurring, &admin())),
+        "invalid"
+    );
+}
+
+/// Astra r2 14: the dispatcher's read-only probe finds a due retry behind more than a
+/// list page of newer runs that are not due, and an expired lease.
+#[test]
+fn has_due_finds_an_older_due_retry_behind_newer_waiting_runs() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let w = worker("w");
+    let defs = ["collect".to_string()];
+    assert!(!ds.jobs().has_due(&defs, &w).unwrap());
+    let fail = |retry_after_ms| Failure {
+        transient: true,
+        reason: "later".into(),
+        retry_after_ms: Some(retry_after_ms),
+    };
+    submit(&ds, "first");
+    let c = claim(&ds, &w);
+    // due once the newer runs below have been claimed and are waiting
+    let first = ds
+        .jobs()
+        .fail(c.run, &c.token, &fail(5_000), None, &w)
+        .unwrap();
+    for i in 0..20 {
+        submit(&ds, &format!("later-{i}"));
+        let c = claim(&ds, &w);
+        ds.jobs()
+            .fail(c.run, &c.token, &fail(3_600_000), None, &w)
+            .unwrap();
+    }
+    assert!(!ds.jobs().has_due(&defs, &w).unwrap());
+    let due_at = first.next_eligible_ms.unwrap();
+    let wait = due_at - ledger::now_ms();
+    assert!(wait < 120_000, "the first retry is due within {wait} ms");
+    if wait > 0 {
+        std::thread::sleep(Duration::from_millis(wait as u64 + 5));
+    }
+    assert!(ds.jobs().has_due(&defs, &w).unwrap());
+    // another worker of no definition sees nothing
+    assert!(!ds.jobs().has_due(&["other".to_string()], &w).unwrap());
+    let c = claim(&ds, &w);
+    assert_eq!(c.run, first.id);
+    assert!(!ds.jobs().has_due(&defs, &w).unwrap());
+    expire(&ds, c.run);
+    assert!(ds.jobs().has_due(&defs, &w).unwrap());
+}

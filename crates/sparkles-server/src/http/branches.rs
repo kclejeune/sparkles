@@ -632,7 +632,13 @@ pub(super) fn main_dataset(st: &AppState, name: &str) -> ApiResult<Arc<Dataset>>
 
 /// A branch the caller may see at `lvl` (through endpoint `e`, when given), or the
 /// answer for one that does not exist.
-pub(super) fn check(
+/// A branch name as one URL path segment: a `git/<remote>/<ref>` tracking branch's `/`
+/// is percent-encoded, which the `{name}` routes decode.
+pub(crate) fn path_segment(name: &str) -> String {
+    name.replace('/', "%2F")
+}
+
+pub(crate) fn check(
     p: &Principal,
     ds: &str,
     name: &str,
@@ -658,7 +664,7 @@ pub(super) fn check(
 
 /// Branch creation, merges and deletes act on whole datasets: grants limited to some
 /// graphs do not allow them.
-fn whole(p: &Principal, ds: &str, name: &str) -> ApiResult<()> {
+pub(crate) fn whole(p: &Principal, ds: &str, name: &str) -> ApiResult<()> {
     if p.restricted(&on_branch(ds, name)) {
         return Err(forbidden(format!(
             "your access to branch {name} of /{ds} is limited to some graphs or triples; branches and merges act on whole datasets"
@@ -1155,7 +1161,7 @@ async fn create_inner(
         result
     })
     .await?;
-    let loc = format!("/$/branches/{name}/{}", info.name);
+    let loc = format!("/$/branches/{name}/{}", path_segment(&info.name));
     Ok((
         StatusCode::CREATED,
         [(header::LOCATION, loc)],
@@ -1280,7 +1286,7 @@ pub(crate) async fn patch_branch(
         );
     }
     j["grantsChanged"] = json!(changing.len());
-    let loc = format!("/$/branches/{name}/{new}");
+    let loc = format!("/$/branches/{name}/{}", path_segment(&new));
     Ok(([(header::LOCATION, loc)], Json(j)).into_response())
 }
 

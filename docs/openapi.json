@@ -486,6 +486,15 @@
           "type": "string"
         }
       },
+      "remote": {
+        "description": "The configured git sync remote name.",
+        "in": "path",
+        "name": "remote",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
       "repo": {
         "description": "The backup repository.",
         "in": "path",
@@ -13675,6 +13684,262 @@
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#geosparql"
         }
+      },
+      "GitSyncConfig": {
+        "additionalProperties": false,
+        "description": "A dataset's Git sync configuration (`git-sync.json`).",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "properties": {
+          "formatVersion": {
+            "const": 1,
+            "description": "The version of `git-sync.json`. Other versions are refused."
+          },
+          "remotes": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/GitSyncRemote"
+            },
+            "description": "The remotes by name.",
+            "maxProperties": 64,
+            "type": "object"
+          }
+        },
+        "required": [
+          "formatVersion"
+        ],
+        "type": "object"
+      },
+      "GitSyncReceipt": {
+        "additionalProperties": false,
+        "description": "The receipt of an accepted sync.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "properties": {
+          "gitRef": {
+            "description": "The full ref the run imports.",
+            "type": "string"
+          },
+          "remote": {
+            "type": "string"
+          },
+          "replayed": {
+            "description": "Whether the trigger or delivery was already accepted.",
+            "type": "boolean"
+          },
+          "run": {
+            "description": "The durable job run.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "trackingBranch": {
+            "description": "The `git/<remote>/<ref>` branch the run updates.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run",
+          "replayed",
+          "remote",
+          "gitRef",
+          "trackingBranch"
+        ],
+        "type": "object"
+      },
+      "GitSyncRemote": {
+        "additionalProperties": false,
+        "description": "One remote of a dataset's Git sync configuration.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "properties": {
+          "allowedRefs": {
+            "description": "The refs triggers may import. A trailing `*` makes a prefix. When empty, only `defaultRef`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "conflictScope": {
+            "description": "The conflict granularity of a `merge`.",
+            "enum": [
+              "cell",
+              "subject",
+              "quad"
+            ],
+            "type": "string"
+          },
+          "defaultRef": {
+            "description": "The ref a trigger imports when it names none (default `main`, meaning `refs/heads/main`).",
+            "type": "string"
+          },
+          "fetchRemote": {
+            "description": "The name of a remote configured in that repository, fetched before each import. URLs are refused.",
+            "type": "string"
+          },
+          "mergePolicy": {
+            "description": "What follows the tracking branch's update. `fast-forward` merges only while the target has no change of its own since the merge base, and `merge` makes an F09 three-way merge.",
+            "enum": [
+              "none",
+              "fast-forward",
+              "merge"
+            ],
+            "type": "string"
+          },
+          "onConflict": {
+            "description": "The rule that settles conflicts. Without it, a conflicting merge fails.",
+            "enum": [
+              "ours",
+              "theirs",
+              "union"
+            ],
+            "type": "string"
+          },
+          "repoPath": {
+            "description": "The repository, relative to the server's `--git-sync-root`, without `.` or `..`.",
+            "type": "string"
+          },
+          "targetBranch": {
+            "description": "The Sparkles branch merged into (default `main`, and `null` also means `main`). It cannot be a `git/` branch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhook": {
+            "$ref": "#/components/schemas/GitSyncWebhook"
+          }
+        },
+        "required": [
+          "repoPath"
+        ],
+        "type": "object"
+      },
+      "GitSyncTrigger": {
+        "additionalProperties": false,
+        "description": "A manual sync of a remote.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "properties": {
+          "gitRef": {
+            "description": "The ref to import, which the remote must allow (default its `defaultRef`).",
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "description": "Scoped to the caller and the remote. A repeated key answers the first run.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "GitSyncWebhook": {
+        "additionalProperties": false,
+        "description": "A remote's inbound webhook.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "properties": {
+          "enabled": {
+            "description": "Whether deliveries are accepted (default true).",
+            "type": "boolean"
+          },
+          "jobDefinition": {
+            "description": "The durable job definition of the remote's runs (default `git-sync`).",
+            "type": "string"
+          },
+          "maxTimestampSkewSecs": {
+            "description": "The replay window of a Standard Webhooks timestamp (default 300).",
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "signatureScheme": {
+            "description": "GitHub `X-Hub-Signature-256`, Standard Webhooks, or either (default `auto`).",
+            "enum": [
+              "auto",
+              "github",
+              "standard"
+            ],
+            "type": "string"
+          },
+          "signingSecret": {
+            "additionalProperties": false,
+            "properties": {
+              "secret": {
+                "description": "The name of a server secret. Inline secret values are refused.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "secret"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "signingSecret"
+        ],
+        "type": "object"
+      },
+      "GitSyncWebhookAck": {
+        "description": "The answer to an authenticated delivery that makes no run: a ping, an event other than a push, a body that is not a push, a deleted ref or a ref outside the allowlist.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "event": {
+                "const": "ping",
+                "description": "A GitHub ping."
+              },
+              "ok": {
+                "const": true
+              }
+            },
+            "required": [
+              "ok",
+              "event"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "event": {
+                "description": "The GitHub event that was ignored.",
+                "type": "string"
+              },
+              "gitRef": {
+                "description": "The ref outside the allowlist.",
+                "type": "string"
+              },
+              "ignored": {
+                "const": true
+              },
+              "reason": {
+                "description": "Why no run was made. A GitHub delivery makes a run only as a push event whose body names `ref` and `after`.",
+                "enum": [
+                  "unsupported-event",
+                  "not-a-push",
+                  "ref-deleted",
+                  "ref-not-allowed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "ignored",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "GraphragBuildRequest": {
         "additionalProperties": false,
@@ -40587,6 +40852,480 @@
           "Search"
         ],
         "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/git-sync/{ds}/config": {
+      "get": {
+        "description": "Needs `admin` on the dataset. Returns `git-sync.json`, which holds secret references only.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "operationId": "getGitSyncConfig",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitSyncConfig"
+                }
+              }
+            },
+            "description": "The git sync configuration."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get git sync configuration",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
+      },
+      "put": {
+        "description": "Needs `admin` on every branch and graph of the dataset, since webhook runs write the tracking and target branches under Git sync's own authority. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "operationId": "putGitSyncConfig",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GitSyncConfig"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitSyncConfig"
+                }
+              }
+            },
+            "description": "The saved git sync configuration."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Set git sync configuration",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/git-sync/{ds}/remotes/{remote}/runs/{id}": {
+      "get": {
+        "description": "Needs `read` on the dataset. Shows a manual sync's run to the caller who asked for it, recognized by the run's payload digest, and to admins of every branch and graph. Other callers and webhook runs answer `404`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "operationId": "getGitSyncRun",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/remote"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "The full ref the run imports, as the receipt names it.",
+            "in": "query",
+            "name": "ref",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobRun"
+                }
+              }
+            },
+            "description": "The redacted state of the run."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Inspect a manual git sync run",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/git-sync/{ds}/remotes/{remote}/sync": {
+      "post": {
+        "description": "Needs unrestricted `write` on the dataset and on the tracking branch, and F09's merge grants on the tracking and target branches when the remote's policy merges. The grants are checked again when the run executes, so the credential must be one the server can resolve later. Enqueues a durable `git-import` run that imports an allowed ref onto `git/<remote>/<ref>` and applies the remote's merge policy.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "operationId": "triggerGitSync",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/remote"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GitSyncTrigger"
+              }
+            }
+          },
+          "description": "",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitSyncReceipt"
+                }
+              }
+            },
+            "description": "The run of a repeated idempotency key.",
+            "headers": {
+              "Location": {
+                "description": "The route of the run, `/$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`, which its requester can read.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitSyncReceipt"
+                }
+              }
+            },
+            "description": "The durable job receipt.",
+            "headers": {
+              "Location": {
+                "description": "The route of the run, `/$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`, which its requester can read.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Enqueue a git ref import",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "write"
+      }
+    },
+    "/$/git-sync/{ds}/webhook/{remote}": {
+      "post": {
+        "description": "Authenticated by HMAC-SHA256: GitHub's `X-Hub-Signature-256` over the body, or Standard Webhooks' `webhook-id`, `webhook-timestamp` and `webhook-signature` within the configured timestamp window. Every failure before a verified signature answers the same `401`. A delivery is deduplicated by a key derived from what its signature covers. An allowed push enqueues a `git-import` run of the ref's current tip.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#git-sync"
+        },
+        "operationId": "gitSyncWebhook",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/remote"
+          },
+          {
+            "description": "GitHub's `sha256=` HMAC of the body.",
+            "in": "header",
+            "name": "X-Hub-Signature-256",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "GitHub's event. A GitHub delivery makes a run only as `push`.",
+            "in": "header",
+            "name": "X-GitHub-Event",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The Standard Webhooks delivery id, which the signature covers and which deduplicates the delivery.",
+            "in": "header",
+            "name": "webhook-id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The Standard Webhooks timestamp, in Unix seconds within the remote's skew window.",
+            "in": "header",
+            "name": "webhook-timestamp",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The Standard Webhooks `v1,` signatures.",
+            "in": "header",
+            "name": "webhook-signature",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "after": {
+                    "type": "string"
+                  },
+                  "deleted": {
+                    "type": "boolean"
+                  },
+                  "ref": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "description": "The GitHub or Standard Webhooks push payload, with `ref`, `after` and `deleted`. A Standard Webhooks body without `ref` syncs the remote's `defaultRef`.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/GitSyncReceipt"
+                    },
+                    {
+                      "$ref": "#/components/schemas/GitSyncWebhookAck"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "A replayed delivery's receipt, or the answer to a delivery that makes no run.",
+            "headers": {
+              "Location": {
+                "description": "The durable job run route, present on a replayed delivery's receipt.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitSyncReceipt"
+                }
+              }
+            },
+            "description": "The durable job receipt.",
+            "headers": {
+              "Location": {
+                "description": "The durable job run route.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Inbound git sync webhook",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "public"
       }
     },
     "/$/graph/{ds}/facets": {

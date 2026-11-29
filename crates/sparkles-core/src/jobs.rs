@@ -135,8 +135,22 @@ pub const KIND_CLASSIFY: &str = "classify";
 /// kinds and submits the automatic runs it schedules.
 pub const BUILTIN_WORKER: &str = "urn:x-sparkles:principal:builtin-worker";
 
+/// The registered kind for asynchronous Git ref imports onto `git/<remote>/<ref>` tracking
+/// branches with optional F09 merges (spec F25 Phase 3).
+pub const KIND_GIT_IMPORT: &str = "git-import";
+/// The worker principal that claims `git-import` runs.
+pub const GIT_IMPORT_WORKER: &str = "urn:x-sparkles:jobs:worker:git-sync";
+/// The submitter principal of `git-import` runs.
+pub const GIT_IMPORT_SUBMITTER: &str = "urn:x-sparkles:jobs:submitter:git-sync";
+/// The lease of a `git-import` run, longer than one Git subprocess may take.
+pub const GIT_IMPORT_LEASE_MS: u64 = 10 * 60 * 1000;
+
 /// The kinds this build registers, with the versions it accepts.
-pub const KINDS: &[(&str, &[u32])] = &[(KIND_QUADS, &[1]), (KIND_CLASSIFY, &[1])];
+pub const KINDS: &[(&str, &[u32])] = &[
+    (KIND_QUADS, &[1]),
+    (KIND_CLASSIFY, &[1]),
+    (KIND_GIT_IMPORT, &[1]),
+];
 
 /// Whether `kind` is a built-in kind, which only the server's own worker claims, so no
 /// external worker can publish its result.
@@ -321,6 +335,27 @@ impl Definition {
         }
     }
 
+    /// A definition of the `git-import` kind for asynchronous Git ref imports (F25 Phase 3).
+    /// Only the server's Git sync routes submit its runs and only its worker claims them,
+    /// under principals outside the namespace of authenticated callers.
+    pub fn git_import() -> Definition {
+        Definition {
+            kind: KIND_GIT_IMPORT.into(),
+            version: 1,
+            enabled: true,
+            graphs: Vec::new(),
+            workers: vec![GIT_IMPORT_WORKER.into()],
+            submitters: vec![GIT_IMPORT_SUBMITTER.into()],
+            attempts: default_attempts(),
+            retry_horizon_ms: default_retry_horizon_ms(),
+            lease_ms: GIT_IMPORT_LEASE_MS,
+            max_lease_extension_ms: GIT_IMPORT_LEASE_MS,
+            max_input_bytes: default_max_input_bytes(),
+            max_output_quads: default_max_output_quads(),
+            concurrency: 1,
+        }
+    }
+
     /// `sha256:` and the hex digest of the definition's canonical JSON. Two definitions
     /// with the same revision mean the same thing to an accepted run.
     pub fn revision(&self) -> String {
@@ -475,6 +510,12 @@ impl Settings {
         let mut leases: u64 = 0;
         for (name, d) in &self.definitions {
             d.validate(name)?;
+            // Git sync submits and runs these under its own principals (F25 Phase 3)
+            if d.kind == KIND_GIT_IMPORT && *d != Definition::git_import() {
+                return Err(Error::invalid(format!(
+                    "{FILE}: definition {name:?} of kind {KIND_GIT_IMPORT} must be the one Git sync registers"
+                )));
+            }
             leases += u64::from(d.concurrency);
         }
         if leases > u64::from(MAX_RUNS_PER_STATE) {

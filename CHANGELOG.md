@@ -288,6 +288,47 @@ approximate single-host numbers. See
 
 MCP adds `ontology_classify`, `ontology_dl_query` and `ontology_parse` alongside `ontology_axioms`. `ontology_classify` runs OWL 2 EL, Horn and disjunctive classification with class descriptions, bounded class frames, `elOnly`, `partial`, `strict` and `expansion` under caller-scoped graph visibility, import-map resolution and MCP limits, and supports taxonomy writes to a `target` graph with `dryRun`, `changes`, `ifHead` and compact committed-write receipts when updates and write grants allow them. `ontology_dl_query` and `ontology_parse` evaluate DL query expressions in Manchester, functional-style or JSON form and parse Manchester syntax against the ontology's vocabulary, prefixes and import map, returning `invalid-manchester` with UTF-16 spans and bounded candidates (`candidateCount`, `candidatesTruncated`) on parse failure. The CLI adds `sparkles ontology dl-query` and `sparkles ontology parse` against local databases (`--loc`), ontology files (`--file`) and remote servers (`--server` with `--dataset`), reporting unknown satisfiability or consistency statuses and Manchester span diagnostics.
 
+### Git ref import and inbound webhooks (F25 Phase 3, item 460)
+
+Sparkles imports canonical Git trees from a Git ref onto `git/<remote>/<ref>` tracking
+branches as net-change commits through `Dataset::import_git_ref` and `sparkles git import`,
+without touching the repository's working tree or index. A tracking branch starts at its
+target's empty genesis commit, so a first import adds data to a populated target and
+deletes none. A cloned dataset, whose first commit holds its data, refuses to start one,
+and so does a restored dataset whose first commit history can no longer reconstruct. Imports merge into a target branch with F09 under the `none`, `fast-forward` or
+`merge` policy, and repeated fast-forward syncs succeed while the target has no change of
+its own. That check runs in the F09 merge through the new
+`MergeOptions::require_unchanged_target` by stored quad identity, so a target that replaced
+a blank node with an isomorphic copy is refused. F09 computes it against the heads it read
+before it takes the target's writer, and publishes only when the target's head has not
+moved by then. The check also applies when the tracking branch has not moved, so a repeat
+sync of an unchanged ref is up to date only while the target still holds the merge base's
+quads, and every sync pays for it. A target with several merge bases is refused before F09
+builds a virtual base. The check compares the commits' quad counts before it reads any
+change, and otherwise holds both branches' changes as stored keys without decoding quads.
+Where the change log supplies history that the write-ahead log no longer holds, it keeps
+one entry per logged change, so its memory follows that history's churn. Branch names under `git/` are reserved for the importer and make `branches.json`
+format 5.
+
+The server configures remotes in a versioned `git-sync.json` through
+`/$/git-sync/{ds}/config` and reads repositories only under `serve --git-sync-root`. The
+webhook route verifies GitHub and Standard Webhooks HMAC-SHA256 signatures and deduplicates
+deliveries by their signed content. The manual sync route needs unrestricted write and
+F09's merge grants, and configuring remotes needs admin on every branch and graph. Runs
+execute as `git-import` durable jobs, which only the server submits and claims and no
+schedule stages, through a dispatcher that also resumes work after a restart. Git
+commands run in their own process groups under a deadline that bounds the import, and on
+Unix their output is read without blocking and closed at return, so a helper that leaves
+the group cannot keep a reader alive. A fetch from a configured remote resolves the remote's effective URL, including
+`url.<base>.insteadOf` rewrites, and its transport settings from one configuration snapshot,
+pins them through Git's `GIT_CONFIG_COUNT` environment rather than the `git fetch` command
+line so later configuration changes cannot redirect the fetch and Sparkles omits the primary
+URL, proxy settings and secondary URLs from its `git fetch` process arguments, and a failed
+fetch withholds git's standard error. The worker renews its lease from a second
+thread while git commands run (starting with the initial repository probes) and the tree
+is read, and a failed renewal stops the running command. It checks the live attempt without
+writing right before each dataset change publishes, including each prefix operation.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body

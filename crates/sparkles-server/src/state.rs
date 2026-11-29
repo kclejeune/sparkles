@@ -643,6 +643,8 @@ pub struct AppState {
     /// the queue, the conditions and the delivery status of outbound notifications
     /// (spec C21)
     pub notifier: crate::notify::Notifier,
+    /// git ref sync configuration fallback and coalesced durable-job drainers (F25 Phase 3)
+    pub git_sync: crate::git_sync::GitSyncState,
     /// watches on entities and the follower's record of their matches (spec U12)
     pub watches: crate::watches::Watches,
     /// ingestion tasks and the PDF workers (spec C18 Phase 4)
@@ -975,6 +977,7 @@ impl AppState {
             settings,
             asks: Default::default(),
             notifier: Default::default(),
+            git_sync: Default::default(),
             watches: Default::default(),
             #[cfg(feature = "mcp")]
             ingest: Default::default(),
@@ -1055,6 +1058,7 @@ impl AppState {
             settings: Default::default(),
             asks: Default::default(),
             notifier: Default::default(),
+            git_sync: Default::default(),
             watches: Default::default(),
             #[cfg(feature = "mcp")]
             ingest: Default::default(),

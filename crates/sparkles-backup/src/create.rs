@@ -556,7 +556,7 @@ impl Repository {
             requires.push("control/1".to_string());
         }
         let manifest = Manifest {
-            format: sparkles_core::formats::BACKUP_MANIFEST.writes,
+            format: crate::manifest::manifest_format(branch.as_ref().map(|b| b.name.as_str())),
             kind: layout::MANIFEST_KIND.to_string(),
             name: o.name.clone(),
             id: uuid::Uuid::new_v4(),

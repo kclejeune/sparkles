@@ -45,9 +45,45 @@ pub fn bnode_ordinal(payload: u64) -> u64 {
     payload >> BNODE_COUNTER_BITS
 }
 
-/// Whether `name` is a valid branch name: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, with at
-/// least one letter, and not `head`.
+/// Maximum byte length of a hierarchical `git/<remote>/<ref>` tracking branch name. It
+/// matches the limit `branch.json` enforces on every branch name.
+pub const MAX_GIT_TRACKING_BRANCH_BYTES: usize = 64;
+
+/// The prefix of the branch names that only the Git importer creates (F25 Phase 3).
+pub const GIT_TRACKING_PREFIX: &str = "git/";
+
+/// Whether `name` is a `git/<remote>/<ref>` tracking branch name.
+pub fn is_git_tracking_name(name: &str) -> bool {
+    name.starts_with(GIT_TRACKING_PREFIX)
+}
+
+/// Whether `name` is a valid branch name:
+/// - a single segment matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, with at least one letter
+///   and not `head`, or
+/// - a hierarchical git-tracking branch `git/<remote>/<ref>` (with one or more `/`-separated
+///   ref segments) up to [`MAX_GIT_TRACKING_BRANCH_BYTES`] bytes where every segment after
+///   `git` matches `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
 pub fn valid_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("git/") {
+        if name.len() > MAX_GIT_TRACKING_BRANCH_BYTES || rest.is_empty() {
+            return false;
+        }
+        let mut parts = rest.split('/');
+        let Some(remote) = parts.next() else {
+            return false;
+        };
+        if !crate::history::valid_name(remote) {
+            return false;
+        }
+        let mut ref_segments = 0usize;
+        for seg in parts {
+            if !crate::history::valid_name(seg) {
+                return false;
+            }
+            ref_segments += 1;
+        }
+        return ref_segments >= 1;
+    }
     crate::history::valid_name(name)
         && name.bytes().any(|b| b.is_ascii_alphabetic())
         && name != "head"
@@ -249,6 +285,23 @@ pub struct Resolution {
 pub struct MergeOptions {
     /// refuse anything but a fast-forward
     pub ff_only: bool,
+    /// Refuse with `not-fast-forward` unless the target holds exactly the merge base's
+    /// quads, judged by stored quad identity, so that a relabelled blank node counts as
+    /// a change. Unlike `ff_only` it accepts a target whose head is a later commit with
+    /// no net change, such as the merge commit an earlier fast-forward recorded, and it
+    /// applies to a merge with nothing new to take too, which then answers up to date
+    /// only when the target is unchanged. It needs one real merge base, so several are
+    /// refused unless `base` names one. The proof is computed against the two heads the
+    /// merge read, and the commit then checks under the target's writer that its head
+    /// is still that one, retrying a moved head. The quad counts of the two commits are
+    /// compared first, so a target of another size is refused before any change is
+    /// read. Otherwise the changes of both chains since the commit they share are read
+    /// as stored keys, even for a merge with nothing new, which holds about the keys of
+    /// the two chains' largest states, added together. Where the change log supplies an
+    /// interval that the generations no longer hold, the read buffers one entry per
+    /// logged change of that interval, so a history with much churn costs memory in
+    /// proportion to it. It cannot be combined with `squash` or `replay`.
+    pub require_unchanged_target: bool,
     /// apply the source's changes as one commit that records no second parent, so the
     /// target does not descend from the source afterwards
     pub squash: bool,
@@ -524,8 +577,18 @@ pub(crate) fn protected(name: &str) -> Error {
     )
 }
 
-/// Check a branch name for creation.
-pub(crate) fn check_name(name: &str) -> Result<()> {
+/// Check a branch name for creation or as the new name of a rename. Names under
+/// [`GIT_TRACKING_PREFIX`] are reserved for the Git importer, which passes
+/// `tracking = true`.
+pub(crate) fn check_name(name: &str, tracking: bool) -> Result<()> {
+    if is_git_tracking_name(name) != tracking {
+        return Err(invalid_branch(if tracking {
+            format!("{name:?} is not a git/<remote>/<ref> tracking branch name")
+        } else {
+            "branch names under git/ are reserved for Git tracking branches, which imports create"
+                .to_string()
+        }));
+    }
     if name == MAIN {
         return Err(conflict(
             "branch-exists",
@@ -534,7 +597,7 @@ pub(crate) fn check_name(name: &str) -> Result<()> {
     }
     if !valid_name(name) {
         return Err(invalid_branch(format!(
-            "invalid branch name {name:?}: letters, digits, '.', '_' and '-', 1 to 64, starting with a letter or digit, with at least one letter, and not 'head'"
+            "invalid branch name {name:?}: letters, digits, '.', '_' and '-', 1 to 64, starting with a letter or digit, with at least one letter, and not 'head' (or a git/<remote>/<ref> tracking branch up to {MAX_GIT_TRACKING_BRANCH_BYTES} bytes)"
         )));
     }
     Ok(())

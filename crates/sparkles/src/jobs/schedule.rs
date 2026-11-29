@@ -273,6 +273,11 @@ impl Jobs {
                     definition.definition
                 ))
             })?;
+        if def.kind == crate::jobs::KIND_GIT_IMPORT {
+            return Err(Error::invalid(
+                "runs of kind git-import are submitted only by Git sync, not by a schedule",
+            ));
+        }
         if payload.len() as u64 > def.max_input_bytes
             || (!def.submitters.is_empty()
                 && !def
@@ -511,8 +516,10 @@ impl Jobs {
             Overlap::Skip => r.active.is_empty(),
             Overlap::Allow => r.active.len() < MAX_ACTIVE,
         };
+        // a schedule never stages a Git sync run, even one recorded before the refusal
         let authority = caller
             .zip(settings.definitions.get(&d.definition))
+            .filter(|(_, def)| def.kind != crate::jobs::KIND_GIT_IMPORT)
             .filter(|(c, def)| {
                 Self::may_submit(def, &d.definition, c).is_ok()
                     && Self::check_kind(def, &d.payload).is_ok()

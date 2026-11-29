@@ -439,6 +439,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     let app = app.merge(crate::evidence::routes());
     // durable jobs (`/$/jobs`)
     let app = app.merge(crate::jobs::routes());
+    // git ref sync and inbound webhooks (`/$/git-sync`, F25 Phase 3)
+    let app = app.merge(crate::git_sync::routes());
     // the GraphQL endpoint (`/{ds}/graphql`, `/$/graphql`)
     #[cfg(feature = "graphql")]
     let app = app.merge(graphql::routes());

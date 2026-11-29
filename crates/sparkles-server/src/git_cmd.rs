@@ -1,13 +1,14 @@
-//! `sparkles git`: canonical git serialization and branch export (F25 Phases 1 & 2).
+//! `sparkles git`: canonical git serialization, branch export, and ref import (F25 Phases 1–3).
 
 use crate::resources::export::{self, DatasetCut, LocalArgs, Versions};
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use serde_json::json;
 use sparkles::Dataset;
+use sparkles::branch::{ConflictScope, Take};
 use sparkles::git::{
-    CanonicalSyntax, GitExportMode, GitExportOptions, ReadOptions, WriteOptions,
-    verify_git_tree_with, write_snapshot_git_tree,
+    CanonicalSyntax, GitExportMode, GitExportOptions, GitImportOptions, GitMergePolicy,
+    ReadOptions, WriteOptions, verify_git_tree_with, write_snapshot_git_tree,
 };
 use sparkles::history::{At, HistoryOptions};
 use sparkles::store::{Store, StoreOptions};
@@ -48,6 +49,59 @@ impl From<ExportModeArg> for GitExportMode {
         match m {
             ExportModeArg::Commits => GitExportMode::Commits,
             ExportModeArg::Squash => GitExportMode::Squash,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub enum MergePolicyArg {
+    #[default]
+    None,
+    FastForward,
+    Merge,
+}
+
+impl From<MergePolicyArg> for GitMergePolicy {
+    fn from(m: MergePolicyArg) -> Self {
+        match m {
+            MergePolicyArg::None => GitMergePolicy::None,
+            MergePolicyArg::FastForward => GitMergePolicy::FastForward,
+            MergePolicyArg::Merge => GitMergePolicy::Merge,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub enum ConflictScopeArg {
+    #[default]
+    Cell,
+    Subject,
+    Quad,
+}
+
+impl From<ConflictScopeArg> for ConflictScope {
+    fn from(c: ConflictScopeArg) -> Self {
+        match c {
+            ConflictScopeArg::Cell => ConflictScope::Cell,
+            ConflictScopeArg::Subject => ConflictScope::Subject,
+            ConflictScopeArg::Quad => ConflictScope::Quad,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum OnConflictArg {
+    Ours,
+    Theirs,
+    Union,
+}
+
+impl From<OnConflictArg> for Take {
+    fn from(o: OnConflictArg) -> Self {
+        match o {
+            OnConflictArg::Ours => Take::Ours,
+            OnConflictArg::Theirs => Take::Theirs,
+            OnConflictArg::Union => Take::Union,
         }
     }
 }
@@ -94,6 +148,51 @@ pub enum GitCmd {
         format: OutputFormat,
         #[command(flatten)]
         license: LocalArgs,
+    },
+    /// Import a Git ref onto a `git/<remote>/<ref>` tracking branch with optional F09 merge
+    Import {
+        /// Database directory
+        #[arg(long)]
+        loc: PathBuf,
+        /// Git repository directory (normal or bare)
+        #[arg(long)]
+        repo: PathBuf,
+        /// Git ref or commit SHA to import (e.g. main, refs/heads/main, refs/tags/v1)
+        #[arg(long, default_value = "main")]
+        git_ref: String,
+        /// Logical remote name used in the `git/<remote>/<ref>` tracking branch
+        #[arg(long, default_value = "origin")]
+        remote: String,
+        /// Optional override for the `<ref>` suffix of `git/<remote>/<ref>`
+        #[arg(long)]
+        tracking_ref: Option<String>,
+        /// Optional Git remote name or URL to fetch from before importing
+        #[arg(long)]
+        fetch: Option<String>,
+        /// Target Sparkles branch for F09 merge (default: main)
+        #[arg(long, default_value = "main")]
+        target: String,
+        /// Merge policy into --target after updating `git/<remote>/<ref>`
+        #[arg(long, value_enum, default_value_t = MergePolicyArg::None)]
+        merge: MergePolicyArg,
+        /// Conflict scope for --merge merge: cell, subject, or quad
+        #[arg(long, value_enum, default_value_t = ConflictScopeArg::Cell)]
+        conflicts: ConflictScopeArg,
+        /// Conflict resolution rule for --merge merge (default: fail on conflicts)
+        #[arg(long, value_enum)]
+        on_conflict: Option<OnConflictArg>,
+        /// Optional commit author override
+        #[arg(long)]
+        author: Option<String>,
+        /// Optional commit message override
+        #[arg(long)]
+        message: Option<String>,
+        /// Skip SHA-256 and quad-count checks (still validates version, paths, and RDF syntax)
+        #[arg(long)]
+        no_checksums: bool,
+        /// Output format: text or json
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
     /// Write a single dataset snapshot as a canonical git serialization directory
     WriteTree {
@@ -229,6 +328,83 @@ pub fn run(cmd: GitCmd, opts: StoreOptions) -> Result<()> {
                         report.commits_exported,
                         report.commits_skipped,
                         report.head_git_sha
+                    );
+                }
+            }
+            Ok(())
+        }
+        GitCmd::Import {
+            loc,
+            repo,
+            git_ref,
+            remote,
+            tracking_ref,
+            fetch,
+            target,
+            merge,
+            conflicts,
+            on_conflict,
+            author,
+            message,
+            no_checksums,
+            format,
+        } => {
+            if !loc.join("CURRENT").is_file() {
+                bail!("{} is not a Sparkles database (no CURRENT)", loc.display());
+            }
+            let main = Store::open(&loc, opts)?;
+            let ds = Dataset::from_store(main);
+            let import_opts = GitImportOptions {
+                remote,
+                git_ref,
+                tracking_ref_name: tracking_ref,
+                fetch_remote: fetch,
+                target_branch: Some(target),
+                merge_policy: merge.into(),
+                conflict_scope: conflicts.into(),
+                on_conflict: on_conflict.map(Into::into),
+                read_options: ReadOptions {
+                    verify_checksums: !no_checksums,
+                    ..ReadOptions::default()
+                },
+                author,
+                message,
+                ..GitImportOptions::default()
+            };
+            let report = ds.import_git_ref(&repo, &import_opts)?;
+            match format {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputFormat::Text => {
+                    let merge_note = match &report.merge {
+                        Some(m) if m.merged => format!(
+                            ", merged into {} ({}, target head {})",
+                            m.target_branch,
+                            if m.fast_forward {
+                                "fast-forward"
+                            } else {
+                                "three-way"
+                            },
+                            m.target_head_seq
+                        ),
+                        Some(m) if m.up_to_date => {
+                            format!(", {} already up to date", m.target_branch)
+                        }
+                        _ => String::new(),
+                    };
+                    println!(
+                        "imported {} ({}) onto {} (head {}, +{} -{} quads{}){}",
+                        report.git_ref,
+                        &report.git_sha[..12.min(report.git_sha.len())],
+                        report.tracking_branch,
+                        report.tracking_head_seq,
+                        report.quads_inserted,
+                        report.quads_deleted,
+                        if report.already_imported {
+                            ", already imported"
+                        } else {
+                            ""
+                        },
+                        merge_note
                     );
                 }
             }

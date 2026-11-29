@@ -564,8 +564,10 @@ pub const BACKUP_MANIFEST: FileKind = FileKind {
     files: "backup manifests",
     marker: "`format`, with `indexFormat`, `server.version` and the features in `requires`",
     class: Class::Archive,
-    writes: 1,
-    reads: &[1],
+    // format 2 is a branch backup of a hierarchical branch name, `git/<remote>/<ref>`,
+    // which older releases refuse by its version before they read the name
+    writes: 2,
+    reads: &[1, 2],
 };
 
 /// The nested definition entries of a backup manifest: a `files` entry whose path is
@@ -840,7 +842,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("quota.json", 1),
     ds("changelog.json", 1),
     ds("history.json", 3),
-    ds("branches.json", 4),
+    ds("branches.json", 5),
     ds("branch.json", 2),
     ds("queries.json", 2),
     ds("mappings.json", 1),
@@ -867,6 +869,8 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("graphrag.json", 1),
     ds("paths.json", 1),
     ds("forms.json", 1),
+    // Git ref sync remotes and webhooks (`sparkles-server`'s `git_sync`, F25 Phase 3)
+    named(ds("git-sync.json", 1), "formatVersion"),
     // the import map of the ontology editor (spec U12, import resolution)
     ds("ontology-imports.json", 1),
     // the automatic classification of the ontology (spec F24, item 589)
@@ -982,10 +986,20 @@ pub fn dataset_dir_refusals(dir: &std::path::Path) -> Vec<Error> {
             && !informational(s.name)
             && !WRITE_FENCED_SETTINGS.contains(&s.name)
     }) {
-        let fenced = RETENTION_FENCED_SETTINGS.contains(&s.name);
-        // a fenced file's own reader bounds its size, and so does this check
-        let read = if fenced {
-            read_bounded(&dir.join(s.name), crate::holds::MAX_FILE_BYTES)
+        let limit = RETENTION_FENCED_SETTINGS
+            .contains(&s.name)
+            .then_some(crate::holds::MAX_FILE_BYTES)
+            .or_else(|| {
+                BOUNDED_SETTINGS
+                    .iter()
+                    .find(|(name, _)| *name == s.name)
+                    .map(|(_, limit)| *limit)
+            });
+        let fenced = limit.is_some();
+        // a bounded file's own reader limits its size and refuses a file that is not
+        // regular, and so does this check
+        let read = if let Some(limit) = limit {
+            read_bounded(&dir.join(s.name), limit)
         } else {
             std::fs::read(dir.join(s.name)).map(Some)
         };
@@ -1061,17 +1075,34 @@ pub fn dataset_dir_refusals(dir: &std::path::Path) -> Vec<Error> {
     out
 }
 
-/// The bytes of `path`, or `None` when it is longer than `limit`, read without taking
-/// more than `limit + 1` bytes into memory.
+/// Settings files whose owner reads at most this many bytes. The preflight reads them
+/// the same way, so a large or special file there cannot stall or exhaust it.
+const BOUNDED_SETTINGS: &[(&str, u64)] = &[("git-sync.json", 1 << 20)];
+
+/// At most `limit` bytes of the regular file at `path`, or `None` when it is larger. The
+/// file is opened without blocking, so a FIFO or a device there is an error and not a
+/// wait.
 pub(crate) fn read_bounded(path: &std::path::Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let read_limit = limit.checked_add(1).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "file read limit overflow")
     })?;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = open.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(read_limit)
-        .read_to_end(&mut bytes)?;
+    file.take(read_limit).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
@@ -1457,6 +1488,36 @@ mod tests {
     }
 
     use super::*;
+
+    /// Astra r2 10: the preflight reads `git-sync.json` as its owner does, so a FIFO
+    /// does not block the open and an oversized file is not read whole.
+    #[cfg(unix)]
+    #[test]
+    fn git_sync_config_is_read_bounded_and_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("git-sync.json");
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let d = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(dataset_dir_refusals(&d).len());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(20))
+                .expect("a FIFO does not block the preflight"),
+            0
+        );
+        std::fs::remove_file(&path).unwrap();
+        // a newer version past the size limit is left to the owner's reader
+        let mut big = br#"{"formatVersion": 99, "pad": ""#.to_vec();
+        big.resize(2 << 20, b'x');
+        big.extend_from_slice(br#""}"#);
+        std::fs::write(&path, &big).unwrap();
+        assert!(dataset_dir_refusals(dir.path()).is_empty());
+        std::fs::write(&path, br#"{"formatVersion": 99}"#).unwrap();
+        assert!(!dataset_dir_refusals(dir.path()).is_empty());
+    }
 
     #[test]
     fn runtime_secret_reader_windows_are_registered() {

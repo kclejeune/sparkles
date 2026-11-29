@@ -201,9 +201,11 @@ pub(crate) struct MainEntry {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TableFile {
     /// 1, 2 while the table lists retired branches, which an older build that reads
-    /// format 1 would remove, and 3 while a scratch branch is kept from expiry, which an
-    /// older build that reads format 2 would expire, and 4 while a branch requires gate
-    /// suites, which an older build would not enforce (see [`TableFile::stamped_format`])
+    /// format 1 would remove, 3 while a scratch branch is kept from expiry, which an
+    /// older build that reads format 2 would expire, 4 while a branch requires gate
+    /// suites, which an older build would not enforce, and 5 while a `git/<remote>/<ref>`
+    /// tracking branch exists, whose name older builds refuse (see
+    /// [`TableFile::stamped_format`])
     pub format: u32,
     pub dataset_id: uuid::Uuid,
     pub next_ordinal: u32,
@@ -229,22 +231,33 @@ impl TableFile {
     /// table without retired branches or kept scratch branches stays readable by older
     /// releases.
     pub(crate) fn stamped_format(&self) -> u32 {
+        // a `git/<remote>/<ref>` tracking branch, whose name older builds do not read,
+        // whether it is live, retired or deleted
+        let tracking = self
+            .branches
+            .iter()
+            .chain(&self.retired)
+            .any(|e| branch::is_git_tracking_name(&e.name))
+            || self
+                .deleted
+                .iter()
+                .any(|t| branch::is_git_tracking_name(&t.name));
         let has_suites = !self.main.required_suites.is_empty()
             || self.branches.iter().any(|e| !e.required_suites.is_empty());
-        if has_suites {
+        let kept = self
+            .branches
+            .iter()
+            .any(|e| e.scratch.as_ref().is_some_and(|s| s.keep));
+        if tracking {
+            5
+        } else if has_suites {
             4
+        } else if kept {
+            3
+        } else if self.retired.is_empty() {
+            1
         } else {
-            let kept = self
-                .branches
-                .iter()
-                .any(|e| e.scratch.as_ref().is_some_and(|s| s.keep));
-            if kept {
-                3
-            } else if self.retired.is_empty() {
-                1
-            } else {
-                2
-            }
+            2
         }
     }
 
@@ -2524,8 +2537,31 @@ impl Store {
         o: &BranchOptions,
         prepare: impl FnOnce(&Store, Arc<Store>) -> Result<F>,
     ) -> Result<BranchInfo> {
+        self.create_branch_checked(name, o, prepare, false)
+    }
+
+    /// [`create_branch_with_memory_init`](Self::create_branch_with_memory_init) for a
+    /// `git/<remote>/<ref>` tracking branch, the names that ordinary creation and renames
+    /// refuse. Only the Git importer calls it (F25 Phase 3).
+    #[doc(hidden)]
+    pub fn create_git_tracking_branch_with_memory_init<F: FnOnce()>(
+        &self,
+        name: &str,
+        o: &BranchOptions,
+        prepare: impl FnOnce(&Store, Arc<Store>) -> Result<F>,
+    ) -> Result<BranchInfo> {
+        self.create_branch_checked(name, o, prepare, true)
+    }
+
+    fn create_branch_checked<F: FnOnce()>(
+        &self,
+        name: &str,
+        o: &BranchOptions,
+        prepare: impl FnOnce(&Store, Arc<Store>) -> Result<F>,
+        tracking: bool,
+    ) -> Result<BranchInfo> {
         let _family = self.shared_family(&Default::default())?;
-        branch::check_name(name)?;
+        branch::check_name(name, tracking)?;
         if o.note.as_ref().is_some_and(|n| n.len() > 1024) {
             return Err(branch::invalid_branch("the note is longer than 1024 bytes"));
         }
@@ -3342,7 +3378,7 @@ impl Store {
         if name == MAIN {
             return Err(branch::invalid_branch("branch main cannot be renamed"));
         }
-        branch::check_name(new)?;
+        branch::check_name(new, false)?;
         let set = self.owned_set()?.clone();
         let id = {
             let mut t = set.table.lock();

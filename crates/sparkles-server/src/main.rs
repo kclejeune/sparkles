@@ -38,6 +38,7 @@ mod fuseki_config;
 mod geo;
 mod geo_index_cmd;
 mod git_cmd;
+mod git_sync;
 #[cfg(feature = "graphql")]
 mod graphql;
 mod graphrag;
@@ -1106,6 +1107,10 @@ enum Cmd {
         /// without it, the server refuses file loads
         #[arg(long, value_name = "DIR")]
         load_dir: Option<PathBuf>,
+        /// Let datasets sync from the Git repositories under this directory (and nothing
+        /// else); without it, the server refuses Git sync remotes
+        #[arg(long, value_name = "DIR")]
+        git_sync_root: Option<PathBuf>,
         /// Return free heap memory to the OS after this many idle milliseconds (0: never)
         #[arg(long, default_value_t = 1000)]
         idle_release_ms: u64,
@@ -2904,6 +2909,7 @@ fn run() -> Result<()> {
             ingest,
             ask_history_days,
             load_dir,
+            git_sync_root,
             idle_release_ms,
             no_warm_up,
             no_code_prefault,
@@ -3196,6 +3202,14 @@ fn run() -> Result<()> {
                 providers: Some(providers.clone()),
             });
             st.file_loads = outbound::file_loads(load_dir.as_deref(), &data)?;
+            if let Some(dir) = &git_sync_root {
+                let canonical = std::fs::canonicalize(dir)
+                    .with_context(|| format!("--git-sync-root {}", dir.display()))?;
+                if !canonical.is_dir() {
+                    bail!("--git-sync-root {} is not a directory", dir.display());
+                }
+                st.git_sync.set_root(Some(canonical));
+            }
             // the model configuration is the `models` settings kind (spec C19 §11): the
             // declared --model-config, the runtime layer of the data directory and the
             // locks of the settings file
@@ -3569,6 +3583,7 @@ fn run() -> Result<()> {
                 // the lasting conditions of outbound notifications (C21 §6.4)
                 notify::events::spawn(st.clone());
                 jobs::spawn(&st);
+                git_sync::spawn(&st);
                 watches::spawn(&st);
                 // scheduled consolidation and retention of agent memory (C18 §8.3, §8.4)
                 #[cfg(feature = "mcp")]

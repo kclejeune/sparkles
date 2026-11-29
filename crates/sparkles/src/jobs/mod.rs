@@ -51,9 +51,10 @@ pub use outbox::{
 };
 pub use schedule::{Overlap, RecurringDefinition, RecurringJob, Schedule};
 pub use sparkles_core::jobs::{
-    BUILTIN_WORKER, DELIVERY_PROFILE, Definition, Destination, KIND_CLASSIFY, KIND_QUADS,
+    BUILTIN_WORKER, DELIVERY_PROFILE, Definition, Destination, GIT_IMPORT_LEASE_MS,
+    GIT_IMPORT_SUBMITTER, GIT_IMPORT_WORKER, KIND_CLASSIFY, KIND_GIT_IMPORT, KIND_QUADS,
     MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE, PROFILE, READER, Settings, builtin_kind, canonical_json,
-    digest_hex, operation_id,
+    digest_hex, operation_id, valid_name,
 };
 
 use crate::managed::{ManagedError, ManagedErrorKind, OwnerEntry, OwnerKind};

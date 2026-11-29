@@ -1910,6 +1910,24 @@ impl Jobs {
         })
     }
 
+    /// Check, without writing, what [`renew`](Self::renew) checks: that `caller` holds the
+    /// live lease of `run` under `token`, at version `expected_version` when it is given.
+    /// It reads the published ledger only, so a worker can run it inside a commit of
+    /// this dataset, where a renewal would wait for that commit's own writer.
+    pub fn check_lease_live(
+        &self,
+        run: Uuid,
+        token: &str,
+        expected_version: Option<u64>,
+        caller: &Caller,
+    ) -> Result<()> {
+        let settings = self.settings()?.settings;
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let (run, _, _) = self.check_lease(&mut l, &settings, run, token, caller)?;
+        Self::expect_version(&run, expected_version)
+    }
+
     /// Publish the typed result of `run` under its lease: the business quads, the
     /// publication record, the checkpoint and the completion state in one commit. A
     /// repeated operation id with the same digest returns the original receipt, even
@@ -2447,6 +2465,22 @@ impl Jobs {
         Ok(Some(run.view(attempt.as_ref(), publication.as_ref())))
     }
 
+    /// The payload `run` was submitted with, for an administrator and for its submitter.
+    /// `None` when the run is unknown or the caller is neither.
+    pub fn payload(&self, run_id: Uuid, caller: &Caller) -> Result<Option<serde_json::Value>> {
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let Some(run) = l.run(run_id)? else {
+            return Ok(None);
+        };
+        if !(caller.admin || run.principal == caller.principal) {
+            return Ok(None);
+        }
+        serde_json::from_str(&run.payload)
+            .map(Some)
+            .map_err(|e| Error::Corrupt(format!("the payload of run {run_id} is not JSON: {e}")))
+    }
+
     /// The visible runs matching `filter`, newest first, at most the filter's limit
     /// (default 100, at most 1000). The scan reads at most 4096 runs per state.
     pub fn list(&self, filter: &ListFilter, caller: &Caller) -> Result<Vec<RunView>> {
@@ -2486,6 +2520,59 @@ impl Jobs {
         out.sort_by_key(|a| std::cmp::Reverse((a.submitted_commit, a.submitted_ms)));
         out.truncate(limit);
         Ok(out)
+    }
+
+    /// Whether a run of `definitions` is ready for `caller` to claim: queued, due to
+    /// retry, or holding an expired lease, under a current revision of a definition the
+    /// caller may work. It reads run headers only, under a claim's scan bounds, and
+    /// writes nothing, so a dispatcher can ask it often.
+    pub fn has_due(&self, definitions: &[String], caller: &Caller) -> Result<bool> {
+        let settings = self.settings()?.settings;
+        let revisions: std::collections::HashMap<&str, String> = settings
+            .definitions
+            .iter()
+            .filter(|(name, def)| {
+                def.enabled
+                    && definitions.iter().any(|d| d == *name)
+                    && (def.workers.is_empty()
+                        || def.workers.iter().any(|w| w == caller.principal.as_str()))
+            })
+            .map(|(name, def)| (name.as_str(), def.revision()))
+            .collect();
+        if revisions.is_empty() {
+            return Ok(false);
+        }
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let rt = self.runtime();
+        let now = now_ms();
+        for st in [State::Queued, State::RetryWait, State::Leased] {
+            let scan = l.runs_in(st)?;
+            // an overloaded ledger is the claim's to report
+            if scan.truncated {
+                return Ok(true);
+            }
+            for id in scan.ids {
+                let Some(run) = l.run_header(id)? else {
+                    continue;
+                };
+                let Some(revision) = revisions.get(run.definition.as_str()) else {
+                    continue;
+                };
+                let due = match run.state {
+                    State::Queued => *revision == run.revision,
+                    State::RetryWait => {
+                        *revision == run.revision && run.next_eligible_ms.is_none_or(|n| n <= now)
+                    }
+                    State::Leased => rt.lease_expired(run.id, run.version),
+                    _ => false,
+                };
+                if due {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Release the source holds of runs that no longer exist or are terminal and were

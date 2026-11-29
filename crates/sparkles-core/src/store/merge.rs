@@ -513,6 +513,14 @@ impl Store {
                     b
                 }
                 (None, 1) => bases[0],
+                // a virtual base is never the target's own state, so the topology
+                // already decides, before any change is read
+                (None, n) if n > 1 && o.require_unchanged_target => {
+                    return Err(changed_target(
+                        target,
+                        &format!("it has {n} merge bases with the source"),
+                    ));
+                }
                 (None, n) if n > 1 => {
                     let dopts = DiffOptions {
                         max_quads: o.max_quads,
@@ -562,16 +570,55 @@ impl Store {
                 },
                 virtual_base.is_none().then(|| set.named(base)),
             );
-            if virtual_base.is_none() && base == sc {
+            let ff = virtual_base.is_none() && base == tc;
+            let up_to_date = virtual_base.is_none() && base == sc;
+            let check_base_quad_count = || -> Result<()> {
+                // The counts in the commit records refuse a target of another size
+                // before any change is read.
+                let base_store = self.branch_by_id(base.branch_id)?;
+                let base_quads = self
+                    .resolve_following(&base_store, &At::Commit(base.seq))
+                    .map_err(gone)?
+                    .0
+                    .commit
+                    .quads;
+                drop(base_store);
+                let target_quads = self
+                    .resolve_following(&tgt, &At::Commit(t_head))?
+                    .0
+                    .commit
+                    .quads;
+                if base_quads != target_quads {
+                    return Err(changed_target(
+                        target,
+                        &format!("it holds {target_quads} quads and the merge base {base_quads}"),
+                    ));
+                }
+                Ok(())
+            };
+            if up_to_date {
+                if o.require_unchanged_target && !ff {
+                    check_base_quad_count()?;
+                    // With nothing to merge the target must still hold the base's quads.
+                    let dopts = DiffOptions {
+                        max_quads: o.max_quads,
+                        cancel: o.cancel.clone(),
+                        deadline: o.deadline,
+                        ..Default::default()
+                    };
+                    unchanged_target_toggles(self, &set, base, tc, &dopts, &report)?;
+                }
                 report.up_to_date = true;
                 return Ok(MergeOutcome::UpToDate(report));
             }
-            let ff = virtual_base.is_none() && base == tc;
             if o.ff_only && !ff {
                 return Err(branch::conflict(
                     "not-fast-forward",
                     format!("{target} has moved since the merge base; this is not a fast-forward"),
                 ));
+            }
+            if o.require_unchanged_target && !ff {
+                check_base_quad_count()?;
             }
             report.fast_forward = ff;
             if o.replay {
@@ -695,6 +742,8 @@ impl Store {
         };
         let t_o = if virtual_base.is_none() && base == tc {
             Toggles::default()
+        } else if o.require_unchanged_target {
+            unchanged_target_toggles(self, set, base, tc, &dopts, &report)?
         } else {
             changes_to(tc)?
         };
@@ -935,6 +984,11 @@ impl Store {
     ) -> Result<MergeOutcome> {
         let set = self.owned_set()?.clone();
         check_options(o)?;
+        if o.require_unchanged_target {
+            return Err(branch::invalid_merge(
+                "only a merge can require an unchanged target",
+            ));
+        }
         if seq == 0 {
             return Err(branch::invalid_merge(
                 "commit 0 is the dataset's first commit and has no parent",
@@ -1104,6 +1158,11 @@ pub(crate) fn check_options(o: &MergeOptions) -> Result<()> {
             ));
         }
     }
+    if o.require_unchanged_target && (o.squash || o.replay) {
+        return Err(branch::invalid_merge(
+            "a merge that requires an unchanged target cannot squash or replay",
+        ));
+    }
     Ok(())
 }
 
@@ -1131,6 +1190,45 @@ fn admit_override(
     }
     v.overridden = Some(ov.clone());
     Ok(v)
+}
+
+/// The refusal of a merge whose target changed since the merge base.
+fn changed_target(target: &str, why: &str) -> Error {
+    branch::conflict(
+        "not-fast-forward",
+        format!("{target} has changed since the merge base ({why}); this is not a fast-forward"),
+    )
+}
+
+/// The changes of a target that must hold the merge base's quads, which are empty when
+/// it does. Both walks run from the newest commit the two chains share, and each holds at
+/// most about as many keys as the largest net change of its chain from that commit,
+/// which for a chain that starts empty is the largest state it has had. An interval that
+/// only the change log supplies buffers one entry per logged change before it folds
+/// them, so there the cost follows the interval's churn. A bound is not applied here,
+/// since a chain that once held many more quads than it does now would trip it on
+/// every later merge. The caller's `max_quads` still applies.
+fn unchanged_target_toggles(
+    store: &Store,
+    set: &BranchSet,
+    base: CommitRef,
+    tc: CommitRef,
+    dopts: &DiffOptions,
+    report: &MergeReport,
+) -> Result<Toggles> {
+    let target = report
+        .target
+        .branch
+        .as_deref()
+        .unwrap_or(crate::branch::MAIN);
+    let t = store.toggles(set, base, tc, dopts)?;
+    if t.is_empty() {
+        return Ok(t);
+    }
+    Err(changed_target(
+        target,
+        &format!("{} quads differ by identity", t.len()),
+    ))
 }
 
 /// How the result of a three-way merge is committed.
