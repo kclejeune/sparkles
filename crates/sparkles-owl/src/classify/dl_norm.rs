@@ -1580,6 +1580,7 @@ impl Norm<'_, '_> {
                 let mut plain: Vec<&ClassExpression> =
                     self.with_scratch(vec_bytes(&moved), |this| this.alloc_vec(plain_count))?;
                 for c in cs {
+                    self.poll()?;
                     if self.has_dual(c) {
                         moved.push(c);
                     } else {
@@ -1684,7 +1685,9 @@ impl Norm<'_, '_> {
                             vec_grow_for(&self.out.subs, es.len()),
                             vec_bytes(&es),
                         ]))?;
+                        self.out.subs.reserve(es.len());
                         for e in es {
+                            self.poll()?;
                             self.out.subs.push((e, y));
                         }
                         y
@@ -1878,7 +1881,9 @@ impl Norm<'_, '_> {
                             vec_grow_for(&self.out.subs, es.len()),
                             vec_bytes(&es),
                         ]))?;
+                        self.out.subs.reserve(es.len());
                         for e in es {
+                            self.poll()?;
                             self.out.subs.push((e, y));
                         }
                         y
@@ -2599,7 +2604,9 @@ impl Norm<'_, '_> {
                     vec_grow_for(&self.out.role_subs, rs.len()),
                     vec_bytes(&rs),
                 ]))?;
+                self.out.role_subs.reserve(rs.len());
                 for w in 0..rs.len() {
+                    self.poll()?;
                     self.out.role_subs.push((rs[w], rs[(w + 1) % rs.len()]));
                 }
             }
@@ -2967,6 +2974,10 @@ fn normalize_within(
     let mut budget = super::horn::PairBudget::new(limit, ax);
     if budget.is_bounded() {
         budget.init_baseline_poll(it, &mut |n| poll_work(&mut work, n, stop))?;
+        #[cfg(test)]
+        if per_holder {
+            emit_per_holder_phase(PerHolderPhase::AfterBaselineInit);
+        }
         let Some(taken_need) = axioms.len().checked_mul(std::mem::size_of::<bool>()) else {
             return Err(Halt::Memory(usize::MAX));
         };
@@ -4472,6 +4483,7 @@ impl DiagonalRules<'_> {
 enum PerHolderPhase {
     RetryEntry { nodes_len: usize, core_bytes: usize },
     AfterEntryPoll,
+    AfterBaselineInit,
     CountingProbe(usize),
     RolePassEntry,
     ClassPassEntry,
@@ -6679,6 +6691,15 @@ mod tests {
     #[test]
     fn bounded_entry_baseline_scan_polls_stop() {
         use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                PER_HOLDER_PHASE_HOOK.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        let _guard = ClearHook;
 
         let r = self::role("r");
         let base_owned = [
@@ -6695,49 +6716,127 @@ mod tests {
         ];
         let base_axioms: Vec<&AxiomKind> = base_owned.iter().collect();
 
-        // Bounded baseline initialization must poll `stop` across retained `Axioms`
-        // tables instead of walking them unpolled and returning `Halt::Memory` under a
-        // tight cap without observing cancellation.
-        let mut it = Interner::new();
-        let mut ax = Axioms::default();
-        let ca = it.class(&Class::new("http://ex.org/A"));
-        let cb = it.class(&Class::new("http://ex.org/B"));
-        for _ in 0..600 {
-            ax.disjoint.push(vec![ca, cb]);
-        }
-        let calls = Cell::new(0usize);
-        let stop_cb = || {
-            let n = calls.get() + 1;
-            calls.set(n);
-            n >= 2
+        // Build an `Axioms` baseline with > NORM_POLL disjoint entries so `init_baseline_poll`
+        // must poll `stop` during the baseline scan.
+        let make_state = || {
+            let mut it = Interner::new();
+            let mut ax = Axioms::default();
+            let ca = it.class(&Class::new("http://ex.org/A"));
+            let cb = it.class(&Class::new("http://ex.org/B"));
+            for _ in 0..600 {
+                ax.disjoint.push(vec![ca, cb]);
+            }
+            (it, ax)
         };
         let allowed = Allowed {
             counting: true,
             order: false,
             ..Allowed::default()
         };
-        let err = normalize_within(
+
+        // 1. Direct `PairBudget::init_baseline_poll` cancellation check.
+        let (it_direct, ax_direct) = make_state();
+        let mut direct_budget = super::super::horn::PairBudget::new(Some(usize::MAX), &ax_direct);
+        let mut direct_work = 0usize;
+        let direct_calls = Cell::new(0usize);
+        let direct_stop = || {
+            let n = direct_calls.get() + 1;
+            direct_calls.set(n);
+            true
+        };
+        let direct_res = direct_budget.init_baseline_poll(&it_direct, &mut |n| {
+            poll_work(&mut direct_work, n, &direct_stop)
+        });
+        assert!(
+            matches!(direct_res, Err(Halt::Stopped)),
+            "expected Halt::Stopped directly from PairBudget::init_baseline_poll, got {:?}",
+            direct_res.err()
+        );
+        assert_eq!(direct_calls.get(), 1);
+
+        // 2. Generous cap (`Some(usize::MAX)`) ensures `PairBudget::check` cannot fail with
+        // `Halt::Memory`, so `Halt::Stopped` on the 2nd callback can come ONLY from the
+        // polled baseline scan before `AfterBaselineInit`.
+        let reached_after_baseline = Rc::new(Cell::new(false));
+        {
+            let reached = Rc::clone(&reached_after_baseline);
+            PER_HOLDER_PHASE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |phase| {
+                    if phase == PerHolderPhase::AfterBaselineInit {
+                        reached.set(true);
+                    }
+                }));
+            });
+        }
+        let (mut it_hi, mut ax_hi) = make_state();
+        let calls_hi = Cell::new(0usize);
+        let stop_hi = || {
+            let n = calls_hi.get() + 1;
+            calls_hi.set(n);
+            n >= 2
+        };
+        let res_hi = normalize_within(
             &base_axioms,
-            &mut it,
-            &mut ax,
-            Some(1),
-            &stop_cb,
+            &mut it_hi,
+            &mut ax_hi,
+            Some(usize::MAX),
+            &stop_hi,
             allowed,
             ORDER_RELATIONS,
             true,
             true,
         );
         assert!(
-            matches!(err, Err(Halt::Stopped)),
-            "expected Halt::Stopped during bounded baseline scan, got {:?} (calls={})",
-            err.err(),
-            calls.get()
+            matches!(res_hi, Err(Halt::Stopped)),
+            "expected Halt::Stopped during bounded baseline scan under generous cap, got {:?}",
+            res_hi.err()
         );
         assert_eq!(
-            calls.get(),
+            calls_hi.get(),
             2,
             "expected entry poll plus one baseline scan poll, got {}",
-            calls.get()
+            calls_hi.get()
+        );
+        assert!(
+            !reached_after_baseline.get(),
+            "baseline scan must stop before AfterBaselineInit"
+        );
+
+        // 3. Tight cap (`Some(1)`) must also halt inside `init_baseline_poll` before reaching
+        // `AfterBaselineInit` / the post-refusal `stop()` fallback.
+        reached_after_baseline.set(false);
+        let (mut it_lo, mut ax_lo) = make_state();
+        let calls_lo = Cell::new(0usize);
+        let stop_lo = || {
+            let n = calls_lo.get() + 1;
+            calls_lo.set(n);
+            n >= 2
+        };
+        let res_lo = normalize_within(
+            &base_axioms,
+            &mut it_lo,
+            &mut ax_lo,
+            Some(1),
+            &stop_lo,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            matches!(res_lo, Err(Halt::Stopped)),
+            "expected Halt::Stopped during bounded baseline scan under 1-byte cap, got {:?}",
+            res_lo.err()
+        );
+        assert_eq!(
+            calls_lo.get(),
+            2,
+            "expected entry poll plus one baseline scan poll, got {}",
+            calls_lo.get()
+        );
+        assert!(
+            !reached_after_baseline.get(),
+            "1-byte cap must halt inside init_baseline_poll before AfterBaselineInit / budget.check"
         );
     }
 
@@ -7247,6 +7346,386 @@ mod tests {
             matches!(pad_res, Err(Halt::Memory(used)) if used > cap_pad),
             "DiagonalRules::add must charge live taken flags (~64 KiB) and refuse under cap {cap_pad}, got {:?}",
             pad_res.err()
+        );
+    }
+
+    #[test]
+    fn bulk_admission_reserves_exact_non_power_of_two_batch() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                PER_HOLDER_PHASE_HOOK.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        let _guard = ClearHook;
+
+        let count = 1025usize;
+        let r = self::role("r");
+        let r_prop = ObjectProperty::new("http://ex.org/r");
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            ..Allowed::default()
+        };
+
+        // 1. Holder-conditional (`self+counting`) pass with a 1,025-operand negative union.
+        // Without a single reserve, repeated pushes double `out.subs` to 2,048 slots
+        // (16,384 B) even though preflight only admitted 1,025 slots (8,200 B), causing
+        // `all.extend` (~25.4 KiB) to fail before `BeforeDiagonalRules` under a 22 KiB cap.
+        // With the admitted batch reserved once, `all.extend` (~17.2 KiB) fits and the pass
+        // reaches `BeforeDiagonalRules`.
+        let union_ops: std::collections::BTreeSet<ClassExpression> =
+            (0..count).map(|i| c(&format!("BulkU{i}"))).collect();
+        let neg_union_expr = ClassExpression::ObjectUnionOf(union_ops);
+        let union_axioms_owned = [
+            union(),
+            AxiomKind::SubClassOf(c("A"), ClassExpression::ObjectHasSelf(r.clone())),
+            AxiomKind::SubClassOf(
+                c("A"),
+                ClassExpression::ObjectMaxCardinality(2, r.clone(), None),
+            ),
+            AxiomKind::SubClassOf(
+                neg_union_expr.clone(),
+                ClassExpression::ObjectUnionOf([c("B"), c("C")].into_iter().collect()),
+            ),
+        ];
+        let union_refs: Vec<&AxiomKind> = union_axioms_owned.iter().collect();
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        for name in ["A", "B", "C"] {
+            it.class(&Class::new(format!("http://ex.org/{name}")));
+        }
+        for i in 0..count {
+            it.class(&Class::new(format!("http://ex.org/BulkU{i}")));
+        }
+        it.role(RoleName::Object(r_prop.clone()));
+        it.role(RoleName::Inverse(r_prop.clone()));
+        for k in &union_refs {
+            it.scope_axiom(k);
+        }
+        it.reserve_nodes(512);
+        let reached_diagonal = Rc::new(Cell::new(false));
+        {
+            let reached = Rc::clone(&reached_diagonal);
+            PER_HOLDER_PHASE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |phase| {
+                    if phase == PerHolderPhase::BeforeDiagonalRules {
+                        reached.set(true);
+                    }
+                }));
+            });
+        }
+        let base_pass = it.core_bytes() + ax.bytes();
+        let cap_pass = base_pass + 22 * 1024;
+        let pass_res = normalize_within(
+            &union_refs,
+            &mut it,
+            &mut ax,
+            Some(cap_pass),
+            &|| false,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            reached_diagonal.get(),
+            "1,025-operand negative union must reserve admitted capacity so normalization and all.extend fit under cap {cap_pass} and reach BeforeDiagonalRules; err={:?}",
+            pass_res.err()
+        );
+
+        // 2. Direct negative union check at a tight cap between admitted overlap
+        // (1,025 * 8 + 1,025 * 4 = 12,300 B) and repeated-push growth (16,384 + 4,100 = 20,484 B).
+        let mut it_u = Interner::new();
+        let ax_u = Axioms::default();
+        for i in 0..count {
+            it_u.class(&Class::new(format!("http://ex.org/BulkU{i}")));
+        }
+        it_u.reserve_nodes(64);
+        let base_u = it_u.core_bytes() + ax_u.bytes();
+        let cap_u = base_u + 14 * 1024;
+        let mut budget_u = super::super::horn::PairBudget::new(Some(cap_u), &ax_u);
+        let mut work_u = 0usize;
+        let mut n_u = Norm {
+            it: &mut it_u,
+            out: Out::default(),
+            counting: true,
+            rooted: false,
+            diagonals_allowed: true,
+            per_holder: true,
+            order: false,
+            data: false,
+            budget: Some(&mut budget_u),
+            scratch_bytes: 0,
+            stop: &|| false,
+            work: &mut work_u,
+            halt: None,
+        };
+        let res_u = n_u.neg(&neg_union_expr, 0);
+        assert!(
+            res_u.is_ok(),
+            "negative union of 1,025 classes must succeed under cap {cap_u}, got {:?}",
+            res_u.err()
+        );
+        assert_eq!(n_u.out.subs.len(), count);
+        assert_eq!(
+            n_u.out.subs.capacity(),
+            count,
+            "negative union must reserve exact admitted batch ({count}), not double to {}",
+            n_u.out.subs.capacity()
+        );
+        assert!(
+            base_u + n_u.out.bytes_fast() <= cap_u,
+            "negative union output bytes {} exceeded cap delta {}",
+            n_u.out.bytes_fast(),
+            cap_u - base_u
+        );
+
+        // 2b. Tight cap below admitted overlap (11 KiB < 12,300 B) must refuse before growing `out.subs`.
+        let cap_u_refuse = base_u + 11 * 1024;
+        let mut budget_ur = super::super::horn::PairBudget::new(Some(cap_u_refuse), &ax_u);
+        let mut work_ur = 0usize;
+        let mut n_ur = Norm {
+            it: &mut it_u,
+            out: Out::default(),
+            counting: true,
+            rooted: false,
+            diagonals_allowed: true,
+            per_holder: true,
+            order: false,
+            data: false,
+            budget: Some(&mut budget_ur),
+            scratch_bytes: 0,
+            stop: &|| false,
+            work: &mut work_ur,
+            halt: None,
+        };
+        assert!(n_ur.neg(&neg_union_expr, 0).is_err());
+        assert!(matches!(n_ur.halt, Some(Halt::Memory(used)) if used > cap_u_refuse));
+        assert_eq!(
+            n_ur.out.subs.capacity(),
+            0,
+            "preflight refusal must happen before allocating out.subs"
+        );
+
+        // 3. Negative nominal enumeration (`ObjectOneOf`) with 1,025 individuals.
+        let one_of_inds: std::collections::BTreeSet<Individual> = (0..count)
+            .map(|i| Individual::Named(NamedIndividual::new(format!("http://ex.org/ind{i}"))))
+            .collect();
+        let neg_one_of_expr = ClassExpression::ObjectOneOf(one_of_inds.clone());
+        let mut it_o = Interner::new();
+        let ax_o = Axioms::default();
+        for ind in &one_of_inds {
+            it_o.individual(ind);
+        }
+        it_o.reserve_nodes(64);
+        let base_o = it_o.core_bytes() + ax_o.bytes();
+        let cap_o = base_o + 14 * 1024;
+        let mut budget_o = super::super::horn::PairBudget::new(Some(cap_o), &ax_o);
+        let mut work_o = 0usize;
+        let mut n_o = Norm {
+            it: &mut it_o,
+            out: Out::default(),
+            counting: true,
+            rooted: true,
+            diagonals_allowed: true,
+            per_holder: true,
+            order: false,
+            data: false,
+            budget: Some(&mut budget_o),
+            scratch_bytes: 0,
+            stop: &|| false,
+            work: &mut work_o,
+            halt: None,
+        };
+        let res_o = n_o.neg(&neg_one_of_expr, 0);
+        assert!(
+            res_o.is_ok(),
+            "negative nominal enumeration of 1,025 individuals must succeed under cap {cap_o}, got {:?}",
+            res_o.err()
+        );
+        assert_eq!(n_o.out.subs.len(), count);
+        assert_eq!(
+            n_o.out.subs.capacity(),
+            count,
+            "negative nominal enumeration must reserve exact admitted batch ({count}), not double to {}",
+            n_o.out.subs.capacity()
+        );
+        assert!(
+            base_o + n_o.out.bytes_fast() <= cap_o,
+            "negative nominal enumeration output bytes {} exceeded cap delta {}",
+            n_o.out.bytes_fast(),
+            cap_o - base_o
+        );
+
+        // 4. Equivalent object properties with 1,025 distinct properties.
+        let props: std::collections::BTreeSet<ObjectPropertyExpression> = (0..count)
+            .map(|i| {
+                ObjectPropertyExpression::Property(ObjectProperty::new(format!(
+                    "http://ex.org/p{i}"
+                )))
+            })
+            .collect();
+        let equiv_props_ax = AxiomKind::EquivalentObjectProperties(props);
+        let mut it_p = Interner::new();
+        let ax_p = Axioms::default();
+        for i in 0..count {
+            let p = ObjectProperty::new(format!("http://ex.org/p{i}"));
+            it_p.role(RoleName::Object(p.clone()));
+            it_p.role(RoleName::Inverse(p));
+        }
+        let base_p = it_p.core_bytes() + ax_p.bytes();
+        let cap_p = base_p + 14 * 1024;
+        let mut budget_p = super::super::horn::PairBudget::new(Some(cap_p), &ax_p);
+        let mut work_p = 0usize;
+        let mut n_p = Norm {
+            it: &mut it_p,
+            out: Out::default(),
+            counting: true,
+            rooted: false,
+            diagonals_allowed: true,
+            per_holder: true,
+            order: false,
+            data: false,
+            budget: Some(&mut budget_p),
+            scratch_bytes: 0,
+            stop: &|| false,
+            work: &mut work_p,
+            halt: None,
+        };
+        let res_p = n_p.role_axiom(&equiv_props_ax);
+        assert!(
+            res_p.is_ok(),
+            "equivalent object properties of 1,025 roles must succeed under cap {cap_p}, got {:?}",
+            res_p.err()
+        );
+        assert_eq!(n_p.out.role_subs.len(), count);
+        assert_eq!(
+            n_p.out.role_subs.capacity(),
+            count,
+            "equivalent object properties must reserve exact admitted batch ({count}), not double to {}",
+            n_p.out.role_subs.capacity()
+        );
+        assert!(
+            base_p + n_p.out.bytes_fast() <= cap_p,
+            "equivalent object properties output bytes {} exceeded cap delta {}",
+            n_p.out.bytes_fast(),
+            cap_p - base_p
+        );
+    }
+
+    #[test]
+    fn negative_intersection_second_pass_polls_stop() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                PER_HOLDER_PHASE_HOOK.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        let _guard = ClearHook;
+
+        let r = self::role("r");
+        let r_prop = ObjectProperty::new("http://ex.org/r");
+        let width = 2048usize;
+        let mut conjuncts: std::collections::BTreeSet<ClassExpression> =
+            (0..width).map(|i| c(&format!("NegInterP{i}"))).collect();
+        conjuncts.insert(ClassExpression::ObjectMaxCardinality(
+            1,
+            r.clone(),
+            Some(Box::new(c("F"))),
+        ));
+        let wide_owned = [
+            union(),
+            AxiomKind::SubClassOf(c("A"), ClassExpression::ObjectHasSelf(r.clone())),
+            AxiomKind::SubClassOf(
+                c("A"),
+                ClassExpression::ObjectMaxCardinality(2, r.clone(), None),
+            ),
+            AxiomKind::SubClassOf(
+                ClassExpression::ObjectSomeValuesFrom(
+                    r,
+                    Box::new(ClassExpression::ObjectIntersectionOf(conjuncts)),
+                ),
+                c("B"),
+            ),
+        ];
+        let wide_refs: Vec<&AxiomKind> = wide_owned.iter().collect();
+
+        let in_wide_axiom = Rc::new(Cell::new(false));
+        {
+            let in_wide = Rc::clone(&in_wide_axiom);
+            PER_HOLDER_PHASE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |phase| {
+                    if phase == PerHolderPhase::ClassAxiom(4) {
+                        in_wide.set(true);
+                    }
+                }));
+            });
+        }
+
+        // The 2,049-operand counting pass takes 8..=9 polls (NORM_POLL = 256).
+        // With a polled second pass (another 8 polls), poll #11 fires inside the
+        // second partition pass before normalizing any plain operand into `it`.
+        // Without polling in the second pass, poll #11 is reached only after
+        // normalizing >= 256 plain operands into `it.classes`.
+        let wide_polls = Cell::new(0usize);
+        let stop_cb = || {
+            if !in_wide_axiom.get() {
+                return false;
+            }
+            let n = wide_polls.get() + 1;
+            wide_polls.set(n);
+            n >= 11
+        };
+
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        for name in ["A", "B", "C", "F"] {
+            it.class(&Class::new(format!("http://ex.org/{name}")));
+        }
+        it.role(RoleName::Object(r_prop.clone()));
+        it.role(RoleName::Inverse(r_prop));
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            ..Allowed::default()
+        };
+        let res = normalize_within(
+            &wide_refs,
+            &mut it,
+            &mut ax,
+            None,
+            &stop_cb,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            matches!(res, Err(Halt::Stopped)),
+            "expected Halt::Stopped in second negative-intersection pass, got {:?}",
+            res.err()
+        );
+        assert!(
+            in_wide_axiom.get(),
+            "must have entered the 4th class axiom containing the wide negative intersection"
+        );
+        let interned_plain = (0..width)
+            .filter(|i| {
+                it.classes
+                    .get(&Class::new(format!("http://ex.org/NegInterP{i}")))
+                    .is_some()
+            })
+            .count();
+        assert_eq!(
+            interned_plain, 0,
+            "second negative-intersection pass must poll stop before normalizing plain operands, but {interned_plain} plain classes were already interned"
         );
     }
 }
