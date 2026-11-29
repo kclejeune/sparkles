@@ -90,6 +90,16 @@ pub struct HornIx {
     /// can meet a universal on them ([`EpsFree::prune`]), sorted. The rules check in
     /// debug builds that no link or loop does.
     pub dead: Vec<Role>,
+    /// for each role, whether no at-most restriction counts a predecessor linked by it,
+    /// since the role has no inverse or its inverse is under the role of no at-most
+    /// restriction of the index. R7 reads that a predecessor is real only for a
+    /// predecessor that a restriction counts, so a context with an instance does not tell
+    /// a successor linked by such a role (roadmap item 1025). A role past the end of the
+    /// table counts as one that a restriction may count. R7 keeps that a predecessor is
+    /// real by the predecessor alone, and a link that a chain composes carries no
+    /// realness, so the table is empty, and every role counts, when the result of a
+    /// composition is a role that a restriction counts.
+    pub uncounted: Vec<bool>,
 }
 
 impl HornIx {
@@ -116,11 +126,18 @@ impl HornIx {
     }
 
     pub fn bytes(&self) -> usize {
-        self.flags.capacity() + self.dead.capacity() * size_of::<Role>()
+        self.flags.capacity() + self.dead.capacity() * size_of::<Role>() + self.uncounted.capacity()
     }
 
     pub fn logical_bytes(&self) -> usize {
-        self.flags.len() + self.dead.len() * size_of::<Role>()
+        self.flags.len() + self.dead.len() * size_of::<Role>() + self.uncounted.len()
+    }
+
+    /// Whether an at-most restriction of the index can count a predecessor linked to its
+    /// context by `r`, which [`HornIx::uncounted`] answers.
+    #[inline]
+    pub fn counts_back(&self, r: Role) -> bool {
+        !self.uncounted.get(r as usize).copied().unwrap_or(false)
     }
 
     /// Whether `r` is under a role whose transitions the automata lost, for the checks

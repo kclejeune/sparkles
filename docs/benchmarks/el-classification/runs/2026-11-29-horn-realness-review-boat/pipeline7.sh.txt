@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# pipeline7.sh: the final tree of the round 1 fixes as fix2, its parity against the base and the
+# old fin, the composed-link family at level 2 and the default, and conclusions on nine files.
+D=$HOME/lanes/wc-1025
+bash $D/build.sh fix2 > $D/out/fix2-build.log 2>&1
+bash $D/gsweep.sh chainX2 fix2 SPARKLES_HORN_RULES=2 fix2 X=1 genchain
+bash $D/gsweep.sh chainB2 base X=1 fix2 X=1 genchain
+bash $D/gsweep.sh gen692y base X=1 fix2 X=1 gen692
+bash $D/gsweep.sh gen1025y base X=1 fix2 X=1 gen1025
+bash $D/sweep.sh sweep4 base X=1 fix2 X=1
+bash $D/fsweep.sh fix4 base fix2
+O=$D/out/counts-fix2.txt; : > $O
+for f in ore_ont_4510 ore_ont_12901 ore_ont_14375 ore_ont_10951 ore_ont_3914 ore_ont_4572 ore_ont_9654 ore_ont_9151 ore_ont_11378; do
+  for arm in "X=1 fix2" "SPARKLES_HORN_RULES=2 fix2" "SPARKLES_HORN_RULES=3 fix2"; do
+    set -- $arm
+    echo "$f $2 $1 conclusions=$(env $1 $D/bin/$2 --threads 1 $D/data/dev/$f.owl 2>/dev/null | grep '^{' | jq -c '[.conclusions]')" >> $O
+  done
+done
+sed -e "s|O=\$D/out/x7192;|O=\$D/out/y7192;|" -e "s/bin=fix; e=X=1/bin=fix2; e=X=1/" $D/three7192.sh > $D/four7192.sh
+bash $D/four7192.sh
+echo PIPELINE7-DONE > $D/out/pipeline7.done

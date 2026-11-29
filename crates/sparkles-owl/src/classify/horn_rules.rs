@@ -137,10 +137,14 @@ enum Member {
 /// run leaves out: 0 runs the rules as they were, 1 leaves out work that changes no
 /// conclusion, which is R7's search for a pair when the predecessor that triggers it is
 /// not a real predecessor that a restriction counts, the checks of the run's bounds after
-/// a search that did nothing, and the copies of a context's at-most restrictions, and 2,
-/// the default, also passes over a link that the Horn rules give a context beside a
+/// a search that did nothing, and the copies of a context's at-most restrictions, 2 also
+/// passes over a link that the Horn rules give a context beside a
 /// link to the same context by a subrole, in a run with individuals, and R6's core for a
-/// predecessor that is the successor itself. `SPARKLES_HORN_RULES` sets it, for the comparison of the forms.
+/// predecessor that is the successor itself, 3 also sends a successor no `RealBack`
+/// along a link that no at-most restriction counts ([`real_back_along`]), and 4 also sends
+/// `owl:Thing` and the individuals no `Real` from the rule of an existential restriction
+/// ([`Sink::real_from_start`]), the default.
+/// `SPARKLES_HORN_RULES` sets it, for the comparison of the forms.
 #[inline]
 pub fn spare() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -148,8 +152,18 @@ pub fn spare() -> u8 {
         std::env::var("SPARKLES_HORN_RULES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2)
+            .unwrap_or(4)
     })
+}
+
+/// Whether a context with an instance tells a successor linked by `r` that it is real
+/// (`RealBack`). R7 reads it at the successor only of a predecessor that an at-most
+/// restriction counts, which a link by a role that [`HornIx::uncounted`] lists never is,
+/// at the successor or at a context that stands for the same element and takes the link
+/// by the same role, so from level 3 the link carries none (roadmap item 1025).
+#[inline]
+pub fn real_back_along(ix: &Index, r: Role) -> bool {
+    spare() < 3 || ix.horn.as_ref().is_none_or(|h| h.counts_back(r))
 }
 
 /// The at-most restriction at `i` of a context's list, when it has that many. The rules
@@ -507,7 +521,9 @@ pub fn succ<S: Sink>(
     // to a successor it created
     if st.real && !sent {
         out.send(n, Concl::Real(me));
-        out.send(n, Concl::RealBack(me));
+        if real_back_along(ix, r) {
+            out.send(n, Concl::RealBack(me));
+        }
     }
     let h = hs(st);
     for &b in &h.fills {
@@ -1254,13 +1270,15 @@ pub fn derived_nominal<S: Sink>(ix: &Index, me: Ex, st: &mut State, n: Ex, out: 
 
 /// The context becomes real: its individuals take its loops and Horn successors, and its
 /// successors learn that a predecessor is real.
-pub fn became_real<S: Sink>(me: Ex, st: &State, out: &mut S) {
+pub fn became_real<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) {
     if let Some(x) = &st.extra {
         for &n in &x.noms {
             send_own(st, n, out);
         }
-        for &(_, n) in &x.horn.succ.list {
-            out.send(n, Concl::RealBack(me));
+        for &(r, n) in &x.horn.succ.list {
+            if real_back_along(ix, r) {
+                out.send(n, Concl::RealBack(me));
+            }
         }
     }
 }
@@ -1457,6 +1475,12 @@ fn r7_spare<S: Sink>(ix: &Index, me: Ex, st: &mut State, only: Option<Ex>, out: 
                 return;
             }
             if roles.inv(*r).is_some_and(|i| roles.sub(i, s)) {
+                // the links that carry realness are those of the roles a restriction of
+                // the index counts, the context's own among them
+                debug_assert!(
+                    ix.horn.as_ref().is_none_or(|h| h.counts_back(*r)),
+                    "an at-most restriction counts a link whose role carries no realness"
+                );
                 for &m in &srcs.list {
                     if !read(1, out) {
                         return;
@@ -1697,6 +1721,7 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: true,
             dead: Vec::new(),
+            uncounted: Vec::new(),
         }));
         (ix, cs)
     }
@@ -1746,6 +1771,7 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: false,
             dead: Vec::new(),
+            uncounted: Vec::new(),
         }));
         (ix, me, n)
     }
@@ -1817,6 +1843,7 @@ mod tests {
             base: ix.horn.as_ref().unwrap().base,
             dominate: false,
             dead: Vec::new(),
+            uncounted: Vec::new(),
         }));
         let mut st2 = State::default();
         let mut out = Polled::new();
@@ -1841,6 +1868,7 @@ mod tests {
                 base: ix.horn.as_ref().unwrap().base,
                 dominate: false,
                 dead: Vec::new(),
+                uncounted: Vec::new(),
             }));
             let over = under && pass;
             let mut st3 = State::default();
@@ -2136,6 +2164,7 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: false,
             dead: Vec::new(),
+            uncounted: Vec::new(),
         }));
         let state = |real: bool| {
             let mut st = State {
@@ -2191,6 +2220,7 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: false,
             dead: Vec::new(),
+            uncounted: Vec::new(),
         }));
         // a is its own successor by three roles, each with a filler of its own and one
         // that all three share
@@ -2243,6 +2273,7 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: false,
             dead: Vec::new(),
+            uncounted: Vec::new(),
         }));
         // a has itself and three classes as successors by one role, and four at-most
         // restrictions on the role, each of which counts all of them
@@ -2303,6 +2334,7 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: false,
             dead: Vec::new(),
+            uncounted: Vec::new(),
         }));
         // each role has an at-most restriction of its own, with an individual and a class
         // as its successors, so each restriction merges into a target of its own
@@ -2405,6 +2437,7 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: true,
             dead: Vec::new(),
+            uncounted: Vec::new(),
         }));
         let mut st = State::default();
         let mut out = Checks::new(usize::MAX);
@@ -2473,6 +2506,7 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: true,
             dead: Vec::new(),
+            uncounted: Vec::new(),
         }));
         let mut st = State::default();
         for &m in &parts {

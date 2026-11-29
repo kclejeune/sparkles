@@ -2415,9 +2415,9 @@ impl<'a> World<'a> {
             global.with(e, &mut |st, _| {
                 init = true;
                 for &s in &st.subs {
-                    if let Node::Exist(..) = ix.head(s).node {
+                    if let Node::Exist(r, _) = ix.head(s).node {
                         out.push((ix.head(s).succ, Concl::Real(REAL_ROOT)));
-                        if horn {
+                        if horn && super::horn_rules::real_back_along(ix, r) {
                             out.push((ix.head(s).succ, Concl::RealBack(e)));
                         }
                     }
@@ -2428,9 +2428,11 @@ impl<'a> World<'a> {
                 if let Some(x) = &st.extra
                     && horn
                 {
-                    for &(_, n) in &x.horn.succ.list {
+                    for &(r, n) in &x.horn.succ.list {
                         out.push((n, Concl::Real(REAL_ROOT)));
-                        out.push((n, Concl::RealBack(e)));
+                        if super::horn_rules::real_back_along(ix, r) {
+                            out.push((n, Concl::RealBack(e)));
+                        }
                     }
                     for &n in &x.noms {
                         for &l in &st.loops {

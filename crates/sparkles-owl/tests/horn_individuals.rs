@@ -1145,3 +1145,115 @@ fn incremental_add_and_remove_of_at_least_above_one_beside_individuals() {
     };
     assert_eq!(pairs(&out), pairs(&fresh_out));
 }
+
+// Roadmap item 1025: a link carries the realness of its source only when an at-most
+// restriction of the index counts a predecessor linked by its role, and the rule of an
+// existential restriction tells an individual or owl:Thing nothing it has known since its
+// initialization. R7 must still pair every real predecessor that a restriction counts.
+
+#[test]
+fn r7_pairs_a_predecessor_linked_by_a_counted_and_an_uncounted_role() {
+    // A reaches a by q, which no restriction counts, and by the inverse functional r
+    check(
+        "SubClassOf(:A ObjectSomeValuesFrom(:q ObjectOneOf(:a)))
+         SubClassOf(:A ObjectSomeValuesFrom(:r ObjectOneOf(:a)))
+         SubClassOf(:B ObjectSomeValuesFrom(:r ObjectOneOf(:a)))
+         SubObjectPropertyOf(ObjectInverseOf(:q) :t)
+         InverseFunctionalObjectProperty(:r)
+         ClassAssertion(:B :b)
+         ClassAssertion(:P :b)",
+        &[("A", "B"), ("A", "P")],
+        &[("B", "A"), ("P", "A")],
+    );
+}
+
+#[test]
+fn r7_pairs_a_predecessor_linked_by_a_subrole_of_a_counted_role() {
+    // p is under the inverse functional r, so every A is b
+    check(
+        "SubClassOf(:A ObjectSomeValuesFrom(:p ObjectOneOf(:a)))
+         SubObjectPropertyOf(:p :r)
+         SubClassOf(:B ObjectSomeValuesFrom(:r ObjectOneOf(:a)))
+         InverseFunctionalObjectProperty(:r)
+         ClassAssertion(:B :b)
+         ClassAssertion(:P :b)",
+        &[("A", "B"), ("A", "P")],
+        &[("B", "A"), ("P", "A")],
+    );
+}
+
+#[test]
+fn r7_pairs_a_predecessor_whose_link_reaches_the_individual_through_a_context() {
+    // A's link goes to C, which is a, so the context of C gives a the link
+    check(
+        "SubClassOf(:A ObjectSomeValuesFrom(:r :C))
+         SubClassOf(:C ObjectOneOf(:a))
+         SubClassOf(:B ObjectSomeValuesFrom(:r ObjectOneOf(:a)))
+         InverseFunctionalObjectProperty(:r)
+         ClassAssertion(:B :b)
+         ClassAssertion(:P :b)",
+        &[("A", "B"), ("A", "P")],
+        &[("B", "A"), ("C", "A"), ("P", "A")],
+    );
+}
+
+#[test]
+fn r7_pairs_the_predecessors_of_an_at_most_restriction_that_comes_last() {
+    // a is Q only once b's link reaches it, and only then counts its predecessors
+    check(
+        "SubClassOf(:A ObjectSomeValuesFrom(:r ObjectOneOf(:a)))
+         SubClassOf(:B ObjectSomeValuesFrom(:r ObjectOneOf(:a)))
+         ClassAssertion(:B :b)
+         ClassAssertion(:P :b)
+         SubClassOf(ObjectSomeValuesFrom(ObjectInverseOf(:r) :B) :Q)
+         SubClassOf(:Q ObjectMaxCardinality(1 ObjectInverseOf(:r)))",
+        &[("A", "B"), ("A", "P")],
+        &[("B", "A"), ("A", "Q"), ("P", "A")],
+    );
+}
+
+#[test]
+fn a_predecessor_that_holds_the_filler_late_is_singular_and_counts_its_own_predecessors() {
+    // A holds F through a chain, is b by the qualified restriction of a, and then
+    // counts its own predecessors by s, of which d is one through b
+    check(
+        "SubClassOf(ObjectOneOf(:a) ObjectMaxCardinality(1 ObjectInverseOf(:r) :F))
+         SubClassOf(:A ObjectSomeValuesFrom(:r ObjectOneOf(:a)))
+         SubClassOf(:A :G)
+         SubClassOf(:G :H)
+         SubClassOf(:H :F)
+         SubClassOf(:B ObjectSomeValuesFrom(:r ObjectOneOf(:a)))
+         ClassAssertion(:B :b)
+         ClassAssertion(:F :b)
+         ClassAssertion(:P :b)
+         SubClassOf(:A ObjectMaxCardinality(1 ObjectInverseOf(:s)))
+         SubClassOf(:C ObjectSomeValuesFrom(:s :A))
+         ObjectPropertyAssertion(:s :d :b)
+         ClassAssertion(:D :d)",
+        &[("A", "B"), ("A", "P"), ("C", "D")],
+        &[("B", "A"), ("C", "A"), ("D", "C")],
+    );
+}
+
+#[test]
+fn r7_reads_the_realness_of_the_source_of_a_composed_link_that_an_at_most_restriction_counts() {
+    // b reaches a by the chain p ∘ q ⊑ t⁻, so a has b as a t-successor, and t is under s
+    // through the top property. The composed link carries no realness of b, which a
+    // reads only from b's direct link by u, a role that no at-most restriction counts.
+    // With c a k-successor of a by the same s, ≤1 s at a makes b and c the same, which
+    // their difference contradicts.
+    let (out, ex) = run("SubObjectPropertyOf(owl:topObjectProperty :s)
+         SubObjectPropertyOf(ObjectPropertyChain(:p :q) ObjectInverseOf(:t))
+         SubClassOf(ObjectOneOf(:a) ObjectMaxCardinality(1 :s))
+         ObjectPropertyAssertion(:p :b :x)
+         ObjectPropertyAssertion(:q :x :a)
+         ObjectPropertyAssertion(:u :b :a)
+         SubClassOf(ObjectOneOf(:c) ObjectSomeValuesFrom(ObjectInverseOf(:k) ObjectOneOf(:a)))
+         DifferentIndividuals(:b :c)
+         DisjointObjectProperties(:l :m)
+         SubObjectPropertyOf(:unused :l)
+         SubObjectPropertyOf(:unused :m)");
+    assert!(ex.is_empty(), "left out: {ex:#?}");
+    assert_eq!(out.stats.tier, Tier::Horn, "the Horn rules ran");
+    assert_eq!(out.consistency, Consistency::Inconsistent);
+}

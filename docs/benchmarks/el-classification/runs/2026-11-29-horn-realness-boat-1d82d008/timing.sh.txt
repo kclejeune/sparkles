@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# timing.sh OUT ROUNDS "FILES" "ARMS": alternating rounds on the worker, one process per arm, file
+# and thread count with --repeat 5. An arm is NAME=BIN:LEVEL (LEVEL - leaves SPARKLES_HORN_RULES unset,
+# el runs the EL rules alone with --el-only).
+# Odd rounds run the arms in the given order, even rounds reversed.
+set -u
+D=$HOME/lanes/wc-1025
+OUT=$D/out/$1; mkdir -p $OUT
+ROUNDS=$2; FILES=$3; ARMS=$4
+{ echo "host=$(hostname) start=$(date -Is)"; uptime; free -g; for a in $ARMS; do b=${a#*=}; sha256sum $D/bin/${b%%:*}; done; } > $OUT/before.txt
+rev() { local out=""; for x in $1; do out="$x $out"; done; echo $out; }
+for round in $(seq 1 $ROUNDS); do
+  order=$ARMS; [ $((round % 2)) -eq 0 ] && order=$(rev "$ARMS")
+  for f in $FILES; do
+    for t in 1 4; do
+      for a in $order; do
+        name=${a%%=*}; b=${a#*=}; bin=${b%%:*}; lvl=${b#*:}
+        mkdir -p $OUT/r$round/$name
+        e=X=1; flag=""
+        case $lvl in -) ;; el) flag=--el-only;; *) e=SPARKLES_HORN_RULES=$lvl;; esac
+        env $e systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
+          timeout 900 $D/bin/$bin $flag --threads $t --repeat ${REPEAT:-5} $D/data/dev/$f.owl > $OUT/r$round/$name/$f.t$t.json 2> $OUT/r$round/$name/$f.t$t.err
+        echo "r$round $name $f t$t status=$?" >> $OUT/log.txt
+      done
+    done
+  done
+done
+{ echo "end=$(date -Is)"; uptime; } > $OUT/after.txt
+echo TIMING-DONE >> $OUT/log.txt

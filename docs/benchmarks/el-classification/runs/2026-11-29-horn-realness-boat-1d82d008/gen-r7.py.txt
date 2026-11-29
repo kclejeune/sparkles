@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Writes small Horn ontologies for roadmap item 1025's differential run: the dl603
+generator with a family that weights nominals, at-most restrictions, inverse
+functionality, subroles and role assertions, so that R7 sees predecessors linked by
+several roles, links forwarded through contexts that derive an individual and at-most
+restrictions that arrive late.
+
+Usage: gen-r7.py DIR [COUNT] [SEED]
+"""
+import random
+import sys
+
+sys.path.insert(0, "crates/sparkles-owl/tests/fixtures/dl603")  # run from the repository root
+import generate as g  # noqa: E402
+
+g.FAMILIES["horn-r7"] = (
+    ["max1", "nominal", "forall", "nominal", "max1"],
+    ["horn", "horn", "role_sub", "role_sub", "role_inverse_sub", "inverses",
+     "inverse_functional", "inverse_functional", "functional", "role_disjoint",
+     "asymmetric", "range", "domain", "class_assertion", "role_assertion",
+     "role_assertion", "role_assertion", "different"],
+    True,
+)
+
+d = sys.argv[1]
+count = int(sys.argv[2]) if len(sys.argv) > 2 else 300
+seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1025
+r = random.Random(f"{seed}:horn-r7")
+for n in range(count):
+    with open(f"{d}/horn-r7-{n:03}.ofn", "w") as f:
+        f.write(g.random_case("horn-r7", r, n))

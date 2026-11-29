@@ -1,0 +1,195 @@
+{
+  "suite": "horn-realness",
+  "item": 1025,
+  "host": "Boat bx_zx96ejd8, 8 vCPU AMD EPYC, 16 GB, approximate timings that decide nothing",
+  "source": {
+    "base": "e45808db99339ea7df368648b85d13d391d3002b",
+    "levels": "063dcda4 adds levels 3 and 4 of SPARKLES_HORN_RULES with default 4",
+    "level5_experiment": "9d15a0b57f94541b615c71d1ac125d0d19813535, reverted in 28659c7b",
+    "final": "1d82d0082ed9a76e8dc82ab1e88971812def0977",
+    "levels_build": "tip, the uncommitted levels 2 to 5 on e45808db, sha256 prefix 0dfdff26b6ce3d82; its level 5 counts match tip9d15's within 0.01%"
+  },
+  "binaries_sha256": {
+    "base (e45808db)": "01c03411f94ba805cb6243116ac24eb3ea916f1fd2971f7fc6625ce800006cd2",
+    "tip9d15 (9d15a0b5, levels 2 to 5, default 5)": "5b0f8da2f8d24d3f4b27e7028c3e6af23203e024db5328324b4233ed272a4349",
+    "fin (1d82d008, default 4)": "e191350488f579c8cb3dd13b9acfce37c51df5daedb0af7234eb0fc374e83c34",
+    "fin-da (1d82d008 with CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true)": "982840b6166b2ad7b9c5a2685b6622acb9fd2e30d8b96d167d4ab29403429019"
+  },
+  "method": "Rust 1.99.1 from rust-toolchain.toml, Mr. Boxington 1.29.1, mbx build --release -p sparkles-owl --example el_classify on the worker from clean source at each commit, and the diagnostic and uncommitted-levels builds from the base with their changes (build.sh.txt, builds.txt). Timing runs (timing.sh.txt) run one process per arm, file and thread count in a 12 GiB scope with --repeat 5 or 11, the arms in the given order in odd rounds and reversed in even ones. summ.py.txt gives the median over all classifications of a side, the median of the paired round ratios and the rounds where the arm was faster. sat.py.txt gives the median stage times of the last classification. Instruction counts are perf stat -e instructions:u of a one-thread process with --repeat 1 and --repeat 6, and per classification is the difference divided by five. Parity sweeps (sweep.sh.txt, gsweep.sh.txt, csweep.sh.txt, cmp.py.txt) compare the sorted taxonomy hash, tier, completeness and one-thread conclusions of two arms in a 5 GiB scope, and ore_ont_7192 ran in a 13 GiB scope. The ORE dev set is the 207 files of dev-files.sha256.txt and holds no file of the sealed held-out third. The diagnostic patches were never committed.",
+  "runs": {
+    "timeA": "invalid: the worker was in a slow state, with 390 to 910 ms classifications of ore_ont_4510 within one process; not used",
+    "timeB": "controls, base against tip9d15, 6 rounds, repeat 5",
+    "timeC": "levels 2 to 5 of tip9d15 and base, 10 rounds, repeat 11, against level 2",
+    "timeD": "levels 5 and 2 of tip9d15 and --el-only of both binaries, 6 rounds, repeat 11, stage times",
+    "timeE": "base, fin, fin at level 2 and fin --el-only on the four assertion-heavy files, 8 rounds, repeat 11",
+    "timeF": "base against fin on five further changed files, 6 rounds, repeat 5",
+    "timeG": "base against fin on seven unchanged files, 6 rounds, repeat 5",
+    "timeH": "base against fin on ore_ont_9855 and ore_ont_4755, 10 rounds, repeat 11"
+  },
+  "results": {
+    "ore_ont_4510_conclusions_one_thread": {
+      "base": 2043911,
+      "level3": 1900663,
+      "final": 1758388,
+      "el_only": 1146258
+    },
+    "instructions_per_classification_final_over_base": {
+      "ore_ont_4510": 0.953,
+      "ore_ont_12901": 0.955,
+      "ore_ont_14375": 0.955,
+      "ore_ont_10951": 0.955
+    },
+    "time_one_thread_final_over_base": {
+      "ore_ont_4510": 0.949,
+      "ore_ont_12901": 0.967,
+      "ore_ont_14375": 0.952,
+      "ore_ont_10951": 0.961
+    },
+    "time_four_threads_final_over_base": {
+      "ore_ont_4510": 0.996,
+      "ore_ont_12901": 0.974,
+      "ore_ont_14375": 0.988,
+      "ore_ont_10951": 1.056
+    },
+    "horn_over_el_saturation_one_thread": {
+      "ore_ont_4510": [
+        2.38,
+        2.18
+      ],
+      "ore_ont_12901": [
+        2.63,
+        2.39
+      ],
+      "ore_ont_14375": [
+        2.84,
+        2.35
+      ],
+      "ore_ont_10951": [
+        2.5,
+        2.28
+      ]
+    },
+    "parity": {
+      "dev_pairs_equal": 410,
+      "dev_pairs_differ": 0,
+      "dev_failed_in_both": [
+        "ore_ont_9881 invalid IRI",
+        "ore_ont_7192 past 5 GiB"
+      ],
+      "ore_ont_7192_13GiB": "same hash 116564162182aa0f and 80,566,604 conclusions on 1 and 4 threads",
+      "dev_files_with_fewer_conclusions": 51,
+      "dev_files_with_more_conclusions": 0,
+      "gen692_pairs_equal": 600,
+      "gen1025_pairs_equal": 600,
+      "debug_assertion_pairs_equal": 1302,
+      "debug_assertion_failures": 0,
+      "fixture_input_pairs_equal": 2700,
+      "fixture_inputs": 1350,
+      "fixture_inputs_with_fewer_conclusions": 153,
+      "fixture_reference_files_rejected_by_both": 2518
+    },
+    "mutations": "at HEAD (default 4): no RealBack along any role fails 2 unit + 10 integration tests; no Real to any successor in the global run fails 3 integration; ignoring superroles in the counted-role table fails 5 unit + 1 integration; reading the role in place of its inverse fails 5 unit + 10 integration. Before the revert, the level 5 propagation telling no one failed 7.",
+    "level5": "on the uncommitted build tip, 0.7 to 0.8% fewer instructions per classification than level 4; tip9d15 times against level 4 on both sides of 1; reverted",
+    "instructions_per_classification_by_level_fin": {
+      "ore_ont_4510": [
+        1962.6,
+        1892.2,
+        1872.1
+      ],
+      "ore_ont_12901": [
+        1522.4,
+        1470.1,
+        1454.4
+      ],
+      "ore_ont_14375": [
+        297.8,
+        287.4,
+        284.6
+      ],
+      "ore_ont_10951": [
+        141.6,
+        136.6,
+        135.2
+      ],
+      "unit": "millions, levels 2, 3, 4"
+    }
+  },
+  "files_sha256": {
+    "ana.py.txt": "af432144840c17d0d772e999d5cd6cc523c8d86c04f15bddbd624e9e45a483ec",
+    "build.sh.txt": "5526a1175dc31813a317da771bcf51c5cd5c45bc34aa52686bd7b0a8e604f63d",
+    "builds.txt": "f1fb4713b9fff2f99921ba9bf8d1965295f8913c3b83892cc4cfa8aa4d702d02",
+    "changed-files.txt": "298b92d14eadae1accc2c58146b736ffac5b29dd81d88930b97690d22ca7d783",
+    "changedda.log.txt": "557b303598bf21724b01cf577f5da2c49c55625bf281c7c9b532f0d93c4562e1",
+    "check2.sh.txt": "9ecbd846c38875991e17c63115c7cf7d2dc6d87cc585f7e60f1373273bd2a7b3",
+    "cmp.py.txt": "0830aee8649d04e5abd19099bf242c5ba4c26c2003b8baba285c4ef6e3d7d772",
+    "conclusions-final-level3.txt": "fe63300e3297befb6776307be30dbdebe0dc9489125cf32fc32257ffdc2aad3c",
+    "csweep.sh.txt": "e5d64563e52f2bbd16b855836120e4f4b2665281a23558bd498005ef3e19d8de",
+    "dev-files.sha256.txt": "40d168f4920b545f890553a8715a658836a4daaea0c9d1cdaaac17af09bb3a1c",
+    "diag.patch.txt.gz": "b7781f54df9b27865d478e3e36fc851fe6695269dff234b3e1155f7559cecfe7",
+    "diag2.patch.txt.gz": "f716f9f19247ee56c80c411d6ea5be51e6069b5373b1893b001c5e002e105c05",
+    "fixtures.log.txt.gz": "963ac5074487c2ddbbb32d4ab7837ac501736a855889149d760bac3a2ea5be0e",
+    "fsweep.sh.txt": "3e3c5518dca0eb48d08f186659eefdc5383428887ad44daed0ffeaaf8bc47da7",
+    "fulltest.sh.txt": "466333a8d878139a4c80b4d0d30b890eec3ab3a00df5fc0bfc583e8a5e563323",
+    "gen-horn.py.txt": "5d3e73ad0ad67b2622e2e1789194e572bb9c7fa39c9e6ed3d985e33a3b350d55",
+    "gen-r7.py.txt": "0907edf1135ae8ab45a473103f6e1a823e3a37b11bb0bdeb0cf5b64e4ae5fce2",
+    "gen1025-files.sha256.txt": "90ef9347439c1a83492237da86a7f4315988af8f9d7c9c86f2c0e47a8bdb39ee",
+    "gen1025.log.txt": "91fb40be64f4185a45b3e96e35475e8ba2b67f72f8b93a0cdd3e48ef958202b3",
+    "gen1025b.log.txt": "71b2792cfdfc978300f138ecad390874624979214ef112c9da648d53e0d64b10",
+    "gen1025da.log.txt": "e7fef69dcc69264cd43026dcf965c2b6a0a3b823788f1e514e5cd3883218cb97",
+    "gen692-files.sha256.txt": "c3de9b8d19be45c266b1c9697aeac0c7ced75d4abb78bd614afbb83309e75df9",
+    "gen692.log.txt": "5cdcc7d57e6aa7dd44a338df201c18cbb1f0f50cdcac85afb1abcf2bb56ea54a",
+    "gen692b.log.txt": "a0fb442b182754e6a4570fbc176e15e57aab60cc78da0bdf38023e57b2cd0a0f",
+    "gen692da.log.txt": "21a8aeb37c28bcdd1dd8443b8dc3858fb33d08e8fb58858f39652d784822a8ea",
+    "gsweep.sh.txt": "4481cf5a4dfaea0e611385be09ba8e368322ef50a6719af319b395f0139dcf55",
+    "instructions-base-9d15a0b5.txt": "65ebee48a0d2eb2419ec7307a5773b058fa9591b019d34d9448813906e38ce34",
+    "instructions-final.txt": "de92925a09ed3390e663d85df5aec19c10b809e4265bd2a6154730f1b2cdb74f",
+    "instructions-levels.txt": "0def4e9979179d0ba0a32779050d0f45e937c3b6e4aa28bc82c793103d9d2576",
+    "mutate-final.log.txt": "e59b0deb71b5cb848d0893918938a95b40f300b6de93f6e05819293d98768c02",
+    "mutate-final.sh.txt": "4cc592ef3dd926828b72d7a272bb0ec2070116256fbabaf123facbb766d67ad5",
+    "mutate-level5-tree.log.txt": "3f24d7ee5c32f71fd4b83d1ddb22080c9e0316457ddb447a5d713183dd841f20",
+    "mutate-level5-tree.sh.txt": "cfcbf78cc11d78e06a48f2988488a9c0a98ebaaf25db336dfe72dea861c268c5",
+    "one7192.sh.txt": "ebc5ef5cf22a3c8d3daf3162f5237a12e3f22d668200524294552668e97c9116",
+    "ore_ont_7192-final.log.txt": "508d64a946e08c46c43698cd7a936d1e36c2ba1d25e91d9e3f998bf3500d37e7",
+    "ore_ont_7192-tip9d15.log.txt": "b178aa5f340d8dbf38bccb8fb3f18ef4264ab0ce8411ed7b5adcecf447d61c7b",
+    "pipeline.sh.txt": "3b46504e1c59a787907ce281a374d2c1036270bf7db68c19239c75ab5a27b1b8",
+    "pipeline2.sh.txt": "80fe8f9e22185a49ee35231376b1ba4ab2cd807a94007829a888259a05901b4d",
+    "pipeline3.sh.txt": "9c386f520978690fc4c0c0aafdcb4864413ab7c1833f6814d36b48f820a724ed",
+    "pipeline4.sh.txt": "4eb54c84337ea07d208a8b9da3e0ba8126c2170d4628caf907be42df67ff587a",
+    "sat.py.txt": "8a828b1439dfb381d9539f44255b0e33783c5b099cda394f02cb6a646e3ea8b6",
+    "summ.py.txt": "e9d771ddd17c2d828bea1c824be515a2f7254c39e5c0762cd1bac7c8f3f3ff94",
+    "sweep.sh.txt": "3229792893d6455cbff3c310bcb45e8c3f280ca46a164a0caf13203fe268f21a",
+    "sweep1.log.txt": "fb7c8deb18bcf8422ea813c45d754547117b2c2d2f8ff357bbbcb4def98dc4c5",
+    "sweep2.log.txt": "d37f2d3849c7d644f76a3f81041e8b7c4d527237b875b01631cabb1d4762eb6b",
+    "timeB.stages.txt": "8d09c1644fed8307eda604da2830bb6eaff4f6bb08ade47594f25fd055ae1e1e",
+    "timeB.summary.txt": "37db9af3819460ae094e789f2ea60a3422e46b08279a02c0fe439223629d936f",
+    "timeC.stages.txt": "f101800aaddc940b5d8e3c4a5cc4e88cb88fd2e5fbbca01b6f1213bb0f9e4376",
+    "timeC.summary.txt": "2b9490afafbb456d960bf7a533d809aeba6d1029b5bb1c2db1e37753ae83cf29",
+    "timeD.stages.txt": "5fa78695d5b547cbd0806447bb0fe50e399a58e096e79a5378938bac08ce475d",
+    "timeD.summary.txt": "ab4e2a6c57b28cdb4264ddc97f767213592a82b8a988030e4a4c3dbef7b323fc",
+    "timeE.stages.txt": "79c40e24663475f58d7c06134a021388cdce776d673eee6ee7b30e024ea1f577",
+    "timeE.summary-l2.txt": "b143f3e09295bb838a4191aa5d39c39ec440b40ee3bf45338775f74a90f81854",
+    "timeE.summary.txt": "e2edede016ad54658c13c2d4f39187813ce9c3d9494a5782a575a07cf1ce070f",
+    "timeF.stages.txt": "3c1ec972ed635b766de734f0fa4dbf856c3b3468c7ad0202bd7d7ed6a78f3ea3",
+    "timeF.summary.txt": "c60e9b185a171b90b4604d6e3ad5382c227f9f3216cfa0c768bd99f0384cd566",
+    "timeG.stages.txt": "fa85906f8d6f700d5c57f72f72045ffa38a66a39da16045594cb5629bea8e79b",
+    "timeG.summary.txt": "6c28c20667662e5ae65f764bf6db7dc2c7465adce865fc71de90a112762eb9a8",
+    "timeH.stages.txt": "dad9a0ac543d7d40b176d7cef303ef5b28ba687eae9fff3b04cbaf6e555dea06",
+    "timeH.summary.txt": "df99964bc1c55a7d040e387c0b0a278c5fe3e46c9b0f90546fa7c01661dfded5",
+    "timing.sh.txt": "09339cf4f34f203ef14df8ecc25d3a6b3bdeaae0ab8d064d07a2d2e925ea686e",
+    "two7192.sh.txt": "6a810ea5fea2776957dcc80fbe1e688c85baf84fc048f977e4e48585135dfcd1"
+  },
+  "files_described": {
+    "instructions-levels.txt": "per-classification instructions of levels 2 to 5 of the uncommitted build tip (0dfdff26)",
+    "instructions-base-9d15a0b5.txt": "base against tip9d15, and process counts of levels 2 and 5 of tip9d15 on three unchanged files",
+    "instructions-final.txt": "base, fin and fin at levels 2 and 3 on sixteen files",
+    "conclusions-final-level3.txt": "one-thread conclusions of fin at level 3 on the four files",
+    "fixtures.log.txt.gz": "base against fin on every .ofn of crates/sparkles-owl/tests/fixtures at 1 and 8 threads (fsweep.sh.txt)",
+    "mutate-final.log.txt": "mutations at HEAD abd67da7, crates tree 9683ca15, default level 4 (mutate-final.sh.txt)",
+    "mutate-level5-tree.log.txt": "earlier mutations of the tree at default level 5 before the revert (mutate-level5-tree.sh.txt)",
+    "ore_ont_7192-final.log.txt": "base against fin in a 13 GiB scope",
+    "ore_ont_7192-tip9d15.log.txt": "base against tip9d15 in a 13 GiB scope",
+    "diag.patch.txt.gz": "diagnostic counters by conclusion kind, never committed",
+    "diag2.patch.txt.gz": "diag.patch plus counters of the singular propagation, never committed"
+  },
+  "note": "Trailing whitespace was stripped from the text copies, and the two diagnostic patches are gzipped to keep their context lines."
+}

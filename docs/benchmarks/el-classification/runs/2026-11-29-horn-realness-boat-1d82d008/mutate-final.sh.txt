@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# mutate2.sh: at the final HEAD (default level 4), breaks each kept pruning in turn and runs the
+# tests that must catch it, then restores the checkout.
+set -u
+cd ~/lanes/wc-1025/wt
+export PATH=$HOME/.local/share/mise/installs/mr-boxington/1.29.1:$HOME/.cargo/bin:$PATH
+echo "# HEAD $(git rev-parse HEAD) dirty=$(git status --porcelain | wc -l)"
+H=crates/sparkles-owl/src/classify/horn_rules.rs; S=crates/sparkles-owl/src/classify/saturate.rs; I=crates/sparkles-owl/src/classify/index.rs
+run() {
+  echo "  diff: $(git diff --stat | tail -1)"
+  systemd-run --user --scope -q -p MemoryMax=10G -p MemorySwapMax=1G -p OOMPolicy=continue \
+    mbx test -j 6 -p sparkles-owl --lib horn_delivery_tests > /tmp/m-unit.log 2>&1
+  echo "  unit exit $?: $(grep -E '^test .*FAILED' /tmp/m-unit.log | sed 's/test classify::saturate::horn_delivery_tests:://' | tr '\n' ' ') $(grep '^test result' /tmp/m-unit.log)"
+  systemd-run --user --scope -q -p MemoryMax=10G -p MemorySwapMax=1G -p OOMPolicy=continue \
+    mbx test -j 6 -p sparkles-owl --test horn_individuals > /tmp/m-hi.log 2>&1
+  echo "  horn_individuals exit $?: $(grep -E '^test .*FAILED' /tmp/m-hi.log | sed 's/^test //' | tr '\n' ' ') $(grep '^test result' /tmp/m-hi.log)"
+  git checkout -q -- crates
+}
+rep() { python3 - "$1" "$2" "$3" <<'PY'
+import sys
+p,a,b=sys.argv[1:]; s=open(p).read(); assert s.count(a)==1, (p,a); open(p,'w').write(s.replace(a,b))
+PY
+}
+echo "M0: unmutated"; run
+echo "M1: real_back_along filters every role"
+rep $H "spare() < 3 || ix.horn.as_ref().is_none_or(|h| h.counts_back(r))" "spare() < 3 || (ix.horn.is_none() && r == r)"; run
+echo "M2: the global run sends no Real from the existential rule to any context"
+rep $S "&& (n == TOP || matches!(ix.head(n).node, Node::Nominal(_)))" "&& (n == n || matches!(ix.head(n).node, Node::Nominal(_)))"; run
+echo "M4: the table of counted roles ignores the roles above the inverse"
+python3 - $I <<'PY'
+import sys,re
+p=sys.argv[1]; s=open(p).read()
+a="""                is_most(i)
+                    || roles
+                        .sup
+                        .get(i as usize)
+                        .is_some_and(|v| v.iter().any(|&s| is_most(s)))"""
+assert s.count(a)==1; open(p,'w').write(s.replace(a,"                is_most(i)"))
+PY
+run
+echo "M5: the table of counted roles reads the role itself in place of its inverse"
+rep $I "!roles.inv(r).is_some_and(|i| {" "!Some(r).is_some_and(|i| {"; run
+git status --porcelain | wc -l
+echo MUTATE-DONE
