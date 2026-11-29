@@ -70,14 +70,13 @@ pub fn replace_in_place(
     // directory on disk), durably journal the predecessor's identity before catalog
     // publication so cleanup replays on startup if this process stops before `forget`
     // completes or if the registry commit is indeterminate.
-    let staged_id = staged_dataset_id(restored);
     let pending_old_id = match st.catalog.get(name).map(|d| d.dataset_id()) {
         Some(old_id)
-            if staged_id != Some(old_id)
-                && st
-                    .governance
-                    .has_records_for(old_id)
-                    .map_err(|e| BackupError::new(Code::Internal, format!("{e:?}")))? =>
+            if st
+                .governance
+                .has_records_for(old_id)
+                .map_err(|e| BackupError::new(Code::Internal, format!("{e:?}")))?
+                && staged_dataset_id(restored) != Some(old_id) =>
         {
             st.governance
                 .record_pending_forget(name, old_id)
