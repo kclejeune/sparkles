@@ -416,6 +416,11 @@ fn apply_table<T: Copy + Ord>(
             *garbage += old - new;
             s.start
         } else {
+            // a list that does not fit lays the array out again with some room to spare
+            // rather than letting it double
+            if flat.len() + new > flat.capacity() {
+                relayout(heads, flat, garbage, &span, new);
+            }
             let at = u32::try_from(flat.len()).map_err(|_| Miss::Uncovered)?;
             flat.extend_from_slice(&list);
             *garbage += old;
@@ -441,7 +446,21 @@ fn compact<T: Copy>(
     if *garbage == 0 || *garbage * 2 <= flat.len() {
         return;
     }
-    let mut out = Vec::with_capacity(flat.len() - *garbage);
+    relayout(heads, flat, garbage, &span, 0);
+}
+
+/// Lays the lists of `table` out again in the order of the heads, with room for `more`
+/// entries and an eighth of the live ones beside them, so that a patch that spills a
+/// list neither doubles the array nor lays it out again at every edit.
+fn relayout<T: Copy>(
+    heads: &mut [Head],
+    flat: &mut Vec<T>,
+    garbage: &mut usize,
+    span: &impl Fn(&mut Head) -> &mut Span,
+    more: usize,
+) {
+    let live = flat.len() - *garbage;
+    let mut out = Vec::with_capacity(live + more + live / 8 + 64);
     for h in heads.iter_mut() {
         let s = *span(h);
         let at = out.len() as u32;
@@ -479,6 +498,19 @@ impl Index {
             || self.dt.is_some()
             || self.top_chain.is_some()
             || self.tops.iter().any(Option::is_some)
+        {
+            return Err(Miss::Uncovered);
+        }
+        // the expressions interned since the build, by the edit's normalization, take
+        // the heads of expressions without rules, which only those the patch covers do
+        if it.nodes[self.heads.len().min(it.nodes.len())..]
+            .iter()
+            .any(|n| {
+                !matches!(
+                    n,
+                    Node::Class(_) | Node::Conj(..) | Node::Exist(..) | Node::Top | Node::Bottom
+                )
+            })
         {
             return Err(Miss::Uncovered);
         }
@@ -618,6 +650,8 @@ impl Index {
             }
             ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads);
         }
+        // the accounting root that a build takes from the interner
+        ix.numeric_ledger = it.ranges.ledger.clone();
         Ok(())
     }
 

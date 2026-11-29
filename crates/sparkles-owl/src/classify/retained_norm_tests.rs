@@ -138,7 +138,11 @@ fn oracle(sat: &mut Saturation, now: &[AxiomKind]) {
     assert_eq!(out_a, out_b);
     // the index the step patched in place reads what a build over every axiom reads
     // (roadmap item 1365)
-    if let Some(ix) = orig.as_ref().filter(|ix| ix.counts.is_some()) {
+    assert!(
+        orig.as_ref().is_some_and(|ix| ix.counts.is_some()),
+        "a run that keeps its normalized axioms keeps the index's counts"
+    );
+    if let Some(ix) = orig.as_ref() {
         let nodes = sat.interner.len();
         let built = Index::build_counted(&ax_b, &mut sat.interner, None, &|| false, true)
             .expect("counted build");
@@ -2113,11 +2117,14 @@ fn randomized_class_edits_match_a_built_index() {
         }
         steps.dedup();
         let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+        // the edits name no new role and no individual, so every patched state patches
+        // the index too
         for threads in [1, 2] {
             let (norm, ix) = index_sequence(&base, &steps, threads);
-            assert!(
-                ix <= norm,
-                "seed {seed}: an index patch follows a patched state"
+            assert!(norm > 0, "seed {seed}: the edits patch");
+            assert_eq!(
+                ix, norm,
+                "seed {seed}: every patched state patches the index"
             );
         }
     }
