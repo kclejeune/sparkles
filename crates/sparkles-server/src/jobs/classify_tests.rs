@@ -108,7 +108,7 @@ async fn a_submitted_classification_runs_on_the_builtin_worker_alone() {
             .unwrap()
             .as_millis() as i64;
         assert!(waiting(&ds2, now));
-        run_once(&st2, &ds2, &AtomicBool::new(false));
+        run_once(&st2, &ds2, &Arc::new(AtomicBool::new(false)));
         assert!(!waiting(&ds2, now));
     })
     .await
@@ -172,7 +172,7 @@ async fn automatic_classification_debounces_and_coalesces_commits() {
         // a commit that arrives while the run waits is classified by it
         ontology(&ds, ":C rdfs:subClassOf :D .");
         let head = ds.store.head_commit().seq;
-        run_once(&st, &ds, &AtomicBool::new(false));
+        run_once(&st, &ds, &Arc::new(AtomicBool::new(false)));
         let checkpoint: ClassifyCheckpoint =
             serde_json::from_str(runs(&ds)[0].checkpoint.as_deref().unwrap()).unwrap();
         assert_eq!(checkpoint.commit, head);
@@ -315,9 +315,9 @@ async fn a_classify_run_needs_a_submitter_who_reads_every_graph() {
         .run;
     let (st2, ds2) = (st.clone(), ds.clone());
     tokio::task::spawn_blocking(move || {
-        run_once(&st2, &ds2, &AtomicBool::new(false));
-        run_once(&st2, &ds2, &AtomicBool::new(false));
-        run_once(&st2, &ds2, &AtomicBool::new(false));
+        run_once(&st2, &ds2, &Arc::new(AtomicBool::new(false)));
+        run_once(&st2, &ds2, &Arc::new(AtomicBool::new(false)));
+        run_once(&st2, &ds2, &Arc::new(AtomicBool::new(false)));
     })
     .await
     .unwrap();
@@ -353,6 +353,7 @@ async fn a_classify_run_needs_a_submitter_who_reads_every_graph() {
         payload: json!({"graph": ["urn:private"]}),
         debounce_seconds: None,
         max_delay_seconds: None,
+        activation: None,
     };
     crate::assist::write_file(&st, &ds, FILE, &serde_json::to_value(&setting).unwrap()).unwrap();
     let (s, j) = as_user("narrow", "GET", "/$/ontology/d/auto", None).await;
@@ -461,7 +462,7 @@ async fn a_changed_setting_classifies_the_head_again() {
         let mut pending = p2.lock();
         auto_tick(&st2, &mut pending, at(0));
         auto_tick(&st2, &mut pending, at(2));
-        run_once(&st2, &ds2, &AtomicBool::new(false));
+        run_once(&st2, &ds2, &Arc::new(AtomicBool::new(false)));
         auto_tick(&st2, &mut pending, at(3));
         auto_tick(&st2, &mut pending, at(20));
         assert_eq!(classify_runs(&ds2), 1, "the head is classified");
@@ -694,7 +695,7 @@ async fn a_setting_that_returns_to_an_earlier_value_runs_again() {
             let at = |s: u64| t0 + Duration::from_secs(s);
             for _ in 0..4 {
                 auto_tick(&st2, &mut pending, at(t));
-                run_once(&st2, &ds2, &AtomicBool::new(false));
+                run_once(&st2, &ds2, &Arc::new(AtomicBool::new(false)));
                 t += 2;
             }
             t
@@ -749,7 +750,7 @@ async fn a_fenced_run_does_not_hold_automatic_classification_back() {
         let mut pending = pending.lock();
         for t in 3..8 {
             auto_tick(&st, &mut pending, t0 + Duration::from_secs(t));
-            run_once(&st, &ds2, &AtomicBool::new(false));
+            run_once(&st, &ds2, &Arc::new(AtomicBool::new(false)));
         }
     })
     .await
@@ -779,4 +780,213 @@ async fn the_status_leaves_out_null_payload_members() {
     let (s, j) = call(&app, "GET", "/$/ontology/d/auto", None).await;
     assert_eq!(s, StatusCode::OK, "{j}");
     assert_eq!(j["payload"], json!({"threads": 2}), "{j}");
+}
+
+// Round 3 review regressions.
+
+/// Tick the automatic classification of `st` at the seconds `from..to` after `t0`, with
+/// a worker pass after each tick when `work` is set.
+async fn ticks(
+    st: &Arc<AppState>,
+    ds: &Arc<Dataset>,
+    pending: &Arc<parking_lot::Mutex<HashMap<String, Pending>>>,
+    t0: Instant,
+    from: u64,
+    to: u64,
+    work: bool,
+) {
+    let (st, ds, pending) = (st.clone(), ds.clone(), pending.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut pending = pending.lock();
+        for t in from..to {
+            auto_tick(&st, &mut pending, t0 + Duration::from_secs(t));
+            if work {
+                run_once(&st, &ds, &Arc::new(AtomicBool::new(false)));
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn tracked(pending: &Arc<parking_lot::Mutex<HashMap<String, Pending>>>) -> uuid::Uuid {
+    pending
+        .lock()
+        .values()
+        .next()
+        .and_then(|p| p.run)
+        .map(|(run, _)| run)
+        .expect("an automatic run was submitted")
+}
+
+fn runs_of(ds: &Dataset, definition: &str) -> Vec<sparkles::jobs::RunView> {
+    ds.dataset
+        .jobs()
+        .list(
+            &ListFilter {
+                definition: Some(definition.into()),
+                limit: Some(1000),
+                ..Default::default()
+            },
+            &Caller::builtin(),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cancelling_a_fenced_run_leaves_the_head_to_the_edited_definition() {
+    let (_dir, st, app, ds) = served().await;
+    put_auto(&app, json!({"enabled": true, "debounceSeconds": 1})).await;
+    ontology(&ds, "");
+    let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let t0 = Instant::now();
+    ticks(&st, &ds, &pending, t0, 0, 3, false).await;
+    let fenced = tracked(&pending);
+    let head = ds.store.head_commit().seq;
+    // an edit of the definition fences the queued run, and its cancellation is a control
+    // change that leaves the head where it was
+    put_definitions(
+        &app,
+        json!({
+            "classify": {"kind": "classify", "graphs": [TAXONOMY], "leaseMs": 120000},
+            "collect": {"kind": "quads", "graphs": ["urn:g"]}
+        }),
+    )
+    .await;
+    ds.dataset
+        .jobs()
+        .cancel(fenced, &Caller::builtin())
+        .unwrap();
+    assert_eq!(ds.store.head_commit().seq, head);
+    ticks(&st, &ds, &pending, t0, 3, 8, true).await;
+    let all = runs(&ds);
+    assert!(
+        all.iter()
+            .any(|r| r.id != fenced && r.state == RunState::Succeeded),
+        "the edited definition classified the head: {all:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_definition_replaced_by_another_kind_takes_no_automatic_run() {
+    let (_dir, st, app, ds) = served().await;
+    put_auto(&app, json!({"enabled": true, "debounceSeconds": 1})).await;
+    ontology(&ds, "");
+    let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let t0 = Instant::now();
+    ticks(&st, &ds, &pending, t0, 0, 3, false).await;
+    let queued = tracked(&pending);
+    // the same name now registers an ordinary definition that anyone may submit to
+    put_definitions(
+        &app,
+        json!({
+            "classify": {"kind": "quads", "graphs": [TAXONOMY]},
+            "collect": {"kind": "quads", "graphs": ["urn:g"]}
+        }),
+    )
+    .await;
+    ds.dataset
+        .update("INSERT DATA { <urn:x> <urn:p> 1 }")
+        .unwrap();
+    ticks(&st, &ds, &pending, t0, 3, 8, false).await;
+    let all = runs_of(&ds, "classify");
+    assert_eq!(all.len(), 1, "no ordinary run was submitted: {all:?}");
+    assert_eq!(all[0].id, queued);
+}
+
+#[tokio::test]
+async fn two_setting_changes_between_ticks_classify_again() {
+    let (_dir, st, app, ds) = served().await;
+    // a definition without a graph publishes its checkpoint alone, so the head stays
+    put_definitions(&app, json!({"classify": {"kind": "classify"}})).await;
+    ontology(&ds, "");
+    let head = ds.store.head_commit().seq;
+    let a = json!({"enabled": true, "debounceSeconds": 1, "payload": {"elOnly": false}});
+    let b = json!({"enabled": true, "debounceSeconds": 1, "payload": {"elOnly": true}});
+    put_auto(&app, a.clone()).await;
+    let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let t0 = Instant::now();
+    ticks(&st, &ds, &pending, t0, 0, 6, true).await;
+    assert_eq!(runs(&ds).len(), 1);
+    // B and then A again, with no pass of the worker between them
+    put_auto(&app, b).await;
+    put_auto(&app, a).await;
+    ticks(&st, &ds, &pending, t0, 6, 12, true).await;
+    assert_eq!(ds.store.head_commit().seq, head, "no run made a commit");
+    let all = runs(&ds);
+    assert_eq!(all.len(), 2, "the last change ran: {all:?}");
+    assert!(
+        all.iter().all(|r| r.state == RunState::Succeeded),
+        "{all:?}"
+    );
+    // a change of the timing alone keeps the activation
+    put_auto(
+        &app,
+        json!({"enabled": true, "debounceSeconds": 2, "payload": {"elOnly": false}}),
+    )
+    .await;
+    ticks(&st, &ds, &pending, t0, 12, 18, true).await;
+    assert_eq!(runs(&ds).len(), 2, "the timing alone runs nothing");
+    let (s, j) = call(
+        &app,
+        "PUT",
+        "/$/ontology/d/auto",
+        Some(json!({"enabled": true, "activation": "x"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+}
+
+#[tokio::test]
+async fn an_older_current_run_behind_fenced_runs_holds_the_tick_back() {
+    let (_dir, st, app, ds) = served().await;
+    put_auto(&app, json!({"enabled": true, "debounceSeconds": 1})).await;
+    ontology(&ds, "");
+    let first = json!({
+        "classify": {"kind": "classify", "graphs": [TAXONOMY]},
+        "collect": {"kind": "quads", "graphs": ["urn:g"]}
+    });
+    let jobs = ds.dataset.jobs();
+    let older = jobs
+        .submit(
+            &Submission::new("classify", J::Null, "older"),
+            &Caller::builtin(),
+        )
+        .unwrap()
+        .run;
+    put_definitions(
+        &app,
+        json!({
+            "classify": {"kind": "classify", "graphs": [TAXONOMY], "leaseMs": 120000},
+            "collect": {"kind": "quads", "graphs": ["urn:g"]}
+        }),
+    )
+    .await;
+    let ds2 = ds.clone();
+    tokio::task::spawn_blocking(move || {
+        let jobs = ds2.dataset.jobs();
+        for i in 0..256 {
+            jobs.submit(
+                &Submission::new("classify", J::Null, &format!("newer-{i}")),
+                &Caller::builtin(),
+            )
+            .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    // the first revision returns, and its older run is eligible again
+    put_definitions(&app, first).await;
+    let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    ticks(&st, &ds, &pending, Instant::now(), 0, 4, false).await;
+    let all = runs_of(&ds, "classify");
+    assert_eq!(
+        all.len(),
+        257,
+        "the tick submitted no run beside the older one"
+    );
+    assert!(
+        all.iter()
+            .any(|r| r.id == older && r.state == RunState::Queued)
+    );
 }

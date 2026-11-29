@@ -2532,7 +2532,7 @@ mod classify_kind {
                 &claimed,
                 &worker,
                 Default::default(),
-                &AtomicBool::new(stop),
+                &Arc::new(AtomicBool::new(stop)),
             )
             .unwrap()
     }
@@ -2733,7 +2733,7 @@ mod classify_kind {
                 &claimed,
                 &worker,
                 Default::default(),
-                &AtomicBool::new(false),
+                &Arc::new(AtomicBool::new(false)),
             )
             .unwrap();
         assert!(matches!(ended, ClassifyRun::LeaseLost), "{ended:?}");
@@ -2900,7 +2900,7 @@ mod classify_kind {
                 &claimed,
                 &worker,
                 Default::default(),
-                &AtomicBool::new(false),
+                &Arc::new(AtomicBool::new(false)),
             )
             .unwrap();
         let ClassifyRun::Published { receipt, .. } = ended else {
@@ -2930,7 +2930,7 @@ mod classify_kind {
                         &claimed,
                         &worker,
                         Default::default(),
-                        &AtomicBool::new(false),
+                        &Arc::new(AtomicBool::new(false)),
                     )
                     .unwrap()
             });
@@ -2965,7 +2965,7 @@ mod classify_kind {
         let worker = Caller::builtin();
         let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
         *ds.jobs().runtime().classify_pause.lock() = Some(Duration::from_secs(30));
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
         let ended = std::thread::scope(|scope| {
             let runner = scope.spawn(|| {
                 ds.jobs()
@@ -3116,7 +3116,7 @@ mod classify_kind {
                         &claimed,
                         &worker,
                         Default::default(),
-                        &AtomicBool::new(false),
+                        &Arc::new(AtomicBool::new(false)),
                     )
                     .unwrap()
             });
@@ -3255,7 +3255,7 @@ mod classify_kind {
                 &claimed,
                 &worker,
                 Default::default(),
-                &AtomicBool::new(false),
+                &Arc::new(AtomicBool::new(false)),
             )
             .unwrap();
         ds.store().set_failpoint("jobs-before-publish-writer", None);
@@ -3298,5 +3298,126 @@ mod classify_kind {
         );
         ds.jobs().cancel(leased.run, &admin()).unwrap();
         assert!(ds.jobs().builtin_waiting(now).unwrap());
+    }
+
+    // Round 3 review regressions.
+
+    /// A guard that passes every commit and sets `stop` while it checks one, as a
+    /// shutdown during the validation of a publication would.
+    struct StopWhileValidating {
+        stop: Arc<AtomicBool>,
+        checked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::guard::CommitGuard for StopWhileValidating {
+        fn check(
+            &self,
+            _: &crate::guard::Candidate<'_>,
+        ) -> crate::Result<crate::guard::ValidationSummary> {
+            use crate::guard::{GuardMode, GuardStatus, Severity, ValidationSummary};
+            self.checked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            Ok(ValidationSummary::empty(
+                GuardStatus::Passed,
+                GuardMode::Reject,
+                Severity::Violation,
+            ))
+        }
+        fn describe(&self) -> String {
+            "stops while it validates".into()
+        }
+    }
+
+    #[test]
+    fn a_stop_during_the_commit_validation_publishes_nothing() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        let submitted = submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        ds.store().set_guard(Some(Arc::new(StopWhileValidating {
+            stop: stop.clone(),
+            checked: checked.clone(),
+        })));
+        let ended = ds
+            .jobs()
+            .run_classify(&claimed, &worker, Default::default(), &stop)
+            .unwrap();
+        ds.store().set_guard(None);
+        assert_eq!(
+            checked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the guard validated the publication"
+        );
+        assert!(matches!(ended, ClassifyRun::Stopped), "{ended:?}");
+        let view = ds.jobs().get(submitted.run, &admin()).unwrap().unwrap();
+        assert_eq!(view.state, State::RetryWait, "{view:?}");
+        assert!(view.publication.is_none(), "{view:?}");
+        assert!(
+            !in_taxonomy(&ds, "A", "B"),
+            "the stopped publication wrote nothing"
+        );
+    }
+
+    #[test]
+    fn a_submission_at_a_revision_refuses_a_changed_definition() {
+        let ds = Dataset::memory();
+        ds.jobs().configure(&classify_settings(None)).unwrap();
+        let revision = ds.jobs().settings().unwrap().settings.definitions["classify"].revision();
+        // the same name now registers an ordinary definition
+        let mut s = classify_settings(None);
+        s.definitions
+            .insert("classify".into(), Definition::quads(vec![G.into()]));
+        ds.jobs().configure(&s).unwrap();
+        let refused = ds.jobs().submit_at_revision(
+            &Submission::new("classify", serde_json::json!({}), "k"),
+            &revision,
+            &Caller::builtin(),
+        );
+        assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+        assert!(
+            ds.jobs()
+                .list(&Default::default(), &admin())
+                .unwrap()
+                .is_empty()
+        );
+        // the current revision is admitted
+        let current = ds.jobs().settings().unwrap().settings.definitions["classify"].revision();
+        ds.jobs()
+            .submit_at_revision(
+                &Submission::new("classify", serde_json::json!({}), "k"),
+                &current,
+                &Caller::builtin(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn the_waiting_scan_finds_an_older_run_behind_other_revisions() {
+        let ds = Dataset::memory();
+        ds.jobs().configure(&classify_settings(None)).unwrap();
+        let first = ds.jobs().settings().unwrap().settings.definitions["classify"].revision();
+        submit_classify(&ds, "older", serde_json::json!({})).unwrap();
+        let mut s = classify_settings(None);
+        s.definitions.get_mut("classify").unwrap().lease_ms += 1;
+        ds.jobs().configure(&s).unwrap();
+        let second = ds.jobs().settings().unwrap().settings.definitions["classify"].revision();
+        for i in 0..300 {
+            submit_classify(&ds, &format!("newer-{i}"), serde_json::json!({})).unwrap();
+        }
+        assert!(ds.jobs().waiting_at_revision("classify", &first).unwrap());
+        assert!(ds.jobs().waiting_at_revision("classify", &second).unwrap());
+        assert!(!ds.jobs().waiting_at_revision("other", &first).unwrap());
+        assert!(
+            !ds.jobs()
+                .waiting_at_revision("classify", "unknown")
+                .unwrap()
+        );
     }
 }

@@ -2774,6 +2774,8 @@ from it. The kept classification lives in memory, and a restart loses it.
 classification, which `<db>/ontology-classify.json` keeps as format 1. The body of `PUT`
 is `{"enabled": true, "definition": "classify", "payload": {...}, "debounceSeconds": 5,
 "maxDelaySeconds": 60}`, with every member but `enabled` optional, or `{"enabled": false}`.
+The file also keeps an `activation`, which the server renews whenever a `PUT` changes the
+definition or the payload, and a body that gives one is `400`.
 The definition must be an enabled `classify` definition whose `submitters` are empty or
 include the built-in worker, or the request is `409` with code `auto-unavailable`. Reading
 needs `read`, and changing needs `admin`.
@@ -2782,15 +2784,19 @@ While it is on, the worker submits a run once the head has not changed for the d
 5 seconds by default, or once the maximum delay, 12 times the debounce by default, has
 passed since the classified commit went stale while writes continue. It submits no run
 while another run of the definition's current revision is queued, leased or waiting to
-retry. A run accepted under an earlier revision is fenced, so it holds nothing back and
-stays in the job ledger for inspection. A run
+retry, and it submits only while the definition is an enabled `classify` one of the
+revision it read, so a definition replaced by another kind takes no run. A run accepted
+under an earlier revision is fenced, so it holds nothing back, settles nothing whatever
+its outcome and stays in the job ledger for inspection, and an edit of the definition
+classifies the head again. A run
 classifies the head it reads when it starts, so the commits that arrive while it waits are
 classified together. A head that a successful run classified is not classified again, and
 neither is the commit of the run's own taxonomy. A failed or cancelled run is not
 repeated until the head changes. A refused submission, as when the dataset's queue is
 full, is tried again after a delay that starts at the debounce, at least one second, and
 doubles up to ten minutes, and a change of the definition or the payload classifies the
-head again, also when the setting returns to an earlier value. A
+head again, also when the setting returns to an earlier value between two of the worker's
+passes, while a change of the timing alone does not. A
 hand-edited file whose timing is out of range is skipped and logged. After a restart the worker classifies the head once
 more, which restores the kept classification that the restart lost. Each run stays in the
 job ledger as a terminal record, and roadmap item 934 covers the retention of

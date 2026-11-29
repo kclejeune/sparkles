@@ -264,8 +264,10 @@ pub struct Publication {
     /// included. Only a built-in kind's worker sets it, and the definition's output
     /// bound counts the quads that change.
     pub(crate) replace: Vec<String>,
-    /// A stop that the replacement's staging polls, so a worker that is asked to stop
-    /// does not wait for the scan of a large graph. It is not part of the digest.
+    /// The worker's stop, set at a shutdown. The wait for the writer, the replacement's
+    /// staging, the validation and the commit's last check before it publishes read it,
+    /// so a publication that a stop interrupts writes nothing and a worker that is asked
+    /// to stop does not wait for the scan of a large graph. It is not part of the digest.
     pub(crate) stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -547,7 +549,21 @@ impl Jobs {
         message: Option<String>,
         before_publish: Option<crate::guard::PublishHook>,
     ) -> Result<Begun<'s>> {
-        let begun = self.begin_inner(operation, write, message, before_publish)?;
+        self.begin_cancellable(operation, write, message, before_publish, None)
+    }
+
+    /// [`begin_with`](Self::begin_with) under a stop that the wait for the writer, the
+    /// validation and the commit's last check before it publishes all read, so a
+    /// transaction that a stop interrupts publishes nothing.
+    fn begin_cancellable<'s>(
+        &'s self,
+        operation: Uuid,
+        write: Option<Arc<crate::access::GraphAccess>>,
+        message: Option<String>,
+        before_publish: Option<crate::guard::PublishHook>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Begun<'s>> {
+        let begun = self.begin_inner(operation, write, message, before_publish, cancel)?;
         // A restored checkpoint's origin entry fences every transition but the first
         // recovery frame, which removes it (spec C26 §7.3).
         if begun.base.get(ORIGIN_KEY).is_some() {
@@ -565,6 +581,7 @@ impl Jobs {
         write: Option<Arc<crate::access::GraphAccess>>,
         message: Option<String>,
         before_publish: Option<crate::guard::PublishHook>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Begun<'s>> {
         let ds = self.main()?;
         let (settings, bytes) = self.enabled_settings()?;
@@ -577,6 +594,7 @@ impl Jobs {
             message: message.map(Arc::from),
             graphs: None,
             before_publish,
+            cancel,
             ..Default::default()
         };
         let mut t = store.try_write_with(crate::commit::CommitKind::Transaction, opts)?;
@@ -706,8 +724,13 @@ impl Jobs {
     /// where this one stopped.
     fn pause_restored(&self) -> Result<()> {
         loop {
-            let Begun { mut t, base, .. } =
-                self.begin_inner(Uuid::new_v4(), None, Some("jobs: recovery".into()), None)?;
+            let Begun { mut t, base, .. } = self.begin_inner(
+                Uuid::new_v4(),
+                None,
+                Some("jobs: recovery".into()),
+                None,
+                None,
+            )?;
             let mut l = Ledger::new(&base);
             let now = now_ms();
             let mut ch = Changes::default();
@@ -1023,6 +1046,30 @@ impl Jobs {
         caller: &Caller,
         durable_submitter: bool,
     ) -> Result<Submitted> {
+        self.submit_checked(s, caller, durable_submitter, None)
+    }
+
+    /// [`submit`](Self::submit), only while the definition's revision is `revision`. A
+    /// definition edited, replaced by one of another kind or removed since the caller read
+    /// it refuses the submission with a conflict, under the writer that admits the run, so
+    /// a caller that chose the definition for its kind cannot have its payload admitted
+    /// under another. The server's automatic classification submits this way.
+    pub fn submit_at_revision(
+        &self,
+        s: &Submission,
+        revision: &str,
+        caller: &Caller,
+    ) -> Result<Submitted> {
+        self.submit_checked(s, caller, true, Some(revision))
+    }
+
+    fn submit_checked(
+        &self,
+        s: &Submission,
+        caller: &Caller,
+        durable_submitter: bool,
+        revision: Option<&str>,
+    ) -> Result<Submitted> {
         let ds = self.main()?;
         self.ensure_epoch()?;
         let key = s.idempotency_key.as_str();
@@ -1035,6 +1082,14 @@ impl Jobs {
         let def = settings.definitions.get(&s.definition).ok_or_else(|| {
             Error::NotFound(format!("definition {:?} is not registered", s.definition))
         })?;
+        // The writer admits the run only under the definition read here, so this check
+        // holds through the commit.
+        if revision.is_some_and(|r| def.revision() != r) {
+            return Err(Error::Conflict(format!(
+                "definition {:?} changed since the submission was prepared",
+                s.definition
+            )));
+        }
         Self::may_submit(def, &s.definition, caller)?;
         Self::check_kind(def, &s.payload)?;
         // The server's worker authorizes a built-in run again when it starts it, from the
@@ -1493,6 +1548,29 @@ impl Jobs {
         }))
     }
 
+    /// Whether a run of `definition` at its revision `revision` is queued, leased or
+    /// waiting to retry. The scan reads every waiting run header before it filters, so
+    /// runs of other revisions do not hide an older one of `revision`, and a ledger too
+    /// large to scan answers true.
+    pub fn waiting_at_revision(&self, definition: &str, revision: &str) -> Result<bool> {
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        for st in [State::Queued, State::RetryWait, State::Leased] {
+            let scan = l.runs_in(st)?;
+            if scan.truncated {
+                return Ok(true);
+            }
+            for id in scan.ids {
+                if l.run_header(id)?
+                    .is_some_and(|run| run.definition == definition && run.revision == revision)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn claim_as(
         &self,
         definitions: &[String],
@@ -1886,7 +1964,13 @@ impl Jobs {
             mut t,
             settings,
             base,
-        } = self.begin(p.operation, caller.write.clone(), p.message.clone())?;
+        } = self.begin_cancellable(
+            p.operation,
+            caller.write.clone(),
+            p.message.clone(),
+            None,
+            p.stop.clone(),
+        )?;
         let mut l = Ledger::new(&base);
         if let Some(found) = l.publication(p.operation)? {
             let _authority = authorize(None)?;

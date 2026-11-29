@@ -48,6 +48,11 @@ pub(crate) struct AutoSetting {
     /// writes continue, 12 times the debounce when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_delay_seconds: Option<f64>,
+    /// The activation of the setting, which `PUT` renews whenever the definition or the
+    /// payload changes and keeps otherwise, so a run follows each change even when two
+    /// changes come between the worker's passes. A request body does not give it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation: Option<String>,
 }
 
 impl AutoSetting {
@@ -234,13 +239,27 @@ pub(crate) async fn put_auto(
         })
         .await;
     }
+    if o.contains_key("activation") {
+        return Err(bad("the server sets the activation".into()));
+    }
     o.entry("definition")
         .or_insert_with(|| J::String(KIND_CLASSIFY.into()));
-    let s: AutoSetting = serde_json::from_value(J::Object(o)).map_err(|e| bad(e.to_string()))?;
+    let mut s: AutoSetting =
+        serde_json::from_value(J::Object(o)).map_err(|e| bad(e.to_string()))?;
     blocking(move || {
         let settings = ds.dataset.jobs().settings()?.settings;
         s.check(&settings)
             .map_err(|m| err_code(StatusCode::CONFLICT, "auto-unavailable", m))?;
+        // the same definition and payload keep their activation, and a change starts one
+        let kept = read_setting(&st, &ds).ok().flatten().filter(|prev| {
+            prev.definition == s.definition
+                && sparkles::jobs::canonical_json(&prev.payload)
+                    == sparkles::jobs::canonical_json(&s.payload)
+        });
+        s.activation = match kept {
+            Some(prev) => prev.activation,
+            None => Some(uuid::Uuid::new_v4().simple().to_string()),
+        };
         let value = serde_json::to_value(&s).map_err(|e| bad(e.to_string()))?;
         crate::assist::write_file(&st, &ds, FILE, &value)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
@@ -332,7 +351,7 @@ fn worker_options(st: &AppState, ds: &Dataset) -> sparkles::sparql::QueryOptions
 }
 
 /// Claim and run one `classify` run of `ds`, if one is eligible.
-pub(crate) fn run_once(st: &AppState, ds: &Dataset, stop: &AtomicBool) {
+pub(crate) fn run_once(st: &AppState, ds: &Dataset, stop: &Arc<AtomicBool>) {
     // a worker that is already stopping claims nothing, so no attempt is spent
     if stop.load(Ordering::Acquire) {
         return;
@@ -423,9 +442,6 @@ pub(crate) struct Pending {
 /// again, the delay doubling from the debounce between the two.
 const MIN_RETRY: Duration = Duration::from_secs(1);
 
-/// How many waiting runs of each state the busy check reads for one of the definition's
-/// current revision. A run of an earlier revision is fenced and holds nothing back.
-const BUSY_SCAN: usize = 256;
 const MAX_RETRY: Duration = Duration::from_secs(600);
 
 /// One pass of the automatic classification over the server's datasets at `now`.
@@ -460,10 +476,27 @@ fn auto_dataset(
     now: Instant,
 ) {
     let head = ds.store.head_commit().seq;
+    let jobs = ds.dataset.jobs();
+    let worker = Caller::builtin();
+    // settings that cannot be read change nothing until they can
+    let Ok(status) = jobs.settings() else {
+        return;
+    };
+    // The revision of the definition while it is an enabled `classify` one. A run
+    // accepted under another revision is fenced: no claim takes it, so it neither
+    // classifies the head nor holds the next submission back.
+    let revision = status
+        .settings
+        .definitions
+        .get(&s.definition)
+        .filter(|d| d.enabled && d.kind == KIND_CLASSIFY)
+        .map(|d| d.revision());
     let digest = sparkles::jobs::digest_hex(&sparkles::jobs::canonical_json(&s.payload));
     let config = sparkles::jobs::digest_hex(&sparkles::jobs::canonical_json(&json!([
         s.definition,
-        digest
+        digest,
+        s.activation,
+        revision
     ])));
     let p = pending.entry(ds.name.clone()).or_insert_with(|| Pending {
         head,
@@ -476,7 +509,8 @@ fn auto_dataset(
         retry_at: None,
         backoff: Duration::ZERO,
     });
-    // a changed definition or payload classifies the head again
+    // a changed setting, a new activation of it or an edited definition classifies the
+    // head again
     if p.config != config {
         p.config = config;
         p.activation = uuid::Uuid::new_v4();
@@ -490,26 +524,16 @@ fn auto_dataset(
         p.head = head;
         p.changed = now;
     }
-    let jobs = ds.dataset.jobs();
-    let worker = Caller::builtin();
-    // A run accepted under an earlier revision of the definition is fenced: no claim
-    // takes it, so it neither classifies the head nor holds the next submission back.
-    let revision = jobs.settings().ok().and_then(|status| {
-        status
-            .settings
-            .definitions
-            .get(&s.definition)
-            .filter(|d| d.enabled && d.kind == KIND_CLASSIFY)
-            .map(|d| d.revision())
-    });
     let current = |r: &sparkles::jobs::RunView| revision.as_deref() == Some(r.revision.as_str());
     if let Some((run, at)) = p.run {
         let view = jobs.get(run, &worker).ok().flatten();
         match view.as_ref().map(|v| (v.state, current(v))) {
             Some((state, true)) if !state.terminal() => return,
-            // fenced: the stale period goes on, and the run stays for inspection
-            Some((state, false)) if !state.terminal() => {}
-            Some((RunState::Succeeded, _)) => {
+            // Fenced, whatever its state: the stale period goes on, and the run stays for
+            // inspection. Its outcome, a cancellation say, settles nothing for the
+            // current revision.
+            Some((_, false)) => {}
+            Some((RunState::Succeeded, true)) => {
                 p.since = now;
                 let view = view.expect("a run's state was read");
                 let mut classified = view
@@ -529,7 +553,7 @@ fn auto_dataset(
                 p.done = Some(classified);
             }
             // a failed or cancelled run is not repeated until the head changes
-            Some((RunState::Failed | RunState::Cancelled, _)) => p.done = Some(at),
+            Some((RunState::Failed | RunState::Cancelled, true)) => p.done = Some(at),
             // no longer listed: the stale period goes on
             _ => {}
         }
@@ -540,6 +564,11 @@ fn auto_dataset(
         p.since = now;
         return;
     }
+    // A definition that is no longer an enabled `classify` one, as one replaced by an
+    // ordinary kind of the same name, takes no automatic submission.
+    let Some(revision) = revision.as_deref() else {
+        return;
+    };
     let quiet = now.duration_since(p.changed) >= s.debounce();
     let forced = now.duration_since(p.since) >= s.max_delay();
     if !quiet && !forced {
@@ -549,21 +578,11 @@ fn auto_dataset(
         return;
     }
     // another submitter's run of the definition's current revision classifies the head
-    // as well
-    let busy = [RunState::Queued, RunState::Leased, RunState::RetryWait]
-        .into_iter()
-        .any(|state| {
-            jobs.list(
-                &ListFilter {
-                    state: Some(state),
-                    definition: Some(s.definition.clone()),
-                    limit: Some(BUSY_SCAN),
-                },
-                &worker,
-            )
-            .map_or(true, |runs| runs.iter().any(current))
-        });
-    if busy {
+    // as well, and a scan that fails counts as one
+    if jobs
+        .waiting_at_revision(&s.definition, revision)
+        .unwrap_or(true)
+    {
         return;
     }
     // The key names this process's epoch, so the first run after a restart classifies
@@ -582,7 +601,9 @@ fn auto_dataset(
         )),
         ..Submission::new(&s.definition, s.payload.clone(), &key)
     };
-    match jobs.submit(&submission, &worker) {
+    // The submission is admitted only under the revision read above, so a definition
+    // replaced meanwhile by another kind cannot take the payload.
+    match jobs.submit_at_revision(&submission, revision, &worker) {
         Ok(submitted) => {
             tracing::info!(dataset = %ds.name, run = %submitted.run, head, replayed = submitted.replayed, "automatic classification submitted");
             p.run = Some((submitted.run, head));

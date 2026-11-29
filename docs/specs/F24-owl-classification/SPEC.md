@@ -2097,9 +2097,12 @@ ends the attempt the same way. A classification that read the definition's graph
 as through an import, fails without writing, since its publication would replace that
 graph. The side thread goes on renewing the lease and watching the stops while the
 worker turns the taxonomy into quads and the publication digests it and waits for the
-writer. A stop at any point before the publication commits, while it stages the
-replacement included, records a transient failure and writes nothing, and a lost lease
-ends the run without a record. The
+writer. The publication reads the worker's own stop rather than the side thread's copy,
+since the side thread can wait for the writer that the publication holds. A stop at any
+point up to the commit's last check before it publishes, during the wait for the writer,
+the staging of the replacement and the write-time validation included, records a transient
+failure and writes nothing. A stop after that check finds the publication committed and
+the run succeeded. A lost lease ends the run without a record. The
 publication replaces the definition's graph under the writer. It deletes every stored quad
 of the graph that the new taxonomy does not hold, blank-node quads and quads written after
 the classification read its snapshot included, and inserts the rest. The quads it changes
@@ -2113,13 +2116,20 @@ counts. A run of the whole dataset becomes the dataset's kept classification of 
 when it fits the 1 GiB retention bound, as an interactive run does.
 
 The automatic classification is a setting of the main dataset in `ontology-classify.json`,
-format 1, that names a `classify` definition, a payload, the debounce and the maximum
-delay, which `/$/ontology/{ds}/auto` reads and changes. The tick reads it at each pass and
+format 1, that names a `classify` definition, a payload, the debounce, the maximum delay
+and the setting's activation, which `/$/ontology/{ds}/auto` reads and changes. A `PUT`
+renews the activation whenever the definition or the payload differs from the stored
+setting and keeps it otherwise, so a change of the timing alone classifies nothing. The tick reads it at each pass and
 skips a file whose timing is out of range. The server's tick submits a run under an idempotency key of the
 head, the payload's digest and the setting's activation once the head is quiet or the
 delay passes, and only while no run of the definition's current revision is queued,
-leased or waiting. A run that an edit of the definition fenced neither holds the next
-submission back nor settles the head, and it stays in the ledger for inspection. A run classifies the head when it
+leased or waiting. The submission is admitted only under the revision the tick read, so a
+definition replaced meanwhile, by one of another kind say, cannot take the payload, and a
+definition that is not an enabled `classify` one takes no automatic run. A run that an
+edit of the definition fenced neither holds the next submission back nor settles the head
+whatever its outcome, and it stays in the ledger for inspection. An edit of the
+definition, or disabling and enabling it again, classifies the head again under the new
+revision. A run classifies the head when it
 starts, so the commits that arrive while it waits are coalesced. A successful run marks its
 checkpoint's commit as classified, and also the commit of its own publication when no other
 commit came between, so the worker does not classify its taxonomy's commit. A failed run is
@@ -2128,7 +2138,7 @@ submission, as when the dataset's queue is full, leaves the head unclassified, a
 tick tries it again after a delay that starts at the debounce, at least one second, and
 doubles up to ten minutes. A change of the setting's definition or payload starts a new
 activation, which classifies the head again, also when the setting returns to a value it
-had before. The server stops its runs when its drain starts, so each records a transient
+had before and when two changes come between the tick's passes. The server stops its runs when its drain starts, so each records a transient
 failure before the runtime ends, and the worker looks for runs with the claim's own rules
 of eligibility. The idempotency key
 also names the process's boot epoch, so the first automatic run after a restart

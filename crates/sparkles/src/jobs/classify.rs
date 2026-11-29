@@ -197,7 +197,7 @@ impl Jobs {
         claimed: &Claimed,
         caller: &Caller,
         mut opts: QueryOptions,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
     ) -> Result<ClassifyRun> {
         let settings = self.settings()?.settings;
         let Some(def) = settings.definitions.get(&claimed.definition) else {
@@ -211,7 +211,7 @@ impl Jobs {
         };
         let renew_every = Duration::from_millis((def.lease_ms / 3).max(1));
         let watch = Watch {
-            stop,
+            stop: stop.as_ref(),
             cancel: Arc::new(AtomicBool::new(false)),
             lost: AtomicBool::new(false),
             done: parking_lot::Mutex::new(false),
@@ -228,8 +228,11 @@ impl Jobs {
         let c = payload.classify_request();
         // The watcher renews the lease and watches the stops through the preparation and
         // the publication, since turning a large taxonomy into quads, digesting it and
-        // waiting for the writer take a while too. The publication checks the stops
-        // while it stages the replacement and once more just before it commits.
+        // waiting for the writer take a while too. The publication reads the worker's
+        // own stop, not the watcher's copy of it, since the watcher may wait for the
+        // writer that the publication holds: the wait for the writer, the staging of the
+        // replacement, the validation and the commit's last check before it publishes
+        // all end the publication once the stop is set.
         let outcome = std::thread::scope(|scope| {
             scope.spawn(|| self.watch_lease(claimed, caller, &watch, renew_every));
             let stopped = || watch.cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire);
@@ -252,7 +255,7 @@ impl Jobs {
                 // before it publishes
                 Ok(Ok(_)) if stopped() => Outcome::Failed(Error::Cancelled),
                 Ok(Ok((checkpoint, mut p))) => {
-                    p.stop = Some(watch.cancel.clone());
+                    p.stop = Some(stop.clone());
                     let fence = |_: Option<(&NamedNode, &[String])>| {
                         if stopped() {
                             Err(Error::Cancelled)
