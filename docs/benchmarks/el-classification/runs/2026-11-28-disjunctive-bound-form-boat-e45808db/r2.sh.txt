@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# r2.sh: the schedule matrix of the drop share (diag build), then base checks of 1603 and 2738.
+set -u
+L=~/lanes/wc-1011
+cd $L
+for f in ore_ont_10140 ore_ont_11460 ore_ont_13103 ore_ont_16680 ore_ont_5438 ore_ont_6952 ore_ont_15491 ore_ont_13071 ore_ont_1508 ore_ont_4604 ore_ont_2738 ore_ont_1603; do grep "/$f.owl" lists/attempts.txt; done > lists/r2-fin.txt
+for f in ore_ont_14817 ore_ont_9663 ore_ont_3215 ore_ont_5162 ore_ont_11695 ore_ont_4669; do grep "/$f.owl" lists/attempts.txt; done > lists/r2-fail.txt
+for r in a b c; do
+  for t in 1 4 8; do
+    SPARKLES_DL_DIAG=1 ./sweep.sh r2-fail-t$t-$r bin/diag $t 2 6G 300 lists/r2-fail.txt --dl-attempt-work 8388608 --dl-attempt-width 0
+    SPARKLES_DL_DIAG=1 ./sweep.sh r2-fin-t$t-$r bin/diag $t 2 6G 900 lists/r2-fin.txt --dl-attempt-work 0 --dl-attempt-width 0
+  done
+done
+# base checks: default limits, and the bound off with the default width limit, taxonomy hashes
+mkdir -p out/r3
+for f in ore_ont_1603 ore_ont_2738; do
+  p=$(grep "/$f.owl" lists/attempts.txt)
+  for t in 1 4; do
+    for mode in default unbounded; do
+      case $mode in default) extra="";; unbounded) extra="--dl-attempt-work 0";; esac
+      s=$(date +%s.%N)
+      systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
+        timeout -k 10 1800 bin/base --threads $t $extra --taxonomy out/r3/$f.t$t.$mode.tax $p > out/r3/$f.t$t.$mode.json 2> out/r3/$f.t$t.$mode.err
+      st=$?; e=$(date +%s.%N)
+      echo "$f t=$t $mode status=$st wall=$(echo "$e - $s" | bc) tax=$(LC_ALL=C sort out/r3/$f.t$t.$mode.tax | sha256sum | cut -c1-16) $(jq -c "[.complete,.dlAttemptOver,.dlOverBudget,.dlWork,.outside]" out/r3/$f.t$t.$mode.json)" >> out/r3/log.txt
+    done
+  done
+done
+# 3215's memory budget with the base binary on eight threads, bound off
+s=$(date +%s.%N)
+systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
+  timeout -k 10 900 bin/base --threads 8 --dl-attempt-work 0 $(grep "/ore_ont_3215.owl" lists/attempts.txt) > out/r3/ore_ont_3215.t8.unbounded.json 2>/dev/null
+st=$?; e=$(date +%s.%N)
+echo "ore_ont_3215 t=8 unbounded status=$st wall=$(echo "$e - $s" | bc) $(jq -c "[.complete,.dlAttemptOver,.dlOverBudget,.dlWork,.peakRssKib]" out/r3/ore_ont_3215.t8.unbounded.json)" >> out/r3/log.txt
+echo R2-DONE >> out/r3/log.txt

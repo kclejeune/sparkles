@@ -1,0 +1,261 @@
+diff --git a/crates/sparkles-owl/src/classify/dl_clause.rs b/crates/sparkles-owl/src/classify/dl_clause.rs
+index 862907f8..339013ce 100644
+--- a/crates/sparkles-owl/src/classify/dl_clause.rs
++++ b/crates/sparkles-owl/src/classify/dl_clause.rs
+@@ -1924,6 +1924,13 @@ impl Store {
+     /// Inserts an unsubsumed clause `c` with signature `sig`, marking backward-subsumed
+     /// clauses dead, and returns the exact retained byte increase.
+     fn add_unchecked(&mut self, c: Clause, sig: u64, fact: bool) -> usize {
++        if super::dl_rules::diag::on() {
++            super::dl_rules::diag::add(3, 1);
++            if self.clauses.is_empty() {
++                super::dl_rules::diag::add(10, 1);
++            }
++            super::dl_rules::diag::max(11, self.clauses.len() as u64 + 1);
++        }
+         // the clauses it subsumes have every literal of its head
+         match c.head().first() {
+             Some(l) => {
+@@ -1937,6 +1944,7 @@ impl Store {
+                         let s = &mut self.clauses[i as usize];
+                         if sig & !s.sig == 0 && !s.dead && c.subsumes(&s.c) {
+                             s.dead = true;
++                            super::dl_rules::diag::add(9, 1);
+                         }
+                     }
+                 }
+@@ -1945,6 +1953,7 @@ impl Store {
+                 for s in &mut self.clauses {
+                     if sig & !s.sig == 0 && !s.dead && c.subsumes(&s.c) {
+                         s.dead = true;
++                        super::dl_rules::diag::add(9, 1);
+                     }
+                 }
+             }
+@@ -2019,6 +2028,7 @@ impl Store {
+     pub fn add_admitted<S: Sink>(&mut self, c: Clause, out: &mut S) -> bool {
+         let sig = c.sig();
+         if self.subsumed(&c, sig) {
++            super::dl_rules::diag::add(4, 1);
+             return true;
+         }
+         let Some(bound) = self.add_growth_bound(&c) else {
+@@ -2078,6 +2088,7 @@ impl Store {
+             .chain(head.iter())
+             .fold(0u64, |s, l| s | l.sig_bit());
+         if self.subsumed_parts(&body, &head, sig) {
++            super::dl_rules::diag::add(4, 1);
+             if unit_fact && let Some(ids) = self.by_last.get(&head[0]) {
+                 for &i in ids {
+                     let s = &mut self.clauses[i as usize];
+diff --git a/crates/sparkles-owl/src/classify/dl_rules.rs b/crates/sparkles-owl/src/classify/dl_rules.rs
+index c2efae79..5648a3e0 100644
+--- a/crates/sparkles-owl/src/classify/dl_rules.rs
++++ b/crates/sparkles-owl/src/classify/dl_rules.rs
+@@ -721,6 +721,89 @@ impl WorkStopGuard {
+     }
+ }
+
++/// Diagnostics of lane wc-1011, never committed: counters of the work of Tier D that
++/// `SPARKLES_DL_DIAG` prints at every doubling of the derived conclusions (and at the
++/// midpoints) from 2^16, and when the run ends or passes its bound.
++pub mod diag {
++    use std::sync::OnceLock;
++    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++    pub const NAMES: [&str; 13] = [
++        "derive", "foldChoice", "foldNew", "addOk", "addSub", "processed", "predProd",
++        "pruneIn", "foldEmit", "killed", "stores", "maxStore", "maxProd",
++    ];
++    pub static C: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
++    static NEXT: AtomicU64 = AtomicU64::new(1 << 16);
++    static OVER: AtomicBool = AtomicBool::new(false);
++    static BYTES: AtomicU64 = AtomicU64::new(0);
++    fn start() -> &'static std::sync::Mutex<Option<std::time::Instant>> {
++        static T: OnceLock<std::sync::Mutex<Option<std::time::Instant>>> = OnceLock::new();
++        T.get_or_init(|| std::sync::Mutex::new(None))
++    }
++    fn ms() -> u128 {
++        let mut g = start().lock().unwrap();
++        g.get_or_insert_with(std::time::Instant::now).elapsed().as_millis()
++    }
++    #[inline]
++    pub fn on() -> bool {
++        static ON: OnceLock<bool> = OnceLock::new();
++        *ON.get_or_init(|| std::env::var_os("SPARKLES_DL_DIAG").is_some())
++    }
++    #[inline]
++    pub fn add(i: usize, n: u64) {
++        if on() {
++            C[i].fetch_add(n, Relaxed);
++        }
++    }
++    #[inline]
++    pub fn max(i: usize, n: u64) {
++        if on() {
++            C[i].fetch_max(n, Relaxed);
++        }
++    }
++    pub fn line(tag: &str, work: usize) {
++        let mut s = format!(
++            "DLDIAG {tag} work={work} ms={} bytes={}",
++            ms(),
++            BYTES.load(Relaxed)
++        );
++        for (i, n) in NAMES.iter().enumerate() {
++            s.push_str(&format!(" {n}={}", C[i].load(Relaxed)));
++        }
++        eprintln!("{s}");
++    }
++    #[inline]
++    pub fn at(work: usize, bytes: usize) {
++        if !on() {
++            return;
++        }
++        BYTES.store(bytes as u64, Relaxed);
++        let next = NEXT.load(Relaxed);
++        if work as u64 >= next {
++            // the next checkpoint: 2^k -> 1.5 * 2^k -> 2^(k+1)
++            let after = if next.is_power_of_two() { next + next / 2 } else { (next / 3) * 4 };
++            if NEXT.compare_exchange(next, after, Relaxed, Relaxed).is_ok() {
++                line("at", work);
++            }
++        }
++    }
++    pub fn over(work: usize) {
++        if on() && !OVER.swap(true, Relaxed) {
++            line("over", work);
++        }
++    }
++    pub fn reset() {
++        if on() {
++            for c in &C {
++                c.store(0, Relaxed);
++            }
++            NEXT.store(1 << 16, Relaxed);
++            OVER.store(false, Relaxed);
++            *start().lock().unwrap() = Some(std::time::Instant::now());
++            eprintln!("DLDIAG begin");
++        }
++    }
++}
++
+ /// Option 2 (`rawQ`) adaptive rooted stopping parameters (immutable for a run).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) struct AdaptivePolicy {
+@@ -1411,6 +1494,7 @@ impl DlRun {
+     /// derives its redundant conclusions in another order and can derive more, so a kept
+     /// run can answer in full where a run that starts again falls back.
+     pub fn begin_run(&mut self) {
++        diag::reset();
+         *self.stores.get_mut() = 0;
+         self.table.sync_unadmitted_on_begin_run();
+         self.lits.sync_unadmitted_on_begin_run();
+@@ -1614,7 +1698,13 @@ impl DlRun {
+     /// Counts `n` derived conclusions.
+     pub(super) fn count(&self, n: usize) {
+         let Some(a) = self.adaptive.as_deref() else {
+-            self.work.fetch_add(n, Ordering::Relaxed);
++            let w = self.work.fetch_add(n, Ordering::Relaxed);
++            if diag::on() {
++                diag::at(
++                    self.carried.saturating_add(w + n),
++                    self.stores.load(Ordering::Relaxed),
++                );
++            }
+             return;
+         };
+         self.count_adaptive(a, n);
+@@ -1806,6 +1896,7 @@ impl DlRun {
+                     > l;
+         if over {
+             self.worked.store(true, Ordering::Relaxed);
++            diag::over(self.carried.saturating_add(self.work.load(Ordering::Relaxed)));
+         }
+         over
+     }
+@@ -3988,6 +4079,15 @@ impl Found {
+                 return false;
+             }
+         }
++        if diag::on() {
++            let mut p = 1u64;
++            for l in &lists {
++                diag::add(7, l.len() as u64);
++                p = p.saturating_mul(l.len() as u64);
++            }
++            diag::add(6, p);
++            diag::max(12, p);
++        }
+         self.prods_bytes += prod_inner_bytes(lists.capacity(), &lists, &base);
+         self.prods.push((lists, base, false, self.rule));
+         true
+@@ -4025,6 +4125,15 @@ impl Found {
+         for l in &mut lists {
+             prune(l);
+         }
++        if diag::on() {
++            let mut p = 1u64;
++            for l in &lists {
++                diag::add(7, l.len() as u64);
++                p = p.saturating_mul(l.len() as u64);
++            }
++            diag::add(6, p);
++            diag::max(12, p);
++        }
+         self.prods_bytes += prod_inner_bytes(lists.capacity(), &lists, &base);
+         self.prods.push((lists, base, ground, self.rule));
+     }
+@@ -4350,7 +4459,9 @@ fn fold<S: Sink, D: Deriver>(
+                 head.extend_from_slice(&t.1);
+                 let mut s = (body, head);
+                 norm(&mut s);
++                diag::add(1, 1);
+                 if !seen.contains(&s) {
++                    diag::add(2, 1);
+                     let s_lits = lits_bytes(&s);
+                     let cloned_lits = (s.0.len() + s.1.len()) * std::mem::size_of::<Lit>();
+                     let seen_rehash = if seen.len() >= seen.capacity() {
+@@ -4508,6 +4619,7 @@ fn fold<S: Sink, D: Deriver>(
+             return false;
+         }
+     }
++    diag::add(8, acc.len() as u64);
+     for s in acc {
+         emit(ix, st, s, rule, root, trace, &mut guard, deriver);
+         if guard.stopped() {
+@@ -4757,7 +4869,9 @@ fn drain_with_covered<S: Sink, D: Deriver>(
+                 s.0.dedup();
+                 s.1.sort_unstable();
+                 s.1.dedup();
++                diag::add(1, 1);
+                 if !seen.contains(&s) {
++                    diag::add(2, 1);
+                     let s_lits = (s.0.capacity() + s.1.capacity()) * std::mem::size_of::<Lit>();
+                     let key_lits = (s.0.len() + s.1.len()) * std::mem::size_of::<Lit>();
+                     let next_table = if seen.len() >= seen.capacity() {
+@@ -8368,6 +8482,7 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S, budget: u
+             break;
+         }
+         n += 1;
++        diag::add(5, 1);
+         let c = x.store.clauses[id as usize].c.clone();
+         if given_fact {
+             super::dl_root::register_max(ix, me, st, &max, &mut max_guard);
+diff --git a/crates/sparkles-owl/src/classify/mod.rs b/crates/sparkles-owl/src/classify/mod.rs
+index 3ad1a4ed..5371cc34 100644
+--- a/crates/sparkles-owl/src/classify/mod.rs
++++ b/crates/sparkles-owl/src/classify/mod.rs
+@@ -14883,6 +14883,13 @@ impl Saturation {
+                 }
+             }
+             stats.dl_work = d.work();
++            if dl_rules::diag::on() {
++                dl_rules::diag::line("end", d.work());
++                eprintln!(
++                    "DLDIAG endstats contexts={} stored={}",
++                    stats.dl_contexts, stats.dl_stored
++                );
++            }
+             // the closure check of item 1229's lemma, for the tests that observe it, after
+             // a saturation that finished, replayed in a copy of the run so that the check
+             // leaves the run's work, memory and tables as the saturation left them

@@ -712,7 +712,12 @@ const DL_WORK_BOUND: usize = 1 << 18;
 /// The least bound on the conclusions that a run of Tier D without counting or the rooted
 /// rules derives before it ends and the Horn rules answer (roadmap item 990). The largest
 /// such run among the 2,166 generated ontologies of item 969 with a union derives 536,000
-/// conclusions, and the dl603 and dl897 fixtures derive at most 5,700.
+/// conclusions, and the dl603 and dl897 fixtures derive at most 5,700. The floor is one
+/// count for the whole signature, so the attempt on four disjoint copies of that generated
+/// ontology, 44 classes, passes it on one thread although it finishes after four times the
+/// conclusions of one copy, three copies pass it on four threads, and the attempt of
+/// ore_ont_1603 of the ORE 2015 DL final set, 349 classes, passes it and finishes after 9
+/// to 12 million conclusions when it runs unbounded (roadmap item 1011).
 const DL_ATTEMPT_FLOOR: usize = 1 << 21;
 
 /// The bound on the conclusions of a run of Tier D without counting or the rooted rules,
@@ -720,9 +725,12 @@ const DL_ATTEMPT_FLOOR: usize = 1 << 21;
 /// [`DL_ATTEMPT_FLOOR`]. Of the ORE 2015 DL development set's 12 attempts that finish,
 /// those above the floor derive at most 212 conclusions per class, ore_ont_16680 with 6.9
 /// million. The three that pass their memory budget, ore_ont_9663, ore_ont_14817 and
-/// ore_ont_3215, derive 38 to 791 million first, 660 to 14,400 per class, in 10 to 88 s
-/// on eight threads, and pass this bound in a third to a half of the time, ore_ont_3215
-/// in a fortieth.
+/// ore_ont_3215, derived 38 to 791 million first when the bound was chosen. In one run each
+/// on eight threads with the bound off at e45808db, ore_ont_9663 and ore_ont_14817 passed
+/// their budget after 8 to 17 million conclusions, before this bound, and ore_ont_3215
+/// after more than 50 million, and what moved these points is not known. Of the final set,
+/// ore_ont_2738 finishes after 39 to 40 million conclusions, 864 to 882 per class, so this
+/// bound ends it first (roadmap item 1011).
 const DL_ATTEMPT_PER_CLASS: usize = 384;
 
 /// The most choices of one product of a run of Tier D on one thread without counting or

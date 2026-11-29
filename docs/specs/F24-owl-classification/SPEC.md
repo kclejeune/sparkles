@@ -1948,6 +1948,46 @@ and the four other files take 0.88 to 0.96 times the base's time. The
 [benchmark report](../../benchmarks/el-classification/RESULTS.md#the-disjunctive-attempt-and-the-universals-on-the-benchmark-host)
 gives every file.
 
+Item 1011 measured the bound beyond the first development set at `e45808db` on a Boat
+worker, on the 82 files of the ORE 2015 DL final set with an axiom outside the Horn
+fragment by the scan of `scripts/elk-compare/ore-dl.py`, on the development set and on disjoint copies of item 969's generated
+ontologies, with the held-out set left out. The other 105 files of the final set reach no
+attempt. Of the 32 files whose classification reaches an attempt, two
+attempts that the bound ends finish when it is off. ore_ont_2738, with 45,619 classes,
+finishes after 39 to 40 million conclusions, 864 to 882 per class, where the bound is 17.5
+million, and ore_ont_1603, with 349 classes, after 9 to 12 million, where the floor ends
+it. Both give the same taxonomy as the Horn rules' answer, and finishing takes the axioms
+left out from 13 to none and from 86 to 14. The floor is one count for the whole
+signature, so the attempt on four disjoint copies of a generated ontology whose attempt
+finishes after 535,722 conclusions on 11 classes passes it on one thread, and three
+copies pass it on four threads, although the attempt on each copy finishes. With the
+bound off, ore_ont_9663, ore_ont_14817, ore_ont_5162, ore_ont_11695 and ore_ont_4669
+passed their memory budget after 6 to 17 million conclusions in one run each on eight threads,
+before their bound except for ore_ont_11695, and ore_ont_3215 after more than 50 million,
+far fewer than the 38 to 791 million of the laptop when item 990 chose the bound, for a
+reason not yet known.
+ore_ont_541 passed its budget after more than 268 million conclusions in 598 s, and the attempt of
+ore_ont_11554, with 95 classes, had derived 201 million when it reached the 900 s timeout.
+
+A diagnostic build counted the stores' additions, the conclusions they found subsumed,
+the clauses they deleted, the largest store and the products at every doubling of the
+work, in three runs each on one, four and eight threads. The share of the stored or
+subsumed conclusions that the stores drop as subsumed separates the files above the
+floor within each number of threads at 2,097,152 conclusions. The attempts that finish
+drop 0.638 to 0.709 of them on one thread, 0.409 to 0.674 on four and 0.390 to 0.678 on
+eight, and those that pass their memory budget drop at most 0.469, 0.319 and 0.287, so no
+one share separates the two on every number of threads. On several threads only
+ore_ont_2738 sets the gap, and its 13 runs on four threads and on eight spread from 0.409
+to 0.696 and from 0.390 to 0.564. The share runs the other way on the small files, where
+ore_ont_541 drops 0.88 and the copies that finish drop as much. The largest store does not
+separate them either, since ore_ont_1603 finishes with 346,700 clauses in one store, nor
+does the work per context, which is 19,100 on the copies that finish and under 1,300 on
+the large files that pass their budget, nor the growth of the live clauses from two to four
+million conclusions. The bound therefore keeps its form, and item 1011 follows a form that
+lets such attempts finish. The
+[benchmark report](../../benchmarks/el-classification/RESULTS.md#the-bound-on-the-disjunctive-attempt-beyond-the-development-set)
+gives the measurements.
+
 Item 869 found where the Horn rules with individuals spend their time on four files of
 the ORE 2015 DL development set with 7,856 to 114,957 property assertions,
 `ore_ont_4510`, `ore_ont_12901`, `ore_ont_14375` and `ore_ont_10951`. A diagnostic build
