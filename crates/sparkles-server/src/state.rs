@@ -647,6 +647,9 @@ pub struct AppState {
     pub git_sync: crate::git_sync::GitSyncState,
     /// watches on entities and the follower's record of their matches (spec U12)
     pub watches: crate::watches::Watches,
+    /// governed vocabularies and their change requests (spec U12, item 627,
+    /// `<dataDir>/governance.json`)
+    pub governance: crate::governance::Governance,
     /// ingestion tasks and the PDF workers (spec C18 Phase 4)
     #[cfg(feature = "mcp")]
     pub ingest: crate::ingest::Runtime,
@@ -947,6 +950,7 @@ impl AppState {
             phase: AtomicU8::new(crate::obs::Phase::Starting as u8),
             ready_ignore_failed: false,
             resources: crate::resources::Resources::in_dir(data_dir),
+            governance: crate::governance::Governance::in_dir(data_dir),
             license_policy: Default::default(),
             startup_pending: Default::default(),
             holding: AtomicBool::new(false),
@@ -1036,6 +1040,7 @@ impl AppState {
             phase: AtomicU8::new(crate::obs::Phase::Ready as u8),
             ready_ignore_failed: false,
             resources: crate::resources::Resources::in_dir(std::path::Path::new("")),
+            governance: Default::default(),
             license_policy: Default::default(),
             startup_pending: Default::default(),
             holding: AtomicBool::new(false),
@@ -1704,6 +1709,11 @@ impl AppState {
                     self.volatile.forget(identity);
                     #[cfg(feature = "mcp")]
                     self.graphrag.forget(name, identity);
+                    if let Some(id) = identity
+                        && let Err(e) = self.governance.forget(id)
+                    {
+                        tracing::warn!(dataset = %name, error = ?e, "the governance records of a deleted dataset were kept");
+                    }
                 }
                 Ok((deleted, deleted.then_some(identity).flatten()))
             }

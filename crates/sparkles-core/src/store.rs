@@ -18,6 +18,8 @@ mod branch_ops_tests;
 mod branch_tests;
 mod branching;
 pub mod caches;
+#[cfg(test)]
+mod change_request_tests;
 mod changelog;
 #[cfg(test)]
 mod gate_tests;
@@ -2765,6 +2767,9 @@ pub struct Store {
     /// a refusal the next control-only frame returns before it writes (tests only)
     #[cfg(any(test, feature = "failpoints"))]
     control_refusal: Mutex<Option<fn() -> Error>>,
+    /// count of `Store::merge_commits_of` calls (tests / `failpoints` only)
+    #[cfg(any(test, feature = "failpoints"))]
+    merge_history_reads: AtomicUsize,
     /// the published control state (spec C26 §2.1), when the keyspace is enabled
     control: arc_swap::ArcSwapOption<crate::control::ControlState>,
     /// Verified imported-origin closure and proven WAL intervals retained from the
@@ -3182,6 +3187,8 @@ impl Store {
             failpoints: Default::default(),
             #[cfg(any(test, feature = "failpoints"))]
             control_refusal: Default::default(),
+            #[cfg(any(test, feature = "failpoints"))]
+            merge_history_reads: AtomicUsize::new(0),
             control: arc_swap::ArcSwapOption::new(control_state),
             opts,
         };
@@ -3845,6 +3852,8 @@ impl Store {
             failpoints: Default::default(),
             #[cfg(any(test, feature = "failpoints"))]
             control_refusal: Default::default(),
+            #[cfg(any(test, feature = "failpoints"))]
+            merge_history_reads: AtomicUsize::new(0),
             control: arc_swap::ArcSwapOption::new(control_state),
             opts,
         };
@@ -5410,7 +5419,7 @@ impl Store {
     /// [`head_commit`](Self::head_commit), waiting for the writer lock only until `o`
     /// is cancelled or past its deadline (see
     /// [`WriteOptions::check`](crate::guard::WriteOptions::check)).
-    pub(crate) fn head_commit_until(&self, o: &crate::guard::WriteOptions) -> Result<CommitInfo> {
+    pub fn head_commit_until(&self, o: &crate::guard::WriteOptions) -> Result<CommitInfo> {
         if o.cancel.is_none() && o.cancellation.is_none() && o.deadline.is_none() {
             return Ok(self.head_commit());
         }

@@ -175,6 +175,10 @@ impl Store {
                 let done = report.replayed.len();
                 return Err(replay_gated(&target, done, n));
             }
+            // a requirement of change requests since the replay started (U12, item 627)
+            if set.change_requests_by_id(tgt.dataset_id) {
+                return Err(branch::change_request_required(&target));
+            }
             // The preceding fence released its reservations and may have grown
             // files. Sample again at admission while holding the target writer.
             if i > 0
@@ -250,6 +254,10 @@ impl Store {
         {
             let name = report.target.branch.as_deref().unwrap_or("the target");
             return Err(replay_gated(name, 0, commits.len()));
+        }
+        if self.owned_set()?.change_requests_by_id(target.dataset_id) {
+            let name = report.target.branch.as_deref().unwrap_or("the target");
+            return Err(branch::change_request_required(name));
         }
         let inferred: Arc<[u8]> = crate::id::iri_key(INFERRED_GRAPH).into();
         let runs: Arc<[u8]> = crate::id::iri_key(crate::guard::RUNS_GRAPH).into();

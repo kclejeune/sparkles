@@ -541,6 +541,14 @@ frame/usage/history/discussion segmented control on the entity panel.
   administrator marks an email [notification](../operations/README.md#operations) channel
   with `watchers`, matches batch every five minutes and mail the owner's verified address
   after re-checking current access grants. See [API: Watches](../API.md#watches).
+* **Change requests.** The Workbench's **Change requests** page lists a dataset's
+  governed vocabularies with the caller's roles and its change requests by state. An
+  editor opens a request from a source branch, and the open request shows its history,
+  its approvals at the source's head and the actions the caller's roles allow, which are
+  **Comment**, **Approve**, **Ask for changes**, **Merge**, **Withdraw** and **Reject**. The
+  server decides each action, so a refusal shows as a message. Requests are reviewed by
+  their history and approvals, and the branch diff shows their changes. See
+  [API: Change requests](../API.md#change-requests).
 * **Bulk edits.** The **Bulk edits** tab applies **Find and replace** (literal or regex
   with language filters), **Set annotation**, **Remove annotation**, and **Move classes**
   in a single previewed commit across up to 1,000 selected entities

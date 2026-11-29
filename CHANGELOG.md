@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Vocabulary governance and change requests
+
+A governed vocabulary puts one protected release branch of a dataset under editor,
+reviewer and approver roles, set with `PUT /$/vocabularies/{ds}/{id}`. The branch then
+takes merges only through change requests that enough approvers other than the author
+approved at the source's current head. The requirement is kept in `branches.json`, which
+a build with a governed branch stamps format 6, so every merge surface refuses other
+merges with `403 change-request-required` and older builds refuse the dataset. Editors
+open requests with `POST /$/change-requests/{ds}`, reviewers comment and ask for changes,
+and an approver merges an approved request with
+`POST /$/change-requests/{ds}/{id}/merge`, which is bound to the approved head and both
+branch incarnations and meets the branch's gate suites. The merge checks the approvals
+and the caller's role again as it records its intent and runs to its end when the client
+goes away. Every change needs write access, approvals through `group:` and `role:`
+entries count only while the membership can be read again, and records are kept by
+dataset identity in `governance.json` format 1 in the data directory. A server without
+authentication governs no branch, and a persistent server refuses to govern an in-memory
+dataset. Branch requirement changes serialize across vocabulary writes, deletions,
+keep-identity restores and server startup, while new-identity in-place restores reclaim
+the retired identity's records. Non-terminal events reserve the final event slot and
+1 KiB per open request below the 16 MiB file ceiling for terminal merges and rejections,
+merge reconciliation checks release-branch ancestry against the admission baseline,
+deleted branches preserve historical read grants, and both `POST /$/merge/{ds}` and
+`POST /$/change-requests/{ds}/{id}/merge` reject non-boolean `dryRun` values with
+`400 invalid-merge`. The workbench's Change requests page lists and reviews them. This
+completes roadmap item 627.
+
 ### The Nom rule in rooted classification
 
 A rooted run with counting takes ontologies in which a nominal, an inverse property and an

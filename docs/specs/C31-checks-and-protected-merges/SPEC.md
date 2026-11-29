@@ -210,3 +210,11 @@ is an ordinary commit. They therefore appear in history and exports, protected b
 refuse them and writing needs `write`. Item 769 covers an optional separate store that
 keeps comments outside versioning. Diff-line anchors, C21 notifications and the threads
 in Explore, forms and the review page remain open.
+
+A review workflow for governed vocabularies shipped under item 627, as the
+[U12 Outcome](../U12-ontology-workbench/SPEC.md#vocabulary-governance) describes. A
+governed release branch takes merges only through approved change requests, which
+`branches.json` records beside the required suites and stamps format 5, and a
+change-request merge meets the branch's gate suites like any other merge. A general
+merge request for every protected branch, which [item 1139](../../ROADMAP.md) tracks,
+remains open.

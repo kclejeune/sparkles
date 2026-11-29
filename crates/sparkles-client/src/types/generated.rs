@@ -133,6 +133,9 @@ pub struct Branch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "changeRequests")]
+    pub change_requests: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<BranchFrom>,

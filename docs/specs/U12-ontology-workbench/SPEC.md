@@ -423,6 +423,89 @@ appear after the follower bound a generation, the follower's names of hierarchy 
 that came and went, and the mail cases that C21's Outcome lists. `ui/src/lib/watches.test.ts`,
 `ui/tests/mock/watches.spec.ts` and `ui/tests/e2e/watches.spec.ts` cover the UI.
 
+### Vocabulary governance
+
+Item 627 adds governed vocabularies and change requests. A governed vocabulary names one
+protected release branch of a dataset, the graphs that hold the vocabulary there and the
+members of its editor, reviewer and approver roles. Editors open change requests from
+source branches, reviewers comment and ask for changes, and approvers approve, reject and
+merge. The routes are `/$/vocabularies/{ds}` and `/$/change-requests/{ds}`, which
+[API: Change requests](../../API.md#change-requests) describes, and the workbench's
+Change requests page lists the dataset's vocabularies and requests, shows a request's
+history and approvals, and offers the reviews and merges the caller's roles allow.
+
+These points settle what the candidate phase left open.
+
+- Core enforces the requirement. Governing a branch sets its `changeRequests` flag in
+  `branches.json`, which a build with such a branch stamps format 6. Under the target's
+  writer lock a merge without a change-request approval answers
+  `403 change-request-required`, so the CLI, MCP, the bindings and plain HTTP merges are
+  refused with no code of their own, and older builds refuse the dataset. Governing sets
+  the flag before the vocabulary is written, and removing a vocabulary writes the file
+  before the flag is cleared, serialized across overlapping registrations and deletions.
+  In-place restores that keep dataset identity and server startup reapply protection and
+  the requirement to every governed branch before requests see the dataset.
+- The vocabularies and requests live in `<dataDir>/governance.json`, outside every
+  dataset, so they are neither committed nor exported. Plain files use format 1, and
+  files carrying `pendingForgets` cleanup journal entries or slot-bound (`targetBound`)
+  merge intents use format 2. A file that does not parse or has a newer format is refused
+  and never rewritten. Concurrent reads share one cached parsed body while the file is
+  unchanged, and writes invalidate the cache. Records carry the dataset's id, so they
+  follow a rename, and a dataset made again under a deleted one's name or replaced in
+  place with a new identity starts without them, with `pendingForgets` journaling
+  identity-replacing restores across crashes and indeterminate registry commits.
+  In-memory datasets are refused on a persistent server. Non-terminal events stop at 499
+  of 500, and ordinary writes keep a 4 KiB system reserve plus 2 KiB per open request
+  free below the 16 MiB file ceiling while preserving the full return-to-review reserve
+  during in-flight merge intents, so terminal merges, refusals and rejections never wedge
+  and upgraded format-1 files can reduce an inherited deficit through terminal transitions
+  within the 16 MiB ceiling.
+- Roles narrow grants and never widen them. Every change needs write access, so a
+  read-only grant or token only reads. Callers with grants limited to non-main branches
+  use the governance routes for those branches, and deleted branches check grants against
+  core's final recorded branch name at deletion rather than stale stored names, hiding
+  records whose final branch name cannot be established from branch-scoped callers. The
+  author's actions need write on the whole source branch through the branch routes, and
+  approvals, requests for changes, an approver's rejection and merges need write on the
+  whole release branch through the merge route. Without authentication every caller is
+  the server's operator, who cannot approve its own request, so such a server governs no
+  branch.
+- An approval counts when it is the approver's latest verdict, at the source's current
+  head and the vocabulary's current revision, from an approver other than the author.
+  Each approval records the entry it rested on. An approval through a `group:` or
+  `role:` entry counts only while the approver still holds that recorded entry and that
+  membership can be read again, for the caller from its live credentials and for a
+  configured user from the auth configuration. The groups of other OIDC and proxy
+  accounts are known only from their own sign-in, so their group approvals do not count,
+  which fails closed. Item 1658 re-checks them where the provider can be asked again.
+- The merge checks the approvals and the caller's role again while it records its
+  intent, under the file's lock, which reviews and role changes also take, so none of
+  them comes between the decision and the merge. Merges are serialized per dataset and
+  release branch, bound to the approved source head, both branch incarnations and the
+  observed release head via `expect.target`, and meet the branch's gate suites. Each
+  admitted merge runs in a task of its own that the request awaits, so a client that goes
+  away stops waiting but not the merge, and the task records the outcome. Reconciliation
+  matches direct merge records on the pinned release branch incarnation for commit
+  `target + 1` on slot-bound (`targetBound`) intents and never claims a commit already
+  recorded on another request. Earlier format-1 intents without slot binding search
+  unclaimed direct merge records strictly after `target` (`seq > target`) and leave
+  outcomes pending when multiple candidates, another pending intent, or a completed peer
+  without a recorded merge commit makes ownership ambiguous. Request pruning retains
+  closed merged requests whose ownership evidence an outstanding pending intent may still
+  need. Refused or up-to-date merges return to review, while ambiguous legacy outcomes
+  and transient branch lookup failures keep the intent in place, answering `503
+  branch-unreadable` on mutations that require settlement and logging the failure while
+  still returning `200` with the pending request on a detail `GET`.
+- A page of requests bounds branch reads to its 2-second deadline, stops after 2 seconds
+  or 2000 scanned requests and says so, and marks a request whose source or release
+  branch cannot be read by its stored status with a null `sourceHead` and never as
+  approved.
+
+Graph-precise governance of several vocabularies on one branch (1655), a link to C30's
+catalog vocabularies (1656), notifications of reviews through C21 (1657), management
+through the CLI, MCP and the bindings (1658) and an inline diff in the review page (1659)
+remain.
+
 ### Pattern-based axiom generation
 
 Item 623 adds a **Patterns** tab to the ontology editor and a spreadsheet-to-axiom engine in `sparkles_owl::patterns` for the pattern-generation part of the "Patterns, imports, rendering and bulk edits" phase. The engine reads RFC 4180 CSV or TSV inputs with automatic or explicit delimiter detection and evaluates two declarative specification modes against the open ontology's vocabulary and prefixes.

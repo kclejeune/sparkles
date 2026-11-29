@@ -39,6 +39,7 @@ mod geo;
 mod geo_index_cmd;
 mod git_cmd;
 mod git_sync;
+mod governance;
 #[cfg(feature = "graphql")]
 mod graphql;
 mod graphrag;
@@ -3529,6 +3530,8 @@ fn run() -> Result<()> {
                 let rt = rt.handle().clone();
                 move |st: &Arc<state::AppState>, stop: &startup::StopFlag| -> Result<()> {
                     after_open(st, stop)?;
+                    stop.check()?;
+                    governance::after_open(st, stop)?;
                     if !no_warm_up {
                         stop.check()?;
                         // the outcome is in the debug log: the server serves either way

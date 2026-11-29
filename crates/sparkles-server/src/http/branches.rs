@@ -615,7 +615,7 @@ fn invalid(code: &str, msg: impl Into<String>) -> ApiError {
 
 /// The answer of every mutating branch route on a read-only server, as the update
 /// endpoint gives it.
-fn writable(st: &AppState) -> ApiResult<()> {
+pub(crate) fn writable(st: &AppState) -> ApiResult<()> {
     if st.read_only {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
@@ -623,21 +623,21 @@ fn writable(st: &AppState) -> ApiResult<()> {
 }
 
 /// The dataset's own object, for the branch routes (which name branches themselves).
-pub(super) fn main_dataset(st: &AppState, name: &str) -> ApiResult<Arc<Dataset>> {
+pub(crate) fn main_dataset(st: &AppState, name: &str) -> ApiResult<Arc<Dataset>> {
     let ds = st
         .get(name)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("no such dataset: /{name}")))?;
     Ok(ds)
 }
 
-/// A branch the caller may see at `lvl` (through endpoint `e`, when given), or the
-/// answer for one that does not exist.
 /// A branch name as one URL path segment: a `git/<remote>/<ref>` tracking branch's `/`
 /// is percent-encoded, which the `{name}` routes decode.
 pub(crate) fn path_segment(name: &str) -> String {
     name.replace('/', "%2F")
 }
 
+/// A branch the caller may see at `lvl` (through endpoint `e`, when given), or the
+/// answer for one that does not exist.
 pub(crate) fn check(
     p: &Principal,
     ds: &str,
@@ -691,6 +691,7 @@ pub(crate) fn branch_json(b: &BranchInfo) -> J {
         "ahead": b.ahead,
         "behind": b.behind,
         "protected": b.protected,
+        "changeRequests": b.change_requests,
         "note": b.note,
         "created": sparkles::commit::rfc3339_ms(b.created_ms),
         "storage": {
@@ -1464,14 +1465,14 @@ pub(crate) fn gate_limits(st: &AppState) -> sparkles::guard::GateLimits {
 }
 
 /// What a merge request asks for: source, target and options.
-struct MergeAsk {
-    source: String,
-    target: String,
-    o: MergeOptions,
-    dry_run: bool,
+pub(crate) struct MergeAsk {
+    pub(crate) source: String,
+    pub(crate) target: String,
+    pub(crate) o: MergeOptions,
+    pub(crate) dry_run: bool,
 }
 
-fn merge_options(st: &AppState, v: &J, preview: bool) -> ApiResult<MergeAsk> {
+pub(crate) fn merge_options(st: &AppState, v: &J, preview: bool) -> ApiResult<MergeAsk> {
     let s = |k: &str| v.get(k).and_then(J::as_str).map(str::to_string);
     let source = s("source").ok_or_else(|| invalid("invalid-merge", "source is required"))?;
     let target = s("target").unwrap_or_else(|| MAIN.to_string());
@@ -1582,7 +1583,13 @@ fn merge_options(st: &AppState, v: &J, preview: bool) -> ApiResult<MergeAsk> {
     if let Some(g) = v.get("gateOverride") {
         o.gate_override = Some(gate_override(g)?);
     }
-    let dry_run = v.get("dryRun").and_then(J::as_bool).unwrap_or(false) && !preview;
+    let dry_run = match v.get("dryRun") {
+        None | Some(J::Null) => false,
+        Some(J::Bool(b)) => *b,
+        Some(_) => {
+            return Err(invalid("invalid-merge", "dryRun must be a boolean"));
+        }
+    } && !preview;
     Ok(MergeAsk {
         source,
         target,
@@ -2102,7 +2109,7 @@ pub(crate) async fn revert(
 /// Run a merge of some kind and answer its result: `200` with the result, `409` with
 /// the conflicts, or for a dry run the write preview with the merge fields.
 #[allow(clippy::too_many_arguments)]
-async fn execute(
+pub(crate) async fn execute(
     st: &Arc<AppState>,
     p: &Principal,
     name: &str,

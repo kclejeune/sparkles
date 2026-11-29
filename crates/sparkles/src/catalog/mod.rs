@@ -305,6 +305,8 @@ pub(crate) struct Inner {
     startup_delete_refusals: BTreeMap<String, Refusal>,
     #[cfg(feature = "backup")]
     pub(crate) repositories: Mutex<Option<crate::backup::Repositories>>,
+    #[cfg(feature = "failpoints")]
+    fail_next_restore_registry_sync: std::sync::atomic::AtomicBool,
     // Drop the lock only after the stores have closed.
     _lock: Option<ProcessLock>,
 }
@@ -346,6 +348,29 @@ pub(crate) struct ReconcileCatalogIdentities<'a> {
     open: CatalogIdentities,
     closed: parking_lot::MutexGuard<'a, BTreeMap<String, Detached>>,
     _management: parking_lot::MutexGuard<'a, ()>,
+}
+
+/// Snapshot of open dataset identities while catalog management transitions are held out,
+/// used by server-level governance cleanup replay.
+#[doc(hidden)]
+pub struct PinnedDatasetIdentities<'a> {
+    live_ids: std::collections::HashSet<Uuid>,
+    all_accounted: bool,
+    _management: gate::ManageGuard<'a>,
+}
+
+impl PinnedDatasetIdentities<'_> {
+    /// Whether `id` belongs to an open dataset that is not reserved for an in-place
+    /// restore.
+    pub fn is_live(&self, id: Uuid) -> bool {
+        self.live_ids.contains(&id)
+    }
+
+    /// Whether every registered dataset is open and accounted for (no opening, expected,
+    /// detached, refused, indeterminate-registry, or restore-reserved datasets).
+    pub fn all_accounted(&self) -> bool {
+        self.all_accounted
+    }
 }
 
 impl ReconcileCatalogIdentities<'_> {
@@ -485,6 +510,8 @@ impl Catalog {
                 startup_delete_refusals: delete_refusals,
                 #[cfg(feature = "backup")]
                 repositories: Mutex::new(None),
+                #[cfg(feature = "failpoints")]
+                fail_next_restore_registry_sync: std::sync::atomic::AtomicBool::new(false),
                 _lock: Some(lock),
             }),
         };
@@ -527,6 +554,17 @@ impl Catalog {
     /// that fails to open, or panics while opening, stays registered and closed, and
     /// [`refusal`](Self::refusal) gives the reason. The error is returned as well.
     pub fn open_registered(&self, name: &str) -> Result<()> {
+        self.open_registered_with(name, |_| Ok(()))
+    }
+
+    /// Like [`open_registered`](Self::open_registered), running `prepare` on the opened
+    /// dataset before it is published to readers and writers. If `prepare` fails, the
+    /// dataset is not published and stays refused under [`refusal`](Self::refusal).
+    pub fn open_registered_with(
+        &self,
+        name: &str,
+        prepare: impl FnOnce(&Dataset) -> Result<()>,
+    ) -> Result<()> {
         // A call from a close callback of this catalog is refused before anything
         // changes, so the name stays opening for the opener that owns it.
         self.check_manageable()?;
@@ -550,11 +588,14 @@ impl Catalog {
             match self.missing_registered_root(name) {
                 Ok(None) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // only a missing root is reported as `NotFound` below
-                    self.open_existing_dataset(name, expected)
+                    let ds = self
+                        .open_existing_dataset(name, expected)
                         .map_err(|e| match e {
                             Error::NotFound(m) => Error::Corrupt(m),
                             e => e,
-                        })
+                        })?;
+                    prepare(&ds)?;
+                    Ok(ds)
                 }))
                 .unwrap_or_else(|panic| {
                     let what = panic
@@ -694,6 +735,8 @@ impl Catalog {
                 startup_delete_refusals: BTreeMap::new(),
                 #[cfg(feature = "backup")]
                 repositories: Mutex::new(None),
+                #[cfg(feature = "failpoints")]
+                fail_next_restore_registry_sync: std::sync::atomic::AtomicBool::new(false),
                 _lock: None,
             }),
         }
@@ -886,6 +929,52 @@ impl Catalog {
             .into_iter()
             .all(|ds| entries.matches(ds))
             .then_some(entries))
+    }
+
+    /// Pin catalog management transitions and snapshot live dataset identities for
+    /// governance cleanup replay. Holds the catalog management lock until the returned
+    /// guard drops so renames, deletes, opens and restore publications cannot interleave
+    /// with the retirement decision or governance file update.
+    #[doc(hidden)]
+    pub fn pin_identities_for_cleanup(&self) -> Result<PinnedDatasetIdentities<'_>> {
+        let management = self.manage()?;
+        let restore_reserved: std::collections::HashSet<String> = self
+            .inner
+            .reservations
+            .lock()
+            .iter()
+            .filter(|(_, (kind, _))| *kind == ReservationKind::Restore)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let live_ids: std::collections::HashSet<Uuid> = self
+            .inner
+            .entries
+            .read()
+            .iter()
+            .filter(|(name, _)| !restore_reserved.contains(name.as_str()))
+            .map(|(_, entry)| entry.dataset.dataset_id())
+            .collect();
+        let all_accounted = restore_reserved.is_empty()
+            && self.inner.detached.lock().is_empty()
+            && self.inner.opening.lock().is_empty()
+            && self.inner.expected.lock().is_empty()
+            && self.inner.refused.lock().is_empty()
+            && self.inner.pending_registry_commits.lock().is_empty();
+        Ok(PinnedDatasetIdentities {
+            live_ids,
+            all_accounted,
+            _management: management,
+        })
+    }
+
+    /// Fail the directory sync after the next in-place restore replaces the registry on
+    /// this catalog instance (testing indeterminate registry commit recovery).
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn fail_next_restore_registry_sync(&self) {
+        self.inner
+            .fail_next_restore_registry_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The open registry alone cannot prove uniqueness while a registered dataset
@@ -2044,7 +2133,21 @@ impl Catalog {
         }
         self.replace_registry_locked(dir, &registry)
             .map_err(RegistryCommitError::BeforeReplace)?;
-        if let Err(error) = sync_restored_registry(dir) {
+        let sync_res = {
+            #[cfg(feature = "failpoints")]
+            let fail = self
+                .inner
+                .fail_next_restore_registry_sync
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(feature = "failpoints"))]
+            let fail = false;
+            if fail {
+                Err(std::io::Error::other("injected restore registry sync failure").into())
+            } else {
+                sync_restored_registry(dir)
+            }
+        };
+        if let Err(error) = sync_res {
             let message = format!("the registry commit for /{name} is indeterminate: {error}");
             self.hold_closing_locked(name, &dataset, revision);
             self.inner

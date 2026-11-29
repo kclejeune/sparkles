@@ -842,7 +842,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("quota.json", 1),
     ds("changelog.json", 1),
     ds("history.json", 3),
-    ds("branches.json", 5),
+    ds("branches.json", 6),
     ds("branch.json", 2),
     ds("queries.json", 2),
     ds("mappings.json", 1),
@@ -893,6 +893,9 @@ pub const SETTINGS: &[SettingsFile] = &[
     server("notifications-state.json", 1),
     // watches on entities and their matched commits (`sparkles-server`'s `watches`)
     server("watches.json", 1),
+    // governed vocabularies and change requests (`sparkles-server`'s `governance`):
+    // format 2 adds `pendingForgets` and slot-bound merge intents (`targetBound`)
+    server("governance.json", 2),
     server("connections.json", 1),
     server("tokens.json", 1),
     server("sessions.json", 1),
@@ -1197,6 +1200,28 @@ fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
             return 2;
         }
         return 3;
+    }
+    if s.name == "governance.json" {
+        let has_pending_forgets = v
+            .get("pendingForgets")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_target_bound = v
+            .get("requests")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|reqs| {
+                reqs.iter().any(|r| {
+                    r.get("merging")
+                        .and_then(|m| m.get("targetBound"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                })
+            });
+        return if has_pending_forgets || has_target_bound {
+            2
+        } else {
+            1
+        };
     }
     settings_max_format(s, v)
 }
@@ -1739,6 +1764,56 @@ mod tests {
         stamp_settings("memory.json", &mut v);
         assert_eq!(v["format"], 4, "{v}");
         assert!(check_settings("memory.json", &v).is_ok());
+    }
+
+    #[test]
+    fn governance_format_two_needs_pending_forgets_or_target_bound_intent() {
+        use serde_json::json;
+        assert_eq!(settings_file("governance.json").unwrap().writes, 2);
+
+        // Plain format-1 bodies keep format 1 so older releases still read them.
+        let mut plain = json!({
+            "vocabularies": [],
+            "requests": [{
+                "id": "r1",
+                "merging": { "head": 1, "by": "user:a", "at": "2026-01-01T00:00:00.000Z", "target": 0 }
+            }]
+        });
+        stamp_settings("governance.json", &mut plain);
+        assert_eq!(plain["format"], 1, "{plain}");
+        assert!(check_settings("governance.json", &plain).is_ok());
+
+        // Non-empty pendingForgets requires format 2.
+        let mut with_journal = json!({
+            "vocabularies": [],
+            "requests": [],
+            "pendingForgets": [{ "dataset": "ds", "datasetId": "00000000-0000-0000-0000-000000000001" }]
+        });
+        stamp_settings("governance.json", &mut with_journal);
+        assert_eq!(with_journal["format"], 2, "{with_journal}");
+        assert!(check_settings("governance.json", &with_journal).is_ok());
+
+        // A slot-bound merge intent (targetBound: true) requires format 2.
+        let mut with_bound = json!({
+            "vocabularies": [],
+            "requests": [{
+                "id": "r1",
+                "merging": {
+                    "head": 1,
+                    "by": "user:a",
+                    "at": "2026-01-01T00:00:00.000Z",
+                    "target": 0,
+                    "targetBound": true
+                }
+            }]
+        });
+        stamp_settings("governance.json", &mut with_bound);
+        assert_eq!(with_bound["format"], 2, "{with_bound}");
+        assert!(check_settings("governance.json", &with_bound).is_ok());
+
+        // Newer versions are refused cleanly as Unsupported.
+        let err = check_settings("governance.json", &json!({"format": 3})).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
     }
 
     #[test]

@@ -173,6 +173,9 @@ pub(crate) struct Entry {
     pub scratch: Option<branch::Scratch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_suites: Vec<RequiredSuite>,
+    /// merges into the branch need an approved change request (spec U12, item 627)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub change_requests: bool,
 }
 
 /// A deleted branch: kept so that the commits other branches merged from it still have
@@ -195,6 +198,8 @@ pub(crate) struct MainEntry {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_suites: Vec<RequiredSuite>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub change_requests: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -203,9 +208,10 @@ pub(crate) struct TableFile {
     /// 1, 2 while the table lists retired branches, which an older build that reads
     /// format 1 would remove, 3 while a scratch branch is kept from expiry, which an
     /// older build that reads format 2 would expire, 4 while a branch requires gate
-    /// suites, which an older build would not enforce, and 5 while a `git/<remote>/<ref>`
-    /// tracking branch exists, whose name older builds refuse (see
-    /// [`TableFile::stamped_format`])
+    /// suites, which an older build would not enforce, 5 while a `git/<remote>/<ref>`
+    /// tracking branch exists, whose name older builds refuse, and 6 while a branch
+    /// takes merges only through approved change requests, which an older build would
+    /// not enforce either (see [`TableFile::stamped_format`])
     pub format: u32,
     pub dataset_id: uuid::Uuid,
     pub next_ordinal: u32,
@@ -248,7 +254,11 @@ impl TableFile {
             .branches
             .iter()
             .any(|e| e.scratch.as_ref().is_some_and(|s| s.keep));
-        if tracking {
+        let has_requests =
+            self.main.change_requests || self.branches.iter().any(|e| e.change_requests);
+        if has_requests {
+            6
+        } else if tracking {
             5
         } else if has_suites {
             4
@@ -729,7 +739,7 @@ pub struct BranchSet {
     opts: StoreOptions,
     cache: Arc<BlockCache>,
     quota: Arc<quota::Quota>,
-    table: Arc<Mutex<TableFile>>,
+    pub(super) table: Arc<Mutex<TableFile>>,
     // A fork may have captured a base that retention no longer lists. Reconciliation
     // excludes in-flight captures while releasing holds based on retained history.
     forks: Arc<parking_lot::RwLock<()>>,
@@ -737,7 +747,7 @@ pub struct BranchSet {
     pub(super) stores: Mutex<HashMap<uuid::Uuid, Arc<Store>>>,
     pub(super) openings: Mutex<HashMap<usize, Opening>>,
     /// serializes the opening of branch stores
-    opening: Mutex<()>,
+    pub(super) opening: Mutex<()>,
     /// merge records by the id of the branch that made the merge commit
     merges: parking_lot::RwLock<HashMap<uuid::Uuid, Vec<MergeRec>>>,
     /// listed branches whose directory is missing or unreadable
@@ -970,6 +980,17 @@ impl BranchSet {
         }
     }
 
+    /// Whether merges into the branch with id `id` (the dataset id for `main`) need an
+    /// approved change request. A branch the table no longer lists needs none.
+    pub(crate) fn change_requests_by_id(&self, id: uuid::Uuid) -> bool {
+        let t = self.table.lock();
+        if id == self.dataset_id {
+            t.main.change_requests
+        } else {
+            t.by_id(id).is_some_and(|e| e.change_requests)
+        }
+    }
+
     pub(crate) fn required_suites_for(&self, branch: &str) -> Vec<RequiredSuite> {
         let t = self.table.lock();
         if branch == branch::MAIN {
@@ -1165,6 +1186,74 @@ impl BranchSet {
         self.register_opening(&store);
         self.stores.lock().insert(id, store.clone());
         Ok(store)
+    }
+
+    /// Like [`open_store`](Self::open_store), bounding lock waits and cold branch opens
+    /// to `o`'s deadline and cancellation controls.
+    pub(crate) fn open_store_until(
+        self: &Arc<Self>,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Arc<Store>> {
+        if !o.no_wait && o.deadline.is_none() && o.cancel.is_none() && o.cancellation.is_none() {
+            return self.open_store(id);
+        }
+        o.check()?;
+        let _use = loop {
+            o.check()?;
+            match self.me.try_enter() {
+                Ok(Some(permit)) => break permit,
+                Ok(None) => return Err(branch::no_such_branch(&id.to_string())),
+                Err(Error::WriterBusy) if !o.no_wait => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if let Some(s) = crate::budgeted::Control::lock(o, &self.stores)?.get(&id) {
+            return Ok(s.clone());
+        }
+        let opening = crate::budgeted::Control::lock(o, &self.opening)?;
+        if let Some(s) = crate::budgeted::Control::lock(o, &self.stores)?.get(&id) {
+            return Ok(s.clone());
+        }
+        if self.memory {
+            return Err(branch::no_such_branch(&id.to_string()));
+        }
+        {
+            let t = crate::budgeted::Control::lock(o, &self.table)?;
+            if t.any_by_id(id).is_none() {
+                return Err(branch::no_such_branch(&id.to_string()));
+            }
+        }
+        o.check()?;
+        if o.no_wait {
+            return Err(Error::WriterBusy);
+        }
+        // Release `opening` and open the cold branch on a helper thread so recovery
+        // cannot hold the caller past `o`'s deadline or cancellation. `self.open_store`
+        // enters `self.me` so family shutdown waits for the helper if the caller gives up.
+        drop(opening);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let set = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("branch-open".into())
+            .spawn(move || {
+                let _ = tx.send(set.open_store(id));
+            })
+            .map_err(Error::Io)?;
+        loop {
+            o.check()?;
+            match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(res) => return res,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::Corrupt(format!(
+                        "opening branch {id} stopped unexpectedly"
+                    )));
+                }
+            }
+        }
     }
 
     /// The open stores of the listed branches (not `main`, nor retired branches).
@@ -1370,12 +1459,19 @@ impl BranchSet {
         out
     }
 
-    /// The merges branch `id` made, ensuring the branch's store is open so that its
-    /// records are known (a record above the head is dropped at open).
-    fn merges_of(&self, id: uuid::Uuid) -> Result<Vec<MergeRec>> {
+    /// Ensure branch `id`'s store is open so its merge records are loaded (a record above
+    /// the head is dropped at open).
+    fn ensure_merges_open(&self, id: uuid::Uuid) -> Result<()> {
         if id != self.dataset_id && self.table.lock().any_by_id(id).is_some() {
             self.open_store(id)?;
         }
+        Ok(())
+    }
+
+    /// The merges branch `id` made, ensuring the branch's store is open so that its
+    /// records are known (a record above the head is dropped at open).
+    fn merges_of(&self, id: uuid::Uuid) -> Result<Vec<MergeRec>> {
+        self.ensure_merges_open(id)?;
         Ok(self.merges.read().get(&id).cloned().unwrap_or_default())
     }
 
@@ -1839,6 +1935,35 @@ impl Store {
         Ok(BranchStore::Other(set.open_store(id)?))
     }
 
+    /// The store of listed branch `id` (`main` for the dataset id), bounding table
+    /// resolution and cold branch opens to `o`'s deadline and cancellation controls.
+    /// Returns `None` when `id` is not a listed branch.
+    pub fn listed_branch_by_id_until(
+        &self,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<BranchStore<'_>>> {
+        o.check()?;
+        if id == self.dataset_id {
+            return Ok(Some(BranchStore::Main(self)));
+        }
+        let set = self.owned_set()?;
+        if crate::budgeted::Control::lock(o, &set.table)?
+            .by_id(id)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let store = set.open_store_until(id, o)?;
+        if crate::budgeted::Control::lock(o, &set.table)?
+            .by_id(id)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(BranchStore::Other(store)))
+    }
+
     /// Open an upstream store whose history can still be selected through a listed
     /// branch, including an upstream that was retired when its name was removed.
     pub fn upstream_store(&self, id: uuid::Uuid) -> Result<BranchStore<'_>> {
@@ -2148,9 +2273,13 @@ impl Store {
             // Copy the table's fields and release it before the writer, catalog and
             // disk reads below: the history collector takes the writer and then the
             // table, so waiting for the writer under the table can deadlock with it.
-            let (protected, note) = {
+            let (protected, note, change_requests) = {
                 let t = set.table.lock();
-                (t.main.protected, t.main.note.clone())
+                (
+                    t.main.protected,
+                    t.main.note.clone(),
+                    t.main.change_requests,
+                )
             };
             self.failpoint("branch-info-main-captured");
             let created_ms = commit::read_dataset_created(self.root.as_deref())
@@ -2166,6 +2295,7 @@ impl Store {
                 ahead: 0,
                 behind: 0,
                 protected,
+                change_requests,
                 note,
                 created_ms,
                 storage: BranchStorage {
@@ -2195,6 +2325,7 @@ impl Store {
             ahead: 0,
             behind: 0,
             protected: e.protected,
+            change_requests: e.change_requests,
             note: e.note.clone(),
             created_ms,
             storage: BranchStorage {
@@ -2310,10 +2441,19 @@ impl Store {
     /// gate checks merges only.
     pub fn set_branch_protected(&self, name: &str, on: bool) -> Result<BranchInfo> {
         self.try_update_entry(name, |m, e| {
-            let (protected, suites) = match e {
-                Some(e) => (&mut e.protected, &e.required_suites),
-                None => (&mut m.protected, &m.required_suites),
+            let (protected, suites, requests) = match e {
+                Some(e) => (&mut e.protected, &e.required_suites, e.change_requests),
+                None => (&mut m.protected, &m.required_suites, m.change_requests),
             };
+            if !on && requests {
+                return Err(branch::conflict(
+                    "change-requests-required",
+                    format!(
+                        "branch {name} takes merges through change requests; remove the \
+                         requirement before removing its protection"
+                    ),
+                ));
+            }
             if !on && !suites.is_empty() {
                 return Err(branch::conflict(
                     "gate-suites-required",
@@ -2399,6 +2539,241 @@ impl Store {
         })?;
         drop(held);
         Ok(suites)
+    }
+
+    /// The name of the listed branch whose id is `id` (the dataset id for `main`).
+    pub fn branch_name_of(&self, id: uuid::Uuid) -> Result<Option<String>> {
+        if id == self.dataset_id {
+            return Ok(Some(MAIN.to_string()));
+        }
+        let set = self.owned_set()?;
+        Ok(set.table.lock().by_id(id).map(|e| e.name.clone()))
+    }
+
+    /// Like [`branch_name_of`](Self::branch_name_of), bounding the branch-table wait to
+    /// `o`'s deadline and cancellation controls.
+    pub fn branch_name_of_until(
+        &self,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<String>> {
+        o.check()?;
+        if id == self.dataset_id {
+            return Ok(Some(MAIN.to_string()));
+        }
+        let set = self.owned_set()?;
+        let t = crate::budgeted::Control::lock(o, &set.table)?;
+        Ok(t.by_id(id).map(|e| e.name.clone()))
+    }
+
+    /// The current name of listed branch `id`, or its final name at deletion from core's
+    /// retired entries and tombstones (`main` for the dataset id). Returns `None` only
+    /// when `id` is unknown to this dataset's branch table.
+    pub fn branch_last_name_of(&self, id: uuid::Uuid) -> Result<Option<String>> {
+        self.branch_last_name_of_until(id, &crate::guard::WriteOptions::default())
+    }
+
+    /// Like [`branch_last_name_of`](Self::branch_last_name_of), bounding the branch-table
+    /// wait to `o`'s deadline and cancellation controls.
+    pub fn branch_last_name_of_until(
+        &self,
+        id: uuid::Uuid,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<Option<String>> {
+        o.check()?;
+        if id == self.dataset_id {
+            return Ok(Some(MAIN.to_string()));
+        }
+        let set = self.owned_set()?;
+        let t = crate::budgeted::Control::lock(o, &set.table)?;
+        if let Some(e) = t.by_id(id) {
+            return Ok(Some(e.name.clone()));
+        }
+        if let Some(e) = t.retired.iter().find(|e| e.id == id) {
+            return Ok(Some(e.name.clone()));
+        }
+        Ok(t.deleted
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.name.clone()))
+    }
+
+    /// Normalize a batch of commit references against the dataset's branch table in one
+    /// lock acquisition, mapping inherited commits to the branch that made them.
+    pub fn normalize_commits(&self, commits: &[CommitRef]) -> Result<Vec<CommitRef>> {
+        let set = self.owned_set()?;
+        if commits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let table = set.table.lock();
+        let mut from_by_id: HashMap<uuid::Uuid, CommitRef> = HashMap::with_capacity(
+            table.branches.len() + table.retired.len() + table.deleted.len(),
+        );
+        for d in &table.deleted {
+            from_by_id.insert(d.id, d.from.into());
+        }
+        for e in &table.retired {
+            from_by_id.insert(e.id, e.from.into());
+        }
+        for e in &table.branches {
+            from_by_id.insert(e.id, e.from.into());
+        }
+        let mut out = Vec::with_capacity(commits.len());
+        for &(mut c) in commits {
+            for _ in 0..1024 {
+                if c.branch_id == set.dataset_id {
+                    break;
+                }
+                match from_by_id.get(&c.branch_id).copied() {
+                    Some(from) if c.seq <= from.seq => c.branch_id = from.branch_id,
+                    _ => break,
+                }
+            }
+            out.push(c);
+        }
+        Ok(out)
+    }
+
+    /// Merge commit sequence numbers on `target_id` up to `at_seq` whose direct merged
+    /// source commit equals `source` after normalization. When `after_seq` is `Some(t0)`
+    /// and `exact_next` is `true`, only commit `t0 + 1` (the slot bound by
+    /// `expect.target = t0`) is considered. When `exact_next` is `false`, any commit
+    /// strictly after `t0` (`seq > t0`) up to `at_seq` is considered for legacy intents
+    /// written before slot binding was enforced.
+    pub fn merge_commits_of(
+        &self,
+        target_id: uuid::Uuid,
+        at_seq: u64,
+        source: CommitRef,
+        after_seq: Option<u64>,
+        exact_next: bool,
+    ) -> Result<Vec<u64>> {
+        #[cfg(any(test, feature = "failpoints"))]
+        self.merge_history_reads.fetch_add(1, Ordering::SeqCst);
+        let set = self.owned_set()?;
+        let want = set.normalize(source);
+        set.ensure_merges_open(target_id)?;
+        let merges = set.merges.read();
+        let Some(recs) = merges.get(&target_id) else {
+            return Ok(Vec::new());
+        };
+        Ok(recs
+            .iter()
+            .filter(|m| {
+                m.seq <= at_seq
+                    && after_seq.is_none_or(|prev| {
+                        if exact_next {
+                            Some(m.seq) == prev.checked_add(1)
+                        } else {
+                            m.seq > prev
+                        }
+                    })
+                    && m.source == want
+            })
+            .map(|m| m.seq)
+            .collect())
+    }
+
+    /// Reset the test-only counter of [`Store::merge_commits_of`] calls on this store.
+    #[cfg(any(test, feature = "failpoints"))]
+    #[doc(hidden)]
+    pub fn reset_merge_history_reads(&self) {
+        self.merge_history_reads.store(0, Ordering::SeqCst);
+    }
+
+    /// Number of [`Store::merge_commits_of`] calls made on this store since creation or
+    /// the last [`Store::reset_merge_history_reads`] call.
+    #[cfg(any(test, feature = "failpoints"))]
+    #[doc(hidden)]
+    pub fn merge_history_reads(&self) -> usize {
+        self.merge_history_reads.load(Ordering::SeqCst)
+    }
+
+    /// Whether commit `(branch_id, at_seq)` descends from `ancestor`, covering listed,
+    /// retired and deleted branches through the branch set's frontier.
+    pub fn descends_from(
+        &self,
+        branch_id: uuid::Uuid,
+        at_seq: u64,
+        ancestor: CommitRef,
+    ) -> Result<bool> {
+        let set = self.owned_set()?;
+        let head = CommitRef {
+            branch_id,
+            seq: at_seq,
+        };
+        let frontier = set
+            .frontiers(&[head])?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let anc = set.normalize(ancestor);
+        Ok(frontier.get(&anc.branch_id).is_some_and(|v| *v >= anc.seq))
+    }
+
+    /// Whether merges into branch `name` need an approved change request (spec U12,
+    /// roadmap item 627).
+    pub fn change_requests(&self, name: &str) -> Result<bool> {
+        let set = self.owned_set()?;
+        if name == MAIN {
+            return Ok(set.table.lock().main.change_requests);
+        }
+        Ok(set.entry(name)?.change_requests)
+    }
+
+    /// Require, or stop requiring, an approved change request on every merge into
+    /// branch `name` (spec U12, roadmap item 627). A merge into such a branch refuses
+    /// with `change-request-required` unless its options carry a
+    /// [`MergeApproval`](crate::branch::MergeApproval) bound to the source and target
+    /// it merges, so every surface that merges (HTTP, MCP, the CLI and the bindings)
+    /// fails closed. The branch must be protected, so that every change reaches it
+    /// through a merge, and it stays protected while the requirement holds. The
+    /// branch's writer lock is held while the table changes, so a merge that read the
+    /// old requirement under that lock publishes before this returns. `id`, when given,
+    /// is the branch incarnation the caller saw: a branch deleted and listed again under
+    /// the name refuses with `precondition-failed`. The caller authorizes the change.
+    pub fn set_change_requests(
+        &self,
+        name: &str,
+        on: bool,
+        id: Option<uuid::Uuid>,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<bool> {
+        let set = self.owned_set()?;
+        self.check_branch_info_writers(set, name)?;
+        let tgt = self.branch(name)?;
+        let held = tgt.lock_writer(o)?;
+        let incarnation = tgt.dataset_id;
+        if id.is_some_and(|i| i != incarnation) {
+            return Err(Error::PreconditionFailed(format!(
+                "branch {name} is not the branch that was read; read it and retry"
+            )));
+        }
+        self.update_entry_in(set, name, |m, e| {
+            if e.as_ref().is_some_and(|e| e.id != incarnation) {
+                return Err(Error::PreconditionFailed(format!(
+                    "branch {name} was replaced while its change-request requirement was \
+                     set; read it and retry"
+                )));
+            }
+            let (protected, flag) = match e {
+                Some(e) => (e.protected, &mut e.change_requests),
+                None => (m.protected, &mut m.change_requests),
+            };
+            if on && !protected {
+                return Err(branch::conflict(
+                    "branch-not-protected",
+                    format!(
+                        "branch {name} is not protected; protect it before requiring change \
+                         requests, so that every change reaches it through a merge"
+                    ),
+                ));
+            }
+            *flag = on;
+            Ok(())
+        })?;
+        drop(held);
+        Ok(on)
     }
 
     /// The predicates whose cells never conflict in this dataset's merges: both sides'
@@ -2660,6 +3035,7 @@ impl Store {
                 }),
                 scratch: None,
                 required_suites: Vec::new(),
+                change_requests: false,
             };
             t.next_ordinal += 1;
             t.branches.push(e.clone());
@@ -2859,6 +3235,7 @@ impl Store {
             base_hold: Some(from),
             scratch: None,
             required_suites: Vec::new(),
+            change_requests: false,
         });
         let mut bases = set.memory_bases.lock();
         bases.insert((owner_id, root.seq), (resolved.commit, snap));

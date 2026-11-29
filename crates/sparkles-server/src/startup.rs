@@ -291,7 +291,9 @@ fn open_all(
                             hook(&name);
                         }
                         let t0 = Instant::now();
-                        match st.catalog.open_registered(&name) {
+                        match st.catalog.open_registered_with(&name, |ds| {
+                            crate::governance::enforce_dataset(st, ds)
+                        }) {
                             Ok(()) => {
                                 // the routing object, with its views started, so that
                                 // the first request does not make it

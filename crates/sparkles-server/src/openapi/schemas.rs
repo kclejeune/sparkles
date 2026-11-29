@@ -14,6 +14,7 @@ mod assist;
 mod catalog;
 mod changes;
 mod features;
+mod governance;
 mod kit;
 mod model_settings;
 mod notification_settings;
@@ -744,6 +745,7 @@ pub(super) fn schemas() -> Map<String, J> {
                 "ahead": { "type": "integer" },
                 "behind": { "type": "integer" },
                 "protected": { "type": "boolean" },
+                "changeRequests": with_desc(boolean(), "Merges into the branch need an approved change request of the vocabulary that governs it."),
                 "note": { "type": ["string", "null"] },
                 "created": { "type": "string" },
                 "scratch": {
@@ -1557,6 +1559,7 @@ pub(super) fn schemas() -> Map<String, J> {
     model_settings::put_all(&mut put);
     notification_settings::put_all(&mut put);
     watches::put_all(&mut put);
+    governance::put_all(&mut put);
     catalog::put_all(&mut put);
     ontology::put_all(&mut put);
     s

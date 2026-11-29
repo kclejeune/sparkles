@@ -601,3 +601,13 @@ fn the_stored_post_run_takes_the_update_parameters() {
     let missing: Vec<_> = update.difference(&stored).collect();
     assert!(missing.is_empty(), "the stored POST run lacks {missing:?}");
 }
+
+#[test]
+fn change_request_merge_dry_run_is_nullable_boolean() {
+    let built = doc();
+    let schema = &built["components"]["schemas"]["ChangeRequestMerge"];
+    assert_eq!(
+        schema["properties"]["dryRun"]["type"],
+        json!(["boolean", "null"])
+    );
+}
