@@ -1434,3 +1434,88 @@ they count as costs. They are eager `not-exists` at 1.032, streamed `expr-bind-g
 1.034, eager `expr-agg-arg` at 1.016, and `distinct-join` at 1.015 eager and 1.010 streamed,
 with lowest ratios of 1.001 to 1.016. Streamed `order-by-full` reads 0.996 here. Queries
 under 0.3 ms are not judged from these epochs.
+
+### Streamed response hand-off on atlas
+
+Roadmap item 534 moves a pool-routed cursor's open and serialization into one blocking
+task and lets an eligible `execution=auto` cursor drain in place, as the
+[X14 outcome](../../specs/X14-unified-executor/SPEC.md#the-streamed-response-cost)
+describes. Its hand-off was timed on atlas at 1.05M triples in native JSON, with
+dcdf4726 against 5369883f, the batch just before the hand-off merged. Each build ran in
+streaming, default and eager execution, and the eager arms are the control for the rest
+of the range's 852 commits. The [run record](runs/2026-11-28-streamed-response-atlas-dcdf4726/README.md)
+gives the builds, the method, the answers and every sample.
+
+Every cell failed the same-binary spread diagnostic of `scripts/nsc-bench-summary.py`.
+The 12-thread cells read spreads of 12% to 25% and one base server process ran 13% to 25%
+faster than the median process, and the one-thread cell read spreads of 3.7% to 4.6%,
+against limits of 3% and 5%. The ratios below are therefore observations from cells that
+failed the diagnostic, with the class that the Intel rule gives each one. Every arm
+returned the same row counts and ORDER BY digests. The builds differ in the values of
+`group-avg`, which item 1084 changed to ARQ's precision, and each build returned the same
+answers in all three modes.
+
+With 12 threads, the streamed requests of the nine queries under 1 ms took 61 to 89 µs
+less wall time at the tip, and the 95% interval of each ratio lies below 1. The streamed
+`star-lookup` saved 89 µs as well. A streamed answer still takes 0.08 to 0.20 ms more wall
+time than an eager one on the nine queries, against 0.17 to 0.29 ms in the base. The
+ratios of `path-plus`, `predicate-counts`, `predicate-subjects`, `subquery-agg` and
+`types-grouped` come from the rerun, and the gaps to eager execution from the first pass.
+
+| query | base streamed ms | tip streamed ms | ratio | 95% interval | base gap to eager ms | tip gap to eager ms |
+|---|--:|--:|--:|---|--:|--:|
+| `count-all` | 0.736 | 0.647 | 0.880 | 0.803 to 0.974 | 0.266 | 0.156 |
+| `distinct-obj` | 0.733 | 0.645 | 0.879 | 0.820 to 0.933 | 0.239 | 0.139 |
+| `employee-docs` | 0.880 | 0.806 | 0.915 | 0.884 to 0.933 | 0.197 | 0.112 |
+| `path-plus` | 0.738 | 0.659 | 0.893 | 0.860 to 0.935 | 0.262 | 0.128 |
+| `predicate-counts` | 0.739 | 0.678 | 0.918 | 0.877 to 0.956 | 0.277 | 0.169 |
+| `predicate-subjects` | 0.723 | 0.651 | 0.900 | 0.881 to 0.946 | 0.294 | 0.204 |
+| `subquery-agg` | 0.958 | 0.896 | 0.935 | 0.920 to 0.953 | 0.175 | 0.080 |
+| `types-grouped` | 0.737 | 0.662 | 0.898 | 0.866 to 0.934 | 0.225 | 0.140 |
+| `values-star` | 0.867 | 0.786 | 0.906 | 0.878 to 0.943 | 0.194 | 0.104 |
+| `star-lookup` | 1.039 | 0.950 | 0.914 | 0.871 to 0.954 | 0.237 | 0.144 |
+
+The geometric mean of the streamed wall-time ratios over the 31 queries is 0.938 with 12
+threads, against 0.993 in default execution and 0.995 in eager execution. On the large
+answers the streamed `export-500k` took 107.3 against 108.7 ms and `star-join` 4.38
+against 4.45 ms, both faster under the rule. The streamed `optional-chain` took 9.84
+against 9.75 ms, 1.009 with an interval of 1.001 to 1.021, and `order-by-full` 31.26
+against 30.71 ms in the rerun, 1.018 with an interval of 1.014 to 1.022. In eager
+execution the same two queries ran faster at the tip, at 0.949 and 0.944, so these two
+streamed costs are not part of the range's eager drift. Server execution of
+`order-by-full` took 266 µs longer streamed and 195 µs longer eager, so most of its
+execution cost is shared with eager execution and about half of its streamed cost lies
+outside execution. At the tip the four large answers still finish sooner
+streamed than eager, in 107.3 against 190.5 ms, 4.38 against 4.71 ms, 9.84 against 13.0 ms
+and 31.3 against 38.1 ms.
+
+Default execution of most queries under 1 ms took the eager arm's time in both builds,
+within 6% of it, so it shows no saving against the base. The base has no in-place drain,
+so its default requests ran eagerly. At the tip a cursor that drains in place within the
+first MiB also answers without a thread hop, so these timings cannot tell an in-place
+drain from eager execution, and the server logs do not record the route. On `minus` the tip's default requests took 0.977 ms against 1.104 ms eager and
+1.061 ms streamed, while the base's took 1.080 ms against 1.086 ms eager, a ratio of
+0.905 with an interval of 0.891 to 0.939. On `expr-bind-group` the tip's default requests
+took 1.139 ms against 1.212 ms streamed and 1.380 ms eager, a ratio of 0.898 against the
+base. Both fit a cursor that drains in place. Default execution of `export-500k` streamed
+in both builds, and of `optional-chain` and `order-by-full` took the eager times in both,
+12.9 and 38.2 ms at the tip.
+
+With one thread the wall times sit on the floor of about 2 ms that the matrix describes,
+and the streamed `count-all`, `distinct-obj` and `predicate-subjects` fall on both sides
+of it, which gives wall-time ratios of 1.44 to 1.47 that say nothing about the hand-off.
+Their server execution times were faster or unchanged at the tip, and the geometric mean
+of the streamed execution-time ratios is 0.975. The streamed `export-500k`,
+`optional-chain`, `order-by-full` and `star-join` read 1.002, 1.012, 1.001 and 1.021, all
+noise under the rule.
+
+The eager control was slower at the tip on several queries in every mode, which places
+those costs elsewhere in the range. With 12 threads eager `group-avg` took 1.048 times as
+long, `path-plus` 1.049, `contains` 1.035, `regex-iri` 1.034, `subquery-agg` 1.031,
+`types-grouped` 1.030, `distinct-join` 1.018, `minus` 1.017, `employee-docs` 1.016,
+`class-predicates` 1.014, `class-predicate-list` 1.012, `lang-filter` 1.012 and
+`range-topk` 1.005, each with an interval above 1. With one thread eager `contains` took
+1.055 times as long, `regex-iri` 1.052, `expr-agg-arg` 1.037 and `group-avg` 1.032.
+`expr-agg-arg` also took 5% to 6% longer in cursor execution with 12 threads, in streaming
+and default execution, while its eager execution ran 1.6% faster. Roadmap item 1680
+follows these costs.

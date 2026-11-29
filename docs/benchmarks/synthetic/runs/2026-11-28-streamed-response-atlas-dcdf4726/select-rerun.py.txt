@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Pick the queries of a finished six-arm cell that the tip may make slower, for a pinned
+rerun with more requests. A query is picked when, in any of the tip-against-base pairs
+(A,B streaming, C,D default, E,F eager) and for either the execution or the wall time,
+the ratio of medians is 1.05 or more, or the lower end of the 95% bootstrap interval of
+the median per-round ratio is above 1 with more than 0.5 us added. At most twelve queries
+are picked, the worst first.
+
+usage: select-rerun.py CELL_DIR
+"""
+import json
+import random
+import statistics
+import sys
+from pathlib import Path
+
+
+def interval(ratios, n=10000):
+    if len(ratios) < 2:
+        return float("nan"), float("nan")
+    rng = random.Random(42)
+    boots = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(n))
+    return boots[int(0.025 * n)], boots[int(0.975 * n) - 1]
+
+
+cell = Path(sys.argv[1])
+worst = {}
+for pair in ("A-B", "C-D", "E-F"):
+    queries = json.loads((cell / f"summary-{pair}.json").read_text())["queries"]
+    for q, metrics in queries.items():
+        for m in ("exec_ms", "wall_ms"):
+            s = metrics.get(m)
+            if not s:
+                continue
+            low, _ = interval(s["rounds"])
+            added_us = (s["b"] - s["a"]) * 1000
+            if s["ratio"] >= 1.05 or (low > 1.0 and added_us > 0.5):
+                worst[q] = max(worst.get(q, 0), s["ratio"])
+print(" ".join(sorted(worst, key=worst.get, reverse=True)[:12]))
