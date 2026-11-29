@@ -2643,8 +2643,10 @@ impl Store {
         if let Some(ids) = self.by_lit.get(&l) {
             for &i in ids {
                 let s = &mut self.clauses[i as usize];
-                s.dead = true;
-                hint_dead(&mut self.by_last, &mut self.empty, s.c.head(), i);
+                if !s.dead {
+                    s.dead = true;
+                    hint_dead(&mut self.by_last, &mut self.empty, s.c.head(), i);
+                }
             }
         }
     }

@@ -2084,8 +2084,8 @@ binary with `SPARKLES_DL_AUTOMATA` at 0 and at 2 took BioTop's classification fr
 The run's estimated bytes fall from 21.2 to 12.8 MB. Two other releases of BioTop among
 the final files of the ORE sample, ore_ont_16847 and ore_ont_9024, halve their work in the
 same way. Every taxonomy is equal at both levels on the 205 development files and the 183
-final files that both classify and on the 875 fixtures of items 603, 897 and 712. Item 712 stays open for
-its aim of three times Konclude's speed, which a comparison on one host decides.
+final files that both classify and on the 875 fixtures of items 603, 897 and 712. Item 712
+stays open for its aim of three times Konclude's speed, which a comparison on one host decides.
 
 Item 712 also changes two costs of the disjunctive rules' clause store and products. The
 buckets that the search for a subsuming clause reads, `Store::by_last` and
@@ -2100,12 +2100,21 @@ the store's byte count carries. A product whose lists each hold one premise, 68%
 BioTop's products, has one choice, and `fold_single` builds it in the base's own
 vectors without the candidate vectors, recorded copies and step lists of the general
 steps. It counts the same choices between checks of the run's bounds as the general
-steps do. The search for a subsuming clause already runs before the store builds a
-clause, since item 1291, and a quarter of BioTop's new clauses end there. On one thread
-the two changes leave BioTop's instructions 3.1% lower, ore_ont_6485's 5.7% lower and
+steps do, and its charge at entry is never below that of the general steps, so a
+product without literals meets the same bounds. It takes only products whose premises
+after the first hold at most `size_of::<Side>()` bytes of literals. Its peak is then
+within the general steps' first admission, and a product whose later premises repeat
+many literals takes the general steps, which remove repeats after every list. The search
+for a subsuming clause already runs before the store builds a clause, since item 1291,
+and a quarter of BioTop's new clauses end there. On one thread on a Boat worker the two
+changes leave BioTop's instructions 3.1% lower, ore_ont_6485's 5.7% lower and
 ore_ont_5438's 2.9% lower. The buckets alone remove 2.1% of ore_ont_5438's instructions
-and 4.2% of ore_ont_16680's, whose stores are large, and add 0.4% to BioTop's. Taxonomies and Tier D work are equal on the development files
-measured. The profile of the run that remains spends about a sixth of its time admitting
+and 4.2% of ore_ont_16680's, whose stores are large, and add 0.4% to BioTop's. On one
+thread the taxonomies and Tier D work are equal on ten development files, and on four
+threads the taxonomies are equal on eight, while the work of a parallel run varies.
+The [benchmark report](../../benchmarks/el-classification/RESULTS.md#subsumption-buckets-and-single-premise-products)
+gives the builds, the host and the thread count of each comparison. Boat timings are
+approximate and decide nothing. The profile of the run that remains spends about a sixth of its time admitting
 memory, since a run of the disjunctive rules serializes its admissions behind one lock,
 which item 1650 follows. An Intel comparison of the two changes and a run of Konclude on
 the same host decide the item.
