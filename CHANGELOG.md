@@ -7,11 +7,15 @@
 A saturation on several threads runs its helpers on threads that the process keeps
 between saturations, so a later saturation wakes them instead of starting new ones. A
 kept thread ends after two seconds without work. On a Boat worker, waking seven helpers
-takes the first worker 16 to 21 us against 79 to 114 us for starting them. The first
-worker of a saturation that has not started its helpers looks at the clock after about a
-quarter of the remaining wait at the rate of its activations so far, and after at most 16
-activations, instead of after every activation. Item 819 stays open for the measurement on
-`atlas`.
+takes the first worker 16 to 21 us against 79 to 114 us for starting them. The process
+keeps separate records of what a wake and a spawn last took. The first worker waits as
+long as the last spawn took before it creates threads, and as long as the last wake took,
+and at least 6 us for each helper, before it wakes kept threads, so a pool that has ended
+its threads is not restarted after a wake's short wait and a saturation of 25 to 40 us
+wakes no helper. Until it starts the helpers, the first worker looks at the clock after
+about a quarter of the remaining wait at the rate of its activations since its last look,
+and after at most 16 activations, instead of after every activation. Item 819 stays open
+for the measurement on `atlas`.
 
 ### Universal restriction lookup on ordinary edges
 
