@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Data atoms in counting classification
+
+Classification with `Limits::counting` takes supported data restrictions, ranges,
+assertions and functional data properties through the datatype checker, beside
+functional and inverse functional object properties and number restrictions, in
+unrooted and rooted runs. With counting, nine ORE 2015 DL development files that left
+axioms out classify completely and match HermiT's taxonomies, among them ore_ont_1445,
+ore_ont_3231, ore_ont_7584, ore_ont_7639, ore_ont_13306 and ore_ont_15273, and with
+counting and the rooted option so do ore_ont_10321 and ore_ont_9904. These complete runs
+take up to about 163 ms on one thread, where the Horn rules took up to 32 ms and left
+axioms out. ore_ont_8273 and ore_ont_15993 make counting attempts that pass the counting
+bound and give their earlier answers in about 539 ms and 199 ms. Classification without
+counting gives the same answers as before.
+
 ### Universal restriction lookup on ordinary edges
 
 The disjunctive OWL classifier skips processed clause holders that cannot

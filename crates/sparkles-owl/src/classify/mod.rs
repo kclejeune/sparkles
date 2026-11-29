@@ -2169,6 +2169,9 @@ pub struct Saturation {
     /// an edit that only adds axioms that cannot remove the decline's cause keeps that
     /// pass and its contexts
     dl_data_declined: bool,
+    /// whether the pass that [`Saturation::dl_data_declined`] records counted, since a
+    /// decline without counting says nothing of an attempt that counts (roadmap item 1386)
+    dl_data_declined_counting: bool,
     /// in tests, the data attempt reads every atom as a body atom
     #[cfg(test)]
     dl_data_all_body: bool,
@@ -4447,9 +4450,9 @@ enum LateRestart {
     },
 }
 
-/// How a pass of [`Saturation::run`] treats the data of a run without counting
-/// whose axioms outside OWL 2 EL Tier D would take but for its data properties (roadmap
-/// item 768, F24 "The disjunctive rules").
+/// How a pass of [`Saturation::run`] treats the data of a run whose axioms outside OWL 2
+/// EL Tier D would take but for its data properties (roadmap items 768, 1385 and 1386,
+/// F24 "The disjunctive rules").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DataMode {
     /// the first pass, which builds as before and asks for an attempt when the run's
@@ -4508,6 +4511,7 @@ impl Saturation {
             dl_data_atoms: None,
             dl_data_last: false,
             dl_data_declined: false,
+            dl_data_declined_counting: false,
             #[cfg(test)]
             dl_data_all_body: false,
             #[cfg(test)]
@@ -9465,6 +9469,10 @@ impl Saturation {
         // without the option does and leaves the axioms with individuals out (roadmap
         // items 1265 and 1281).
         let allow_rooted = limits.rooted && !self.no_rooted;
+        // Whether Tier D counts in this run. The run that starts again without counting
+        // after a counting run passed its bound takes the data policy of a run without
+        // counting, as it takes its attempt policy (roadmap items 1386 and 1395).
+        let counts = limits.counting && !self.no_counting;
         #[cfg(test)]
         let probe_on = !self.dl_data_no_probe;
         #[cfg(not(test))]
@@ -9472,7 +9480,6 @@ impl Saturation {
         let probe_data = self.dl_data == DataMode::Probe
             && probe_on
             && limits.tierd_data
-            && !limits.counting
             && reduction.is_none()
             && !candidates.is_empty()
             && !limits.el_only
@@ -9490,7 +9497,6 @@ impl Saturation {
                     .any(|r| matches!(r, index::RoleName::Data(_))));
         let rooted_data = allow_rooted
             && (data_attempt || has_data)
-            && !limits.counting
             && ax.keys.is_empty()
             && horn_share::has_individual(&candidates, &self.interner, &stop).map_err(halt)?;
         let rooted = if data_attempt {
@@ -9543,9 +9549,14 @@ impl Saturation {
             } else if !dl_norm::eligible_data(&self.interner, &ax, rooted_data, true) {
                 Some("the EL part")
             } else if !rooted_data
+                && !counts
                 && horn_share::refuses_unrooted(&candidates, &self.interner, &ax, &stop)
                     .map_err(halt)?
             {
+                // A run that counts takes what the filter refuses for, functional and
+                // inverse functional object properties and maxima among them, and its
+                // attempt declines as a whole when Tier D leaves any axiom out (roadmap
+                // item 1386).
                 Some("the Horn rules take an axiom that Tier D leaves out")
             } else {
                 None
@@ -9602,7 +9613,7 @@ impl Saturation {
                 limits.max_memory,
                 &stop,
                 dl_norm::Allowed {
-                    counting: limits.counting && !self.no_counting,
+                    counting: counts,
                     rooted,
                     order: limits.number_order,
                     automata: limits.dl_automata_level(),
@@ -10124,7 +10135,7 @@ impl Saturation {
                 plan_base,
                 &mut || poll(limits),
                 &mut plan_admit,
-                limits.tierd_data && !limits.counting,
+                limits.tierd_data,
             ) {
                 Ok(p) => {
                     #[cfg(test)]
@@ -10380,7 +10391,9 @@ impl Saturation {
         // them and is no candidate of Tier D. A removed axiom may be the cause, even one
         // inside OWL 2 EL, which the normalization can use in part when it nests too
         // deeply, so an edit that removes any axiom probes again.
+        let counts = limits.counting && !self.no_counting;
         if std::mem::take(&mut self.dl_data_declined)
+            && self.dl_data_declined_counting == counts
             && changes.as_ref().is_some_and(|c| {
                 c.removed.is_empty()
                     && c.added
@@ -10425,6 +10438,7 @@ impl Saturation {
                         self.dl_data_last = true;
                     }
                     self.dl_data_declined = self.dl_data == DataMode::Off;
+                    self.dl_data_declined_counting = counts;
                     self.dl_data = DataMode::Probe;
                     r.2.peak_memory = r.2.peak_memory.max(discarded_peak);
                     return Ok(r);

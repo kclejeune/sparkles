@@ -1,9 +1,11 @@
 //! The valid clauses of a datatype checker component for Tier D (F24, "The disjunctive
-//! rules", roadmap item 768).
+//! rules", roadmap items 768, 1385 and 1386).
 //!
-//! Tier D takes the data restrictions of an unrooted run without counting as atoms of
-//! the datatype checker and decides them with static clauses instead of a theory rule in
-//! its saturation. A clause `⊓S ⊑ ⊔Q` relates a set `S` of the component's head atoms,
+//! Tier D takes the data restrictions of a run, rooted or not and with counting or
+//! without it, as atoms of the datatype checker and decides them with static clauses
+//! instead of a theory rule in its saturation. A data atom holds of one element, so the
+//! clauses hold wherever the rules bring an element's facts together, in a context, at a
+//! constant or in the successor that two equal successors become. A clause `⊓S ⊑ ⊔Q` relates a set `S` of the component's head atoms,
 //! those a context may hold, to a set `Q` of its body atoms, those that occur negatively
 //! and so fire rules. It is valid when no element holds every atom of `S` and none of
 //! `Q`, which the checker decides as one problem over the properties of both sets and

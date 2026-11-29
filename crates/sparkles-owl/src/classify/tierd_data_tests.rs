@@ -1,7 +1,8 @@
-//! Tier D with the data restrictions of an unrooted run without counting as checker atoms
-//! (F24, "The disjunctive rules", roadmap item 768): the probe that starts a data attempt,
-//! the clauses of [`super::dl_data::wire`], and the declines, whose answers equal those of
-//! a run without the attempt.
+//! Tier D with the data restrictions of a run as checker atoms (F24, "The disjunctive
+//! rules", roadmap items 768 and 1386): the probe that starts a data attempt, the clauses
+//! of [`super::dl_data::wire`], and the declines, whose answers equal those of a run
+//! without the attempt. The tests before item 1386's run without counting, which they
+//! state, and those after it run with counting and without it.
 
 use super::*;
 use std::collections::BTreeSet;
@@ -27,6 +28,11 @@ struct Opts {
     all_body: bool,
     cap: Option<usize>,
     threads: usize,
+    /// `Limits::counting`, which every test states, so that the default of counting
+    /// cannot change what the tests before item 1386 check
+    counting: bool,
+    /// `Limits::rooted`
+    rooted: bool,
 }
 
 fn fresh(o: Opts) -> Saturation {
@@ -40,6 +46,8 @@ fn fresh(o: Opts) -> Saturation {
 fn limits(o: Opts) -> Limits {
     Limits {
         threads: o.threads.max(1),
+        counting: o.counting,
+        rooted: o.rooted,
         ..Limits::default()
     }
 }
@@ -678,6 +686,7 @@ fn a_cancellation_during_the_attempt_stops_the_run() {
             threads: 1,
             // once it answers true it stays true, as a caller's flag does
             cancelled: Some(Arc::new(move || c.fetch_add(1, Ordering::Relaxed) >= k)),
+            counting: false,
             ..Limits::default()
         };
         let mut sat = fresh(Opts::default());
@@ -850,6 +859,7 @@ fn a_memory_cap_stops_or_admits_the_attempt_within_it() {
         let l = Limits {
             threads: 1,
             max_memory: Some(cap),
+            counting: false,
             ..Limits::default()
         };
         let mut sat = fresh(Opts::default());
@@ -1230,4 +1240,348 @@ fn the_held_bytes_step_across_the_data_properties() {
         d >= n,
         "{d} steps of the held bytes for {n} more data properties"
     );
+}
+
+// --- Data attempts in runs that count (roadmap item 1386) ---
+
+fn counting() -> Opts {
+    Opts {
+        counting: true,
+        ..Opts::default()
+    }
+}
+
+/// `o` as a run before data attempts.
+fn before(o: Opts) -> Opts {
+    Opts {
+        no_probe: true,
+        ..o
+    }
+}
+
+/// Runs `body` with `o` at one and four threads and asserts that the answers agree, that
+/// both come from a data attempt that takes every axiom, and returns the answer.
+fn attempt(body: &str, o: Opts) -> Answer {
+    let (sat, a, stats) = run(body, Opts { threads: 1, ..o });
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    // a run counts exactly when it may and the body has a construct that needs counting
+    let needs = [
+        "ObjectMinCardinality(",
+        "ObjectMaxCardinality(",
+        "ObjectExactCardinality(",
+        "FunctionalObjectProperty(",
+    ]
+    .iter()
+    .any(|c| body.contains(c));
+    assert_eq!(sat.dl_counted, o.counting && needs);
+    assert!(sat.dl_data_why.is_none());
+    assert_eq!(stats.tier, Tier::Disjunctive);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    let (sat4, a4, _) = run(body, Opts { threads: 4, ..o });
+    assert!(sat4.dl_data_last, "{:?}", sat4.dl_data_why);
+    assert_eq!(a, a4, "one and four threads");
+    a
+}
+
+#[test]
+fn a_counting_run_takes_functional_object_properties_beside_data() {
+    // the twin of counting_object_axioms_keep_the_horn_rules
+    let body = format!(
+        "FunctionalObjectProperty(:r)\n\
+         SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n{UNION}"
+    );
+    let a = attempt(&body, counting());
+    assert!(a.consistent && a.unsat.is_empty());
+    // the counting run before data attempts left the union out
+    assert!(!run(&body, before(counting())).1.excluded.is_empty());
+    let body = format!(
+        "SubClassOf(DataHasValue(:d \"1\"^^xsd:integer) ObjectMaxCardinality(1 :r))\n{UNION}"
+    );
+    let b = attempt(&body, counting());
+    assert!(b.consistent && b.unsat.is_empty());
+    assert!(!run(&body, before(counting())).1.excluded.is_empty());
+    // without counting both keep the Horn rules, as before
+    let (sat, _, _) = run(&body, Opts::default());
+    assert!(!sat.dl_data_last && sat.dl_data_why.is_none());
+}
+
+#[test]
+fn successors_merged_by_a_functional_object_property_meet_their_values() {
+    // A's two r-successors are one, which holds d=1 and d=2 of a functional d
+    let premises = "FunctionalObjectProperty(:r)\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r :B))\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r :C))\n\
+         SubClassOf(:B DataHasValue(:d \"1\"^^xsd:integer))\n\
+         SubClassOf(:C DataHasValue(:d VALUE))\n\
+         EquivalentClasses(:BC ObjectIntersectionOf(:B :C))\n\
+         SubClassOf(ObjectSomeValuesFrom(:r :BC) :E)";
+    let functional = format!("FunctionalDataProperty(:d)\n{UNION}\n{premises}");
+    let conflict = functional.replace("VALUE", "\"2\"^^xsd:integer");
+    let a = attempt(&conflict, counting());
+    assert!(a.unsat.contains("A"), "{a:?}");
+    assert!(!a.unsat.contains("B") && !a.unsat.contains("C"));
+    // the same value, or two values of a property that is not functional, keep A
+    let same = functional.replace("VALUE", "\"1\"^^xsd:integer");
+    let a = attempt(&same, counting());
+    assert!(!a.unsat.contains("A") && holds(&a, "A", "E"), "{a:?}");
+    let plain = format!("{UNION}\n{premises}").replace("VALUE", "\"2\"^^xsd:integer");
+    let a = attempt(&plain, counting());
+    assert!(!a.unsat.contains("A") && holds(&a, "A", "E"), "{a:?}");
+    assert!(!a.unsat.contains("BC"));
+}
+
+#[test]
+fn a_data_restriction_qualifies_a_maximum_and_an_exact_cardinality() {
+    // both successors have an integer value, so at most one of them makes them one
+    for bound in [
+        "ObjectMaxCardinality(1 :r DataSomeValuesFrom(:d xsd:integer))",
+        "ObjectExactCardinality(1 :r DataSomeValuesFrom(:d xsd:integer))",
+    ] {
+        let body = format!(
+            "{UNION}\n\
+             SubClassOf(:A {bound})\n\
+             SubClassOf(:A ObjectSomeValuesFrom(:r ObjectIntersectionOf(:B DataHasValue(:d \"1\"^^xsd:integer))))\n\
+             SubClassOf(:A ObjectSomeValuesFrom(:r ObjectIntersectionOf(:C DataHasValue(:d \"2\"^^xsd:integer))))\n\
+             EquivalentClasses(:BC ObjectIntersectionOf(:B :C))\n\
+             SubClassOf(ObjectSomeValuesFrom(:r :BC) :E)"
+        );
+        let a = attempt(&body, counting());
+        assert!(holds(&a, "A", "E"), "{bound}: {a:?}");
+        assert!(!a.unsat.contains("A"));
+        let a = attempt(&format!("FunctionalDataProperty(:d)\n{body}"), counting());
+        assert!(a.unsat.contains("A"), "{bound}: {a:?}");
+        // a value outside the qualifier keeps the successors apart
+        let body = body.replace(
+            "DataHasValue(:d \"2\"^^xsd:integer)",
+            "DataHasValue(:d \"x\"^^xsd:string)",
+        );
+        let a = attempt(&format!("FunctionalDataProperty(:d)\n{body}"), counting());
+        assert!(
+            !a.unsat.contains("A") && !holds(&a, "A", "E"),
+            "{bound}: {a:?}"
+        );
+    }
+}
+
+#[test]
+fn a_data_restriction_qualifies_a_minimum_in_a_negative_position() {
+    // A's two successors have different values of a functional d, so they are two
+    let body = format!(
+        "{UNION}\n\
+         FunctionalDataProperty(:d)\n\
+         SubClassOf(ObjectMinCardinality(2 :r DataSomeValuesFrom(:d xsd:integer)) :E)\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r DataHasValue(:d \"1\"^^xsd:integer)))\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r DataHasValue(:d \"2\"^^xsd:integer)))\n\
+         SubClassOf(:F ObjectSomeValuesFrom(:r DataHasValue(:d \"1\"^^xsd:integer)))\n\
+         SubClassOf(:F ObjectSomeValuesFrom(:r DataHasValue(:d \"1\"^^xsd:int)))"
+    );
+    let a = attempt(&body, counting());
+    assert!(holds(&a, "A", "E"), "{a:?}");
+    // the same value twice may be one successor
+    assert!(!holds(&a, "F", "E"), "{a:?}");
+}
+
+#[test]
+fn a_rooted_counting_run_merges_a_named_and_an_anonymous_successor() {
+    let body = |value: &str| {
+        format!(
+            "{UNION}\n\
+             FunctionalObjectProperty(:r)\n\
+             FunctionalDataProperty(:d)\n\
+             SubClassOf(:A ObjectSomeValuesFrom(:r DataHasValue(:d \"1\"^^xsd:integer)))\n\
+             ClassAssertion(:A :a)\n\
+             ObjectPropertyAssertion(:r :a :b)\n\
+             DataPropertyAssertion(:d :b \"{value}\"^^xsd:integer)"
+        )
+    };
+    let o = Opts {
+        counting: true,
+        rooted: true,
+        ..Opts::default()
+    };
+    let a = attempt(&body("2"), o);
+    assert!(!a.consistent, "{a:?}");
+    let a = attempt(&body("1"), o);
+    assert!(a.consistent, "{a:?}");
+    // without the functionality of r the successors stay apart
+    let a = attempt(&body("2").replace("FunctionalObjectProperty(:r)\n", ""), o);
+    assert!(a.consistent, "{a:?}");
+}
+
+#[test]
+fn counting_and_its_absence_agree_where_both_take_the_run() {
+    for body in [
+        format!(
+            "FunctionalDataProperty(:d)\n\
+             SubClassOf(:A ObjectUnionOf(:B DataHasValue(:d \"1\"^^xsd:integer)))\n\
+             SubClassOf(:A ObjectUnionOf(:C DataHasValue(:d \"2\"^^xsd:integer)))\n\
+             SubClassOf(:B :E)\n\
+             SubClassOf(:C :E)\n{UNION}"
+        ),
+        format!(
+            "FunctionalDataProperty(:d)\n\
+             SubClassOf(:A ObjectSomeValuesFrom(:r :B))\n\
+             SubClassOf(:A ObjectAllValuesFrom(:r DataHasValue(:d \"1\"^^xsd:integer)))\n\
+             SubClassOf(:B DataHasValue(:d \"2\"^^xsd:integer))\n{UNION}"
+        ),
+    ] {
+        let plain = attempt(&body, Opts::default());
+        let counted = attempt(&body, counting());
+        assert_eq!(plain, counted);
+    }
+}
+
+#[test]
+fn a_decline_without_counting_does_not_keep_a_counting_run_from_its_attempt() {
+    // Tier D without counting leaves the maximum of two out, which the Horn rules do not
+    // take, so the attempt declines; with counting it takes the run
+    let body = format!(
+        "FunctionalDataProperty(:d)\n\
+         SubClassOf(:U ObjectMaxCardinality(2 :r))\n{UNION}"
+    );
+    let mut held = axioms(&body);
+    let mut sat = fresh(Opts::default());
+    let all: Vec<&AxiomKind> = held.iter().collect();
+    sat.saturate(&all, None, &limits(Opts::default())).unwrap();
+    assert!(!sat.dl_data_last && sat.dl_data_why.is_some());
+    let add = axioms("SubClassOf(:W :V)");
+    let add_refs: Vec<&AxiomKind> = add.iter().collect();
+    held.extend(add.iter().cloned());
+    let all: Vec<&AxiomKind> = held.iter().collect();
+    sat.dl_data_why = None;
+    let out = sat
+        .saturate(
+            &all,
+            Some(Changes {
+                added: &add_refs,
+                removed: &[],
+            }),
+            &limits(counting()),
+        )
+        .unwrap();
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    let text = format!("{body}\nSubClassOf(:W :V)");
+    let a = answer(&sat, out.consistent, &classes(&text));
+    assert_eq!(a, attempt(&text, counting()));
+}
+
+#[test]
+fn a_counting_attempt_past_its_bound_answers_as_the_run_without_counting() {
+    use std::fmt::Write as _;
+    let mut body = String::from(
+        "FunctionalObjectProperty(:r)\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r DataHasValue(:d \"1\"^^xsd:int)))\n\
+         SubClassOf(:Y :U)\n\
+         SubClassOf(:Z :U)\n",
+    );
+    for i in 0..24 {
+        writeln!(body, "SubClassOf(:X{i} ObjectUnionOf(:Y :Z))").unwrap();
+    }
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let bounded = Limits {
+        dl_work: Some(1),
+        ..limits(counting())
+    };
+    let mut sat = fresh(counting());
+    let out = sat.saturate(&all, None, &bounded).unwrap();
+    assert!(out.stats.dl_counting_over, "{:?}", out.stats);
+    assert!(!sat.dl_counted);
+    let names = classes(&body);
+    let a = answer(&sat, out.consistent, &names);
+    // the run that starts again without counting takes the policy of a run without it
+    let mut plain = fresh(Opts::default());
+    let bounded_plain = plain
+        .saturate(
+            &all,
+            None,
+            &Limits {
+                dl_work: Some(1),
+                ..limits(Opts::default())
+            },
+        )
+        .unwrap();
+    assert_eq!(a, answer(&plain, bounded_plain.consistent, &names));
+    assert_eq!(sat.dl_data_last, plain.dl_data_last);
+    assert!(holds(&a, "X0", "U"));
+}
+
+#[test]
+fn a_cancellation_during_a_counting_attempt_stops_the_run() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // the functional object property keeps a run without counting on the Horn rules
+    let body = format!(
+        "FunctionalObjectProperty(:r)\n\
+         FunctionalDataProperty(:d)\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r DataHasValue(:d \"1\"^^xsd:integer)))\n\
+         SubClassOf(:A ObjectSomeValuesFrom(:r :B))\n\
+         SubClassOf(:B ObjectUnionOf(:C DataHasValue(:d \"2\"^^xsd:integer)))\n\
+         SubClassOf(:C :E)\n{UNION}"
+    );
+    let full = attempt(&body, counting());
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let mut stopped = 0;
+    for k in 0..600 {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let l = Limits {
+            cancelled: Some(Arc::new(move || c.fetch_add(1, Ordering::Relaxed) >= k)),
+            ..limits(counting())
+        };
+        let mut sat = fresh(counting());
+        match sat.saturate(&all, None, &l) {
+            Err(Error::Cancelled) => stopped += 1,
+            Ok(out) => {
+                assert!(sat.dl_data_last, "k = {k}");
+                assert_eq!(
+                    answer(&sat, out.consistent, &classes(&body)),
+                    full,
+                    "k = {k}"
+                );
+            }
+            Err(e) => panic!("k = {k}: {e:?}"),
+        }
+    }
+    assert!(stopped > 0);
+}
+
+#[test]
+fn a_memory_cap_stops_or_admits_a_counting_attempt_within_it() {
+    let mut body = String::from(UNION);
+    for i in 0..40 {
+        body.push_str(&format!(
+            "\nFunctionalObjectProperty(:r{i})\n\
+             FunctionalDataProperty(:d{i})\n\
+             SubClassOf(:A{i} ObjectSomeValuesFrom(:r{i} DataHasValue(:d{i} \"1\"^^xsd:integer)))\n\
+             SubClassOf(:A{i} ObjectSomeValuesFrom(:r{i} ObjectUnionOf(:B{i} DataHasValue(:d{i} \"2\"^^xsd:integer))))"
+        ));
+    }
+    let (sat, _, stats) = run(&body, counting());
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let (mut refused, mut taken) = (0, 0);
+    for i in 1..=24 {
+        let cap = stats.peak_memory.saturating_mul(i) / 20;
+        let l = Limits {
+            max_memory: Some(cap),
+            ..limits(counting())
+        };
+        let mut sat = fresh(counting());
+        match sat.saturate(&all, None, &l) {
+            Ok(out) => {
+                assert!(
+                    out.stats.dl_over_budget || out.stats.peak_memory <= cap,
+                    "{} past the cap of {cap}",
+                    out.stats.peak_memory
+                );
+                taken += usize::from(sat.dl_data_last);
+            }
+            Err(Error::Memory { .. }) => refused += 1,
+            Err(e) => panic!("cap {cap}: {e:?}"),
+        }
+    }
+    assert!(refused > 0 && taken > 0, "{refused} refused, {taken} taken");
 }

@@ -91,7 +91,8 @@ pub(super) fn unrooted_refuses(
 /// any construct that the unrooted normalization without counting may refuse, a data key
 /// among them, and its Horn half reads a data restriction as one that the Horn rules take.
 /// Both answers err towards refusing, which keeps the run on the Horn rules as a run
-/// without the data attempt is.
+/// without the data attempt is. A run that counts does not ask, since its Tier D takes the
+/// constructs that need counting (roadmap item 1386).
 pub fn refuses_unrooted(
     candidates: &[&AxiomKind],
     it: &Interner,
