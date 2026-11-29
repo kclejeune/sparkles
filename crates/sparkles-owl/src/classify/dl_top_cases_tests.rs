@@ -71,33 +71,36 @@ fn a_completed_horn_leaf_contributes_to_the_original_answer() {
         )",
     )
     .unwrap();
-    // the top cases split a rooted run without counting
-    let limits = Limits {
-        rooted: true,
-        rooted_merge: true,
-        counting: false,
-        ..Limits::default()
-    };
-    with_top_cases(|| {
-        with_split_knobs(Some(0), None, None, None, || {
-            let mut classifier = Classifier::new();
-            classifier.add(doc.axioms.iter());
-            let out = classifier.classify(&limits).unwrap();
-            assert!(out.complete);
-            assert!(out.consistent);
-            assert_eq!(out.stats.dl_rooted_splits, 1);
-            assert_eq!(out.stats.dl_rooted_leaves, 2);
-            let g = Class::new("urn:test:G");
-            assert!(out.taxonomy.is_subclass(&Class::thing(), &g));
-            assert!(
-                classifier
-                    .describe(&g)
-                    .unwrap()
-                    .instances
-                    .contains(&NamedIndividual::new("urn:test:ghost"))
-            );
+    // the top cases split a rooted run without counting, and a run that may count but
+    // has no axiom that needs counting is such a run (roadmap item 896)
+    for counting in [false, true] {
+        let limits = Limits {
+            rooted: true,
+            rooted_merge: true,
+            counting,
+            ..Limits::default()
+        };
+        with_top_cases(|| {
+            with_split_knobs(Some(0), None, None, None, || {
+                let mut classifier = Classifier::new();
+                classifier.add(doc.axioms.iter());
+                let out = classifier.classify(&limits).unwrap();
+                assert!(out.complete, "counting {counting}");
+                assert!(out.consistent, "counting {counting}");
+                assert_eq!(out.stats.dl_rooted_splits, 1, "counting {counting}");
+                assert_eq!(out.stats.dl_rooted_leaves, 2, "counting {counting}");
+                let g = Class::new("urn:test:G");
+                assert!(out.taxonomy.is_subclass(&Class::thing(), &g));
+                assert!(
+                    classifier
+                        .describe(&g)
+                        .unwrap()
+                        .instances
+                        .contains(&NamedIndividual::new("urn:test:ghost"))
+                );
+            });
         });
-    });
+    }
 }
 
 #[test]

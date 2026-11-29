@@ -4960,11 +4960,25 @@ impl Saturation {
             );
         }
 
-        let top_cases = if rooted_top_cases_switch() && !limits.counting {
+        // A run that may count but has no axiom that needs counting is a run without
+        // counting (roadmap item 896), so the universal-property cases still split it, and
+        // its leaves run without counting as before the default counted.
+        let counts = limits.counting && axioms.iter().any(|k| dl_norm::axiom_counts(k, true));
+        let top_cases = if rooted_top_cases_switch() && !counts {
             dl_top_cases::Plan::prepare(axioms, limits)?
                 .filter(|p| p.depth() <= split_max_depth() && p.leaves() <= split_max_leaves())
         } else {
             None
+        };
+        let uncounted;
+        let limits = if top_cases.is_some() && limits.counting {
+            uncounted = Limits {
+                counting: false,
+                ..limits.clone()
+            };
+            &uncounted
+        } else {
+            limits
         };
         if !limits.rooted_eq_split && top_cases.is_none() {
             return self.run_merging(
@@ -9608,7 +9622,9 @@ impl Saturation {
                 limits.max_memory,
                 &stop,
                 dl_norm::Allowed {
-                    counting: limits.counting && !self.no_counting,
+                    // the probe asks for a data attempt only without an axiom that
+                    // counts, and the attempt keeps to that
+                    counting: limits.counting && !self.no_counting && !data_attempt,
                     rooted,
                     order: limits.number_order,
                     automata: limits.dl_automata_level(),

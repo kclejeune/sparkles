@@ -519,7 +519,10 @@ pub(super) const MAX_MIN: u32 = 64;
 /// maximum above zero in a positive position or a minimum above one in a negative one, and
 /// in a `rooted` run also a minimum above one in a positive position and a maximum above
 /// zero in a negative one, whose dual is such a minimum, since a nominal can make the
-/// successors meet and the existential restriction would lose that.
+/// successors meet and the existential restriction would lose that. It reads the fillers
+/// that the normalization reads, at their positions. A minimum of zero is `⊤` and its
+/// filler is never read, and a cardinality of zero reads its filler at the opposite
+/// position, as the universal restriction `∀r.¬F` or the existential restriction `∃r.F`.
 fn needs_counting(c: &ClassExpression, pos: bool, rooted: bool) -> bool {
     use ClassExpression as C;
     let sub = |f: &Option<Box<ClassExpression>>, p: bool| {
@@ -533,8 +536,10 @@ fn needs_counting(c: &ClassExpression, pos: bool, rooted: bool) -> bool {
         C::ObjectSomeValuesFrom(_, f) | C::ObjectAllValuesFrom(_, f) => {
             needs_counting(f, pos, rooted)
         }
+        C::ObjectMinCardinality(0, ..) => false,
         C::ObjectMinCardinality(n, _, f) => ((!pos || rooted) && *n >= 2) || sub(f, pos),
         C::ObjectMaxCardinality(n, _, f) => ((pos || rooted) && *n >= 1) || sub(f, !pos),
+        C::ObjectExactCardinality(0, _, f) => sub(f, !pos),
         C::ObjectExactCardinality(n, _, f) => *n >= 1 || sub(f, pos) || sub(f, !pos),
         _ => false,
     }
@@ -548,7 +553,9 @@ pub(super) fn axiom_counts(ax: &AxiomKind, rooted: bool) -> bool {
     match ax {
         K::SubClassOf(c, d) => needs_counting(c, false, rooted) || needs_counting(d, true, rooted),
         K::EquivalentClasses(cs) => cs.iter().any(either),
-        K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => cs.iter().any(either),
+        K::DisjointUnion(_, cs) => cs.iter().any(either),
+        // the normalization reads the classes of a disjointness in negative positions only
+        K::DisjointClasses(cs) => cs.iter().any(|c| needs_counting(c, false, rooted)),
         K::ObjectPropertyDomain(_, c) | K::ObjectPropertyRange(_, c) => {
             needs_counting(c, true, rooted)
         }

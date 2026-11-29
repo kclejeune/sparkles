@@ -157,31 +157,48 @@ fn functional_data_properties_no_longer_keep_tier_d_from_object_unions() {
 }
 
 /// The default counts (roadmap item 896), and a run with no axiom that needs counting is
-/// a run without counting, so it keeps the data attempt as `counting: false` does.
+/// a run without counting, so it keeps the data attempt as `counting: false` does. A
+/// maximum inside the filler of a minimum of zero is no such axiom, since the
+/// normalization reads that minimum as `⊤` and never reads its filler. Neither is a
+/// maximum among disjoint classes, which the normalization reads in negative positions
+/// only, though the check of the Horn share still refuses the attempt for such an axiom
+/// with or without counting.
 #[test]
 fn the_default_of_counting_keeps_the_attempt_without_an_axiom_that_counts() {
-    let body = "FunctionalDataProperty(:d)\n\
+    let union = "FunctionalDataProperty(:d)\n\
          SubClassOf(:A ObjectUnionOf(:B :C))\n\
          SubClassOf(:B :D)\n\
          SubClassOf(:C :D)";
-    let ax = axioms(body);
-    let all: Vec<&AxiomKind> = ax.iter().collect();
-    let mut answers = Vec::new();
-    for counting in [true, false] {
-        let mut sat = fresh(Opts::default());
-        let l = Limits {
-            counting,
-            ..limits(Opts::default())
-        };
-        let out = sat.saturate(&all, None, &l).unwrap();
-        assert!(
-            sat.dl_data_last,
-            "counting {counting}: the data attempt answers"
-        );
-        answers.push(answer(&sat, out.consistent, &classes(body)));
+    let ignored = "SubClassOf(:X ObjectSomeValuesFrom(:s \
+         ObjectMinCardinality(0 :r ObjectMaxCardinality(2 :t :Y))))";
+    let disjoint = "DisjointClasses(:X ObjectMaxCardinality(2 :t :Y))";
+    for body in [union.to_string(), format!("{union}\n{ignored}")] {
+        let ax = axioms(&body);
+        let all: Vec<&AxiomKind> = ax.iter().collect();
+        let mut answers = Vec::new();
+        for counting in [true, false] {
+            let mut sat = fresh(Opts::default());
+            let l = Limits {
+                counting,
+                ..limits(Opts::default())
+            };
+            let out = sat.saturate(&all, None, &l).unwrap();
+            assert!(
+                sat.dl_data_last,
+                "counting {counting}: the data attempt answers {body}"
+            );
+            assert!(sat.dl_data_why.is_none(), "counting {counting}: {body}");
+            answers.push(answer(&sat, out.consistent, &classes(&body)));
+        }
+        assert!(holds(&answers[0], "A", "D"), "{body}");
+        assert!(answers[0].excluded.is_empty(), "{:?}", answers[0].excluded);
+        assert_eq!(answers[0], answers[1], "{body}");
     }
-    assert!(holds(&answers[0], "A", "D"));
-    assert_eq!(answers[0], answers[1]);
+    for one in [ignored, disjoint] {
+        let ax = axioms(one);
+        assert!(!dl_norm::axiom_counts(&ax[0], false), "{one}");
+    }
+    assert!(!dl_norm::axiom_counts(&axioms(ignored)[0], true));
 }
 
 #[test]

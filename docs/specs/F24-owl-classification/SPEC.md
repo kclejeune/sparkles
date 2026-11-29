@@ -1688,8 +1688,8 @@ and their record. With counting, an exact or minimum cardinality in a negative p
 is the calculus's own at-most clause with the neighbours in its body, an exact
 cardinality of one is an existential restriction in a negative position, and a product
 derives each distinct conclusion once with its record charged to the memory budget. The
-three files of the item still pass the bound of the counting run and classify again
-without counting, so counting stays off by default, and the calculus change for the
+three files of the item still passed the bound of the counting run and classified again
+without counting, so counting stayed off by default, and the calculus change for the
 equality reasoning over conditional successors that remains is item 894, which also takes
 the design's third part, the witnesses' shared context.
 
@@ -1725,7 +1725,7 @@ derives 815,758 conclusions on one thread where it derived 246,957, so it passes
 default bound of 262,144 and falls back there, and it finishes with HermiT's answer at a
 raised bound. A context of the disjunctive rules now
 [gives way](#the-disjunctive-rules) to the contexts it woke after 256 clauses, which
-keeps a generated ontology of this item within the bound on one thread. Counting stays
+keeps a generated ontology of this item within the bound on one thread. Counting stayed
 off by default until item 896 turned it on.
 
 Items 1395 and 1396 make a counting attempt that fails cost little more than the run
@@ -1773,35 +1773,49 @@ consolidates the switches. An ontology without an axiom that needs counting make
 counting attempt, and its run is the run without counting. The probe of item 768's data
 attempt refused every run with counting requested, so the default alone would have left
 out the data restrictions of ore_ont_11401 and ore_ont_7525, whose runs without counting
-answer in full. The probe now refuses only a run with an axiom that needs counting. Such a
-run loses nothing that the run without counting had, because a data attempt declines when
-Tier D leaves an axiom out, and a run without counting leaves out every axiom that needs
+answer in full. The probe now refuses only a run with an axiom that needs counting, and the
+data attempt itself never counts. The test that an axiom needs counting is the one that
+decides whether Tier D counts, and it reads the fillers that the normalization reads, at
+their positions, so a maximum inside the filler of a minimum of zero, which the
+normalization reads as `⊤`, needs no counting. A refused run loses nothing that the run
+without counting had, because a data attempt declines when Tier D leaves an axiom out, and
+a run without counting leaves out every axiom that needs counting. The universal-property
+cases of a rooted run, which `SPARKLES_ROOTED_TOP_CASES=1` turns on, likewise split a run
+that may count but has no axiom that needs counting, and their leaves run without
 counting. On a Boat worker the 207 development files
 of the ORE 2015 DL sample were classified on four threads with the default, without
 counting and with counting requested in the earlier build. The reader refuses ore_ont_9881
 in every run. On 203 of the others the default gives the taxonomy, the completeness, the
 consistency and the incomplete classes of the run without counting, and on ore_ont_6485,
 ore_ont_6952 and ore_ont_10140 it gives the complete taxonomies of the run with counting,
-whose bytes equal Konclude 0.7.0's. Of the 3,868 fixture files, 3,708 give the answer of the
+which agree with Konclude 0.7.0's once both are read as the same subsumptions. Of the 3,868 fixture files, 3,708 give the answer of the
 run without counting, 150 answer in full where that run does not, and none loses its
 complete answer. The other ten have self restrictions or reflexive properties beside
 axioms that need counting, which a run that counts normalizes again without the self
-restrictions where a counted role reaches them. Eight of them gain entailments, and
-`sriq-019` and `sriq-033` lose some, the unsatisfiability of two classes and the known
+restrictions where a counted role reaches them. Seven of them gain subsumptions between
+classes, `sriq-026` gains a known consistency with the same taxonomy, and `sriq-019` and
+`sriq-033` lose some answers, the unsatisfiability of two classes and the known
 consistency and completeness of the classes, while every answer stays sound against
-HermiT, which item 1607 follows. On one thread, in two interleaved rounds of five
+HermiT. The maintainer accepted these two answers with the default, and item 1607 follows
+them with item 1450. On one thread, in two interleaved rounds of five
 classifications of the 39 files that the screen or the earlier measurements flagged, no
 file other than ore_ont_6485 takes more than 1.66 times its run without counting in either
 round, and every file whose run counts stays below 1.3 in both rounds. ore_ont_541 takes
 1.10 and 1.04 times its run without counting and ore_ont_14817 1.01 and 1.29 times, which
 is the cost of their failed attempts that item 1415 follows. ore_ont_6952 and ore_ont_10140
-take 0.39 to 0.44 and 0.27 times. ore_ont_6485 takes 49 to 50 ms against 12 ms, 4.0 to 4.2
+take 0.39 to 0.44 and 0.27 times. Seventeen other files of the 39 take between 1.01 and
+1.66 times their run without counting in both rounds. None of them makes a counting
+attempt, and each derives the conclusions of its run without counting, so their builds
+take the same path apart from the probe's test. Boat timings decide no such difference, so item
+1608 holds one line for each of them, and item 1605 settles them on `atlas`. The other 167 readable files were timed only on four threads,
+in one screen. ore_ont_6485 takes 49 to 50 ms against 12 ms, 4.0 to 4.2
 times, the cost of the only run that gives its complete taxonomy. That file stays above
-item 896's bound of twice the run without counting, and the default takes its cost under
-the exception for its complete taxonomy that item 896 leaves to the maintainer, which item
-1606 records with the work on that cost. Item 1605 confirms these figures on `atlas`
-against Konclude. A run that counts starts again after every edit, so an ontology with an
-axiom that needs counting no longer keeps its contexts across edits by default. The edits
+item 896's bound of twice the run without counting, and the maintainer granted item 896's
+exception for it, since only the run with counting gives its complete taxonomy. Item 1606
+follows that cost. The maintainer waived the Intel confirmation that item 1415 asked for before
+the change, and item 1605 takes these figures to `atlas` and Konclude. A run that counts starts again after every edit, so an ontology whose
+disjunctive rules count, or fall back from counting, no longer keeps its contexts across
+edits by default. The edits
 of the `dl897` fixtures keep contexts in none of 486 steps, where the run without counting
 keeps them in 286, and item 953 follows that cost. On ore_ont_6952 an edit with the
 default still takes 957 ms on one thread against 1,904 ms for the kept run without
@@ -3901,18 +3915,19 @@ and at least 2,097,152, past which it falls back in the same way and sets
 product of its rules has more than `Limits::dl_attempt_width` choices (item 1011). ore_ont_3215 of the ORE 2015 DL sample, with
 18,323 unions over a transitive property, needs this, item 713.
 
-Counting is part of the same rules and is off by default. `Limits::counting` turns it on,
-and `el_classify --counting` does the same. A run that does not count leaves the axioms
-that need counting out and reports them, and takes a minimum as the existential
-restriction it implies, so it costs what the classifier cost before counting. The reason
-is the cost on real ontologies. Five files of the ORE 2015 DL development set attempt
-counting. Without the order between number restrictions none of them finishes, and with
-it the two versions of the Protein Ontology finish, as [its subsection](#the-order-between-number-restrictions)
-records. The other three spend their attempt before they give up where the run without
+Counting is part of the same rules and is on by default since item 896. `counting: false`,
+`el_classify --no-counting` and `SPARKLES_COUNTING=0` turn it off. A run that does not
+count leaves the axioms that need counting out and reports them, and takes a minimum as
+the existential restriction it implies, so it costs what the classifier cost before
+counting. A counting attempt that passes its bound starts again as such a run. Before
+item 896, five files of the ORE 2015 DL development set attempted counting. Without the
+order between number restrictions none of them finished, and with it the two versions of
+the Protein Ontology finished, as [its subsection](#the-order-between-number-restrictions)
+records. The other three spent their attempt before they gave up where the run without
 counting finishes. Item 728 replaced the clauses of every context and the hypothesis about
 the predecessor, as [its subsection](#item-728s-clauses-for-counting-over-definitions)
 records, item 894 added the order, item 897 gave compound qualifiers their names, and
-turning counting on is the work of item 896 for the cost that remains. A run that counts when asked takes a number restriction that the Horn rules
+item 896 refined counting and turned it on, as [Outcome](#outcome) records. A run that counts takes a number restriction that the Horn rules
 cannot take, a functional or inverse functional property, disjoint properties or an
 asymmetric property. The terms of a clause then include
 equalities of the successor terms and of a successor with the predecessor, and the order
@@ -3934,7 +3949,7 @@ restriction on a role that is not simple declines the rules, as does an irreflex
 that is not simple. A minimum above 64 is left out and reported, as in the Horn tier.
 
 The equalities can make a context derive millions of conclusions that subsumption
-discards, which the memory budget does not see. A run that counts when asked therefore has a bound
+discards, which the memory budget does not see. A run that counts therefore has a bound
 of 262,144 derived conclusions, kept or redundant, which `Limits::dl_work` sets. With
 `Limits::dl_steps` off, a run that passes it on several threads starts again on one,
 since how many conclusions a parallel run derives depends on the order in which the
@@ -5715,7 +5730,7 @@ rests on item 1229's repair, which is not proved, as the section on the disjunct
 states. ore_ont_541's cost, which the four changes do not change, is item 1395, and the
 cost that they add to ore_ont_14817's classification with counting requested is item
 1396. Items 1395 and 1396 then removed both costs, and item 896 turned counting on by
-default with ore_ont_6485's cost left to the maintainer's exception, as
+default with ore_ont_6485's cost under the exception that the maintainer granted, as
 [Outcome](#outcome) records.
 
 #### Compound qualifiers of number restrictions
@@ -5842,8 +5857,8 @@ bound keeps the driver without steps, since the steps made the attempts that fin
 answers in full, as it can for the memory budget. A run of the disjunctive rules without
 any bound finishes with the same answer on every schedule, so
 the steps would change only its cost, and it keeps the driver without steps whatever the
-option says. Counting and the root are off by default, so a classification under the
-default limits runs as it did before this item. `dl_steps: false`, and `--no-dl-steps`
+option says. Counting and the root were off by default then, so a classification under
+the default limits ran as it did before this item. `dl_steps: false`, and `--no-dl-steps`
 of `el_classify`, give a run with the bound the driver without steps. Its workers
 deliver their messages during the saturation, with no step between them, a run near its
 bound can then answer in full on one schedule and fall back on another, and an attempt
@@ -6676,7 +6691,8 @@ The phase's gate is the `dl-o` stratum of the ORE 2015 DL development set, the n
 fixtures that need no counting and the hand cases. Of the six development files in `dl-o`,
 ore_ont_15803 and ore_ont_14924 have no data properties and both name the top object
 property. The other four use data properties and join the gate with item 768. The `dl-oiq`
-stratum needs counting and the Nom rule and joins the gate after item 896. The fixtures in
+stratum needs counting, which item 896 made the default, and the Nom rule, so it joins the
+gate after item 1283. The fixtures in
 the gate are the 50 `shoi` cases, `sroiq-048` and the hand cases `nominal-disjunction`,
 `nominal-ripple`, `nominal-ripple-conditional`, `key-disjunction`, `top-forall` and
 `top-forall-conditional`, each on the rules that take it. Those hand cases that are Horn
@@ -7562,7 +7578,9 @@ HermiT oracles. Benchmark-host timings remain for default-on qualification under
 #### Item 1405: cases over the universal property
 
 A full rooted run without counting can try cases over class expressions that use the
-universal object property. `SPARKLES_ROOTED_TOP_CASES=1` enables the route. The
+universal object property. `SPARKLES_ROOTED_TOP_CASES=1` enables the route. Since item
+896 a run that may count and has no axiom that needs counting takes the route too, and its
+leaves run without counting. The
 classifier starts over the existing hub rewriting. When that run reaches the split
 probe, it can replace the hub with explicit cases. Ontologies outside the supported
 shape or case limits continue along the usual rooted route.
