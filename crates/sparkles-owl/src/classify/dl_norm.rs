@@ -56,8 +56,12 @@ pub struct DlAx {
     /// whose context is the root, where the constants' facts meet
     pub root: Option<Ex>,
     /// in a rooted run with counting, the minimum restrictions: a holder M and the
-    /// existential restrictions whose successor terms differ, `M(x) → f_i(x) ≉ f_j(x)`
+    /// existential restrictions whose successor terms differ, `M(x) → f_i(x) ≉ f_j(x)`,
+    /// and the same in a run without the root that counts a loop (item 1555)
     pub ne: Vec<(Ex, Vec<Ex>)>,
+    /// whether a run without the root that counts a loop gave each minimum's holder its
+    /// own witness terms, in place of witness classes disjoint everywhere (item 1555)
+    pub per_holder: bool,
     /// item 728 / item 896 (R4) clauses for an exact or minimum cardinality in a negative
     /// position, `[guard(x) ∧] r_B(x, z_1) ∧ … ∧ r_B(x, z_n) → head ⊔ ⋁ z_i ≈ z_j`: the
     /// optional guard expression over x, the bound `n - 1` that the at-most rule counts
@@ -515,6 +519,10 @@ struct Norm<'a, 'b> {
     /// singleton classes `N_u`, and what their rules leave out is refused
     rooted: bool,
     diagonals_allowed: bool,
+    /// whether a minimum of two or more gives each holder its own differing witness
+    /// terms, as a rooted run does, in place of witness classes disjoint everywhere: a run
+    /// without the root that counts a loop (item 1555)
+    per_holder: bool,
     /// whether a minimum gets a name of its own, for [`number_order`]: a run that counts
     /// without the root and was asked for the order
     order: bool,
@@ -948,9 +956,10 @@ impl Norm<'_, '_> {
             bs.push(b);
             es.push(self.it.node(Node::Exist(r, b)));
         }
-        if self.rooted {
-            // fillers disjoint everywhere are unsound once a nominal can merge them, so
-            // the successor terms differ instead, under a holder of their own
+        if self.rooted || self.per_holder {
+            // fillers disjoint everywhere are unsound once a nominal can merge them, or
+            // once a holder can be its own neighbour, so the successor terms differ
+            // instead, under a holder of their own (item 1555 without the root)
             let m = self.it.fresh_class();
             let all = self.conj(es.clone());
             self.out.subs.push((m, all));
@@ -1867,6 +1876,9 @@ pub struct Allowed {
     pub rooted: bool,
     /// the order between the number restrictions of a run that counts without the root
     pub order: bool,
+    /// the witness terms of each minimum's holder for a run without the root that counts
+    /// a loop (item 1555), which a run that passed its bound with them goes without
+    pub per_holder: bool,
     /// how far the automata that unfold the universals are reduced, as
     /// [`super::horn::dl_reduction`] reads the levels
     pub automata: u8,
@@ -1881,6 +1893,7 @@ impl Default for Allowed {
             counting: false,
             rooted: false,
             order: false,
+            per_holder: true,
             automata: 2,
             data: false,
         }
@@ -1901,7 +1914,17 @@ pub fn normalize(
     stop: &dyn Fn() -> bool,
     allowed: Allowed,
 ) -> Result<Option<(Vec<bool>, DlAx)>, Halt> {
-    normalize_within(axioms, it, ax, limit, stop, allowed, ORDER_RELATIONS, true)
+    normalize_within(
+        axioms,
+        it,
+        ax,
+        limit,
+        stop,
+        allowed,
+        ORDER_RELATIONS,
+        true,
+        false,
+    )
 }
 
 /// [`normalize`] with the most relations that [`number_order`] adds.
@@ -1915,6 +1938,7 @@ fn normalize_within(
     allowed: Allowed,
     relations: usize,
     diagonals_allowed: bool,
+    per_holder: bool,
 ) -> Result<Option<(Vec<bool>, DlAx)>, Halt> {
     let mut taken = vec![false; axioms.len()];
     // individuals make the run rooted: those the EL part interned before the
@@ -1922,7 +1946,9 @@ fn normalize_within(
     let rooted = allowed.rooted
         && (!it.individuals.is_empty() || axioms.iter().any(|k| super::index::holds_individual(k)));
     let counting = allowed.counting && axioms.iter().any(|k| axiom_counts(k, rooted));
-    let order = allowed.order && counting && !rooted;
+    // the per-holder witnesses of item 1555 have no order between the number restrictions,
+    // whose names and blockers stand for witness classes disjoint everywhere
+    let order = allowed.order && counting && !rooted && !per_holder;
     // every object property has its inverse
     let named: Vec<ObjectProperty> = it
         .roles
@@ -1953,6 +1979,7 @@ fn normalize_within(
             counting,
             rooted,
             diagonals_allowed,
+            per_holder,
             order,
             data: allowed.data,
             budget: Some(&mut budget),
@@ -2016,6 +2043,7 @@ fn normalize_within(
             counting,
             rooted,
             diagonals_allowed,
+            per_holder,
             order,
             data: allowed.data,
             budget: None,
@@ -2129,20 +2157,25 @@ fn normalize_within(
         && !counting
         && super::horn_share::unrooted_refuses(axioms, it, ax, stop)?;
     // The disjoint witness classes of an unrooted minimum assume that no holder is its
-    // own neighbour, so such a run keeps the earlier fallback (item 1555).
+    // own neighbour. Such a run normalizes again with witness terms of each holder that
+    // differ under it, as a rooted run's do (item 1555).
     let colours = self_count && !rooted && all.witnesses;
-    if needs_nom
-        || non_simple
-        || colours
-        || preserve_horn
-        || self_roles.iter().any(|&r| !rb.simple(r))
-    {
+    let refused =
+        needs_nom || non_simple || preserve_horn || self_roles.iter().any(|&r| !rb.simple(r));
+    if colours || refused {
         drop(all);
         drop(rb);
         drop(taken);
         drop(self_roles);
         drop(role_subs);
         drop(inv);
+        if !refused
+            && allowed.per_holder
+            && let Some(per) =
+                normalize_within(axioms, it, ax, limit, stop, allowed, relations, true, true)?
+        {
+            return Ok(Some(per));
+        }
         // An EL diagonal already blocked the old disjunctive route. Otherwise
         // retry that route and report exactly which extra axioms it leaves out.
         if !ax.reflexive.is_empty()
@@ -2150,7 +2183,9 @@ fn normalize_within(
         {
             return Ok(None);
         }
-        return normalize_within(axioms, it, ax, limit, stop, allowed, relations, false);
+        return normalize_within(
+            axioms, it, ax, limit, stop, allowed, relations, false, false,
+        );
     }
     let roles = it.roles.len() as Role;
     for r in 0..roles {
@@ -2251,6 +2286,7 @@ fn normalize_within(
             .map(|l| (l.0, (!spared.contains(&l.0)).then_some(l.1)))
             .collect(),
         self_counts,
+        per_holder,
         ..DlAx::default()
     };
     // the hypothetical successor of each existential restriction
@@ -3406,6 +3442,7 @@ mod tests {
             allowed,
             relations,
             true,
+            false,
         )
         .unwrap()
         .unwrap();

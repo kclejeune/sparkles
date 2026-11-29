@@ -1151,7 +1151,9 @@ pub struct Stats {
     /// ([`dl_attempt_over`](Stats::dl_attempt_over)), so the run classified with the Horn
     /// rules and left the disjunctive axioms out, or Tier D with counting passed its bound
     /// on derived conclusions and the run classified without counting
-    /// ([`dl_counting_over`](Stats::dl_counting_over)), or a rooted run passed its bound
+    /// ([`dl_counting_over`](Stats::dl_counting_over)), or a run that gave each minimum's
+    /// holder its own witness terms passed that bound and the run classified with the
+    /// minimums' witness classes (item 1555), or a rooted run passed its bound
     /// and the run classified without the rooted rules
     /// ([`dl_rooted_over`](Stats::dl_rooted_over)), or a rooted run withdrew its answer
     /// and the run classified without the rooted rules
@@ -2162,6 +2164,10 @@ pub struct Saturation {
     /// set while a run classifies again without counting, past Tier D's bound on derived
     /// conclusions, which leaves the axioms that need counting out
     no_counting: bool,
+    /// set while a run classifies again with the witness classes of the minimums, past
+    /// the bound of a run that gave each holder its own witness terms (item 1555), which
+    /// leaves the self and reflexive axioms out as before that item
+    no_per_holder: bool,
     /// set while a run classifies again without the rooted rules, past a rooted run's
     /// bound on derived conclusions, which leaves the axioms outside OWL 2 EL out
     no_rooted: bool,
@@ -2180,6 +2186,9 @@ pub struct Saturation {
     /// fallback its bound on derived conclusions takes
     dl_rooted: bool,
     dl_counted: bool,
+    /// whether the current run of Tier D gave each minimum's holder its own witness
+    /// terms (item 1555), for the same fallback
+    dl_per_holder: bool,
     /// whether the current run of Tier D neither counts nor is rooted nor starts again
     /// without counting, so that its bound on derived conclusions ends it for the Horn
     /// rules (roadmap item 990)
@@ -3234,6 +3243,7 @@ struct RuleKey {
     eager: bool,
     skip_dl: bool,
     no_counting: bool,
+    no_per_holder: bool,
     no_rooted: bool,
     /// the reduction of Tier D's automata, which numbers the fresh classes of an unfolding
     dl_automata: u8,
@@ -4363,6 +4373,7 @@ impl Saturation {
             dl_data_wired: 0,
             skip_dl: false,
             no_counting: false,
+            no_per_holder: false,
             no_rooted: false,
             rooted_declined: false,
             hide_internal: false,
@@ -4370,6 +4381,7 @@ impl Saturation {
             reduced: false,
             dl_rooted: false,
             dl_counted: false,
+            dl_per_holder: false,
             dl_attempt: false,
             dl_worked: Default::default(),
             partial_over: false,
@@ -7734,6 +7746,50 @@ impl Saturation {
                 with_taxonomy,
             );
         }
+        let mut per_holder_over = None;
+        if let Err(Error::Memory { used, .. }) = r
+            && self.dl_tried
+            && !limits.el_only
+            && !self.partial_over
+            && !self.numeric_halt
+            && self.dl_worked.load(Ordering::Relaxed)
+            && self.dl_counted
+            && self.dl_per_holder
+        {
+            // Tier D with counting passed its bound with the witness terms of each holder
+            // that item 1555 gives a run without the root that counts a loop: the run
+            // starts again with the witness classes of the minimums, which leave the self
+            // and reflexive axioms out and reported as before that item, under a bound of
+            // its own, before it goes without counting. Its charges draw first on what the
+            // pool admitted.
+            self.reset_empty();
+            self.merge.clear();
+            self.canon_want = None;
+            self.dl_worked.store(false, Ordering::Relaxed);
+            self.no_per_holder = true;
+            r = self.run_splitting(
+                axioms,
+                None,
+                held_bytes,
+                limits,
+                &admitted,
+                &mut call_peak,
+                with_taxonomy,
+                AttemptProvenance::Ineligible,
+            );
+            self.restart_declined(
+                &mut r,
+                &mut declined,
+                axioms,
+                held_bytes,
+                limits,
+                &admitted,
+                &mut call_peak,
+                with_taxonomy,
+            );
+            self.no_per_holder = false;
+            per_holder_over = Some(used);
+        }
         let mut counting_over = None;
         if let Err(Error::Memory { used: counted, .. }) = r
             && self.dl_tried
@@ -7920,6 +7976,13 @@ impl Saturation {
         self.merge_disabled = false;
         if let Ok((_, _, stats)) = &mut r {
             stats.peak_memory = stats.peak_memory.max(call_peak);
+        }
+        if let Some(used) = per_holder_over
+            && let Ok((_, _, stats)) = &mut r
+        {
+            // the high-water mark of the run with the witness terms of each holder
+            stats.peak_memory = stats.peak_memory.max(used);
+            stats.dl_over_budget = true;
         }
         if let Some(counted) = counting_over
             && let Ok((_, _, stats)) = &mut r
@@ -8876,6 +8939,7 @@ impl Saturation {
                     counting: limits.counting && !self.no_counting,
                     rooted,
                     order: limits.number_order,
+                    per_holder: !self.no_per_holder,
                     automata: limits.dl_automata_level(),
                     data: data_attempt,
                 },
@@ -9719,6 +9783,7 @@ impl Saturation {
             eager: limits.expansion == Expansion::Eager,
             skip_dl: self.skip_dl,
             no_counting: self.no_counting,
+            no_per_holder: self.no_per_holder,
             no_rooted: self.no_rooted,
             dl_automata: limits.dl_automata_level(),
         };
@@ -10544,6 +10609,7 @@ impl Saturation {
         // which it classifies by the EL rules alone (run_with).
         self.dl_rooted = rooted.is_some();
         self.dl_counted = ax.dl.as_ref().is_some_and(|d| d.counting);
+        self.dl_per_holder = ax.dl.as_ref().is_some_and(|d| d.per_holder);
         self.dl_attempt =
             dl_run.is_some() && !self.dl_rooted && !self.dl_counted && !self.no_counting;
         let mut pending_adaptive: Option<(

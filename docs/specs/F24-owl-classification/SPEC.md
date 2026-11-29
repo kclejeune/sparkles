@@ -1986,6 +1986,29 @@ unit tests of the rooted rules cover the maximum at a ground holder in each arri
 order, the qualified diagonal at a successor term of a constant and its crossing of a
 mixed equality.
 
+Item 1555 replaces that fallback. A run without the root that counts a loop and has a
+minimum of two or more normalizes again with the encoding of a rooted run. Each such
+minimum gets a holder of its own whose witness terms differ under it, so no condition
+relates the witnesses of different holders and a witness may be its own holder. That
+attempt has no order between the number restrictions. When it passes the bound on
+derived conclusions, the run classifies again with the witness classes, which leave the
+self and reflexive axioms out as before, and only then without counting. On the 640
+fixtures of item 603 with counting, 25 fixtures leave fewer axioms out and 24 of them
+take every axiom. The runs that take every axiom rise from 416 to 440, the axioms left
+out fall from 607 to 532, and the runs that give HermiT's taxonomy rise from 599 to 604.
+Every run returns only entailed subsumptions and every complete answer is HermiT's
+taxonomy, on one and four threads, with both expansion strategies and with and without
+the number order. Runs without counting are unchanged.
+
+The two fixtures of item 1607 now take every axiom with counting. `sriq-019` has `C0`,
+`C3` and `C4` unsatisfiable, and `sriq-033` has `C4` equivalent to `owl:Thing`, each
+with a decided consistency and no incomplete class, as HermiT has them. `sriq-010` takes
+every axiom with a raised bound but needs 526,240 conclusions, past the default bound of
+262,144. It therefore falls back to the witness classes and gives its earlier answer after
+about 385 ms instead of about 10 ms on a Boat worker, which item 1670 follows. The five
+ORE 2015 DL development files with self restrictions or reflexive properties give the
+same answers as before.
+
 ### The OWL 2 EL classifier
 
 **The calculus.** `sparkles_owl::classify` follows the consequence-based calculus of
@@ -3537,9 +3560,18 @@ mixed `x ≈ u` as the diagonal of a role does, and the blocking of other rewrit
 A run without the root gives a minimum of two or more globally disjoint witness
 classes, which assumes that no holder is its own neighbour. A holder with a loop can
 make that encoding unsatisfiable when the ontology is not. A run without the root that
-counts the current element therefore keeps the earlier fallback whenever it has such a
-minimum, even on a property that no loop reaches, and item 1555 follows per-holder
-witness inequalities for it. The
+counts the current element and has such a minimum, even on a property that no loop
+reaches, therefore normalizes again with the witness terms of each holder (item 1555).
+A fresh holder M stands for the minimum `≥n r.F`, with `M ⊑ ∃r.B_1 ⊓ … ⊓ ∃r.B_n`, each
+B_i below F, and the clauses `M(x) → f_i(x) ≉ f_j(x)`, as in a rooted run. A unit of M
+or a clause whose maximal literal is M over x gives the inequalities, and the Eq, Ineq
+and Factor rules treat them as they treat the inequalities that Factor makes. Every
+model of the ontology extends to this encoding by choosing n different neighbours of
+each holder as its witnesses, which may include the holder itself, so it keeps the
+models that the disjoint classes lose. The attempt has no order between the number
+restrictions, whose names and blockers stand for the disjoint classes. When it passes
+the bound on derived conclusions, the run classifies again with the disjoint classes and
+the earlier fallback, before it classifies without counting. The earlier
 fallback also covers a role that is not simple in a number restriction, a disjointness,
 an irreflexivity or a self restriction, and the cases of the Nom rule. It retries
 without the self or reflexive axioms outside OWL 2 EL, and a diagonal already taken by

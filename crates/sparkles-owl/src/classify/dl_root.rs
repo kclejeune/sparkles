@@ -13115,6 +13115,64 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_holder_of_many_witnesses_checks_the_bounds_and_stops_cleanly() {
+        // M ⊑ ≥64 r.⊤ without the root (item 1555): a premise of M(x) gives one inequality
+        // for each of the 2,016 pairs of witnesses, each a read of the rule's meter
+        use super::super::dl_rules::{holder_ne, meter_probe, side_cap_bytes};
+        let n = 64;
+        let mut s = Sig::new();
+        let [m, p] = ["M", "P"].map(|c| s.class(c));
+        let r = s.role("r");
+        let es: Vec<Ex> = (0..n)
+            .map(|i| {
+                let b = s.class(&format!("B{i}"));
+                s.some(r, b)
+            })
+            .collect();
+        s.dl.ne.push((m, es));
+        let ix = unrooted_ix(s);
+        let run = DlRun::new(false, Default::default());
+        let pairs = n * (n - 1) / 2;
+        let prem: Side = (vec![Lit::x(p)], Vec::new());
+        let attempt = |refuse: Option<usize>, budget: Option<usize>| {
+            let mut out = Stops::new(&run);
+            out.refuse = refuse.is_some();
+            out.after = refuse.unwrap_or(0);
+            out.budget = budget;
+            out.grant = true;
+            out.cadence = Some(Default::default());
+            let mut found = Found::default();
+            let go = {
+                let mut guard = Guard::new(&mut out);
+                holder_ne(&ix, m, &prem, &mut found, &mut guard)
+            };
+            (go, found.one_sides(), out.held, out.polls.get())
+        };
+        let _ = meter_probe::take();
+        let (go, sides, _, polls) = attempt(None, None);
+        let (reads, checks, between) = meter_probe::take();
+        assert!(go);
+        assert_eq!(sides.len(), pairs);
+        assert!(sides.iter().all(|(b, h)| b == &prem.0 && h.len() == 1));
+        assert!(reads >= pairs, "{reads} reads");
+        assert!(between <= METER_CHECK, "{between}");
+        assert!(checks >= reads / METER_CHECK && polls >= checks && polls >= 1);
+        // a refusal at any check stops the rule with nothing held
+        for k in 0..polls {
+            let (go, sides, held, _) = attempt(Some(k), None);
+            assert!(!go, "refused after {k}");
+            assert!(sides.len() < pairs, "refused after {k}");
+            assert_eq!(held, 0, "refused after {k}");
+        }
+        // so does a memory bound that ten conclusions pass
+        let one = side_cap_bytes(&sides[0]);
+        let (go, sides, held, _) = attempt(None, Some(10 * one));
+        assert!(!go);
+        assert!(sides.len() <= 10);
+        assert_eq!(held, 0);
+    }
+
+    #[test]
     fn known_query_equality_scans_poll_without_admitting_products() {
         use super::super::dl_eq::Eqs;
 

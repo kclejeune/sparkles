@@ -8,9 +8,19 @@ The disjunctive and rooted rules count the current element as its own neighbour 
 self restriction, a reflexive property or an equality gives it a loop on a counted role.
 A maximum then merges the element with a successor, its predecessor or a named
 individual, and the rooted rules count a named individual and its successor terms the
-same way. Such runs keep their self and reflexive axioms instead of falling back. A run
-without the rooted option keeps the earlier fallback when it counts a loop and also has a
-minimum of two or more, even on an unrelated property, which item 1555 follows.
+same way. Such runs keep their self and reflexive axioms instead of falling back.
+
+### Witness terms of each holder beside counted loops
+
+A run without the rooted option that counts a loop and has a minimum of two or more gives
+each minimum a holder whose witness terms differ under it, as a rooted run does, in place
+of witness classes disjoint everywhere. A holder can then be one of its own witnesses,
+and the run keeps its self and reflexive axioms. The fixtures sriq-019 and sriq-033 take
+every axiom with counting and give HermiT's taxonomy, and 23 more fixtures of item 603
+leave fewer axioms out than before. A run that passes its bound with these witnesses
+classifies again with the witness classes, which leave the self and reflexive axioms out,
+before it classifies without counting. On sriq-010 that retry gives the earlier answer
+after about 385 ms instead of about 10 ms, which item 1670 follows.
 
 ### Deferred marker notices in rooted classification
 

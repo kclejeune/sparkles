@@ -1,8 +1,9 @@
 //! Diagonal role atoms in the disjunctive and rooted calculi.
 
-use sparkles_owl::classify::{Classification, Classifier, Limits, Tier};
+use sparkles_owl::classify::{Classification, Classifier, Consistency, Expansion, Limits, Tier};
 use sparkles_owl::model::{Axiom, Class};
 use sparkles_owl::ofn_read;
+use std::collections::{BTreeMap, BTreeSet};
 
 const EX: &str = "http://ex.org/";
 
@@ -270,13 +271,18 @@ fn counting_with_a_diagonal_merges_the_successor_into_the_loop() {
 }
 
 #[test]
-fn an_unsupported_counted_diagonal_leaves_the_existing_counted_rules_available() {
+fn a_counted_diagonal_beside_a_minimum_takes_every_axiom() {
+    // The loop of A is on the functional r, and C's minimum of two has witnesses of its
+    // own holder (item 1555), so the run keeps the diagonal and the counted rules.
     let diagonal = "SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) :B))";
     let input = axioms(&format!(
         "{CASES}
          FunctionalObjectProperty(:r)
          {diagonal}
-         SubClassOf(:C ObjectMinCardinality(2 :r))"
+         SubClassOf(:C ObjectMinCardinality(2 :r))
+         SubClassOf(:D ObjectIntersectionOf(:A ObjectComplementOf(:B)
+             ObjectSomeValuesFrom(:r ObjectComplementOf(:E))))
+         SubClassOf(:D :E)"
     ));
     let mut classifier = Classifier::of(&input);
     let out = classifier
@@ -287,11 +293,12 @@ fn an_unsupported_counted_diagonal_leaves_the_existing_counted_rules_available()
         .unwrap();
     assert!(sub(&out, "Query", "Answer"));
     assert!(out.taxonomy.is_unsatisfiable(&c("C")));
-    assert_eq!(out.stats.outside_el.taken, 3);
-    assert!(!out.complete);
-    let excluded = classifier.excluded();
-    assert_eq!(excluded.len(), 1);
-    assert_eq!(excluded[0].axiom, axioms(diagonal)[0].kind);
+    // D has the loop, so its one r-neighbour is D itself, which is E
+    assert!(out.taxonomy.is_unsatisfiable(&c("D")));
+    assert!(sat(&out, "A"));
+    assert_eq!(out.stats.outside_el.taken, 5);
+    assert!(out.complete);
+    assert!(classifier.excluded().is_empty());
 }
 
 #[test]
@@ -461,8 +468,8 @@ fn the_current_element_meets_a_cardinality_in_a_negative_position() {
     }
 }
 
-/// Classifies with counting without asserting completeness, for the unrooted minimums
-/// that keep the fallback (item 1555).
+/// Classifies with counting without asserting completeness, and answers how many axioms
+/// the run left out.
 fn counted_any(body: &str, rooted: bool) -> (Classification, usize) {
     let anchor = if rooted {
         "ClassAssertion(:Anchor :o)"
@@ -483,10 +490,11 @@ fn counted_any(body: &str, rooted: bool) -> (Classification, usize) {
 }
 
 #[test]
-fn an_unrooted_minimum_keeps_the_fallback_beside_a_counted_loop() {
+fn an_unrooted_minimum_beside_a_counted_loop_has_witnesses_of_each_holder() {
     // Astra's countermodel: a centre in C with two leaves in L, each leaf with a loop
     // and an edge to the centre in both directions, satisfies every axiom. Disjoint
-    // witness classes for the minimum would make C unsatisfiable.
+    // witness classes for the minimum would make C unsatisfiable, while the witnesses of
+    // each holder differ only under that holder (item 1555).
     let body = "SymmetricObjectProperty(:r)
                 SubClassOf(:C :A)
                 SubClassOf(:L :A)
@@ -495,11 +503,27 @@ fn an_unrooted_minimum_keeps_the_fallback_beside_a_counted_loop() {
                 SubClassOf(:A ObjectMaxCardinality(2 :r))
                 SubClassOf(:C ObjectAllValuesFrom(:r :L))
                 SubClassOf(:L ObjectHasSelf(:r))";
-    let (out, excluded) = counted_any(body, false);
-    assert!(sat(&out, "C"));
-    assert!(sat(&out, "L"));
-    assert!(!out.complete);
-    assert!(excluded > 0);
+    for number_order in [true, false] {
+        let input = axioms(&format!("{CASES}\n{body}"));
+        let mut classifier = Classifier::of(&input);
+        let out = classifier
+            .classify(&Limits {
+                counting: true,
+                number_order,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert!(
+            classifier.excluded().is_empty(),
+            "{:?}",
+            classifier.excluded()
+        );
+        assert!(out.complete && out.incomplete.is_empty());
+        assert_eq!(out.stats.tier, Tier::Disjunctive);
+        assert!(sat(&out, "C"));
+        assert!(sat(&out, "L"));
+        assert!(!sub(&out, "C", "L") && !sub(&out, "L", "C"));
+    }
 }
 
 #[test]
@@ -512,11 +536,9 @@ fn two_witnesses_and_a_loop_under_a_maximum_of_two() {
          SubClassOf(:C ObjectSomeValuesFrom(:s :D))
          SubClassOf(:C ObjectMaxCardinality(2 :s))";
     let (unrooted, excluded) = counted_any(body, false);
-    assert!(!unrooted.complete && excluded > 0);
-    assert!(!sub(&unrooted, "C", "B") && !sub(&unrooted, "C", "D"));
-    assert!(sat(&unrooted, "A") && sat(&unrooted, "C"));
+    assert!(unrooted.complete && excluded == 0);
     let out = disjunctive(&format!("{body}\nClassAssertion(:Anchor :o)"), true, true);
-    {
+    for out in [unrooted, out] {
         // the loop is one of the two witnesses
         assert!(sub(&out, "A", "B"));
         assert!(sat(&out, "A"));
@@ -692,4 +714,248 @@ fn a_query_conditional_holder_counts_its_constant_neighbour_itself() {
     // without Q's instance, a need not be in H or B
     assert!(!sub(&out, "Probe", "B"));
     assert!(!sub(&out, "Probe", "H"));
+}
+
+/// The `dl603` fixture `stem` with its declared classes, `owl:Thing` and `owl:Nothing`, and
+/// the subsumptions between them that HermiT's taxonomy entails, closed under its
+/// equivalences, `owl:Thing` and `owl:Nothing` as in `tests/dl_fixtures.rs`.
+fn hermit_fixture(stem: &str) -> (Vec<Axiom>, Vec<String>, BTreeSet<(String, String)>) {
+    use sparkles_owl::model::{AxiomKind, Entity};
+    const THING: &str = "http://www.w3.org/2002/07/owl#Thing";
+    const NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl603");
+    let text = std::fs::read_to_string(dir.join(format!("{stem}.ofn"))).unwrap();
+    let doc = ofn_read::parse(&text).unwrap();
+    let mut classes: BTreeSet<String> = doc
+        .axioms
+        .iter()
+        .filter_map(|a| match &a.kind {
+            AxiomKind::Declaration(Entity::Class(c)) => Some(c.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    classes.insert(THING.to_string());
+    classes.insert(NOTHING.to_string());
+    let iris = |line: &str| -> Vec<String> {
+        line.split('<')
+            .skip(1)
+            .filter_map(|p| p.split_once('>').map(|(iri, _)| iri.to_string()))
+            .collect()
+    };
+    let mut up: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let hermit = std::fs::read_to_string(dir.join(format!("{stem}.hermit.ofn"))).unwrap();
+    for line in hermit.lines() {
+        let ns = iris(line);
+        if line.starts_with("SubClassOf(") && ns.len() == 2 {
+            up.entry(ns[0].clone()).or_default().insert(ns[1].clone());
+        } else if line.starts_with("EquivalentClasses(") {
+            for a in &ns {
+                for b in &ns {
+                    up.entry(a.clone()).or_default().insert(b.clone());
+                }
+            }
+        }
+    }
+    let above = |c: &str| -> BTreeSet<String> {
+        let mut seen = BTreeSet::from([c.to_string(), THING.to_string()]);
+        let mut stack = vec![c.to_string()];
+        while let Some(x) = stack.pop() {
+            for y in up.get(&x).into_iter().flatten() {
+                if seen.insert(y.clone()) {
+                    stack.push(y.clone());
+                }
+            }
+        }
+        seen
+    };
+    let inconsistent = above(THING).contains(NOTHING);
+    let mut want = BTreeSet::new();
+    for a in &classes {
+        let s = above(a);
+        let unsat = inconsistent || s.contains(NOTHING);
+        for b in &classes {
+            if unsat || s.contains(b) || b == THING || a == NOTHING {
+                want.insert((a.clone(), b.clone()));
+            }
+        }
+    }
+    (doc.axioms, classes.into_iter().collect(), want)
+}
+
+/// The subsumptions between `classes` that an answer holds.
+fn answered(answer: &Classification, classes: &[String]) -> BTreeSet<(String, String)> {
+    let mut got = BTreeSet::new();
+    for a in classes {
+        for b in classes {
+            if answer
+                .taxonomy
+                .is_subclass(&Class::new(a.as_str()), &Class::new(b.as_str()))
+            {
+                got.insert((a.clone(), b.clone()));
+            }
+        }
+    }
+    got
+}
+
+/// Classifies the `dl603` fixture `stem` with counting and without the root, on one and
+/// four threads and with both number orders. Each run must take every axiom, decide
+/// consistency, leave no class incomplete and give HermiT's taxonomy exactly.
+fn counted_fixture_is_exact(stem: &str) -> Vec<Classification> {
+    let (input, classes, want) = hermit_fixture(stem);
+    let mut answers = Vec::new();
+    for threads in [1, 4] {
+        for number_order in [true, false] {
+            let mut classifier = Classifier::of(&input);
+            let out = classifier
+                .classify(&Limits {
+                    threads,
+                    counting: true,
+                    number_order,
+                    ..Limits::default()
+                })
+                .unwrap();
+            let run = format!("{stem} on {threads} threads, order {number_order}");
+            assert!(
+                classifier.excluded().is_empty(),
+                "{run}: left out {:?}",
+                classifier.excluded()
+            );
+            assert!(out.complete, "{run}: incomplete");
+            assert!(out.incomplete.is_empty(), "{run}: {:?}", out.incomplete);
+            assert!(!out.stats.dl_over_budget, "{run}: past the bound");
+            assert_eq!(out.consistency, Consistency::Consistent, "{run}");
+            let got = answered(&out, &classes);
+            let extra: Vec<_> = got.difference(&want).collect();
+            let missing: Vec<_> = want.difference(&got).collect();
+            assert!(
+                extra.is_empty() && missing.is_empty(),
+                "{run}: extra {extra:?}, missing {missing:?}"
+            );
+            answers.push(out);
+        }
+    }
+    answers
+}
+
+/// The class `name` of a `dl603` fixture.
+fn fixture_class(name: &str) -> Class {
+    Class::new(format!("http://example.org/d#{name}"))
+}
+
+#[test]
+fn sriq_019_a_minimum_of_two_self_loops_meets_a_functional_role() {
+    // C3 needs two inverse-r1 neighbours, which are r0-successors, and r0 is functional.
+    // C4 has an r0-successor, which makes it C3. HermiT also has C0 empty.
+    for out in counted_fixture_is_exact("sriq-019") {
+        for name in ["C0", "C3", "C4"] {
+            assert!(
+                out.taxonomy.is_unsatisfiable(&fixture_class(name)),
+                "{name} is satisfiable"
+            );
+        }
+        assert!(out.consistent);
+    }
+}
+
+#[test]
+fn sriq_033_a_reflexive_role_beside_minimums_of_two() {
+    // r0 is reflexive, so every element has an inverse-r0 loop and is in C4.
+    for out in counted_fixture_is_exact("sriq-033") {
+        assert!(
+            out.taxonomy.is_subclass(
+                &Class::new("http://www.w3.org/2002/07/owl#Thing"),
+                &fixture_class("C4")
+            ),
+            "C4 is not owl:Thing"
+        );
+        for name in ["C0", "C1", "C2", "C3", "C4", "C5"] {
+            assert!(
+                !out.taxonomy.is_unsatisfiable(&fixture_class(name)),
+                "{name} is unsatisfiable"
+            );
+        }
+    }
+}
+
+#[test]
+fn adding_and_removing_a_loop_beside_a_minimum_matches_a_fresh_run() {
+    // Without the loop the minimum has its witness classes, and with it each holder has
+    // its own witness terms. Both answers must be those of a fresh run.
+    let base = axioms(&format!(
+        "{CASES}
+         SubClassOf(:A ObjectMinCardinality(2 :s :B))
+         SubClassOf(:A ObjectMaxCardinality(2 :s))
+         SubClassOf(:C ObjectIntersectionOf(:A ObjectSomeValuesFrom(:s ObjectComplementOf(:B))))"
+    ));
+    let added = axioms("SubClassOf(:A ObjectHasSelf(:s))");
+    let limits = Limits {
+        counting: true,
+        ..Limits::default()
+    };
+    let mut classifier = Classifier::of(&base);
+    let before = classifier.classify(&limits).unwrap();
+    assert!(before.complete);
+    assert!(!sat(&before, "C"));
+    assert!(!sub(&before, "A", "B"));
+
+    classifier.add(&added);
+    let after = classifier.classify(&limits).unwrap();
+    assert!(after.complete, "{:?}", classifier.excluded());
+    // the loop is one of the two B-neighbours
+    assert!(sub(&after, "A", "B"));
+    assert!(!sat(&after, "C"));
+    let fresh = Classifier::of(base.iter().chain(&added))
+        .classify(&limits)
+        .unwrap();
+    assert_eq!(after.taxonomy, fresh.taxonomy);
+
+    classifier.remove(&added);
+    assert_eq!(
+        classifier.classify(&limits).unwrap().taxonomy,
+        before.taxonomy
+    );
+}
+
+#[test]
+fn sriq_010_falls_back_to_the_witness_classes_past_the_bound() {
+    // With the witness terms of each holder, sriq-010 takes every axiom but needs more
+    // conclusions than the default bound. A run past it classifies again with the
+    // minimums' witness classes, which leave the self axiom out as before item 1555, and a
+    // run past that bound too classifies without counting.
+    let (input, classes, want) = hermit_fixture("sriq-010");
+    for threads in [1, 4, 8] {
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            let run = |dl_work: Option<usize>| {
+                let mut classifier = Classifier::of(&input);
+                let out = classifier
+                    .classify(&Limits {
+                        threads,
+                        expansion,
+                        counting: true,
+                        dl_work,
+                        ..Limits::default()
+                    })
+                    .unwrap();
+                let excluded = classifier.excluded().len();
+                (answered(&out, &classes), excluded, out)
+            };
+            let at = format!("{threads} threads, {expansion:?}");
+            let (got, excluded, out) = run(Some(1 << 23));
+            assert_eq!(excluded, 0, "{at}");
+            assert!(!out.stats.dl_over_budget, "{at}");
+            assert_eq!(out.consistency, Consistency::Consistent, "{at}");
+            assert_eq!(got, want, "{at}");
+            let (got, excluded, out) = run(None);
+            assert_eq!(excluded, 1, "{at}");
+            assert!(
+                out.stats.dl_over_budget && !out.stats.dl_counting_over,
+                "{at}"
+            );
+            assert_eq!(got, want, "{at}");
+            let (got, _, out) = run(Some(4096));
+            assert!(out.stats.dl_counting_over, "{at}");
+            assert!(got.is_subset(&want), "{at}");
+        }
+    }
 }
