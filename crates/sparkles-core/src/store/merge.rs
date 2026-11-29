@@ -560,7 +560,8 @@ impl Store {
                 virtual_base.is_none().then(|| set.named(base)),
             );
             let ff = virtual_base.is_none() && base == tc;
-            if o.require_unchanged_target && !ff {
+            let up_to_date = virtual_base.is_none() && base == sc;
+            let check_base_quad_count = || -> Result<()> {
                 // The counts in the commit records refuse a target of another size
                 // before any change is read.
                 let base_store = self.branch_by_id(base.branch_id)?;
@@ -582,9 +583,12 @@ impl Store {
                         &format!("it holds {target_quads} quads and the merge base {base_quads}"),
                     ));
                 }
-                // With nothing to merge the target must still hold the base's quads.
-                // The merge below reads the same changes as part of its plan.
-                if base == sc {
+                Ok(())
+            };
+            if up_to_date {
+                if o.require_unchanged_target && !ff {
+                    check_base_quad_count()?;
+                    // With nothing to merge the target must still hold the base's quads.
                     let dopts = DiffOptions {
                         max_quads: o.max_quads,
                         cancel: o.cancel.clone(),
@@ -593,8 +597,6 @@ impl Store {
                     };
                     unchanged_target_toggles(self, &set, base, tc, &dopts, &report)?;
                 }
-            }
-            if virtual_base.is_none() && base == sc {
                 report.up_to_date = true;
                 return Ok(MergeOutcome::UpToDate(report));
             }
@@ -603,6 +605,9 @@ impl Store {
                     "not-fast-forward",
                     format!("{target} has moved since the merge base; this is not a fast-forward"),
                 ));
+            }
+            if o.require_unchanged_target && !ff {
+                check_base_quad_count()?;
             }
             report.fast_forward = ff;
             if o.replay {

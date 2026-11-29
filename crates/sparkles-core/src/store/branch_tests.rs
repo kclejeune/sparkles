@@ -1048,6 +1048,70 @@ fn unchanged_target_gates_an_up_to_date_merge() {
     assert!(e.to_string().contains("differ by identity"), "{e}");
 }
 
+/// Astra r5 6: combining `ff_only` with `require_unchanged_target` refuses a diverged
+/// pair from topology (`not-fast-forward`) before reading historical base records, even
+/// after retention has trimmed the base commit, while keeping the unchanged-target proof
+/// on the up-to-date path.
+#[test]
+fn ff_only_with_unchanged_target_refuses_diverged_pair_without_base_history() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    apply(&dev, "+<urn:base> <urn:p> <urn:o> .");
+    let base_seq = dev.head_commit().seq;
+    merged(merge(&s, "dev", "main", &Default::default()));
+    let both = MergeOptions {
+        ff_only: true,
+        require_unchanged_target: true,
+        ..Default::default()
+    };
+
+    // On the up-to-date path (base == sc), the unchanged-target proof still catches an
+    // edited target even when ff_only is also set.
+    apply(&s, "+<urn:target-edit> <urn:p> <urn:o> .");
+    let e = s.preview_merge("dev", "main", &both).unwrap_err();
+    assert_eq!(code(&e), "not-fast-forward", "{e}");
+    assert!(e.to_string().contains("quads and the merge base"), "{e}");
+
+    // Advance dev and prune both retention history and the commit catalog so the merge
+    // base's commit metadata record is unavailable.
+    dev.set_retention(crate::history::Retention {
+        keep_commits: Some(1),
+        keep_age_ms: None,
+        max_bytes: Some(1),
+    })
+    .unwrap();
+    for i in 0..4 {
+        apply(&dev, &format!("+<urn:d{i}> <urn:p> <urn:o> ."));
+        dev.compact().unwrap();
+    }
+    dev.history_tick().unwrap();
+    dev.set_catalog_horizon(crate::history::CatalogHorizon {
+        keep_commits: Some(1),
+        keep_age_ms: None,
+    })
+    .unwrap();
+    assert!(
+        dev.resolve(&At::Commit(base_seq)).is_err(),
+        "the base commit metadata must be unavailable after catalog pruning"
+    );
+
+    // dev and main have now diverged from the unavailable single merge base on dev.
+    for e in [
+        s.preview_merge("dev", "main", &both).unwrap_err(),
+        s.merge("dev", "main", &both).unwrap_err(),
+    ] {
+        assert_eq!(code(&e), "not-fast-forward", "{e}");
+    }
+    // Without ff_only, require_unchanged_target still needs the base commit record.
+    let unchanged_only = MergeOptions {
+        require_unchanged_target: true,
+        ..Default::default()
+    };
+    let e = s.preview_merge("dev", "main", &unchanged_only).unwrap_err();
+    assert_eq!(code(&e), "merge-base-gone", "{e}");
+}
+
 #[test]
 fn recursive_virtual_bases_preserve_blank_nodes_and_survive_restart() {
     let (dir, s) = setup();

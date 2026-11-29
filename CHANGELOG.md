@@ -33,12 +33,14 @@ execute as `git-import` durable jobs, which only the server submits and claims a
 schedule stages, through a dispatcher that also resumes work after a restart. Git
 commands run in their own process groups under a deadline that bounds the import, and on
 Unix their output is read without blocking and closed at return, so a helper that leaves
-the group cannot keep a reader alive. A fetch from a configured remote uses the remote's URLs
-and transport settings as the run read them, through a private remote that only its
-command line defines, and a failed fetch withholds git's standard error. The worker renews
-its lease from a second thread while git commands run and the tree is read, and a failed
-renewal stops the running command. It checks the live attempt without writing right before
-each dataset change publishes, including each prefix operation.
+the group cannot keep a reader alive. A fetch from a configured remote resolves the remote's effective URL (including
+`url.<base>.insteadOf` rewrites) and transport settings from one configuration snapshot,
+pins them through Git's `GIT_CONFIG_COUNT` environment rather than process arguments so
+later config changes cannot redirect the fetch and credentials stay out of argv, and a
+failed fetch withholds git's standard error. The worker renews its lease from a second
+thread while git commands run (starting with the initial repository probes) and the tree
+is read, and a failed renewal stops the running command. It checks the live attempt without
+writing right before each dataset change publishes, including each prefix operation.
 
 ### Deferred marker notices in rooted classification
 

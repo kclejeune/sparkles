@@ -16047,9 +16047,10 @@ The server reads repositories only under the directory that the operator names w
 `serve --git-sync-root`, and without that flag it refuses remotes. A remote's `repoPath`
 is relative to that directory and must be a repository's top level, and `fetchRemote`
 must name a remote that the operator configured in that repository. A name that is not
-one of its remotes is refused, even when a directory or URL has that spelling. The fetch
-uses the remote's URLs and transport settings as the run read them, so a relative URL that
-matches another remote's name still names a directory. Every repository under
+one of its remotes is refused, even when a directory or URL has that spelling. The fetch resolves the remote's effective URL and transport settings from the
+configuration snapshot it reads and pins them through Git's environment rather than
+process arguments, so a relative URL that matches another remote's name still names a
+directory and later configuration or URL rewrite changes cannot redirect the fetch. Every repository under
 the directory is visible to each dataset administrator who configures a remote, so an
 operator who serves several tenants gives each one its own server or keeps their
 repositories apart.

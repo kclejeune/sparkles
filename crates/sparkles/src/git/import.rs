@@ -31,6 +31,7 @@ use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -112,9 +113,9 @@ impl GitMergePolicy {
 pub enum GitImportStage {
     /// Between the git phases of an import (after the fetch and after the tree is read),
     /// and from a second thread whenever [`GitImportOptions::renew_every`] has passed
-    /// since the last call while the import fetches, extracts and reads the tree, before
-    /// anything in the dataset changes. A failure of a call from that thread stops the
-    /// running git command, and the import returns the failure.
+    /// since the last call while the import probes the repository, fetches, extracts and
+    /// reads the tree, before anything in the dataset changes. A failure of a call from
+    /// that thread stops the running git command, and the import returns the failure.
     Prepare,
     /// The creation of a new tracking branch.
     TrackingBranch,
@@ -175,9 +176,9 @@ pub struct GitImportOptions {
     pub require_configured_remote: bool,
     /// Run right before each dataset change.
     pub before_effect: Option<GitEffectHook>,
-    /// The longest time between two calls of `before_effect` while the import fetches,
-    /// extracts and reads the tree (default 60 s). Past it a [`GitImportStage::Prepare`]
-    /// call is made from a second thread.
+    /// The longest time between two calls of `before_effect` while the import probes the
+    /// repository, fetches, extracts and reads the tree (default 60 s). Past it a
+    /// [`GitImportStage::Prepare`] call is made from a second thread.
     pub renew_every: Duration,
     /// Optional commit author override (default: derived from the Git commit author).
     pub author: Option<String>,
@@ -400,12 +401,13 @@ pub fn import_git_ref(
         ));
     }
 
-    let repo = GitRepo::open(repo_dir, options.git_timeout)?;
+    let repo = GitRepo::unverified(repo_dir, options.git_timeout)?;
     let lease = Lease::new(options);
 
-    // The fetch, the extraction and the tree read run under the lease's ticker, which
-    // calls the hook whenever `renew_every` passes without a call.
+    // The repository probes, the fetch, the extraction and the tree read run under the
+    // lease's ticker, which calls the hook whenever `renew_every` passes without a call.
     let (meta, tree) = lease.during(&repo.stop, || {
+        repo.verify_top_level(repo_dir)?;
         // Fetch into a private ref of this import, so concurrent fetches into the same
         // repository cannot hand one import another's commit.
         let mut fetched: Option<FetchRef<'_>> = None;
@@ -803,6 +805,17 @@ thread_local! {
     /// A test seam that runs between the lookup of a configured remote and its fetch.
     static REMOTE_LOOKED_UP: std::cell::RefCell<RemoteSeam> =
         const { std::cell::RefCell::new(None) };
+    /// Optional replacement `git` executable path used by tests to simulate slow probes.
+    static TEST_GIT_PROGRAM: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn git_command() -> Command {
+    #[cfg(test)]
+    if let Some(program) = TEST_GIT_PROGRAM.with(|p| p.borrow().clone()) {
+        return Command::new(program);
+    }
+    Command::new("git")
 }
 
 /// Merge the tracking branch at commit `source_seq` into `target`.
@@ -934,18 +947,23 @@ impl PublishCheck {
 }
 
 fn validate_fetch_remote(remote: &str) -> GitResult<()> {
+    validate_fetch_remote_bytes(remote.as_bytes(), Some(remote))
+}
+
+fn validate_fetch_remote_bytes(remote: &[u8], display: Option<&str>) -> GitResult<()> {
     if remote.is_empty() || remote.len() > 2048 {
         return Err(GitError::InvalidConfig(
             "fetch_remote must be between 1 and 2048 bytes".into(),
         ));
     }
-    if remote.starts_with('-') || remote.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(GitError::InvalidConfig(format!(
-            "fetch_remote {remote:?} contains forbidden syntax"
-        )));
+    if remote.starts_with(b"-") || remote.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return Err(GitError::InvalidConfig(match display {
+            Some(s) => format!("fetch_remote {s:?} contains forbidden syntax"),
+            None => "fetch_remote contains forbidden syntax".into(),
+        }));
     }
-    let lower = remote.to_ascii_lowercase();
-    if lower.starts_with("ext::") || lower.contains("::ext::") {
+    let lower: Vec<u8> = remote.iter().map(u8::to_ascii_lowercase).collect();
+    if lower.starts_with(b"ext::") || lower.windows(7).any(|w| w == b"::ext::") {
         return Err(GitError::InvalidConfig(
             "git ext:: transport is forbidden".into(),
         ));
@@ -964,45 +982,59 @@ struct GitRepo {
 }
 
 impl GitRepo {
-    /// Open `repo_dir`, refusing a directory that is only inside an enclosing repository.
-    fn open(repo_dir: &Path, timeout: Duration) -> GitResult<GitRepo> {
+    /// Canonicalize `repo_dir` without running `git` probes yet, so [`Self::verify_top_level`]
+    /// can run inside a lease renewal scope.
+    fn unverified(repo_dir: &Path, timeout: Duration) -> GitResult<GitRepo> {
         let dir = fs::canonicalize(repo_dir).map_err(|e| {
             GitError::InvalidConfig(format!(
                 "git repository {} cannot be opened: {e}",
                 repo_dir.display()
             ))
         })?;
-        let repo = GitRepo {
+        Ok(GitRepo {
             ceiling: dir.parent().map(Path::to_path_buf),
             dir,
             timeout,
             stop: AtomicBool::new(false),
-        };
+        })
+    }
+
+    /// Verify that `self.dir` is its own top-level (or bare) Git repository, refusing a
+    /// directory that is only inside an enclosing repository.
+    fn verify_top_level(&self, repo_dir: &Path) -> GitResult<()> {
         let not_repo = || {
             GitError::InvalidConfig(format!(
                 "{} is not the top level of a git repository",
                 repo_dir.display()
             ))
         };
-        // A probe that git refuses means no repository here. A deadline or an I/O
-        // failure stays itself, so that a caller can retry it.
+        // A probe that git refuses means no repository here. A deadline, abort or I/O
+        // failure stays itself, so that a caller can retry or observe cancellation.
         let refused = |e: GitError| match e {
             GitError::GitCommand { .. } => not_repo(),
             other => other,
         };
-        let bare = repo
+        let bare = self
             .run_text(&["rev-parse", "--is-bare-repository"])
             .map_err(refused)?;
         let probe = if bare.trim() == "true" {
-            repo.run_text(&["rev-parse", "--absolute-git-dir"])
+            self.run_text(&["rev-parse", "--absolute-git-dir"])
         } else {
-            repo.run_text(&["rev-parse", "--show-toplevel"])
+            self.run_text(&["rev-parse", "--show-toplevel"])
         }
         .map_err(refused)?;
         let found = fs::canonicalize(probe.trim()).map_err(|_| not_repo())?;
-        if found != repo.dir {
+        if found != self.dir {
             return Err(not_repo());
         }
+        Ok(())
+    }
+
+    /// Open `repo_dir`, refusing a directory that is only inside an enclosing repository.
+    #[cfg(test)]
+    fn open(repo_dir: &Path, timeout: Duration) -> GitResult<GitRepo> {
+        let repo = Self::unverified(repo_dir, timeout)?;
+        repo.verify_top_level(repo_dir)?;
         Ok(repo)
     }
 
@@ -1019,58 +1051,243 @@ impl GitRepo {
 
     /// [`run`](Self::run), with errors that show `shown` in place of `args`.
     fn run_shown(&self, args: &[&str], shown: &[&str], max_out: usize) -> GitResult<Vec<u8>> {
-        self.run_with(args, shown, max_out, Some(&self.stop))
+        self.run_with_sink(
+            args,
+            shown,
+            &[],
+            ByteLimitSink::new(max_out),
+            max_out,
+            Some(&self.stop),
+        )
+    }
+
+    /// [`run_shown`](Self::run_shown), with extra Git config entries injected through
+    /// `GIT_CONFIG_COUNT` rather than command-line `-c` arguments.
+    fn run_shown_with_config(
+        &self,
+        args: &[&str],
+        shown: &[&str],
+        config_env: &[(OsString, OsString)],
+        max_out: usize,
+    ) -> GitResult<Vec<u8>> {
+        self.run_with_sink(
+            args,
+            shown,
+            config_env,
+            ByteLimitSink::new(max_out),
+            max_out,
+            Some(&self.stop),
+        )
     }
 
     /// [`run`](Self::run) for cleanup, which a stop of the import does not interrupt.
     fn run_cleanup(&self, args: &[&str], max_out: usize) -> GitResult<Vec<u8>> {
-        self.run_with(args, args, max_out, None)
+        self.run_with_sink(args, args, &[], ByteLimitSink::new(max_out), max_out, None)
     }
 
-    fn run_with(
+    fn run_with_sink<S: OutputSink + 'static>(
         &self,
         args: &[&str],
         shown: &[&str],
-        max_out: usize,
+        config_env: &[(OsString, OsString)],
+        sink: S,
+        max_out_label: usize,
         stop: Option<&AtomicBool>,
     ) -> GitResult<Vec<u8>> {
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         for var in GIT_ENV_SCRUB {
             cmd.env_remove(var);
+        }
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(|k| {
+                k.starts_with("GIT_CONFIG_KEY_") || k.starts_with("GIT_CONFIG_VALUE_")
+            }) {
+                cmd.env_remove(key);
+            }
         }
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         if let Some(c) = &self.ceiling {
             cmd.env("GIT_CEILING_DIRECTORIES", c);
         }
+        if !config_env.is_empty() {
+            cmd.env("GIT_CONFIG_COUNT", config_env.len().to_string());
+            for (i, (key, value)) in config_env.iter().enumerate() {
+                cmd.env(format!("GIT_CONFIG_KEY_{i}"), key);
+                cmd.env(format!("GIT_CONFIG_VALUE_{i}"), value);
+            }
+        }
         cmd.current_dir(&self.dir).args(args);
-        run_bounded(cmd, shown, max_out, self.timeout, stop)
+        run_bounded_sink(cmd, shown, sink, max_out_label, self.timeout, stop)
     }
 }
 
 /// The variables of a configured remote that its fetch is run with. Every other
 /// variable, such as its refspecs, is left out, and the fetch gives its own refspec.
-const REMOTE_FETCH_VARS: &[&str] = &[
-    "url",
-    "proxy",
-    "proxyauthmethod",
-    "uploadpack",
-    "vcs",
-    "serveroption",
+const REMOTE_FETCH_VARS: &[&[u8]] = &[
+    b"url",
+    b"proxy",
+    b"proxyauthmethod",
+    b"uploadpack",
+    b"vcs",
+    b"serveroption",
 ];
 
-/// The most bytes of `git config --list` an import reads.
+/// The most bytes of relevant `git config --list` entries an import keeps.
 const MAX_CONFIG_BYTES: usize = 1 << 20;
+
+/// The resolved fetch configuration of one configured remote, captured from a single
+/// `git config -z --list` snapshot.
+#[derive(Debug, PartialEq, Eq)]
+struct ConfiguredRemote {
+    /// Effective primary fetch URL after applying the snapshot's `url.<base>.insteadOf`.
+    effective_url: Vec<u8>,
+    proxy: Option<Vec<u8>>,
+    proxy_auth_method: Option<Vec<u8>>,
+    uploadpack: Option<Vec<u8>>,
+    vcs: Option<Vec<u8>>,
+    server_options: Vec<Vec<u8>>,
+}
+
+/// The command-line arguments, display arguments and private `GIT_CONFIG_COUNT` entries
+/// for one pinned configured fetch.
+#[derive(Debug)]
+struct FetchInvocation {
+    args: Vec<String>,
+    shown: Vec<String>,
+    config_env: Vec<(OsString, OsString)>,
+}
+
+fn bytes_to_os_string(bytes: &[u8], what: &str) -> GitResult<OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let _ = what;
+        Ok(std::ffi::OsStr::from_bytes(bytes).to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(OsString::from)
+            .map_err(|_| GitError::InvalidConfig(format!("{what} is not valid UTF-8")))
+    }
+}
+
+/// Apply Git's `url.<base>.insteadOf` longest-prefix rewrite rule (first-wins on ties)
+/// to `url` in raw byte space.
+fn resolve_instead_of(url: &[u8], rewrites: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut best: Option<(&[u8], usize)> = None;
+    for (base, instead_of) in rewrites {
+        if url.starts_with(instead_of) && best.is_none_or(|(_, len)| instead_of.len() > len) {
+            best = Some((base.as_slice(), instead_of.len()));
+        }
+    }
+    match best {
+        Some((base, len)) => {
+            let mut out = Vec::with_capacity(base.len() + (url.len() - len));
+            out.extend_from_slice(base);
+            out.extend_from_slice(&url[len..]);
+            out
+        }
+        None => url.to_vec(),
+    }
+}
+
+/// Build the argv and private `GIT_CONFIG_COUNT` entries for a pinned configured fetch.
+///
+/// The remote's URL is set to a fresh random token and mapped once to `effective_url` via
+/// `url.<effective_url>.insteadOf=<token>`. Because Git applies `insteadOf` once using the
+/// longest matching prefix and `<token>` is never written to disk or argv, no live
+/// `url.<base>.insteadOf` rule in repository, global or system configuration can redirect
+/// the fetch after lookup. All transport settings travel in the child environment rather
+/// than process arguments, so proxy credentials and URLs stay out of `argv`.
+fn build_configured_fetch(
+    remote: &ConfiguredRemote,
+    fetch_from: &str,
+    refspec: &str,
+) -> GitResult<FetchInvocation> {
+    let tail = [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+    ];
+    let pinned = format!("sparkles-fetch-{}", Uuid::new_v4().simple());
+    let pin_token = format!("sparkles-pin-{}:", Uuid::new_v4().simple());
+    let mut url_instead_of_key = Vec::with_capacity(4 + remote.effective_url.len() + 10);
+    url_instead_of_key.extend_from_slice(b"url.");
+    url_instead_of_key.extend_from_slice(&remote.effective_url);
+    url_instead_of_key.extend_from_slice(b".insteadOf");
+
+    let mut config_env: Vec<(OsString, OsString)> = vec![
+        (
+            OsString::from("protocol.ext.allow"),
+            OsString::from("never"),
+        ),
+        (
+            OsString::from(format!("remote.{pinned}.url")),
+            OsString::from(&pin_token),
+        ),
+        (
+            bytes_to_os_string(
+                &url_instead_of_key,
+                &format!("a configured URL of remote {fetch_from:?}"),
+            )?,
+            OsString::from(&pin_token),
+        ),
+        (
+            OsString::from(format!("remote.{pinned}.followRemoteHEAD")),
+            OsString::from("never"),
+        ),
+    ];
+    for (var, val) in [
+        ("proxy", remote.proxy.as_deref()),
+        ("proxyauthmethod", remote.proxy_auth_method.as_deref()),
+        ("uploadpack", remote.uploadpack.as_deref()),
+        ("vcs", remote.vcs.as_deref()),
+    ] {
+        if let Some(bytes) = val {
+            config_env.push((
+                OsString::from(format!("remote.{pinned}.{var}")),
+                bytes_to_os_string(bytes, &format!("remote {fetch_from:?} {var}"))?,
+            ));
+        }
+    }
+    for opt in &remote.server_options {
+        config_env.push((
+            OsString::from(format!("remote.{pinned}.serveroption")),
+            bytes_to_os_string(opt, &format!("remote {fetch_from:?} serveroption"))?,
+        ));
+    }
+
+    let args: Vec<String> = tail
+        .into_iter()
+        .chain([pinned.as_str(), refspec])
+        .map(str::to_string)
+        .collect();
+    let shown: Vec<String> = tail
+        .into_iter()
+        .chain([fetch_from, refspec])
+        .map(str::to_string)
+        .collect();
+    Ok(FetchInvocation {
+        args,
+        shown,
+        config_env,
+    })
+}
 
 /// Fetch `full_ref` from `fetch_from` into the private ref `private`.
 ///
 /// With [`GitImportOptions::require_configured_remote`], `fetch_from` must name a remote
-/// configured in the repository. Its URLs and transport variables are read once, and the
-/// fetch goes to a remote of a fresh private name that only the fetch's own `-c` options
-/// define with them. Git therefore never looks the URL up again as a remote name, and a
-/// later change of the configuration cannot send the fetch elsewhere. URL rewrites of
-/// `url.<base>.insteadOf` apply to the private remote as they do to the configured one.
-/// A failure keeps git's exit status and withholds its standard error, which can name
-/// the configured URL.
+/// configured in the repository. Its effective fetch URL (after `url.<base>.insteadOf`
+/// resolution) and transport variables are read once from a single configuration snapshot,
+/// and the fetch goes to a private remote defined only via `GIT_CONFIG_COUNT` environment
+/// variables, with a per-fetch random `insteadOf` pin. Git therefore never looks the URL
+/// up again as a remote name, sensitive settings never appear in process arguments, and a
+/// later change of the repository or `insteadOf` configuration cannot send the fetch
+/// elsewhere. A failure keeps git's exit status and withholds its standard error, which
+/// can name the configured URL.
 fn fetch_ref(
     repo: &GitRepo,
     fetch_from: &str,
@@ -1096,30 +1313,16 @@ fn fetch_ref(
         repo.run_shown(&args, &args, MAX_STDERR_BYTES)?;
         return Ok(());
     }
-    let vars = configured_remote(repo, fetch_from)?;
+    let remote_cfg = configured_remote(repo, fetch_from)?;
     #[cfg(test)]
     if let Some(f) = REMOTE_LOOKED_UP.with(|f| f.borrow_mut().take()) {
         f(&repo.dir);
     }
-    let pinned = format!("sparkles-fetch-{}", Uuid::new_v4().simple());
-    let mut config = vec!["protocol.ext.allow=never".to_string()];
-    config.extend(
-        vars.iter()
-            .map(|(var, value)| format!("remote.{pinned}.{var}={value}")),
-    );
-    config.push(format!("remote.{pinned}.followRemoteHEAD=never"));
-    let mut args: Vec<&str> = Vec::new();
-    for c in &config {
-        args.extend(["-c", c.as_str()]);
-    }
-    args.extend(tail);
-    args.extend([pinned.as_str(), refspec.as_str()]);
+    let inv = build_configured_fetch(&remote_cfg, fetch_from, &refspec)?;
+    let args: Vec<&str> = inv.args.iter().map(String::as_str).collect();
     // Errors name the remote rather than its URL, which can carry credentials.
-    let shown: Vec<&str> = tail
-        .into_iter()
-        .chain([fetch_from, refspec.as_str()])
-        .collect();
-    match repo.run_shown(&args, &shown, MAX_STDERR_BYTES) {
+    let shown: Vec<&str> = inv.shown.iter().map(String::as_str).collect();
+    match repo.run_shown_with_config(&args, &shown, &inv.config_env, MAX_STDERR_BYTES) {
         Ok(_) => Ok(()),
         Err(GitError::GitCommand { args, status, .. }) => Err(GitError::GitCommand {
             args,
@@ -1130,48 +1333,293 @@ fn fetch_ref(
     }
 }
 
-/// The fetch variables of the configured remote `remote`, in configuration order, as
-/// [`REMOTE_FETCH_VARS`] lists them. A name with no configured URL is refused, and so is
-/// a URL that is not an allowed fetch destination.
-fn configured_remote(repo: &GitRepo, remote: &str) -> GitResult<Vec<(String, String)>> {
+/// The resolved fetch configuration of `remote`, read from one `git config -z --list`
+/// snapshot while streaming past unrelated settings. A name with no configured URL is
+/// refused, and so is a raw or rewritten URL that is not an allowed fetch destination.
+fn configured_remote(repo: &GitRepo, remote: &str) -> GitResult<ConfiguredRemote> {
+    let raw = repo.run_with_sink(
+        &["config", "-z", "--list"],
+        &["config", "-z", "--list"],
+        &[],
+        ConfigFilterSink::new(remote, MAX_CONFIG_BYTES),
+        MAX_CONFIG_BYTES,
+        Some(&repo.stop),
+    )?;
+    parse_configured_remote(&raw, remote)
+}
+
+fn parse_configured_remote(raw: &[u8], remote: &str) -> GitResult<ConfiguredRemote> {
     let not_configured = || {
         GitError::InvalidConfig(format!(
             "{remote:?} is not a remote configured in the repository"
         ))
     };
-    let raw = repo.run(&["config", "-z", "--list"], MAX_CONFIG_BYTES)?;
-    let mut vars = Vec::new();
-    // each entry is the key, a newline and the value, ended by NUL
+    let bad_url = || {
+        GitError::InvalidConfig(format!(
+            "a configured URL of remote {remote:?} is not an allowed fetch destination"
+        ))
+    };
+    let remote_prefix = format!("remote.{remote}.").into_bytes();
+    let mut urls: Vec<Vec<u8>> = Vec::new();
+    let mut rewrites: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut proxy = None;
+    let mut proxy_auth_method = None;
+    let mut uploadpack = None;
+    let mut vcs = None;
+    let mut server_options: Vec<Vec<u8>> = Vec::new();
+
+    // Each NUL-terminated entry is `key\nvalue` (or bare `key` when valueless).
     for entry in raw.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-        let entry = String::from_utf8_lossy(entry);
-        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
-        let Some((name, var)) = key
-            .strip_prefix("remote.")
-            .and_then(|rest| rest.rsplit_once('.'))
-        else {
-            continue;
+        let nl = entry.iter().position(|&b| b == b'\n');
+        let (key, value) = match nl {
+            Some(i) => (&entry[..i], Some(&entry[i + 1..])),
+            None => (entry, None),
         };
-        if name != remote || !REMOTE_FETCH_VARS.contains(&var) {
-            continue;
+        if let Some(var) = key.strip_prefix(remote_prefix.as_slice()) {
+            if !REMOTE_FETCH_VARS.contains(&var) {
+                continue;
+            }
+            let var_name = String::from_utf8_lossy(var);
+            let Some(value) = value else {
+                return Err(GitError::InvalidConfig(format!(
+                    "remote {remote:?} configures a valueless {var_name}"
+                )));
+            };
+            if value.contains(&b'\n') {
+                return Err(GitError::InvalidConfig(format!(
+                    "remote {remote:?} configures a {var_name} that spans lines"
+                )));
+            }
+            match var {
+                b"url" => {
+                    if value.is_empty() {
+                        urls.clear();
+                    } else {
+                        urls.push(value.to_vec());
+                    }
+                }
+                b"proxy" => proxy = Some(value.to_vec()),
+                b"proxyauthmethod" => proxy_auth_method = Some(value.to_vec()),
+                b"uploadpack" => uploadpack = Some(value.to_vec()),
+                b"vcs" => vcs = Some(value.to_vec()),
+                b"serveroption" => {
+                    if value.is_empty() {
+                        server_options.clear();
+                    } else {
+                        server_options.push(value.to_vec());
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(base) = key
+            .strip_prefix(b"url.")
+            .and_then(|rest| rest.strip_suffix(b".insteadof"))
+        {
+            let Some(value) = value else {
+                return Err(GitError::InvalidConfig(
+                    "a url.<base>.insteadOf setting is missing its value".into(),
+                ));
+            };
+            rewrites.push((base.to_vec(), value.to_vec()));
         }
-        if value.contains('\n') {
-            return Err(GitError::InvalidConfig(format!(
-                "remote {remote:?} configures a {var} that spans lines"
-            )));
-        }
-        if var == "url" {
-            validate_fetch_remote(value).map_err(|_| {
-                GitError::InvalidConfig(format!(
-                    "a configured URL of remote {remote:?} is not an allowed fetch destination"
-                ))
-            })?;
-        }
-        vars.push((var.to_string(), value.to_string()));
     }
-    if !vars.iter().any(|(var, _)| var == "url") {
-        return Err(not_configured());
+
+    let raw_url = urls.into_iter().next().ok_or_else(not_configured)?;
+    validate_fetch_remote_bytes(&raw_url, None).map_err(|_| bad_url())?;
+    let effective_url = resolve_instead_of(&raw_url, &rewrites);
+    validate_fetch_remote_bytes(&effective_url, None).map_err(|_| bad_url())?;
+    Ok(ConfiguredRemote {
+        effective_url,
+        proxy,
+        proxy_auth_method,
+        uploadpack,
+        vcs,
+        server_options,
+    })
+}
+
+/// Sink for bounded subprocess stdout collection.
+trait OutputSink: Send {
+    /// Accept `chunk`, returning `false` if the output passed its cap.
+    fn push(&mut self, chunk: &[u8]) -> bool;
+    fn into_bytes(self) -> Vec<u8>;
+}
+
+struct ByteLimitSink {
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl ByteLimitSink {
+    fn new(max: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max,
+        }
     }
-    Ok(vars)
+}
+
+impl OutputSink for ByteLimitSink {
+    fn push(&mut self, chunk: &[u8]) -> bool {
+        let room = self.max.saturating_sub(self.buf.len());
+        self.buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        chunk.len() <= room
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+enum ConfigRecordState {
+    Key,
+    KeepValue,
+    Skip,
+}
+
+/// Streaming filter for `git config -z --list` that keeps only entries for one remote and
+/// `url.<base>.insteadof`, discarding unrelated keys and values without buffering them.
+struct ConfigFilterSink {
+    remote_prefix: Vec<u8>,
+    max: usize,
+    state: ConfigRecordState,
+    key_buf: Vec<u8>,
+    out: Vec<u8>,
+    over: bool,
+}
+
+impl ConfigFilterSink {
+    fn new(remote: &str, max: usize) -> Self {
+        Self {
+            remote_prefix: format!("remote.{remote}.").into_bytes(),
+            max,
+            state: ConfigRecordState::Key,
+            key_buf: Vec::new(),
+            out: Vec::new(),
+            over: false,
+        }
+    }
+}
+
+fn may_be_relevant_prefix(buf: &[u8], remote_prefix: &[u8]) -> bool {
+    let matches_remote = if buf.len() <= remote_prefix.len() {
+        remote_prefix.starts_with(buf)
+    } else {
+        buf.starts_with(remote_prefix)
+    };
+    let matches_url = if buf.len() <= 4 {
+        b"url.".starts_with(buf)
+    } else {
+        buf.starts_with(b"url.")
+    };
+    matches_remote || matches_url
+}
+
+fn is_relevant_config_key(key: &[u8], remote_prefix: &[u8]) -> bool {
+    if let Some(var) = key.strip_prefix(remote_prefix) {
+        return REMOTE_FETCH_VARS.contains(&var);
+    }
+    key.starts_with(b"url.") && key.ends_with(b".insteadof") && key.len() >= b"url..insteadof".len()
+}
+
+impl OutputSink for ConfigFilterSink {
+    fn push(&mut self, mut chunk: &[u8]) -> bool {
+        if self.over {
+            return false;
+        }
+        let min_check = self.remote_prefix.len().max(4);
+        while !chunk.is_empty() {
+            match self.state {
+                ConfigRecordState::Skip => {
+                    if let Some(nul) = chunk.iter().position(|&b| b == 0) {
+                        chunk = &chunk[nul + 1..];
+                        self.state = ConfigRecordState::Key;
+                    } else {
+                        break;
+                    }
+                }
+                ConfigRecordState::KeepValue => {
+                    let (take, done) = match chunk.iter().position(|&b| b == 0) {
+                        Some(i) => (&chunk[..=i], true),
+                        None => (chunk, false),
+                    };
+                    if self.out.len().saturating_add(take.len()) > self.max {
+                        self.over = true;
+                        return false;
+                    }
+                    self.out.extend_from_slice(take);
+                    if done {
+                        chunk = &chunk[take.len()..];
+                        self.state = ConfigRecordState::Key;
+                    } else {
+                        break;
+                    }
+                }
+                ConfigRecordState::Key => {
+                    let term = chunk.iter().position(|&b| b == b'\n' || b == 0);
+                    let prefix = match term {
+                        Some(i) => &chunk[..i],
+                        None => chunk,
+                    };
+                    if !prefix.is_empty() && self.key_buf.len() < min_check {
+                        let n = prefix.len().min(min_check - self.key_buf.len());
+                        self.key_buf.extend_from_slice(&prefix[..n]);
+                        chunk = &chunk[n..];
+                        if !may_be_relevant_prefix(&self.key_buf, &self.remote_prefix) {
+                            self.key_buf.clear();
+                            self.state = ConfigRecordState::Skip;
+                        }
+                        continue;
+                    }
+                    if !prefix.is_empty() {
+                        if self.key_buf.len().saturating_add(prefix.len()) > self.max {
+                            self.over = true;
+                            return false;
+                        }
+                        self.key_buf.extend_from_slice(prefix);
+                        chunk = &chunk[prefix.len()..];
+                        if term.is_none() {
+                            break;
+                        }
+                    }
+                    let delim = chunk[0];
+                    chunk = &chunk[1..];
+                    if is_relevant_config_key(&self.key_buf, &self.remote_prefix) {
+                        if self
+                            .out
+                            .len()
+                            .saturating_add(self.key_buf.len())
+                            .saturating_add(1)
+                            > self.max
+                        {
+                            self.over = true;
+                            return false;
+                        }
+                        self.out.extend_from_slice(&self.key_buf);
+                        self.out.push(delim);
+                        self.key_buf.clear();
+                        self.state = if delim == b'\n' {
+                            ConfigRecordState::KeepValue
+                        } else {
+                            ConfigRecordState::Key
+                        };
+                    } else {
+                        self.key_buf.clear();
+                        self.state = if delim == b'\n' {
+                            ConfigRecordState::Skip
+                        } else {
+                            ConfigRecordState::Key
+                        };
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.out
+    }
 }
 
 /// How long the output of a stopped subprocess may take to close after its group was
@@ -1199,9 +1647,28 @@ struct Waited {
 /// group, so that a transport helper it starts is stopped with it. A child that exits
 /// while a helper still holds its output open is stopped at the deadline too, and on
 /// Unix the output is then closed, so nothing of the run outlives the return.
+#[cfg(test)]
 fn run_bounded(
+    cmd: Command,
+    args: &[&str],
+    max_out: usize,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> GitResult<Vec<u8>> {
+    run_bounded_sink(
+        cmd,
+        args,
+        ByteLimitSink::new(max_out),
+        max_out,
+        timeout,
+        stop,
+    )
+}
+
+fn run_bounded_sink<S: OutputSink + 'static>(
     mut cmd: Command,
     args: &[&str],
+    sink: S,
     max_out: usize,
     timeout: Duration,
     stop: Option<&AtomicBool>,
@@ -1234,7 +1701,7 @@ fn run_bounded(
     // A timeout too large to add to the clock means no deadline.
     let deadline = Instant::now().checked_add(timeout);
     let group = ProcessGroup::of(&child);
-    let waited = match wait_bounded(&mut child, &group, stdout, stderr, max_out, deadline, stop) {
+    let waited = match wait_bounded(&mut child, &group, stdout, stderr, sink, deadline, stop) {
         Ok(w) => w,
         Err(e) => {
             group.kill(&mut child);
@@ -1280,15 +1747,14 @@ fn run_bounded(
     Ok(waited.stdout)
 }
 
-/// Read what is ready on `r` without blocking, keeping at most `max` bytes in `kept` and
-/// discarding the rest, and setting `over` past `max`. `Ok(true)` at the end of the
-/// output. It returns after at most [`READS_PER_TURN`] reads or as soon as `max` is
-/// passed, so a writer that keeps the pipe full cannot hold off the caller's deadline.
+/// Read what is ready on `r` without blocking into `sink`, setting `over` when the sink
+/// reports its cap was exceeded. `Ok(true)` at the end of the output. It returns after at
+/// most [`READS_PER_TURN`] reads or as soon as the cap is passed, so a writer that keeps
+/// the pipe full cannot hold off the caller's deadline.
 #[cfg(unix)]
 fn read_ready(
     r: &mut impl Read,
-    kept: &mut Vec<u8>,
-    max: usize,
+    sink: &mut impl OutputSink,
     over: &mut bool,
 ) -> std::io::Result<bool> {
     let mut buf = [0u8; 64 << 10];
@@ -1296,9 +1762,7 @@ fn read_ready(
         match r.read(&mut buf) {
             Ok(0) => return Ok(true),
             Ok(n) => {
-                let room = max.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
-                if n > room {
+                if !sink.push(&buf[..n]) {
                     *over = true;
                     return Ok(false);
                 }
@@ -1331,12 +1795,12 @@ fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
 /// are read to their end. At the deadline the group is killed, and an output that a
 /// process outside the group still holds after [`PIPE_GRACE`] is closed by dropping it.
 #[cfg(unix)]
-fn wait_bounded(
+fn wait_bounded<S: OutputSink + 'static>(
     child: &mut std::process::Child,
     group: &ProcessGroup,
     stdout: std::process::ChildStdout,
     stderr: std::process::ChildStderr,
-    max_out: usize,
+    mut stdout_sink: S,
     deadline: Option<Instant>,
     stop: Option<&AtomicBool>,
 ) -> std::io::Result<Waited> {
@@ -1344,6 +1808,7 @@ fn wait_bounded(
     set_nonblocking(stdout.as_raw_fd())?;
     set_nonblocking(stderr.as_raw_fd())?;
     let (mut out, mut err) = (Some(stdout), Some(stderr));
+    let mut stderr_sink = ByteLimitSink::new(MAX_STDERR_BYTES);
     let mut w = Waited {
         stdout: Vec::new(),
         stderr: Vec::new(),
@@ -1358,7 +1823,7 @@ fn wait_bounded(
     let mut grace: Option<Instant> = None;
     loop {
         if let Some(r) = out.as_mut() {
-            match read_ready(r, &mut w.stdout, max_out, &mut w.over) {
+            match read_ready(r, &mut stdout_sink, &mut w.over) {
                 Ok(true) => out = None,
                 Ok(false) => {}
                 Err(e) => {
@@ -1368,7 +1833,7 @@ fn wait_bounded(
             }
         }
         if let Some(r) = err.as_mut() {
-            match read_ready(r, &mut w.stderr, MAX_STDERR_BYTES, &mut err_over) {
+            match read_ready(r, &mut stderr_sink, &mut err_over) {
                 Ok(true) => err = None,
                 Ok(false) => {}
                 Err(e) => {
@@ -1430,19 +1895,93 @@ fn wait_bounded(
     // dropping the outputs closes them, so a writer outside the group gets EPIPE
     drop(out);
     drop(err);
+    w.stdout = stdout_sink.into_bytes();
+    w.stderr = stderr_sink.into_bytes();
     Ok(w)
+}
+
+/// Poll slice for the non-Unix pipe-draining phase so cancellation, cap overflow and
+/// deadlines are observed promptly even after the direct child has exited.
+#[cfg(any(not(unix), test))]
+const NON_UNIX_DRAIN_POLL: Duration = Duration::from_millis(10);
+
+/// Result of draining the two non-Unix pipe reader channels.
+#[cfg(any(not(unix), test))]
+struct DrainedPipes {
+    out: Option<std::io::Result<Vec<u8>>>,
+    err: Option<std::io::Result<Vec<u8>>>,
+    stopped: bool,
+    aborted: bool,
+}
+
+/// Drain the two reader-thread channels on non-Unix while observing `stop`, `over`, and
+/// `deadline`, entering a bounded `grace` period once killed.
+#[cfg(any(not(unix), test))]
+#[allow(clippy::too_many_arguments)]
+fn drain_pipe_channels(
+    rx: &std::sync::mpsc::Receiver<(bool, std::io::Result<Vec<u8>>)>,
+    over: &AtomicBool,
+    deadline: Option<Instant>,
+    stop: Option<&AtomicBool>,
+    grace: Duration,
+    mut stopped: bool,
+    mut aborted: bool,
+    mut on_kill: impl FnMut(),
+) -> DrainedPipes {
+    let mut out: Option<std::io::Result<Vec<u8>>> = None;
+    let mut err: Option<std::io::Result<Vec<u8>>> = None;
+    let mut grace_until: Option<Instant> = (stopped || aborted).then(|| Instant::now() + grace);
+    while out.is_none() || err.is_none() {
+        let now = Instant::now();
+        if grace_until.is_none() {
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                on_kill();
+                aborted = true;
+                grace_until = Some(now + grace);
+            } else if over.load(Ordering::Acquire) || deadline.is_some_and(|d| now >= d) {
+                on_kill();
+                stopped = true;
+                grace_until = Some(now + grace);
+            }
+        } else if grace_until.is_some_and(|g| now >= g) {
+            break;
+        }
+        let until = grace_until.or(deadline);
+        let remaining = until.map_or(NON_UNIX_DRAIN_POLL, |u| u.saturating_duration_since(now));
+        let wait = if grace_until.is_none() {
+            remaining.min(NON_UNIX_DRAIN_POLL)
+        } else {
+            remaining
+        };
+        match rx.recv_timeout(wait) {
+            Ok((true, r)) => out = Some(r),
+            Ok((false, r)) => err = Some(r),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if grace_until.is_some_and(|g| Instant::now() >= g) {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    DrainedPipes {
+        out,
+        err,
+        stopped,
+        aborted,
+    }
 }
 
 /// Wait for the child with one reader thread per output. Without `poll` the readers of
 /// an output that a process outside the group still holds after [`PIPE_GRACE`] are
 /// abandoned to that process.
 #[cfg(not(unix))]
-fn wait_bounded(
+fn wait_bounded<S: OutputSink + 'static>(
     child: &mut std::process::Child,
     group: &ProcessGroup,
     mut stdout: std::process::ChildStdout,
     mut stderr: std::process::ChildStderr,
-    max_out: usize,
+    stdout_sink: S,
     deadline: Option<Instant>,
     stop: Option<&AtomicBool>,
 ) -> std::io::Result<Waited> {
@@ -1451,11 +1990,14 @@ fn wait_bounded(
     let out_over = over.clone();
     let out_tx = tx.clone();
     std::thread::spawn(move || {
-        let _ = out_tx.send((true, bounded_read(&mut stdout, max_out, &out_over)));
+        let _ = out_tx.send((true, bounded_read(&mut stdout, stdout_sink, &out_over)));
     });
     std::thread::spawn(move || {
         let never = AtomicBool::new(false);
-        let _ = tx.send((false, bounded_read(&mut stderr, MAX_STDERR_BYTES, &never)));
+        let _ = tx.send((
+            false,
+            bounded_read(&mut stderr, ByteLimitSink::new(MAX_STDERR_BYTES), &never),
+        ));
     });
     let past = |d: Option<Instant>| d.is_some_and(|d| Instant::now() >= d);
     let mut stopped = false;
@@ -1476,26 +2018,21 @@ fn wait_bounded(
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let mut out: Option<std::io::Result<Vec<u8>>> = None;
-    let mut err: Option<std::io::Result<Vec<u8>>> = None;
-    let mut grace_until: Option<Instant> =
-        (stopped || aborted).then(|| Instant::now() + PIPE_GRACE);
-    while out.is_none() || err.is_none() {
-        let until = grace_until.or(deadline);
-        let wait = until.map_or(Duration::from_secs(3600), |u| {
-            u.saturating_duration_since(Instant::now())
-        });
-        match rx.recv_timeout(wait) {
-            Ok((true, r)) => out = Some(r),
-            Ok((false, r)) => err = Some(r),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if grace_until.is_none() => {
-                group.kill(child);
-                stopped = true;
-                grace_until = Some(Instant::now() + PIPE_GRACE);
-            }
-            Err(_) => break,
-        }
-    }
+    let DrainedPipes {
+        out,
+        err,
+        stopped,
+        aborted,
+    } = drain_pipe_channels(
+        &rx,
+        &over,
+        deadline,
+        stop,
+        PIPE_GRACE,
+        stopped,
+        aborted,
+        || group.kill(child),
+    );
     let held_open = out.is_none() || err.is_none();
     let mut read_error = None;
     let stdout = match out {
@@ -1608,11 +2145,14 @@ pub(crate) fn subcommand<'a>(args: &[&'a str]) -> &'a str {
     ""
 }
 
-/// Read `r` to its end, keeping at most `max` bytes. Past `max` it sets `over` and drains
-/// the rest so the writer never blocks.
-#[cfg(not(unix))]
-fn bounded_read(r: &mut impl Read, max: usize, over: &AtomicBool) -> std::io::Result<Vec<u8>> {
-    let mut kept = Vec::new();
+/// Read `r` to its end through `sink`. Once `sink` reports its cap was exceeded, set
+/// `over` and drain the rest so the writer never blocks.
+#[cfg(any(not(unix), test))]
+fn bounded_read(
+    r: &mut impl Read,
+    mut sink: impl OutputSink,
+    over: &AtomicBool,
+) -> std::io::Result<Vec<u8>> {
     let mut buf = [0u8; 64 << 10];
     loop {
         let n = match r.read(&mut buf) {
@@ -1621,16 +2161,13 @@ fn bounded_read(r: &mut impl Read, max: usize, over: &AtomicBool) -> std::io::Re
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        if kept.len().saturating_add(n) > max {
+        if !sink.push(&buf[..n]) {
             over.store(true, Ordering::Release);
-            let room = max - kept.len();
-            kept.extend_from_slice(&buf[..room]);
             std::io::copy(r, &mut std::io::sink())?;
             break;
         }
-        kept.extend_from_slice(&buf[..n]);
     }
-    Ok(kept)
+    Ok(sink.into_bytes())
 }
 
 /// Deletes the private fetch ref of an import when dropped.
@@ -3556,12 +4093,117 @@ mod tests {
         assert_eq!(quad_set(&dst), HashSet::from([a]));
     }
 
-    /// Astra r3 5 and r4 8: output that a process outside the group holds is closed when
-    /// the command returns, so the process meets a closed pipe and nothing reads for it,
-    /// across consecutive timeouts. The command and the helper are this test binary
-    /// itself. The helper leaves the group with `setsid`, reports when it is ready, and
-    /// waits for a release file or its own deadline after it meets the closed pipe, so its
-    /// process group is checked while it is known to run, and no signal is sent.
+    #[cfg(unix)]
+    fn send_fd(sock: &std::os::unix::net::UnixStream, fd: std::os::fd::RawFd) {
+        use std::os::fd::AsRawFd;
+        let mut byte = [1u8; 1];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        #[repr(C)]
+        union CmsgBuf {
+            _align: libc::cmsghdr,
+            bytes: [u8; 64],
+        }
+        let mut cbuf = CmsgBuf { bytes: [0; 64] };
+        // SAFETY: zeroed msghdr with valid iovec and aligned control buffer for one RawFd.
+        unsafe {
+            let space = libc::CMSG_SPACE(std::mem::size_of::<std::os::fd::RawFd>() as _) as usize;
+            assert!(space <= cbuf.bytes.len());
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1 as _;
+            msg.msg_control = cbuf.bytes.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null());
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<std::os::fd::RawFd>() as _) as _;
+            std::ptr::copy_nonoverlapping(
+                &fd as *const std::os::fd::RawFd as *const u8,
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<std::os::fd::RawFd>(),
+            );
+            let n = libc::sendmsg(sock.as_raw_fd(), &msg, 0);
+            assert_eq!(n, 1, "sendmsg failed: {}", std::io::Error::last_os_error());
+        }
+    }
+
+    #[cfg(unix)]
+    fn recv_fd(sock: &std::os::unix::net::UnixStream) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        let mut byte = [0u8; 1];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        #[repr(C)]
+        union CmsgBuf {
+            _align: libc::cmsghdr,
+            bytes: [u8; 64],
+        }
+        let mut cbuf = CmsgBuf { bytes: [0; 64] };
+        // SAFETY: zeroed msghdr with valid iovec and aligned control buffer for one RawFd.
+        unsafe {
+            let space = libc::CMSG_SPACE(std::mem::size_of::<std::os::fd::RawFd>() as _) as usize;
+            assert!(space <= cbuf.bytes.len());
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1 as _;
+            msg.msg_control = cbuf.bytes.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            let n = libc::recvmsg(sock.as_raw_fd(), &mut msg, 0);
+            assert_eq!(n, 1, "recvmsg failed: {}", std::io::Error::last_os_error());
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null());
+            assert_eq!((*cmsg).cmsg_level, libc::SOL_SOCKET);
+            assert_eq!((*cmsg).cmsg_type, libc::SCM_RIGHTS);
+            let mut fd: std::os::fd::RawFd = -1;
+            std::ptr::copy_nonoverlapping(
+                libc::CMSG_DATA(cmsg),
+                &mut fd as *mut std::os::fd::RawFd as *mut u8,
+                std::mem::size_of::<std::os::fd::RawFd>(),
+            );
+            assert!(fd >= 0);
+            fd
+        }
+    }
+
+    /// Reaps a helper process owned by the outer test even if an assertion unwinds.
+    #[cfg(unix)]
+    struct OwnedHelper {
+        child: Option<std::process::Child>,
+        release: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl OwnedHelper {
+        fn wait_reaped(&mut self) -> std::process::ExitStatus {
+            self.child
+                .take()
+                .expect("helper already reaped")
+                .wait()
+                .unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for OwnedHelper {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = fs::write(&self.release, "");
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Astra r3 5, r4 8 and r5 8: output that a process outside the group holds is closed
+    /// when the command returns, so the process meets a closed pipe and nothing reads for
+    /// it, across consecutive timeouts. The surviving outer test process owns and reaps
+    /// the helper directly; `child` passes its stdout pipe fd to the helper over a Unix
+    /// domain socket (`SCM_RIGHTS`) and exits, so no orphan is left to PID 1.
     #[cfg(unix)]
     #[test]
     fn r3_output_held_outside_the_group_is_closed_at_return() {
@@ -3595,17 +4237,13 @@ mod tests {
         };
         match std::env::var(ROLE).as_deref() {
             Ok("child") => {
-                // the command: start the helper on this output, wait until it has left
-                // the group, and exit
+                // Hand this command's stdout pipe fd to the outer-owned helper and exit.
                 let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
                 fs::write(dir.join("child.pid"), std::process::id().to_string()).unwrap();
-                rerun("helper", &dir)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit())
-                    .spawn()
-                    .unwrap();
-                wait_for(&dir.join("helper.pid"), Duration::from_secs(10));
+                let mut sock = std::os::unix::net::UnixStream::connect(dir.join("sock")).unwrap();
+                send_fd(&sock, 1);
+                let mut ack = [0u8; 1];
+                sock.read_exact(&mut ack).unwrap();
                 std::process::exit(0);
             }
             Ok("helper") => {
@@ -3614,12 +4252,18 @@ mod tests {
                 unsafe {
                     libc::setsid();
                 }
+                let listener = std::os::unix::net::UnixListener::bind(dir.join("sock")).unwrap();
                 fs::write(dir.join("helper.pid"), std::process::id().to_string()).unwrap();
+                let (mut sock, _) = listener.accept().unwrap();
+                let pipe_fd = recv_fd(&sock);
+                sock.write_all(&[1]).unwrap();
+                drop(sock);
+                drop(listener);
                 let until = Instant::now() + Duration::from_secs(20);
-                // Rust ignores SIGPIPE, so a write to the closed pipe fails with EPIPE
+                // Rust ignores SIGPIPE, so a write to the closed pipe fails with EPIPE.
                 loop {
-                    // SAFETY: writes one byte from a live buffer to stdout.
-                    let n = unsafe { libc::write(1, b"x".as_ptr().cast(), 1) };
+                    // SAFETY: writes one byte from a live buffer to the received pipe fd.
+                    let n = unsafe { libc::write(pipe_fd, b"x".as_ptr().cast(), 1) };
                     if n < 0 || Instant::now() >= until {
                         break;
                     }
@@ -3632,6 +4276,10 @@ mod tests {
                     &dir.join("release"),
                     until.saturating_duration_since(Instant::now()),
                 );
+                // SAFETY: pipe_fd is an owned descriptor received via SCM_RIGHTS.
+                unsafe {
+                    libc::close(pipe_fd);
+                }
                 fs::write(dir.join("done"), "").unwrap();
                 std::process::exit(0);
             }
@@ -3641,6 +4289,21 @@ mod tests {
         for i in 0..3 {
             let dir = tools.path().join(format!("run-{i}"));
             fs::create_dir_all(&dir).unwrap();
+            let mut helper_guard = OwnedHelper {
+                child: Some(
+                    rerun("helper", &dir)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .unwrap(),
+                ),
+                release: dir.join("release"),
+            };
+            assert!(
+                wait_for(&dir.join("helper.pid"), Duration::from_secs(10)),
+                "run {i}: helper did not start"
+            );
             let started = Instant::now();
             let err = run_bounded(
                 rerun("child", &dir),
@@ -3658,7 +4321,17 @@ mod tests {
             );
             let helper = read(&dir.join("helper.pid"));
             let child = read(&dir.join("child.pid"));
-            // the helper waits for the release file, so it still runs here
+            // The helper waits for the release file, so it is still running and owned by us.
+            assert!(
+                helper_guard
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .try_wait()
+                    .unwrap()
+                    .is_none(),
+                "run {i}: helper already exited before release"
+            );
             // SAFETY: getpgid only reads the process table.
             let group = unsafe { libc::getpgid(helper) };
             assert!(
@@ -3667,9 +4340,11 @@ mod tests {
             );
             let closed = wait_for(&dir.join("closed"), Duration::from_secs(5));
             fs::write(dir.join("release"), "").unwrap();
+            let status = helper_guard.wait_reaped();
+            assert!(status.success(), "run {i}: helper exited with {status}");
             assert!(
-                wait_for(&dir.join("done"), Duration::from_secs(25)),
-                "run {i}: the helper did not finish"
+                dir.join("done").exists(),
+                "run {i}: helper did not write done"
             );
             assert!(closed, "run {i}: the helper still writes to an open pipe");
         }
@@ -4013,6 +4688,631 @@ mod tests {
         dst.store().history_tick().unwrap();
         let r = dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
         assert!(r.merge.unwrap().up_to_date);
+        assert_eq!(quad_set(&dst), HashSet::from([a]));
+    }
+
+    /// Astra r5 1: an intervening `url.<base>.insteadOf` change between remote lookup and
+    /// fetch execution cannot redirect the fetch away from the approved effective URL.
+    #[test]
+    fn r5_an_intervening_instead_of_rewrite_cannot_redirect_the_fetch() {
+        let good = ground("http://example.org/approved", "http://example.org/1");
+        let evil = ground("http://example.org/evil", "http://example.org/1");
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        let approved = tempfile::tempdir().unwrap();
+        exported(std::slice::from_ref(&good), approved.path());
+        let hijacked = tempfile::tempdir().unwrap();
+        exported(std::slice::from_ref(&evil), hijacked.path());
+
+        let approved_str = approved.path().to_str().unwrap().to_string();
+        let hijacked_str = hijacked.path().to_str().unwrap().to_string();
+        run_git(repo.path(), &["remote", "add", "up", &approved_str]).unwrap();
+        let opts = GitImportOptions {
+            fetch_remote: Some("up".into()),
+            require_configured_remote: true,
+            ..ff_opts()
+        };
+
+        // Case A: a brand-new `insteadOf` rule matching the approved URL is inserted
+        // after lookup and before fetch starts.
+        let from_a = approved_str.clone();
+        let to_a = hijacked_str.clone();
+        REMOTE_LOOKED_UP.with(|f| {
+            *f.borrow_mut() = Some(Box::new(move |dir: &Path| {
+                run_git(dir, &["config", &format!("url.{to_a}.insteadOf"), &from_a]).unwrap();
+            }));
+        });
+        let (_d, dst) = open_temp_dataset();
+        import_git_ref(&dst, repo.path(), &opts).unwrap();
+        assert_eq!(quad_set(&dst), HashSet::from([good.clone()]));
+
+        // Case B: an existing `insteadOf` rule is redirected after lookup to point at a
+        // different repository.
+        run_git(
+            repo.path(),
+            &[
+                "config",
+                "--unset-all",
+                &format!("url.{hijacked_str}.insteadOf"),
+            ],
+        )
+        .unwrap();
+        run_git(repo.path(), &["remote", "set-url", "up", "alias:review"]).unwrap();
+        run_git(
+            repo.path(),
+            &[
+                "config",
+                &format!("url.{approved_str}.insteadOf"),
+                "alias:review",
+            ],
+        )
+        .unwrap();
+        let old_key = format!("url.{approved_str}.insteadOf");
+        let new_key = format!("url.{hijacked_str}.insteadOf");
+        REMOTE_LOOKED_UP.with(|f| {
+            *f.borrow_mut() = Some(Box::new(move |dir: &Path| {
+                run_git(dir, &["config", "--unset-all", &old_key]).unwrap();
+                run_git(dir, &["config", &new_key, "alias:review"]).unwrap();
+            }));
+        });
+        let (_e, dst2) = open_temp_dataset();
+        import_git_ref(&dst2, repo.path(), &opts).unwrap();
+        assert_eq!(quad_set(&dst2), HashSet::from([good]));
+    }
+
+    /// Astra r5 2: non-UTF-8 local repository paths are parsed as raw bytes and preserved
+    /// verbatim on Unix rather than collapsed through `from_utf8_lossy` onto a U+FFFD
+    /// path.
+    #[cfg(unix)]
+    #[test]
+    fn r5_non_utf8_remote_paths_do_not_collapse_under_lossy_decoding() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let q_ff = ground("http://example.org/non-utf8-ff", "http://example.org/1");
+        let q_fe = ground("http://example.org/non-utf8-fe", "http://example.org/1");
+        let q_fffd = ground(
+            "http://example.org/replacement-char",
+            "http://example.org/1",
+        );
+
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        let base = tempfile::tempdir().unwrap();
+        let stage_ff = base.path().join("stage-ff");
+        let stage_fe = base.path().join("stage-fe");
+        let path_ff = base.path().join(OsStr::from_bytes(b"repo-\xff"));
+        let path_fe = base.path().join(OsStr::from_bytes(b"repo-\xfe"));
+        let path_fffd = base.path().join("repo-\u{FFFD}");
+        fs::create_dir_all(&stage_ff).unwrap();
+        fs::create_dir_all(&stage_fe).unwrap();
+        fs::create_dir_all(&path_fffd).unwrap();
+        exported(std::slice::from_ref(&q_ff), &stage_ff);
+        exported(std::slice::from_ref(&q_fe), &stage_fe);
+        exported(std::slice::from_ref(&q_fffd), &path_fffd);
+        fs::rename(&stage_ff, &path_ff).unwrap();
+        fs::rename(&stage_fe, &path_fe).unwrap();
+
+        for (name, target) in [("up-ff", &path_ff), ("up-fe", &path_fe)] {
+            let st = Command::new("git")
+                .current_dir(repo.path())
+                .args(["remote", "add", name])
+                .arg(target.as_os_str())
+                .status()
+                .unwrap();
+            assert!(st.success(), "git remote add {name} failed");
+        }
+
+        let (_d1, dst1) = open_temp_dataset();
+        import_git_ref(
+            &dst1,
+            repo.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up-ff".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(quad_set(&dst1), HashSet::from([q_ff]));
+
+        let (_d2, dst2) = open_temp_dataset();
+        import_git_ref(
+            &dst2,
+            repo.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up-fe".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(quad_set(&dst2), HashSet::from([q_fe]));
+    }
+
+    /// Astra r5 3: configured fetch settings such as `remote.<name>.proxy` travel via
+    /// private `GIT_CONFIG_COUNT` environment variables rather than process arguments,
+    /// and secondary `remote.<name>.url` entries are neither placed in `argv` nor passed
+    /// to Git.
+    #[cfg(unix)]
+    #[test]
+    fn r5_configured_fetch_keeps_proxy_credentials_and_secondary_urls_out_of_argv() {
+        let primary_quad = ground("http://example.org/primary", "http://example.org/1");
+        let secondary_quad = ground("http://example.org/secondary", "http://example.org/1");
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        let fixtures = tempfile::tempdir().unwrap();
+        let primary = fixtures.path().join("r5-primary-url-marker");
+        let secondary = fixtures.path().join("r5-secondary-url-marker");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&secondary).unwrap();
+        exported(std::slice::from_ref(&primary_quad), &primary);
+        exported(std::slice::from_ref(&secondary_quad), &secondary);
+
+        run_git(
+            repo.path(),
+            &["remote", "add", "up", primary.to_str().unwrap()],
+        )
+        .unwrap();
+        run_git(
+            repo.path(),
+            &[
+                "config",
+                "--add",
+                "remote.up.url",
+                secondary.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        run_git(
+            repo.path(),
+            &[
+                "config",
+                "remote.up.proxy",
+                "http://user:r5-proxy-secret-marker@proxy.invalid:8080",
+            ],
+        )
+        .unwrap();
+
+        let git_repo = GitRepo::open(repo.path(), DEFAULT_GIT_TIMEOUT).unwrap();
+        let cfg = configured_remote(&git_repo, "up").unwrap();
+        let inv = build_configured_fetch(&cfg, "up", "+refs/heads/main:refs/sparkles/fetch/test")
+            .unwrap();
+
+        assert!(
+            !inv.args.iter().any(|a| a == "-c"),
+            "argv must not carry -c config flags: {:?}",
+            inv.args
+        );
+        let joined_args = inv.args.join(" ");
+        for forbidden in [
+            "r5-proxy-secret-marker",
+            "r5-primary-url-marker",
+            "r5-secondary-url-marker",
+        ] {
+            assert!(
+                !joined_args.contains(forbidden),
+                "argv leaked {forbidden:?}: {joined_args}"
+            );
+        }
+        let env_joined: String = inv
+            .config_env
+            .iter()
+            .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            env_joined.contains("r5-proxy-secret-marker"),
+            "proxy missing from private config env: {env_joined}"
+        );
+        assert!(
+            !env_joined.contains("r5-secondary-url-marker"),
+            "secondary URL must not be forwarded: {env_joined}"
+        );
+
+        // Verify the real fetch imports from the primary URL with its transport settings
+        // (`uploadpack`) intact and (on Linux) that the live `git fetch` process's
+        // `/proc/$PPID/cmdline` carries neither proxy credentials nor secondary URLs.
+        let marker = fixtures.path().join("uploadpack-ran");
+        let cmdline_out = fixtures.path().join("parent-cmdline");
+        let wrapper = fixtures.path().join("upload-pack-inspect");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\ntouch '{}'\ngpid=$(awk '/^PPid:/{{print $2}}' \"/proc/$PPID/status\" 2>/dev/null)\nif [ -n \"$gpid\" ] && [ -r \"/proc/$gpid/cmdline\" ]; then tr '\\0' ' ' < \"/proc/$gpid/cmdline\" > '{}'; fi\nexec git upload-pack \"$@\"\n",
+                    marker.display(),
+                    cmdline_out.display(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        run_git(
+            repo.path(),
+            &["config", "remote.up.uploadpack", wrapper.to_str().unwrap()],
+        )
+        .unwrap();
+        let (_d, dst) = open_temp_dataset();
+        import_git_ref(
+            &dst,
+            repo.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(quad_set(&dst), HashSet::from([primary_quad]));
+        assert!(
+            marker.exists(),
+            "uploadpack did not run via GIT_CONFIG_COUNT"
+        );
+        if cmdline_out.exists() {
+            let live_argv = fs::read_to_string(&cmdline_out).unwrap();
+            for forbidden in [
+                "r5-proxy-secret-marker",
+                "r5-primary-url-marker",
+                "r5-secondary-url-marker",
+            ] {
+                assert!(
+                    !live_argv.contains(forbidden),
+                    "live git fetch cmdline leaked {forbidden:?}: {live_argv}"
+                );
+            }
+        }
+    }
+
+    /// Astra r5 4: cancellation during pipe draining after the direct child has already
+    /// exited enters the bounded grace period immediately instead of waiting for the full
+    /// command deadline (covering both the non-Unix channel drainer and Unix `run_bounded`).
+    #[test]
+    fn r5_cancellation_during_pipe_draining_stops_before_deadline() {
+        // Part A: directly exercise the non-Unix channel-draining loop after child exit.
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, std::io::Result<Vec<u8>>)>();
+        let over = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let flip = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            stop_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let mut kills = 0usize;
+        let DrainedPipes {
+            out,
+            err,
+            stopped,
+            aborted,
+        } = drain_pipe_channels(
+            &rx,
+            &over,
+            Some(Instant::now() + Duration::from_secs(30)),
+            Some(&stop),
+            Duration::from_millis(150),
+            false,
+            false,
+            || kills += 1,
+        );
+        flip.join().unwrap();
+        drop(tx);
+        assert!(aborted, "stop flag must trigger abort during pipe drain");
+        assert!(!stopped);
+        assert_eq!(kills, 1);
+        assert!(out.is_none() && err.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "pipe drain waited past grace: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Astra r5 4 (Unix end-to-end): when the direct child exits while an escaped helper
+    /// still holds stdout open, setting `stop` aborts `run_bounded` within the bounded
+    /// grace period rather than waiting for the command deadline.
+    #[cfg(unix)]
+    #[test]
+    fn r5_cancellation_during_pipe_draining_unix_aborts_promptly() {
+        const ROLE: &str = "SPARKLES_TEST_DRAIN_CANCEL_ROLE";
+        const DIR: &str = "SPARKLES_TEST_DRAIN_CANCEL_DIR";
+        let name = concat!(
+            module_path!(),
+            "::r5_cancellation_during_pipe_draining_unix_aborts_promptly"
+        )
+        .split_once("::")
+        .unwrap()
+        .1;
+        let wait_for = |p: &Path, within: Duration| {
+            let until = Instant::now() + within;
+            while !p.exists() {
+                if Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            true
+        };
+        let me = std::env::current_exe().unwrap();
+        let rerun = |role: &str, dir: &Path| {
+            let mut cmd = Command::new(&me);
+            cmd.args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(ROLE, role)
+                .env(DIR, dir);
+            cmd
+        };
+        match std::env::var(ROLE).as_deref() {
+            Ok("child") => {
+                let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
+                let mut sock = std::os::unix::net::UnixStream::connect(dir.join("sock")).unwrap();
+                send_fd(&sock, 1);
+                let mut ack = [0u8; 1];
+                sock.read_exact(&mut ack).unwrap();
+                fs::write(dir.join("child.exited"), "").unwrap();
+                std::process::exit(0);
+            }
+            Ok("helper") => {
+                let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
+                // SAFETY: setsid takes no arguments and only changes this process.
+                unsafe {
+                    libc::setsid();
+                }
+                let listener = std::os::unix::net::UnixListener::bind(dir.join("sock")).unwrap();
+                fs::write(dir.join("helper.ready"), "").unwrap();
+                let (mut sock, _) = listener.accept().unwrap();
+                let pipe_fd = recv_fd(&sock);
+                sock.write_all(&[1]).unwrap();
+                drop(sock);
+                drop(listener);
+                let until = Instant::now() + Duration::from_secs(20);
+                loop {
+                    // SAFETY: writes one byte to the received pipe fd until EPIPE.
+                    let n = unsafe { libc::write(pipe_fd, b"x".as_ptr().cast(), 1) };
+                    if n < 0 || Instant::now() >= until {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                wait_for(
+                    &dir.join("release"),
+                    until.saturating_duration_since(Instant::now()),
+                );
+                // SAFETY: pipe_fd is an owned descriptor received via SCM_RIGHTS.
+                unsafe {
+                    libc::close(pipe_fd);
+                }
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut helper = OwnedHelper {
+            child: Some(
+                rerun("helper", dir.path())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            ),
+            release: dir.path().join("release"),
+        };
+        assert!(wait_for(
+            &dir.path().join("helper.ready"),
+            Duration::from_secs(10)
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let child_exited = dir.path().join("child.exited");
+        let trigger = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !child_exited.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Let the direct child finish exiting so cancellation lands during pipe drain.
+            std::thread::sleep(Duration::from_millis(100));
+            stop_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = run_bounded(
+            rerun("child", dir.path()),
+            &["fetch"],
+            1 << 20,
+            Duration::from_secs(25),
+            Some(&stop),
+        )
+        .unwrap_err();
+        trigger.join().unwrap();
+        assert_eq!(err.code(), "aborted", "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "abort waited too long: {:?}",
+            started.elapsed()
+        );
+        fs::write(dir.path().join("release"), "").unwrap();
+        assert!(helper.wait_reaped().success());
+    }
+
+    /// Astra r5 5: the two initial `rev-parse` repository probes run under the lease
+    /// ticker, so a slow probe renews its lease and a failed renewal stops the probe
+    /// before any fetch can start.
+    #[cfg(unix)]
+    #[test]
+    fn r5_repository_probes_run_under_the_lease_ticker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ResetGitProgram;
+        impl Drop for ResetGitProgram {
+            fn drop(&mut self) {
+                TEST_GIT_PROGRAM.with(|p| *p.borrow_mut() = None);
+            }
+        }
+
+        let a = ground("http://example.org/probe-ok", "http://example.org/1");
+        let (_s, _src, repo) = exported_repo(std::slice::from_ref(&a));
+        let upstream = tempfile::tempdir().unwrap();
+        exported(std::slice::from_ref(&a), upstream.path());
+        run_git(
+            repo.path(),
+            &["remote", "add", "up", upstream.path().to_str().unwrap()],
+        )
+        .unwrap();
+
+        let tools = tempfile::tempdir().unwrap();
+        // Part A: slow rev-parse probe renews the lease while it runs.
+        let slow_git = tools.path().join("git-slow-probe");
+        fs::write(
+            &slow_git,
+            "#!/bin/sh\nif [ \"$1\" = \"rev-parse\" ] && [ \"$2\" = \"--is-bare-repository\" ]; then\n  sleep 1.5\nfi\nexec git \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&slow_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prepares = Arc::new(Mutex::new(0usize));
+        let count = Arc::clone(&prepares);
+        {
+            let _reset = ResetGitProgram;
+            TEST_GIT_PROGRAM.with(|p| *p.borrow_mut() = Some(slow_git));
+            let (_d, dst) = open_temp_dataset();
+            import_git_ref(
+                &dst,
+                repo.path(),
+                &GitImportOptions {
+                    renew_every: Duration::from_millis(100),
+                    before_effect: Some(GitEffectHook(Arc::new(move |stage| {
+                        if stage == GitImportStage::Prepare {
+                            *count.lock() += 1;
+                        }
+                        Ok(())
+                    }))),
+                    ..ff_opts()
+                },
+            )
+            .unwrap();
+            assert_eq!(quad_set(&dst), HashSet::from([a]));
+        }
+        let calls = *prepares.lock();
+        assert!(
+            calls >= 2 + 4,
+            "expected ticker renewals during slow rev-parse probe, got {calls}"
+        );
+
+        // Part B: a failed renewal during the probe cancels immediately and never starts fetch.
+        let fetch_marker = tools.path().join("fetch-started");
+        let hang_git = tools.path().join("git-hang-probe");
+        fs::write(
+            &hang_git,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"fetch\" ]; then\n    touch '{}'\n  fi\ndone\nif [ \"$1\" = \"rev-parse\" ] && [ \"$2\" = \"--is-bare-repository\" ]; then\n  sleep 30\nfi\nexec git \"$@\"\n",
+                fetch_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hang_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        {
+            let _reset = ResetGitProgram;
+            TEST_GIT_PROGRAM.with(|p| *p.borrow_mut() = Some(hang_git));
+            let (_d, dst) = open_temp_dataset();
+            let started = Instant::now();
+            let err = import_git_ref(
+                &dst,
+                repo.path(),
+                &GitImportOptions {
+                    fetch_remote: Some("up".into()),
+                    require_configured_remote: true,
+                    git_timeout: Duration::from_secs(20),
+                    renew_every: Duration::from_millis(100),
+                    before_effect: Some(GitEffectHook(Arc::new(|stage| {
+                        if stage == GitImportStage::Prepare {
+                            return Err(GitError::Aborted("probe lease lost".into()));
+                        }
+                        Ok(())
+                    }))),
+                    ..ff_opts()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), "aborted", "{err}");
+            assert!(err.to_string().contains("probe lease lost"), "{err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "cancelled probe took too long: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                !fetch_marker.exists(),
+                "fetch must not start after probe cancellation"
+            );
+        }
+    }
+
+    /// Astra r5 7: unrelated Git settings larger than `MAX_CONFIG_BYTES` do not prevent a
+    /// valid remote from being looked up and fetched.
+    #[test]
+    fn r5_large_unrelated_git_config_does_not_block_a_valid_remote() {
+        // Also exercise ConfigFilterSink across 1-byte chunks with tricky prefixes.
+        let mut sink = ConfigFilterSink::new("up", 1024);
+        let sample = b"url\nignore\0remote.other.url\n/nope\0remote.up.url\n/ok\0url.https://a/.pushinsteadof\nx\0url.https://a/.insteadof\nhttps://b/\0";
+        for byte in sample {
+            assert!(sink.push(std::slice::from_ref(byte)));
+        }
+        let filtered = sink.into_bytes();
+        assert_eq!(
+            filtered,
+            b"remote.up.url\n/ok\0url.https://a/.insteadof\nhttps://b/\0"
+        );
+        // Exercise `bounded_read` with `ConfigFilterSink` on Unix builds as well.
+        let over = AtomicBool::new(false);
+        let via_reader = bounded_read(
+            &mut std::io::Cursor::new(sample.as_slice()),
+            ConfigFilterSink::new("up", 1024),
+            &over,
+        )
+        .unwrap();
+        assert!(!over.load(Ordering::Acquire));
+        assert_eq!(via_reader, filtered);
+
+        let a = ground("http://example.org/large-config-ok", "http://example.org/1");
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        let upstream = tempfile::tempdir().unwrap();
+        exported(std::slice::from_ref(&a), upstream.path());
+        run_git(
+            repo.path(),
+            &["remote", "add", "up", upstream.path().to_str().unwrap()],
+        )
+        .unwrap();
+
+        // Append >1.5 MiB of unrelated Git config directly to `.git/config`.
+        let config_path = repo.path().join(".git").join("config");
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&config_path)
+            .unwrap();
+        writeln!(f, "\n[sparkles-unrelated]").unwrap();
+        let big_val = "x".repeat(16 * 1024);
+        for i in 0..100 {
+            writeln!(f, "\tentry{i} = {big_val}").unwrap();
+        }
+        drop(f);
+        assert!(
+            fs::metadata(&config_path).unwrap().len() > MAX_CONFIG_BYTES as u64,
+            "fixture config must exceed MAX_CONFIG_BYTES"
+        );
+
+        let (_d, dst) = open_temp_dataset();
+        import_git_ref(
+            &dst,
+            repo.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        )
+        .unwrap();
         assert_eq!(quad_set(&dst), HashSet::from([a]));
     }
 }
