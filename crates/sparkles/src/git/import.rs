@@ -1342,14 +1342,22 @@ fn fetch_ref(
     let args: Vec<&str> = inv.args.iter().map(String::as_str).collect();
     // Errors name the remote rather than its URL, which can carry credentials.
     let shown: Vec<&str> = inv.shown.iter().map(String::as_str).collect();
-    match repo.run_shown_with_config(&args, &shown, &inv.config_env, MAX_STDERR_BYTES) {
-        Ok(_) => Ok(()),
-        Err(GitError::GitCommand { args, status, .. }) => Err(GitError::GitCommand {
+    repo.run_shown_with_config(&args, &shown, &inv.config_env, MAX_STDERR_BYTES)
+        .map(|_| ())
+        .map_err(redact_configured_url_stderr)
+}
+
+/// Replace git's raw standard error on a `GitCommand` failure when the invoked command
+/// reads repository remote or URL-rewrite configuration whose diagnostics can name a
+/// credential-bearing URL.
+fn redact_configured_url_stderr(err: GitError) -> GitError {
+    match err {
+        GitError::GitCommand { args, status, .. } => GitError::GitCommand {
             args,
             status,
-            stderr: "withheld, since it can name the remote's configured URL".into(),
-        }),
-        Err(e) => Err(e),
+            stderr: "withheld, since it can name a configured repository URL".into(),
+        },
+        other => other,
     }
 }
 
@@ -1368,7 +1376,9 @@ fn snapshot_has_empty_remote_url(raw: &[u8], remote: &str) -> bool {
 ///
 /// Uses a fresh private remote name and self-pinned `insteadOf` tokens via
 /// `GIT_CONFIG_COUNT` so repository, global and system configuration cannot rewrite the
-/// probe tokens and no network transport is opened.
+/// probe tokens and no network transport is opened. Raw git stderr is withheld on failure
+/// because malformed repository configuration (such as a valueless `insteadOf`) can name a
+/// credential-bearing URL in diagnostics.
 fn probe_empty_url_resets(repo: &GitRepo, remote: &str) -> GitResult<bool> {
     let probe_remote = format!("sparkles-url-probe-{}", Uuid::new_v4().simple());
     let first_token = format!("sparkles-first-{}:", Uuid::new_v4().simple());
@@ -1387,12 +1397,14 @@ fn probe_empty_url_resets(repo: &GitRepo, remote: &str) -> GitResult<bool> {
             OsString::from(&last_token),
         ),
     ];
-    let raw = repo.run_shown_with_config(
-        &["ls-remote", "--get-url", "--", &probe_remote],
-        &["ls-remote", "--get-url"],
-        &config_env,
-        1024,
-    )?;
+    let raw = repo
+        .run_shown_with_config(
+            &["ls-remote", "--get-url", "--", &probe_remote],
+            &["ls-remote", "--get-url"],
+            &config_env,
+            1024,
+        )
+        .map_err(redact_configured_url_stderr)?;
     let selected = raw.trim_ascii_end();
     if selected == first_token.as_bytes() {
         Ok(false)
@@ -1409,14 +1421,16 @@ fn probe_empty_url_resets(repo: &GitRepo, remote: &str) -> GitResult<bool> {
 /// snapshot while streaming past unrelated settings. A name with no configured URL is
 /// refused, and so is a raw or rewritten URL that is not an allowed fetch destination.
 fn configured_remote(repo: &GitRepo, remote: &str) -> GitResult<ConfiguredRemote> {
-    let raw = repo.run_with_sink(
-        &["config", "-z", "--list"],
-        &["config", "-z", "--list"],
-        &[],
-        ConfigFilterSink::new(remote, MAX_CONFIG_BYTES),
-        MAX_CONFIG_BYTES,
-        Some(&repo.stop),
-    )?;
+    let raw = repo
+        .run_with_sink(
+            &["config", "-z", "--list"],
+            &["config", "-z", "--list"],
+            &[],
+            ConfigFilterSink::new(remote, MAX_CONFIG_BYTES),
+            MAX_CONFIG_BYTES,
+            Some(&repo.stop),
+        )
+        .map_err(redact_configured_url_stderr)?;
     let empty_url_resets = if snapshot_has_empty_remote_url(&raw, remote) {
         probe_empty_url_resets(repo, remote)?
     } else {
@@ -5520,8 +5534,40 @@ mod tests {
         exported(std::slice::from_ref(&q_first), &first_repo);
         exported(std::slice::from_ref(&q_second), &second_repo);
 
-        // Case A: interleaved `[url]` sections where `/first/` appears first via another
-        // `insteadOf` prefix, then `/second/` and `/first/` both define `insteadOf = base:`.
+        fn escape_git_config_subsection(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    c => out.push(c),
+                }
+            }
+            out
+        }
+        assert_eq!(
+            escape_git_config_subsection(r#"C:\Temp\first\"q\"\"#),
+            r#"C:\\Temp\\first\\\"q\\\"\\"#
+        );
+
+        let first_base = format!(
+            "{}{}",
+            first_root.to_str().unwrap(),
+            std::path::MAIN_SEPARATOR
+        );
+        let second_base = format!(
+            "{}{}",
+            second_root.to_str().unwrap(),
+            std::path::MAIN_SEPARATOR
+        );
+        let first_escaped = escape_git_config_subsection(&first_base);
+        let second_escaped = escape_git_config_subsection(&second_base);
+
+        // Case A: interleaved `[url]` sections where `first` appears first via another
+        // `insteadOf` prefix, then `second` and `first` both define `insteadOf = base:`.
+        // Subsection headers are escaped per Git config rules (`\` and `"` escaped) so
+        // native Windows paths and paths with special characters preserve exact bases while
+        // keeping the three declarations interleaved.
         let (_s, _src, repo) =
             exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
         run_git(repo.path(), &["remote", "add", "up", "base:repo"]).unwrap();
@@ -5531,16 +5577,13 @@ mod tests {
             .unwrap();
         writeln!(
             cfg,
-            "\n[url \"{}/\"]\n\tinsteadOf = other:\n[url \"{}/\"]\n\tinsteadOf = base:\n[url \"{}/\"]\n\tinsteadOf = base:",
-            first_root.display(),
-            second_root.display(),
-            first_root.display(),
+            "\n[url \"{first_escaped}\"]\n\tinsteadOf = other:\n[url \"{second_escaped}\"]\n\tinsteadOf = base:\n[url \"{first_escaped}\"]\n\tinsteadOf = base:",
         )
         .unwrap();
         drop(cfg);
 
         let git_url = run_git(repo.path(), &["ls-remote", "--get-url", "up"]).unwrap();
-        assert_eq!(git_url.trim(), first_repo.to_str().unwrap());
+        assert_eq!(Path::new(git_url.trim()), first_repo.as_path());
 
         let (_d, dst) = open_temp_dataset();
         import_git_ref(
@@ -5555,8 +5598,8 @@ mod tests {
         .unwrap();
         assert_eq!(quad_set(&dst), HashSet::from([q_first]));
 
-        // Case B: `pushInsteadOf` under `/first/` does not seed `insteadOf` base order, so
-        // `/second/` appears first for `insteadOf` and wins the tie.
+        // Case B: `pushInsteadOf` under `first` does not seed `insteadOf` base order, so
+        // `second` appears first for `insteadOf` and wins the tie.
         let (_s2, _src2, repo2) =
             exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
         run_git(repo2.path(), &["remote", "add", "up", "base:repo"]).unwrap();
@@ -5566,16 +5609,13 @@ mod tests {
             .unwrap();
         writeln!(
             cfg2,
-            "\n[url \"{}/\"]\n\tpushInsteadOf = other:\n[url \"{}/\"]\n\tinsteadOf = base:\n[url \"{}/\"]\n\tinsteadOf = base:",
-            first_root.display(),
-            second_root.display(),
-            first_root.display(),
+            "\n[url \"{first_escaped}\"]\n\tpushInsteadOf = other:\n[url \"{second_escaped}\"]\n\tinsteadOf = base:\n[url \"{first_escaped}\"]\n\tinsteadOf = base:",
         )
         .unwrap();
         drop(cfg2);
 
         let git_url2 = run_git(repo2.path(), &["ls-remote", "--get-url", "up"]).unwrap();
-        assert_eq!(git_url2.trim(), second_repo.to_str().unwrap());
+        assert_eq!(Path::new(git_url2.trim()), second_repo.as_path());
 
         let (_d2, dst2) = open_temp_dataset();
         import_git_ref(
@@ -5589,6 +5629,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(quad_set(&dst2), HashSet::from([q_second]));
+
+        // Verify Git itself unescapes a Windows-style base containing backslashes verbatim.
+        let win_escaped = escape_git_config_subsection(r"C:\Temp\first/");
+        run_git(repo2.path(), &["remote", "add", "win", "winbase:repo"]).unwrap();
+        let mut cfg_win = fs::OpenOptions::new()
+            .append(true)
+            .open(repo2.path().join(".git").join("config"))
+            .unwrap();
+        writeln!(cfg_win, "\n[url \"{win_escaped}\"]\n\tinsteadOf = winbase:").unwrap();
+        drop(cfg_win);
+        let win_url = run_git(repo2.path(), &["ls-remote", "--get-url", "win"]).unwrap();
+        assert_eq!(win_url.trim(), r"C:\Temp\first/repo");
     }
 
     /// Astra r6 2: empty `remote.<name>.url` entries follow the running Git's selection
@@ -5912,8 +5964,11 @@ mod tests {
         );
     }
 
-    /// Astra r6 6: dropping `OwnedHelper` terminates and reaps the owned helper promptly even
-    /// when the peer never connects and the helper is still blocked in `accept()`.
+    /// Astra r6 6 and r7 3: dropping `OwnedHelper` terminates and reaps the owned helper
+    /// promptly even when the peer never connects and the helper is still blocked in
+    /// `accept()`. The drop runs on a helper thread under a bounded `recv_timeout` (with an
+    /// independent helper deadline) so a regression to a wait-only drop fails fast instead of
+    /// hanging the test runner.
     #[cfg(unix)]
     #[test]
     fn r6_owned_helper_drop_terminates_helper_blocked_in_accept() {
@@ -5928,18 +5983,20 @@ mod tests {
         .1;
         if std::env::var(ROLE).as_deref() == Ok("helper") {
             let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
-            // SAFETY: setsid takes no arguments and only changes this process.
+            // SAFETY: setsid and alarm take no pointers and only affect this helper process.
             unsafe {
                 libc::setsid();
+                libc::alarm(30);
             }
             let listener = std::os::unix::net::UnixListener::bind(dir.join("sock")).unwrap();
             fs::write(dir.join("helper.pid"), std::process::id().to_string()).unwrap();
-            // Block waiting for a peer that never connects.
+            // Block waiting for a peer that never connects (bounded by alarm as a safety net).
             let _ = listener.accept();
             std::process::exit(0);
         }
 
         let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("sock");
         let me = std::env::current_exe().unwrap();
         let helper_child = Command::new(&me)
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
@@ -5963,12 +6020,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Drop the guard without connecting to the socket or calling `wait_reaped`.
+        // Drop the guard on a helper thread with a bounded wait so a regression to a
+        // wait-only drop fails fast rather than hanging indefinitely.
         let started = Instant::now();
-        drop(guard);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(guard);
+            let _ = done_tx.send(());
+        });
+        if done_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            // Wake the blocked accept() so the drop thread can finish reaping cleanly before
+            // this test fails.
+            let _ = std::os::unix::net::UnixStream::connect(&sock_path);
+            let _ = dropper.join();
+            panic!(
+                "OwnedHelper drop hung past 5s (elapsed {:?})",
+                started.elapsed()
+            );
+        }
+        dropper.join().unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(5),
-            "OwnedHelper drop hung: {:?}",
+            "OwnedHelper drop took too long: {:?}",
             started.elapsed()
         );
         // SAFETY: signal 0 only probes whether the reaped helper PID still exists.
@@ -5978,5 +6051,72 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
+    }
+
+    /// Astra r7 1: when `probe_empty_url_resets` fails because repository configuration is
+    /// malformed (such as a valueless `url.<base>.insteadOf` whose base carries credentials),
+    /// the returned `GitError::GitCommand` retains Git's exit status and withholds raw stderr
+    /// in both `Display` and `Debug`.
+    #[test]
+    fn r7_empty_url_probe_failure_withholds_credential_bearing_stderr() {
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        run_git(repo.path(), &["config", "--add", "remote.up.url", ""]).unwrap();
+        let mut cfg = fs::OpenOptions::new()
+            .append(true)
+            .open(repo.path().join(".git").join("config"))
+            .unwrap();
+        writeln!(
+            cfg,
+            "\n[url \"https://user:r7-probe-secret-marker@example.invalid/\"]\n\tinsteadOf"
+        )
+        .unwrap();
+        drop(cfg);
+
+        // Non-vacuous check: raw git fails on the malformed rewrite and prints the URL in stderr.
+        let raw_err = run_git(repo.path(), &["ls-remote", "--get-url", "--", "up"]).unwrap_err();
+        let GitError::GitCommand {
+            status: raw_status,
+            stderr: raw_stderr,
+            ..
+        } = raw_err
+        else {
+            panic!("expected raw git ls-remote failure, got {raw_err:?}");
+        };
+        assert!(
+            raw_status.is_some_and(|c| c != 0),
+            "expected non-zero exit status from raw git: {raw_status:?}"
+        );
+        assert!(
+            raw_stderr.contains("r7-probe-secret-marker"),
+            "expected raw git stderr to include the malformed rewrite URL: {raw_stderr:?}"
+        );
+
+        let (_d, dst) = open_temp_dataset();
+        let err = import_git_ref(
+            &dst,
+            repo.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "git-command-failed", "{err:?}");
+        let GitError::GitCommand { args, status, .. } = &err else {
+            panic!("expected GitCommand error, got {err:?}");
+        };
+        assert_eq!(args, &["ls-remote", "--get-url"]);
+        assert_eq!(*status, raw_status, "probe error must retain exit status");
+
+        let display = err.to_string();
+        let debug = format!("{err:?}");
+        assert!(!display.contains("r7-probe-secret-marker"), "{display}");
+        assert!(!debug.contains("r7-probe-secret-marker"), "{debug}");
+        assert!(!display.contains("example.invalid"), "{display}");
+        assert!(!debug.contains("example.invalid"), "{debug}");
+        assert!(display.contains("withheld"), "{display}");
+        assert!(debug.contains("withheld"), "{debug}");
     }
 }
