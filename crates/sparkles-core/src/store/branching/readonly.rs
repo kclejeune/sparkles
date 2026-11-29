@@ -312,9 +312,7 @@ pub(in crate::store) fn authenticate_retained_generation(
             &actual.value,
             &temporary,
         )?;
-        let closure_bytes = temporary.used();
-        drop(temporary);
-        budget.charge(closure_bytes)?;
+        let closure_bytes = budget.adopt_temporary(temporary)?;
         if let Some(physical) = physical {
             drop(physical.value);
             budget.release(physical.charge);

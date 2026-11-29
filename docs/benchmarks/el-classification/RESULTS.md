@@ -161,6 +161,40 @@ twice their baseline time (`ore_ont_10409` and `ore_ont_1685`), all returning
 byte-identical taxonomies and unchanged coverage. Roadmap items 1665 and 1666 track
 recovery and quiet Intel confirmation for the counting default of item 896.
 
+## Kept classification with assertions
+
+The item 590 development comparison runs the release `kept_assertions_bench`
+example (`crates` tree `d0ce0022f087e56993462ac3054344ec8aec0af9`) with Rust
+1.99.1 and Boxington 1.29.1 on Boat worker `bx_z8s55a5v` (AMD Ryzen 9 9950X,
+Linux 6.8.0-117-generic). The input is the 60,668-axiom synthetic EL+ABox
+ontology (`bench_abox.ofn`, SHA-256
+`f2a5f4566b580f0cffdcd8efc66883074ae8ef2f53dbc27fec2e35c621dcae2b`, 52,668
+TBox axioms, 5,000 `ClassAssertion` axioms, 3,000 `ObjectPropertyAssertion`
+axioms, and 112,665 triples loaded into a persistent `Dataset`). Each
+configuration runs 11 rounds of a 2-assertion insert, an EL DL-query instance
+retrieval against `:C1`, and the matching 2-assertion delete, checking exact
+consistency, completeness, exclusion, reduced-taxonomy axiom, and DL-query
+instance parity against a fresh `no_cache: true` run on all 33 checks per
+configuration (99 of 99 checks passed). Because each delete immediately
+follows a DL query that temporarily inserted query-class and
+declared-individual axioms into the saturation, delete times include removing
+that DL-query overlay while insert times measure a direct assertion edit.
+The classifier estimate column reports each configuration's final insertion
+round `classification.stats.memory` in MiB (bytes divided by 1,048,576) for
+kept and fresh runs. The maximum kept-insertion `classification.stats.peak_memory`
+across the 11 rounds was 27.96 MiB on one thread and 56.18 MiB on four threads.
+These figures reflect classifier statistics only and do not include the facade's
+retained `KeptAssertions` map, auxiliary slot and publication bytes, whole-request
+peak, or process resident memory.
+These are approximate Boat development measurements pending confirmation on
+the benchmark host.
+
+| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh classifier estimate (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Default | 1 | 37.33 (`idx=19.22`, `sat=0.19`, `tax=3.67`) | 355.87 (9.53×) | 106.13 | 326.41 (3.08×) | 138.18 / 368.77 (2.67×) | 26.49 / 22.41 |
+| Default | 4 | 24.43 (`idx=14.32`, `sat=0.26`, `tax=3.42`) | 331.49 (13.57×) | 85.04 | 324.01 (3.81×) | 98.16 / 362.23 (3.69×) | 29.82 / 23.64 |
+| EL-only | 1 | 36.81 (`idx=15.57`, `sat=0.17`, `tax=3.91`) | 356.87 (9.69×) | 103.60 | 322.01 (3.11×) | 119.31 / 338.71 (2.84×) | 26.49 / 22.41 |
+
 ## Rooted maximal literal selection
 
 The item 1524 development comparison uses the release `el_classify` example

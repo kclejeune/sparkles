@@ -312,11 +312,6 @@ pub(super) struct KeptClassification {
     pub classification: Arc<Classification>,
     pub excluded: Arc<ClassifiedExclusions>,
     pub content_fingerprint: String,
-    /// Whether this terminology-only publication covers the assertions as well (every
-    /// assertion mapped to an axiom and none had logical content), so an
-    /// `assertions: true` request at the same input and commit can reuse it in O(1)
-    /// without rescanning the terminology or assertions.
-    pub assertions_add_nothing: bool,
     pub(super) auxiliary_bytes: usize,
     memory: Option<crate::reasoning::memory::Memory>,
     _lease: Option<Arc<sparkles_budget::MemoryLease>>,
@@ -360,7 +355,6 @@ impl KeptClassification {
             classification: Arc::new(classification),
             excluded: Arc::new(ClassifiedExclusions::new(excluded)),
             content_fingerprint,
-            assertions_add_nothing: false,
             auxiliary_bytes,
             memory: Some(memory),
             _lease: None,
@@ -406,36 +400,52 @@ impl KeptClassification {
 pub(super) struct Active {
     pub token: Uuid,
     pub key: InputKey,
+    pub assertions: bool,
     pub el_only: bool,
     pub commit: u64,
     pub kind: &'static str,
 }
-/// One mode slot (`el_only = false` or `el_only = true`) of the dataset's kept cache.
+/// One mode slot (`(assertions, el_only)`) of the dataset's kept cache.
 #[derive(Default)]
 pub(super) struct KeptSlot {
     pub(super) entry: Option<CacheEntry>,
     pub(super) publication: Option<Arc<KeptClassification>>,
     pub(super) active: Option<Arc<Active>>,
+    last_used: u64,
 }
-/// The cache owns separate slots for default and EL-only runs so they never clobber
-/// or mis-serve each other, while total retained bytes stay within [`retention_cap`].
+/// The cache owns separate slots for each `(assertions, el_only)` mode so they never
+/// clobber or mis-serve each other, while total retained bytes stay within [`retention_cap`].
 #[derive(Default)]
 pub(crate) struct KeptCache {
-    slots: [KeptSlot; 2],
+    slots: [KeptSlot; 4],
+    clock: u64,
 }
 impl KeptCache {
-    pub(super) fn slot(&self, el_only: bool) -> &KeptSlot {
-        &self.slots[usize::from(el_only)]
+    fn index(assertions: bool, el_only: bool) -> usize {
+        (usize::from(assertions) << 1) | usize::from(el_only)
     }
-    pub(super) fn slot_mut(&mut self, el_only: bool) -> &mut KeptSlot {
-        &mut self.slots[usize::from(el_only)]
+    pub(super) fn slot(&self, assertions: bool, el_only: bool) -> &KeptSlot {
+        &self.slots[Self::index(assertions, el_only)]
+    }
+    pub(super) fn slot_mut(&mut self, assertions: bool, el_only: bool) -> &mut KeptSlot {
+        &mut self.slots[Self::index(assertions, el_only)]
+    }
+    pub(super) fn touch(&mut self, assertions: bool, el_only: bool) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        self.slot_mut(assertions, el_only).last_used = tick;
     }
 }
 
 pub(super) struct KeptFlight<'a> {
     state: &'a DatasetState,
+    assertions: bool,
     el_only: bool,
     entry: Option<CacheEntry>,
+    /// Prior entry and publication from an incompatible key in the same slot, held aside
+    /// until this flight mutates or finishes so a pre-mutation refusal restores the proven
+    /// slot intact while preserving any concurrent read's LRU touch.
+    prior: Option<(CacheEntry, Option<Arc<KeptClassification>>)>,
     token: Uuid,
     finalized: bool,
     _flight: MutexGuard<'a, ()>,
@@ -445,6 +455,7 @@ impl<'a> KeptFlight<'a> {
         state: &'a DatasetState,
         flight: MutexGuard<'a, ()>,
         key: InputKey,
+        assertions: bool,
         el_only: bool,
         commit: u64,
         kind: &'static str,
@@ -453,34 +464,34 @@ impl<'a> KeptFlight<'a> {
         let active = Arc::new(Active {
             token,
             key: key.clone(),
+            assertions,
             el_only,
             commit,
             kind,
         });
-        let (entry, retired) = {
+        let (entry, prior) = {
             let mut cache = state.classify_cache.lock();
-            let slot = cache.slot_mut(el_only);
-            let entry = slot.entry.take();
-            let same = entry
-                .as_ref()
-                .is_some_and(|e| e.key == key && e.el_only == el_only);
-            let retired = if same { None } else { slot.publication.take() };
+            let slot = cache.slot_mut(assertions, el_only);
+            let existing = slot.entry.take();
+            let same = existing.as_ref().is_some_and(|e| {
+                e.key == key && e.assertions == assertions && e.el_only == el_only
+            });
             slot.active = Some(active);
-            (entry, retired)
-        };
-        drop(retired);
-        let mut entry = match entry {
-            Some(e) if e.key == key && e.el_only == el_only => e,
-            other => {
-                drop(other);
-                CacheEntry::new(key, el_only)
+            if same {
+                (existing.expect("same implies existing"), None)
+            } else {
+                let prior = existing.map(|e| (e, slot.publication.clone()));
+                (CacheEntry::new(key, assertions, el_only), prior)
             }
         };
+        let mut entry = entry;
         entry.mutated = false;
         Self {
             state,
+            assertions,
             el_only,
             entry: Some(entry),
+            prior,
             token,
             finalized: false,
             _flight: flight,
@@ -489,31 +500,104 @@ impl<'a> KeptFlight<'a> {
     pub fn entry(&mut self) -> &mut CacheEntry {
         self.entry.as_mut().expect("owned flight")
     }
+    /// Commit to mutating or replacing the slot: release any incompatible prior entry
+    /// and its published slot pointer outside the cache lock before saturation runs so
+    /// its retained pool credit is available to the replacement.
+    pub fn begin_mutation(&mut self) {
+        self.entry().mutated = true;
+        if let Some((prior_entry, prior_pub)) = self.prior.take() {
+            let detached_pub = {
+                let mut cache = self.state.classify_cache.lock();
+                let slot = cache.slot_mut(self.assertions, self.el_only);
+                if prior_pub
+                    .as_ref()
+                    .is_some_and(|p| slot.publication.as_ref().is_some_and(|cur| cur.id == p.id))
+                {
+                    slot.publication.take()
+                } else {
+                    None
+                }
+            };
+            drop((prior_entry, prior_pub, detached_pub));
+        }
+    }
     pub fn finish(mut self, keep: bool) {
         let entry = if keep { self.entry.take() } else { None };
         let publication = entry.as_ref().and_then(|e| e.result.clone());
+        let prior = self.prior.take();
         let retired = {
             let mut cache = self.state.classify_cache.lock();
-            let other_retired = if let Some(ref kept) = entry {
-                let other = cache.slot_mut(!self.el_only);
-                let other_bytes = other.entry.as_ref().map_or(0, |o| o.retained_bytes);
-                if kept.retained_bytes.saturating_add(other_bytes) > retention_cap() {
-                    (other.entry.take(), other.publication.take())
-                } else {
-                    (None, None)
+            let this_idx = KeptCache::index(self.assertions, self.el_only);
+            let mut evicted = Vec::new();
+            if let Some(ref kept) = entry {
+                let cap = retention_cap();
+                let mut total = kept.retained_bytes;
+                let mut others: Vec<(usize, u64, usize)> = Vec::new();
+                for (i, slot) in cache.slots.iter().enumerate() {
+                    if i == this_idx {
+                        continue;
+                    }
+                    let bytes = slot.entry.as_ref().map_or(0, |o| o.retained_bytes);
+                    if bytes > 0 || slot.entry.is_some() || slot.publication.is_some() {
+                        total = total.saturating_add(bytes);
+                        others.push((i, slot.last_used, bytes));
+                    }
                 }
-            } else {
-                (None, None)
-            };
-            let slot = cache.slot_mut(self.el_only);
+                if total > cap {
+                    others.sort_by_key(|&(_, last_used, _)| last_used);
+                    for (i, _, bytes) in others {
+                        if total <= cap {
+                            break;
+                        }
+                        let other = &mut cache.slots[i];
+                        evicted.push((other.entry.take(), other.publication.take()));
+                        total = total.saturating_sub(bytes);
+                    }
+                }
+            }
+            cache.clock = cache.clock.wrapping_add(1);
+            let tick = cache.clock;
+            let slot = &mut cache.slots[this_idx];
             assert!(slot.active.as_ref().is_some_and(|a| a.token == self.token));
             let old_entry = std::mem::replace(&mut slot.entry, entry);
             let old_result = std::mem::replace(&mut slot.publication, publication);
             let old_active = slot.active.take();
-            (old_entry, old_result, old_active, other_retired)
+            if slot.entry.is_some() || slot.publication.is_some() {
+                slot.last_used = tick;
+            }
+            (old_entry, old_result, old_active, evicted)
         };
         self.finalized = true;
-        drop(retired);
+        drop((retired, prior, self.entry.take()));
+    }
+    /// Finalize a failed flight. When `preserve` is true (pre-mutation refusal), restore
+    /// the prior proven slot (including an incompatible key's entry and publication) while
+    /// preserving the slot's live recency tick from any concurrent read of the still-visible
+    /// publication; otherwise discard the slot conservatively.
+    pub fn finish_err(mut self, preserve: bool) {
+        if !preserve {
+            self.finish(false);
+            return;
+        }
+        let (restored_entry, restored_pub, unused) =
+            if let Some((prior_entry, prior_pub)) = self.prior.take() {
+                (Some(prior_entry), prior_pub, self.entry.take())
+            } else {
+                let entry = self.entry.take();
+                let publication = entry.as_ref().and_then(|e| e.result.clone());
+                (entry, publication, None)
+            };
+        let retired = {
+            let mut cache = self.state.classify_cache.lock();
+            let slot = cache.slot_mut(self.assertions, self.el_only);
+            assert!(slot.active.as_ref().is_some_and(|a| a.token == self.token));
+            let old_entry = std::mem::replace(&mut slot.entry, restored_entry);
+            let old_result = std::mem::replace(&mut slot.publication, restored_pub);
+            let old_active = slot.active.take();
+            (old_entry, old_result, old_active)
+        };
+        self.finalized = true;
+        drop((retired, unused));
     }
 }
 impl Drop for KeptFlight<'_> {
@@ -523,7 +607,7 @@ impl Drop for KeptFlight<'_> {
         }
         let retired = {
             let mut cache = self.state.classify_cache.lock();
-            let slot = cache.slot_mut(self.el_only);
+            let slot = cache.slot_mut(self.assertions, self.el_only);
             if slot.active.as_ref().is_some_and(|a| a.token == self.token) {
                 (
                     slot.entry.take(),
@@ -535,13 +619,16 @@ impl Drop for KeptFlight<'_> {
             }
         };
         drop(retired);
-        // The taken entry is dropped before the field's flight guard is released.
-        drop(self.entry.take());
+        // The taken entries are dropped before the field's flight guard is released.
+        drop((self.entry.take(), self.prior.take()));
     }
 }
 
 pub(super) fn entry_aux_bytes(e: &CacheEntry) -> usize {
-    size_of::<CacheEntry>().saturating_add(e.key.owned_bytes())
+    size_of::<CacheEntry>()
+        .saturating_add(e.key.owned_bytes())
+        .saturating_add(e.assertions_bytes())
+        .saturating_add(e.extra_bytes())
 }
 pub(super) fn classification_retained_bytes(e: &CacheEntry, p: &KeptClassification) -> usize {
     p.classification
@@ -602,6 +689,8 @@ pub struct KeptQuery {
     pub limit: usize,
     pub result_id: Option<Uuid>,
     pub languages: Vec<String>,
+    /// Read the kept classification with assertions instead of the terminology-only classification.
+    pub assertions: bool,
     /// Read the kept EL-only classification instead of the default classification.
     pub el_only: bool,
 }
@@ -614,6 +703,7 @@ impl Default for KeptQuery {
             limit: 100,
             result_id: None,
             languages: Vec::new(),
+            assertions: false,
             el_only: false,
         }
     }
@@ -836,8 +926,14 @@ impl Ontologies {
         query.validate_for(req, self.pinned.is_some())?;
         let (snapshot, opts) = self.state(req, opts)?;
         check(&opts)?;
-        let (mut reply, selected) =
-            self.kept_select(req, &snapshot, &opts, query.result_id, query.el_only);
+        let (mut reply, selected) = self.kept_select(
+            req,
+            &snapshot,
+            &opts,
+            query.result_id,
+            query.assertions,
+            query.el_only,
+        );
         let Some(p) = selected else {
             return Ok(reply);
         };
@@ -859,6 +955,7 @@ impl Ontologies {
         snapshot: &Arc<Snapshot>,
         opts: &QueryOptions,
         result_id: Option<Uuid>,
+        assertions: bool,
         el_only: bool,
     ) -> (KeptRead, Option<Arc<KeptClassification>>) {
         let mut reply = KeptRead::unavailable(snapshot.commit, "notKept");
@@ -871,13 +968,20 @@ impl Ontologies {
         // fingerprint/estimate work are inspected outside it.
         let (publication, active) = {
             let cache = self.ds.state().classify_cache.lock();
-            let slot = cache.slot(el_only);
+            let slot = cache.slot(assertions, el_only);
             (slot.publication.clone(), slot.active.clone())
         };
-        let publication =
-            publication.filter(|p| p.source.input == key && p.source.el_only == el_only);
-        let active =
-            active.filter(|a| a.key == key && a.el_only == el_only && a.commit == snapshot.commit);
+        let publication = publication.filter(|p| {
+            p.source.input == key
+                && p.source.assertions == assertions
+                && p.source.el_only == el_only
+        });
+        let active = active.filter(|a| {
+            a.key == key
+                && a.assertions == assertions
+                && a.el_only == el_only
+                && a.commit == snapshot.commit
+        });
         let selected = if let Some(id) = result_id {
             match publication {
                 Some(p) if p.id == id && p.source.commit == snapshot.commit => Some(p),
@@ -916,6 +1020,17 @@ impl Ontologies {
         let Some(p) = selected else {
             return (reply, None);
         };
+        {
+            let mut cache = self.ds.state().classify_cache.lock();
+            if cache
+                .slot(assertions, el_only)
+                .publication
+                .as_ref()
+                .is_some_and(|cur| cur.id == p.id)
+            {
+                cache.touch(assertions, el_only);
+            }
+        }
         reply.status = Status::Available;
         reply.reason = None;
         reply.result = Some(p.metadata());
@@ -962,8 +1077,14 @@ impl Ontologies {
         opts: &QueryOptions,
     ) -> Result<KeptEntityRead> {
         check(opts)?;
-        let (mut read, selected) =
-            self.kept_select(req, snapshot, opts, query.result_id, query.el_only);
+        let (mut read, selected) = self.kept_select(
+            req,
+            snapshot,
+            opts,
+            query.result_id,
+            query.assertions,
+            query.el_only,
+        );
         let mut answer = KeptEntityRead {
             read: KeptRead::unavailable(snapshot.commit, "notKept"),
             parents: None,
@@ -980,6 +1101,7 @@ impl Ontologies {
                     limit: query.limit,
                     result_id: Some(p.id),
                     languages: query.languages.clone(),
+                    assertions: query.assertions,
                     el_only: query.el_only,
                 };
                 answer.parents = Some(Self::kept_page(req, &page, snapshot, &p, opts)?);
@@ -1010,8 +1132,14 @@ impl Ontologies {
         query.validate_for(req, self.pinned.is_some())?;
         let (snapshot, opts) = self.state(req, opts)?;
         check(&opts)?;
-        let (read, selected) =
-            self.kept_select(req, &snapshot, &opts, query.result_id, query.el_only);
+        let (read, selected) = self.kept_select(
+            req,
+            &snapshot,
+            &opts,
+            query.result_id,
+            query.assertions,
+            query.el_only,
+        );
         let mut answer = KeptAxioms {
             read,
             axioms: None,
@@ -1314,6 +1442,8 @@ pub struct KeptEntityQuery {
     pub result_id: Option<Uuid>,
     /// the preferred label languages, most preferred first
     pub languages: Vec<String>,
+    /// read the kept classification with assertions instead of the terminology-only classification
+    pub assertions: bool,
     /// read the kept EL-only classification instead of the default classification
     pub el_only: bool,
 }
@@ -1324,6 +1454,7 @@ impl KeptEntityQuery {
             limit: 100,
             result_id: None,
             languages: Vec::new(),
+            assertions: false,
             el_only: false,
         }
     }
@@ -1335,6 +1466,7 @@ impl KeptEntityQuery {
             limit: self.limit,
             result_id: self.result_id,
             languages: Vec::new(),
+            assertions: self.assertions,
             el_only: self.el_only,
         }
         .validate(req)
@@ -1361,6 +1493,8 @@ pub struct KeptAxiomQuery {
     pub limit: usize,
     /// the immutable result to read, required with `at=commit:N` for a nonzero offset
     pub result_id: Option<Uuid>,
+    /// read the kept classification with assertions instead of the terminology-only classification
+    pub assertions: bool,
     /// read the kept EL-only classification instead of the default classification
     pub el_only: bool,
 }
@@ -1372,6 +1506,7 @@ impl Default for KeptAxiomQuery {
             offset: 0,
             limit: 100,
             result_id: None,
+            assertions: false,
             el_only: false,
         }
     }

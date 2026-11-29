@@ -210,6 +210,28 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
     .await;
     assert_eq!(kept_elk["status"], "available");
     assert_eq!(kept_elk["result"]["elOnly"], true);
+    let abox = checked(
+        &doc,
+        &app,
+        "POST",
+        "/$/ontology/{ds}/classify",
+        "/$/ontology/kept_excluded/classify",
+        Some(json!({"about":"urn:A","assertions":true})),
+    )
+    .await;
+    assert_eq!(abox["classificationSource"]["producer"]["assertions"], true);
+    let kept_abox = checked(
+        &doc,
+        &app,
+        "GET",
+        path,
+        "/$/ontology/kept_excluded/classification?assertions=true",
+        None,
+    )
+    .await;
+    assert_eq!(kept_abox["status"], "available");
+    assert_eq!(kept_abox["result"]["assertions"], true);
+    assert_eq!(kept_abox["outcome"]["complete"], true);
     let receipt_schema = &doc["paths"]["/$/ontology/{ds}/classify"]["post"]["responses"]["200"]["content"]
         ["application/x-sparkles+json"]["schema"];
     for (uri, accept, target) in [

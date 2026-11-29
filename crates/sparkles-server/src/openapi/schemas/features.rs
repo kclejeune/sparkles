@@ -75,6 +75,7 @@ fn reasoning(put: &mut dyn FnMut(&str, J)) {
                     },
                     "imports": { "type": "boolean", "description": "Whether the run follows `owl:imports`." },
                     "mode": string_enum(&["lenient", "strict"]),
+                    "assertions": { "type": "boolean", "description": "Whether the run also classifies the assertions the store holds." },
                     "elOnly": { "type": "boolean", "description": "Whether the run classifies the OWL 2 EL part only." },
                     "expansion": string_enum(&["cautious", "eager"]),
                     "threads": { "type": "integer", "minimum": 0, "maximum": 1024 },
@@ -100,6 +101,7 @@ fn reasoning(put: &mut dyn FnMut(&str, J)) {
                 ],
                 json!({
                     "commit": { "type": "integer", "minimum": 0, "description": "The commit that was classified." },
+                    "assertions": { "type": "boolean", "description": "Whether the run classified the assertions the store holds." },
                     "elOnly": { "type": "boolean" },
                     "complete": { "type": "boolean", "description": "Whether no axiom was left out or used only in part." },
                     "consistency": string_enum(&["consistent", "inconsistent", "unknown"]),

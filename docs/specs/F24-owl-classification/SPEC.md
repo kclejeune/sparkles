@@ -896,6 +896,63 @@ without assertions measured 0.67 to 0.89 of the base's time with one thread and 
 timings, and the check on `atlas` of a fresh run beside a kept classifier stays with item
 1365.
 
+### Kept classification with assertions (item 590)
+
+Datasets now retain unrestricted assertion-inclusive classifications alongside
+terminology-only runs by expanding `KeptCache` to four independent slots indexed by
+`(assertions, el_only)` under the shared 1 GiB retention cap. When installing a newly
+classified slot pushes total retained bytes across all slots above the cap, other slots
+evict in least-recently-used order so no combination over-retains or starves active reads.
+An assertion-inclusive slot stores a memory-admitted multiplicity map (`KeptAssertions`)
+counting logical streamed assertion quads alongside the commit, generation, resolved graph
+IDs, `Inner` snapshot, `rdf:type` ID and unmapped assertion triples. On a subsequent
+commit, `Ontologies::prepare_assertions` first calls `Store::changed_ids_metered` to
+compute the exact assertion delta from the commit log, mapping removed quads with the
+previous ontology and added quads with the new ontology, and falls back to a full
+assertion scan whenever graph scopes, generations, `terminological`/`mains`/`class_nodes`
+tables, ontology or reification nodes, predicate typings, or unmapped assertion triples
+change, or when the log diff exceeds its row budget. `Ontologies::open_at` also checks the
+commit log against the previous cached terminology and reuses the `Arc<SharedOntology>`
+and `Arc<Inner>` in O(Δ) when every changed quad lies outside `read_store`'s terminology
+and reification selection. `CacheEntry::run_over_assertions` constructs a deduplicated
+axiom list and sets `Saturation::set_distinct_axioms(true)` around saturation calls so
+item 1365's in-place EL normalization and index patching skip the O(N) duplicate scan.
+Every memory allocation in preparation and staging is pre-admitted on the request grant
+before mutating the slot, so admission refusal, cancellation or deadline expiration before
+mutation preserves the prior kept entry and publication, and `KeptAssertions` bytes count
+against the slot's retention cap while remaining excluded from `Saturation`'s reused
+credit. EL DL-query instance retrieval reuses the `(true, el_only)` kept slot,
+`GET /$/ontology/{ds}/classification` accepts an `assertions` boolean selector, and
+durable and automatic `classify` jobs accept `assertions` in their payload and record it
+in their checkpoint.
+
+In approximate development measurements on Boat worker `bx_z8s55a5v` using the release
+`kept_assertions_bench` example (`crates` tree `d0ce0022`, Rust 1.99.1, Boxington 1.29.1;
+see the [EL classification benchmark report](../../benchmarks/el-classification/RESULTS.md#kept-classification-with-assertions))
+against the 60,668-axiom synthetic EL+ABox ontology (`bench_abox.ofn`, SHA-256
+`f2a5f4566b580f0cffdcd8efc66883074ae8ef2f53dbc27fec2e35c621dcae2b`, 52,668 TBox axioms,
+5,000 `ClassAssertion`, 3,000 `ObjectPropertyAssertion`, 112,665 triples loaded into a
+persistent `Dataset`, 11 rounds with 33 of 33 consistency, completeness, exclusion,
+taxonomy-axiom and DL-query instance parity checks passing per configuration), kept
+2-assertion edits and interleaved DL-query instance retrievals measured:
+
+| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh classifier estimate (MiB) |
+|---|---|---|---|---|---|---|---|
+| Default | 1 | 37.33 (`idx=19.22`, `sat=0.19`, `tax=3.67`) | 355.87 (9.53×) | 106.13 | 326.41 (3.08×) | 138.18 / 368.77 (2.67×) | 26.49 / 22.41 |
+| Default | 4 | 24.43 (`idx=14.32`, `sat=0.26`, `tax=3.42`) | 331.49 (13.57×) | 85.04 | 324.01 (3.81×) | 98.16 / 362.23 (3.69×) | 29.82 / 23.64 |
+| EL-only | 1 | 36.81 (`idx=15.57`, `sat=0.17`, `tax=3.91`) | 356.87 (9.69×) | 103.60 | 322.01 (3.11×) | 119.31 / 338.71 (2.84×) | 26.49 / 22.41 |
+
+The classifier estimate column reports the final insertion round's
+`classification.stats.memory` in MiB (bytes divided by 1,048,576). On one thread, the
+kept classifier estimate is 4.08 MiB (+18.2%) above the fresh classifier estimate for
+the retained normalization and index-patch state, and the maximum kept-insertion
+`classification.stats.peak_memory` across the 11 rounds is 27.96 MiB on one thread and
+56.18 MiB on four threads. These figures cover classifier statistics only and exclude the
+facade's separate `KeptAssertions` map, slot and publication auxiliary bytes,
+whole-request peak, and process resident memory; total kept-slot footprint was not
+separately recorded in this run. These are approximate Boat development measurements on
+`bx_z8s55a5v`, and confirmation on the benchmark host remains queued.
+
 Item 1277 charges the modules' pass of [completeness for the whole
 ontology](#completeness-for-the-whole-ontology) to the classifier's memory budget and the
 pool's grant, as the saturation is charged. The pass held its index, its extractions and
@@ -3377,8 +3434,11 @@ cache. A run past the memory budget answers `507` with `budget: "memory"`.
 ontology. `POST /$/ontology/{ds}/classify`, the `classify` operation of the shared JSON
 surface, `sparkles ontology classify` and the Python, Node.js and JVM bindings run it. An
 inferred read is refused, since a classification reads the asserted axioms. The dataset
-keeps its last classification of an ontology for callers who read every graph, without
-assertions, keyed by the graphs, imports and mode. A compatible classification at the
+keeps its last classification of an ontology for callers who read every graph across four
+independent `(assertions, el_only)` slots keyed by the graphs, imports and mode.
+`GET /$/ontology/{ds}/classification` accepts `assertions` and `elOnly` (both default to
+`false`), while `GET /$/ontology/{ds}/axioms?classification=kept` refuses
+`assertions=true`. A compatible classification at the
 same commit answers from the retained result. At a later commit eligible EL additions
 and removals, including edits involving individuals, nominals, keys, merges, universal
 roles and conditional worlds, reuse unaffected contexts and worlds, as do edits of class
@@ -3387,12 +3447,16 @@ while the other Horn and disjunctive runs rebuild after edits. Item 753 covers i
 native DL maintenance under item 603, and item 664 delivered the EL individual, merge, key
 and world invalidation tracking. One kept classification
 runs at a time, and a second caller waits for it under
-its own deadline. The dataset keeps the saturation and the ontology it read, whose axioms
-the open ontology shares, and at the next commit it passes the saturation the axioms
-that differ between the two. The threads are taken before that, so a run that times out
-while it waits for them leaves the kept state as it was. The kept state is dropped after
-a run whose estimated size passes one gigabyte, and it costs memory while the dataset is
-open, about 74 MB estimated for GO.
+its own deadline. The dataset keeps the saturation, the ontology it read (whose axioms
+the open ontology shares) and, for `assertions: true` slots, the memory-admitted
+streamed assertion multiplicity map, and at the next commit it passes the saturation the
+axioms that differ between the two using commit-log assertion deltas with a full-scan
+fallback when mapping context or unmapped triples change. The threads and preparation
+memory are admitted before mutation, so a run that refuses or times out before mutation
+leaves the prior kept slot (including an incompatible key's entry and publication) as it
+was. The kept state is dropped after a run whose estimated size passes one gigabyte,
+evicting least-recently-used slots across the four slots when combined retained bytes pass
+that cap, and it costs memory while the dataset is open, about 74 MB estimated for GO.
 
 The kept publication records the bound store/branch identity, snapshot family, commit,
 ordered normalized graphs, imports and mapping mode, with actual producer flags and

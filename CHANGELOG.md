@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Kept classification with assertions (item 590)
+
+Datasets now retain unrestricted classifications with `assertions: true` alongside
+terminology-only runs across four independent `(assertions, el_only)` slots under the
+shared 1 GiB retention cap with LRU eviction. Assertion-inclusive slots track exact
+streamed assertion multiplicities under memory admission, compute assertion deltas from
+the commit log with automatic full-scan fallback, reuse cached terminologies across
+assertion-only commits, and pass guaranteed-distinct axiom slices to `Saturation` so
+incremental EL normalization and index patching skip the O(N) duplicate scan. EL
+DL-query instance retrieval reuses the kept assertions slot,
+`GET /$/ontology/{ds}/classification` accepts an `assertions` selector, and durable and
+automatic `classify` jobs support `assertions` in their payload and checkpoint.
+
 ### EL classifier code layout and four-element list checks
 
 The OWL 2 EL and Horn classifier now separates its EL and Horn saturation workers from

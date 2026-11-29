@@ -990,3 +990,64 @@ async fn an_older_current_run_behind_fenced_runs_holds_the_tick_back() {
             .any(|r| r.id == older && r.state == RunState::Queued)
     );
 }
+
+#[tokio::test]
+async fn durable_and_automatic_classification_keeps_and_updates_assertions() {
+    let (_dir, st, app, ds) = served().await;
+    ontology(&ds, ":D a owl:Class . :A owl:disjointWith :D . :x a :A .");
+    put_auto(
+        &app,
+        json!({"enabled": true, "debounceSeconds": 0, "payload": {"assertions": true}}),
+    )
+    .await;
+    let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let t0 = Instant::now();
+    ticks(&st, &ds, &pending, t0, 0, 2, true).await;
+
+    // First automatic run classifies with assertions=true, keeps the (true, false) slot,
+    // and reports assertions=true & retained=true in its checkpoint.
+    let (s, auto_status) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+    assert_eq!(s, StatusCode::OK, "{auto_status}");
+    assert_eq!(auto_status["classified"]["assertions"], true);
+    assert_eq!(auto_status["classified"]["retained"], true);
+    assert_eq!(auto_status["classified"]["consistency"], "consistent");
+    assert_eq!(auto_status["classified"]["complete"], true);
+
+    // Kept classification GET with assertions=true is available at the classified commit,
+    // while terminology-only GET remains unavailable.
+    let classified_commit = auto_status["classified"]["commit"].as_u64().unwrap();
+    let (s_tbox, j_tbox) = call(
+        &app,
+        "GET",
+        &format!("/$/ontology/d/classification?at=commit:{classified_commit}"),
+        None,
+    )
+    .await;
+    assert_eq!(s_tbox, StatusCode::OK, "{j_tbox}");
+    assert_eq!(j_tbox["status"], "unavailable");
+    let (s_abox, j_abox) = call(
+        &app,
+        "GET",
+        &format!("/$/ontology/d/classification?assertions=true&at=commit:{classified_commit}"),
+        None,
+    )
+    .await;
+    assert_eq!(s_abox, StatusCode::OK, "{j_abox}");
+    assert_eq!(j_abox["status"], "available");
+    assert_eq!(j_abox["result"]["assertions"], true);
+    assert_eq!(j_abox["outcome"]["consistency"], "consistent");
+
+    // An assertion edit triggers automatic reclassification, detecting inconsistency.
+    ds.dataset
+        .update(
+            "PREFIX : <http://ex.org/>
+             INSERT DATA { :x a :D . }",
+        )
+        .unwrap();
+    ticks(&st, &ds, &pending, t0, 3, 6, true).await;
+    let (s2, auto_status2) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+    assert_eq!(s2, StatusCode::OK, "{auto_status2}");
+    assert_eq!(auto_status2["classified"]["assertions"], true);
+    assert_eq!(auto_status2["classified"]["retained"], true);
+    assert_eq!(auto_status2["classified"]["consistency"], "inconsistent");
+}

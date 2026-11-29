@@ -762,8 +762,8 @@ async fn classify_answers_the_taxonomy_and_writes_it() {
             .contains(&json!("http://ex.org/Person")),
         "{j}"
     );
-    // the kept classification of the terminology answers again, and the default, whose
-    // assertions have logical content, is not kept
+    // both the terminology-only slot and the default assertion-inclusive slot are kept
+    // and reused independently
     let j = post(
         &s.app,
         "/$/ontology/t/classify",
@@ -775,7 +775,7 @@ async fn classify_answers_the_taxonomy_and_writes_it() {
     let j = post(&s.app, "/$/ontology/t/classify", json!({}))
         .await
         .json();
-    assert_eq!(j["reused"], false, "{j}");
+    assert_eq!(j["reused"], true, "{j}");
     // a class the ontology does not mention, a member the route does not take, inferences
     let r = post(
         &s.app,
@@ -926,7 +926,9 @@ async fn kept_classification_http_selectors_refuse_ambiguous_or_computing_inputs
     let head = dataset.store.snapshot().commit;
     for query in [
         "inferences=false",
-        "assertions=false",
+        "assertions=maybe",
+        "assertions=true&assertions=false",
+        "partial=false",
         "part=status&part=status",
         "limit=0",
         "limit=18446744073709551616",
@@ -4664,13 +4666,13 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
         ej["resultId"]
     );
 
-    // GET /classification separates elOnly=false vs elOnly=true.
-    let kept_full = get(&app, "/$/ontology/horn/classification").await;
+    // GET /classification separates elOnly=false vs elOnly=true within the assertions slot.
+    let kept_full = get(&app, "/$/ontology/horn/classification?assertions=true").await;
     assert_eq!(kept_full.json()["status"], "available");
     assert_eq!(kept_full.json()["result"]["elOnly"], false);
     assert_eq!(kept_full.json()["result"]["resultId"], fj["resultId"]);
 
-    let kept_elk = get(&app, "/$/ontology/horn/classification?elOnly=true").await;
+    let kept_elk = get(&app, "/$/ontology/horn/classification?assertions=true&elOnly=true").await;
     assert_eq!(kept_elk.json()["status"], "available");
     assert_eq!(kept_elk.json()["result"]["elOnly"], true);
     assert_eq!(kept_elk.json()["result"]["resultId"], ej["resultId"]);
@@ -5007,4 +5009,72 @@ async fn classify_counts_by_default() {
     assert_eq!(j["complete"], true, "{j}");
     assert_eq!(j["unsatisfiableCount"], 1, "{j}");
     assert_eq!(j["excluded"], json!([]), "{j}");
+}
+
+#[tokio::test]
+async fn kept_classification_http_assertions_slot_is_isolated_and_reused() {
+    let s = server();
+    let uri = "/$/ontology/t/classification";
+
+    // Initially neither terminology-only nor assertions kept slot exists.
+    let miss_tbox = get(&s.app, uri).await;
+    assert_eq!(miss_tbox.json()["status"], "unavailable");
+    let miss_abox = get(&s.app, &format!("{uri}?assertions=true")).await;
+    assert_eq!(miss_abox.status, StatusCode::OK, "{}", miss_abox.text());
+    assert_eq!(miss_abox.json()["status"], "unavailable");
+
+    // Classify with assertions=true: kept in its own slot, invisible to default GET.
+    let c1 = post(
+        &s.app,
+        "/$/ontology/t/classify",
+        json!({"assertions": true}),
+    )
+    .await;
+    assert_eq!(c1.status, StatusCode::OK, "{}", c1.text());
+    assert_eq!(c1.json()["reused"], false);
+    assert_eq!(c1.json()["complete"], true);
+
+    assert_eq!(get(&s.app, uri).await.json()["status"], "unavailable");
+    let k1 = get(&s.app, &format!("{uri}?assertions=true")).await;
+    assert_eq!(k1.status, StatusCode::OK, "{}", k1.text());
+    assert_eq!(k1.json()["status"], "available");
+    assert_eq!(k1.json()["result"]["assertions"], true);
+    assert_eq!(k1.json()["result"]["elOnly"], false);
+    assert_eq!(k1.json()["outcome"]["complete"], true);
+
+    // Repeating POST classify with assertions=true reuses the kept publication.
+    let c2 = post(
+        &s.app,
+        "/$/ontology/t/classify",
+        json!({"assertions": true}),
+    )
+    .await;
+    assert_eq!(c2.status, StatusCode::OK, "{}", c2.text());
+    assert_eq!(c2.json()["reused"], true);
+
+    // Also classify with assertions=true & elOnly=true: separate slot, cross-slot pin mismatches.
+    let c_el = post(
+        &s.app,
+        "/$/ontology/t/classify",
+        json!({"assertions": true, "elOnly": true}),
+    )
+    .await;
+    assert_eq!(c_el.status, StatusCode::OK, "{}", c_el.text());
+    assert_eq!(c_el.json()["reused"], false);
+    let k_el = get(&s.app, &format!("{uri}?assertions=true&elOnly=true")).await;
+    assert_eq!(k_el.json()["status"], "available");
+    assert_eq!(k_el.json()["result"]["assertions"], true);
+    assert_eq!(k_el.json()["result"]["elOnly"], true);
+
+    let abox_id = k1.json()["result"]["resultId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cross = get(
+        &s.app,
+        &format!("{uri}?assertions=true&elOnly=true&resultId={abox_id}"),
+    )
+    .await;
+    assert_eq!(cross.json()["status"], "mismatch");
+    assert_eq!(cross.json()["reason"], "resultChanged");
 }

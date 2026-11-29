@@ -361,24 +361,16 @@ pub(super) fn source_header(
             let commit_path = format!("{}/commit.json", root.generation);
             if descriptor.files.contains_key(&commit_path) {
                 let commit_bytes = read_member(directory, descriptor, &commit_path, preparation)?;
-                let allowance = preparation.room();
-                let _loan = preparation.reserve(allowance)?;
-                let options = crate::history::HistoryOptions {
-                    cancel: Some(preparation.control().cancel.flag()),
-                    deadline: preparation.control().deadline,
-                };
-                let mut budget = crate::store::cold::ColdBudget::new(crate::history::ReadLimit {
-                    options: &options,
-                    memory: Some(allowance),
-                    held: 0,
-                })?;
+                let control = crate::access::preparation::PreparationReadControl::new(preparation)?;
+                let mut budget = crate::store::cold::ColdBudget::new(control.limit())?;
                 let physical = crate::commit::decode_gen_commit_bytes_with(
                     Path::new("original-primary/commit.json"),
                     &commit_bytes.value,
                     &mut budget,
                 )?;
+                // Keep `control` live past `creation_origin` so `actual` drops before
+                // its retained decoder credit returns to `preparation`.
                 let actual = physical.value;
-                drop(_loan);
                 origin = publication.creation_origin(&actual, preparation)?;
             }
         }
@@ -517,17 +509,8 @@ pub(super) fn dataset_identity(
     bytes: &[u8],
     preparation: &Preparation,
 ) -> Result<(Uuid, u32, crate::commit::ConfigurationHistoryRequirement)> {
-    let allowance = preparation.room();
-    let _loan = preparation.reserve(allowance)?;
-    let options = crate::history::HistoryOptions {
-        cancel: Some(preparation.control().cancel.flag()),
-        deadline: preparation.control().deadline,
-    };
-    let mut budget = crate::store::cold::ColdBudget::new(crate::history::ReadLimit {
-        options: &options,
-        memory: Some(allowance),
-        held: 0,
-    })?;
+    let control = crate::access::preparation::PreparationReadControl::new(preparation)?;
+    let mut budget = crate::store::cold::ColdBudget::new(control.limit())?;
     crate::commit::dataset_identity_reader_and_history_with(bytes, &mut budget)
 }
 
@@ -582,17 +565,8 @@ fn inspect_branch_identity(
 ) -> Result<()> {
     let _canonical =
         preparation.reserve((bytes.len() as u64).saturating_mul(2).saturating_add(4096))?;
-    let allowance = preparation.room();
-    let _loan = preparation.reserve(allowance)?;
-    let options = crate::history::HistoryOptions {
-        cancel: Some(preparation.control().cancel.flag()),
-        deadline: preparation.control().deadline,
-    };
-    let mut budget = crate::store::cold::ColdBudget::new(crate::history::ReadLimit {
-        options: &options,
-        memory: Some(allowance),
-        held: 0,
-    })?;
+    let control = crate::access::preparation::PreparationReadControl::new(preparation)?;
+    let mut budget = crate::store::cold::ColdBudget::new(control.limit())?;
     let mut raw: crate::store::cold::Loaded<serde_json::Value> = budget.json(bytes)?;
     crate::formats::check_settings("branch.json", &raw.value)?;
     if let Some(object) = raw.value.as_object_mut() {
