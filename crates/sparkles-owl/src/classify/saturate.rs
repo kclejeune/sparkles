@@ -1019,9 +1019,7 @@ const LAZY_MIN: Duration = Duration::from_micros(if cfg!(test) { 0 } else { 20 }
 /// ends soon after it takes about 5 us longer for each woken helper, 32 to 40 us with
 /// seven and 12 to 15 us with three on a Boat worker, so the first worker waits about that
 /// long before a wake (roadmap item 819).
-///
-/// This experiment waits a fixed 40 us before a wake, whatever the number of helpers.
-const LAZY_WAKE_EACH: Duration = Duration::from_micros(if cfg!(test) { 0 } else { 40 });
+const LAZY_WAKE_EACH: Duration = Duration::from_micros(if cfg!(test) { 0 } else { 6 });
 
 /// The bounds of the first worker's waits, which [`lazy_waits`] takes as a parameter so
 /// that the tests can give it those of a release build.
@@ -1115,8 +1113,9 @@ fn lazy_waits(wake_ns: u64, spawn_ns: u64, helpers: usize, b: LazyBounds) -> (Du
         0 => b.first,
         ns => Duration::from_nanos(ns).max(b.min).min(b.first),
     };
-    let _ = helpers;
-    let floor = b.wake_each;
+    let floor = b
+        .wake_each
+        .saturating_mul(u32::try_from(helpers).unwrap_or(u32::MAX));
     let wake = match wake_ns {
         0 => spawn,
         ns => Duration::from_nanos(ns).max(floor).max(b.min).min(spawn),
@@ -1326,7 +1325,7 @@ mod lazy_clock_tests {
     const RELEASE: LazyBounds = LazyBounds {
         first: Duration::from_micros(500),
         min: Duration::from_micros(20),
-        wake_each: Duration::from_micros(40),
+        wake_each: Duration::from_micros(6),
     };
 
     #[test]
@@ -1343,22 +1342,22 @@ mod lazy_clock_tests {
         // a fast wake recorded: the wake waits 6 us for each helper, and a spawn as long
         // as the last spawn took, so that a pool that has ended its threads does not start
         // new ones after a wait as short as a wake's
-        assert_eq!(w(17, 90), (40 * US, 90 * US));
+        assert_eq!(w(17, 90), (42 * US, 90 * US));
         assert_eq!(w(60, 90), (60 * US, 90 * US));
         // a wake never waits longer than a spawn
         assert_eq!(w(120, 90), (90 * US, 90 * US));
         assert_eq!(w(17, 30), (30 * US, 30 * US));
         // a wake recorded before any spawn, as a test's own record can hold
-        assert_eq!(w(17, 0), (40 * US, 500 * US));
+        assert_eq!(w(17, 0), (42 * US, 500 * US));
         // three helpers, as on four threads: 18 us for the helpers, below the least wait
         let w3 =
             |wake_us: u64, spawn_us: u64| lazy_waits(wake_us * 1000, spawn_us * 1000, 3, RELEASE);
-        assert_eq!(w3(8, 45), (40 * US, 45 * US));
-        assert_eq!(w3(30, 45), (40 * US, 45 * US));
+        assert_eq!(w3(8, 45), (20 * US, 45 * US));
+        assert_eq!(w3(30, 45), (30 * US, 45 * US));
         // fifteen helpers, as on sixteen threads
         assert_eq!(
             lazy_waits(17_000, 200_000, 15, RELEASE),
-            (40 * US, 200 * US)
+            (90 * US, 200 * US)
         );
     }
 
@@ -1380,7 +1379,7 @@ mod lazy_clock_tests {
                 c.extend();
             }
         }
-        assert_eq!(due, vec![(40 * US, false), (90 * US, true)]);
+        assert_eq!(due, vec![(42 * US, false), (90 * US, true)]);
         // a clock whose waits are equal is at the spawn wait from the start
         assert!(LazyClock::new(lazy_waits(0, 90_000, 7, RELEASE)).at_spawn());
     }
