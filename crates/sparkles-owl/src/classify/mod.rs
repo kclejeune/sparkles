@@ -3690,10 +3690,66 @@ const PATCH_FLOOR: usize = 64;
 /// property or datatype, so that it changes only the inclusions, the disjointness sets
 /// and the signature's classes.
 fn patchable(ax: &AxiomKind) -> bool {
-    !needs_full_run(ax)
-        && !mentions_el_individual_or_key(ax)
-        && !mentions_data(ax)
-        && el_break(ax).is_none()
+    let m = Mentions::of(ax);
+    !m.needs_full_run(ax) && !m.individual_or_key && !m.data(ax) && el_break(ax).is_none()
+}
+
+/// What a walk of an axiom's entities finds for [`needs_full_run`],
+/// [`mentions_el_individual_or_key`] and [`mentions_data`], without building a
+/// [`crate::model::Signature`], so that the checks allocate nothing (roadmap item 1365).
+#[derive(Default)]
+struct Mentions {
+    /// an `ObjectHasSelf` restriction
+    self_restriction: bool,
+    /// a named or anonymous individual, a key, or a top or bottom property
+    individual_or_key: bool,
+    /// a data property or a datatype
+    data: bool,
+}
+
+impl Mentions {
+    fn of(ax: &AxiomKind) -> Self {
+        let mut m = Mentions {
+            individual_or_key: matches!(ax, AxiomKind::HasKey(..)),
+            ..Mentions::default()
+        };
+        let _ = crate::model::visit_axiom_entities(ax, &mut |e| -> Result<
+            (),
+            std::convert::Infallible,
+        > {
+            use crate::model::EntityRef as R;
+            match e {
+                R::SelfRestriction => m.self_restriction = true,
+                R::NamedIndividual(_) | R::AnonymousIndividual => m.individual_or_key = true,
+                R::DataProperty(p) => {
+                    m.data = true;
+                    if p.as_str() == crate::vocab::OWL_TOP_DATA_PROPERTY
+                        || p.as_str() == crate::vocab::OWL_BOTTOM_DATA_PROPERTY
+                    {
+                        m.individual_or_key = true;
+                    }
+                }
+                R::ObjectProperty(p)
+                    if p.as_str() == crate::vocab::OWL_TOP_OBJECT_PROPERTY
+                        || p.as_str() == crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY =>
+                {
+                    m.individual_or_key = true;
+                }
+                R::Datatype(_) => m.data = true,
+                _ => {}
+            }
+            Ok(())
+        });
+        m
+    }
+
+    fn needs_full_run(&self, ax: &AxiomKind) -> bool {
+        role_axiom(ax) || matches!(ax, AxiomKind::DatatypeDefinition(..)) || self.self_restriction
+    }
+
+    fn data(&self, ax: &AxiomKind) -> bool {
+        self.data && (logical(ax) || matches!(ax, AxiomKind::Declaration(_)))
+    }
 }
 
 /// Whether a change to the axiom needs a run that starts again: one that changes the
@@ -3704,49 +3760,50 @@ fn patchable(ax: &AxiomKind) -> bool {
 /// a kept context can have the loop without holding the changed expression that the
 /// invalidation looks for.
 fn needs_full_run(ax: &AxiomKind) -> bool {
-    if role_axiom(ax) || matches!(ax, AxiomKind::DatatypeDefinition(..)) {
-        return true;
-    }
-    let mut sig = crate::model::Signature::default();
-    sig.axiom(ax);
-    sig.2
+    role_axiom(ax)
+        || matches!(ax, AxiomKind::DatatypeDefinition(..))
+        || Mentions::of(ax).self_restriction
 }
 
 /// Whether `ax` mentions an individual (named or anonymous), a key, or a top/bottom
 /// property, so a kept EL run must use index comparison and tracked individual/key/world
 /// invalidation (roadmap item 664), while Horn/Disj runs still start again.
 fn mentions_el_individual_or_key(ax: &AxiomKind) -> bool {
-    if matches!(ax, AxiomKind::HasKey(..)) {
-        return true;
-    }
-    if profiles::individuals(ax)
-        .iter()
-        .any(|i| matches!(i, Individual::Anonymous(_)))
-    {
-        return true;
-    }
+    Mentions::of(ax).individual_or_key
+}
+
+/// The checks of [`Mentions`] as they were before roadmap item 1365, by a signature,
+/// which tests compare with the walk.
+#[cfg(test)]
+fn mentions_by_signature(ax: &AxiomKind) -> (bool, bool, bool) {
     let mut sig = crate::model::Signature::default();
     sig.axiom(ax);
-    sig.0.iter().any(|e| match e {
-        Entity::NamedIndividual(_) => true,
-        Entity::DataProperty(p) => *p == DataProperty::top() || *p == DataProperty::bottom(),
-        Entity::ObjectProperty(p) => *p == ObjectProperty::top() || *p == ObjectProperty::bottom(),
-        _ => false,
-    })
+    let full = role_axiom(ax) || matches!(ax, AxiomKind::DatatypeDefinition(..)) || sig.2;
+    let ind = matches!(ax, AxiomKind::HasKey(..))
+        || profiles::individuals(ax)
+            .iter()
+            .any(|i| matches!(i, Individual::Anonymous(_)))
+        || sig.0.iter().any(|e| match e {
+            Entity::NamedIndividual(_) => true,
+            Entity::DataProperty(p) => *p == DataProperty::top() || *p == DataProperty::bottom(),
+            Entity::ObjectProperty(p) => {
+                *p == ObjectProperty::top() || *p == ObjectProperty::bottom()
+            }
+            _ => false,
+        });
+    let data = (logical(ax) || matches!(ax, AxiomKind::Declaration(_)))
+        && sig
+            .0
+            .iter()
+            .any(|e| matches!(e, Entity::DataProperty(_) | Entity::Datatype(_)));
+    (full, ind, data)
 }
 
 /// Whether `ax` is a logical axiom or declaration mentioning any data property or
 /// datatype, so a kept EL run must compare indexes instead of using the EL premise
 /// bitset fast path.
 fn mentions_data(ax: &AxiomKind) -> bool {
-    if !logical(ax) && !matches!(ax, AxiomKind::Declaration(_)) {
-        return false;
-    }
-    let mut sig = crate::model::Signature::default();
-    sig.axiom(ax);
-    sig.0
-        .iter()
-        .any(|e| matches!(e, Entity::DataProperty(_) | Entity::Datatype(_)))
+    Mentions::of(ax).data(ax)
 }
 
 /// Whether an edit of `ax` is compatible with keeping a Horn (or data-bearing EL)
@@ -8694,8 +8751,9 @@ impl Saturation {
     /// is allocated, and so is what each axiom of the edit adds to its normalization
     /// ([`normalize_delta`]). The interner's growth for the edit's new names and
     /// expressions is counted after each axiom, as in a normalization of every axiom,
-    /// and the checks that choose the patch, such as [`patchable`], build a temporary
-    /// signature of each axiom of the edit outside the budget (roadmap item 1365).
+    /// and the checks that choose the patch, such as [`patchable`], walk each axiom of
+    /// the edit without a signature, while its profile check ([`el_break`]) runs outside
+    /// the budget (roadmap item 1365).
     /// The growth of the state stays reserved in the answer's [`numeric::Reservation`]
     /// until the caller stores the state, since the build's budget counts the state at
     /// its size before the edit. A caller whose axioms may repeat has `axioms` checked

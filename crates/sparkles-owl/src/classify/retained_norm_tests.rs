@@ -2837,3 +2837,31 @@ fn a_stop_inside_the_tracked_invalidation_starts_again() {
         "the edits after it patch"
     );
 }
+
+/// The walk that [`patchable`] reads gives what the signature checks it replaces gave,
+/// over axioms of every kind that the tests and the randomized edits use (roadmap item
+/// 1365, checklist line 8).
+#[test]
+fn the_entity_walk_matches_the_signature_checks() {
+    let body = format!(
+        "{ABOX}\n{BASE}\n{}\nSubClassOf(:A ObjectHasSelf(:p))\nSubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n\
+         SubClassOf(:A ObjectSomeValuesFrom(owl:topObjectProperty :B))\nSubClassOf(:A DataHasValue(owl:bottomDataProperty \"x\"))\n\
+         ClassAssertion(:A _:x)\nObjectPropertyAssertion(:p _:x :a)\nSubObjectPropertyOf(:p :q)\nDeclaration(DataProperty(:d2))\n\
+         Declaration(NamedIndividual(:z))\nDeclaration(Class(:Q))\nSubClassOf(:A ObjectHasValue(:p :y))\n\
+         NegativeObjectPropertyAssertion(:p :a :b)\nNegativeDataPropertyAssertion(:d :a \"1\"^^xsd:integer)\n\
+         DataPropertyDomain(:d :A)\nAnnotationAssertion(rdfs:label :A \"a\")\nSubClassOf(:A DataHasValue(:d \"s\"))\n\
+         SubClassOf(:A DataHasValue(:d \"s\"@en))",
+        chain_body(3)
+    );
+    let mut n = 0;
+    for k in kinds(&body) {
+        let m = Mentions::of(&k);
+        assert_eq!(
+            (m.needs_full_run(&k), m.individual_or_key, m.data(&k)),
+            mentions_by_signature(&k),
+            "{k:?}"
+        );
+        n += 1;
+    }
+    assert!(n > 40, "{n}");
+}
