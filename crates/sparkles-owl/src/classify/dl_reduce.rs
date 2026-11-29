@@ -849,7 +849,7 @@ pub(crate) fn btree_map_bytes<K, V>(len: usize) -> usize {
 }
 
 #[inline]
-fn ind_retained_bytes(i: &Individual) -> usize {
+pub(super) fn ind_retained_bytes(i: &Individual) -> usize {
     match i {
         Individual::Named(n) => n.as_str().len(),
         Individual::Anonymous(a) => a.0.capacity(),

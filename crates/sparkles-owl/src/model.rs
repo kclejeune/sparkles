@@ -1183,6 +1183,7 @@ impl Shape {
 
 impl Signature {
     /// Whether an axiom names an individual in any position but its annotations.
+    #[cfg(test)]
     pub(crate) fn names_individual(k: &AxiomKind) -> bool {
         let mut s = Signature::default();
         s.axiom(k);

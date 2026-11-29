@@ -1155,6 +1155,23 @@ impl<'a> PairBudget<'a> {
         }
     }
 
+    pub(super) fn init_baseline_poll(
+        &mut self,
+        it: &Interner,
+        tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<(), Halt> {
+        if self.limit.is_none() {
+            return Ok(());
+        }
+        if self.ax_bytes.is_none() {
+            self.ax_bytes = Some(self.ax.bytes_poll(tick)?);
+        }
+        if self.dt_static_bytes.is_none() {
+            self.dt_static_bytes = Some(it.dt_run_static_bytes_poll(&mut || tick(1))?);
+        }
+        Ok(())
+    }
+
     pub(super) fn check(&mut self, it: &Interner, extra_bytes: usize) -> Result<(), Halt> {
         let Some(limit) = self.limit else {
             return Ok(());

@@ -606,6 +606,18 @@ impl Interner {
         self.dt_run.as_ref().map_or(0, |r| r.static_bytes())
     }
 
+    /// Like [`Interner::dt_run_static_bytes`], polling `tick` across component keys,
+    /// datatype definitions and definition range nodes.
+    pub fn dt_run_static_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<usize, E> {
+        match &self.dt_run {
+            Some(r) => r.static_bytes_poll(tick),
+            None => Ok(0),
+        }
+    }
+
     /// O(1) bytes of the mutable `dt_run` conversion memo table.
     pub fn dt_run_memo_bytes(&self) -> usize {
         self.dt_run.as_ref().map_or(0, |r| r.memo_bytes())
@@ -2017,11 +2029,78 @@ pub fn is_anonymous(i: &NamedIndividual) -> bool {
 
 /// Whether the axiom holds an individual outside its annotations, named or anonymous
 /// (roadmap item 1281).
+#[cfg(test)]
 pub fn holds_individual(ax: &AxiomKind) -> bool {
     crate::model::Signature::names_individual(ax)
         || crate::profiles::individuals(ax)
             .iter()
             .any(|i| matches!(i, Individual::Anonymous(_)))
+}
+
+/// Whether the axiom holds an individual outside its annotations, named or anonymous
+/// (roadmap item 1281), calling `tick` on the axiom and on every class expression visited
+/// without allocating a signature set or individual list.
+pub fn holds_individual_poll<E>(
+    ax: &AxiomKind,
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    fn ce<E>(c: &ClassExpression, tick: &mut impl FnMut() -> Result<(), E>) -> Result<bool, E> {
+        tick()?;
+        use ClassExpression as C;
+        match c {
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                for c in cs {
+                    if ce(c, tick)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            C::ObjectComplementOf(f)
+            | C::ObjectSomeValuesFrom(_, f)
+            | C::ObjectAllValuesFrom(_, f)
+            | C::ObjectMinCardinality(_, _, Some(f))
+            | C::ObjectMaxCardinality(_, _, Some(f))
+            | C::ObjectExactCardinality(_, _, Some(f)) => ce(f, tick),
+            C::ObjectOneOf(is) => Ok(!is.is_empty()),
+            C::ObjectHasValue(..) => Ok(true),
+            _ => Ok(false),
+        }
+    }
+    tick()?;
+    use AxiomKind as K;
+    match ax {
+        K::Declaration(Entity::NamedIndividual(_)) => Ok(true),
+        K::SubClassOf(a, b) => Ok(ce(a, tick)? || ce(b, tick)?),
+        K::EquivalentClasses(cs) => {
+            for c in cs {
+                if ce(c, tick)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
+            for c in cs.as_slice() {
+                if ce(c, tick)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        K::ObjectPropertyDomain(_, c)
+        | K::ObjectPropertyRange(_, c)
+        | K::DataPropertyDomain(_, c)
+        | K::HasKey(c, _, _) => ce(c, tick),
+        K::ClassAssertion(..)
+        | K::ObjectPropertyAssertion(..)
+        | K::NegativeObjectPropertyAssertion(..)
+        | K::DataPropertyAssertion(..)
+        | K::NegativeDataPropertyAssertion(..) => Ok(true),
+        K::SameIndividual(is) => Ok(!is.is_empty()),
+        K::DifferentIndividuals(is) => Ok(!is.is_empty()),
+        _ => Ok(false),
+    }
 }
 
 /// Interns the classes of an axiom's signature.

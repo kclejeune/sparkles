@@ -625,12 +625,32 @@ impl Out {
 /// Polling interval in normalization class-expression and axiom walks.
 const NORM_POLL: usize = 256;
 
-fn poll_step(work: &mut usize, stop: &dyn Fn() -> bool) -> Result<(), Halt> {
-    *work = work.wrapping_add(1);
-    if work.is_multiple_of(NORM_POLL) && stop() {
-        return Err(Halt::Stopped);
+fn poll_work(work: &mut usize, n: usize, stop: &dyn Fn() -> bool) -> Result<(), Halt> {
+    *work = work.saturating_add(n);
+    if *work >= NORM_POLL {
+        *work %= NORM_POLL;
+        if stop() {
+            return Err(Halt::Stopped);
+        }
     }
     Ok(())
+}
+
+fn poll_step(work: &mut usize, stop: &dyn Fn() -> bool) -> Result<(), Halt> {
+    poll_work(work, 1, stop)
+}
+
+/// Borrowed right-hand operand during inclusion flattening, avoiding cloning
+/// `ClassExpression` subtrees when moving duals across the implication.
+#[derive(Clone, Copy)]
+enum SubRhs<'e> {
+    Expr(&'e ClassExpression),
+    Dual(&'e ClassExpression),
+    MinCard(
+        u32,
+        &'e ObjectPropertyExpression,
+        Option<&'e ClassExpression>,
+    ),
 }
 
 struct Norm<'a, 'b> {
@@ -795,9 +815,8 @@ fn role_in(
 
 impl Norm<'_, '_> {
     fn poll(&mut self) -> Result<(), Why> {
-        *self.work = self.work.wrapping_add(1);
-        if self.work.is_multiple_of(NORM_POLL) && (self.stop)() {
-            self.halt = Some(Halt::Stopped);
+        if let Err(h) = poll_step(self.work, self.stop) {
+            self.halt = Some(h);
             return Err("cancelled");
         }
         Ok(())
@@ -805,6 +824,77 @@ impl Norm<'_, '_> {
 
     fn is_bounded(&self) -> bool {
         self.budget.as_deref().is_some_and(|b| b.is_bounded())
+    }
+
+    fn alloc_vec<T>(&mut self, len: usize) -> Result<Vec<T>, Why> {
+        let need = len.checked_mul(std::mem::size_of::<T>());
+        if self.is_bounded() {
+            self.check_budget(need)?;
+        }
+        let v = Vec::with_capacity(len);
+        if self.is_bounded() {
+            let actual = vec_bytes(&v);
+            if actual != need {
+                self.check_budget(actual)?;
+            }
+        }
+        Ok(v)
+    }
+
+    fn admit_vec_grow<T>(
+        &mut self,
+        v: &Vec<T>,
+        add: usize,
+        live: Option<usize>,
+    ) -> Result<(), Why> {
+        if self.is_bounded() {
+            let grow = vec_grow_for(v, add);
+            if grow != Some(0) {
+                self.check_budget(sum_bytes(&[live, grow]))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn split_multiset_checked<'e>(
+        &mut self,
+        ms: &'e Multiset<ClassExpression>,
+    ) -> Result<(Vec<&'e ClassExpression>, Vec<&'e ClassExpression>), Why> {
+        let mut unique: Vec<&'e ClassExpression> = Vec::new();
+        let mut repeated: Vec<&'e ClassExpression> = Vec::new();
+        let slice = ms.as_slice();
+        let mut i = 0;
+        while i < slice.len() {
+            self.poll()?;
+            let mut j = i + 1;
+            while j < slice.len() && slice[j] == slice[i] {
+                self.poll()?;
+                j += 1;
+            }
+            let live = sum_bytes(&[vec_bytes(&unique), vec_bytes(&repeated)]);
+            if j - i == 1 {
+                self.admit_vec_grow(&unique, 1, live)?;
+                unique.push(&slice[i]);
+            } else {
+                self.admit_vec_grow(&repeated, 1, live)?;
+                repeated.push(&slice[i]);
+            }
+            i = j;
+        }
+        Ok((unique, repeated))
+    }
+
+    fn conj2_checked(&mut self, a: Ex, b: Ex) -> Result<Ex, Why> {
+        if a == BOTTOM || b == BOTTOM {
+            return Ok(BOTTOM);
+        }
+        if a == TOP {
+            return Ok(b);
+        }
+        if b == TOP || a == b {
+            return Ok(a);
+        }
+        self.node_checked(Node::Conj(a.min(b), a.max(b)), Some(0))
     }
 
     fn with_scratch<T>(
@@ -1022,7 +1112,7 @@ impl Norm<'_, '_> {
         Ok(match c {
             C::Class(c) => self.it.class(c),
             C::ObjectIntersectionOf(cs) => {
-                let mut es = Vec::with_capacity(cs.len());
+                let mut es = self.alloc_vec(cs.len())?;
                 let es_bytes = vec_bytes(&es);
                 self.with_scratch(es_bytes, |this| {
                     for c in cs {
@@ -1033,7 +1123,7 @@ impl Norm<'_, '_> {
                 self.conj_checked(es, Some(0))?
             }
             C::ObjectUnionOf(cs) => {
-                let mut es: Vec<Ex> = Vec::with_capacity(cs.len());
+                let mut es: Vec<Ex> = self.alloc_vec(cs.len())?;
                 let es_bytes = vec_bytes(&es);
                 self.with_scratch(es_bytes, |this| {
                     for c in cs {
@@ -1051,7 +1141,14 @@ impl Norm<'_, '_> {
                     0 => BOTTOM,
                     1 => es[0],
                     _ => {
-                        let x = self.it.fresh_class();
+                        let x = self.fresh_class_checked(vec_bytes(&es))?;
+                        let clause_grow = sum_bytes(&[
+                            vec_grow_for(&self.out.clauses, 1),
+                            Some(48),
+                            Some(std::mem::size_of::<Ex>()),
+                            vec_bytes(&es),
+                        ]);
+                        self.check_budget(clause_grow)?;
                         self.out.push_clause(vec![x], es);
                         x
                     }
@@ -1068,49 +1165,15 @@ impl Norm<'_, '_> {
                     self.it.node(Node::Forall(r, f))
                 }
             }
-            C::ObjectMinCardinality(0, ..) => TOP,
-            C::ObjectMinCardinality(n, p, f) if self.counting && *n >= 2 => {
-                self.at_least(*n, p, f.as_deref(), d)?
-            }
-            // `A ⊑ ≥2 r.{o}` makes A empty, which the existential restriction would lose
-            C::ObjectMinCardinality(n, ..) if self.rooted && *n >= 2 => {
-                return Err("a minimum cardinality above one with individuals and no counting");
-            }
-            C::ObjectMinCardinality(_, p, f) => match f {
-                Some(f) => self.some(p, f, d)?,
-                None => self.some(p, &C::Class(Class::thing()), d)?,
-            },
-            C::ObjectMaxCardinality(0, p, f) | C::ObjectExactCardinality(0, p, f) => {
-                // ≤0 r.F is ∀r.¬F
-                let r = self.role(p)?;
-                let nf = match f {
-                    Some(f) => self.not(f, d)?,
-                    None => BOTTOM,
-                };
-                if nf == TOP {
-                    TOP
-                } else {
-                    self.it.node(Node::Forall(r, nf))
-                }
-            }
-            C::ObjectMaxCardinality(n, p, f) if self.counting => {
-                // M ⊑ ≤n r.B with F ⊑ B, B the negative form of F or its name
-                let r = self.role(p)?;
-                let b = self.qualifier(f.as_deref(), d)?;
-                if b == BOTTOM {
-                    TOP
-                } else {
-                    let m = self.it.fresh_class();
-                    self.out.atmost.push((m, *n, r, b));
-                    m
-                }
-            }
+            C::ObjectMinCardinality(n, p, f) => self.pos_min_card_at(*n, p, f.as_deref(), d)?,
+            C::ObjectMaxCardinality(n, p, f) => self.pos_max_card_at(*n, p, f.as_deref(), d)?,
+            C::ObjectExactCardinality(0, p, f) => self.pos_max_card_at(0, p, f.as_deref(), d)?,
             C::ObjectExactCardinality(n, p, f) if self.counting => {
-                let lo = self.pos(&C::ObjectMinCardinality(*n, p.clone(), f.clone()), d)?;
-                let hi = self.pos(&C::ObjectMaxCardinality(*n, p.clone(), f.clone()), d)?;
-                self.conj(vec![lo, hi])
+                let lo = self.pos_min_card(*n, p, f.as_deref(), d)?;
+                let hi = self.pos_max_card(*n, p, f.as_deref(), d)?;
+                self.conj2_checked(lo, hi)?
             }
-            C::ObjectMaxCardinality(..) | C::ObjectExactCardinality(..) => {
+            C::ObjectExactCardinality(..) => {
                 return Err("a maximum cardinality above zero in a positive position");
             }
             C::ObjectOneOf(is) if self.rooted => {
@@ -1119,8 +1182,15 @@ impl Norm<'_, '_> {
                     0 => BOTTOM,
                     1 => es[0],
                     _ => {
-                        let x = self.it.fresh_class();
+                        let x = self.fresh_class_checked(vec_bytes(&es))?;
                         es.sort_unstable();
+                        let clause_grow = sum_bytes(&[
+                            vec_grow_for(&self.out.clauses, 1),
+                            Some(48),
+                            Some(std::mem::size_of::<Ex>()),
+                            vec_bytes(&es),
+                        ]);
+                        self.check_budget(clause_grow)?;
                         self.out.push_clause(vec![x], es);
                         x
                     }
@@ -1128,7 +1198,7 @@ impl Norm<'_, '_> {
             }
             C::ObjectHasValue(p, i) if self.rooted => {
                 let r = self.role(p)?;
-                let n = self.singletons(&std::iter::once(i.clone()).collect())?[0];
+                let n = self.it.individual(i);
                 self.it.node(Node::Exist(r, n))
             }
             C::ObjectOneOf(_) | C::ObjectHasValue(..) => return Err("individuals"),
@@ -1145,6 +1215,108 @@ impl Norm<'_, '_> {
             }
             _ => return Err("data restrictions"),
         })
+    }
+
+    fn pos_min_card(
+        &mut self,
+        n: u32,
+        p: &ObjectPropertyExpression,
+        f: Option<&ClassExpression>,
+        depth: usize,
+    ) -> Result<Ex, Why> {
+        self.poll()?;
+        if depth > 256 {
+            return Err("class expressions nested too deeply");
+        }
+        self.pos_min_card_at(n, p, f, depth + 1)
+    }
+
+    fn pos_min_card_at(
+        &mut self,
+        n: u32,
+        p: &ObjectPropertyExpression,
+        f: Option<&ClassExpression>,
+        d: usize,
+    ) -> Result<Ex, Why> {
+        if n == 0 {
+            return Ok(TOP);
+        }
+        if self.counting && n >= 2 {
+            return self.at_least(n, p, f, d);
+        }
+        // `A ⊑ ≥2 r.{o}` makes A empty, which the existential restriction would lose
+        if self.rooted && n >= 2 {
+            return Err("a minimum cardinality above one with individuals and no counting");
+        }
+        match f {
+            Some(f) => self.some(p, f, d),
+            None => {
+                let r = self.role(p)?;
+                self.poll()?;
+                if d > 256 {
+                    return Err("class expressions nested too deeply");
+                }
+                Ok(self.it.node(Node::Exist(r, TOP)))
+            }
+        }
+    }
+
+    fn pos_max_card(
+        &mut self,
+        n: u32,
+        p: &ObjectPropertyExpression,
+        f: Option<&ClassExpression>,
+        depth: usize,
+    ) -> Result<Ex, Why> {
+        self.poll()?;
+        if depth > 256 {
+            return Err("class expressions nested too deeply");
+        }
+        self.pos_max_card_at(n, p, f, depth + 1)
+    }
+
+    fn pos_max_card_at(
+        &mut self,
+        n: u32,
+        p: &ObjectPropertyExpression,
+        f: Option<&ClassExpression>,
+        d: usize,
+    ) -> Result<Ex, Why> {
+        if n == 0 {
+            // ≤0 r.F is ∀r.¬F
+            let r = self.role(p)?;
+            let nf = match f {
+                Some(f) => self.not(f, d)?,
+                None => BOTTOM,
+            };
+            return Ok(if nf == TOP {
+                TOP
+            } else {
+                self.it.node(Node::Forall(r, nf))
+            });
+        }
+        if self.counting {
+            // M ⊑ ≤n r.B with F ⊑ B, B the negative form of F or its name
+            let r = self.role(p)?;
+            let b = self.qualifier(f, d)?;
+            return Ok(if b == BOTTOM {
+                TOP
+            } else {
+                let m = self.fresh_class_checked(Some(0))?;
+                self.check_budget(vec_grow_for(&self.out.atmost, 1))?;
+                self.out.atmost.push((m, n, r, b));
+                m
+            });
+        }
+        Err("a maximum cardinality above zero in a positive position")
+    }
+
+    fn pos_rhs(&mut self, rhs: SubRhs<'_>, d: usize) -> Result<Ex, Why> {
+        match rhs {
+            SubRhs::Expr(c) => self.pos(c, d),
+            SubRhs::Dual(c) => self.pos_dual(c, d),
+            SubRhs::MinCard(n, p, f) => self.pos_min_card(n, p, f, d),
+        }
     }
 
     /// The checker atom of a data existential or value restriction, as the EL
@@ -1200,8 +1372,9 @@ impl Norm<'_, '_> {
     /// The singleton classes `N_u` of the individuals of an enumeration, sorted and
     /// without repeats.
     fn singletons(&mut self, is: &std::collections::BTreeSet<Individual>) -> Result<Vec<Ex>, Why> {
-        let mut es = Vec::with_capacity(is.len());
+        let mut es = self.alloc_vec(is.len())?;
         for i in is {
+            self.poll()?;
             es.push(self.it.individual(i));
         }
         es.sort_unstable();
@@ -1382,12 +1555,18 @@ impl Norm<'_, '_> {
                 // `D ⊓ ¬F ⊑ y` is the clause `D → y ⊔ F`, with a body, where the complement
                 // alone would give a clause of every context; so are `∀r.F` and `≤n r.F`,
                 // whose duals are `∃r.¬F` and `≥(n+1) r.F`
-                let (moved, plain): (Vec<&ClassExpression>, Vec<&ClassExpression>) =
-                    cs.iter().partition(|c| self.dual(c).is_some());
-                if moved.is_empty() || plain.is_empty() {
-                    drop(moved);
-                    drop(plain);
-                    let mut es = Vec::with_capacity(cs.len());
+                let mut moved_count = 0usize;
+                let mut plain_count = 0usize;
+                for c in cs {
+                    self.poll()?;
+                    if self.has_dual(c) {
+                        moved_count += 1;
+                    } else {
+                        plain_count += 1;
+                    }
+                }
+                if moved_count == 0 || plain_count == 0 {
+                    let mut es = self.alloc_vec(cs.len())?;
                     let es_bytes = vec_bytes(&es);
                     self.with_scratch(es_bytes, |this| {
                         for c in cs {
@@ -1397,45 +1576,72 @@ impl Norm<'_, '_> {
                     })?;
                     return self.conj_checked(es, Some(0));
                 }
-                let mut body = Vec::with_capacity(plain.len());
-                let body_scratch =
-                    sum_bytes(&[vec_bytes(&moved), vec_bytes(&plain), vec_bytes(&body)]);
-                self.with_scratch(body_scratch, |this| {
-                    for c in &plain {
-                        body.push(this.neg(c, d)?);
+                let mut moved: Vec<&ClassExpression> = self.alloc_vec(moved_count)?;
+                let mut plain: Vec<&ClassExpression> =
+                    self.with_scratch(vec_bytes(&moved), |this| this.alloc_vec(plain_count))?;
+                for c in cs {
+                    if self.has_dual(c) {
+                        moved.push(c);
+                    } else {
+                        plain.push(c);
                     }
-                    Ok(())
-                })?;
+                }
+                let mut body = self.with_scratch(
+                    sum_bytes(&[vec_bytes(&moved), vec_bytes(&plain)]),
+                    |this| {
+                        let mut body = this.alloc_vec(plain.len())?;
+                        let body_bytes = vec_bytes(&body);
+                        this.with_scratch(body_bytes, |this| {
+                            for &c in &plain {
+                                body.push(this.neg(c, d)?);
+                            }
+                            Ok(())
+                        })?;
+                        Ok(body)
+                    },
+                )?;
                 drop(plain);
-                let mut head = Vec::with_capacity(moved.len().saturating_add(1));
-                let head_scratch =
-                    sum_bytes(&[vec_bytes(&moved), vec_bytes(&body), vec_bytes(&head)]);
-                self.with_scratch(head_scratch, |this| {
-                    for c in &moved {
-                        let dual = this.dual(c).expect("a conjunct with a dual");
-                        let h = this.pos(&dual, d)?;
-                        // with counting the at-least conjunction of a moved maximum ranks
-                        // lowest, item 728
-                        if this.counting
-                            && matches!(c, C::ObjectMaxCardinality(n, ..) if *n >= 1)
-                            && h != TOP
-                            && h != BOTTOM
-                        {
-                            this.out.low.push(h);
-                        }
-                        head.push(h);
+                let head_cap = moved.len().checked_add(1).ok_or_else(|| {
+                    if self.is_bounded() {
+                        self.halt = Some(Halt::Memory(usize::MAX));
                     }
-                    Ok(())
+                    "memory limit"
                 })?;
+                let mut head =
+                    self.with_scratch(sum_bytes(&[vec_bytes(&moved), vec_bytes(&body)]), |this| {
+                        let mut head = this.alloc_vec(head_cap)?;
+                        let head_bytes = vec_bytes(&head);
+                        this.with_scratch(head_bytes, |this| {
+                            for &c in &moved {
+                                let h = this.pos_dual(c, d)?;
+                                // with counting the at-least conjunction of a moved maximum ranks
+                                // lowest, item 728
+                                if this.counting
+                                    && matches!(c, C::ObjectMaxCardinality(n, ..) if *n >= 1)
+                                    && h != TOP
+                                    && h != BOTTOM
+                                {
+                                    this.check_budget(vec_grow_for(&this.out.low, 1))?;
+                                    this.out.low.push(h);
+                                }
+                                head.push(h);
+                            }
+                            Ok(())
+                        })?;
+                        Ok(head)
+                    })?;
                 drop(moved);
                 if head.contains(&TOP) || body.contains(&BOTTOM) {
                     return Ok(BOTTOM);
                 }
                 body.retain(|&e| e != TOP);
                 head.retain(|&e| e != BOTTOM);
-                let y = self.it.fresh_class();
+                let y =
+                    self.fresh_class_checked(sum_bytes(&[vec_bytes(&body), vec_bytes(&head)]))?;
                 if head.is_empty() {
-                    let b = self.conj(body);
+                    drop(head);
+                    let b = self.conj_checked(body, Some(0))?;
+                    self.check_budget(vec_grow_for(&self.out.subs, 1))?;
                     self.out.subs.push((b, y));
                 } else {
                     head.push(y);
@@ -1443,12 +1649,19 @@ impl Norm<'_, '_> {
                     head.dedup();
                     body.sort_unstable();
                     body.dedup();
+                    let clause_grow = sum_bytes(&[
+                        vec_grow_for(&self.out.clauses, 1),
+                        Some(48),
+                        vec_bytes(&body),
+                        vec_bytes(&head),
+                    ]);
+                    self.check_budget(clause_grow)?;
                     self.out.push_clause(body, head);
                 }
                 y
             }
             C::ObjectUnionOf(cs) => {
-                let mut es: Vec<Ex> = Vec::with_capacity(cs.len());
+                let mut es: Vec<Ex> = self.alloc_vec(cs.len())?;
                 let es_bytes = vec_bytes(&es);
                 self.with_scratch(es_bytes, |this| {
                     for c in cs {
@@ -1466,7 +1679,11 @@ impl Norm<'_, '_> {
                     0 => BOTTOM,
                     1 => es[0],
                     _ => {
-                        let y = self.it.fresh_class();
+                        let y = self.fresh_class_checked(vec_bytes(&es))?;
+                        self.check_budget(sum_bytes(&[
+                            vec_grow_for(&self.out.subs, es.len()),
+                            vec_bytes(&es),
+                        ]))?;
                         for e in es {
                             self.out.subs.push((e, y));
                         }
@@ -1481,7 +1698,13 @@ impl Norm<'_, '_> {
                     TOP => BOTTOM,
                     BOTTOM => TOP,
                     _ => {
-                        let y = self.it.fresh_class();
+                        let y = self.fresh_class_checked(Some(0))?;
+                        let clause_grow = sum_bytes(&[
+                            vec_grow_for(&self.out.clauses, 1),
+                            Some(48),
+                            Some(2 * std::mem::size_of::<Ex>()),
+                        ]);
+                        self.check_budget(clause_grow)?;
                         self.out.push_clause(Vec::new(), vec![x, y]);
                         y
                     }
@@ -1493,7 +1716,7 @@ impl Norm<'_, '_> {
             C::ObjectMinCardinality(n, p, f) if self.counting && self.rooted => {
                 // ≥n p.f ⊑ y is ⊤ ⊑ y ⊔ ≤(n-1) p.f, with a holder for the maximum: a rooted
                 // run keeps its rules (F24, item 728)
-                let m = self.pos(&C::ObjectMaxCardinality(n - 1, p.clone(), f.clone()), d)?;
+                let m = self.pos_max_card(n - 1, p, f.as_deref(), d)?;
                 self.global_or(m)?
             }
             C::ObjectMinCardinality(n, p, f) if self.counting => {
@@ -1504,7 +1727,12 @@ impl Norm<'_, '_> {
                 if b == BOTTOM {
                     return Ok(BOTTOM);
                 }
-                let y = self.it.fresh_class();
+                let y = self.fresh_class_checked(Some(0))?;
+                let lazy_grow = sum_bytes(&[
+                    vec_grow_for(&self.out.lazy, 1),
+                    Some(std::mem::size_of::<Ex>()),
+                ]);
+                self.check_budget(lazy_grow)?;
                 self.out.push_lazy((None, n - 1, r, b, vec![y]));
                 y
             }
@@ -1518,8 +1746,14 @@ impl Norm<'_, '_> {
                 if nf == BOTTOM {
                     return Ok(TOP);
                 }
-                let e = self.it.node(Node::Exist(r, nf));
-                let y = self.it.fresh_class();
+                let e = self.node_checked(Node::Exist(r, nf), Some(0))?;
+                let y = self.fresh_class_checked(Some(0))?;
+                let clause_grow = sum_bytes(&[
+                    vec_grow_for(&self.out.clauses, 1),
+                    Some(48),
+                    Some(2 * std::mem::size_of::<Ex>()),
+                ]);
+                self.check_budget(clause_grow)?;
                 self.out.push_clause(Vec::new(), vec![e, y]);
                 y
             }
@@ -1531,34 +1765,46 @@ impl Norm<'_, '_> {
                     None if self.counting => return Err("a cardinality too large"),
                     None => *n,
                 };
-                let m = self.pos(&C::ObjectMinCardinality(n1, p.clone(), f.clone()), d)?;
+                let m = self.pos_min_card(n1, p, f.as_deref(), d)?;
                 // with counting the at-least conjunction of ≥(n+1) ranks lowest, item 728
                 if self.counting && *n >= 1 && m != TOP && m != BOTTOM {
+                    self.check_budget(vec_grow_for(&self.out.low, 1))?;
                     self.out.low.push(m);
                 }
                 self.global_or(m)?
             }
             C::ObjectExactCardinality(0, p, f) => {
-                let m = self.pos(&C::ObjectMinCardinality(1, p.clone(), f.clone()), d)?;
+                let m = self.pos_min_card(1, p, f.as_deref(), d)?;
                 self.global_or(m)?
             }
             C::ObjectExactCardinality(n, p, f) if self.counting && self.rooted => {
                 // =n p.f ⊑ y is ⊤ ⊑ y ⊔ ≤(n-1) p.f ⊔ ≥(n+1) p.f, with a holder for the
                 // maximum: a rooted run keeps its rules (F24, item 728)
-                let lo = self.pos(&C::ObjectMaxCardinality(n - 1, p.clone(), f.clone()), d)?;
+                let lo = self.pos_max_card(n - 1, p, f.as_deref(), d)?;
                 let n1 = n.checked_add(1).ok_or("a cardinality too large")?;
-                let hi = self.pos(&C::ObjectMinCardinality(n1, p.clone(), f.clone()), d)?;
+                let hi = self.pos_min_card(n1, p, f.as_deref(), d)?;
                 if lo == TOP || hi == TOP {
                     return Ok(BOTTOM);
                 }
-                let mut head: Vec<Ex> = [lo, hi].into_iter().filter(|&e| e != BOTTOM).collect();
-                let y = self.it.fresh_class();
+                let mut head: Vec<Ex> = self.alloc_vec(3)?;
+                for e in [lo, hi] {
+                    if e != BOTTOM {
+                        head.push(e);
+                    }
+                }
+                let y = self.fresh_class_checked(vec_bytes(&head))?;
                 head.push(y);
                 head.sort_unstable();
                 head.dedup();
                 if head.len() == 1 {
                     return Ok(TOP);
                 }
+                let clause_grow = sum_bytes(&[
+                    vec_grow_for(&self.out.clauses, 1),
+                    Some(48),
+                    vec_bytes(&head),
+                ]);
+                self.check_budget(clause_grow)?;
                 self.out.push_clause(Vec::new(), head);
                 y
             }
@@ -1581,26 +1827,38 @@ impl Norm<'_, '_> {
                     return Ok(BOTTOM);
                 }
                 let n1 = n.checked_add(1).ok_or("a cardinality too large")?;
-                let hi = self.pos(&C::ObjectMinCardinality(n1, p.clone(), f.clone()), d)?;
+                let hi = self.pos_min_card(n1, p, f.as_deref(), d)?;
                 if hi == TOP {
                     return Ok(BOTTOM);
                 }
-                let y = self.it.fresh_class();
+                let y = self.fresh_class_checked(Some(0))?;
                 if hi != BOTTOM {
+                    self.check_budget(vec_grow_for(&self.out.low, 1))?;
                     self.out.low.push(hi);
                 }
                 if *n == 1 {
-                    let e = self.it.node(Node::Exist(r, b));
+                    let e = self.node_checked(Node::Exist(r, b), Some(0))?;
                     if hi == BOTTOM {
+                        self.check_budget(vec_grow_for(&self.out.subs, 1))?;
                         self.out.subs.push((e, y));
                     } else {
+                        let clause_grow = sum_bytes(&[
+                            vec_grow_for(&self.out.clauses, 1),
+                            Some(48),
+                            Some(3 * std::mem::size_of::<Ex>()),
+                        ]);
+                        self.check_budget(clause_grow)?;
                         self.out.push_clause(vec![e], vec![y, hi]);
                     }
                 } else {
-                    let mut head = vec![y];
+                    let head_len = if hi != BOTTOM { 2 } else { 1 };
+                    let mut head = self.alloc_vec(head_len)?;
+                    head.push(y);
                     if hi != BOTTOM {
                         head.push(hi);
                     }
+                    let lazy_grow = sum_bytes(&[vec_grow_for(&self.out.lazy, 1), vec_bytes(&head)]);
+                    self.check_budget(lazy_grow)?;
                     self.out.push_lazy((None, n - 1, r, b, head));
                 }
                 y
@@ -1615,7 +1873,11 @@ impl Norm<'_, '_> {
                     0 => BOTTOM,
                     1 => es[0],
                     _ => {
-                        let y = self.it.fresh_class();
+                        let y = self.fresh_class_checked(vec_bytes(&es))?;
+                        self.check_budget(sum_bytes(&[
+                            vec_grow_for(&self.out.subs, es.len()),
+                            vec_bytes(&es),
+                        ]))?;
                         for e in es {
                             self.out.subs.push((e, y));
                         }
@@ -1624,8 +1886,21 @@ impl Norm<'_, '_> {
                 }
             }
             C::ObjectHasValue(p, i) if self.rooted => {
-                let one = C::ObjectOneOf(std::iter::once(i.clone()).collect());
-                self.neg(&C::ObjectSomeValuesFrom(p.clone(), Box::new(one)), d)?
+                self.poll()?;
+                if d > 256 {
+                    return Err("class expressions nested too deeply");
+                }
+                let r = self.role(p)?;
+                self.poll()?;
+                if d + 1 > 256 {
+                    return Err("class expressions nested too deeply");
+                }
+                let g = self.it.individual(i);
+                if g == BOTTOM {
+                    BOTTOM
+                } else {
+                    self.node_checked(Node::Exist(r, g), Some(0))?
+                }
             }
             C::ObjectOneOf(_) | C::ObjectHasValue(..) => return Err("individuals"),
             C::ObjectHasSelf(p) if self.diagonals_allowed => self.self_loop(p)?,
@@ -1636,25 +1911,51 @@ impl Norm<'_, '_> {
         })
     }
 
-    /// The dual that a conjunct in a negative position moves to the head as: `F` for `¬F`,
-    /// `∃r.¬F` for `∀r.F` and `≥(n+1) r.F` for `≤n r.F`.
-    fn dual(&self, c: &ClassExpression) -> Option<ClassExpression> {
+    /// Whether a conjunct in a negative position moves to the head as its dual: `F` for
+    /// `¬F`, `∃r.¬F` for `∀r.F`, `≥(n+1) r.F` for `≤n r.F` and `≤(n-1) r.F` for `≥n r.F`
+    /// when counting.
+    fn has_dual(&self, c: &ClassExpression) -> bool {
+        use ClassExpression as C;
+        match c {
+            C::ObjectMinCardinality(n, ..) => self.counting && *n >= 2,
+            C::ObjectComplementOf(_) | C::ObjectAllValuesFrom(..) => true,
+            C::ObjectMaxCardinality(n, ..) => n.checked_add(1).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Positive normalization of the dual of a negative conjunct for which [`Self::has_dual`]
+    /// holds, without cloning `ClassExpression` subtrees.
+    fn pos_dual(&mut self, c: &ClassExpression, d: usize) -> Result<Ex, Why> {
         use ClassExpression as C;
         match c {
             C::ObjectMinCardinality(n, p, f) if self.counting && *n >= 2 => {
-                Some(C::ObjectMaxCardinality(n - 1, p.clone(), f.clone()))
+                self.pos_max_card(n - 1, p, f.as_deref(), d)
             }
-            C::ObjectComplementOf(f) => Some((**f).clone()),
-            C::ObjectAllValuesFrom(p, f) => Some(C::ObjectSomeValuesFrom(
-                p.clone(),
-                Box::new(C::ObjectComplementOf(f.clone())),
-            )),
-            C::ObjectMaxCardinality(n, p, f) => Some(C::ObjectMinCardinality(
-                n.checked_add(1)?,
-                p.clone(),
-                f.clone(),
-            )),
-            _ => None,
+            C::ObjectComplementOf(f) => self.pos(f, d),
+            C::ObjectAllValuesFrom(p, f) => {
+                self.poll()?;
+                if d > 256 {
+                    return Err("class expressions nested too deeply");
+                }
+                let r = self.role(p)?;
+                let d1 = d + 1;
+                self.poll()?;
+                if d1 > 256 {
+                    return Err("class expressions nested too deeply");
+                }
+                let nf = self.not(f, d1 + 1)?;
+                Ok(if nf == BOTTOM {
+                    BOTTOM
+                } else {
+                    self.it.node(Node::Exist(r, nf))
+                })
+            }
+            C::ObjectMaxCardinality(n, p, f) => {
+                let n1 = n.checked_add(1).expect("has_dual checked overflow");
+                self.pos_min_card(n1, p, f.as_deref(), d)
+            }
+            _ => unreachable!("pos_dual called on expression without a dual"),
         }
     }
 
@@ -1691,7 +1992,7 @@ impl Norm<'_, '_> {
     }
 
     /// `⊓lhs ⊑ ⊔rhs`.
-    fn sub(&mut self, lhs: Vec<ClassExpression>, rhs: Vec<ClassExpression>) -> Result<(), Why> {
+    fn sub(&mut self, lhs: &[&ClassExpression], rhs: &[&ClassExpression]) -> Result<(), Why> {
         if self.order {
             let _ = self
                 .sub_order(lhs, rhs, 0, false)
@@ -1699,10 +2000,13 @@ impl Norm<'_, '_> {
             return Ok(());
         }
         use ClassExpression as C;
-        let mut left: Vec<ClassExpression> = Vec::new();
-        let mut right: Vec<ClassExpression> = Vec::new();
-        let mut todo_l = lhs;
-        let mut todo_r = rhs;
+        let mut left: Vec<&ClassExpression> = Vec::new();
+        let mut right: Vec<SubRhs<'_>> = Vec::new();
+        let mut todo_l: Vec<&ClassExpression> = self.alloc_vec(lhs.len())?;
+        todo_l.extend(lhs.iter().copied());
+        let mut todo_r: Vec<SubRhs<'_>> =
+            self.with_scratch(vec_bytes(&todo_l), |this| this.alloc_vec(rhs.len()))?;
+        todo_r.extend(rhs.iter().copied().map(SubRhs::Expr));
         let mut steps = 0usize;
         while !todo_l.is_empty() || !todo_r.is_empty() {
             self.poll()?;
@@ -1710,48 +2014,81 @@ impl Norm<'_, '_> {
             if steps > 4096 {
                 return Err("class expressions nested too deeply");
             }
+            let live = sum_bytes(&[
+                vec_bytes(&left),
+                vec_bytes(&right),
+                vec_bytes(&todo_l),
+                vec_bytes(&todo_r),
+            ]);
             if let Some(c) = todo_l.pop() {
                 match c {
-                    C::ObjectIntersectionOf(cs) => todo_l.extend(cs),
+                    C::ObjectIntersectionOf(cs) => {
+                        self.admit_vec_grow(&todo_l, cs.len(), live)?;
+                        todo_l.extend(cs.iter());
+                    }
                     // a complement, a universal or a maximum on the left is its dual on the
                     // right, which keeps the clause's body
-                    c if self.dual(&c).is_some() => {
-                        let dual = self.dual(&c).expect("a dual");
-                        todo_r.push(dual)
+                    C::ObjectComplementOf(f) => {
+                        self.admit_vec_grow(&todo_r, 1, live)?;
+                        todo_r.push(SubRhs::Expr(f.as_ref()));
                     }
-                    C::Class(ref k) if k.as_str() == vocab::OWL_THING => {}
-                    c => left.push(c),
+                    c if self.has_dual(c) => {
+                        self.admit_vec_grow(&todo_r, 1, live)?;
+                        todo_r.push(SubRhs::Dual(c));
+                    }
+                    C::Class(k) if k.as_str() == vocab::OWL_THING => {}
+                    c => {
+                        self.admit_vec_grow(&left, 1, live)?;
+                        left.push(c);
+                    }
                 }
                 continue;
             }
-            if let Some(c) = todo_r.pop() {
-                match c {
-                    C::ObjectUnionOf(cs) => todo_r.extend(cs),
-                    C::ObjectComplementOf(f) => todo_l.push(*f),
-                    C::Class(ref k) if k.as_str() == vocab::OWL_NOTHING => {}
-                    c => right.push(c),
+            if let Some(item) = todo_r.pop() {
+                match item {
+                    SubRhs::Expr(C::ObjectUnionOf(cs)) => {
+                        self.admit_vec_grow(&todo_r, cs.len(), live)?;
+                        todo_r.extend(cs.iter().map(SubRhs::Expr));
+                    }
+                    SubRhs::Expr(C::ObjectComplementOf(f)) => {
+                        self.admit_vec_grow(&todo_l, 1, live)?;
+                        todo_l.push(f.as_ref());
+                    }
+                    SubRhs::Expr(C::Class(k)) if k.as_str() == vocab::OWL_NOTHING => {}
+                    item => {
+                        self.admit_vec_grow(&right, 1, live)?;
+                        right.push(item);
+                    }
                 }
             }
         }
         drop(todo_l);
         drop(todo_r);
-        let mut body = Vec::with_capacity(left.len());
-        let body_scratch = sum_bytes(&[vec_bytes(&left), vec_bytes(&right), vec_bytes(&body)]);
-        self.with_scratch(body_scratch, |this| {
-            for c in &left {
-                body.push(this.neg(c, 0)?);
-            }
-            Ok(())
-        })?;
+        let mut body =
+            self.with_scratch(sum_bytes(&[vec_bytes(&left), vec_bytes(&right)]), |this| {
+                let mut body = this.alloc_vec(left.len())?;
+                let body_bytes = vec_bytes(&body);
+                this.with_scratch(body_bytes, |this| {
+                    for &c in &left {
+                        body.push(this.neg(c, 0)?);
+                    }
+                    Ok(())
+                })?;
+                Ok(body)
+            })?;
         drop(left);
-        let mut head = Vec::with_capacity(right.len());
-        let head_scratch = sum_bytes(&[vec_bytes(&body), vec_bytes(&right), vec_bytes(&head)]);
-        self.with_scratch(head_scratch, |this| {
-            for c in &right {
-                head.push(this.pos(c, 0)?);
-            }
-            Ok(())
-        })?;
+        let mut head =
+            self.with_scratch(sum_bytes(&[vec_bytes(&body), vec_bytes(&right)]), |this| {
+                let mut head = this.alloc_vec(right.len())?;
+                let head_bytes = vec_bytes(&head);
+                this.with_scratch(head_bytes, |this| {
+                    for &item in &right {
+                        head.push(this.pos_rhs(item, 0)?);
+                    }
+                    Ok(())
+                })?;
+                Ok(head)
+            })?;
         drop(right);
         if head.contains(&TOP) || body.contains(&BOTTOM) {
             return Ok(());
@@ -1795,7 +2132,24 @@ impl Norm<'_, '_> {
         cs: &std::collections::BTreeSet<ClassExpression>,
         depth: usize,
     ) -> Option<Result<Ex, Why>> {
-        self.sub_order(cs.iter().cloned().collect(), Vec::new(), depth, true)
+        let mut refs: Vec<&ClassExpression> = match self.alloc_vec(cs.len()) {
+            Ok(v) => v,
+            Err(why) => return Some(Err(why)),
+        };
+        refs.extend(cs.iter());
+        let refs_bytes = vec_bytes(&refs);
+        let prev = self.scratch_bytes;
+        let Some(next) = refs_bytes.and_then(|b| prev.checked_add(b)) else {
+            if self.is_bounded() {
+                self.halt = Some(Halt::Memory(usize::MAX));
+                return Some(Err("memory limit"));
+            }
+            return self.sub_order(&refs, &[], depth, true);
+        };
+        self.scratch_bytes = next;
+        let res = self.sub_order(&refs, &[], depth, true);
+        self.scratch_bytes = prev;
+        res
     }
 
     /// Guarded normalization for `⊓lhs ⊑ ⊔rhs` (and `neg(⊓lhs)` when `as_neg` is true)
@@ -1808,8 +2162,8 @@ impl Norm<'_, '_> {
     /// holder `M_{≤n-1}`. Tracks per-node nesting depth during flattening.
     fn sub_order(
         &mut self,
-        lhs: Vec<ClassExpression>,
-        rhs: Vec<ClassExpression>,
+        lhs: &[&ClassExpression],
+        rhs: &[&ClassExpression],
         depth: usize,
         as_neg: bool,
     ) -> Option<Result<Ex, Why>> {
@@ -1817,24 +2171,31 @@ impl Norm<'_, '_> {
         if depth > 256 {
             return Some(Err("class expressions nested too deeply"));
         }
-        let mut left: Vec<(ClassExpression, usize)> = Vec::new();
+        let mut left: Vec<(&ClassExpression, usize)> = Vec::new();
         let mut mins_l: Vec<(
             u32,
-            ObjectPropertyExpression,
-            Option<Box<ClassExpression>>,
+            &ObjectPropertyExpression,
+            Option<&ClassExpression>,
             usize,
         )> = Vec::new();
         let mut exacts_l: Vec<(
             u32,
-            ObjectPropertyExpression,
-            Option<Box<ClassExpression>>,
+            &ObjectPropertyExpression,
+            Option<&ClassExpression>,
             usize,
         )> = Vec::new();
-        let mut right: Vec<(ClassExpression, bool, usize)> = Vec::new();
-        let mut todo_l: Vec<(ClassExpression, usize)> =
-            lhs.into_iter().map(|c| (c, depth)).collect();
-        let mut todo_r: Vec<(ClassExpression, bool, usize)> =
-            rhs.into_iter().map(|c| (c, false, depth)).collect();
+        let mut right: Vec<(SubRhs<'_>, bool, usize)> = Vec::new();
+        let mut todo_l: Vec<(&ClassExpression, usize)> = match self.alloc_vec(lhs.len()) {
+            Ok(v) => v,
+            Err(why) => return Some(Err(why)),
+        };
+        todo_l.extend(lhs.iter().map(|&c| (c, depth)));
+        let mut todo_r: Vec<(SubRhs<'_>, bool, usize)> =
+            match self.with_scratch(vec_bytes(&todo_l), |this| this.alloc_vec(rhs.len())) {
+                Ok(v) => v,
+                Err(why) => return Some(Err(why)),
+            };
+        todo_r.extend(rhs.iter().map(|&c| (SubRhs::Expr(c), false, depth)));
         let mut steps = 0usize;
         while !todo_l.is_empty() || !todo_r.is_empty() {
             if let Err(why) = self.poll() {
@@ -1848,6 +2209,14 @@ impl Norm<'_, '_> {
                     Some(Err("class expressions nested too deeply"))
                 };
             }
+            let live = sum_bytes(&[
+                vec_bytes(&left),
+                vec_bytes(&mins_l),
+                vec_bytes(&exacts_l),
+                vec_bytes(&right),
+                vec_bytes(&todo_l),
+                vec_bytes(&todo_r),
+            ]);
             if let Some((c, cd)) = todo_l.pop() {
                 if cd > 256 {
                     return Some(Err("class expressions nested too deeply"));
@@ -1855,48 +2224,86 @@ impl Norm<'_, '_> {
                 let nd = cd + 1;
                 match c {
                     C::ObjectIntersectionOf(cs) => {
-                        todo_l.extend(cs.into_iter().map(|x| (x, nd)));
+                        if let Err(why) = self.admit_vec_grow(&todo_l, cs.len(), live) {
+                            return Some(Err(why));
+                        }
+                        todo_l.extend(cs.iter().map(|x| (x, nd)));
                     }
                     C::ObjectExactCardinality(0, p, f) => {
-                        todo_r.push((C::ObjectMinCardinality(1, p, f), false, nd));
+                        if let Err(why) = self.admit_vec_grow(&todo_r, 1, live) {
+                            return Some(Err(why));
+                        }
+                        todo_r.push((SubRhs::MinCard(1, p, f.as_deref()), false, nd));
                     }
                     C::ObjectExactCardinality(n, p, f) => {
-                        exacts_l.push((n, p, f, nd));
+                        if let Err(why) = self.admit_vec_grow(&exacts_l, 1, live) {
+                            return Some(Err(why));
+                        }
+                        exacts_l.push((*n, p, f.as_deref(), nd));
                     }
                     C::ObjectMinCardinality(0, ..) => {}
-                    C::ObjectMinCardinality(n, p, f) if n >= 2 => {
-                        mins_l.push((n, p, f, nd));
+                    C::ObjectMinCardinality(n, p, f) if *n >= 2 => {
+                        if let Err(why) = self.admit_vec_grow(&mins_l, 1, live) {
+                            return Some(Err(why));
+                        }
+                        mins_l.push((*n, p, f.as_deref(), nd));
                     }
                     C::ObjectMaxCardinality(n, p, f) => {
                         let Some(n1) = n.checked_add(1) else {
                             return Some(Err("a cardinality too large"));
                         };
-                        todo_r.push((C::ObjectMinCardinality(n1, p, f), n >= 1, cd));
+                        if let Err(why) = self.admit_vec_grow(&todo_r, 1, live) {
+                            return Some(Err(why));
+                        }
+                        todo_r.push((SubRhs::MinCard(n1, p, f.as_deref()), *n >= 1, cd));
                     }
                     C::ObjectComplementOf(f) => {
-                        todo_r.push((*f, false, nd));
+                        if let Err(why) = self.admit_vec_grow(&todo_r, 1, live) {
+                            return Some(Err(why));
+                        }
+                        todo_r.push((SubRhs::Expr(f.as_ref()), false, nd));
                     }
-                    c if self.dual(&c).is_some() => {
-                        let dual = self.dual(&c).expect("a dual");
-                        todo_r.push((dual, false, cd));
+                    c if self.has_dual(c) => {
+                        if let Err(why) = self.admit_vec_grow(&todo_r, 1, live) {
+                            return Some(Err(why));
+                        }
+                        todo_r.push((SubRhs::Dual(c), false, cd));
                     }
-                    C::Class(ref k) if k.as_str() == vocab::OWL_THING => {}
-                    c => left.push((c, cd)),
+                    C::Class(k) if k.as_str() == vocab::OWL_THING => {}
+                    c => {
+                        if let Err(why) = self.admit_vec_grow(&left, 1, live) {
+                            return Some(Err(why));
+                        }
+                        left.push((c, cd));
+                    }
                 }
                 continue;
             }
-            if let Some((c, is_low, cd)) = todo_r.pop() {
+            if let Some((item, is_low, cd)) = todo_r.pop() {
                 if cd > 256 {
                     return Some(Err("class expressions nested too deeply"));
                 }
                 let nd = cd + 1;
-                match c {
-                    C::ObjectUnionOf(cs) => {
-                        todo_r.extend(cs.into_iter().map(|x| (x, false, nd)));
+                match item {
+                    SubRhs::Expr(C::ObjectUnionOf(cs)) => {
+                        if let Err(why) = self.admit_vec_grow(&todo_r, cs.len(), live) {
+                            return Some(Err(why));
+                        }
+                        todo_r.extend(cs.iter().map(|x| (SubRhs::Expr(x), false, nd)));
                     }
-                    C::ObjectComplementOf(f) => todo_l.push((*f, nd)),
-                    C::Class(ref k) if k.as_str() == vocab::OWL_NOTHING => {}
-                    c => right.push((c, is_low, cd)),
+                    SubRhs::Expr(C::ObjectComplementOf(f)) => {
+                        if let Err(why) = self.admit_vec_grow(&todo_l, 1, live) {
+                            return Some(Err(why));
+                        }
+                        todo_l.push((f.as_ref(), nd));
+                    }
+                    SubRhs::Expr(C::Class(k)) if k.as_str() == vocab::OWL_NOTHING => {}
+                    item => {
+                        if let Err(why) = self.admit_vec_grow(&right, 1, live) {
+                            return Some(Err(why));
+                        }
+                        right.push((item, is_low, cd));
+                    }
                 }
             }
         }
@@ -1906,78 +2313,110 @@ impl Norm<'_, '_> {
     }
 
     #[allow(clippy::type_complexity)]
-    fn finish_sub_order(
+    fn finish_sub_order<'e>(
         &mut self,
-        left: Vec<(ClassExpression, usize)>,
+        left: Vec<(&'e ClassExpression, usize)>,
         mins_l: Vec<(
             u32,
-            ObjectPropertyExpression,
-            Option<Box<ClassExpression>>,
+            &'e ObjectPropertyExpression,
+            Option<&'e ClassExpression>,
             usize,
         )>,
         exacts_l: Vec<(
             u32,
-            ObjectPropertyExpression,
-            Option<Box<ClassExpression>>,
+            &'e ObjectPropertyExpression,
+            Option<&'e ClassExpression>,
             usize,
         )>,
-        right: Vec<(ClassExpression, bool, usize)>,
+        right: Vec<(SubRhs<'e>, bool, usize)>,
         as_neg: bool,
     ) -> Result<Ex, Why> {
-        use ClassExpression as C;
         // Normalize every subexpression before tautology short-circuits so unsupported
         // roles, fillers, cardinalities, or depth limits reject the axiom consistently.
-        let mut body = Vec::with_capacity(left.len().saturating_add(exacts_l.len()));
-        let left_scratch = sum_bytes(&[
-            vec_bytes(&left),
-            vec_bytes(&mins_l),
-            vec_bytes(&exacts_l),
-            vec_bytes(&right),
-            vec_bytes(&body),
-        ]);
-        self.with_scratch(left_scratch, |this| {
-            for (c, cd) in &left {
-                body.push(this.neg(c, *cd)?);
+        let body_cap = left.len().checked_add(exacts_l.len()).ok_or_else(|| {
+            if self.is_bounded() {
+                self.halt = Some(Halt::Memory(usize::MAX));
             }
-            Ok(())
+            "memory limit"
         })?;
+        let mut body = self.with_scratch(
+            sum_bytes(&[
+                vec_bytes(&left),
+                vec_bytes(&mins_l),
+                vec_bytes(&exacts_l),
+                vec_bytes(&right),
+            ]),
+            |this| {
+                let mut body = this.alloc_vec(body_cap)?;
+                let body_bytes = vec_bytes(&body);
+                this.with_scratch(body_bytes, |this| {
+                    for &(c, cd) in &left {
+                        body.push(this.neg(c, cd)?);
+                    }
+                    Ok(())
+                })?;
+                Ok(body)
+            },
+        )?;
         drop(left);
-        let mut norm_mins: Vec<(u32, Role, Ex)> =
-            Vec::with_capacity(mins_l.len().saturating_add(exacts_l.len()));
-        let mins_scratch = sum_bytes(&[
-            vec_bytes(&mins_l),
-            vec_bytes(&exacts_l),
-            vec_bytes(&right),
-            vec_bytes(&body),
-            vec_bytes(&norm_mins),
-        ]);
-        self.with_scratch(mins_scratch, |this| {
-            for (n, p, f, cd) in &mins_l {
-                let r = this.role(p)?;
-                let b = this.qualifier(f.as_deref(), *cd)?;
-                norm_mins.push((*n, r, b));
+        let mins_cap = mins_l.len().checked_add(exacts_l.len()).ok_or_else(|| {
+            if self.is_bounded() {
+                self.halt = Some(Halt::Memory(usize::MAX));
             }
-            Ok(())
+            "memory limit"
         })?;
+        let mut norm_mins: Vec<(u32, Role, Ex)> = self.with_scratch(
+            sum_bytes(&[
+                vec_bytes(&mins_l),
+                vec_bytes(&exacts_l),
+                vec_bytes(&right),
+                vec_bytes(&body),
+            ]),
+            |this| {
+                let mut norm_mins = this.alloc_vec(mins_cap)?;
+                let mins_bytes = vec_bytes(&norm_mins);
+                this.with_scratch(mins_bytes, |this| {
+                    for &(n, p, f, cd) in &mins_l {
+                        let r = this.role(p)?;
+                        let b = this.qualifier(f, cd)?;
+                        norm_mins.push((n, r, b));
+                    }
+                    Ok(())
+                })?;
+                Ok(norm_mins)
+            },
+        )?;
         drop(mins_l);
-        let mut head = Vec::with_capacity(right.len().saturating_add(exacts_l.len()));
-        let right_scratch = sum_bytes(&[
-            vec_bytes(&exacts_l),
-            vec_bytes(&right),
-            vec_bytes(&body),
-            vec_bytes(&norm_mins),
-            vec_bytes(&head),
-        ]);
-        self.with_scratch(right_scratch, |this| {
-            for (c, is_low, cd) in &right {
-                let h = this.pos(c, *cd)?;
-                if *is_low && this.counting && h != TOP && h != BOTTOM {
-                    this.out.low.push(h);
-                }
-                head.push(h);
+        let head_cap = right.len().checked_add(exacts_l.len()).ok_or_else(|| {
+            if self.is_bounded() {
+                self.halt = Some(Halt::Memory(usize::MAX));
             }
-            Ok(())
+            "memory limit"
         })?;
+        let mut head = self.with_scratch(
+            sum_bytes(&[
+                vec_bytes(&exacts_l),
+                vec_bytes(&right),
+                vec_bytes(&body),
+                vec_bytes(&norm_mins),
+            ]),
+            |this| {
+                let mut head = this.alloc_vec(head_cap)?;
+                let head_bytes = vec_bytes(&head);
+                this.with_scratch(head_bytes, |this| {
+                    for &(item, is_low, cd) in &right {
+                        let h = this.pos_rhs(item, cd)?;
+                        if is_low && this.counting && h != TOP && h != BOTTOM {
+                            this.check_budget(vec_grow_for(&this.out.low, 1))?;
+                            this.out.low.push(h);
+                        }
+                        head.push(h);
+                    }
+                    Ok(())
+                })?;
+                Ok(head)
+            },
+        )?;
         drop(right);
         let exacts_scratch = sum_bytes(&[
             vec_bytes(&exacts_l),
@@ -1986,26 +2425,27 @@ impl Norm<'_, '_> {
             vec_bytes(&head),
         ]);
         self.with_scratch(exacts_scratch, |this| {
-            for (n, p, f, cd) in &exacts_l {
+            for &(n, p, f, cd) in &exacts_l {
                 let r = this.role(p)?;
-                let b = match f.as_deref() {
-                    Some(f) if *n == 1 => this.neg(f, *cd)?,
-                    _ => this.qualifier(f.as_deref(), *cd)?,
+                let b = match f {
+                    Some(f) if n == 1 => this.neg(f, cd)?,
+                    _ => this.qualifier(f, cd)?,
                 };
                 if b == BOTTOM {
                     body.push(BOTTOM);
                     continue;
                 }
                 let n1 = n.checked_add(1).ok_or("a cardinality too large")?;
-                let h = this.pos(&C::ObjectMinCardinality(n1, p.clone(), f.clone()), *cd)?;
+                let h = this.pos_min_card(n1, p, f, cd)?;
                 if this.counting && h != TOP && h != BOTTOM {
+                    this.check_budget(vec_grow_for(&this.out.low, 1))?;
                     this.out.low.push(h);
                 }
                 head.push(h);
-                if *n == 1 {
-                    body.push(this.it.node(Node::Exist(r, b)));
+                if n == 1 {
+                    body.push(this.node_checked(Node::Exist(r, b), Some(0))?);
                 } else {
-                    norm_mins.push((*n, r, b));
+                    norm_mins.push((n, r, b));
                 }
             }
             Ok(())
@@ -2028,9 +2468,13 @@ impl Norm<'_, '_> {
         }
         let ret = if as_neg {
             if norm_mins.is_empty() && head.is_empty() {
-                return Ok(self.conj(body));
+                drop(norm_mins);
+                drop(head);
+                return self.conj_checked(body, Some(0));
             }
-            let y = self.it.fresh_class();
+            let live = sum_bytes(&[vec_bytes(&body), vec_bytes(&norm_mins), vec_bytes(&head)]);
+            let y = self.fresh_class_checked(live)?;
+            self.admit_vec_grow(&head, 1, live)?;
             head.push(y);
             head.sort_unstable();
             head.dedup();
@@ -2039,13 +2483,23 @@ impl Norm<'_, '_> {
             TOP
         };
         if norm_mins.is_empty() {
+            drop(norm_mins);
             if head.len() <= 1 {
-                let y = self.conj(body);
                 let x = head.first().copied().unwrap_or(BOTTOM);
+                drop(head);
+                let y = self.conj_checked(body, Some(0))?;
                 if x != y {
+                    self.check_budget(vec_grow_for(&self.out.subs, 1))?;
                     self.out.subs.push((y, x));
                 }
             } else {
+                let clause_grow = sum_bytes(&[
+                    vec_grow_for(&self.out.clauses, 1),
+                    Some(48),
+                    vec_bytes(&body),
+                    vec_bytes(&head),
+                ]);
+                self.check_budget(clause_grow)?;
                 self.out.push_clause(body, head);
             }
             return Ok(ret);
@@ -2055,20 +2509,35 @@ impl Norm<'_, '_> {
         let base_guard = if body.is_empty() {
             None
         } else {
-            Some(self.conj(body.clone()))
+            let live = sum_bytes(&[vec_bytes(&body), vec_bytes(&norm_mins), vec_bytes(&head)]);
+            let clone_bytes = body.len().checked_mul(std::mem::size_of::<Ex>());
+            self.check_budget(sum_bytes(&[live, clone_bytes]))?;
+            Some(self.conj_checked(body.clone(), live)?)
         };
         for &(n_i, r_i, b_i) in &norm_mins[1..] {
-            let y_i = self.it.fresh_class();
+            let live = sum_bytes(&[vec_bytes(&body), vec_bytes(&norm_mins), vec_bytes(&head)]);
+            let y_i = self.fresh_class_checked(live)?;
+            let step_grow = sum_bytes(&[
+                live,
+                vec_grow_for(&self.out.lazy, 1),
+                Some(std::mem::size_of::<Ex>()),
+                vec_grow_for(&body, 1),
+            ]);
+            self.check_budget(step_grow)?;
             self.out
                 .push_lazy((base_guard, n_i - 1, r_i, b_i, vec![y_i]));
             body.push(y_i);
         }
+        let (n_0, r_0, b_0) = norm_mins[0];
+        drop(norm_mins);
         let primary_guard = if body.is_empty() {
+            drop(body);
             None
         } else {
-            Some(self.conj(body))
+            Some(self.conj_checked(body, vec_bytes(&head))?)
         };
-        let (n_0, r_0, b_0) = norm_mins[0];
+        let lazy_grow = sum_bytes(&[vec_grow_for(&self.out.lazy, 1), vec_bytes(&head)]);
+        self.check_budget(lazy_grow)?;
         self.out.push_lazy((primary_guard, n_0 - 1, r_0, b_0, head));
         Ok(ret)
     }
@@ -2101,21 +2570,35 @@ impl Norm<'_, '_> {
             }
             K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(ps), s) => {
                 let s = self.role(s)?;
-                let rs = ps
-                    .iter()
-                    .map(|p| self.role(p))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut rs = self.alloc_vec(ps.len())?;
+                for p in ps {
+                    self.poll()?;
+                    rs.push(self.role(p)?);
+                }
                 match rs.len() {
                     0 => {}
                     1 => self.out.role_subs.push((rs[0], s)),
-                    _ => self.out.push_chain(rs, s),
+                    _ => {
+                        let chain_grow = sum_bytes(&[
+                            vec_grow_for(&self.out.chains, 1),
+                            Some(32),
+                            vec_bytes(&rs),
+                        ]);
+                        self.check_budget(chain_grow)?;
+                        self.out.push_chain(rs, s);
+                    }
                 }
             }
             K::EquivalentObjectProperties(ps) => {
-                let rs = ps
-                    .iter()
-                    .map(|p| self.role(p))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut rs = self.alloc_vec(ps.len())?;
+                for p in ps {
+                    self.poll()?;
+                    rs.push(self.role(p)?);
+                }
+                self.check_budget(sum_bytes(&[
+                    vec_grow_for(&self.out.role_subs, rs.len()),
+                    vec_bytes(&rs),
+                ]))?;
                 for w in 0..rs.len() {
                     self.out.role_subs.push((rs[w], rs[(w + 1) % rs.len()]));
                 }
@@ -2189,26 +2672,66 @@ impl Norm<'_, '_> {
         Ok(())
     }
 
+    fn disjoint_unique(&mut self, unique: &[&ClassExpression]) -> Result<(), Why> {
+        if unique.len() < 2 {
+            return Ok(());
+        }
+        let mut es = self.alloc_vec(unique.len())?;
+        let es_bytes = vec_bytes(&es);
+        self.with_scratch(es_bytes, |this| {
+            for &c in unique {
+                es.push(this.neg(c, 0)?);
+            }
+            Ok(())
+        })?;
+        es.sort_unstable();
+        let mut last_empty = None;
+        for w in es.windows(2) {
+            if w[0] == w[1] && w[0] != BOTTOM && last_empty != Some(w[0]) {
+                self.check_budget(sum_bytes(&[
+                    vec_grow_for(&self.out.subs, 1),
+                    vec_bytes(&es),
+                ]))?;
+                self.out.subs.push((w[0], BOTTOM));
+                last_empty = Some(w[0]);
+            }
+        }
+        es.dedup();
+        es.retain(|&e| e != BOTTOM);
+        if es.len() >= 2 {
+            let disj_grow = sum_bytes(&[
+                vec_grow_for(&self.out.disjoint, 1),
+                Some(24),
+                vec_bytes(&es),
+            ]);
+            self.check_budget(disj_grow)?;
+            self.out.push_disjoint(es);
+        }
+        Ok(())
+    }
+
     fn axiom(&mut self, ax: &AxiomKind) -> Result<(), Why> {
+        use super::dl_reduce::{btree_set_bytes, ce_retained_bytes, ind_retained_bytes};
         use AxiomKind as K;
         use ClassExpression as C;
         match ax {
-            K::SubClassOf(c, d) => self.sub(vec![c.clone()], vec![d.clone()]),
+            K::SubClassOf(c, d) => self.sub(&[c], &[d]),
             K::EquivalentClasses(cs) => {
-                let cs: Vec<&ClassExpression> = cs.iter().collect();
-                let cs_bytes = vec_bytes(&cs);
+                let mut refs: Vec<&ClassExpression> = self.alloc_vec(cs.len())?;
+                refs.extend(cs.iter());
+                let cs_bytes = vec_bytes(&refs);
                 self.with_scratch(cs_bytes, |this| {
-                    for w in 0..cs.len() {
-                        let next = cs[(w + 1) % cs.len()];
-                        if cs[w] != next {
-                            this.sub(vec![cs[w].clone()], vec![next.clone()])?;
+                    for w in 0..refs.len() {
+                        let next = refs[(w + 1) % refs.len()];
+                        if refs[w] != next {
+                            this.sub(&[refs[w]], &[next])?;
                         }
                     }
                     Ok(())
                 })
             }
             K::DisjointClasses(cs) => {
-                let (unique, repeated) = super::dl::split_multiset(cs);
+                let (unique, repeated) = self.split_multiset_checked(cs)?;
                 let rep_scratch = sum_bytes(&[vec_bytes(&unique), vec_bytes(&repeated)]);
                 self.with_scratch(rep_scratch, |this| {
                     for &r in &repeated {
@@ -2217,104 +2740,119 @@ impl Norm<'_, '_> {
                     Ok(())
                 })?;
                 drop(repeated);
-                if unique.len() >= 2 {
-                    let mut es = Vec::with_capacity(unique.len());
-                    let uniq_scratch = sum_bytes(&[vec_bytes(&unique), vec_bytes(&es)]);
-                    self.with_scratch(uniq_scratch, |this| {
-                        for &c in &unique {
-                            es.push(this.neg(c, 0)?);
-                        }
-                        Ok(())
-                    })?;
-                    drop(unique);
-                    es.sort_unstable();
-                    let mut last_empty = None;
-                    for w in es.windows(2) {
-                        if w[0] == w[1] && w[0] != BOTTOM && last_empty != Some(w[0]) {
-                            self.out.subs.push((w[0], BOTTOM));
-                            last_empty = Some(w[0]);
-                        }
-                    }
-                    es.dedup();
-                    es.retain(|&e| e != BOTTOM);
-                    if es.len() >= 2 {
-                        self.out.push_disjoint(es);
-                    }
-                }
-                Ok(())
+                self.with_scratch(vec_bytes(&unique), |this| this.disjoint_unique(&unique))
             }
             K::DisjointUnion(c, ds) => {
-                let (unique, repeated) = super::dl::split_multiset(ds);
-                let c = C::Class(c.clone());
-                let union_scratch = sum_bytes(&[vec_bytes(&unique), vec_bytes(&repeated)]);
+                let (unique, repeated) = self.split_multiset_checked(ds)?;
+                let c_heap = c.as_str().len();
+                let union_base = sum_bytes(&[vec_bytes(&unique), vec_bytes(&repeated)]);
+                self.check_budget(sum_bytes(&[union_base, Some(c_heap)]))?;
+                let c_expr = C::Class(c.clone());
+                let union_scratch = sum_bytes(&[union_base, Some(ce_retained_bytes(&c_expr))]);
                 self.with_scratch(union_scratch, |this| {
-                    this.sub(
-                        vec![c.clone()],
-                        unique.iter().map(|d| (*d).clone()).collect(),
-                    )?;
+                    this.sub(&[&c_expr], &unique)?;
                     for &d in &unique {
-                        this.sub(vec![d.clone()], vec![c.clone()])?;
+                        this.sub(&[d], &[&c_expr])?;
                     }
                     for &r in &repeated {
                         this.empty(r)?;
                     }
                     Ok(())
                 })?;
+                drop(c_expr);
                 drop(repeated);
-                if unique.len() >= 2 {
-                    let surviving: Multiset<ClassExpression> =
-                        unique.into_iter().cloned().collect();
-                    self.axiom(&K::DisjointClasses(surviving))?;
-                }
-                Ok(())
+                self.with_scratch(vec_bytes(&unique), |this| this.disjoint_unique(&unique))
             }
-            K::ObjectPropertyDomain(p, c) => self.sub(
-                vec![C::ObjectSomeValuesFrom(
-                    p.clone(),
-                    Box::new(C::Class(Class::thing())),
-                )],
-                vec![c.clone()],
-            ),
+            K::ObjectPropertyDomain(p, c) => {
+                let dom_need = p
+                    .named()
+                    .as_str()
+                    .len()
+                    .checked_add(std::mem::size_of::<ClassExpression>())
+                    .and_then(|b| b.checked_add(vocab::OWL_THING.len()));
+                self.check_budget(dom_need)?;
+                let dom = C::ObjectSomeValuesFrom(p.clone(), Box::new(C::Class(Class::thing())));
+                self.with_scratch(Some(ce_retained_bytes(&dom)), |this| {
+                    this.sub(&[&dom], &[c])
+                })
+            }
             K::ObjectPropertyRange(p, c) => {
                 let r = self.role(p)?;
                 let c = self.pos(c, 0)?;
                 if c != TOP {
+                    self.check_budget(vec_grow_for(&self.out.ranges, 1))?;
                     self.out.ranges.push((r, c));
                 }
                 Ok(())
             }
             // the assertions outside OWL 2 EL, read as singleton inclusions
             K::ClassAssertion(c, i) if self.rooted => {
-                self.sub(vec![C::ObjectOneOf([i.clone()].into())], vec![c.clone()])
+                let one_need = btree_set_bytes::<Individual>(1).checked_add(ind_retained_bytes(i));
+                self.check_budget(one_need)?;
+                let one = C::ObjectOneOf([i.clone()].into());
+                self.with_scratch(Some(ce_retained_bytes(&one)), |this| {
+                    this.sub(&[&one], &[c])
+                })
             }
-            K::ObjectPropertyAssertion(p, a, b) if self.rooted => self.sub(
-                vec![C::ObjectOneOf([a.clone()].into())],
-                vec![C::ObjectHasValue(p.clone(), b.clone())],
-            ),
-            K::NegativeObjectPropertyAssertion(p, a, b) if self.rooted => self.sub(
-                vec![
-                    C::ObjectOneOf([a.clone()].into()),
-                    C::ObjectHasValue(p.clone(), b.clone()),
-                ],
-                vec![C::Class(Class::nothing())],
-            ),
+            K::ObjectPropertyAssertion(p, a, b) if self.rooted => {
+                let need = sum_bytes(&[
+                    Some(btree_set_bytes::<Individual>(1)),
+                    Some(ind_retained_bytes(a)),
+                    Some(p.named().as_str().len()),
+                    Some(ind_retained_bytes(b)),
+                ]);
+                self.check_budget(need)?;
+                let lhs = C::ObjectOneOf([a.clone()].into());
+                let rhs = C::ObjectHasValue(p.clone(), b.clone());
+                let scratch = ce_retained_bytes(&lhs).checked_add(ce_retained_bytes(&rhs));
+                self.with_scratch(scratch, |this| this.sub(&[&lhs], &[&rhs]))
+            }
+            K::NegativeObjectPropertyAssertion(p, a, b) if self.rooted => {
+                let need = sum_bytes(&[
+                    Some(btree_set_bytes::<Individual>(1)),
+                    Some(ind_retained_bytes(a)),
+                    Some(p.named().as_str().len()),
+                    Some(ind_retained_bytes(b)),
+                    Some(vocab::OWL_NOTHING.len()),
+                ]);
+                self.check_budget(need)?;
+                let l1 = C::ObjectOneOf([a.clone()].into());
+                let l2 = C::ObjectHasValue(p.clone(), b.clone());
+                let rhs = C::Class(Class::nothing());
+                let scratch = sum_bytes(&[
+                    Some(ce_retained_bytes(&l1)),
+                    Some(ce_retained_bytes(&l2)),
+                    Some(ce_retained_bytes(&rhs)),
+                ]);
+                self.with_scratch(scratch, |this| this.sub(&[&l1, &l2], &[&rhs]))
+            }
             // the data axioms of a run whose data properties are all the checker's, as the
             // Horn normalization takes them (roadmap item 768)
-            K::DataPropertyDomain(d, c) if self.data => self.sub(
-                vec![C::DataSomeValuesFrom(
+            K::DataPropertyDomain(d, c) if self.data => {
+                let need = sum_bytes(&[
+                    Some(std::mem::size_of::<DataProperty>()),
+                    Some(d.as_str().len()),
+                    Some(vocab::RDFS_LITERAL.len()),
+                ]);
+                self.check_budget(need)?;
+                let dom = C::DataSomeValuesFrom(
                     vec![d.clone()],
                     DataRange::Datatype(Datatype::new(vocab::RDFS_LITERAL)),
-                )],
-                vec![c.clone()],
-            ),
+                );
+                self.with_scratch(Some(ce_retained_bytes(&dom)), |this| {
+                    this.sub(&[&dom], &[c])
+                })
+            }
             K::DataPropertyRange(d, r) if self.data && self.it.dt_checker(d) => {
                 let x = self.it.dt_range(r)?;
                 let r = self.it.role(RoleName::Data(d.clone()));
+                self.check_budget(vec_grow_for(&self.out.dt_ranges, 1))?;
                 self.out.dt_ranges.push((r, x));
                 Ok(())
             }
             K::FunctionalDataProperty(d) if self.data && self.it.dt_checker(d) => {
                 let r = self.it.role(RoleName::Data(d.clone()));
+                self.check_budget(vec_grow_for(&self.out.functional, 1))?;
                 self.out.functional.push(r);
                 Ok(())
             }
@@ -2329,6 +2867,7 @@ impl Norm<'_, '_> {
         match self.neg(c, 0) {
             Ok(e) => {
                 if e != BOTTOM {
+                    self.check_budget(vec_grow_for(&self.out.subs, 1))?;
                     self.out.subs.push((e, BOTTOM));
                 }
                 Ok(())
@@ -2338,7 +2877,7 @@ impl Norm<'_, '_> {
                     return Err(why);
                 }
                 self.out.truncate(mark);
-                self.sub(vec![c.clone()], vec![])
+                self.sub(&[c], &[])
             }
         }
     }
@@ -2424,12 +2963,19 @@ fn normalize_within(
     if per_holder {
         emit_per_holder_phase(PerHolderPhase::AfterEntryPoll);
     }
+    let mut work = 0usize;
     let mut budget = super::horn::PairBudget::new(limit, ax);
     if budget.is_bounded() {
+        budget.init_baseline_poll(it, &mut |n| poll_work(&mut work, n, stop))?;
         let Some(taken_need) = axioms.len().checked_mul(std::mem::size_of::<bool>()) else {
             return Err(Halt::Memory(usize::MAX));
         };
-        budget.check(it, taken_need)?;
+        if let Err(h) = budget.check(it, taken_need) {
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+            return Err(h);
+        }
     }
     let mut taken = vec![false; axioms.len()];
     let taken_bytes = match vec_bytes(&taken) {
@@ -2438,10 +2984,15 @@ fn normalize_within(
         None => usize::MAX,
     };
     budget.set_fixed(taken_bytes);
-    if budget.is_bounded() && taken_bytes > axioms.len() {
-        budget.check(it, 0)?;
+    if budget.is_bounded()
+        && taken_bytes > axioms.len()
+        && let Err(h) = budget.check(it, 0)
+    {
+        if stop() {
+            return Err(Halt::Stopped);
+        }
+        return Err(h);
     }
-    let mut work = 0usize;
     // individuals make the run rooted: those the EL part interned before the
     // normalization, and those the axioms outside it hold, anonymous ones among them
     let rooted = if allowed.rooted {
@@ -2450,8 +3001,7 @@ fn normalize_within(
         } else {
             let mut found = false;
             for k in axioms {
-                poll_step(&mut work, stop)?;
-                if super::index::holds_individual(k) {
+                if super::index::holds_individual_poll(k, &mut || poll_step(&mut work, stop))? {
                     found = true;
                     break;
                 }
@@ -2820,7 +3370,21 @@ fn normalize_within(
     let seen = unfold(it, ax, &all.clauses, &all.lazy, &mut rb, allowed.automata);
     drop(rb);
     let self_counts = if diagonal_rules {
-        DiagonalRules::add(it, ax, &all, &seen, &inv, self_count, limit, stop)?
+        #[cfg(test)]
+        if per_holder {
+            emit_per_holder_phase(PerHolderPhase::BeforeDiagonalRules);
+        }
+        DiagonalRules::add(
+            it,
+            ax,
+            &all,
+            &seen,
+            &inv,
+            self_count,
+            limit,
+            taken_bytes,
+            stop,
+        )?
     } else {
         Vec::new()
     };
@@ -3574,16 +4138,18 @@ fn active_self_roles(
     if let Some(limit) = limit {
         let mut reads = 0usize;
         let mut tick = |n: usize| {
-            reads += n;
-            if reads.is_multiple_of(256) && stop() {
-                Err(Halt::Stopped)
-            } else {
-                Ok(())
+            reads = reads.saturating_add(n);
+            if reads >= 256 {
+                reads %= 256;
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
             }
+            Ok(())
         };
         let used = it
             .core_bytes()
-            .saturating_add(it.dt_run_static_bytes())
+            .saturating_add(it.dt_run_static_bytes_poll(&mut || tick(1))?)
             .saturating_add(it.dt_run_memo_bytes())
             .saturating_add(ax.bytes_poll(&mut tick)?)
             .saturating_add(out.bytes_poll(&mut tick)?)
@@ -3712,13 +4278,14 @@ impl DiagonalRules<'_> {
         inv: &[Role],
         self_count: bool,
         limit: Option<usize>,
+        extra_live: usize,
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<(Role, Ex, Ex)>, Halt> {
         let mut reads = 0usize;
         let mut tick = |n: usize| {
-            reads += n;
+            reads = reads.saturating_add(n);
             if reads >= 256 {
-                reads = 0;
+                reads %= 256;
                 if stop() {
                     return Err(Halt::Stopped);
                 }
@@ -3733,7 +4300,8 @@ impl DiagonalRules<'_> {
                     seen.capacity(),
                     std::mem::size_of::<(Ex, bool)>(),
                 ))
-                .saturating_add(it.dt_run_static_bytes())
+                .saturating_add(it.dt_run_static_bytes_poll(&mut || tick(1))?)
+                .saturating_add(extra_live)
         } else {
             0
         };
@@ -3850,17 +4418,23 @@ impl DiagonalRules<'_> {
         let Some(limit) = self.limit else {
             return Ok(());
         };
-        let used = self
-            .baseline
-            .saturating_add(self.it.core_bytes())
-            .saturating_add(self.it.dt_run_memo_bytes())
-            .saturating_add(self.subs.capacity() * 8)
-            .saturating_add(self.held)
-            .saturating_add(extra.unwrap_or(usize::MAX));
-        if used > limit {
-            return Err(Halt::Memory(used));
+        let used = extra
+            .and_then(|e| self.baseline.checked_add(e))
+            .and_then(|u| u.checked_add(self.it.core_bytes()))
+            .and_then(|u| u.checked_add(self.it.dt_run_memo_bytes()))
+            .and_then(|u| {
+                u.checked_add(
+                    self.subs
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<(Ex, Ex)>())?,
+                )
+            })
+            .and_then(|u| u.checked_add(self.held));
+        match used {
+            Some(used) if used <= limit => Ok(()),
+            Some(used) => Err(Halt::Memory(used)),
+            None => Err(Halt::Memory(usize::MAX)),
         }
-        Ok(())
     }
 
     fn node(&mut self, node: Node) -> Result<Ex, Halt> {
@@ -3902,6 +4476,7 @@ enum PerHolderPhase {
     RolePassEntry,
     ClassPassEntry,
     ClassAxiom(usize),
+    BeforeDiagonalRules,
 }
 
 #[cfg(test)]
@@ -4429,6 +5004,7 @@ mod tests {
                 &inv,
                 false,
                 Some(cap),
+                0,
                 &|| false,
             ),
             Err(Halt::Memory(used)) if used > cap
@@ -4469,7 +5045,8 @@ mod tests {
                     )
                     + it.dt_run_static_bytes()
             };
-            let res = DiagonalRules::add(&mut it, &mut ax, &out, &seen, &inv, true, cap, &|| false);
+            let res =
+                DiagonalRules::add(&mut it, &mut ax, &out, &seen, &inv, true, cap, 0, &|| false);
             let done = baseline + it.core_bytes() + ax.subs.capacity() * 8;
             (res.map(|c| c.len()), done)
         };
@@ -6097,5 +6674,579 @@ mod tests {
 
         a.extend(b);
         assert_eq!(a.bytes_fast(), a.bytes());
+    }
+
+    #[test]
+    fn bounded_entry_baseline_scan_polls_stop() {
+        use std::cell::Cell;
+
+        let r = self::role("r");
+        let base_owned = [
+            union(),
+            AxiomKind::SubClassOf(c("A"), ClassExpression::ObjectHasSelf(r.clone())),
+            AxiomKind::SubClassOf(
+                c("A"),
+                ClassExpression::ObjectMaxCardinality(2, r.clone(), None),
+            ),
+            AxiomKind::SubClassOf(
+                c("M"),
+                ClassExpression::ObjectMinCardinality(2, r.clone(), Some(Box::new(c("F")))),
+            ),
+        ];
+        let base_axioms: Vec<&AxiomKind> = base_owned.iter().collect();
+
+        // Bounded baseline initialization must poll `stop` across retained `Axioms`
+        // tables instead of walking them unpolled and returning `Halt::Memory` under a
+        // tight cap without observing cancellation.
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let ca = it.class(&Class::new("http://ex.org/A"));
+        let cb = it.class(&Class::new("http://ex.org/B"));
+        for _ in 0..600 {
+            ax.disjoint.push(vec![ca, cb]);
+        }
+        let calls = Cell::new(0usize);
+        let stop_cb = || {
+            let n = calls.get() + 1;
+            calls.set(n);
+            n >= 2
+        };
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            ..Allowed::default()
+        };
+        let err = normalize_within(
+            &base_axioms,
+            &mut it,
+            &mut ax,
+            Some(1),
+            &stop_cb,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            matches!(err, Err(Halt::Stopped)),
+            "expected Halt::Stopped during bounded baseline scan, got {:?} (calls={})",
+            err.err(),
+            calls.get()
+        );
+        assert_eq!(
+            calls.get(),
+            2,
+            "expected entry poll plus one baseline scan poll, got {}",
+            calls.get()
+        );
+    }
+
+    #[test]
+    fn wide_rooted_probe_polls_stop_before_counting_probe() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                PER_HOLDER_PHASE_HOOK.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        let _guard = ClearHook;
+
+        let r = self::role("r");
+        let mut wide_owned = Vec::new();
+        let disjuncts = (0..1000).map(|i| c(&format!("W{i}"))).collect();
+        wide_owned.push(AxiomKind::SubClassOf(
+            c("A"),
+            ClassExpression::ObjectUnionOf(disjuncts),
+        ));
+        wide_owned.push(union());
+        wide_owned.push(AxiomKind::SubClassOf(
+            c("A"),
+            ClassExpression::ObjectHasSelf(r.clone()),
+        ));
+        wide_owned.push(AxiomKind::SubClassOf(
+            c("A"),
+            ClassExpression::ObjectMaxCardinality(2, r.clone(), None),
+        ));
+        wide_owned.push(AxiomKind::SubClassOf(
+            c("M"),
+            ClassExpression::ObjectMinCardinality(2, r.clone(), Some(Box::new(c("F")))),
+        ));
+        let wide_axioms: Vec<&AxiomKind> = wide_owned.iter().collect();
+
+        let stop_flag = Rc::new(Cell::new(false));
+        let probe_visited = Rc::new(Cell::new(0usize));
+        {
+            let stop_flag = Rc::clone(&stop_flag);
+            let probe_visited = Rc::clone(&probe_visited);
+            PER_HOLDER_PHASE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |phase| match phase {
+                    PerHolderPhase::AfterEntryPoll => stop_flag.set(true),
+                    PerHolderPhase::CountingProbe(n) => probe_visited.set(n),
+                    _ => {}
+                }));
+            });
+        }
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let stop_cb = {
+            let stop_flag = Rc::clone(&stop_flag);
+            move || stop_flag.get()
+        };
+        let rooted_allowed = Allowed {
+            counting: true,
+            rooted: true,
+            order: false,
+            ..Allowed::default()
+        };
+        let err = normalize_within(
+            &wide_axioms,
+            &mut it,
+            &mut ax,
+            None,
+            &stop_cb,
+            rooted_allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            matches!(err, Err(Halt::Stopped)),
+            "expected Halt::Stopped inside wide rooted probe, got {:?}",
+            err.err()
+        );
+        assert_eq!(
+            probe_visited.get(),
+            0,
+            "rooted probe must stop inside the wide disjunction before entering counting probe (visited {})",
+            probe_visited.get()
+        );
+
+        // Verify polled individual detection matches `index::holds_individual` on
+        // declarations, anonymous individuals, empty enumerations, and deep nesting > 256.
+        let check_parity = |ax: &AxiomKind, expected: bool| {
+            let mut ticks = 0usize;
+            let polled = super::super::index::holds_individual_poll(ax, &mut || {
+                ticks += 1;
+                Ok::<(), Halt>(())
+            })
+            .unwrap();
+            assert_eq!(polled, expected);
+            assert_eq!(polled, super::super::index::holds_individual(ax));
+            assert!(ticks > 0);
+        };
+        let decl_ind = AxiomKind::Declaration(Entity::NamedIndividual(NamedIndividual::new(
+            "http://ex.org/i1",
+        )));
+        check_parity(&decl_ind, true);
+        let decl_cls = AxiomKind::Declaration(Entity::Class(Class::new("http://ex.org/C")));
+        check_parity(&decl_cls, false);
+        let anon_assert = AxiomKind::ClassAssertion(c("A"), Individual::anonymous("b0"));
+        check_parity(&anon_assert, true);
+        let empty_one_of = AxiomKind::SubClassOf(
+            c("A"),
+            ClassExpression::ObjectOneOf(std::collections::BTreeSet::new()),
+        );
+        check_parity(&empty_one_of, false);
+        let mut deep = ClassExpression::ObjectHasValue(
+            r,
+            Individual::Named(NamedIndividual::new("http://ex.org/i_deep")),
+        );
+        for _ in 0..300 {
+            deep = ClassExpression::ObjectComplementOf(Box::new(deep));
+        }
+        let deep_ax = AxiomKind::SubClassOf(c("A"), deep);
+        check_parity(&deep_ax, true);
+    }
+
+    #[test]
+    fn positive_intersection_scratch_pre_admits_before_allocation() {
+        let r = self::role("r");
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            ..Allowed::default()
+        };
+        let base_axioms = vec![
+            union(),
+            AxiomKind::SubClassOf(c("A"), ClassExpression::ObjectHasSelf(r.clone())),
+            AxiomKind::SubClassOf(
+                c("A"),
+                ClassExpression::ObjectMaxCardinality(2, r.clone(), None),
+            ),
+        ];
+
+        // Positive intersection lowering must pre-admit its exact-capacity `Vec<Ex>`
+        // BEFORE allocating it. Including `owl:Nothing` causes `conj_checked` to return
+        // `BOTTOM` without calling `check_budget` on any child, so only pre-allocation
+        // admission can catch an oversized `es` buffer (4001 * 4 = 16,004 bytes > 12 KiB).
+        let width = 4000usize;
+        let mut inter_set: std::collections::BTreeSet<ClassExpression> =
+            (0..width).map(|i| c(&format!("P{i}"))).collect();
+        inter_set.insert(ClassExpression::Class(Class::nothing()));
+        let mut inter_owned = base_axioms;
+        inter_owned.push(AxiomKind::SubClassOf(
+            c("A"),
+            ClassExpression::ObjectIntersectionOf(inter_set),
+        ));
+        let inter_refs: Vec<&AxiomKind> = inter_owned.iter().collect();
+
+        let mut it_inter = Interner::new();
+        let mut ax_inter = Axioms::default();
+        for i in 0..width {
+            it_inter.class(&Class::new(format!("http://ex.org/P{i}")));
+        }
+        for name in ["A", "B", "C"] {
+            it_inter.class(&Class::new(format!("http://ex.org/{name}")));
+        }
+        let r_prop = ObjectProperty::new("http://ex.org/r");
+        it_inter.role(RoleName::Object(r_prop.clone()));
+        it_inter.role(RoleName::Inverse(r_prop));
+        for k in &inter_refs {
+            it_inter.scope_axiom(k);
+        }
+        it_inter.reserve_nodes(512);
+        let base_inter = it_inter.core_bytes() + ax_inter.bytes();
+        let cap_inter = base_inter + 12 * 1024;
+        let inter_res = normalize_within(
+            &inter_refs,
+            &mut it_inter,
+            &mut ax_inter,
+            Some(cap_inter),
+            &|| false,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            matches!(inter_res, Err(Halt::Memory(used)) if used > cap_inter),
+            "positive intersection scratch vector (16 KiB) must be refused before allocation under cap {cap_inter}, got {:?}",
+            inter_res.err()
+        );
+    }
+
+    #[test]
+    fn owned_expression_payload_charged_during_witness_admission() {
+        let r = self::role("r");
+        let r_prop = ObjectProperty::new("http://ex.org/r");
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            ..Allowed::default()
+        };
+        let base_axioms = vec![
+            union(),
+            AxiomKind::SubClassOf(c("A"), ClassExpression::ObjectHasSelf(r.clone())),
+            AxiomKind::SubClassOf(
+                c("A"),
+                ClassExpression::ObjectMaxCardinality(2, r.clone(), None),
+            ),
+        ];
+
+        // Owned heap payloads kept live during witness construction (such as the cloned
+        // class expression in `DisjointUnion(C_large, [>=64 r.F, G])`) must be charged
+        // alongside witness admission. Pre-interning `C_large` and all scopes isolates
+        // the owned clone from retained interner growth.
+        let large_iri = format!("http://ex.org/Large_{}", "x".repeat(16 * 1024));
+        let large_class = Class::new(large_iri);
+        let short_class = Class::new("http://ex.org/Short");
+        let witness_rhs =
+            ClassExpression::ObjectMinCardinality(MAX_MIN, r.clone(), Some(Box::new(c("F"))));
+
+        let make_du_base = |axioms: &[&AxiomKind]| -> (Interner, Axioms, usize, usize) {
+            let mut it = Interner::new();
+            let ax = Axioms::default();
+            for name in ["A", "B", "C", "F", "G", "Short"] {
+                it.class(&Class::new(format!("http://ex.org/{name}")));
+            }
+            it.class(&large_class);
+            it.role(RoleName::Object(r_prop.clone()));
+            it.role(RoleName::Inverse(r_prop.clone()));
+            for k in axioms {
+                it.scope_axiom(k);
+            }
+            it.reserve_nodes(512);
+            let nodes_before = it.len();
+            let base = it.core_bytes() + ax.bytes();
+            (it, ax, nodes_before, base)
+        };
+
+        let mut short_owned = base_axioms.clone();
+        short_owned.push(AxiomKind::DisjointUnion(
+            short_class,
+            vec![witness_rhs.clone(), c("G")].into(),
+        ));
+        let short_refs: Vec<&AxiomKind> = short_owned.iter().collect();
+        let (mut it_short, mut ax_short, _, base_short) = make_du_base(&short_refs);
+        let short_res = normalize_within(
+            &short_refs,
+            &mut it_short,
+            &mut ax_short,
+            Some(base_short + 18 * 1024),
+            &|| false,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            short_res.as_ref().is_ok_and(|o| o.is_some()),
+            "short DisjointUnion with >=64 witness must fit under base + 18 KiB, got {:?}",
+            short_res.err()
+        );
+
+        let mut large_owned = base_axioms;
+        large_owned.push(AxiomKind::DisjointUnion(
+            large_class.clone(),
+            vec![witness_rhs, c("G")].into(),
+        ));
+        let large_refs: Vec<&AxiomKind> = large_owned.iter().collect();
+        let (mut it_large, mut ax_large, nodes_large_before, base_large) =
+            make_du_base(&large_refs);
+        let cap_large = base_large + 18 * 1024;
+        let large_res = normalize_within(
+            &large_refs,
+            &mut it_large,
+            &mut ax_large,
+            Some(cap_large),
+            &|| false,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            matches!(large_res, Err(Halt::Memory(used)) if used > cap_large),
+            "DisjointUnion with live 16 KiB owned class clone + >=64 witness must refuse under cap {cap_large}, got {:?}",
+            large_res.err()
+        );
+        assert!(
+            it_large.len() < nodes_large_before + 16,
+            "DisjointUnion large-class witness refused only after interning {} extra nodes",
+            it_large.len().saturating_sub(nodes_large_before)
+        );
+
+        // Borrowed large fillers in `SubClassOf(A, >=64 r.F_large)` and
+        // `DisjointUnion(Short, [<=1 r.F_large, G])` are not cloned into scratch buffers,
+        // so pre-interning `F_large` (24 KiB IRI) fits within `base + 18 KiB`.
+        let large_filler_iri = format!("http://ex.org/Filler_{}", "f".repeat(24 * 1024));
+        let large_filler = Class::new(large_filler_iri);
+        let large_filler_witness = ClassExpression::ObjectMinCardinality(
+            MAX_MIN,
+            r.clone(),
+            Some(Box::new(ClassExpression::Class(large_filler.clone()))),
+        );
+        let mut borrowed_owned = vec![
+            union(),
+            AxiomKind::SubClassOf(c("A"), ClassExpression::ObjectHasSelf(r.clone())),
+            AxiomKind::SubClassOf(
+                c("A"),
+                ClassExpression::ObjectMaxCardinality(2, r.clone(), None),
+            ),
+            AxiomKind::SubClassOf(c("A"), large_filler_witness),
+        ];
+        let borrowed_refs: Vec<&AxiomKind> = borrowed_owned.iter().collect();
+        let mut it_bor = Interner::new();
+        let mut ax_bor = Axioms::default();
+        for name in ["A", "B", "C", "G", "Short"] {
+            it_bor.class(&Class::new(format!("http://ex.org/{name}")));
+        }
+        it_bor.class(&large_filler);
+        it_bor.role(RoleName::Object(r_prop.clone()));
+        it_bor.role(RoleName::Inverse(r_prop.clone()));
+        for k in &borrowed_refs {
+            it_bor.scope_axiom(k);
+        }
+        it_bor.reserve_nodes(512);
+        let base_bor = it_bor.core_bytes() + ax_bor.bytes();
+        let bor_res = normalize_within(
+            &borrowed_refs,
+            &mut it_bor,
+            &mut ax_bor,
+            Some(base_bor + 18 * 1024),
+            &|| false,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            bor_res.as_ref().is_ok_and(|o| o.is_some()),
+            "borrowed pre-interned 24 KiB filler in SubClassOf(A, >=64 r.F_large) must not clone F_large, got {:?}",
+            bor_res.err()
+        );
+        borrowed_owned.pop();
+        borrowed_owned.push(AxiomKind::DisjointUnion(
+            Class::new("http://ex.org/Short"),
+            vec![
+                ClassExpression::ObjectMaxCardinality(
+                    1,
+                    r,
+                    Some(Box::new(ClassExpression::Class(large_filler.clone()))),
+                ),
+                c("G"),
+            ]
+            .into(),
+        ));
+        let du_bor_refs: Vec<&AxiomKind> = borrowed_owned.iter().collect();
+        let mut it_du_bor = Interner::new();
+        let mut ax_du_bor = Axioms::default();
+        for name in ["A", "B", "C", "G", "Short"] {
+            it_du_bor.class(&Class::new(format!("http://ex.org/{name}")));
+        }
+        it_du_bor.class(&large_filler);
+        it_du_bor.role(RoleName::Object(r_prop.clone()));
+        it_du_bor.role(RoleName::Inverse(r_prop));
+        for k in &du_bor_refs {
+            it_du_bor.scope_axiom(k);
+        }
+        it_du_bor.reserve_nodes(512);
+        let base_du_bor = it_du_bor.core_bytes() + ax_du_bor.bytes();
+        let du_bor_res = normalize_within(
+            &du_bor_refs,
+            &mut it_du_bor,
+            &mut ax_du_bor,
+            Some(base_du_bor + 18 * 1024),
+            &|| false,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            du_bor_res.as_ref().is_ok_and(|o| o.is_some()),
+            "DisjointUnion with borrowed 24 KiB filler must not clone Multiset<ClassExpression>, got {:?}",
+            du_bor_res.err()
+        );
+    }
+
+    #[test]
+    fn diagonal_rules_budget_charges_live_taken_flags() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                PER_HOLDER_PHASE_HOOK.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        let _guard = ClearHook;
+
+        let r = self::role("r");
+        let r_prop = ObjectProperty::new("http://ex.org/r");
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            ..Allowed::default()
+        };
+
+        let atmost_count = 400usize;
+        let mut unpadded_owned = vec![
+            union(),
+            AxiomKind::SubClassOf(c("A"), ClassExpression::ObjectHasSelf(r.clone())),
+            AxiomKind::SubClassOf(
+                c("M"),
+                ClassExpression::ObjectMinCardinality(2, r.clone(), Some(Box::new(c("F")))),
+            ),
+        ];
+        for i in 0..atmost_count {
+            unpadded_owned.push(AxiomKind::SubClassOf(
+                c("A"),
+                ClassExpression::ObjectMaxCardinality(
+                    1,
+                    r.clone(),
+                    Some(Box::new(c(&format!("Q{i}")))),
+                ),
+            ));
+        }
+
+        let mut padded_owned = unpadded_owned.clone();
+        let decl = AxiomKind::Declaration(Entity::Class(Class::new("http://ex.org/A")));
+        for _ in 0..65_536 {
+            padded_owned.push(decl.clone());
+        }
+        let unpadded_refs: Vec<&AxiomKind> = unpadded_owned.iter().collect();
+        let padded_refs: Vec<&AxiomKind> = padded_owned.iter().collect();
+
+        let make_base = |axioms: &[&AxiomKind]| -> (Interner, Axioms, usize) {
+            let mut it = Interner::new();
+            let ax = Axioms::default();
+            for name in ["A", "B", "C", "M", "F"] {
+                it.class(&Class::new(format!("http://ex.org/{name}")));
+            }
+            for i in 0..atmost_count {
+                it.class(&Class::new(format!("http://ex.org/Q{i}")));
+            }
+            it.role(RoleName::Object(r_prop.clone()));
+            it.role(RoleName::Inverse(r_prop.clone()));
+            for k in axioms {
+                it.scope_axiom(k);
+            }
+            it.reserve_nodes(2048);
+            let base = it.core_bytes() + ax.bytes();
+            (it, ax, base)
+        };
+
+        // 1. Without the 64 KiB `taken` padding, the entire pass including
+        // `DiagonalRules::add` fits under `base + 100 KiB`.
+        let (mut it_unpad, mut ax_unpad, base_unpad) = make_base(&unpadded_refs);
+        let unpad_res = normalize_within(
+            &unpadded_refs,
+            &mut it_unpad,
+            &mut ax_unpad,
+            Some(base_unpad + 100 * 1024),
+            &|| false,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            unpad_res.as_ref().is_ok_and(|o| o.is_some()),
+            "unpadded self-count pass must fit under base + 100 KiB, got {:?}",
+            unpad_res.err()
+        );
+
+        // 2. With 65,536 skipped declarations keeping `taken` (~64 KiB) alive into
+        // `DiagonalRules::add`, `base + 100 KiB` allows normalization and
+        // `active_self_roles` to pass, then fails at diagonal construction.
+        let reached_diagonal = Rc::new(Cell::new(false));
+        {
+            let reached = Rc::clone(&reached_diagonal);
+            PER_HOLDER_PHASE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |phase| {
+                    if phase == PerHolderPhase::BeforeDiagonalRules {
+                        reached.set(true);
+                    }
+                }));
+            });
+        }
+        let (mut it_pad, mut ax_pad, base_pad) = make_base(&padded_refs);
+        let cap_pad = base_pad + 100 * 1024;
+        let pad_res = normalize_within(
+            &padded_refs,
+            &mut it_pad,
+            &mut ax_pad,
+            Some(cap_pad),
+            &|| false,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            reached_diagonal.get(),
+            "padded pass must pass normalization and reach DiagonalRules::add under cap {cap_pad}; err={:?}",
+            pad_res.err()
+        );
+        assert!(
+            matches!(pad_res, Err(Halt::Memory(used)) if used > cap_pad),
+            "DiagonalRules::add must charge live taken flags (~64 KiB) and refuse under cap {cap_pad}, got {:?}",
+            pad_res.err()
+        );
     }
 }
