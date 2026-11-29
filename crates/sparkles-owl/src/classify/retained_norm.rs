@@ -72,6 +72,10 @@ thread_local! {
     /// individual counts as out of step with the held axioms, as a base whose met
     /// individuals differ from those its axioms name does.
     pub(super) static INEXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by a test to make runs on this thread read every axiom, as a run whose scan
+    /// for interchangeable class assertions the budget refuses does.
+    pub(super) static NO_INTERCHANGE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// What [`PREMISE`] records of a normalization of premises.
@@ -224,6 +228,11 @@ pub(super) struct RetainedNorm {
     /// `individuals` holds the met flags and an edit that names an individual
     /// normalizes every axiom
     individuals_exact: bool,
+    /// whether the run that kept the state read a list without the class assertions
+    /// that another one stands for (roadmap item 1281), which a patch over the list
+    /// of a later run needs to match, since an edit that patches names no anonymous
+    /// individual and so leaves the same assertions out (roadmap item 1365)
+    pub(super) filtered: bool,
 }
 
 /// Whether the normalized delta holds only what a class axiom or an assertion about
@@ -852,6 +861,7 @@ impl RetainedNorm {
             mentions,
             individuals,
             individuals_exact: exact,
+            filtered: false,
         }))
     }
 

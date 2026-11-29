@@ -4039,6 +4039,10 @@ fn interchangeable<'a>(
             _ => None,
         }
     }
+    #[cfg(test)]
+    if retained_norm::NO_INTERCHANGE.with(|c| c.get()) {
+        return Ok((None, 0));
+    }
     let mut n = 0usize;
     for (i, k) in axioms.iter().enumerate() {
         if i % POLL_AXIOMS == 0 {
@@ -8995,6 +8999,9 @@ impl Saturation {
             &self.interner,
             limits,
         )?;
+        if let Some(r) = &mut self.retained_norm {
+            r.filtered = self.source_len.is_some();
+        }
         Ok(())
     }
 
@@ -9247,7 +9254,7 @@ impl Saturation {
             && outside.is_empty()
             && reduction.is_none()
             && !self.hide_internal
-            && self.source_len.is_none()
+            && r.filtered == self.source_len.is_some()
             && d.changes.added.len() + d.changes.removed.len() <= patch_bound(axioms.len())
             && d.changes
                 .added
@@ -9875,8 +9882,7 @@ impl Saturation {
             && ax.dl.is_none()
             && outside.is_empty()
             && reduction.is_none()
-            && !self.hide_internal
-            && self.source_len.is_none();
+            && !self.hide_internal;
         // A patched run patches the last run's index in place with the edit, and a run
         // that keeps or patches the normalized axioms keeps the counts that a later patch
         // reads (roadmap item 1365). A patch that the counts do not cover builds the
@@ -10833,12 +10839,17 @@ impl Saturation {
         // index with a new one (roadmap item 1365). Its build hands the last index back
         // untouched when it does not patch, and the run compares the two then. A base
         // whose tables the patch does not cover, such as one with top roles, compares.
+        // A run over a list without the class assertions that another one stands for
+        // patches a state that a run over such a list kept, since an edit that patches
+        // names no anonymous individual and leaves the same assertions out.
         let patch_diff = el_index_diff
             && reduction.is_none()
             && outside.is_empty()
             && !self.hide_internal
-            && self.source_len.is_none()
-            && self.retained_norm.is_some()
+            && self
+                .retained_norm
+                .as_ref()
+                .is_some_and(|r| r.filtered == self.source_len.is_some())
             && self
                 .index
                 .as_ref()

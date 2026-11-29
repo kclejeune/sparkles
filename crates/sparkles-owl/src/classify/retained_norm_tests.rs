@@ -113,7 +113,14 @@ fn met_ids(m: &[bool]) -> Vec<usize> {
 /// Compares the kept state of `sat` with a normalization of every axiom of `now` over
 /// the same interner.
 fn oracle(sat: &mut Saturation, now: &[AxiomKind]) {
-    let refs: Vec<&AxiomKind> = now.iter().collect();
+    let all: Vec<&AxiomKind> = now.iter().collect();
+    // the list that a kept run reads, without the class assertions that another one
+    // stands for (roadmap item 1281)
+    let (list, _) = interchangeable(&all, 0, &lim(1)).unwrap();
+    let filtered = list.is_some();
+    let refs = list.unwrap_or(all);
+    let source = sat.source_len;
+    sat.source_len = filtered.then_some(now.len());
     assert!(
         sat.retained_norm.is_some(),
         "the run keeps its normalized axioms"
@@ -232,9 +239,11 @@ fn oracle(sat: &mut Saturation, now: &[AxiomKind]) {
     let (fresh_counts, fresh_exact) = fresh.individual_counts();
     assert_eq!(exact, fresh_exact, "exact individual counts");
     assert_eq!(trim(counts), trim(fresh_counts), "individual counts");
+    assert_eq!(kept.filtered, filtered, "the state follows the list");
     sat.retained_norm = Some(kept);
     drop(ix_a);
     sat.index = orig;
+    sat.source_len = source;
 }
 
 /// Runs the edits `steps` from `base`, checking every step against a fresh run and the
@@ -3359,4 +3368,123 @@ fn a_refusal_inside_the_read_of_the_individuals_starts_again() {
         patched_invalidations() > read,
         "the edits after it read their changes from the patch"
     );
+}
+
+/// A base with lone class assertions of anonymous individuals that stand for one
+/// another, which a run leaves out of the list it reads (roadmap item 1281), beside
+/// named individuals.
+const REIFIED: &str = "SubClassOf(:A :B)\n\
+    ClassAssertion(:A _:x1)\n\
+    ClassAssertion(:A _:x2)\n\
+    ClassAssertion(:A _:x3)\n\
+    ClassAssertion(:C _:y1)\n\
+    ClassAssertion(:C _:y2)\n\
+    ClassAssertion(:B :a)\n\
+    ObjectPropertyAssertion(:p :a :b)";
+
+fn reified_with(lines: &[&str]) -> String {
+    let mut s = REIFIED.to_string();
+    for l in lines {
+        s.push('\n');
+        s.push_str(l);
+    }
+    s
+}
+
+/// Over a list that leaves out interchangeable class assertions, edits of class axioms
+/// and of assertions about named individuals patch the kept state and the index, while
+/// edits of the anonymous assertions, which can change what the list leaves out,
+/// normalize every axiom, and the runs answer as fresh ones, at one and four threads
+/// (roadmap item 1365).
+#[test]
+fn edits_beside_interchangeable_assertions_patch() {
+    let base = kinds(REIFIED);
+    let refs: Vec<&AxiomKind> = base.iter().collect();
+    let (list, _) = interchangeable(&refs, 0, &lim(1)).unwrap();
+    assert_eq!(
+        list.map(|l| base.len() - l.len()),
+        Some(3),
+        "the run leaves three assertions out"
+    );
+    let patched = [
+        reified_with(&["SubClassOf(:H :A)"]),
+        reified_with(&["SubClassOf(:H :A)", "ClassAssertion(:H :g)"]),
+        reified_with(&["ClassAssertion(:H :g)", "ObjectPropertyAssertion(:p :g :a)"]),
+        reified_with(&["ObjectPropertyAssertion(:p :g :a)", "SubClassOf(:C :B)"]),
+    ];
+    let steps: Vec<&str> = patched.iter().map(String::as_str).collect();
+    for threads in [1, 4] {
+        let start = patched_invalidations();
+        let (norm, ix) = index_sequence(REIFIED, &steps, threads);
+        assert_eq!(norm, steps.len() - 1, "{threads}: the edits patch");
+        assert_eq!(ix, norm, "{threads}: every patched state patches the index");
+        assert!(
+            patched_invalidations() - start >= ix,
+            "{threads}: the patched runs read their changes from the patch"
+        );
+    }
+    // edits of the anonymous assertions: the one that stands for the others goes while
+    // others stay, one that is left out goes, one with a lesser label comes, and one
+    // that another axiom names, which no longer stands for the others
+    let (mut sat, warm) = kept(REIFIED);
+    let anonymous = [
+        reified_with(&["SubClassOf(:H :A)"]).replace("ClassAssertion(:A _:x1)\n", ""),
+        reified_with(&["SubClassOf(:H :A)"])
+            .replace("ClassAssertion(:A _:x1)\n", "")
+            .replace("ClassAssertion(:A _:x3)\n", ""),
+        reified_with(&["SubClassOf(:H :A)", "ClassAssertion(:A _:x0)"]),
+        reified_with(&["SubClassOf(:H :A)", "ObjectPropertyAssertion(:p :a _:y1)"]),
+    ];
+    let mut held = warm;
+    for (i, step) in anonymous.iter().enumerate() {
+        let now = kinds(step);
+        let p = patches();
+        edit(&mut sat, &held, &now, 1);
+        assert_eq!(patches(), p, "anonymous step {i} normalizes every axiom");
+        // a class edit after it patches again
+        let mut text = step.clone();
+        text.push_str("\nSubClassOf(:I :H)");
+        let then = kinds(&text);
+        edit(&mut sat, &now, &then, 1);
+        let p = patches();
+        edit(&mut sat, &then, &now, 1);
+        assert_eq!(
+            patches(),
+            p + 1,
+            "the class edits after anonymous step {i} patch"
+        );
+        oracle(&mut sat, &now);
+        held = now;
+    }
+}
+
+/// A state kept over every axiom does not patch a run over a list that leaves
+/// interchangeable assertions out, nor the reverse, and the runs answer as fresh ones.
+#[test]
+fn a_state_kept_over_another_list_is_not_patched() {
+    let (mut sat, warm) = kept(REIFIED);
+    assert!(sat.retained_norm.as_ref().unwrap().filtered);
+    let now = kinds(&reified_with(&["SubClassOf(:H :A)", "SubClassOf(:I :H)"]));
+    let p = patches();
+    {
+        let _all = retained_norm::Scoped::set(&retained_norm::NO_INTERCHANGE, true);
+        edit(&mut sat, &warm, &now, 1);
+    }
+    assert_eq!(
+        patches(),
+        p,
+        "a run over every axiom does not patch a filtered state"
+    );
+    assert!(sat.retained_norm.as_ref().is_some_and(|r| !r.filtered));
+    let then = kinds(&reified_with(&["SubClassOf(:H :A)"]));
+    edit(&mut sat, &now, &then, 1);
+    assert_eq!(
+        patches(),
+        p,
+        "a filtered run does not patch a state over every axiom"
+    );
+    assert!(sat.retained_norm.as_ref().is_some_and(|r| r.filtered));
+    edit(&mut sat, &then, &now, 1);
+    assert_eq!(patches(), p + 1, "the next run over the same list patches");
+    oracle(&mut sat, &now);
 }
