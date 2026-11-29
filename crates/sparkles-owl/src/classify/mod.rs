@@ -10541,8 +10541,15 @@ impl Saturation {
             let scan_t0 = Instant::now();
             let scanned = scan_outside_el(axioms, threads_of(limits));
             let mut has_disj = false;
+            let mut horn_steps = 0usize;
             for &(i, _) in &scanned {
-                match dl::is_horn_polled(axioms[i], &mut || poll(limits)) {
+                match dl::is_horn_polled(axioms[i], &mut || {
+                    horn_steps += 1;
+                    if horn_steps.is_multiple_of(RANGE_POLL_STEP) {
+                        poll(limits)?;
+                    }
+                    Ok(())
+                }) {
                     Ok(true) => {}
                     Ok(false) => {
                         has_disj = true;
