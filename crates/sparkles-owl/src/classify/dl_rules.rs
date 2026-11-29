@@ -4561,7 +4561,8 @@ fn single_fits(lists: &[Vec<Side>]) -> bool {
 /// record and the lists of [`fold`]'s steps. The conclusion is the one [`fold`] derives,
 /// and the run's bounds are checked at the same choices, one for each list and one for
 /// the conclusion. `guard` is charged with the vectors at their grown size, and with the
-/// old buffers too while they grow. The charge at entry is never below the slot that
+/// old buffers too while they grow, and a union that repeats literals is moved to buffers
+/// of its length before the deriver takes it. The charge at entry is never below the slot that
 /// [`fold`]'s entry charges, so that a product without literals still meets the bounds
 /// that a nonzero charge checks, such as a stepped run's local bound on its work.
 #[allow(clippy::too_many_arguments)]
@@ -4622,6 +4623,26 @@ fn fold_single<S: Sink, D: Deriver>(
     base.0.dedup();
     base.1.sort_unstable();
     base.1.dedup();
+    // a union that repeats literals moves to buffers of its length before delivery, as
+    // fold's steps make each candidate from the union without repeats, so that the
+    // conclusion's charge while the deriver stores it is no larger than fold's
+    if base.0.len() < base.0.capacity() || base.1.len() < base.1.capacity() {
+        let Some(need) = (base.0.len() + base.1.len())
+            .checked_mul(LIT)
+            .and_then(|n| n.checked_add(held(&base)))
+        else {
+            guard.speculative_overflow();
+            mark_interrupted(st);
+            return false;
+        };
+        if !guard.ensure_admitted(need) {
+            mark_interrupted(st);
+            return false;
+        }
+        base.0.shrink_to_fit();
+        base.1.shrink_to_fit();
+        guard.release_to(held(&base));
+    }
     emit(ix, st, base, rule, root, trace, guard, deriver);
     if guard.stopped() {
         mark_interrupted(st);
@@ -9535,6 +9556,57 @@ mod tests {
         let got = folded(&lists, &mut out);
         assert_eq!(got, vec![side(&lits).1]);
         assert_eq!(out.reserved, out.released);
+    }
+
+    /// Item 712: a product of single premises whose first premise repeats the base delivers
+    /// its conclusion in buffers of the union's length, as [`fold`]'s steps do, so that a
+    /// deriver that stores it within a budget that fits those steps also fits the fast
+    /// fold. The base and the first premise hold the same 256 literals and the second
+    /// premise none, and the deriver asks for 12 KiB under a 15 KiB budget, which the
+    /// buffers grown for 512 literals would pass.
+    #[test]
+    fn a_product_of_single_premises_delivers_its_union_without_repeats() {
+        struct Store12(std::cell::Cell<Option<bool>>);
+        impl Deriver for Store12 {
+            fn derive<S: Sink>(&self, _: &Index, _: &mut State, s: Side, out: &mut S) {
+                assert_eq!(s.1.len(), 256);
+                let ok = out.admit_data(12 * 1024);
+                if ok {
+                    out.release_data(12 * 1024);
+                }
+                self.0.set(Some(ok));
+            }
+        }
+        let ix = index();
+        let lits: Vec<Ex> = (1..=256).collect();
+        let fast = vec![vec![side(&lits)], vec![side(&[])]];
+        // a second copy of the empty premise keeps the same product on fold's steps
+        let general = vec![vec![side(&lits)], vec![side(&[]), side(&[])]];
+        assert!(single_fits(&fast));
+        assert!(!single_fits(&general));
+        for (case, lists) in [("fast", &fast), ("general", &general)] {
+            let mut out = Charges {
+                budget: Some(15 * 1024),
+                ..Charges::default()
+            };
+            let derive = Store12(std::cell::Cell::new(None));
+            assert!(
+                fold(
+                    &ix,
+                    &mut State::default(),
+                    lists,
+                    side(&lits),
+                    "test",
+                    false,
+                    false,
+                    &mut out,
+                    &derive
+                ),
+                "{case}"
+            );
+            assert_eq!(derive.0.get(), Some(true), "{case}: the deriver's charge");
+            assert_eq!(out.reserved, out.released, "{case}");
+        }
     }
 
     /// Item 712: a product of single premises without literals charges its entry as

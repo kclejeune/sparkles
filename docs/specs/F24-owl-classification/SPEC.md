@@ -2100,11 +2100,13 @@ the store's byte count carries. A product whose lists each hold one premise, 68%
 BioTop's products, has one choice, and `fold_single` builds it in the base's own
 vectors without the candidate vectors, recorded copies and step lists of the general
 steps. It counts the same choices between checks of the run's bounds as the general
-steps do, and its charge at entry is never below that of the general steps, so a
-product without literals meets the same bounds. It takes only products whose premises
-after the first hold at most `size_of::<Side>()` bytes of literals. Its peak is then
-within the general steps' first admission, and a product whose later premises repeat
-many literals takes the general steps, which remove repeats after every list. The search
+steps do. Its charge at entry is at least `size_of::<Side>()`, so a product without
+literals still makes the nonzero reservation that checks the run's bounds. It takes only
+products whose premises after the first hold at most `size_of::<Side>()` bytes of
+literals. Its peak is then within the general steps' first admission of a candidate, and
+a product whose later premises repeat many literals takes the general steps, which
+remove repeats after every list. A union that repeats literals moves to buffers of its
+length before the deriver stores it, as the general steps deliver it. The search
 for a subsuming clause already runs before the store builds a clause, since item 1291,
 and a quarter of BioTop's new clauses end there. On one thread on a Boat worker the two
 changes leave BioTop's instructions 3.1% lower, ore_ont_6485's 5.7% lower and
