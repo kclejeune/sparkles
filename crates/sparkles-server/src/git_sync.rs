@@ -920,25 +920,11 @@ struct ManualRunQuery {
     git_ref: String,
 }
 
-/// The payload digest of a manual run of `remote` and `full_ref` that `requester` asked
-/// for, as the job ledger records it.
-fn manual_payload_digest(remote: &str, full_ref: &str, requester: &str) -> ApiResult<String> {
-    let payload = serde_json::to_value(GitImportJobPayload {
-        remote: remote.to_string(),
-        git_ref: full_ref.to_string(),
-        requested_by: Some(requester.to_string()),
-        expected_sha: None,
-    })
-    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(sparkles::jobs::digest_hex(&sparkles::jobs::canonical_json(
-        &payload,
-    )))
-}
-
 /// `GET /$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`: a manual sync's run, for the
-/// caller who asked for it and for admins of the whole dataset. The run is recognized by
-/// its payload digest, which only the requester's own principal reproduces, so other
-/// callers and webhook runs answer `404`.
+/// caller who asked for it and for admins of the whole dataset. The run must be a manual
+/// trigger of this remote and ref, as its stored payload records, so webhook runs and
+/// runs of other remotes or refs answer `404` to every caller, and so does the run of
+/// another requester to a caller who is not an admin.
 async fn get_manual_run(
     State(st): St,
     Path((name, remote, run)): Path<(String, String, String)>,
@@ -951,13 +937,31 @@ async fn get_manual_run(
     let full = canonical_git_ref(&q.git_ref).map_err(|_| not_found())?;
     let everywhere = p.admin_everywhere(&name);
     let requester = crate::evidence::principal_iri(&p);
-    let digest = manual_payload_digest(&remote, &full, requester.as_str())?;
-    let view = blocking(move || Ok(ds.dataset.jobs().get(id, &submitter())?)).await?;
-    let Some(view) = view else {
+    let found = blocking(move || {
+        let jobs = ds.dataset.jobs();
+        let Some(view) = jobs.get(id, &submitter())? else {
+            return Ok(None);
+        };
+        let payload = jobs.payload(id, &submitter())?;
+        Ok(Some((view, payload)))
+    })
+    .await?;
+    let Some((view, Some(payload))) = found else {
         return Err(not_found());
     };
-    let ours = view.kind == KIND_GIT_IMPORT && view.principal == GIT_IMPORT_SUBMITTER;
-    if !ours || !(everywhere || view.payload_digest == digest) {
+    if view.kind != KIND_GIT_IMPORT || view.principal != GIT_IMPORT_SUBMITTER {
+        return Err(not_found());
+    }
+    let Ok(payload) = serde_json::from_value::<GitImportJobPayload>(payload) else {
+        return Err(not_found());
+    };
+    let Some(requested_by) = payload.requested_by.as_deref() else {
+        return Err(not_found());
+    };
+    if payload.remote != remote || payload.git_ref != full {
+        return Err(not_found());
+    }
+    if !(everywhere || requested_by == requester.as_str()) {
         return Err(not_found());
     }
     Ok(Json(json!(view)))
@@ -1500,22 +1504,11 @@ fn run_job(
         Err(why) => return fail_now(why),
     };
 
-    // Before each dataset change the lease is renewed, which also fails when the run was
-    // cancelled or its lease expired, and the renewed version is the one later
-    // publication and failure expect.
-    let (run, token) = (job.run, job.token.clone());
-    let renew_jobs = ds.jobs();
-    let renew_version = Arc::clone(version);
-    let hook = GitEffectHook(Arc::new(move |_stage: GitImportStage| {
-        let v = renew_version.load(Ordering::Acquire);
-        match renew_jobs.renew(run, &token, None, Some(v), &worker()) {
-            Ok(r) => {
-                renew_version.store(r.version, Ordering::Release);
-                Ok(())
-            }
-            Err(e) => Err(GitError::Aborted(format!("the run's lease is gone: {e}"))),
-        }
-    }));
+    // Before each dataset change, and while a long preparation runs, the lease is
+    // renewed, which also fails when the run was cancelled or its lease expired, and the
+    // renewed version is the one later publication and failure expect. Right before a
+    // change publishes the lease is checked again without writing.
+    let hook = lease_hook(ds.jobs(), job.run, job.token.clone(), Arc::clone(version));
     let opts = GitImportOptions {
         remote: payload.remote.clone(),
         git_ref: full,
@@ -1550,6 +1543,31 @@ fn run_job(
             }
         }
     }
+}
+
+/// The import hook of a run's lease: [`GitImportStage::Publish`] checks the lease without
+/// writing, since that stage runs inside a commit and with target `main` under the
+/// writer that a renewal needs, and every other stage renews it.
+fn lease_hook(
+    jobs: sparkles::jobs::Jobs,
+    run: Uuid,
+    token: String,
+    version: Arc<AtomicU64>,
+) -> GitEffectHook {
+    GitEffectHook(Arc::new(move |stage: GitImportStage| {
+        let v = version.load(Ordering::Acquire);
+        let lost = |e: sparkles::Error| GitError::Aborted(format!("the run's lease is gone: {e}"));
+        if stage == GitImportStage::Publish {
+            return jobs
+                .check_lease_live(run, &token, Some(v), &worker())
+                .map_err(lost);
+        }
+        let r = jobs
+            .renew(run, &token, None, Some(v), &worker())
+            .map_err(lost)?;
+        version.store(r.version, Ordering::Release);
+        Ok(())
+    }))
 }
 
 fn truncate_diagnostic(s: &str) -> String {
@@ -2391,6 +2409,21 @@ datasets = {{ vocab = "write" }}
         let wrong_ref = loc.replace("ref=refs/heads/main", "ref=refs/heads/other");
         let (s, _, _) = call(&srv.app, "GET", &wrong_ref, &basic("full"), Vec::new()).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
+        // Astra r3 6: the coordinates bind an admin too, and a webhook run is no manual run
+        let wrong_remote = loc.replace("/remotes/origin/", "/remotes/other/");
+        for uri in [&wrong_ref, &wrong_remote] {
+            let (s, j, _) = call(&srv.app, "GET", uri, &basic("admin"), Vec::new()).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{uri}: {j}");
+        }
+        let head = run_git_head(&_src.repo);
+        let (s, hook, _) = push(&srv.app, "origin", &head, "r3-admin").await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{hook}");
+        let hook_run = format!(
+            "/$/git-sync/vocab/remotes/origin/runs/{}?ref=refs/heads/main",
+            hook["run"].as_str().unwrap()
+        );
+        let (s, j, _) = call(&srv.app, "GET", &hook_run, &basic("admin"), Vec::new()).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{j}");
         // Astra r2 2: an admin of `main` alone cannot configure remotes
         let body = json!({ "formatVersion": 1, "remotes": { "origin": remote("r") } }).to_string();
         let (s, j, _) = call(
@@ -2403,5 +2436,57 @@ datasets = {{ vocab = "write" }}
         .await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
         assert_eq!(j["code"], "git-sync-needs-full-admin", "{j}");
+    }
+
+    /// Astra r3 3: the run's hook renews its lease before a change, checks it without
+    /// writing right before a change publishes, and fails both once the run is cancelled.
+    #[tokio::test]
+    async fn the_lease_hook_renews_and_checks_without_writing() {
+        let srv = server();
+        let _src = Source::new(srv.root.path(), "r", &[quad("http://example.org/a", "a")]);
+        let (s, j) = put_config(&srv.app, json!({ "origin": remote("r") })).await;
+        assert_eq!(s, StatusCode::OK, "{j}");
+        let (s, j, _) = call(
+            &srv.app,
+            "POST",
+            "/$/git-sync/vocab/remotes/origin/sync",
+            &[],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+        let ds = srv.state.get("vocab").unwrap().dataset.clone();
+        let defs: Vec<String> = ds
+            .jobs()
+            .settings()
+            .unwrap()
+            .settings
+            .definitions
+            .iter()
+            .filter(|(_, d)| d.kind == KIND_GIT_IMPORT)
+            .map(|(n, _)| n.clone())
+            .collect();
+        let job = ds
+            .jobs()
+            .claim(&defs, &worker())
+            .unwrap()
+            .expect("a due run");
+        let version = Arc::new(AtomicU64::new(job.version));
+        let hook = lease_hook(ds.jobs(), job.run, job.token.clone(), Arc::clone(&version));
+        let head = ds.store().head_commit().seq;
+        (hook.0)(GitImportStage::Publish).unwrap();
+        assert_eq!(
+            ds.store().head_commit().seq,
+            head,
+            "the check writes nothing"
+        );
+        (hook.0)(GitImportStage::TrackingCommit).unwrap();
+        assert!(version.load(Ordering::Acquire) > job.version, "renewed");
+        (hook.0)(GitImportStage::Publish).unwrap();
+        ds.jobs().cancel(job.run, &submitter()).unwrap();
+        for stage in [GitImportStage::Publish, GitImportStage::Merge] {
+            let e = (hook.0)(stage).unwrap_err();
+            assert_eq!(e.code(), "aborted", "{stage:?}: {e}");
+        }
     }
 }

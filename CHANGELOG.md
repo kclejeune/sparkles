@@ -11,7 +11,11 @@ target's empty genesis commit, so a first import adds data to a populated target
 deletes none, and a cloned or restored dataset, whose first commit holds its data, refuses
 to start one. Imports merge into a target branch with F09 under the `none`, `fast-forward` or
 `merge` policy, and repeated fast-forward syncs succeed while the target has no change of
-its own. Branch names under `git/` are reserved for the importer and make `branches.json`
+its own. That check runs inside the F09 merge through the new
+`MergeOptions::require_unchanged_target`, under the target's writer and by stored quad
+identity, so a target that replaced a blank node with an isomorphic copy is refused. It
+compares the commits' quad counts before it reads any change and holds at most twice the
+base's quad keys. Branch names under `git/` are reserved for the importer and make `branches.json`
 format 4.
 
 The server configures remotes in a versioned `git-sync.json` through
@@ -21,7 +25,11 @@ deliveries by their signed content. The manual sync route needs unrestricted wri
 F09's merge grants, and configuring remotes needs admin on every branch and graph. Runs
 execute as `git-import` durable jobs, which only the server submits and claims and no
 schedule stages, through a dispatcher that also resumes work after a restart. Git
-commands run in their own process groups under a deadline that bounds the import.
+commands run in their own process groups under a deadline that bounds the import, and on
+Unix their output is read without blocking and closed at return, so a helper that leaves
+the group cannot keep a reader alive. A fetch from a configured remote goes to the URL that
+was looked up. The worker renews its lease while it extracts a large tree and checks the
+live attempt without writing right before each dataset change publishes.
 
 ### Deferred marker notices in rooted classification
 

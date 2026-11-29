@@ -2813,3 +2813,81 @@ fn a_state_belongs_to_its_own_branch_of_its_open_family_only() {
     assert!(!copy.holds_state(&mine));
     assert!(copy.holds_state(&theirs));
 }
+
+/// Astra r3 1, 2 and 7: a merge that requires an unchanged target runs over a target
+/// whose head is a later commit with no net change, and refuses a target whose quads
+/// changed by count or by stored identity, a relabelled blank node included.
+#[test]
+fn unchanged_target_merges_only_over_the_base_quads() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    apply(&dev, "+_:x <urn:p> <urn:o> .");
+    assert!(merged(merge(&s, "dev", "main", &Default::default())).fast_forward);
+    apply(&dev, "+<urn:c> <urn:p> <urn:x> .");
+    let ff_only = MergeOptions {
+        ff_only: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        code(&s.merge("dev", "main", &ff_only).unwrap_err()),
+        "not-fast-forward"
+    );
+    let unchanged = MergeOptions {
+        require_unchanged_target: true,
+        ..Default::default()
+    };
+    merged(merge(&s, "dev", "main", &unchanged));
+    assert_eq!(dump(&s), dump(&dev));
+
+    // main replaces the blank node with a fresh one, and dev deletes the quad
+    let line = dump(&s)
+        .into_iter()
+        .find(|l| l.contains("<urn:p> <urn:o>"))
+        .unwrap();
+    let label = line.split_whitespace().next().unwrap().to_string();
+    assert!(label.starts_with("_:"), "{line}");
+    apply(
+        &s,
+        &format!("-{label} <urn:p> <urn:o> .\n+_:fresh <urn:p> <urn:o> ."),
+    );
+    let relabelled = dump(&s);
+    assert_ne!(
+        relabelled,
+        dump(&dev),
+        "the relabel is a change by identity"
+    );
+    assert_eq!(relabelled.len(), dump(&dev).len());
+    apply(&dev, &format!("-{label} <urn:p> <urn:o> ."));
+    // the target holds as many quads as the base, yet differs from it by identity
+    let base = dump(&dev).len() + 1;
+    assert_eq!(relabelled.len(), base);
+    let e = s.merge("dev", "main", &unchanged).unwrap_err();
+    assert_eq!(code(&e), "not-fast-forward", "{e}");
+    assert!(e.to_string().contains("differ by identity"), "{e}");
+    let bounded = MergeOptions {
+        max_quads: 1,
+        ..unchanged.clone()
+    };
+    let e = s.merge("dev", "main", &bounded).unwrap_err();
+    assert!(e.to_string().contains("more than 1 quads differ"), "{e}");
+    assert_eq!(dump(&s), relabelled);
+
+    // a target of another size is refused by the counts of the commit records
+    apply(&s, "+<urn:extra> <urn:p> <urn:x> .");
+    let e = s.preview_merge("dev", "main", &unchanged).unwrap_err();
+    assert_eq!(code(&e), "not-fast-forward", "{e}");
+    assert!(e.to_string().contains("quads and the merge base"), "{e}");
+    for o in [
+        MergeOptions {
+            squash: true,
+            ..unchanged.clone()
+        },
+        MergeOptions {
+            replay: true,
+            ..unchanged.clone()
+        },
+    ] {
+        assert!(s.merge("dev", "main", &o).is_err());
+    }
+}

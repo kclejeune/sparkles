@@ -16030,12 +16030,16 @@ net-change commit and can merge it into a target branch with F09. The tracking b
 starts at the target's empty genesis commit, so it holds only what the repository holds,
 and a first merge into a populated target adds the repository's data. Later imports
 delete what the repository deleted. A merge with `onConflict: theirs` also replaces the
-target's own values in the cells where they conflict with the repository's. The first
-commit of a cloned or restored dataset already holds its data, so such a dataset cannot
-start a tracking branch, and the import refuses with `tracking-base-not-empty` before it
-creates one. The `fast-forward` policy merges while
-the target has no change of its own since the last import, which suits a dataset that
-mirrors its repository. The `merge` policy runs a three-way merge, which suits a target
+target's own values in the cells where they conflict with the repository's. A tracking branch
+starts only from a first commit of the target that the import can read and that holds no
+quads. A first commit that holds quads, as a clone's does, refuses with
+`tracking-base-not-empty`, and one that history can no longer reconstruct refuses with
+`history-unavailable`, both before the branch is created. A restore keeps its commit
+sequence, so it starts a tracking branch only when its first commit is still readable and
+empty. The `fast-forward` policy merges while the target holds exactly the quads of the
+last import, compared by stored identity, which suits a dataset that mirrors its
+repository. A target that replaced a blank node, even with an isomorphic copy, has changed
+and refuses with `not-fast-forward`. The `merge` policy runs a three-way merge, which suits a target
 that also takes other writes. Prefixes stay on the tracking branch, since F09 merges
 quads only.
 

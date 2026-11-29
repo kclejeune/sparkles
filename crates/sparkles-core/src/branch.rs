@@ -285,6 +285,15 @@ pub struct Resolution {
 pub struct MergeOptions {
     /// refuse anything but a fast-forward
     pub ff_only: bool,
+    /// Refuse with `not-fast-forward` unless the target holds exactly the merge base's
+    /// quads, judged by stored quad identity, so that a relabelled blank node counts as
+    /// a change. Unlike `ff_only` it accepts a target whose head is a later commit with
+    /// no net change, such as the merge commit an earlier fast-forward recorded. It
+    /// needs one real merge base. The quad counts of the two commits are compared
+    /// first, and the target's changes are then read under a bound of twice the base's
+    /// quads, past which the merge is refused. It cannot be combined with `squash` or
+    /// `replay`.
+    pub require_unchanged_target: bool,
     /// apply the source's changes as one commit that records no second parent, so the
     /// target does not descend from the source afterwards
     pub squash: bool,

@@ -562,6 +562,35 @@ impl Store {
                     format!("{target} has moved since the merge base; this is not a fast-forward"),
                 ));
             }
+            if o.require_unchanged_target && !ff {
+                if virtual_base.is_some() {
+                    return Err(changed_target(
+                        target,
+                        "it has several merge bases with the source",
+                    ));
+                }
+                // The counts in the commit records refuse a target of another size
+                // before any change is read.
+                let base_store = self.branch_by_id(base.branch_id)?;
+                let base_quads = self
+                    .resolve_following(&base_store, &At::Commit(base.seq))
+                    .map_err(gone)?
+                    .0
+                    .commit
+                    .quads;
+                drop(base_store);
+                let target_quads = self
+                    .resolve_following(&tgt, &At::Commit(t_head))?
+                    .0
+                    .commit
+                    .quads;
+                if base_quads != target_quads {
+                    return Err(changed_target(
+                        target,
+                        &format!("it holds {target_quads} quads and the merge base {base_quads}"),
+                    ));
+                }
+            }
             report.fast_forward = ff;
             if o.replay {
                 if virtual_base.is_some() {
@@ -675,6 +704,8 @@ impl Store {
         };
         let t_o = if virtual_base.is_none() && base == tc {
             Toggles::default()
+        } else if o.require_unchanged_target {
+            unchanged_target_toggles(self, set, base, tc, &dopts, &report)?
         } else {
             changes_to(tc)?
         };
@@ -848,6 +879,11 @@ impl Store {
     ) -> Result<MergeOutcome> {
         let set = self.owned_set()?.clone();
         check_options(o)?;
+        if o.require_unchanged_target {
+            return Err(branch::invalid_merge(
+                "only a merge can require an unchanged target",
+            ));
+        }
         if seq == 0 {
             return Err(branch::invalid_merge(
                 "commit 0 is the dataset's first commit and has no parent",
@@ -955,7 +991,67 @@ pub(crate) fn check_options(o: &MergeOptions) -> Result<()> {
             "onConflict takes ours, theirs, union or fail",
         ));
     }
+    if o.require_unchanged_target && (o.squash || o.replay) {
+        return Err(branch::invalid_merge(
+            "a merge that requires an unchanged target cannot squash or replay",
+        ));
+    }
     Ok(())
+}
+
+/// The refusal of a merge whose target changed since the merge base.
+fn changed_target(target: &str, why: &str) -> Error {
+    branch::conflict(
+        "not-fast-forward",
+        format!("{target} has changed since the merge base ({why}); this is not a fast-forward"),
+    )
+}
+
+/// The changes of a target that must hold the merge base's quads, which are empty when
+/// it does. Its quad count equals the base's here, so they are read under a bound of
+/// twice the base's quads: the walk back from the base to the newest commit both chains
+/// share and the walk on to the target. A target past the bound has changed.
+fn unchanged_target_toggles(
+    store: &Store,
+    set: &BranchSet,
+    base: CommitRef,
+    tc: CommitRef,
+    dopts: &DiffOptions,
+    report: &MergeReport,
+) -> Result<Toggles> {
+    let target = report
+        .target
+        .branch
+        .as_deref()
+        .unwrap_or(crate::branch::MAIN);
+    let base_store = store.branch_by_id(base.branch_id)?;
+    let base_quads = store
+        .resolve_following(&base_store, &At::Commit(base.seq))
+        .map_err(gone)?
+        .0
+        .commit
+        .quads;
+    drop(base_store);
+    let bound = base_quads.saturating_mul(2).saturating_add(2);
+    let bounded = DiffOptions {
+        max_quads: match dopts.max_quads {
+            0 => bound,
+            m => m.min(bound),
+        },
+        ..dopts.clone()
+    };
+    match store.toggles(set, base, tc, &bounded) {
+        Ok(t) if t.is_empty() => Ok(t),
+        Ok(t) => Err(changed_target(
+            target,
+            &format!("{} quads differ by identity", t.len()),
+        )),
+        Err(Error::BudgetExceeded(_)) => Err(changed_target(
+            target,
+            &format!("more than {} quads differ", bounded.max_quads),
+        )),
+        Err(e) => Err(gone(e)),
+    }
 }
 
 /// How the result of a three-way merge is committed.

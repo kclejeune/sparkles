@@ -1664,6 +1664,24 @@ impl Jobs {
         })
     }
 
+    /// Check, without writing, what [`renew`](Self::renew) checks: that `caller` holds the
+    /// live lease of `run` under `token`, at version `expected_version` when it is given.
+    /// It reads the published ledger only, so a worker can run it inside a commit of
+    /// this dataset, where a renewal would wait for that commit's own writer.
+    pub fn check_lease_live(
+        &self,
+        run: Uuid,
+        token: &str,
+        expected_version: Option<u64>,
+        caller: &Caller,
+    ) -> Result<()> {
+        let settings = self.settings()?.settings;
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let (run, _, _) = self.check_lease(&mut l, &settings, run, token, caller)?;
+        Self::expect_version(&run, expected_version)
+    }
+
     /// Publish the typed result of `run` under its lease: the business quads, the
     /// publication record, the checkpoint and the completion state in one commit. A
     /// repeated operation id with the same digest returns the original receipt, even
@@ -2079,6 +2097,22 @@ impl Jobs {
             None => None,
         };
         Ok(Some(run.view(attempt.as_ref(), publication.as_ref())))
+    }
+
+    /// The payload `run` was submitted with, for an administrator and for its submitter.
+    /// `None` when the run is unknown or the caller is neither.
+    pub fn payload(&self, run_id: Uuid, caller: &Caller) -> Result<Option<serde_json::Value>> {
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let Some(run) = l.run(run_id)? else {
+            return Ok(None);
+        };
+        if !(caller.admin || run.principal == caller.principal) {
+            return Ok(None);
+        }
+        serde_json::from_str(&run.payload)
+            .map(Some)
+            .map_err(|e| Error::Corrupt(format!("the payload of run {run_id} is not JSON: {e}")))
     }
 
     /// The visible runs matching `filter`, newest first, at most the filter's limit

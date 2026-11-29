@@ -73,17 +73,6 @@ pub(crate) fn validate_for_repo(
     Ok(())
 }
 
-/// Everything a restore checks before writing (`422 invalid-backup` naming the field;
-/// `422 incompatible-format` for `indexFormat != index_format`):
-/// * every `path` passes `layout::valid_backup_path`, without duplicates, and the only
-///   generation directory named is `generation`;
-/// * `size` is the sum of the blob sizes, every blob is at most `piece_bytes`, and
-///   every blob id is valid (`layout::valid_blob_id`);
-/// * `dataset.id` and `commit` are well formed (`commit.generation` is `generation` or
-///   an earlier one, `commit.ref == "commit:<seq>"`), `encryption` is null.
-///
-/// The content checks that need the downloaded files (`CURRENT` names `generation`;
-/// `gen-NNNN/commit.json` has the dataset id and `baseSeq <= commit.seq`) are the
 /// The manifest format of a backup of branch `name` (`None` for `main`): 2 for a
 /// hierarchical name such as `git/<remote>/<ref>`, which older releases cannot read, and
 /// 1 otherwise.
@@ -95,6 +84,17 @@ pub(crate) fn manifest_format(branch: Option<&str>) -> u32 {
     }
 }
 
+/// Everything a restore checks before writing (`422 invalid-backup` naming the field;
+/// `422 incompatible-format` for `indexFormat != index_format`):
+/// * every `path` passes `layout::valid_backup_path`, without duplicates, and the only
+///   generation directory named is `generation`;
+/// * `size` is the sum of the blob sizes, every blob is at most `piece_bytes`, and
+///   every blob id is valid (`layout::valid_blob_id`);
+/// * `dataset.id` and `commit` are well formed (`commit.generation` is `generation` or
+///   an earlier one, `commit.ref == "commit:<seq>"`), `encryption` is null.
+///
+/// The content checks that need the downloaded files (`CURRENT` names `generation`;
+/// `gen-NNNN/commit.json` has the dataset id and `baseSeq <= commit.seq`) are the
 /// restore's.
 pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result<()> {
     let bad = |field: &str, msg: String| Err(BackupError::invalid_backup(field, msg));

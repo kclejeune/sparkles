@@ -35,6 +35,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(not(unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -63,6 +64,8 @@ const GIT_ENV_SCRUB: &[&str] = &[
 pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default largest number of entries under `.sparkles-git/` and `graphs/` of an imported tree.
 pub const DEFAULT_MAX_TREE_ENTRIES: usize = 100_000;
+/// Default time between two preparation calls of an import's hook.
+pub const DEFAULT_RENEW_EVERY: Duration = Duration::from_secs(60);
 /// The most bytes of a `git` subprocess's standard error that an import keeps.
 const MAX_STDERR_BYTES: usize = 64 << 10;
 /// The most bytes of commit metadata an import reads.
@@ -109,6 +112,7 @@ impl GitMergePolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitImportStage {
     /// Between the git phases of an import (after the fetch and after the tree is read),
+    /// and at least every [`GitImportOptions::renew_every`] while the tree is extracted,
     /// before anything in the dataset changes.
     Prepare,
     /// The creation of a new tracking branch.
@@ -117,10 +121,15 @@ pub enum GitImportStage {
     TrackingCommit,
     /// The F09 merge into the target branch.
     Merge,
+    /// Right before the tracking commit or the merge publishes, inside its commit and
+    /// under the writer of the branch it changes, which may be `main`. A check at this
+    /// stage must only read: a write to the same dataset there would wait for itself.
+    Publish,
 }
 
-/// A check run right before each dataset change of an import. An error aborts the import
-/// before that change. A durable job uses it to renew and verify its lease.
+/// A check run right before each dataset change of an import and while it prepares. An
+/// error aborts the import before that change. A durable job uses it to renew its lease
+/// and, at [`GitImportStage::Publish`], to check without writing that the lease is live.
 #[derive(Clone)]
 pub struct GitEffectHook(pub Arc<dyn Fn(GitImportStage) -> GitResult<()> + Send + Sync>);
 
@@ -163,6 +172,9 @@ pub struct GitImportOptions {
     pub require_configured_remote: bool,
     /// Run right before each dataset change.
     pub before_effect: Option<GitEffectHook>,
+    /// How long tree extraction runs between two [`GitImportStage::Prepare`] calls of
+    /// `before_effect` (default 60 s).
+    pub renew_every: Duration,
     /// Optional commit author override (default: derived from the Git commit author).
     pub author: Option<String>,
     /// Optional commit message override (default: derived from the Git commit subject).
@@ -185,6 +197,7 @@ impl Default for GitImportOptions {
             git_timeout: DEFAULT_GIT_TIMEOUT,
             require_configured_remote: false,
             before_effect: None,
+            renew_every: DEFAULT_RENEW_EVERY,
             author: None,
             message: None,
         }
@@ -390,21 +403,22 @@ pub fn import_git_ref(
     let mut fetched: Option<FetchRef<'_>> = None;
     let resolve_ref = if let Some(fetch_from) = options.fetch_remote.as_deref() {
         validate_fetch_remote(fetch_from)?;
-        if options.require_configured_remote {
-            // `git remote get-url` answers only for a configured remote, which then wins
-            // over any path or URL of the same spelling.
-            repo.run(&["remote", "get-url", fetch_from], MAX_STDERR_BYTES)
-                .map_err(|e| match e {
-                    GitError::GitCommand { .. } => GitError::InvalidConfig(format!(
-                        "{fetch_from:?} is not a remote configured in the repository"
-                    )),
-                    other => other,
-                })?;
+        // With `require_configured_remote` the fetch goes to the URL that the remote's
+        // configuration named when it was looked up, so a change of the configuration in
+        // between cannot send it elsewhere, nor to a path of the same spelling.
+        let destination = if options.require_configured_remote {
+            configured_remote_url(&repo, fetch_from)?
+        } else {
+            fetch_from.to_string()
+        };
+        #[cfg(test)]
+        if let Some(f) = REMOTE_LOOKED_UP.with(|f| f.borrow_mut().take()) {
+            f(&repo.dir);
         }
         let private = format!("{FETCH_REF_PREFIX}{}", Uuid::new_v4().simple());
         let refspec = format!("+{full_ref}:{private}");
-        repo.run(
-            &[
+        let fetch = |to: &str| {
+            [
                 "-c",
                 "protocol.ext.allow=never",
                 "fetch",
@@ -412,9 +426,17 @@ pub fn import_git_ref(
                 "--no-write-fetch-head",
                 "--no-recurse-submodules",
                 "--",
-                fetch_from,
-                &refspec,
-            ],
+            ]
+            .into_iter()
+            .chain([to, refspec.as_str()])
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        };
+        // Errors name the remote rather than its URL, which can carry credentials.
+        let (run_args, shown) = (fetch(&destination), fetch(fetch_from));
+        repo.run_shown(
+            &run_args.iter().map(String::as_str).collect::<Vec<_>>(),
+            &shown.iter().map(String::as_str).collect::<Vec<_>>(),
             MAX_STDERR_BYTES,
         )?;
         fetched = Some(FetchRef {
@@ -530,6 +552,8 @@ pub fn import_git_ref(
         drop(current_quads);
         hook(options, GitImportStage::TrackingCommit)?;
         let mut opts = write_opts.clone();
+        let refusal = PublishCheck::new(options);
+        opts.before_publish = refusal.hook();
         opts.precondition = Some(Precondition::new(move |s| {
             if s.commit == head {
                 Ok(())
@@ -554,8 +578,13 @@ pub fn import_git_ref(
                 outcome = Some((false, receipt.commit.seq, ins, del));
                 break;
             }
-            Err(crate::Error::PreconditionFailed(_)) => continue,
-            Err(e) => return Err(GitError::Store(e)),
+            Err(e) => {
+                refusal.take()?;
+                match e {
+                    crate::Error::PreconditionFailed(_) => continue,
+                    e => return Err(GitError::Store(e)),
+                }
+            }
         }
     }
     let Some((same_quads, tracking_head_seq, quads_inserted, quads_deleted)) = outcome else {
@@ -658,56 +687,6 @@ fn single_line(s: &str) -> String {
         .join(" ")
 }
 
-/// How many times the pristine fast-forward is proved again after the target moved.
-const MAX_PRISTINE_ATTEMPTS: u32 = 3;
-
-#[cfg(test)]
-type PristineSeam = Option<Box<dyn FnOnce(&Dataset)>>;
-
-#[cfg(test)]
-thread_local! {
-    /// A test seam that runs between the pristine proof and its merge.
-    static PRISTINE_PROVED: std::cell::RefCell<PristineSeam> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Whether branch `a` at its commit holds exactly the content of branch `b` at its
-/// commit. Blank nodes are compared up to relabeling. A quad that cannot be decoded is
-/// an error, not a difference.
-fn same_content(dataset: &Dataset, a: (&str, u64), b: (&str, u64)) -> GitResult<bool> {
-    let read = |(name, seq): (&str, u64)| -> GitResult<Vec<Quad>> {
-        let (snap, _) =
-            dataset
-                .store()
-                .branch_snapshot_at(name, &At::Commit(seq), &Default::default())?;
-        let mut quads = Vec::new();
-        let mut undecodable = false;
-        snap.for_each_quad(|q| {
-            match snap.quad_to_terms(q) {
-                Some(quad) => quads.push(quad),
-                None => undecodable = true,
-            }
-            Ok(())
-        })?;
-        if undecodable {
-            return Err(GitError::Store(crate::Error::invalid(format!(
-                "a quad of {name} at commit {seq} cannot be decoded"
-            ))));
-        }
-        Ok(quads)
-    };
-    let (left, right) = (read(a)?, read(b)?);
-    if left.len() != right.len() {
-        return Ok(false);
-    }
-    let blank = left.iter().chain(right.iter()).any(quad_has_blank_node);
-    if !blank {
-        let set: HashSet<&Quad> = left.iter().collect();
-        return Ok(right.iter().all(|q| set.contains(q)));
-    }
-    try_datasets_isomorphic(left, right)
-}
-
 fn snapshot_quads(snap: &crate::store::Snapshot) -> GitResult<Vec<Quad>> {
     let mut quads = Vec::new();
     snap.for_each_quad(|q| {
@@ -748,13 +727,25 @@ fn replace_prefixes(
     Ok(changed)
 }
 
+#[cfg(test)]
+type RemoteSeam = Option<Box<dyn FnOnce(&Path)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// A test seam that runs between the lookup of a configured remote and its fetch.
+    static REMOTE_LOOKED_UP: std::cell::RefCell<RemoteSeam> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Merge the tracking branch at commit `source_seq` into `target`.
 ///
 /// F09 records a fast-forward as a merge commit on the target, so the next import's
 /// merge base is the previous tracking head while the target's head is that merge
 /// commit, and F09 refuses an `ff_only` merge. Under [`GitMergePolicy::FastForward`] the
-/// importer then checks that the target holds no change of its own since the merge base
-/// and runs the three-way merge, which equals the tracking branch, bound to both heads.
+/// merge therefore runs with [`MergeOptions::require_unchanged_target`]: F09 checks,
+/// under the target's writer and by stored quad identity, that the target holds the
+/// merge base's quads, and then runs the three-way merge, which equals the tracking
+/// branch.
 struct MergeStep<'a> {
     tracking: &'a str,
     target: &'a str,
@@ -776,7 +767,7 @@ fn merge_tracking(
         sha,
     } = *step;
     let mut merge_opts = MergeOptions {
-        ff_only: policy == GitMergePolicy::FastForward,
+        require_unchanged_target: policy == GitMergePolicy::FastForward,
         scope: options.conflict_scope,
         on_conflict: options.on_conflict.clone(),
         expect_source: Some(source_seq),
@@ -784,61 +775,27 @@ fn merge_tracking(
     };
     merge_opts.write.message =
         Some(format!("Merge {tracking} ({}) into {target}", &sha[..12]).into());
+    let refusal = PublishCheck::new(options);
+    merge_opts.write.before_publish = refusal.hook();
     hook(options, GitImportStage::Merge)?;
     let outcome = match dataset.merge(tracking, target, &merge_opts) {
         Ok(outcome) => outcome,
-        Err(crate::Error::Branch(ref b)) if b.code == "not-fast-forward" => {
-            let message = b.message.clone();
-            let preview_opts = MergeOptions {
-                ff_only: false,
-                ..merge_opts.clone()
-            };
-            // F09 records a fast-forward as a merge, so a later one is refused. The
-            // target still takes the tracking branch's change when its content equals
-            // the merge base's, bound to the target's identity and head. A target that
-            // moves in between is proved again, and one that keeps moving is a
-            // transient failure.
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                let preview = dataset.preview_merge(tracking, target, &preview_opts)?;
-                let base = preview
-                    .base
-                    .as_ref()
-                    .filter(|b| b.branch.is_some())
-                    .ok_or_else(|| GitError::NotFastForward(message.clone()))?;
-                let base_branch = base.branch.as_deref().unwrap_or(MAIN);
-                if !same_content(
-                    dataset,
-                    (base_branch, base.seq),
-                    (target, preview.target.seq),
-                )? {
-                    return Err(GitError::NotFastForward(message));
+        Err(e) => {
+            refusal.take()?;
+            return Err(match e {
+                crate::Error::Branch(ref b) if b.code == "not-fast-forward" => {
+                    GitError::NotFastForward(b.message.clone())
                 }
-                let opts = MergeOptions {
-                    ff_only: false,
-                    expect_target: Some(preview.target.seq),
-                    expect_target_id: Some(preview.target.branch_id),
-                    ..merge_opts.clone()
-                };
-                #[cfg(test)]
-                if let Some(f) = PRISTINE_PROVED.with(|f| f.borrow_mut().take()) {
-                    f(dataset);
+                // a head that kept moving is a transient failure that a retry settles
+                crate::Error::Branch(ref b) if b.code == "head-moved" => {
+                    GitError::Store(crate::Error::Conflict(format!(
+                        "the merge of {tracking} into {target} lost a race: {}",
+                        b.message
+                    )))
                 }
-                let moved = match dataset.merge(tracking, target, &opts) {
-                    Ok(o) => break o,
-                    Err(crate::Error::Branch(ref b)) if b.code == "head-moved" => b.message.clone(),
-                    Err(crate::Error::PreconditionFailed(m)) => m,
-                    Err(e) => return Err(GitError::Store(e)),
-                };
-                if attempt >= MAX_PRISTINE_ATTEMPTS {
-                    return Err(GitError::Store(crate::Error::Conflict(format!(
-                        "the merge of {tracking} into {target} kept losing a race: {moved}"
-                    ))));
-                }
-            }
+                e => GitError::Store(e),
+            });
         }
-        Err(e) => return Err(GitError::Store(e)),
     };
     match outcome {
         MergeOutcome::UpToDate(r) => Ok(GitImportMergeSummary {
@@ -868,6 +825,43 @@ fn merge_tracking(
             conflicts_resolved: r.conflicts_resolved,
         }),
         MergeOutcome::Conflicts(report) => Err(GitError::MergeConflict(report)),
+    }
+}
+
+/// The [`GitImportStage::Publish`] check of one dataset write, run right before the write
+/// publishes. A refusal abandons the write and is kept, so that the import answers with
+/// it rather than with the store's error.
+struct PublishCheck {
+    hook: Option<GitEffectHook>,
+    refused: Arc<Mutex<Option<GitError>>>,
+}
+
+impl PublishCheck {
+    fn new(options: &GitImportOptions) -> PublishCheck {
+        PublishCheck {
+            hook: options.before_effect.clone(),
+            refused: Arc::default(),
+        }
+    }
+
+    fn hook(&self) -> Option<crate::guard::PublishHook> {
+        let hook = self.hook.clone()?;
+        let refused = Arc::clone(&self.refused);
+        Some(crate::guard::PublishHook::new(move || {
+            (hook.0)(GitImportStage::Publish).map_err(|e| {
+                let reason = e.to_string();
+                *refused.lock() = Some(e);
+                crate::Error::PreconditionFailed(format!("the import was stopped: {reason}"))
+            })
+        }))
+    }
+
+    /// The refusal of the last write, if the check refused it.
+    fn take(&self) -> GitResult<()> {
+        match self.refused.lock().take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -949,6 +943,11 @@ impl GitRepo {
     /// Run `git args` in the repository with a deadline, keeping at most `max_out` bytes
     /// of its output: a longer output fails the command.
     fn run(&self, args: &[&str], max_out: usize) -> GitResult<Vec<u8>> {
+        self.run_shown(args, args, max_out)
+    }
+
+    /// [`run`](Self::run), with errors that show `shown` in place of `args`.
+    fn run_shown(&self, args: &[&str], shown: &[&str], max_out: usize) -> GitResult<Vec<u8>> {
         let mut cmd = Command::new("git");
         for var in GIT_ENV_SCRUB {
             cmd.env_remove(var);
@@ -958,18 +957,63 @@ impl GitRepo {
             cmd.env("GIT_CEILING_DIRECTORIES", c);
         }
         cmd.current_dir(&self.dir).args(args);
-        run_bounded(cmd, args, max_out, self.timeout)
+        run_bounded(cmd, shown, max_out, self.timeout)
     }
 }
 
+/// The URL of `remote` as the repository configures it, refused when `remote` is not a
+/// configured remote and checked as a fetch destination.
+fn configured_remote_url(repo: &GitRepo, remote: &str) -> GitResult<String> {
+    // `git remote get-url` answers only for a configured remote, which then wins over
+    // any path or URL of the same spelling.
+    let raw = repo
+        .run(&["remote", "get-url", remote], MAX_META_BYTES)
+        .map_err(|e| match e {
+            GitError::GitCommand { .. } => GitError::InvalidConfig(format!(
+                "{remote:?} is not a remote configured in the repository"
+            )),
+            other => other,
+        })?;
+    let text = String::from_utf8(raw).map_err(|_| {
+        GitError::InvalidConfig(format!("the URL of remote {remote:?} is not UTF-8"))
+    })?;
+    let url = text.strip_suffix('\n').unwrap_or(&text);
+    if url.is_empty() || url.contains('\n') {
+        return Err(GitError::InvalidConfig(format!(
+            "remote {remote:?} does not configure one URL"
+        )));
+    }
+    validate_fetch_remote(url).map_err(|_| {
+        GitError::InvalidConfig(format!(
+            "the configured URL of remote {remote:?} is not an allowed fetch destination"
+        ))
+    })?;
+    Ok(url.to_string())
+}
+
 /// How long the output of a stopped subprocess may take to close after its group was
-/// killed, before the readers are abandoned.
+/// killed, before it is closed on the process that still holds it.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
+
+/// What waiting on a subprocess found.
+struct Waited {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// stdout passed its cap
+    over: bool,
+    /// the group was killed at the deadline
+    stopped: bool,
+    /// a process outside the group still held the output when it was closed
+    held_open: bool,
+    /// the failure of reading an output, with its name
+    read_error: Option<(&'static str, std::io::Error)>,
+}
 
 /// Run `cmd` (a `git` invocation with `args`) with a deadline that bounds the return,
 /// keeping at most `max_out` bytes of its output. The child runs in its own process
 /// group, so that a transport helper it starts is stopped with it. A child that exits
-/// while a helper still holds its output open is stopped at the deadline too.
+/// while a helper still holds its output open is stopped at the deadline too, and on
+/// Unix the output is then closed, so nothing of the run outlives the return.
 fn run_bounded(
     mut cmd: Command,
     args: &[&str],
@@ -990,10 +1034,206 @@ fn run_bounded(
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(|e| failed(None, e.to_string()))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    // A timeout too large to add to the clock means no deadline.
+    let deadline = Instant::now().checked_add(timeout);
+    let group = ProcessGroup::of(&child);
+    let waited = match wait_bounded(&mut child, &group, stdout, stderr, max_out, deadline) {
+        Ok(w) => w,
+        Err(e) => {
+            group.kill(&mut child);
+            let _ = child.wait();
+            return Err(failed(None, e.to_string()));
+        }
+    };
+    // Stop whatever else of the group still runs, then reap the child.
+    group.kill(&mut child);
+    let status = child.wait().map_err(|e| failed(None, e.to_string()))?;
+    if waited.over {
+        return Err(GitError::InvalidManifest(format!(
+            "git {} wrote more than {max_out} bytes",
+            subcommand(args)
+        )));
+    }
+    if waited.held_open {
+        return Err(GitError::Timeout(format!(
+            "git {} kept its output open past its {} s deadline",
+            subcommand(args),
+            timeout.as_secs()
+        )));
+    }
+    if waited.stopped {
+        return Err(GitError::Timeout(format!(
+            "git {} took longer than {} s",
+            subcommand(args),
+            timeout.as_secs()
+        )));
+    }
+    if let Some((which, e)) = waited.read_error {
+        return Err(failed(status.code(), format!("reading {which}: {e}")));
+    }
+    if !status.success() {
+        return Err(failed(
+            status.code(),
+            String::from_utf8_lossy(&waited.stderr).into_owned(),
+        ));
+    }
+    Ok(waited.stdout)
+}
+
+/// Read what is ready on `r` without blocking, keeping at most `max` bytes in `kept` and
+/// discarding the rest. `Ok(true)` at the end of the output.
+#[cfg(unix)]
+fn read_ready(
+    r: &mut impl Read,
+    kept: &mut Vec<u8>,
+    max: usize,
+    over: &mut bool,
+) -> std::io::Result<bool> {
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                let room = max.saturating_sub(kept.len());
+                if n > room {
+                    *over = true;
+                }
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is an open descriptor this process owns, and the calls only read and
+    // set its status flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Wait for the child and read both outputs in this thread, with nonblocking reads under
+/// `poll`. The child's exit is awaited without reaping it. After it exits the outputs
+/// are read to their end. At the deadline the group is killed, and an output that a
+/// process outside the group still holds after [`PIPE_GRACE`] is closed by dropping it.
+#[cfg(unix)]
+fn wait_bounded(
+    child: &mut std::process::Child,
+    group: &ProcessGroup,
+    stdout: std::process::ChildStdout,
+    stderr: std::process::ChildStderr,
+    max_out: usize,
+    deadline: Option<Instant>,
+) -> std::io::Result<Waited> {
+    use std::os::fd::AsRawFd;
+    set_nonblocking(stdout.as_raw_fd())?;
+    set_nonblocking(stderr.as_raw_fd())?;
+    let (mut out, mut err) = (Some(stdout), Some(stderr));
+    let mut w = Waited {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        over: false,
+        stopped: false,
+        held_open: false,
+        read_error: None,
+    };
+    let mut err_over = false;
+    let mut exited = false;
+    let mut grace: Option<Instant> = None;
+    loop {
+        if let Some(r) = out.as_mut() {
+            match read_ready(r, &mut w.stdout, max_out, &mut w.over) {
+                Ok(true) => out = None,
+                Ok(false) => {}
+                Err(e) => {
+                    w.read_error = Some(("stdout", e));
+                    break;
+                }
+            }
+        }
+        if let Some(r) = err.as_mut() {
+            match read_ready(r, &mut w.stderr, MAX_STDERR_BYTES, &mut err_over) {
+                Ok(true) => err = None,
+                Ok(false) => {}
+                Err(e) => {
+                    w.read_error = Some(("stderr", e));
+                    break;
+                }
+            }
+        }
+        if w.over {
+            break;
+        }
+        if !exited {
+            exited = group.exited(child)?;
+        }
+        if exited && out.is_none() && err.is_none() {
+            break;
+        }
+        let now = Instant::now();
+        match grace {
+            Some(until) if now >= until => {
+                w.held_open = true;
+                break;
+            }
+            Some(_) => {}
+            None if deadline.is_some_and(|d| now >= d) => {
+                group.kill(child);
+                w.stopped = true;
+                grace = Some(now + PIPE_GRACE);
+            }
+            None => {}
+        }
+        let mut fds: Vec<libc::pollfd> = [
+            out.as_ref().map(|r| r.as_raw_fd()),
+            err.as_ref().map(|r| r.as_raw_fd()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+        if fds.is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+        } else {
+            // SAFETY: `fds` is a live array of `fds.len()` initialized entries. A short
+            // timeout lets the loop notice the child's exit and the deadline.
+            unsafe {
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 10);
+            }
+        }
+    }
+    // dropping the outputs closes them, so a writer outside the group gets EPIPE
+    drop(out);
+    drop(err);
+    Ok(w)
+}
+
+/// Wait for the child with one reader thread per output. Without `poll` the readers of
+/// an output that a process outside the group still holds after [`PIPE_GRACE`] are
+/// abandoned to that process.
+#[cfg(not(unix))]
+fn wait_bounded(
+    child: &mut std::process::Child,
+    group: &ProcessGroup,
+    mut stdout: std::process::ChildStdout,
+    mut stderr: std::process::ChildStderr,
+    max_out: usize,
+    deadline: Option<Instant>,
+) -> std::io::Result<Waited> {
     let over = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel::<(bool, std::io::Result<Vec<u8>>)>();
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
     let out_over = over.clone();
     let out_tx = tx.clone();
     std::thread::spawn(move || {
@@ -1003,32 +1243,19 @@ fn run_bounded(
         let never = AtomicBool::new(false);
         let _ = tx.send((false, bounded_read(&mut stderr, MAX_STDERR_BYTES, &never)));
     });
-    // A timeout too large to add to the clock means no deadline.
-    let deadline = Instant::now().checked_add(timeout);
     let past = |d: Option<Instant>| d.is_some_and(|d| Instant::now() >= d);
-    let group = ProcessGroup::of(&child);
-    // Wait for the child's exit without reaping it, so its process group cannot be
-    // reused while it is signalled.
     let mut stopped = false;
     loop {
-        match group.exited(&mut child) {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(e) => {
-                group.kill(&mut child);
-                let _ = child.wait();
-                return Err(failed(None, e.to_string()));
-            }
+        if group.exited(child)? {
+            break;
         }
         if over.load(Ordering::Acquire) || past(deadline) {
-            group.kill(&mut child);
+            group.kill(child);
             stopped = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    // The output closes when every process holding it ends. A helper that keeps it
-    // open past the deadline is stopped with the group.
     let mut out: Option<std::io::Result<Vec<u8>>> = None;
     let mut err: Option<std::io::Result<Vec<u8>>> = None;
     let mut grace_until: Option<Instant> = stopped.then(|| Instant::now() + PIPE_GRACE);
@@ -1041,43 +1268,39 @@ fn run_bounded(
             Ok((true, r)) => out = Some(r),
             Ok((false, r)) => err = Some(r),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) if grace_until.is_none() => {
-                group.kill(&mut child);
+                group.kill(child);
                 stopped = true;
                 grace_until = Some(Instant::now() + PIPE_GRACE);
             }
-            // the readers are abandoned to a process that left the group
             Err(_) => break,
         }
     }
-    // Stop whatever else of the group still runs, then reap the child.
-    group.kill(&mut child);
-    let status = child.wait().map_err(|e| failed(None, e.to_string()))?;
-    if over.load(Ordering::Acquire) {
-        return Err(GitError::InvalidManifest(format!(
-            "git {} wrote more than {max_out} bytes",
-            subcommand(args)
-        )));
-    }
-    let (Some(out), Some(err)) = (out, err) else {
-        return Err(GitError::Timeout(format!(
-            "git {} kept its output open past its {} s deadline",
-            subcommand(args),
-            timeout.as_secs()
-        )));
+    let held_open = out.is_none() || err.is_none();
+    let mut read_error = None;
+    let stdout = match out {
+        Some(Ok(b)) => b,
+        Some(Err(e)) => {
+            read_error = Some(("stdout", e));
+            Vec::new()
+        }
+        None => Vec::new(),
     };
-    if stopped {
-        return Err(GitError::Timeout(format!(
-            "git {} took longer than {} s",
-            subcommand(args),
-            timeout.as_secs()
-        )));
-    }
-    let stdout = out.map_err(|e| failed(status.code(), format!("reading stdout: {e}")))?;
-    let stderr = String::from_utf8_lossy(&err.unwrap_or_default()).into_owned();
-    if !status.success() {
-        return Err(failed(status.code(), stderr));
-    }
-    Ok(stdout)
+    let stderr = match err {
+        Some(Ok(b)) => b,
+        Some(Err(e)) => {
+            read_error.get_or_insert(("stderr", e));
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    Ok(Waited {
+        stdout,
+        stderr,
+        over: over.load(Ordering::Acquire),
+        stopped,
+        held_open,
+        read_error,
+    })
 }
 
 /// The process group of a child started with `process_group(0)`.
@@ -1165,6 +1388,7 @@ pub(crate) fn subcommand<'a>(args: &[&'a str]) -> &'a str {
 
 /// Read `r` to its end, keeping at most `max` bytes. Past `max` it sets `over` and drains
 /// the rest so the writer never blocks.
+#[cfg(not(unix))]
 fn bounded_read(r: &mut impl Read, max: usize, over: &AtomicBool) -> std::io::Result<Vec<u8>> {
     let mut kept = Vec::new();
     let mut buf = [0u8; 64 << 10];
@@ -1319,6 +1543,9 @@ fn extract_canonical_tree_from_commit(
     let mut total_bytes: u64 = 0;
     let mut saw_manifest = false;
     let mut entries = 0usize;
+    // Each blob is its own subprocess, so a large tree can outlast a lease: the hook
+    // runs again whenever `renew_every` has passed.
+    let mut beat = Instant::now();
 
     for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         entries += 1;
@@ -1380,6 +1607,10 @@ fn extract_canonical_tree_from_commit(
                 "canonical tree exceeds max_total_bytes ({total_bytes} > {})",
                 read_options.max_total_bytes
             )));
+        }
+        if beat.elapsed() >= options.renew_every {
+            hook(options, GitImportStage::Prepare)?;
+            beat = Instant::now();
         }
         let blob = repo.run(
             &["cat-file", "blob", e.oid],
@@ -1481,6 +1712,7 @@ mod tests {
     };
     use crate::store::{Store, StoreOptions};
     use oxrdf::{BlankNode, Literal, NamedNode};
+    use std::sync::atomic::AtomicBool;
 
     fn run_git(dir: &Path, args: &[&str]) -> GitResult<String> {
         GitRepo::open(dir, DEFAULT_GIT_TIMEOUT)?.run_text(args)
@@ -2706,8 +2938,9 @@ mod tests {
         ));
     }
 
-    /// Astra r2 8: a target replaced by another branch at the same sequence between the
-    /// proof and the merge is proved again, and its own data stops the fast-forward.
+    /// Astra r2 8 and r3 7: the merge resolves its target once, under its own writer, so a
+    /// target replaced right before the merge by a branch with data of its own at the
+    /// same sequence is judged by that branch's quads, and the fast-forward stops.
     #[test]
     fn r2_a_replaced_target_at_the_same_sequence_is_not_merged() {
         let (_d, dst) = open_temp_dataset();
@@ -2728,16 +2961,341 @@ mod tests {
         let b = ground("http://example.org/b", "http://example.org/2");
         insert_all(&src, std::slice::from_ref(&b));
         export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
-        PRISTINE_PROVED.with(|f| {
-            *f.borrow_mut() = Some(Box::new(|ds: &Dataset| {
-                ds.rename_branch("dev", "dev-old").unwrap();
-                ds.rename_branch("other", "dev").unwrap();
-            }));
-        });
-        let err = dst.import_git_ref(repo.path(), &opts).unwrap_err();
+        let handle = dst.clone();
+        let swap = GitImportOptions {
+            before_effect: Some(GitEffectHook(Arc::new(move |stage| {
+                if stage == GitImportStage::Merge {
+                    handle.rename_branch("dev", "dev-old").unwrap();
+                    handle.rename_branch("other", "dev").unwrap();
+                }
+                Ok(())
+            }))),
+            ..opts.clone()
+        };
+        let err = dst.import_git_ref(repo.path(), &swap).unwrap_err();
         assert_eq!(err.code(), "not-fast-forward", "{err}");
         let dev = quad_set(&dst.branch("dev").unwrap());
         assert_eq!(dev, HashSet::from([own]));
         assert!(!dev.contains(&b));
+    }
+
+    fn bnode_quad(label: &str) -> Quad {
+        Quad::new(
+            BlankNode::new_unchecked(label),
+            NamedNode::new_unchecked("http://example.org/p"),
+            NamedNode::new_unchecked("http://example.org/o"),
+            GraphName::DefaultGraph,
+        )
+    }
+
+    /// Astra r3 1: a target that replaced a mirrored blank node with a fresh one holds a
+    /// dataset isomorphic to the merge base but not its quads. When the repository then
+    /// deletes the quad, the fast-forward is refused and the target keeps its own quad,
+    /// rather than a merge that keeps the fresh quad and reports success.
+    #[test]
+    fn r3_a_relabelled_blank_node_stops_the_fast_forward() {
+        let (_s, src) = open_temp_dataset();
+        insert_all(&src, &[bnode_quad("b")]);
+        let repo = tempfile::tempdir().unwrap();
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let (_d, dst) = open_temp_dataset();
+        assert!(
+            dst.import_git_ref(repo.path(), &ff_opts())
+                .unwrap()
+                .merge
+                .unwrap()
+                .merged
+        );
+        let tracking = dst.branch("git/origin/main").unwrap();
+        assert_eq!(quad_set(&dst), quad_set(&tracking));
+        dst.update(
+            "DELETE { ?s <http://example.org/p> <http://example.org/o> } \
+             INSERT { _:fresh <http://example.org/p> <http://example.org/o> } \
+             WHERE { ?s <http://example.org/p> <http://example.org/o> }",
+        )
+        .unwrap();
+        let relabelled = quad_set(&dst);
+        // the setup is not vacuous: isomorphic to the base, yet other quads
+        assert!(datasets_isomorphic(
+            collect_dataset_quads(&dst).unwrap(),
+            collect_dataset_quads(&tracking).unwrap()
+        ));
+        assert_ne!(relabelled, quad_set(&tracking));
+        src.update("DELETE WHERE { ?s <http://example.org/p> <http://example.org/o> }")
+            .unwrap();
+        assert!(quad_set(&src).is_empty());
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let err = dst.import_git_ref(repo.path(), &ff_opts()).unwrap_err();
+        assert_eq!(err.code(), "not-fast-forward", "{err}");
+        assert_eq!(quad_set(&dst), relabelled);
+        assert!(quad_set(&dst.branch("git/origin/main").unwrap()).is_empty());
+    }
+
+    /// Astra r3 2: a target that grew past the merge base is refused by the quad counts
+    /// of the two commits, before any of its changes is read.
+    #[test]
+    fn r3_a_larger_target_is_refused_by_its_count() {
+        let (_s, src, repo) =
+            exported_repo(&[ground("http://example.org/a", "http://example.org/1")]);
+        let (_d, dst) = open_temp_dataset();
+        dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        let grown: Vec<Quad> = (0..50)
+            .map(|i| {
+                ground(
+                    &format!("http://example.org/own{i}"),
+                    "http://example.org/1",
+                )
+            })
+            .collect();
+        insert_all(&dst, &grown);
+        insert_all(
+            &src,
+            &[ground("http://example.org/b", "http://example.org/1")],
+        );
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let err = dst.import_git_ref(repo.path(), &ff_opts()).unwrap_err();
+        assert_eq!(err.code(), "not-fast-forward", "{err}");
+        assert!(
+            err.to_string()
+                .contains("holds 51 quads and the merge base 1"),
+            "{err}"
+        );
+    }
+
+    /// Astra r3 3: a stop that arrives after the merge's own checks, right before it
+    /// publishes, leaves the target as it was, and one at the tracking commit leaves the
+    /// tracking branch as it was.
+    #[test]
+    fn r3_a_stop_before_publication_changes_nothing() {
+        let (_s, src, repo) =
+            exported_repo(&[ground("http://example.org/a", "http://example.org/1")]);
+        let (_d, dst) = open_temp_dataset();
+        dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        let before = quad_set(&dst);
+        insert_all(
+            &src,
+            &[ground("http://example.org/b", "http://example.org/1")],
+        );
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let tracking_head = || dst.branch("git/origin/main").unwrap().head_commit().seq;
+        let (head0, main0) = (tracking_head(), dst.store().head_commit().seq);
+        // stopped at the tracking commit's publication
+        let stop_first = GitImportOptions {
+            before_effect: Some(GitEffectHook(Arc::new(|stage| {
+                if stage == GitImportStage::Publish {
+                    return Err(GitError::Aborted("cancelled".into()));
+                }
+                Ok(())
+            }))),
+            ..ff_opts()
+        };
+        let err = dst.import_git_ref(repo.path(), &stop_first).unwrap_err();
+        assert_eq!(err.code(), "aborted", "{err}");
+        assert_eq!(tracking_head(), head0);
+        // stopped at the merge's publication: the tracking commit stays, the target not
+        let merging = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&merging);
+        let stop_merge = GitImportOptions {
+            before_effect: Some(GitEffectHook(Arc::new(move |stage| {
+                match stage {
+                    GitImportStage::Merge => seen.store(true, std::sync::atomic::Ordering::SeqCst),
+                    GitImportStage::Publish if seen.load(std::sync::atomic::Ordering::SeqCst) => {
+                        return Err(GitError::Aborted("cancelled after the proof".into()));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }))),
+            ..ff_opts()
+        };
+        let err = dst.import_git_ref(repo.path(), &stop_merge).unwrap_err();
+        assert_eq!(err.code(), "aborted", "{err}");
+        assert!(merging.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(tracking_head() > head0);
+        assert_eq!(quad_set(&dst), before);
+        assert_eq!(dst.store().head_commit().seq, main0);
+        // a retry finishes the merge
+        dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        assert_eq!(quad_set(&dst), quad_set(&src));
+    }
+
+    /// Astra r3 3: a tree extraction that runs past `renew_every` calls the hook between
+    /// its blobs, so a long extraction keeps its lease.
+    #[test]
+    fn r3_extraction_calls_the_hook_between_blobs() {
+        let quads: Vec<Quad> = (0..3)
+            .map(|i| {
+                Quad::new(
+                    NamedNode::new_unchecked("http://example.org/s"),
+                    NamedNode::new_unchecked("http://example.org/p"),
+                    NamedNode::new_unchecked("http://example.org/o"),
+                    NamedNode::new_unchecked(format!("http://example.org/g{i}")),
+                )
+            })
+            .collect();
+        let (_s, _src, repo) = exported_repo(&quads);
+        let blobs = run_git(
+            repo.path(),
+            &["ls-tree", "-r", "HEAD", "--", ".sparkles-git", "graphs"],
+        )
+        .unwrap()
+        .lines()
+        .count();
+        assert!(blobs >= 4, "{blobs}");
+        let (_d, dst) = open_temp_dataset();
+        let prepares = Arc::new(Mutex::new(0usize));
+        let count = Arc::clone(&prepares);
+        let opts = GitImportOptions {
+            renew_every: Duration::ZERO,
+            before_effect: Some(GitEffectHook(Arc::new(move |stage| {
+                if stage == GitImportStage::Prepare {
+                    *count.lock() += 1;
+                }
+                Ok(())
+            }))),
+            ..ff_opts()
+        };
+        dst.import_git_ref(repo.path(), &opts).unwrap();
+        assert_eq!(*prepares.lock(), 2 + blobs);
+    }
+
+    /// Astra r3 4: the fetch goes to the URL the configured remote named when it was
+    /// looked up, whatever the configuration says by the time the fetch starts.
+    #[test]
+    fn r3_a_remote_changed_after_its_lookup_fetches_the_approved_url() {
+        let a = ground("http://example.org/a", "http://example.org/1");
+        let other = ground("http://example.org/other", "http://example.org/1");
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        let approved = tempfile::tempdir().unwrap();
+        exported(std::slice::from_ref(&a), approved.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        exported(std::slice::from_ref(&other), elsewhere.path());
+        run_git(
+            repo.path(),
+            &["remote", "add", "up", approved.path().to_str().unwrap()],
+        )
+        .unwrap();
+        let opts = GitImportOptions {
+            fetch_remote: Some("up".into()),
+            require_configured_remote: true,
+            ..ff_opts()
+        };
+        // the remote points elsewhere once it was looked up
+        let to = elsewhere.path().to_path_buf();
+        REMOTE_LOOKED_UP.with(|f| {
+            *f.borrow_mut() = Some(Box::new(move |dir: &Path| {
+                run_git(dir, &["remote", "set-url", "up", to.to_str().unwrap()]).unwrap();
+            }));
+        });
+        let (_d, dst) = open_temp_dataset();
+        import_git_ref(&dst, repo.path(), &opts).unwrap();
+        assert_eq!(quad_set(&dst), HashSet::from([a.clone()]));
+        // the remote is removed and a repository of its name appears in its place
+        run_git(
+            repo.path(),
+            &["remote", "set-url", "up", approved.path().to_str().unwrap()],
+        )
+        .unwrap();
+        REMOTE_LOOKED_UP.with(|f| {
+            *f.borrow_mut() = Some(Box::new(move |dir: &Path| {
+                run_git(dir, &["remote", "remove", "up"]).unwrap();
+                let nested = dir.join("up");
+                fs::create_dir_all(&nested).unwrap();
+                exported(
+                    &[ground("http://example.org/evil", "http://example.org/1")],
+                    &nested,
+                );
+            }));
+        });
+        let (_e, dst) = open_temp_dataset();
+        import_git_ref(&dst, repo.path(), &opts).unwrap();
+        assert_eq!(quad_set(&dst), HashSet::from([a]));
+    }
+
+    /// Astra r3 5: output that a process outside the group holds is closed when the
+    /// command returns, so the process meets a closed pipe and nothing reads for it,
+    /// across consecutive timeouts.
+    #[cfg(unix)]
+    #[test]
+    fn r3_output_held_outside_the_group_is_closed_at_return() {
+        let tools = tempfile::tempdir().unwrap();
+        for i in 0..3 {
+            let marker = tools.path().join(format!("closed-{i}"));
+            let pids = tools.path().join(format!("pids-{i}"));
+            let script = format!(
+                "echo $$ > {pids}.outer; setsid timeout 20 sh -c 'echo $$ > {pids}; trap \"\" PIPE; \
+                 while echo x; do sleep 0.05; done; touch {marker}' & sleep 0.3; exit 0",
+                pids = pids.display(),
+                marker = marker.display()
+            );
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &script]);
+            let started = Instant::now();
+            let err = run_bounded(cmd, &["fetch"], 1 << 20, Duration::from_secs(1)).unwrap_err();
+            assert_eq!(err.code(), "timeout", "{err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "{:?}",
+                started.elapsed()
+            );
+            let read = |p: &Path| -> i32 { fs::read_to_string(p).unwrap().trim().parse().unwrap() };
+            let helper = read(&pids);
+            let outer = read(&pids.with_extension("outer"));
+            // the helper really left the command's process group
+            // SAFETY: getpgid only reads the process table.
+            let group = unsafe { libc::getpgid(helper) };
+            assert!(
+                group > 0 && group != outer,
+                "helper {helper} in group {group}"
+            );
+            let closed = (0..250).any(|_| {
+                let done = marker.exists();
+                if !done {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                done
+            });
+            // SAFETY: the helper is this test's own process, stopped whatever the result.
+            unsafe {
+                libc::kill(helper, libc::SIGKILL);
+            }
+            assert!(closed, "run {i}: the helper still writes to an open pipe");
+        }
+    }
+
+    /// Astra r3 8: a restored dataset keeps its commit sequence, and a capture keeps its
+    /// first commit readable and empty, so the import starts a tracking branch there and a
+    /// merge adds the repository's data to the restored data.
+    #[test]
+    fn r3_a_restored_dataset_keeps_its_data() {
+        let local = ground("http://example.org/local", "http://example.org/keep");
+        let git = ground("http://example.org/git", "http://example.org/1");
+        let (_s, src) = open_temp_dataset();
+        insert_all(&src, std::slice::from_ref(&local));
+        let capture = src.store().backup_capture("r3").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let restored_dir = out.path().join("restored");
+        capture.write_to(&restored_dir).unwrap();
+        let restored =
+            Dataset::from_store(Store::open(&restored_dir, StoreOptions::default()).unwrap());
+        assert_eq!(
+            restored.store().head_commit().seq,
+            src.store().head_commit().seq
+        );
+        let (_, genesis) = restored
+            .store()
+            .branch_snapshot_at(MAIN, &At::Commit(0), &Default::default())
+            .unwrap();
+        assert_eq!(genesis.commit.quads, 0);
+        let repo = tempfile::tempdir().unwrap();
+        exported(std::slice::from_ref(&git), repo.path());
+        let opts = GitImportOptions {
+            merge_policy: GitMergePolicy::Merge,
+            ..ff_opts()
+        };
+        let r = restored.import_git_ref(repo.path(), &opts).unwrap();
+        assert!(r.branch_created && r.merge.is_some_and(|m| m.merged));
+        assert_eq!(quad_set(&restored), HashSet::from([local, git]));
     }
 }
