@@ -483,14 +483,15 @@ fn axioms_the_horn_rules_cannot_take_stay_left_out() {
     assert_eq!(ex.len(), 3, "{ex:#?}");
     assert_eq!(out.stats.outside_el.taken, 1);
     assert_eq!(out.stats.tier, Tier::Disjunctive);
-    // without it Tier D takes the union and the universals, and only the counting stays
-    // out
+    // without it Tier D takes the union and the universals, and the maximum when it
+    // counts, as it does by default (roadmap item 896) unless `SPARKLES_COUNTING=0`
     let (out, ex) = run("SubClassOf(:A ObjectAllValuesFrom(:r :B))
          SubClassOf(:A ObjectUnionOf(:B :C))
          SubClassOf(ObjectAllValuesFrom(:r :B) :D)
          SubClassOf(:A ObjectMaxCardinality(2 :r :B))");
-    assert_eq!(ex.len(), 1, "{ex:#?}");
-    assert_eq!(out.stats.outside_el.taken, 3);
+    let counting = Limits::default().counting;
+    assert_eq!(ex.len(), usize::from(!counting), "{ex:#?}");
+    assert_eq!(out.stats.outside_el.taken, if counting { 4 } else { 3 });
     // with an individual the Horn rules run beside the rules of individuals (item 692)
     let (out, ex) = run("SubClassOf(:A ObjectAllValuesFrom(:r :B))
          ClassAssertion(:A :a)");

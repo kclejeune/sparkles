@@ -15,6 +15,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The limits of the run that these tests call the default run: the default without
+/// counting, which was the default before roadmap item 896 and which a rooted run without
+/// counting is compared with.
+fn without_counting() -> Limits {
+    Limits {
+        counting: false,
+        ..Limits::default()
+    }
+}
+
 const THING: &str = "http://www.w3.org/2002/07/owl#Thing";
 const NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
 
@@ -194,7 +204,7 @@ fn schedules() -> [Limits; 4] {
     .map(|(threads, expansion)| Limits {
         threads,
         expansion,
-        ..Limits::default()
+        ..without_counting()
     })
 }
 
@@ -263,9 +273,9 @@ fn a_rooted_run_leaves_out_nothing_the_default_run_takes() {
     let mut seen = BTreeSet::new();
     for c in all_cases() {
         let mut k = Classifier::of(&c.axioms);
-        let out = k.classify(&rooted(&Limits::default())).unwrap();
+        let out = k.classify(&rooted(&without_counting())).unwrap();
         let got = answer(&k, &out, &c.classes);
-        let want = classify(&c.axioms, &c.classes, &Limits::default());
+        let want = classify(&c.axioms, &c.classes, &without_counting());
         for (run, a) in [("rooted", &got), ("default", &want)] {
             let wrong = a.subsumptions.difference(&c.hermit).count();
             if wrong > 0 {
@@ -391,7 +401,7 @@ fn a_partial_rooted_run_keeps_the_horn_share() {
         let c = named(name);
         let limits = Limits {
             partial: true,
-            ..Limits::default()
+            ..without_counting()
         };
         let mut k = Classifier::of(&c.axioms);
         let out = k.classify(&rooted(&limits)).unwrap();
@@ -424,7 +434,7 @@ fn a_refused_rooted_run_stops_and_answers_as_the_default_run() {
         let one = Limits {
             threads: 1,
             cover_later: true,
-            ..Limits::default()
+            ..without_counting()
         };
         let mut plain = Classifier::of(&c.axioms);
         let peak = plain.classify(&one).unwrap().stats.peak_memory;
@@ -475,7 +485,7 @@ fn a_refused_rooted_run_stops_and_answers_as_the_default_run() {
         }
         let cancelled = Limits {
             cancelled: Some(Arc::new(|| true)),
-            ..Limits::default()
+            ..without_counting()
         };
         let mut k = Classifier::of(&c.axioms);
         assert!(matches!(
@@ -546,7 +556,7 @@ const UNION: &str = "SubClassOf(:D ObjectUnionOf(:E :F))
 fn same_under_budgets(axioms: &[Axiom], classes: &BTreeSet<String>) {
     let one = Limits {
         threads: 1,
-        ..Limits::default()
+        ..without_counting()
     };
     let peak = Classifier::of(axioms)
         .classify(&one)
@@ -567,7 +577,7 @@ fn same_under_budgets(axioms: &[Axiom], classes: &BTreeSet<String>) {
                 threads: 1,
                 partial,
                 max_memory: Some(budget),
-                ..Limits::default()
+                ..without_counting()
             };
             let at = format!("budget {budget} of {peak}, partial {partial}");
             let mut k = Classifier::of(axioms);
@@ -614,7 +624,7 @@ fn a_refusal_after_axioms_with_fresh_classes_holds_what_the_default_run_holds() 
     let axioms = parse(&body);
     let classes = ex(&names);
     let out = Classifier::of(&axioms)
-        .classify(&rooted(&Limits::default()))
+        .classify(&rooted(&without_counting()))
         .unwrap();
     assert_eq!(out.stats.dl_contexts, 0, "the Horn rules take the axioms");
     same_under_budgets(&axioms, &classes);
@@ -631,9 +641,9 @@ fn a_minimum_the_horn_rules_leave_out_does_not_refuse() {
             "{UNION}\nSubClassOf(:A ObjectMinCardinality({n} :r))"
         ));
         let mut k = Classifier::of(&axioms);
-        let out = k.classify(&rooted(&Limits::default())).unwrap();
+        let out = k.classify(&rooted(&without_counting())).unwrap();
         let got = answer(&k, &out, &classes);
-        let want = classify(&axioms, &classes, &Limits::default());
+        let want = classify(&axioms, &classes, &without_counting());
         if n <= 64 {
             assert_eq!(got, want, "{n}");
             assert_eq!(out.stats.dl_contexts, 0, "{n}");
@@ -673,7 +683,7 @@ fn a_bottom_minimum_past_the_tier_d_bound_does_not_refuse() {
     ] {
         let axioms = parse(&format!("{UNION}\n{axiom}"));
         let mut k = Classifier::of(&axioms);
-        let out = k.classify(&rooted(&Limits::default())).unwrap();
+        let out = k.classify(&rooted(&without_counting())).unwrap();
         let got = answer(&k, &out, &classes);
         assert!(
             out.stats.dl_contexts > 0,
@@ -698,9 +708,9 @@ fn a_bottom_maximum_inside_a_minimum_refuses() {
     let axiom = "SubClassOf(:A ObjectMinCardinality(2 :r ObjectMaxCardinality(64 :s owl:Nothing)))";
     let axioms = parse(&format!("{UNION}\n{axiom}"));
     let mut k = Classifier::of(&axioms);
-    let out = k.classify(&rooted(&Limits::default())).unwrap();
+    let out = k.classify(&rooted(&without_counting())).unwrap();
     let got = answer(&k, &out, &classes);
-    let want = classify(&axioms, &classes, &Limits::default());
+    let want = classify(&axioms, &classes, &without_counting());
     assert_eq!(got, want);
     assert_eq!(out.stats.dl_contexts, 0, "the Horn rules take the axioms");
     assert!(!got.subsumptions.contains(&pair("D", "G")));
@@ -726,9 +736,9 @@ fn disjuncts_the_horn_rules_intern_as_one_refuse() {
     ] {
         let axioms = parse(&format!("{UNION}\n{axiom}"));
         let mut k = Classifier::of(&axioms);
-        let out = k.classify(&rooted(&Limits::default())).unwrap();
+        let out = k.classify(&rooted(&without_counting())).unwrap();
         let got = answer(&k, &out, &classes);
-        let want = classify(&axioms, &classes, &Limits::default());
+        let want = classify(&axioms, &classes, &without_counting());
         assert_eq!(got, want, "{axiom}");
         assert_eq!(out.stats.dl_contexts, 0, "{axiom}");
         assert!(!got.subsumptions.contains(&pair("D", "G")), "{axiom}");
@@ -753,7 +763,7 @@ fn a_zero_minimum_beside_a_self_or_data_restriction_does_not_refuse() {
             "{UNION}\nSubClassOf(ObjectMinCardinality(0 :r ObjectMaxCardinality(1 :s :A)) {head})"
         ));
         let mut k = Classifier::of(&axioms);
-        let out = k.classify(&rooted(&Limits::default())).unwrap();
+        let out = k.classify(&rooted(&without_counting())).unwrap();
         let got = answer(&k, &out, &classes);
         assert!(
             out.stats.dl_contexts > 0,

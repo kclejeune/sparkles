@@ -4,6 +4,49 @@ This report is a manual import of the retained run records and includes
 working measurements where noted. Read the [methodology](README.md) with
 each result.
 
+## Counting by default on ORE 2015 DL development files
+
+Roadmap item 896 turned counting on by default. Release builds of `el_classify` used
+Rust 1.99.1 and Boxington 1.29.1 on Boat worker `bx_4xarzecx`. Three arms ran. The
+baseline `e45808db` ran without counting and with `--counting`, and the item 896 build,
+whose classifier code is that of `da4062d4`, ran with the default. A screen
+classified the 207 development files once each on four threads with a 300 s limit. The
+reader refuses `ore_ont_9881` in every arm. On 203 of the other 206 files the default gives
+the taxonomy bytes, completeness, consistency and incomplete classes of the baseline
+without counting, including all 59 files that the EL rules classify. On `ore_ont_6485`,
+`ore_ont_6952` and `ore_ont_10140` it gives complete taxonomies, which agree with those of
+Konclude 0.7.0 once both are read as the same subsumptions. The 3,868 classifier fixtures
+ran the same arms on one thread. Of them, 3,708 give the answer of the baseline without
+counting and 150 answer in full where that baseline does not. Ten have self restrictions or
+reflexive properties beside counting, and two of these, `sriq-019` and `sriq-033`, give a
+weaker answer, which roadmap item 1607 follows. The commit after `da4062d4`, which reads the
+fillers of number restrictions as the normalization does when it decides whether an axiom
+needs counting, gives the same answers on all 207 development files in a second screen and
+the same answers and conclusion counts on all fixtures on one thread. Its conclusion
+counts on four threads vary as much as two runs of one build do.
+
+The 39 files that the screen or earlier measurements flagged then ran on one thread, in
+two interleaved rounds of five classifications per arm. The table gives the ratio of the
+default's median to the median of the baseline without counting.
+
+| File | Round 1 ratio | Round 2 ratio | Default medians, ms | Medians without counting, ms |
+|---|---:|---:|---:|---:|
+| `ore_ont_6485` | 4.20 | 3.96 | 49.9 and 48.9 | 11.9 and 12.4 |
+| `ore_ont_541` | 1.10 | 1.04 | 2,689.4 and 2,324.8 | 2,446.2 and 2,240.7 |
+| `ore_ont_14817` | 1.01 | 1.29 | 4,403.7 and 4,449.5 | 4,367.8 and 3,456.6 |
+| `ore_ont_9663` | 1.11 | 0.89 | 7,164.5 and 8,425.0 | 6,483.6 and 9,455.8 |
+| `ore_ont_6952` | 0.44 | 0.39 | 1,289.2 and 1,247.7 | 2,960.4 and 3,162.5 |
+| `ore_ont_10140` | 0.27 | 0.27 | 1,492.9 and 1,493.5 | 5,614.8 and 5,515.9 |
+
+No other file of the 39 takes more than 1.66 times its run without counting in either
+round. Seventeen files that make no counting attempt and derive the same conclusions in
+both arms take 1.01 to 1.66 times in both rounds, and roadmap item 1608 holds one line for
+each. These Boat timings are approximate and decide no small difference. The other 167
+readable files ran only in the four-thread screen. Roadmap item 1605 repeats the
+comparison on `atlas`. `ore_ont_6485` stays above item 896's bound of twice the run without
+counting under an exception that the maintainer granted for its complete taxonomy, and
+item 1606 follows that cost.
+
 ## Rooted maximal literal selection
 
 The item 1524 development comparison uses the release `el_classify` example

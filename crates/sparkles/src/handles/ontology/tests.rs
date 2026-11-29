@@ -2521,10 +2521,12 @@ mod classification {
 
     #[test]
     fn the_json_operation_answers_counts_nodes_and_a_class() {
-        // a maximum of two needs counting, which the classifier leaves out
+        // a maximum on a transitive property, which OWL 2 DL does not allow and the
+        // classifier leaves out
         let ds = dataset(&format!(
-            "{ONTO} :X rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :partOf ;
-                                         owl:maxCardinality 2 ] ."
+            "{ONTO} :near a owl:ObjectProperty , owl:TransitiveProperty .
+             :X rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :near ;
+                                  owl:maxCardinality 2 ] ."
         ));
         let j = wire::call(
             &ds,
@@ -3329,4 +3331,45 @@ mod classification {
         assert_eq!(frame_done["frame"]["outcome"]["partial"], json!(false));
         assert_eq!(frame_done["frame"]["outcome"]["complete"], json!(true));
     }
+}
+
+/// A minimum of three and a maximum of two `:r` to `:B` on `:A`, which only a run that
+/// counts finds unsatisfiable.
+const COUNTING_CLASH: &str = ":o a owl:Ontology .
+    :A a owl:Class . :B a owl:Class . :r a owl:ObjectProperty .
+    :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ;
+        owl:minQualifiedCardinality \"3\"^^xsd:nonNegativeInteger ; owl:onClass :B ] ,
+      [ a owl:Restriction ; owl:onProperty :r ;
+        owl:maxQualifiedCardinality \"2\"^^xsd:nonNegativeInteger ; owl:onClass :B ] .";
+
+/// The default of counting (roadmap item 896): a classification through the handle takes
+/// the number restrictions into its case analysis and answers in full.
+#[test]
+fn classification_counts_by_default() {
+    if std::env::var_os("SPARKLES_COUNTING").is_some_and(|v| v == "0") {
+        return;
+    }
+    let ds = dataset(COUNTING_CLASH);
+    let answer = ds
+        .ontology()
+        .classify(
+            &OntologyRequest::default(),
+            &classify::ClassifyRequest::default(),
+            &opts(),
+        )
+        .unwrap();
+    assert!(answer.excluded.is_empty(), "{:?}", answer.excluded);
+    assert!(answer.classification.complete);
+    assert!(
+        answer
+            .classification
+            .taxonomy
+            .is_subclass(&Class::new(ex("A")), &Class::nothing())
+    );
+    assert!(
+        !answer
+            .classification
+            .taxonomy
+            .is_subclass(&Class::new(ex("B")), &Class::nothing())
+    );
 }

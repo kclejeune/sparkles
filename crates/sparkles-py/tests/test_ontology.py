@@ -426,10 +426,12 @@ def test_classify(ds: sparkles.Dataset) -> None:
 
 
 def test_classify_strict_refuses_what_it_leaves_out(ds: sparkles.Dataset) -> None:
-    # a maximum of two needs counting, which the classifier leaves out
+    # a maximum on a transitive property, which OWL 2 DL does not allow and the
+    # classifier leaves out, now that it counts by default
     ds.update(
-        f"{PREFIXES} INSERT DATA {{ :X rdfs:subClassOf [ a owl:Restriction ; "
-        "owl:onProperty :teaches ; owl:maxCardinality 2 ] . }"
+        f"{PREFIXES} INSERT DATA {{ :knows a owl:ObjectProperty , owl:TransitiveProperty . "
+        ":X rdfs:subClassOf [ a owl:Restriction ; "
+        "owl:onProperty :knows ; owl:maxCardinality 2 ] . }"
     )
     r = ds.ontology.classify()
     assert not r["complete"] and r["completeForTaken"] and not r["partial"]
