@@ -131,6 +131,16 @@ test('keeping a draft across remote entity deletion reaches OntoPreview conflict
     .getByRole('button', { name: `Keep my draft on commit ${postDeleteCommit}`, exact: true })
     .click();
   await expect(conflictBox).toHaveCount(0);
+
+  // Immediately after keeping the annotation draft — before previewing or clearing it —
+  // all fresh edit controls on the missing frame must stay locked/absent while the
+  // retained annotation draft itself remains previewable.
+  await expect(frame.getByRole('heading', { name: 'Add an axiom', exact: true })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: 'Add', exact: true })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: 'Add annotation', exact: true })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: /^Remove / })).toHaveCount(0);
+  await expect(form.getByRole('button', { name: 'Preview', exact: true })).toBeEnabled();
+
   await form.getByRole('button', { name: 'Preview', exact: true }).click();
 
   await expect.poll(() => seenRequests.length).toBe(1);

@@ -2393,6 +2393,7 @@ impl Store {
         let undo = |set: &BranchSet| {
             let mut t = set.table.lock();
             t.branches.retain(|e| e.id != id);
+            set.rename_epochs.write().remove(&id);
             drop(t);
             set.refresh_holds(self);
         };
@@ -3008,6 +3009,13 @@ impl Store {
         let pruned = next.prune_retired();
         set.save(&next)?;
         *t = next;
+        {
+            let mut epochs = set.rename_epochs.write();
+            epochs.remove(&e.id);
+            for id in &pruned {
+                epochs.remove(id);
+            }
+        }
         if let Some(writer) = writer.as_mut()
             && !retire
         {
@@ -3648,6 +3656,58 @@ mod source_tests {
             main.listed_with(dev.id, &timed_out),
             Err(Error::Timeout)
         ));
+    }
+
+    #[test]
+    fn rename_epochs_removed_on_branch_delete_and_retire() {
+        let main = Store::in_memory(Default::default());
+        let b1 = main
+            .create_branch("ep-a", &BranchOptions::default())
+            .unwrap();
+        main.rename_branch("ep-a", "ep-b").unwrap();
+        let set = main.owned_set().unwrap();
+        assert_eq!(set.rename_epochs.read().get(&b1.id).copied(), Some(1));
+        main.delete_branch("ep-b", false).unwrap();
+        assert!(
+            !set.rename_epochs.read().contains_key(&b1.id),
+            "deleted branch UUID must be removed from rename_epochs"
+        );
+
+        let parent = main
+            .create_branch("ep-parent", &BranchOptions::default())
+            .unwrap();
+        main.rename_branch("ep-parent", "ep-parent-r").unwrap();
+        let child = main
+            .create_branch(
+                "ep-child",
+                &BranchOptions {
+                    from: "ep-parent-r".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        main.rename_branch("ep-child", "ep-child-r").unwrap();
+        assert_eq!(set.rename_epochs.read().get(&parent.id).copied(), Some(1));
+        assert_eq!(set.rename_epochs.read().get(&child.id).copied(), Some(1));
+
+        main.delete_branch_with(
+            "ep-parent-r",
+            &branch::DeleteOptions {
+                force: true,
+                reparent: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !set.rename_epochs.read().contains_key(&parent.id),
+            "retired branch UUID must be removed from rename_epochs"
+        );
+        main.delete_branch("ep-child-r", false).unwrap();
+        assert!(
+            set.rename_epochs.read().is_empty(),
+            "rename_epochs must be empty after all renamed branches are deleted and pruned"
+        );
     }
 }
 

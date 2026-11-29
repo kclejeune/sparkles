@@ -15,9 +15,11 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use parking_lot::{Mutex, RwLock};
 use sparkles::handles::ontology::{EditOutcome, EditRequest, OntologyRequest};
 use sparkles::history::At;
-use sparkles::owl::{Axiom, AxiomKind, ofn::Renderer};
+use sparkles::owl::{Annotation, Axiom, AxiomKind, AxiomType, ofn::Renderer};
 use sparkles_reasoner::inputs::{GraphRef, ImportMode};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, broadcast};
@@ -937,12 +939,15 @@ fn render_summary_bounded(
         limit: max_bytes.saturating_sub(1),
     };
     serde_json::to_writer(&mut counter, &summary).map_err(|_| DeltaStop::Truncated)?;
+    if check_stop() {
+        return Err(DeltaStop::Cancelled);
+    }
     Ok((summary, counter.written.saturating_add(1)))
 }
 
 /// The delta of `added` and `removed` (optionally filtered to axioms mentioning `entity`),
 /// capped at the per-side axiom count and exact wire-encoded byte budget. Returns `None`
-/// if `check_stop` fires during filtering or rendering.
+/// if `check_stop` fires during filtering, rendering, or finalization.
 fn build_delta_checked<'a>(
     added: impl Iterator<Item = &'a Axiom>,
     removed: impl Iterator<Item = &'a Axiom>,
@@ -978,8 +983,40 @@ fn build_delta_checked<'a>(
     ) {
         return None;
     }
+    if check_stop() {
+        return None;
+    }
     d.truncated = truncated;
     Some((d, bytes))
+}
+
+/// Build a historical recomputed delta using sampled deadline reads during hot traversal
+/// and an unconditional cancellation and deadline check before accepting the completed
+/// delta, so a short delta that crosses the deadline between clock samples is rejected.
+#[allow(clippy::too_many_arguments)]
+fn build_delta_with_deadline<'a>(
+    added: impl Iterator<Item = &'a Axiom>,
+    removed: impl Iterator<Item = &'a Axiom>,
+    entity: Option<&str>,
+    r: &Renderer,
+    limits: &CoeditLimits,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+) -> Option<Delta> {
+    let mut check_ticks = 0usize;
+    let mut check_stop = || {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        check_ticks = check_ticks.wrapping_add(1);
+        (check_ticks & 63) == 1 && now() >= deadline
+    };
+    let (delta, _) = build_delta_checked(added, removed, entity, r, limits, &mut check_stop)?;
+    if cancel.load(Ordering::Relaxed) || now() >= deadline {
+        return None;
+    }
+    Some(delta)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1605,33 +1642,41 @@ impl CoeditStream {
                 .diff(&req, &At::Commit(from), &At::Commit(to), true, &opts)
                 .ok()?;
             let r = Renderer::new(ds.store.prefixes());
-            let mut check_ticks = 0usize;
-            let mut check_stop = || {
-                if cancel_post.load(Ordering::Relaxed) {
-                    return true;
-                }
-                check_ticks = check_ticks.wrapping_add(1);
-                (check_ticks & 63) == 1 && Instant::now() >= deadline
-            };
-            let (delta, _) = build_delta_checked(
+            build_delta_with_deadline(
                 d.added.iter().map(|c| &c.axiom),
                 d.removed.iter().map(|c| &c.axiom),
                 Some(&entity),
                 &r,
                 &limits,
-                &mut check_stop,
-            )?;
-            Some(delta)
+                &cancel_post,
+                deadline,
+                Instant::now,
+            )
         });
         loop {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return if self.st.phase() == crate::obs::Phase::Draining || !self.access_current() {
+                    self.cancel.0.store(true, Ordering::Relaxed);
+                    Recomputed::Stopped
+                } else {
+                    Recomputed::Failed
+                };
+            };
             tokio::select! {
                 r = &mut job => {
+                    if self.st.phase() == crate::obs::Phase::Draining || !self.access_current() {
+                        self.cancel.0.store(true, Ordering::Relaxed);
+                        return Recomputed::Stopped;
+                    }
+                    if self.cancel.0.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        return Recomputed::Failed;
+                    }
                     return match r {
                         Ok(Some(d)) => Recomputed::Done(d),
                         _ => Recomputed::Failed,
                     };
                 }
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                _ = tokio::time::sleep(rem.min(Duration::from_secs(1))) => {
                     if self.st.phase() == crate::obs::Phase::Draining || !self.access_current() {
                         self.cancel.0.store(true, Ordering::Relaxed);
                         return Recomputed::Stopped;
@@ -1861,16 +1906,54 @@ fn same_view(a: &QueryOptions, b: &QueryOptions) -> bool {
     }
 }
 
+/// Hash-bucketed index of remotely added axioms keyed by `(AxiomType, cooperative_hash)`
+/// so both indexing and lookup poll cancellation inside wide axiom cores and large
+/// annotation sets rather than hashing or comparing whole structures uninterruptibly.
+struct RemoteAddedIndex<'a> {
+    hasher: RandomState,
+    buckets: HashMap<(AxiomType, u64), Vec<&'a Axiom>>,
+}
+
+fn index_remote_added_polled<'a>(
+    remote_added: &'a [Axiom],
+    check: &mut impl FnMut() -> std::result::Result<(), MergePlanError>,
+) -> std::result::Result<RemoteAddedIndex<'a>, MergePlanError> {
+    let hasher = RandomState::new();
+    let mut buckets: HashMap<(AxiomType, u64), Vec<&'a Axiom>> = HashMap::new();
+    for rem in remote_added {
+        check()?;
+        let mut h = hasher.build_hasher();
+        rem.kind.try_hash(&mut h, check)?;
+        buckets
+            .entry((rem.axiom_type(), h.finish()))
+            .or_default()
+            .push(rem);
+    }
+    Ok(RemoteAddedIndex { hasher, buckets })
+}
+
 fn index_remote_added<'a>(
     remote_added: &'a [Axiom],
     detect: &QueryOptions,
-) -> std::result::Result<HashMap<&'a AxiomKind, Vec<&'a Axiom>>, MergePlanError> {
-    let mut by_kind: HashMap<&'a AxiomKind, Vec<&'a Axiom>> = HashMap::new();
-    for rem in remote_added {
-        poll(detect)?;
-        by_kind.entry(&rem.kind).or_default().push(rem);
-    }
-    Ok(by_kind)
+) -> std::result::Result<RemoteAddedIndex<'a>, MergePlanError> {
+    let mut ticks = 0usize;
+    let mut step = || -> std::result::Result<(), MergePlanError> {
+        if detect
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(MergePlanError::Store(Error::Cancelled));
+        }
+        ticks = ticks.wrapping_add(1);
+        if (ticks & 63) == 1 && detect.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(MergePlanError::Store(Error::Timeout));
+        }
+        Ok(())
+    };
+    let index = index_remote_added_polled(remote_added, &mut step)?;
+    poll(detect)?;
+    Ok(index)
 }
 
 fn collect_axioms_polled<T>(
@@ -1889,19 +1972,25 @@ fn collect_axioms_polled<T>(
 }
 
 /// Find local additions whose axiom core was added concurrently with different annotations,
-/// polling `check` in both the outer loop and the inner scan over matching remote additions.
+/// polling `check` during outer iteration, cooperative core hashing, cooperative core
+/// equality, and cooperative annotation-set comparison.
 fn remote_added_conflicts<'a>(
-    by_kind: &HashMap<&'a AxiomKind, Vec<&'a Axiom>>,
+    by_kind: &RemoteAddedIndex<'a>,
     local_add: &'a [Axiom],
     check: &mut impl FnMut() -> std::result::Result<(), MergePlanError>,
 ) -> std::result::Result<Vec<&'a Axiom>, MergePlanError> {
     let mut out = Vec::new();
     for ax in local_add {
         check()?;
-        if let Some(rems) = by_kind.get(&ax.kind) {
+        let mut h = by_kind.hasher.build_hasher();
+        ax.kind.try_hash(&mut h, check)?;
+        if let Some(rems) = by_kind.buckets.get(&(ax.axiom_type(), h.finish())) {
             for rem in rems {
                 check()?;
-                if rem.annotations != ax.annotations {
+                if !ax.kind.try_eq(&rem.kind, check)? {
+                    continue;
+                }
+                if !Annotation::try_set_eq(&rem.annotations, &ax.annotations, check)? {
                     out.push(ax);
                     break;
                 }
@@ -2077,11 +2166,17 @@ pub(super) fn plan_concurrent_merge(
     let mut conflicts: Vec<MergeConflict> = Vec::new();
 
     {
-        let mut visible_removed: HashSet<&Axiom> = HashSet::new();
+        let visible_hasher = RandomState::new();
+        let mut visible_removed: HashMap<u64, Vec<&Axiom>> = HashMap::new();
         if let ShownDiff::Separate { removed, .. } = &shown {
             for ax in removed {
                 poll_step()?;
-                visible_removed.insert(ax);
+                if !matches!(ax.kind, AxiomKind::Declaration(_)) {
+                    continue;
+                }
+                let mut h = visible_hasher.build_hasher();
+                ax.try_hash(&mut h, &mut poll_step)?;
+                visible_removed.entry(h.finish()).or_default().push(ax);
             }
         }
 
@@ -2139,7 +2234,20 @@ pub(super) fn plan_concurrent_merge(
             let can_show = match &shown {
                 ShownDiff::None => false,
                 ShownDiff::SameAsDetect => true,
-                ShownDiff::Separate { .. } => visible_removed.contains(rem),
+                ShownDiff::Separate { .. } => {
+                    let mut h = visible_hasher.build_hasher();
+                    rem.try_hash(&mut h, &mut poll_step)?;
+                    let mut found = false;
+                    if let Some(cands) = visible_removed.get(&h.finish()) {
+                        for cand in cands {
+                            if cand.try_eq(rem, &mut poll_step)? {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    found
+                }
             };
             let (axiom, ofn) = if can_show { render(rem) } else { (None, None) };
             conflicts.push(MergeConflict {
@@ -2180,6 +2288,7 @@ pub(super) fn plan_concurrent_merge(
     };
     let remote_added = pick(shown_added)?;
     let remote_removed = pick(shown_removed)?;
+    poll(detect)?;
 
     if !conflicts.is_empty() {
         return Err(MergePlanError::Conflict {

@@ -35,7 +35,13 @@
   } from '$lib/ontology';
   import type { NameOption } from '$lib/manchester-complete';
   import type { PrefixMap } from '$lib/rdf';
-  import { classifyRemoteEntityUpdate, retainDraftRows, stableRowKeys } from '$lib/coedit';
+  import {
+    canEditFrameSlot,
+    classifyRemoteEntityUpdate,
+    collectDraftSlots,
+    retainDraftRows,
+    stableRowKeys,
+  } from '$lib/coedit';
   import AnnotationRows from './AnnotationRows.svelte';
   import Icon from './Icon.svelte';
   import ManchesterEditor from './ManchesterEditor.svelte';
@@ -102,6 +108,8 @@
   let acceptedItems = $state(untrack(() => items));
   /** Whether acceptedItems/acceptedKind/acceptedCommit currently retain pre-conflict state for an open draft. */
   let retainedDraft = $state(false);
+  /** Input slots that held unsaved drafts when the user chose to keep drafts across a remote deletion. */
+  let retainedDraftSlots = $state<Set<string>>(new Set());
   /** Incremented only on explicit discard, so live merges never unmount unsaved inputs. */
   let draftResetTick = $state(0);
   /** Maps draft slot id -> OFN string of the existing axiom being edited (or null for new). */
@@ -117,12 +125,35 @@
     kindChanged: boolean;
   } | null>(null);
   const frame = $derived(buildFrame(acceptedKind, iri, acceptedItems));
-  const readonly = $derived(
-    parentReadonly ||
-      remoteConflict !== null ||
-      source !== acceptedSource ||
-      (entityMissing && !retainedDraft),
+  /** Fresh edits (additions, removals, characteristics) are always locked on a missing entity. */
+  const freshEditsLocked = $derived(
+    parentReadonly || remoteConflict !== null || source !== acceptedSource || entityMissing,
   );
+  /** Only inputs captured in `retainedDraftSlots` remain actionable when recovering across deletion. */
+  const draftRecoveryAllowed = $derived(
+    !parentReadonly &&
+      remoteConflict === null &&
+      source === acceptedSource &&
+      entityMissing &&
+      retainedDraft,
+  );
+  function canEditSlot(slot: string | null): boolean {
+    return canEditFrameSlot({
+      parentReadonly,
+      hasConflict: remoteConflict !== null,
+      sourceSynced: source === acceptedSource,
+      entityMissing,
+      retainedDraft,
+      retainedSlots: retainedDraftSlots,
+      slot,
+    });
+  }
+  function consumeRetainedSlot(slot: string) {
+    if (!retainedDraftSlots.has(slot)) return;
+    const next = new Set(retainedDraftSlots);
+    next.delete(slot);
+    retainedDraftSlots = next;
+  }
   const label = $derived(name(iri));
   const chars = $derived(characteristicsOf(iri, acceptedItems));
   /** The axiom rows whose annotations are open, by section and row. */
@@ -160,6 +191,7 @@
   $effect(() => {
     if (!drafting && retainedDraft) {
       retainedDraft = false;
+      retainedDraftSlots = new Set();
       acceptedItems = items;
       acceptedKind = kind;
       acceptedSource = source;
@@ -171,6 +203,7 @@
     if (!drafting) {
       const switchedKind = acceptedKind !== kind;
       retainedDraft = false;
+      retainedDraftSlots = new Set();
       acceptedItems = items;
       acceptedKind = kind;
       acceptedSource = source;
@@ -189,6 +222,7 @@
     });
     if (res.status !== 'conflict') {
       retainedDraft = false;
+      retainedDraftSlots = new Set();
       acceptedItems = items;
       acceptedKind = kind;
       acceptedSource = source;
@@ -223,7 +257,10 @@
     if (active && has && annotationDrafts.get(id) === ofn) return;
     const next = new Map(annotationDrafts);
     if (active) next.set(id, ofn);
-    else next.delete(id);
+    else {
+      next.delete(id);
+      consumeRetainedSlot(`ann:${id}`);
+    }
     annotationDrafts = next;
   }
   function entityAnnotationOfn(targetKey: string | null | undefined): string | null {
@@ -241,11 +278,26 @@
   function rebaseDraftOnLatest() {
     const nextItems = retainDraftRows(acceptedItems, items, activeDraftOfns);
     const hasOlderBase = acceptedCommit != null && commit != null && acceptedCommit < commit;
-    retainedDraft =
+    const nextRetained =
       nextItems.length > items.length ||
       (entityMissing && hasOlderBase) ||
       acceptedKind !== kind ||
       acceptedCommit !== commit;
+    if (entityMissing && nextRetained) {
+      const activeSlots = collectDraftSlots({
+        annotationIds: annotationDrafts.keys(),
+        adding,
+        assertProp,
+        assertValue,
+        busy,
+      });
+      retainedDraftSlots = retainedDraft
+        ? new Set([...retainedDraftSlots].filter((s) => activeSlots.has(s)))
+        : activeSlots;
+    } else {
+      retainedDraftSlots = new Set();
+    }
+    retainedDraft = nextRetained;
     acceptedItems = nextItems;
     acceptedSource = source;
     remoteConflict = null;
@@ -262,15 +314,32 @@
     remoteConflict = null;
     mergedNotice = null;
     retainedDraft = false;
+    retainedDraftSlots = new Set();
     acceptedItems = items;
     acceptedKind = kind;
     acceptedSource = source;
     acceptedCommit = commit;
     draftResetTick++;
   }
-  function dispatch(op: Op, title: string, origin = acceptedSource): boolean {
-    if (!alive || readonly || origin !== source || origin !== acceptedSource) return false;
-    return onedit(op, title, origin, acceptedCommit, retainedDraft) !== false;
+  function dispatch(
+    op: Op,
+    title: string,
+    slot: string | null = null,
+    origin = acceptedSource,
+  ): boolean {
+    if (!alive || !canEditSlot(slot) || origin !== source || origin !== acceptedSource)
+      return false;
+    const recoveredSlot =
+      entityMissing && retainedDraft && slot !== null && retainedDraftSlots.has(slot);
+    return (
+      onedit(
+        op,
+        title,
+        origin,
+        acceptedCommit,
+        retainedDraft && (!entityMissing || recoveredSlot),
+      ) !== false
+    );
   }
 
   const show = (x: unknown) => manchester(x, name, prefixes);
@@ -290,12 +359,21 @@
     }));
     const d = diffAxioms(before, after);
     if (d.add.length || d.remove.length)
-      return dispatch({ kind: 'axioms', add: d.add, remove: d.remove }, what);
+      return dispatch({ kind: 'axioms', add: d.add, remove: d.remove }, what, 'ann:entity');
     return true;
   }
 
-  function axiomAnnotations(a: AxiomJson, next: Annotation[], what: string): boolean {
-    return dispatch({ kind: 'axioms', remove: [a], add: [withAnnotations(a, next)] }, what);
+  function axiomAnnotations(
+    slotId: string,
+    a: AxiomJson,
+    next: Annotation[],
+    what: string,
+  ): boolean {
+    return dispatch(
+      { kind: 'axioms', remove: [a], add: [withAnnotations(a, next)] },
+      what,
+      `ann:${slotId}`,
+    );
   }
 
   function removeAxiom(it: AxiomItem, what: string) {
@@ -329,7 +407,8 @@
     target === 'Class' ? 'classExpression' : target === 'Datatype' ? 'dataRange' : null;
 
   async function addTo(section: string, title: string) {
-    if (readonly || !alive) return;
+    const slot = `add:${section}`;
+    if (!canEditSlot(slot) || !alive) return;
     const origin = acceptedSource;
     const generation = ++parsing;
     // the server reads the text as it is in the field, so a problem's span fits it
@@ -348,7 +427,7 @@
       try {
         const r = await parse(raw, as);
         if (!alive || generation !== parsing) return;
-        if (readonly || source !== origin || acceptedSource !== origin)
+        if (!canEditSlot(slot) || source !== origin || acceptedSource !== origin)
           return problem(
             section,
             'The frame source changed. The draft was preserved; discard it to load the current frame.',
@@ -365,7 +444,7 @@
     if (
       !alive ||
       generation !== parsing ||
-      readonly ||
+      !canEditSlot(slot) ||
       source !== origin ||
       acceptedSource !== origin
     )
@@ -376,13 +455,18 @@
     const ax = sectionAxiom(acceptedKind, section, iri, value as string);
     if (!ax) return problem(section, 'This section takes a named entity, not an expression.');
     problem(section, null);
-    if (dispatch({ kind: 'axioms', add: [ax], remove: [] }, `${title}: add ${text} to ${label}`))
+    if (
+      dispatch({ kind: 'axioms', add: [ax], remove: [] }, `${title}: add ${text} to ${label}`, slot)
+    ) {
       adding = { ...adding, [section]: '' };
+      consumeRetainedSlot(slot);
+    }
   }
 
   /** An axiom in Manchester or functional-style syntax, added as it is. */
   async function addAxiom() {
-    if (readonly || !alive) return;
+    const slot = 'add:axiom';
+    if (!canEditSlot(slot) || !alive) return;
     const origin = acceptedSource;
     const generation = ++parsing;
     const raw = adding.axiom ?? '';
@@ -394,7 +478,7 @@
       try {
         const r = await parse(raw, 'axiom');
         if (!alive || generation !== parsing) return;
-        if (readonly || source !== origin || acceptedSource !== origin)
+        if (!canEditSlot(slot) || source !== origin || acceptedSource !== origin)
           return problem(
             'axiom',
             'The frame source changed. The draft was preserved; discard it to load the current frame.',
@@ -411,7 +495,7 @@
     if (
       !alive ||
       generation !== parsing ||
-      readonly ||
+      !canEditSlot(slot) ||
       source !== origin ||
       acceptedSource !== origin
     )
@@ -420,15 +504,19 @@
         'The frame source changed. The draft was preserved; discard it to load the current frame.',
       );
     problem('axiom', null);
-    if (dispatch({ kind: 'axioms', add: [ax as AxiomJson | string], remove: [] }, `Add ${text}`))
+    if (
+      dispatch({ kind: 'axioms', add: [ax as AxiomJson | string], remove: [] }, `Add ${text}`, slot)
+    ) {
       adding = { ...adding, axiom: '' };
+      consumeRetainedSlot(slot);
+    }
   }
 
   const objectProps = $derived(options('ObjectProperty'));
   const dataProps = $derived(options('DataProperty'));
 
   function addAssertion() {
-    if (readonly || !alive) return;
+    if (!canEditSlot('assert') || !alive) return;
     const p = assertProp.trim();
     const op = objectProps.find((o) => o.name === p || o.iri === p);
     const dp = dataProps.find((o) => o.name === p || o.iri === p);
@@ -448,8 +536,14 @@
       );
     }
     problem('assert', null);
-    if (dispatch({ kind: 'axioms', add: [ax], remove: [] }, `Assert ${p} of ${label}`))
+    if (dispatch({ kind: 'axioms', add: [ax], remove: [] }, `Assert ${p} of ${label}`, 'assert')) {
       assertValue = '';
+      if (entityMissing && retainedDraft) {
+        assertProp = '';
+        assertLang = '';
+        consumeRetainedSlot('assert');
+      }
+    }
   }
 
   /** The kinds of the entity a frame row's single shown value is, for its link. */
@@ -518,7 +612,8 @@
         {name}
         {prefixes}
         properties={annotationProperties}
-        {readonly}
+        readonly={!canEditSlot('ann:entity')}
+        draftOnly={draftRecoveryAllowed && retainedDraftSlots.has('ann:entity')}
         {label}
         onchange={entityAnnotations}
         ondraft={(active, targetKey) =>
@@ -535,7 +630,7 @@
               <input
                 type="checkbox"
                 checked={chars.has(type)}
-                disabled={readonly}
+                disabled={freshEditsLocked}
                 onchange={(e) => toggleCharacteristic(type, e.currentTarget.checked)}
               />
               {word}
@@ -547,8 +642,10 @@
 
     {#each frame.sections as s (s.id)}
       {@const target = sectionTarget(acceptedKind, s.id)}
+      {@const canAdd = canEditSlot(`add:${s.id}`)}
+      {@const canAssert = canEditSlot('assert')}
       {@const addable =
-        (!readonly || !!adding[s.id]?.trim()) &&
+        (canAdd || !!adding[s.id]?.trim()) &&
         ![
           'superOf',
           'subProperties',
@@ -559,7 +656,7 @@
           'objectAssertions',
           'dataAssertions',
         ].includes(s.id)}
-      {#if s.rows.length || addable || (acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && !readonly)}
+      {#if s.rows.length || addable || (acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && (canAssert || !!assertProp.trim() || !!assertValue.trim()))}
         <section class="block" aria-labelledby="sec-{s.id}-{uid}" data-section={s.id}>
           <h3 id="sec-{s.id}-{uid}">
             {s.title} <span class="faint count">{s.rows.length || ''}</span>
@@ -599,7 +696,7 @@
                         onclick={() => toggleAnn(id)}
                         ><Icon name="info" size={12} />{anns.length || ''}</button
                       >
-                      {#if !readonly}
+                      {#if !freshEditsLocked}
                         <button
                           class="btn ghost icon sm"
                           aria-label="Remove {r.item.ofn}"
@@ -619,9 +716,10 @@
                         {name}
                         {prefixes}
                         properties={annotationProperties}
-                        {readonly}
+                        readonly={!canEditSlot(`ann:${id}`)}
+                        draftOnly={draftRecoveryAllowed && retainedDraftSlots.has(`ann:${id}`)}
                         label={r.item.ofn}
-                        onchange={(next, what) => axiomAnnotations(r.item.axiom, next, what)}
+                        onchange={(next, what) => axiomAnnotations(id, r.item.axiom, next, what)}
                         ondraft={(active) =>
                           annotationDraft(id, active, active ? r.item.ofn : null)}
                       />
@@ -668,12 +766,12 @@
               <button
                 class="btn sm"
                 type="submit"
-                disabled={readonly || !(adding[s.id] ?? '').trim() || busy === s.id}>Add</button
+                disabled={!canAdd || !(adding[s.id] ?? '').trim() || busy === s.id}>Add</button
               >
               {#if p}{@render problemText(p)}{/if}
             </form>
           {/if}
-          {#if acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && (!readonly || !!assertProp.trim() || !!assertValue.trim())}
+          {#if acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && (canAssert || !!assertProp.trim() || !!assertValue.trim())}
             <form
               class="add"
               aria-label="Add a property assertion"
@@ -710,7 +808,7 @@
               <button
                 class="btn sm"
                 type="submit"
-                disabled={readonly || !assertProp.trim() || !assertValue.trim()}>Add</button
+                disabled={!canAssert || !assertProp.trim() || !assertValue.trim()}>Add</button
               >
               {#if problems.assert}{@render problemText(problems.assert)}{/if}
             </form>
@@ -727,7 +825,7 @@
             <li class="axiom">
               <div class="line">
                 <span class="expr mono small">{it.ofn}</span>
-                {#if !readonly && it.type !== 'Declaration'}
+                {#if !freshEditsLocked && it.type !== 'Declaration'}
                   <span class="acts">
                     <button
                       class="btn ghost icon sm"
@@ -744,7 +842,8 @@
       </section>
     {/if}
 
-    {#if !readonly || !!adding.axiom?.trim()}
+    {#if canEditSlot('add:axiom') || !!adding.axiom?.trim()}
+      {@const canAddAxiom = canEditSlot('add:axiom')}
       <section class="block" aria-labelledby="axiom-{uid}">
         <h3 id="axiom-{uid}">Add an axiom</h3>
         <form
@@ -774,7 +873,7 @@
           <button
             class="btn sm"
             type="submit"
-            disabled={readonly || !(adding.axiom ?? '').trim() || busy === 'axiom'}>Add</button
+            disabled={!canAddAxiom || !(adding.axiom ?? '').trim() || busy === 'axiom'}>Add</button
           >
           {#if problems.axiom}{@render problemText(problems.axiom)}{/if}
         </form>

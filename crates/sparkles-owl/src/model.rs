@@ -11,6 +11,7 @@ use crate::vocab;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 /// A canonical, order-independent multiset of operands.
 ///
@@ -684,6 +685,64 @@ impl Annotation {
             AnnotationProperty::new(vocab::RDFS_LABEL),
             AnnotationValue::Literal(Literal::simple(text)),
         )
+    }
+
+    /// Structural equality matching [`PartialEq`], polling `check` at each annotation node
+    /// so large or deeply nested annotation trees stop cooperatively on cancellation.
+    pub fn try_eq<E>(
+        &self,
+        other: &Self,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        check()?;
+        if self.property != other.property || self.value != other.value {
+            return Ok(false);
+        }
+        Self::try_set_eq(&self.annotations, &other.annotations, check)
+    }
+
+    /// Structural hash compatible with [`Self::try_eq`], polling `check` at each node.
+    pub fn try_hash<H: Hasher, E>(
+        &self,
+        state: &mut H,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        check()?;
+        self.property.hash(state);
+        self.value.hash(state);
+        Self::try_set_hash(&self.annotations, state, check)
+    }
+
+    /// Cooperatively cancellable equality for canonical annotation sets.
+    pub fn try_set_eq<E>(
+        a: &BTreeSet<Annotation>,
+        b: &BTreeSet<Annotation>,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        check()?;
+        if a.len() != b.len() {
+            return Ok(false);
+        }
+        for (x, y) in a.iter().zip(b.iter()) {
+            if !x.try_eq(y, check)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Cooperatively cancellable hash for canonical annotation sets.
+    pub fn try_set_hash<H: Hasher, E>(
+        set: &BTreeSet<Annotation>,
+        state: &mut H,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        check()?;
+        set.len().hash(state);
+        for a in set {
+            a.try_hash(state, check)?;
+        }
+        Ok(())
     }
 }
 
@@ -1360,6 +1419,30 @@ impl Axiom {
             }
         }
         Ok(false)
+    }
+
+    /// Structural equality matching [`PartialEq`], polling `check` across the axiom core
+    /// and its annotation set so large axioms stop cooperatively on cancellation.
+    pub fn try_eq<E>(
+        &self,
+        other: &Self,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if !self.kind.try_eq(&other.kind, check)? {
+            return Ok(false);
+        }
+        Annotation::try_set_eq(&self.annotations, &other.annotations, check)
+    }
+
+    /// Structural hash compatible with [`Self::try_eq`], polling `check` across the axiom
+    /// core and its annotation set.
+    pub fn try_hash<H: Hasher, E>(
+        &self,
+        state: &mut H,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.kind.try_hash(state, check)?;
+        Annotation::try_set_hash(&self.annotations, state, check)
     }
 
     /// The axioms the reverse mapping reads from this axiom's triples: an equivalence
@@ -2186,6 +2269,594 @@ pub struct Header {
     pub annotations: BTreeSet<Annotation>,
 }
 
+impl DataRange {
+    fn try_eq<E>(
+        &self,
+        other: &Self,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        check()?;
+        match (self, other) {
+            (DataRange::Datatype(a), DataRange::Datatype(b)) => Ok(a == b),
+            (DataRange::IntersectionOf(a), DataRange::IntersectionOf(b))
+            | (DataRange::UnionOf(a), DataRange::UnionOf(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| x.try_eq(y, c))
+            }
+            (DataRange::ComplementOf(a), DataRange::ComplementOf(b)) => a.try_eq(b, check),
+            (DataRange::OneOf(a), DataRange::OneOf(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            (DataRange::DatatypeRestriction(da, fa), DataRange::DatatypeRestriction(db, fb)) => {
+                if da != db {
+                    return Ok(false);
+                }
+                try_eq_iter(fa.iter(), fb.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn try_hash<H: Hasher, E>(
+        &self,
+        state: &mut H,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        check()?;
+        std::mem::discriminant(self).hash(state);
+        match self {
+            DataRange::Datatype(d) => {
+                d.hash(state);
+                Ok(())
+            }
+            DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
+                try_hash_iter(rs.iter(), state, check, |r, s, c| r.try_hash(s, c))
+            }
+            DataRange::ComplementOf(r) => r.try_hash(state, check),
+            DataRange::OneOf(ls) => try_hash_iter(ls.iter(), state, check, |l, s, c| {
+                c()?;
+                l.hash(s);
+                Ok(())
+            }),
+            DataRange::DatatypeRestriction(d, fs) => {
+                d.hash(state);
+                try_hash_iter(fs.iter(), state, check, |f, s, c| {
+                    c()?;
+                    f.hash(s);
+                    Ok(())
+                })
+            }
+        }
+    }
+}
+
+impl ClassExpression {
+    fn try_eq<E>(
+        &self,
+        other: &Self,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        use ClassExpression as C;
+        check()?;
+        match (self, other) {
+            (C::Class(a), C::Class(b)) => Ok(a == b),
+            (C::ObjectIntersectionOf(a), C::ObjectIntersectionOf(b))
+            | (C::ObjectUnionOf(a), C::ObjectUnionOf(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| x.try_eq(y, c))
+            }
+            (C::ObjectComplementOf(a), C::ObjectComplementOf(b)) => a.try_eq(b, check),
+            (C::ObjectOneOf(a), C::ObjectOneOf(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            (C::ObjectSomeValuesFrom(pa, ca), C::ObjectSomeValuesFrom(pb, cb))
+            | (C::ObjectAllValuesFrom(pa, ca), C::ObjectAllValuesFrom(pb, cb)) => {
+                if pa != pb {
+                    return Ok(false);
+                }
+                ca.try_eq(cb, check)
+            }
+            (C::ObjectHasValue(pa, ia), C::ObjectHasValue(pb, ib)) => Ok(pa == pb && ia == ib),
+            (C::ObjectHasSelf(pa), C::ObjectHasSelf(pb)) => Ok(pa == pb),
+            (C::ObjectMinCardinality(na, pa, ca), C::ObjectMinCardinality(nb, pb, cb))
+            | (C::ObjectMaxCardinality(na, pa, ca), C::ObjectMaxCardinality(nb, pb, cb))
+            | (C::ObjectExactCardinality(na, pa, ca), C::ObjectExactCardinality(nb, pb, cb)) => {
+                if na != nb || pa != pb {
+                    return Ok(false);
+                }
+                match (ca, cb) {
+                    (None, None) => Ok(true),
+                    (Some(a), Some(b)) => a.try_eq(b, check),
+                    _ => Ok(false),
+                }
+            }
+            (C::DataSomeValuesFrom(pa, ra), C::DataSomeValuesFrom(pb, rb))
+            | (C::DataAllValuesFrom(pa, ra), C::DataAllValuesFrom(pb, rb)) => {
+                if !try_eq_iter(pa.iter(), pb.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })? {
+                    return Ok(false);
+                }
+                ra.try_eq(rb, check)
+            }
+            (C::DataHasValue(pa, la), C::DataHasValue(pb, lb)) => Ok(pa == pb && la == lb),
+            (C::DataMinCardinality(na, pa, ra), C::DataMinCardinality(nb, pb, rb))
+            | (C::DataMaxCardinality(na, pa, ra), C::DataMaxCardinality(nb, pb, rb))
+            | (C::DataExactCardinality(na, pa, ra), C::DataExactCardinality(nb, pb, rb)) => {
+                if na != nb || pa != pb {
+                    return Ok(false);
+                }
+                match (ra, rb) {
+                    (None, None) => Ok(true),
+                    (Some(a), Some(b)) => a.try_eq(b, check),
+                    _ => Ok(false),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn try_hash<H: Hasher, E>(
+        &self,
+        state: &mut H,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        use ClassExpression as C;
+        check()?;
+        std::mem::discriminant(self).hash(state);
+        match self {
+            C::Class(c) => {
+                c.hash(state);
+                Ok(())
+            }
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                try_hash_iter(cs.iter(), state, check, |c, s, ch| c.try_hash(s, ch))
+            }
+            C::ObjectComplementOf(c) => c.try_hash(state, check),
+            C::ObjectOneOf(is) => try_hash_iter(is.iter(), state, check, |i, s, ch| {
+                ch()?;
+                i.hash(s);
+                Ok(())
+            }),
+            C::ObjectSomeValuesFrom(p, c) | C::ObjectAllValuesFrom(p, c) => {
+                p.hash(state);
+                c.try_hash(state, check)
+            }
+            C::ObjectHasValue(p, i) => {
+                p.hash(state);
+                i.hash(state);
+                Ok(())
+            }
+            C::ObjectHasSelf(p) => {
+                p.hash(state);
+                Ok(())
+            }
+            C::ObjectMinCardinality(n, p, c)
+            | C::ObjectMaxCardinality(n, p, c)
+            | C::ObjectExactCardinality(n, p, c) => {
+                n.hash(state);
+                p.hash(state);
+                c.is_some().hash(state);
+                if let Some(c) = c {
+                    c.try_hash(state, check)?;
+                }
+                Ok(())
+            }
+            C::DataSomeValuesFrom(ps, r) | C::DataAllValuesFrom(ps, r) => {
+                try_hash_iter(ps.iter(), state, check, |p, s, ch| {
+                    ch()?;
+                    p.hash(s);
+                    Ok(())
+                })?;
+                r.try_hash(state, check)
+            }
+            C::DataHasValue(p, l) => {
+                p.hash(state);
+                l.hash(state);
+                Ok(())
+            }
+            C::DataMinCardinality(n, p, r)
+            | C::DataMaxCardinality(n, p, r)
+            | C::DataExactCardinality(n, p, r) => {
+                n.hash(state);
+                p.hash(state);
+                r.is_some().hash(state);
+                if let Some(r) = r {
+                    r.try_hash(state, check)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl SubObjectPropertyExpression {
+    fn try_eq<E>(
+        &self,
+        other: &Self,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        check()?;
+        match (self, other) {
+            (
+                SubObjectPropertyExpression::Expression(a),
+                SubObjectPropertyExpression::Expression(b),
+            ) => Ok(a == b),
+            (SubObjectPropertyExpression::Chain(a), SubObjectPropertyExpression::Chain(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn try_hash<H: Hasher, E>(
+        &self,
+        state: &mut H,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        check()?;
+        std::mem::discriminant(self).hash(state);
+        match self {
+            SubObjectPropertyExpression::Expression(p) => {
+                p.hash(state);
+                Ok(())
+            }
+            SubObjectPropertyExpression::Chain(ps) => {
+                try_hash_iter(ps.iter(), state, check, |p, s, c| {
+                    c()?;
+                    p.hash(s);
+                    Ok(())
+                })
+            }
+        }
+    }
+}
+
+impl AxiomKind {
+    /// Structural equality matching [`PartialEq`], polling `check` across nested expressions
+    /// and n-ary operand lists so wide axiom cores stop cooperatively on cancellation.
+    pub fn try_eq<E>(
+        &self,
+        other: &Self,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        use AxiomKind as K;
+        check()?;
+        match (self, other) {
+            (K::Declaration(a), K::Declaration(b)) => Ok(a == b),
+            (K::SubClassOf(a1, a2), K::SubClassOf(b1, b2)) => {
+                Ok(a1.try_eq(b1, check)? && a2.try_eq(b2, check)?)
+            }
+            (K::EquivalentClasses(a), K::EquivalentClasses(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| x.try_eq(y, c))
+            }
+            (K::DisjointClasses(a), K::DisjointClasses(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| x.try_eq(y, c))
+            }
+            (K::DisjointUnion(ca, a), K::DisjointUnion(cb, b)) => {
+                if ca != cb {
+                    return Ok(false);
+                }
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| x.try_eq(y, c))
+            }
+            (K::SubObjectPropertyOf(a1, a2), K::SubObjectPropertyOf(b1, b2)) => {
+                Ok(a2 == b2 && a1.try_eq(b1, check)?)
+            }
+            (K::EquivalentObjectProperties(a), K::EquivalentObjectProperties(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            (K::DisjointObjectProperties(a), K::DisjointObjectProperties(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            (K::InverseObjectProperties(a1, a2), K::InverseObjectProperties(b1, b2)) => {
+                Ok(a1 == b1 && a2 == b2)
+            }
+            (K::ObjectPropertyDomain(pa, ca), K::ObjectPropertyDomain(pb, cb))
+            | (K::ObjectPropertyRange(pa, ca), K::ObjectPropertyRange(pb, cb)) => {
+                Ok(pa == pb && ca.try_eq(cb, check)?)
+            }
+            (K::FunctionalObjectProperty(a), K::FunctionalObjectProperty(b))
+            | (K::InverseFunctionalObjectProperty(a), K::InverseFunctionalObjectProperty(b))
+            | (K::ReflexiveObjectProperty(a), K::ReflexiveObjectProperty(b))
+            | (K::IrreflexiveObjectProperty(a), K::IrreflexiveObjectProperty(b))
+            | (K::SymmetricObjectProperty(a), K::SymmetricObjectProperty(b))
+            | (K::AsymmetricObjectProperty(a), K::AsymmetricObjectProperty(b))
+            | (K::TransitiveObjectProperty(a), K::TransitiveObjectProperty(b)) => Ok(a == b),
+            (K::SubDataPropertyOf(a1, a2), K::SubDataPropertyOf(b1, b2)) => {
+                Ok(a1 == b1 && a2 == b2)
+            }
+            (K::EquivalentDataProperties(a), K::EquivalentDataProperties(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            (K::DisjointDataProperties(a), K::DisjointDataProperties(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            (K::DataPropertyDomain(pa, ca), K::DataPropertyDomain(pb, cb)) => {
+                Ok(pa == pb && ca.try_eq(cb, check)?)
+            }
+            (K::DataPropertyRange(pa, ra), K::DataPropertyRange(pb, rb)) => {
+                Ok(pa == pb && ra.try_eq(rb, check)?)
+            }
+            (K::FunctionalDataProperty(a), K::FunctionalDataProperty(b)) => Ok(a == b),
+            (K::DatatypeDefinition(da, ra), K::DatatypeDefinition(db, rb)) => {
+                Ok(da == db && ra.try_eq(rb, check)?)
+            }
+            (K::HasKey(ca, oa, da), K::HasKey(cb, ob, db)) => {
+                if oa.len() != ob.len() || da.len() != db.len() {
+                    return Ok(false);
+                }
+                if !ca.try_eq(cb, check)? {
+                    return Ok(false);
+                }
+                if !try_eq_iter(oa.iter(), ob.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })? {
+                    return Ok(false);
+                }
+                try_eq_iter(da.iter(), db.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            (K::SameIndividual(a), K::SameIndividual(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            (K::DifferentIndividuals(a), K::DifferentIndividuals(b)) => {
+                try_eq_iter(a.iter(), b.iter(), check, |x, y, c| {
+                    c()?;
+                    Ok(x == y)
+                })
+            }
+            (K::ClassAssertion(ca, ia), K::ClassAssertion(cb, ib)) => {
+                Ok(ia == ib && ca.try_eq(cb, check)?)
+            }
+            (K::ObjectPropertyAssertion(pa, a1, a2), K::ObjectPropertyAssertion(pb, b1, b2))
+            | (
+                K::NegativeObjectPropertyAssertion(pa, a1, a2),
+                K::NegativeObjectPropertyAssertion(pb, b1, b2),
+            ) => Ok(pa == pb && a1 == b1 && a2 == b2),
+            (K::DataPropertyAssertion(pa, ia, la), K::DataPropertyAssertion(pb, ib, lb))
+            | (
+                K::NegativeDataPropertyAssertion(pa, ia, la),
+                K::NegativeDataPropertyAssertion(pb, ib, lb),
+            ) => Ok(pa == pb && ia == ib && la == lb),
+            (K::AnnotationAssertion(pa, sa, va), K::AnnotationAssertion(pb, sb, vb)) => {
+                Ok(pa == pb && sa == sb && va == vb)
+            }
+            (K::SubAnnotationPropertyOf(a1, a2), K::SubAnnotationPropertyOf(b1, b2)) => {
+                Ok(a1 == b1 && a2 == b2)
+            }
+            (K::AnnotationPropertyDomain(pa, da), K::AnnotationPropertyDomain(pb, db))
+            | (K::AnnotationPropertyRange(pa, da), K::AnnotationPropertyRange(pb, db)) => {
+                Ok(pa == pb && da == db)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Structural hash compatible with [`Self::try_eq`], polling `check` across nested
+    /// expressions and n-ary operand lists.
+    pub fn try_hash<H: Hasher, E>(
+        &self,
+        state: &mut H,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        use AxiomKind as K;
+        check()?;
+        std::mem::discriminant(self).hash(state);
+        match self {
+            K::Declaration(e) => {
+                e.hash(state);
+                Ok(())
+            }
+            K::SubClassOf(a, b) => {
+                a.try_hash(state, check)?;
+                b.try_hash(state, check)
+            }
+            K::EquivalentClasses(cs) => {
+                try_hash_iter(cs.iter(), state, check, |c, s, ch| c.try_hash(s, ch))
+            }
+            K::DisjointClasses(cs) => {
+                try_hash_iter(cs.iter(), state, check, |c, s, ch| c.try_hash(s, ch))
+            }
+            K::DisjointUnion(c, cs) => {
+                c.hash(state);
+                try_hash_iter(cs.iter(), state, check, |x, s, ch| x.try_hash(s, ch))
+            }
+            K::SubObjectPropertyOf(sub, sup) => {
+                sub.try_hash(state, check)?;
+                sup.hash(state);
+                Ok(())
+            }
+            K::EquivalentObjectProperties(ps) => {
+                try_hash_iter(ps.iter(), state, check, |p, s, ch| {
+                    ch()?;
+                    p.hash(s);
+                    Ok(())
+                })
+            }
+            K::DisjointObjectProperties(ps) => {
+                try_hash_iter(ps.iter(), state, check, |p, s, ch| {
+                    ch()?;
+                    p.hash(s);
+                    Ok(())
+                })
+            }
+            K::InverseObjectProperties(a, b) => {
+                a.hash(state);
+                b.hash(state);
+                Ok(())
+            }
+            K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
+                p.hash(state);
+                c.try_hash(state, check)
+            }
+            K::FunctionalObjectProperty(p)
+            | K::InverseFunctionalObjectProperty(p)
+            | K::ReflexiveObjectProperty(p)
+            | K::IrreflexiveObjectProperty(p)
+            | K::SymmetricObjectProperty(p)
+            | K::AsymmetricObjectProperty(p)
+            | K::TransitiveObjectProperty(p) => {
+                p.hash(state);
+                Ok(())
+            }
+            K::SubDataPropertyOf(a, b) => {
+                a.hash(state);
+                b.hash(state);
+                Ok(())
+            }
+            K::EquivalentDataProperties(ps) => {
+                try_hash_iter(ps.iter(), state, check, |p, s, ch| {
+                    ch()?;
+                    p.hash(s);
+                    Ok(())
+                })
+            }
+            K::DisjointDataProperties(ps) => try_hash_iter(ps.iter(), state, check, |p, s, ch| {
+                ch()?;
+                p.hash(s);
+                Ok(())
+            }),
+            K::DataPropertyDomain(p, c) => {
+                p.hash(state);
+                c.try_hash(state, check)
+            }
+            K::DataPropertyRange(p, r) => {
+                p.hash(state);
+                r.try_hash(state, check)
+            }
+            K::FunctionalDataProperty(p) => {
+                p.hash(state);
+                Ok(())
+            }
+            K::DatatypeDefinition(d, r) => {
+                d.hash(state);
+                r.try_hash(state, check)
+            }
+            K::HasKey(c, ops, dps) => {
+                c.try_hash(state, check)?;
+                try_hash_iter(ops.iter(), state, check, |p, s, ch| {
+                    ch()?;
+                    p.hash(s);
+                    Ok(())
+                })?;
+                try_hash_iter(dps.iter(), state, check, |p, s, ch| {
+                    ch()?;
+                    p.hash(s);
+                    Ok(())
+                })
+            }
+            K::SameIndividual(is) => try_hash_iter(is.iter(), state, check, |i, s, ch| {
+                ch()?;
+                i.hash(s);
+                Ok(())
+            }),
+            K::DifferentIndividuals(is) => try_hash_iter(is.iter(), state, check, |i, s, ch| {
+                ch()?;
+                i.hash(s);
+                Ok(())
+            }),
+            K::ClassAssertion(c, i) => {
+                c.try_hash(state, check)?;
+                i.hash(state);
+                Ok(())
+            }
+            K::ObjectPropertyAssertion(p, a, b) | K::NegativeObjectPropertyAssertion(p, a, b) => {
+                p.hash(state);
+                a.hash(state);
+                b.hash(state);
+                Ok(())
+            }
+            K::DataPropertyAssertion(p, a, l) | K::NegativeDataPropertyAssertion(p, a, l) => {
+                p.hash(state);
+                a.hash(state);
+                l.hash(state);
+                Ok(())
+            }
+            K::AnnotationAssertion(p, s, v) => {
+                p.hash(state);
+                s.hash(state);
+                v.hash(state);
+                Ok(())
+            }
+            K::SubAnnotationPropertyOf(a, b) => {
+                a.hash(state);
+                b.hash(state);
+                Ok(())
+            }
+            K::AnnotationPropertyDomain(p, d) | K::AnnotationPropertyRange(p, d) => {
+                p.hash(state);
+                d.hash(state);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn try_eq_iter<'a, T: 'a, E, F>(
+    a: impl ExactSizeIterator<Item = &'a T>,
+    b: impl ExactSizeIterator<Item = &'a T>,
+    check: &mut F,
+    mut eq: impl FnMut(&'a T, &'a T, &mut F) -> Result<bool, E>,
+) -> Result<bool, E>
+where
+    F: FnMut() -> Result<(), E>,
+{
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (x, y) in a.zip(b) {
+        if !eq(x, y, check)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn try_hash_iter<'a, T: 'a, H: Hasher, E, F>(
+    iter: impl ExactSizeIterator<Item = &'a T>,
+    state: &mut H,
+    check: &mut F,
+    mut hash: impl FnMut(&'a T, &mut H, &mut F) -> Result<(), E>,
+) -> Result<(), E>
+where
+    F: FnMut() -> Result<(), E>,
+{
+    iter.len().hash(state);
+    for item in iter {
+        hash(item, state, check)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2323,5 +2994,76 @@ mod tests {
         });
         assert_eq!(stopped, Err(()));
         assert_eq!(checks, 3);
+    }
+
+    #[test]
+    fn try_eq_and_try_hash_match_structural_equality_and_stop_on_cancellation() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let hash_of = |ax: &Axiom| -> u64 {
+            let mut h = DefaultHasher::new();
+            ax.try_hash::<_, std::convert::Infallible>(&mut h, &mut || Ok(()))
+                .unwrap();
+            h.finish()
+        };
+
+        let nested_ann = |i: usize| Annotation {
+            property: AnnotationProperty::new(format!("http://ex.org/p{i}")),
+            value: AnnotationValue::Literal(Literal::simple(format!("v{i}"))),
+            annotations: [Annotation::comment("inner")].into_iter().collect(),
+        };
+
+        let a = Axiom::disjoint_classes(
+            (0..200).map(|i| ClassExpression::Class(Class::new(format!("http://ex.org/C{i}")))),
+        )
+        .annotated(nested_ann(1))
+        .annotated(nested_ann(2));
+        let b = a.clone();
+        let c = a.clone().annotated(nested_ann(3));
+
+        assert!(
+            a.try_eq::<std::convert::Infallible>(&b, &mut || Ok(()))
+                .unwrap()
+        );
+        assert_eq!(hash_of(&a), hash_of(&b));
+        assert!(
+            !a.try_eq::<std::convert::Infallible>(&c, &mut || Ok(()))
+                .unwrap()
+        );
+        assert!(
+            a.kind
+                .try_eq::<std::convert::Infallible>(&c.kind, &mut || Ok(()))
+                .unwrap()
+        );
+
+        // Cancellation interrupts mid-hash on a wide axiom core.
+        let mut hash_checks = 0usize;
+        let mut h = DefaultHasher::new();
+        let res = a.kind.try_hash(&mut h, &mut || {
+            hash_checks += 1;
+            if hash_checks >= 5 { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(res, Err(()));
+        assert_eq!(hash_checks, 5);
+
+        // Cancellation interrupts mid-equality on two equal wide cores.
+        let mut eq_checks = 0usize;
+        let res = a.kind.try_eq(&b.kind, &mut || {
+            eq_checks += 1;
+            if eq_checks >= 6 { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(res, Err(()));
+        assert_eq!(eq_checks, 6);
+
+        // Cancellation interrupts mid-equality on two large equal annotation sets.
+        let big_anns: BTreeSet<Annotation> = (0..200).map(nested_ann).collect();
+        let big_anns_copy = big_anns.clone();
+        let mut ann_checks = 0usize;
+        let res = Annotation::try_set_eq(&big_anns, &big_anns_copy, &mut || {
+            ann_checks += 1;
+            if ann_checks >= 7 { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(res, Err(()));
+        assert_eq!(ann_checks, 7);
     }
 }

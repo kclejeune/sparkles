@@ -2826,12 +2826,13 @@ fn merge_planner_inner_scans_and_diff_collection_respect_cancellation() {
     let shared_kind = AxiomKind::Declaration(Entity::Class(Class::new("http://ex.org/Shared")));
     let local_ax = Axiom::new(shared_kind.clone());
     let matching_remote: Vec<Axiom> = (0..50).map(|_| Axiom::new(shared_kind.clone())).collect();
-    let mut by_kind: HashMap<&AxiomKind, Vec<&Axiom>> = HashMap::new();
-    by_kind.insert(&shared_kind, matching_remote.iter().collect());
+    let by_kind = index_remote_added(&matching_remote, &QueryOptions::default())
+        .ok()
+        .expect("index remote added");
     let mut inner_add_polls = 0usize;
     let res = remote_added_conflicts(&by_kind, std::slice::from_ref(&local_ax), &mut || {
         inner_add_polls += 1;
-        if inner_add_polls >= 5 {
+        if inner_add_polls >= 10 {
             Err(MergePlanError::Store(Error::Cancelled))
         } else {
             Ok(())
@@ -2839,7 +2840,7 @@ fn merge_planner_inner_scans_and_diff_collection_respect_cancellation() {
     });
     assert!(matches!(res, Err(MergePlanError::Store(Error::Cancelled))));
     assert_eq!(
-        inner_add_polls, 5,
+        inner_add_polls, 10,
         "cancellation must interrupt inside the matching remote-additions scan"
     );
 
@@ -2872,4 +2873,211 @@ fn merge_planner_inner_scans_and_diff_collection_respect_cancellation() {
         inner_rem_polls, 5,
         "cancellation must interrupt inside the local-additions / large-axiom mention scan"
     );
+}
+
+#[test]
+fn remote_added_conflicts_respects_cancellation_inside_large_core_and_annotations() {
+    use sparkles::owl::{
+        Annotation, AnnotationProperty, AnnotationValue, Class, ClassExpression, Entity, Literal,
+    };
+
+    // 1. Single large matching axiom core (500-class DisjointClasses): cancellation must
+    //    interrupt both mid-hash and mid-core-equality rather than completing in 2 polls.
+    let huge_core = Axiom::disjoint_classes(
+        (0..500).map(|i| ClassExpression::Class(Class::new(format!("http://ex.org/Wide{i}")))),
+    );
+    let remote_huge = huge_core.clone().annotated(Annotation::comment("remote"));
+    let local_huge = huge_core.clone().annotated(Annotation::comment("local"));
+    let by_huge = index_remote_added(std::slice::from_ref(&remote_huge), &QueryOptions::default())
+        .ok()
+        .expect("index remote huge");
+
+    let mut hash_polls = 0usize;
+    let res_hash = remote_added_conflicts(&by_huge, std::slice::from_ref(&local_huge), &mut || {
+        hash_polls += 1;
+        if hash_polls >= 10 {
+            Err(MergePlanError::Store(Error::Cancelled))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(
+        matches!(res_hash, Err(MergePlanError::Store(Error::Cancelled))),
+        "cancellation must interrupt mid-hash on a single large axiom core (polls={hash_polls})"
+    );
+    assert_eq!(hash_polls, 10);
+
+    // Let core hashing finish (~502 polls) and cancel inside the core structural equality walk.
+    let mut eq_polls = 0usize;
+    let res_eq = remote_added_conflicts(&by_huge, std::slice::from_ref(&local_huge), &mut || {
+        eq_polls += 1;
+        if eq_polls >= 520 {
+            Err(MergePlanError::Store(Error::Cancelled))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(
+        matches!(res_eq, Err(MergePlanError::Store(Error::Cancelled))),
+        "cancellation must interrupt mid-equality on a single large matching core (polls={eq_polls})"
+    );
+    assert_eq!(eq_polls, 520);
+
+    // 2. Small matching core with 500 shared annotations: cancellation must interrupt
+    //    inside the annotation-set comparison instead of traversing the entire tree.
+    let mut shared_ann_ax = Axiom::new(AxiomKind::Declaration(Entity::Class(Class::new(
+        "http://ex.org/AnnHeavy",
+    ))));
+    for i in 0..500 {
+        shared_ann_ax = shared_ann_ax.annotated(Annotation::new(
+            AnnotationProperty::new(format!("http://ex.org/p{i:04}")),
+            AnnotationValue::Literal(Literal::simple(format!("val-{i}"))),
+        ));
+    }
+    let remote_ann = shared_ann_ax.clone();
+    let local_ann = shared_ann_ax;
+    let by_ann = index_remote_added(std::slice::from_ref(&remote_ann), &QueryOptions::default())
+        .ok()
+        .expect("index remote ann");
+
+    let mut ann_polls = 0usize;
+    let res_ann = remote_added_conflicts(&by_ann, std::slice::from_ref(&local_ann), &mut || {
+        ann_polls += 1;
+        if ann_polls >= 20 {
+            Err(MergePlanError::Store(Error::Cancelled))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(
+        matches!(res_ann, Err(MergePlanError::Store(Error::Cancelled))),
+        "cancellation must interrupt inside a large shared annotation-set comparison (polls={ann_polls})"
+    );
+    assert_eq!(ann_polls, 20);
+}
+
+#[test]
+fn index_remote_added_polled_interrupts_single_large_axiom_core() {
+    use sparkles::owl::{Class, ClassExpression};
+
+    let huge = Axiom::disjoint_classes(
+        (0..500).map(|i| ClassExpression::Class(Class::new(format!("http://ex.org/Idx{i}")))),
+    );
+    let mut polls = 0usize;
+    let res = index_remote_added_polled(std::slice::from_ref(&huge), &mut || {
+        polls += 1;
+        if polls >= 8 {
+            Err(MergePlanError::Store(Error::Cancelled))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(res, Err(MergePlanError::Store(Error::Cancelled))));
+    assert_eq!(polls, 8);
+}
+
+#[test]
+fn build_delta_checked_checks_stop_after_json_summary_sizing() {
+    use sparkles::owl::{Class, Entity};
+
+    let target = "http://ex.org/Target";
+    let ax = Axiom::new(AxiomKind::Declaration(Entity::Class(Class::new(target))));
+    let r = Renderer::default();
+    let limits = CoeditLimits::default();
+
+    // Count exact callbacks `r.axiom_controlled` performs for this single Declaration axiom.
+    // Pre-JSON checks in `build_delta_checked` are:
+    //   1 (push_capped loop) + 1 (try_mentions) + 1 (push_capped pre-render)
+    //   + 1 (render_summary_bounded entry) + ofn_callbacks + 1 (post-OFN check)
+    // = ofn_callbacks + 5.
+    let mut ofn_callbacks = 0usize;
+    let _ = r.axiom_controlled::<()>(&ax, &mut |_| {
+        ofn_callbacks += 1;
+        Ok(())
+    });
+    let pre_json_polls = ofn_callbacks + 5;
+
+    // Flip stop strictly after the post-OFN check (simulating deadline/cancel arriving
+    // during JSON summary construction and wire-size serialization).
+    let mut polls = 0usize;
+    let cancelled = build_delta_checked(
+        std::iter::once(&ax),
+        std::iter::empty(),
+        Some(target),
+        &r,
+        &limits,
+        &mut || {
+            polls += 1;
+            polls > pre_json_polls
+        },
+    );
+    assert!(
+        cancelled.is_none(),
+        "build_delta_checked must reject the delta if stop fires during or after JSON summary sizing (polls={polls}, pre_json_polls={pre_json_polls})"
+    );
+    assert!(
+        polls > pre_json_polls,
+        "at least one post-JSON/post-build stop check must run (polls={polls}, pre_json_polls={pre_json_polls})"
+    );
+}
+
+#[test]
+fn historical_recompute_rejects_delta_when_deadline_expires_between_clock_samples() {
+    use sparkles::owl::{Class, Entity};
+
+    let target = "http://ex.org/Target";
+    let ax = Axiom::new(AxiomKind::Declaration(Entity::Class(Class::new(target))));
+    let r = Renderer::default();
+    let limits = CoeditLimits::default();
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(20);
+
+    // Advance the clock past `deadline` immediately after the first sampled check (tick 1)
+    // while the short delta finishes well before the next sample (tick 65).
+    let mut clock_reads = 0usize;
+    let expired = build_delta_with_deadline(
+        std::iter::once(&ax),
+        std::iter::empty(),
+        Some(target),
+        &r,
+        &limits,
+        &cancel,
+        deadline,
+        || {
+            clock_reads += 1;
+            if clock_reads == 1 {
+                start
+            } else {
+                deadline + Duration::from_millis(1)
+            }
+        },
+    );
+    assert!(
+        expired.is_none(),
+        "completed short delta must be rejected when deadline expires between samples (clock_reads={clock_reads})"
+    );
+    assert_eq!(
+        clock_reads, 2,
+        "hot traversal should sample once and the unconditional post-build check should read the clock once more"
+    );
+
+    // When the clock remains before the deadline, the delta is accepted with the same 2 reads.
+    let mut ok_reads = 0usize;
+    let accepted = build_delta_with_deadline(
+        std::iter::once(&ax),
+        std::iter::empty(),
+        Some(target),
+        &r,
+        &limits,
+        &cancel,
+        deadline,
+        || {
+            ok_reads += 1;
+            start + Duration::from_secs(1)
+        },
+    );
+    assert!(accepted.is_some());
+    assert_eq!(accepted.unwrap().added.len(), 1);
+    assert_eq!(ok_reads, 2);
 }

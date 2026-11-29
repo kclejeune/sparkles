@@ -114,6 +114,24 @@ export interface FrameEditGuardInput {
   keptDraft?: boolean;
 }
 
+export interface DraftSlotsSnapshot {
+  annotationIds: Iterable<string>;
+  adding: Record<string, string>;
+  assertProp: string;
+  assertValue: string;
+  busy?: string | null;
+}
+
+export interface FrameSlotEditInput {
+  parentReadonly: boolean;
+  hasConflict: boolean;
+  sourceSynced: boolean;
+  entityMissing: boolean;
+  retainedDraft: boolean;
+  retainedSlots: ReadonlySet<string>;
+  slot: string | null;
+}
+
 export interface CoeditRoomHandle {
   readonly sessionId: string;
   setCanEdit(canEdit: boolean): void;
@@ -416,6 +434,41 @@ export function commitAnnotationSave(
   if (onchange() === false) return false;
   onAccept();
   return true;
+}
+
+/**
+ * Capture the frame input slots that currently hold an unsaved draft, so keeping a draft
+ * across remote entity deletion unlocks only those specific inputs and never exposes fresh
+ * edit controls on the missing frame.
+ */
+export function collectDraftSlots(state: DraftSlotsSnapshot): Set<string> {
+  const slots = new Set<string>();
+  for (const id of state.annotationIds) {
+    slots.add(`ann:${id}`);
+  }
+  for (const [sec, val] of Object.entries(state.adding)) {
+    if (val.trim()) slots.add(`add:${sec}`);
+  }
+  if (state.assertProp.trim() || state.assertValue.trim()) {
+    slots.add('assert');
+  }
+  if (state.busy) {
+    slots.add(`add:${state.busy}`);
+  }
+  return slots;
+}
+
+/**
+ * Decide whether a specific edit slot inside `<OntoFrame>` is actionable. On a missing
+ * entity (`entityMissing: true`), fresh edit entry points (including `slot: null` actions
+ * such as removing an axiom or toggling a characteristic) remain locked; only the input
+ * slots captured in `retainedSlots` when the user chose to keep an in-flight draft may
+ * dispatch a recovery preview.
+ */
+export function canEditFrameSlot(state: FrameSlotEditInput): boolean {
+  if (state.parentReadonly || state.hasConflict || !state.sourceSynced) return false;
+  if (!state.entityMissing) return true;
+  return state.retainedDraft && state.slot !== null && state.retainedSlots.has(state.slot);
 }
 
 /**

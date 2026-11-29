@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { render } from 'svelte/server';
 import { ApiError } from './api';
+import AnnotationRows from './components/AnnotationRows.svelte';
 import OntoFrame from './components/OntoFrame.svelte';
 import {
   canEditFrame,
+  canEditFrameSlot,
   classifyRemoteEntityUpdate,
   coeditStreamErrorAction,
+  collectDraftSlots,
   commitAnnotationSave,
   editorInitials,
   frameMountKey,
@@ -172,6 +175,59 @@ describe('canEditFrame and frameMountKey (deleted-entity and kind-change draft r
         mergeBase: 1,
       }),
     ).toBe(true);
+  });
+
+  it('scopes missing-frame recovery strictly to slots that held drafts at deletion', () => {
+    const slots = collectDraftSlots({
+      annotationIds: ['entity'],
+      adding: { sub: '   ', axiom: '' },
+      assertProp: '',
+      assertValue: '',
+    });
+    expect([...slots]).toEqual(['ann:entity']);
+
+    const baseSlot = {
+      parentReadonly: false,
+      hasConflict: false,
+      sourceSynced: true,
+      entityMissing: true,
+      retainedDraft: true,
+      retainedSlots: slots,
+    };
+    // The retained annotation slot stays actionable so the user can preview/resolve it.
+    expect(canEditFrameSlot({ ...baseSlot, slot: 'ann:entity' })).toBe(true);
+    // Fresh edit controls (Add an axiom, section Add, property assertion, other annotation slots,
+    // and slot-less actions like removing an axiom or toggling a characteristic) remain locked.
+    expect(canEditFrameSlot({ ...baseSlot, slot: 'add:axiom' })).toBe(false);
+    expect(canEditFrameSlot({ ...baseSlot, slot: 'add:sub' })).toBe(false);
+    expect(canEditFrameSlot({ ...baseSlot, slot: 'assert' })).toBe(false);
+    expect(canEditFrameSlot({ ...baseSlot, slot: 'ann:row-0' })).toBe(false);
+    expect(canEditFrameSlot({ ...baseSlot, slot: null })).toBe(false);
+    // Once the entity exists again, all slots unlock normally.
+    expect(canEditFrameSlot({ ...baseSlot, entityMissing: false, slot: 'add:axiom' })).toBe(true);
+    expect(canEditFrameSlot({ ...baseSlot, entityMissing: false, slot: null })).toBe(true);
+  });
+
+  it('hides fresh add/edit/remove controls in AnnotationRows when draftOnly is active', () => {
+    const html = render(AnnotationRows, {
+      props: {
+        annotations: [
+          {
+            property: 'http://www.w3.org/2000/01/rdf-schema#label',
+            value: { '@value': 'Professor', '@language': 'en' },
+          },
+        ],
+        name: (iri: string) => iri,
+        prefixes: {},
+        readonly: false,
+        draftOnly: true,
+        label: 'Professor',
+        onchange: () => true,
+      },
+    }).body;
+    expect(html).not.toContain('Add annotation');
+    expect(html).not.toContain('aria-label="Edit ');
+    expect(html).not.toContain('aria-label="Remove ');
   });
 
   it('still rejects transport or server frame load errors and stale sources', () => {
