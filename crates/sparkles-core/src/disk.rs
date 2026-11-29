@@ -87,12 +87,12 @@ static FREE_SPACE: parking_lot::Mutex<FreeSpaceCache> = parking_lot::Mutex::new(
     samples: None,
 });
 
-/// Discard the observation made before a replay step allocated disk space.
+/// Discard cached observations for a store root and the branch roots beneath it.
 pub(crate) fn invalidate_free_bytes(dir: &Path) {
     let mut cache = FREE_SPACE.lock();
     cache.epoch = cache.epoch.wrapping_add(1);
     if let Some(samples) = &mut cache.samples {
-        samples.remove(dir);
+        samples.retain(|path, _| !path.starts_with(dir));
     }
 }
 

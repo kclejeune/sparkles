@@ -517,11 +517,6 @@ pub fn axiom(ax: &Axiom) -> Value {
 
 // ------------------------------------------------------------------ reading ------
 
-fn obj(v: &Value) -> R<&Map<String, Value>> {
-    v.as_object()
-        .ok_or_else(|| ModelError(format!("expected an object, not {v}")))
-}
-
 fn field<'a>(m: &'a Map<String, Value>, k: &str) -> R<&'a Value> {
     m.get(k)
         .ok_or_else(|| ModelError(format!("missing member '{k}'")))
@@ -533,124 +528,6 @@ fn array<'a>(m: &'a Map<String, Value>, k: &str) -> R<&'a Vec<Value>> {
         .ok_or_else(|| ModelError(format!("'{k}' must be an array")))
 }
 
-fn read_iri(v: &Value) -> R<Iri> {
-    let s = v
-        .as_str()
-        .ok_or_else(|| ModelError(format!("expected an IRI string, not {v}")))?;
-    if s.starts_with("_:") {
-        return err(format!("expected an IRI, not the blank node {s}"));
-    }
-    parse_iri(s)
-}
-
-pub fn read_literal(v: &Value) -> R<Literal> {
-    if let Some(s) = v.as_str() {
-        return Ok(Literal::simple(s));
-    }
-    let m = obj(v)?;
-    let value = field(m, "@value")?;
-    let value = match value {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        _ => return err("@value must be a string, a number or a boolean"),
-    };
-    if let Some(lang) = m.get("@language") {
-        let lang = lang
-            .as_str()
-            .ok_or_else(|| ModelError("@language must be a string".into()))?;
-        return Literal::lang(value, lang);
-    }
-    if let Some(t) = m.get("@type") {
-        let t = read_iri(t)?;
-        return Ok(Literal(oxrdf::Literal::new_typed_literal(value, t)));
-    }
-    match field(m, "@value")? {
-        Value::Number(n) if n.is_i64() || n.is_u64() => Ok(Literal::typed(
-            value,
-            "http://www.w3.org/2001/XMLSchema#integer",
-        )),
-        Value::Number(_) => Ok(Literal::typed(
-            value,
-            "http://www.w3.org/2001/XMLSchema#double",
-        )),
-        Value::Bool(_) => Ok(Literal::typed(value, crate::vocab::XSD_BOOLEAN)),
-        _ => Ok(Literal::simple(value)),
-    }
-}
-
-pub fn read_individual(v: &Value) -> R<Individual> {
-    let s = v
-        .as_str()
-        .ok_or_else(|| ModelError(format!("expected an individual, not {v}")))?;
-    match s.strip_prefix("_:") {
-        Some(label) if !label.is_empty() => {
-            Ok(Individual::Anonymous(AnonymousIndividual::new(label)))
-        }
-        Some(_) => err("an anonymous individual needs a label"),
-        None => Ok(Individual::Named(NamedIndividual(parse_iri(s)?))),
-    }
-}
-
-pub fn read_ope(v: &Value) -> R<ObjectPropertyExpression> {
-    if v.is_string() {
-        return Ok(ObjectPropertyExpression::Property(ObjectProperty(
-            read_iri(v)?,
-        )));
-    }
-    let m = obj(v)?;
-    Ok(ObjectPropertyExpression::InverseOf(ObjectProperty(
-        read_iri(field(m, "inverseOf")?)?,
-    )))
-}
-
-fn read_dp(v: &Value) -> R<DataProperty> {
-    Ok(DataProperty(read_iri(v)?))
-}
-
-fn type_of(m: &Map<String, Value>) -> R<&str> {
-    field(m, "type")?
-        .as_str()
-        .ok_or_else(|| ModelError("'type' must be a string".into()))
-}
-
-pub fn read_data_range(v: &Value) -> R<DataRange> {
-    if v.is_string() {
-        return Ok(DataRange::Datatype(Datatype(read_iri(v)?)));
-    }
-    let m = obj(v)?;
-    let set =
-        |k: &str| -> R<BTreeSet<DataRange>> { array(m, k)?.iter().map(read_data_range).collect() };
-    Ok(match type_of(m)? {
-        "Datatype" => DataRange::Datatype(Datatype(read_iri(field(m, "iri")?)?)),
-        "DataIntersectionOf" => DataRange::IntersectionOf(set("ranges")?),
-        "DataUnionOf" => DataRange::UnionOf(set("ranges")?),
-        "DataComplementOf" => {
-            DataRange::ComplementOf(Box::new(read_data_range(field(m, "range")?)?))
-        }
-        "DataOneOf" => DataRange::OneOf(
-            array(m, "values")?
-                .iter()
-                .map(read_literal)
-                .collect::<R<_>>()?,
-        ),
-        "DatatypeRestriction" => DataRange::DatatypeRestriction(
-            Datatype(read_iri(field(m, "datatype")?)?),
-            array(m, "restrictions")?
-                .iter()
-                .map(|f| {
-                    let f = obj(f)?;
-                    Ok(FacetRestriction {
-                        facet: read_iri(field(f, "facet")?)?,
-                        value: read_literal(field(f, "value")?)?,
-                    })
-                })
-                .collect::<R<_>>()?,
-        ),
-        t => return err(format!("unknown data range type '{t}'")),
-    })
-}
-
 fn cardinality(m: &Map<String, Value>) -> R<u32> {
     field(m, "cardinality")?
         .as_u64()
@@ -658,271 +535,536 @@ fn cardinality(m: &Map<String, Value>) -> R<u32> {
         .ok_or_else(|| ModelError("'cardinality' must be a nonnegative integer".into()))
 }
 
-fn data_props(m: &Map<String, Value>) -> R<Vec<DataProperty>> {
-    if let Some(p) = m.get("property") {
-        return Ok(vec![read_dp(p)?]);
-    }
-    array(m, "properties")?.iter().map(read_dp).collect()
+pub fn read_literal(v: &Value) -> R<Literal> {
+    Reader { admit: None }.read_literal(v)
+}
+
+pub fn read_individual(v: &Value) -> R<Individual> {
+    Reader { admit: None }.read_individual(v)
+}
+
+pub fn read_ope(v: &Value) -> R<ObjectPropertyExpression> {
+    Reader { admit: None }.read_ope(v)
+}
+
+pub fn read_data_range(v: &Value) -> R<DataRange> {
+    Reader { admit: None }.read_data_range(v)
 }
 
 pub fn read_class_expression(v: &Value) -> R<ClassExpression> {
-    use ClassExpression as C;
-    if v.is_string() {
-        return Ok(C::Class(Class(read_iri(v)?)));
-    }
-    let m = obj(v)?;
-    let set = |k: &str| -> R<BTreeSet<ClassExpression>> {
-        array(m, k)?.iter().map(read_class_expression).collect()
-    };
-    let filler = |k: &str| -> R<Option<Box<ClassExpression>>> {
-        m.get(k)
-            .map(|c| read_class_expression(c).map(Box::new))
-            .transpose()
-    };
-    let range = || -> R<Option<DataRange>> { m.get("range").map(read_data_range).transpose() };
-    Ok(match type_of(m)? {
-        "Class" => C::Class(Class(read_iri(field(m, "iri")?)?)),
-        "ObjectIntersectionOf" => C::ObjectIntersectionOf(set("classes")?),
-        "ObjectUnionOf" => C::ObjectUnionOf(set("classes")?),
-        "ObjectComplementOf" => {
-            C::ObjectComplementOf(Box::new(read_class_expression(field(m, "class")?)?))
-        }
-        "ObjectOneOf" => C::ObjectOneOf(
-            array(m, "individuals")?
-                .iter()
-                .map(read_individual)
-                .collect::<R<_>>()?,
-        ),
-        "ObjectSomeValuesFrom" => C::ObjectSomeValuesFrom(
-            read_ope(field(m, "property")?)?,
-            Box::new(read_class_expression(field(m, "class")?)?),
-        ),
-        "ObjectAllValuesFrom" => C::ObjectAllValuesFrom(
-            read_ope(field(m, "property")?)?,
-            Box::new(read_class_expression(field(m, "class")?)?),
-        ),
-        "ObjectHasValue" => C::ObjectHasValue(
-            read_ope(field(m, "property")?)?,
-            read_individual(field(m, "individual")?)?,
-        ),
-        "ObjectHasSelf" => C::ObjectHasSelf(read_ope(field(m, "property")?)?),
-        "ObjectMinCardinality" => C::ObjectMinCardinality(
-            cardinality(m)?,
-            read_ope(field(m, "property")?)?,
-            filler("class")?,
-        ),
-        "ObjectMaxCardinality" => C::ObjectMaxCardinality(
-            cardinality(m)?,
-            read_ope(field(m, "property")?)?,
-            filler("class")?,
-        ),
-        "ObjectExactCardinality" => C::ObjectExactCardinality(
-            cardinality(m)?,
-            read_ope(field(m, "property")?)?,
-            filler("class")?,
-        ),
-        "DataSomeValuesFrom" => {
-            C::DataSomeValuesFrom(data_props(m)?, read_data_range(field(m, "range")?)?)
-        }
-        "DataAllValuesFrom" => {
-            C::DataAllValuesFrom(data_props(m)?, read_data_range(field(m, "range")?)?)
-        }
-        "DataHasValue" => C::DataHasValue(
-            read_dp(field(m, "property")?)?,
-            read_literal(field(m, "value")?)?,
-        ),
-        "DataMinCardinality" => {
-            C::DataMinCardinality(cardinality(m)?, read_dp(field(m, "property")?)?, range()?)
-        }
-        "DataMaxCardinality" => {
-            C::DataMaxCardinality(cardinality(m)?, read_dp(field(m, "property")?)?, range()?)
-        }
-        "DataExactCardinality" => {
-            C::DataExactCardinality(cardinality(m)?, read_dp(field(m, "property")?)?, range()?)
-        }
-        t => return err(format!("unknown class expression type '{t}'")),
-    })
-}
-
-fn read_annotation_value(v: &Value) -> R<AnnotationValue> {
-    if let Some(s) = v.as_str() {
-        if let Some(label) = s.strip_prefix("_:") {
-            return Ok(AnnotationValue::Anonymous(AnonymousIndividual::new(label)));
-        }
-        return Ok(AnnotationValue::Iri(parse_iri(s)?));
-    }
-    Ok(AnnotationValue::Literal(read_literal(v)?))
+    Reader { admit: None }.read_class_expression(v)
 }
 
 pub fn read_annotation(v: &Value) -> R<Annotation> {
-    let m = obj(v)?;
-    Ok(Annotation {
-        property: AnnotationProperty(read_iri(field(m, "property")?)?),
-        value: read_annotation_value(field(m, "value")?)?,
-        annotations: match m.get("annotations") {
-            Some(a) => a
-                .as_array()
-                .ok_or_else(|| ModelError("'annotations' must be an array".into()))?
-                .iter()
-                .map(read_annotation)
-                .collect::<R<_>>()?,
-            None => BTreeSet::new(),
-        },
-    })
+    Reader { admit: None }.read_annotation(v)
 }
 
 /// An axiom from its JSON form, checked with [`crate::validate::axiom`].
 pub fn read_axiom(v: &Value) -> R<Axiom> {
-    use AxiomKind as K;
-    let m = obj(v)?;
-    let t = type_of(m)?;
-    let ce = |k: &str| read_class_expression(field(m, k)?);
-    let ces = |k: &str| -> R<BTreeSet<ClassExpression>> {
-        array(m, k)?.iter().map(read_class_expression).collect()
-    };
-    let ces_bag = |k: &str| -> R<Multiset<ClassExpression>> {
-        array(m, k)?.iter().map(read_class_expression).collect()
-    };
-    let p = || read_ope(field(m, "property")?);
-    let dp = || read_dp(field(m, "property")?);
-    let opes = |k: &str| -> R<BTreeSet<ObjectPropertyExpression>> {
-        array(m, k)?.iter().map(read_ope).collect()
-    };
-    let opes_bag = |k: &str| -> R<Multiset<ObjectPropertyExpression>> {
-        array(m, k)?.iter().map(read_ope).collect()
-    };
-    let dps = |k: &str| -> R<BTreeSet<DataProperty>> { array(m, k)?.iter().map(read_dp).collect() };
-    let dps_bag =
-        |k: &str| -> R<Multiset<DataProperty>> { array(m, k)?.iter().map(read_dp).collect() };
-    let ind = |k: &str| read_individual(field(m, k)?);
-    let ap = |k: &str| Ok::<_, ModelError>(AnnotationProperty(read_iri(field(m, k)?)?));
-    let kind = match t {
-        "Declaration" => {
-            let k = field(m, "kind")?
-                .as_str()
-                .and_then(EntityKind::parse)
-                .ok_or_else(|| {
-                    ModelError("'kind' must name an entity kind such as Class".into())
-                })?;
-            K::Declaration(Entity::of_kind(k, read_iri(field(m, "iri")?)?))
+    Reader { admit: None }.read_axiom(v)
+}
+
+/// Read an axiom cooperatively, asking `admit` before allocating its typed contents.
+#[doc(hidden)]
+pub fn read_axiom_checked(v: &Value, admit: impl Fn(usize) -> R<()>) -> R<Axiom> {
+    Reader {
+        admit: Some(&admit),
+    }
+    .read_axiom(v)
+}
+
+struct Reader<'a> {
+    admit: Option<&'a dyn Fn(usize) -> R<()>>,
+}
+
+impl Reader<'_> {
+    fn step(&self, bytes: usize) -> R<()> {
+        self.admit.map_or(Ok(()), |admit| admit(bytes))
+    }
+
+    fn expected(&self, expected: &str, value: &Value) -> ModelError {
+        if self.admit.is_some() {
+            ModelError(format!("expected {expected}"))
+        } else {
+            ModelError(format!("expected {expected}, not {value}"))
         }
-        "SubClassOf" => K::SubClassOf(ce("subClass")?, ce("superClass")?),
-        "EquivalentClasses" => K::EquivalentClasses(ces("classes")?),
-        "DisjointClasses" => K::DisjointClasses(ces_bag("classes")?),
-        "DisjointUnion" => {
-            K::DisjointUnion(Class(read_iri(field(m, "class")?)?), ces_bag("classes")?)
+    }
+
+    fn unknown_type<T>(&self, kind: &str, value: &str) -> R<T> {
+        if self.admit.is_some() {
+            err(format!("unknown {kind} type"))
+        } else {
+            err(format!("unknown {kind} type '{value}'"))
         }
-        "SubObjectPropertyOf" => {
-            let sub = if let Some(c) = m.get("chain") {
-                SubObjectPropertyExpression::Chain(
-                    c.as_array()
-                        .ok_or_else(|| ModelError("'chain' must be an array".into()))?
-                        .iter()
-                        .map(read_ope)
-                        .collect::<R<_>>()?,
-                )
+    }
+
+    fn object<'a>(&self, value: &'a Value) -> R<&'a Map<String, Value>> {
+        value
+            .as_object()
+            .ok_or_else(|| self.expected("an object", value))
+    }
+
+    fn vec<T>(&self, values: &[Value], read: impl Fn(&Value) -> R<T>) -> R<Vec<T>> {
+        if self.admit.is_none() {
+            return values.iter().map(read).collect();
+        }
+        self.step(values.len().saturating_mul(size_of::<T>()))?;
+        let mut out = Vec::with_capacity(values.len());
+        for value in values {
+            self.step(0)?;
+            out.push(read(value)?);
+        }
+        Ok(out)
+    }
+
+    fn set<T: Ord>(&self, values: &[Value], read: impl Fn(&Value) -> R<T>) -> R<BTreeSet<T>> {
+        if self.admit.is_none() {
+            return values.iter().map(read).collect();
+        }
+        self.step(crate::classify::btree_set_bytes::<T>(values.len()))?;
+        let mut out = BTreeSet::new();
+        for value in values {
+            self.step(0)?;
+            out.insert(read(value)?);
+        }
+        Ok(out)
+    }
+
+    fn bag<T: Ord>(&self, values: &[Value], read: impl Fn(&Value) -> R<T>) -> R<Multiset<T>> {
+        let mut out = self.vec(values, read)?;
+        if self.admit.is_none() {
+            return Ok(out.into());
+        }
+        sparkles_budget::sort_checked(&mut out, || self.step(0))?;
+        Ok(Multiset::from_sorted_vec(out))
+    }
+
+    fn read_iri(&self, v: &Value) -> R<Iri> {
+        self.step(0)?;
+        let s = v
+            .as_str()
+            .ok_or_else(|| self.expected("an IRI string", v))?;
+        if s.starts_with("_:") {
+            return if self.admit.is_some() {
+                err("expected an IRI, not a blank node")
             } else {
-                SubObjectPropertyExpression::Expression(read_ope(field(m, "subProperty")?)?)
+                err(format!("expected an IRI, not the blank node {s}"))
             };
-            K::SubObjectPropertyOf(sub, read_ope(field(m, "superProperty")?)?)
         }
-        "EquivalentObjectProperties" => K::EquivalentObjectProperties(opes("properties")?),
-        "DisjointObjectProperties" => K::DisjointObjectProperties(opes_bag("properties")?),
-        "InverseObjectProperties" => K::InverseObjectProperties(
-            read_ope(field(m, "first")?)?,
-            read_ope(field(m, "second")?)?,
-        ),
-        "ObjectPropertyDomain" => K::ObjectPropertyDomain(p()?, ce("domain")?),
-        "ObjectPropertyRange" => K::ObjectPropertyRange(p()?, ce("range")?),
-        "FunctionalObjectProperty" => K::FunctionalObjectProperty(p()?),
-        "InverseFunctionalObjectProperty" => K::InverseFunctionalObjectProperty(p()?),
-        "ReflexiveObjectProperty" => K::ReflexiveObjectProperty(p()?),
-        "IrreflexiveObjectProperty" => K::IrreflexiveObjectProperty(p()?),
-        "SymmetricObjectProperty" => K::SymmetricObjectProperty(p()?),
-        "AsymmetricObjectProperty" => K::AsymmetricObjectProperty(p()?),
-        "TransitiveObjectProperty" => K::TransitiveObjectProperty(p()?),
-        "SubDataPropertyOf" => K::SubDataPropertyOf(
-            read_dp(field(m, "subProperty")?)?,
-            read_dp(field(m, "superProperty")?)?,
-        ),
-        "EquivalentDataProperties" => K::EquivalentDataProperties(dps("properties")?),
-        "DisjointDataProperties" => K::DisjointDataProperties(dps_bag("properties")?),
-        "DataPropertyDomain" => K::DataPropertyDomain(dp()?, ce("domain")?),
-        "DataPropertyRange" => K::DataPropertyRange(dp()?, read_data_range(field(m, "range")?)?),
-        "FunctionalDataProperty" => K::FunctionalDataProperty(dp()?),
-        "DatatypeDefinition" => K::DatatypeDefinition(
-            Datatype(read_iri(field(m, "datatype")?)?),
-            read_data_range(field(m, "range")?)?,
-        ),
-        "HasKey" => K::HasKey(
-            ce("class")?,
-            m.get("objectProperties")
-                .map_or(Ok(BTreeSet::new()), |_| opes("objectProperties"))?,
-            m.get("dataProperties")
-                .map_or(Ok(BTreeSet::new()), |_| dps("dataProperties"))?,
-        ),
-        "SameIndividual" => K::SameIndividual(
-            array(m, "individuals")?
-                .iter()
-                .map(read_individual)
-                .collect::<R<_>>()?,
-        ),
-        "DifferentIndividuals" => K::DifferentIndividuals(
-            array(m, "individuals")?
-                .iter()
-                .map(read_individual)
-                .collect::<R<_>>()?,
-        ),
-        "ClassAssertion" => K::ClassAssertion(ce("class")?, ind("individual")?),
-        "ObjectPropertyAssertion" => {
-            K::ObjectPropertyAssertion(p()?, ind("source")?, ind("target")?)
+        self.iri(s)
+    }
+
+    fn iri(&self, s: &str) -> R<Iri> {
+        self.step(s.len())?;
+        if self.admit.is_some() {
+            Iri::new(s).map_err(|_| ModelError("invalid IRI".into()))
+        } else {
+            parse_iri(s)
         }
-        "NegativeObjectPropertyAssertion" => {
-            K::NegativeObjectPropertyAssertion(p()?, ind("source")?, ind("target")?)
+    }
+
+    fn read_literal(&self, v: &Value) -> R<Literal> {
+        self.step(0)?;
+        if let Some(s) = v.as_str() {
+            self.step(s.len())?;
+            return Ok(Literal::simple(s));
         }
-        "DataPropertyAssertion" => {
-            K::DataPropertyAssertion(dp()?, ind("source")?, read_literal(field(m, "value")?)?)
+        let m = self.object(v)?;
+        let value = field(m, "@value")?;
+        let value = match value {
+            Value::String(s) => {
+                self.step(s.len())?;
+                s.clone()
+            }
+            Value::Number(n) => {
+                self.step(128)?;
+                n.to_string()
+            }
+            Value::Bool(b) => {
+                self.step(64)?;
+                b.to_string()
+            }
+            _ => return err("@value must be a string, a number or a boolean"),
+        };
+        if let Some(lang) = m.get("@language") {
+            let lang = lang
+                .as_str()
+                .ok_or_else(|| ModelError("@language must be a string".into()))?;
+            self.step(lang.len().saturating_mul(2))?;
+            return Literal::lang(value, lang);
         }
-        "NegativeDataPropertyAssertion" => K::NegativeDataPropertyAssertion(
-            dp()?,
-            ind("source")?,
-            read_literal(field(m, "value")?)?,
-        ),
-        "AnnotationAssertion" => {
-            let s = field(m, "subject")?;
-            let subject = match s.as_str().and_then(|s| s.strip_prefix("_:")) {
-                Some(l) => AnnotationSubject::Anonymous(AnonymousIndividual::new(l)),
-                None => AnnotationSubject::Iri(read_iri(s)?),
-            };
-            K::AnnotationAssertion(
-                ap("property")?,
-                subject,
-                read_annotation_value(field(m, "value")?)?,
-            )
+        if let Some(t) = m.get("@type") {
+            let t = self.read_iri(t)?;
+            return Ok(Literal(oxrdf::Literal::new_typed_literal(value, t)));
         }
-        "SubAnnotationPropertyOf" => {
-            K::SubAnnotationPropertyOf(ap("subProperty")?, ap("superProperty")?)
+        match field(m, "@value")? {
+            Value::Number(n) if n.is_i64() || n.is_u64() => Ok(Literal::typed(
+                value,
+                "http://www.w3.org/2001/XMLSchema#integer",
+            )),
+            Value::Number(_) => Ok(Literal::typed(
+                value,
+                "http://www.w3.org/2001/XMLSchema#double",
+            )),
+            Value::Bool(_) => Ok(Literal::typed(value, crate::vocab::XSD_BOOLEAN)),
+            _ => Ok(Literal::simple(value)),
         }
-        "AnnotationPropertyDomain" => {
-            K::AnnotationPropertyDomain(ap("property")?, read_iri(field(m, "domain")?)?)
+    }
+
+    fn read_individual(&self, v: &Value) -> R<Individual> {
+        self.step(0)?;
+        let s = v
+            .as_str()
+            .ok_or_else(|| self.expected("an individual", v))?;
+        match s.strip_prefix("_:") {
+            Some(label) if !label.is_empty() => {
+                self.step(label.len())?;
+                Ok(Individual::Anonymous(AnonymousIndividual::new(label)))
+            }
+            Some(_) => err("an anonymous individual needs a label"),
+            None => Ok(Individual::Named(NamedIndividual(self.iri(s)?))),
         }
-        "AnnotationPropertyRange" => {
-            K::AnnotationPropertyRange(ap("property")?, read_iri(field(m, "range")?)?)
+    }
+
+    fn read_ope(&self, v: &Value) -> R<ObjectPropertyExpression> {
+        if v.is_string() {
+            return Ok(ObjectPropertyExpression::Property(ObjectProperty(
+                self.read_iri(v)?,
+            )));
         }
-        t => return err(format!("unknown axiom type '{t}'")),
-    };
-    let annotations = match m.get("annotations") {
-        Some(a) => a
-            .as_array()
-            .ok_or_else(|| ModelError("'annotations' must be an array".into()))?
-            .iter()
-            .map(read_annotation)
-            .collect::<R<_>>()?,
-        None => BTreeSet::new(),
-    };
-    let ax = Axiom { kind, annotations };
-    crate::validate::axiom(&ax)?;
-    Ok(ax)
+        let m = self.object(v)?;
+        Ok(ObjectPropertyExpression::InverseOf(ObjectProperty(
+            self.read_iri(field(m, "inverseOf")?)?,
+        )))
+    }
+
+    fn read_dp(&self, v: &Value) -> R<DataProperty> {
+        Ok(DataProperty(self.read_iri(v)?))
+    }
+
+    fn type_of(m: &Map<String, Value>) -> R<&str> {
+        field(m, "type")?
+            .as_str()
+            .ok_or_else(|| ModelError("'type' must be a string".into()))
+    }
+
+    fn read_data_range(&self, v: &Value) -> R<DataRange> {
+        // Covers a box when this expression is a recursive operand.
+        self.step(size_of::<DataRange>())?;
+        if v.is_string() {
+            return Ok(DataRange::Datatype(Datatype(self.read_iri(v)?)));
+        }
+        let m = self.object(v)?;
+        let set = |k: &str| -> R<BTreeSet<DataRange>> {
+            self.set(array(m, k)?, |v| self.read_data_range(v))
+        };
+        Ok(match Self::type_of(m)? {
+            "Datatype" => DataRange::Datatype(Datatype(self.read_iri(field(m, "iri")?)?)),
+            "DataIntersectionOf" => DataRange::IntersectionOf(set("ranges")?),
+            "DataUnionOf" => DataRange::UnionOf(set("ranges")?),
+            "DataComplementOf" => {
+                DataRange::ComplementOf(Box::new(self.read_data_range(field(m, "range")?)?))
+            }
+            "DataOneOf" => {
+                DataRange::OneOf(self.set(array(m, "values")?, |v| self.read_literal(v))?)
+            }
+            "DatatypeRestriction" => DataRange::DatatypeRestriction(
+                Datatype(self.read_iri(field(m, "datatype")?)?),
+                self.set(array(m, "restrictions")?, |f| {
+                    let f = self.object(f)?;
+                    Ok(FacetRestriction {
+                        facet: self.read_iri(field(f, "facet")?)?,
+                        value: self.read_literal(field(f, "value")?)?,
+                    })
+                })?,
+            ),
+            t => return self.unknown_type("data range", t),
+        })
+    }
+
+    fn data_props(&self, m: &Map<String, Value>) -> R<Vec<DataProperty>> {
+        if let Some(p) = m.get("property") {
+            self.step(size_of::<DataProperty>())?;
+            return Ok(vec![self.read_dp(p)?]);
+        }
+        self.vec(array(m, "properties")?, |v| self.read_dp(v))
+    }
+
+    fn read_class_expression(&self, v: &Value) -> R<ClassExpression> {
+        // Covers a box when this expression is a recursive operand.
+        self.step(size_of::<ClassExpression>())?;
+        use ClassExpression as C;
+        if v.is_string() {
+            return Ok(C::Class(Class(self.read_iri(v)?)));
+        }
+        let m = self.object(v)?;
+        let set = |k: &str| -> R<BTreeSet<ClassExpression>> {
+            self.set(array(m, k)?, |v| self.read_class_expression(v))
+        };
+        let filler = |k: &str| -> R<Option<Box<ClassExpression>>> {
+            m.get(k)
+                .map(|c| self.read_class_expression(c).map(Box::new))
+                .transpose()
+        };
+        let range = || -> R<Option<DataRange>> {
+            m.get("range").map(|v| self.read_data_range(v)).transpose()
+        };
+        Ok(match Self::type_of(m)? {
+            "Class" => C::Class(Class(self.read_iri(field(m, "iri")?)?)),
+            "ObjectIntersectionOf" => C::ObjectIntersectionOf(set("classes")?),
+            "ObjectUnionOf" => C::ObjectUnionOf(set("classes")?),
+            "ObjectComplementOf" => {
+                C::ObjectComplementOf(Box::new(self.read_class_expression(field(m, "class")?)?))
+            }
+            "ObjectOneOf" => {
+                C::ObjectOneOf(self.set(array(m, "individuals")?, |v| self.read_individual(v))?)
+            }
+            "ObjectSomeValuesFrom" => C::ObjectSomeValuesFrom(
+                self.read_ope(field(m, "property")?)?,
+                Box::new(self.read_class_expression(field(m, "class")?)?),
+            ),
+            "ObjectAllValuesFrom" => C::ObjectAllValuesFrom(
+                self.read_ope(field(m, "property")?)?,
+                Box::new(self.read_class_expression(field(m, "class")?)?),
+            ),
+            "ObjectHasValue" => C::ObjectHasValue(
+                self.read_ope(field(m, "property")?)?,
+                self.read_individual(field(m, "individual")?)?,
+            ),
+            "ObjectHasSelf" => C::ObjectHasSelf(self.read_ope(field(m, "property")?)?),
+            "ObjectMinCardinality" => C::ObjectMinCardinality(
+                cardinality(m)?,
+                self.read_ope(field(m, "property")?)?,
+                filler("class")?,
+            ),
+            "ObjectMaxCardinality" => C::ObjectMaxCardinality(
+                cardinality(m)?,
+                self.read_ope(field(m, "property")?)?,
+                filler("class")?,
+            ),
+            "ObjectExactCardinality" => C::ObjectExactCardinality(
+                cardinality(m)?,
+                self.read_ope(field(m, "property")?)?,
+                filler("class")?,
+            ),
+            "DataSomeValuesFrom" => C::DataSomeValuesFrom(
+                self.data_props(m)?,
+                self.read_data_range(field(m, "range")?)?,
+            ),
+            "DataAllValuesFrom" => C::DataAllValuesFrom(
+                self.data_props(m)?,
+                self.read_data_range(field(m, "range")?)?,
+            ),
+            "DataHasValue" => C::DataHasValue(
+                self.read_dp(field(m, "property")?)?,
+                self.read_literal(field(m, "value")?)?,
+            ),
+            "DataMinCardinality" => C::DataMinCardinality(
+                cardinality(m)?,
+                self.read_dp(field(m, "property")?)?,
+                range()?,
+            ),
+            "DataMaxCardinality" => C::DataMaxCardinality(
+                cardinality(m)?,
+                self.read_dp(field(m, "property")?)?,
+                range()?,
+            ),
+            "DataExactCardinality" => C::DataExactCardinality(
+                cardinality(m)?,
+                self.read_dp(field(m, "property")?)?,
+                range()?,
+            ),
+            t => return self.unknown_type("class expression", t),
+        })
+    }
+
+    fn read_annotation_value(&self, v: &Value) -> R<AnnotationValue> {
+        if let Some(s) = v.as_str() {
+            if let Some(label) = s.strip_prefix("_:") {
+                self.step(label.len())?;
+                return Ok(AnnotationValue::Anonymous(AnonymousIndividual::new(label)));
+            }
+            return Ok(AnnotationValue::Iri(self.iri(s)?));
+        }
+        Ok(AnnotationValue::Literal(self.read_literal(v)?))
+    }
+
+    fn read_annotation(&self, v: &Value) -> R<Annotation> {
+        let m = self.object(v)?;
+        Ok(Annotation {
+            property: AnnotationProperty(self.read_iri(field(m, "property")?)?),
+            value: self.read_annotation_value(field(m, "value")?)?,
+            annotations: match m.get("annotations") {
+                Some(a) => self.set(
+                    a.as_array()
+                        .ok_or_else(|| ModelError("'annotations' must be an array".into()))?,
+                    |v| self.read_annotation(v),
+                )?,
+                None => BTreeSet::new(),
+            },
+        })
+    }
+
+    fn read_axiom(&self, v: &Value) -> R<Axiom> {
+        use AxiomKind as K;
+        let m = self.object(v)?;
+        let t = Self::type_of(m)?;
+        let ce = |k: &str| self.read_class_expression(field(m, k)?);
+        let ces = |k: &str| -> R<BTreeSet<ClassExpression>> {
+            self.set(array(m, k)?, |v| self.read_class_expression(v))
+        };
+        let ces_bag = |k: &str| -> R<Multiset<ClassExpression>> {
+            self.bag(array(m, k)?, |v| self.read_class_expression(v))
+        };
+        let p = || self.read_ope(field(m, "property")?);
+        let dp = || self.read_dp(field(m, "property")?);
+        let opes = |k: &str| -> R<BTreeSet<ObjectPropertyExpression>> {
+            self.set(array(m, k)?, |v| self.read_ope(v))
+        };
+        let opes_bag = |k: &str| -> R<Multiset<ObjectPropertyExpression>> {
+            self.bag(array(m, k)?, |v| self.read_ope(v))
+        };
+        let dps =
+            |k: &str| -> R<BTreeSet<DataProperty>> { self.set(array(m, k)?, |v| self.read_dp(v)) };
+        let dps_bag =
+            |k: &str| -> R<Multiset<DataProperty>> { self.bag(array(m, k)?, |v| self.read_dp(v)) };
+        let ind = |k: &str| self.read_individual(field(m, k)?);
+        let ap = |k: &str| Ok::<_, ModelError>(AnnotationProperty(self.read_iri(field(m, k)?)?));
+        let kind = match t {
+            "Declaration" => {
+                let k = field(m, "kind")?
+                    .as_str()
+                    .and_then(EntityKind::parse)
+                    .ok_or_else(|| {
+                        ModelError("'kind' must name an entity kind such as Class".into())
+                    })?;
+                K::Declaration(Entity::of_kind(k, self.read_iri(field(m, "iri")?)?))
+            }
+            "SubClassOf" => K::SubClassOf(ce("subClass")?, ce("superClass")?),
+            "EquivalentClasses" => K::EquivalentClasses(ces("classes")?),
+            "DisjointClasses" => K::DisjointClasses(ces_bag("classes")?),
+            "DisjointUnion" => K::DisjointUnion(
+                Class(self.read_iri(field(m, "class")?)?),
+                ces_bag("classes")?,
+            ),
+            "SubObjectPropertyOf" => {
+                let sub = if let Some(c) = m.get("chain") {
+                    SubObjectPropertyExpression::Chain(
+                        self.vec(
+                            c.as_array()
+                                .ok_or_else(|| ModelError("'chain' must be an array".into()))?,
+                            |v| self.read_ope(v),
+                        )?,
+                    )
+                } else {
+                    SubObjectPropertyExpression::Expression(
+                        self.read_ope(field(m, "subProperty")?)?,
+                    )
+                };
+                K::SubObjectPropertyOf(sub, self.read_ope(field(m, "superProperty")?)?)
+            }
+            "EquivalentObjectProperties" => K::EquivalentObjectProperties(opes("properties")?),
+            "DisjointObjectProperties" => K::DisjointObjectProperties(opes_bag("properties")?),
+            "InverseObjectProperties" => K::InverseObjectProperties(
+                self.read_ope(field(m, "first")?)?,
+                self.read_ope(field(m, "second")?)?,
+            ),
+            "ObjectPropertyDomain" => K::ObjectPropertyDomain(p()?, ce("domain")?),
+            "ObjectPropertyRange" => K::ObjectPropertyRange(p()?, ce("range")?),
+            "FunctionalObjectProperty" => K::FunctionalObjectProperty(p()?),
+            "InverseFunctionalObjectProperty" => K::InverseFunctionalObjectProperty(p()?),
+            "ReflexiveObjectProperty" => K::ReflexiveObjectProperty(p()?),
+            "IrreflexiveObjectProperty" => K::IrreflexiveObjectProperty(p()?),
+            "SymmetricObjectProperty" => K::SymmetricObjectProperty(p()?),
+            "AsymmetricObjectProperty" => K::AsymmetricObjectProperty(p()?),
+            "TransitiveObjectProperty" => K::TransitiveObjectProperty(p()?),
+            "SubDataPropertyOf" => K::SubDataPropertyOf(
+                self.read_dp(field(m, "subProperty")?)?,
+                self.read_dp(field(m, "superProperty")?)?,
+            ),
+            "EquivalentDataProperties" => K::EquivalentDataProperties(dps("properties")?),
+            "DisjointDataProperties" => K::DisjointDataProperties(dps_bag("properties")?),
+            "DataPropertyDomain" => K::DataPropertyDomain(dp()?, ce("domain")?),
+            "DataPropertyRange" => {
+                K::DataPropertyRange(dp()?, self.read_data_range(field(m, "range")?)?)
+            }
+            "FunctionalDataProperty" => K::FunctionalDataProperty(dp()?),
+            "DatatypeDefinition" => K::DatatypeDefinition(
+                Datatype(self.read_iri(field(m, "datatype")?)?),
+                self.read_data_range(field(m, "range")?)?,
+            ),
+            "HasKey" => K::HasKey(
+                ce("class")?,
+                m.get("objectProperties")
+                    .map_or(Ok(BTreeSet::new()), |_| opes("objectProperties"))?,
+                m.get("dataProperties")
+                    .map_or(Ok(BTreeSet::new()), |_| dps("dataProperties"))?,
+            ),
+            "SameIndividual" => {
+                K::SameIndividual(self.set(array(m, "individuals")?, |v| self.read_individual(v))?)
+            }
+            "DifferentIndividuals" => K::DifferentIndividuals(
+                self.bag(array(m, "individuals")?, |v| self.read_individual(v))?,
+            ),
+            "ClassAssertion" => K::ClassAssertion(ce("class")?, ind("individual")?),
+            "ObjectPropertyAssertion" => {
+                K::ObjectPropertyAssertion(p()?, ind("source")?, ind("target")?)
+            }
+            "NegativeObjectPropertyAssertion" => {
+                K::NegativeObjectPropertyAssertion(p()?, ind("source")?, ind("target")?)
+            }
+            "DataPropertyAssertion" => K::DataPropertyAssertion(
+                dp()?,
+                ind("source")?,
+                self.read_literal(field(m, "value")?)?,
+            ),
+            "NegativeDataPropertyAssertion" => K::NegativeDataPropertyAssertion(
+                dp()?,
+                ind("source")?,
+                self.read_literal(field(m, "value")?)?,
+            ),
+            "AnnotationAssertion" => {
+                let s = field(m, "subject")?;
+                let subject = match s.as_str().and_then(|s| s.strip_prefix("_:")) {
+                    Some(l) => {
+                        self.step(l.len())?;
+                        AnnotationSubject::Anonymous(AnonymousIndividual::new(l))
+                    }
+                    None => AnnotationSubject::Iri(self.read_iri(s)?),
+                };
+                K::AnnotationAssertion(
+                    ap("property")?,
+                    subject,
+                    self.read_annotation_value(field(m, "value")?)?,
+                )
+            }
+            "SubAnnotationPropertyOf" => {
+                K::SubAnnotationPropertyOf(ap("subProperty")?, ap("superProperty")?)
+            }
+            "AnnotationPropertyDomain" => {
+                K::AnnotationPropertyDomain(ap("property")?, self.read_iri(field(m, "domain")?)?)
+            }
+            "AnnotationPropertyRange" => {
+                K::AnnotationPropertyRange(ap("property")?, self.read_iri(field(m, "range")?)?)
+            }
+            t => return self.unknown_type("axiom", t),
+        };
+        let annotations = match m.get("annotations") {
+            Some(a) => self.set(
+                a.as_array()
+                    .ok_or_else(|| ModelError("'annotations' must be an array".into()))?,
+                |v| self.read_annotation(v),
+            )?,
+            None => BTreeSet::new(),
+        };
+        let ax = Axiom { kind, annotations };
+        if self.admit.is_some() {
+            crate::validate::axiom_checked(&ax, &|| self.step(0))?;
+        } else {
+            crate::validate::axiom(&ax)?;
+        }
+        Ok(ax)
+    }
 }
 
 #[cfg(test)]

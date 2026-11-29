@@ -382,57 +382,31 @@ fn is_query_axiom(k: &AxiomKind) -> bool {
     Axiom::new(k.clone()).mentions(QUERY_CLASS)
 }
 
+#[cfg(test)]
+type BeforeKeptSort = Box<dyn FnOnce(usize)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_KEPT_SORT: std::cell::RefCell<Option<BeforeKeptSort>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Answer a named-class DL query directly from a kept classification's taxonomy without
 /// re-saturating (used when a kept publication is already in memory or reloaded after a
-/// restart). Computes only the lists requested by `answers`, pre-admitting exclusions and
-/// polling/charging cooperatively inside ancestor and descendant traversals.
+/// restart). Computes only the lists requested by `answers`, charging the answer as it
+/// copies classes and exclusions and polling through traversal and ordering.
 fn describe_from_kept(
     p: &super::kept::KeptClassification,
     class: &Class,
     answers: &DlAnswers,
     work: &Working,
     opts: &QueryOptions,
-) -> Result<(bool, Description, Vec<Excluded>)> {
+) -> Result<(bool, Description, Vec<DlGap>)> {
     use sparkles_owl::classify::BOTTOM_NODE;
     check(opts)?;
     let t = &p.classification.taxonomy;
     let node_id = t.node_of(class).expect("validated class presence");
 
-    let mut excluded_count = 0usize;
-    let mut excluded_bytes = 0usize;
-    for (i, e) in p.excluded.iter().enumerate() {
-        if i.is_multiple_of(1024) {
-            check(opts)?;
-        }
-        if matches!(
-            &e.gap,
-            Gap::Outside { rule, .. } if rule == sparkles_owl::classify::NOT_READ
-        ) {
-            continue;
-        }
-        excluded_count += 1;
-        excluded_bytes = excluded_bytes.saturating_add(
-            sparkles_owl::classify::excluded_slice_copy_bytes(std::slice::from_ref(e)),
-        );
-    }
-    let excluded_charge = excluded_count
-        .saturating_mul(std::mem::size_of::<Excluded>())
-        .saturating_add(excluded_bytes);
-    work.lock().grow(excluded_charge as u64)?;
-    let mut excluded = Vec::with_capacity(excluded_count);
-    for (i, e) in p.excluded.iter().enumerate() {
-        if i.is_multiple_of(1024) {
-            check(opts)?;
-        }
-        if matches!(
-            &e.gap,
-            Gap::Outside { rule, .. } if rule == sparkles_owl::classify::NOT_READ
-        ) {
-            continue;
-        }
-        excluded.push(e.clone());
-    }
-
+    let gaps = kept_gaps(p, work, opts)?;
     let collect_nodes = |ids: &[usize]| -> Result<Vec<Class>> {
         let mut out = Vec::new();
         let mut steps = 0usize;
@@ -442,12 +416,37 @@ fn describe_from_kept(
                     check(opts)?;
                 }
                 steps += 1;
-                work.lock().grow((48 + c.as_str().len()) as u64)?;
-                out.push(c.clone());
+                let capacity = sparkles_budget::sizes::vec_grown(
+                    out.capacity(),
+                    out.len(),
+                    1,
+                    size_of::<Class>(),
+                );
+                let growth = (capacity - out.capacity()) * size_of::<Class>();
+                work.lock()
+                    .grow(growth.saturating_add(c.as_str().len()) as u64)?;
+                if growth != 0 {
+                    out.reserve_exact(capacity - out.len());
+                }
+                out.push(Class::new(copy_kept_text(c.as_str(), opts)?));
             }
         }
-        out.sort();
-        out.dedup();
+        #[cfg(test)]
+        if let Some(before) = BEFORE_KEPT_SORT.with(|hook| hook.borrow_mut().take()) {
+            before(out.len());
+        }
+        let mut steps = 0usize;
+        sparkles_budget::sort_checked(&mut out, || {
+            let step = steps;
+            steps += 1;
+            if step.is_multiple_of(1024) {
+                check(opts)
+            } else {
+                Ok(())
+            }
+        })?;
+        // Taxonomy nodes partition the classes, and each input node id is distinct.
+        check(opts)?;
         Ok(out)
     };
     if !p.classification.consistent || node_id == BOTTOM_NODE {
@@ -463,7 +462,7 @@ fn describe_from_kept(
                 equivalents,
                 ..Default::default()
             },
-            excluded,
+            gaps,
         ));
     }
     let node = t.node(node_id);
@@ -537,8 +536,93 @@ fn describe_from_kept(
             direct_subclasses,
             instances: Vec::new(),
         },
-        excluded,
+        gaps,
     ))
+}
+
+fn copy_kept_text(text: &str, opts: &QueryOptions) -> Result<String> {
+    const CHUNK: usize = 64 * 1024;
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    while start < text.len() {
+        if start != 0 {
+            check(opts)?;
+        }
+        let end = text.floor_char_boundary((start + CHUNK).min(text.len()));
+        out.push_str(&text[start..end]);
+        start = end;
+    }
+    Ok(out)
+}
+
+/// Kept premises come from the ontology, which was checked for the reserved query
+/// class before reaching the shortcut. Report them directly without a temporary
+/// copy of the excluded-axiom list or a separate pass over each axiom's signature.
+fn kept_gaps(
+    p: &super::kept::KeptClassification,
+    work: &Working,
+    opts: &QueryOptions,
+) -> Result<Vec<DlGap>> {
+    let reportable = |e: &Excluded| !matches!(&e.gap, Gap::Outside { rule, .. } if rule == sparkles_owl::classify::NOT_READ);
+    let mut count = 0;
+    for (i, exclusion) in p.excluded.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            check(opts)?;
+        }
+        count += usize::from(reportable(exclusion));
+    }
+    work.lock().grow((count * size_of::<DlGap>()) as u64)?;
+    let mut gaps = Vec::with_capacity(count);
+    let mut steps = 0usize;
+    for (i, e) in p.excluded.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            check(opts)?;
+        }
+        if !reportable(e) {
+            continue;
+        }
+        let axiom = Some(Axiom::new(sparkles_owl::classify::copy_axiom_checked(
+            &e.axiom,
+            |bytes| {
+                if steps.is_multiple_of(1024) {
+                    check(opts)?;
+                }
+                steps += 1;
+                if bytes != 0 {
+                    work.lock().grow(bytes as u64)?;
+                }
+                Ok::<_, Error>(())
+            },
+        )?));
+        let (rule, message, partial) = match &e.gap {
+            Gap::Outside { rule, message } => {
+                work.lock()
+                    .grow(rule.len().saturating_add(message.len()) as u64)?;
+                (
+                    Some(copy_kept_text(rule, opts)?),
+                    copy_kept_text(message, opts)?,
+                    false,
+                )
+            }
+            Gap::Partial(why) => {
+                const PREFIX: &str = "used in part: ";
+                let size = PREFIX.len() + why.len();
+                work.lock().grow(size as u64)?;
+                let mut message = String::with_capacity(size);
+                message.push_str(PREFIX);
+                message.push_str(why);
+                (None, message, true)
+            }
+        };
+        gaps.push(DlGap {
+            axiom,
+            rule,
+            message,
+            partial,
+        });
+    }
+    check(opts)?;
+    Ok(gaps)
 }
 
 /// The gaps of a classifier's report, with the query's own axiom reported as a gap of
@@ -968,6 +1052,7 @@ impl Ontologies {
                     opts,
                 )?;
             }
+            let taxonomy_base = work.lock().bytes();
             let from_taxonomy = if keepable
                 && let ClassExpression::Class(class) = &q.expression
                 && let Some(p) = self.kept_publication_at(req, o, q.el_only)
@@ -978,76 +1063,76 @@ impl Ontologies {
             } else {
                 None
             };
-            let used_taxonomy = from_taxonomy.is_some();
-            let keep = keepable && self.may_replace_kept(&o.snapshot);
-            // the kept saturation reads the defining axiom beside the ontology's, and
-            // the next run over it lets the axiom go. A pinned run that the head passed
-            // while it waited for the flight runs on its own.
-            let kept = if let Some(hit) = from_taxonomy {
-                Some(hit)
-            } else if keep {
-                self.with_kept_flight(o, req, q.el_only, opts, "dlQuery", |e| {
-                    // the threads come first: a wait that ends at the deadline leaves the
-                    // kept state as it was
-                    let par = admit(q.threads, opts)?;
-                    let pool = self.ds.pool();
-                    e.bind_work(pool, opts, &work);
-                    let reused_credit = e.reused_credit();
-                    e.stage_input(o, 1, &work)?;
-                    stage_assertion(&work, ax)?;
-                    let (c, d, ex, memory) =
-                        e.run_over(o, vec![ax.kind.clone()], |s, axioms, changes| {
-                            describe(s, axioms, changes, par, reused_credit)
-                        })?;
-                    let keep = super::kept::retain_dl(e, memory as usize)
-                        && e.reconcile(
-                            pool,
-                            opts,
-                            &work,
-                            memory + super::kept::entry_aux_bytes(e) as u64,
-                        );
-                    Ok(((c, d, ex), keep))
-                })?
+            let (consistent, d, gaps) = if let Some(answer_parts) = from_taxonomy {
+                answer.incremental = true;
+                work.lock().grow(1024)?;
+                retained += (work.lock().bytes() - taxonomy_base) as usize;
+                answer_parts
             } else {
-                None
-            };
-            let (consistent, d, excluded) = match kept {
-                Some(k) => {
-                    answer.incremental = true;
-                    k
-                }
-                None => {
-                    stage_axioms(&work, o.ontology.axioms.len() + 1)?;
-                    let mut axioms = logical_axioms(&o.ontology);
-                    axioms.push(&ax.kind);
-                    let par = admit(q.threads, opts)?;
-                    let (c, d, ex, _) = describe(&mut Saturation::new(), &axioms, None, par, 0)?;
-                    (c, d, ex)
-                }
+                let keep = keepable && self.may_replace_kept(&o.snapshot);
+                // the kept saturation reads the defining axiom beside the ontology's, and
+                // the next run over it lets the axiom go. A pinned run that the head passed
+                // while it waited for the flight runs on its own.
+                let kept = if keep {
+                    self.with_kept_flight(o, req, q.el_only, opts, "dlQuery", |e| {
+                        // the threads come first: a wait that ends at the deadline leaves the
+                        // kept state as it was
+                        let par = admit(q.threads, opts)?;
+                        let pool = self.ds.pool();
+                        e.bind_work(pool, opts, &work);
+                        let reused_credit = e.reused_credit();
+                        e.stage_input(o, 1, &work)?;
+                        stage_assertion(&work, ax)?;
+                        let (c, d, ex, memory) =
+                            e.run_over(o, vec![ax.kind.clone()], |s, axioms, changes| {
+                                describe(s, axioms, changes, par, reused_credit)
+                            })?;
+                        let keep = super::kept::retain_dl(e, memory as usize)
+                            && e.reconcile(
+                                pool,
+                                opts,
+                                &work,
+                                memory + super::kept::entry_aux_bytes(e) as u64,
+                            );
+                        Ok(((c, d, ex), keep))
+                    })?
+                } else {
+                    None
+                };
+                let (consistent, d, excluded) = match kept {
+                    Some(k) => {
+                        answer.incremental = true;
+                        k
+                    }
+                    None => {
+                        stage_axioms(&work, o.ontology.axioms.len() + 1)?;
+                        let mut axioms = logical_axioms(&o.ontology);
+                        axioms.push(&ax.kind);
+                        let par = admit(q.threads, opts)?;
+                        let (c, d, ex, _) =
+                            describe(&mut Saturation::new(), &axioms, None, par, 0)?;
+                        (c, d, ex)
+                    }
+                };
+                retained += 1024 + sparkles_owl::classify::excluded_copy_bytes(&excluded) * 3;
+                retained += [
+                    &d.equivalents,
+                    &d.superclasses,
+                    &d.direct_superclasses,
+                    &d.subclasses,
+                    &d.direct_subclasses,
+                ]
+                .iter()
+                .flat_map(|classes| classes.iter())
+                .map(|class| 48 + class.as_str().len())
+                .sum::<usize>();
+                work.lock().grow(retained as u64)?;
+                (consistent, d, gaps_of(&excluded))
             };
             answer.consistent = Some(consistent);
             answer.satisfiable = Some(d.satisfiable);
-            retained += 1024 + sparkles_owl::classify::excluded_copy_bytes(&excluded) * 3;
-            retained += [
-                &d.equivalents,
-                &d.superclasses,
-                &d.direct_superclasses,
-                &d.subclasses,
-                &d.direct_subclasses,
-            ]
-            .iter()
-            .flat_map(|classes| classes.iter())
-            .map(|class| 48 + class.as_str().len())
-            .sum::<usize>();
-            if used_taxonomy {
-                // `describe_from_kept` already charged `excluded` and the returned class
-                // lists to `work`; cover the final retained total without double-charging.
-                work.lock().cover(retained as u64)?;
-            } else {
-                work.lock().grow(retained as u64)?;
-            }
-            answer.reasoning.gaps = gaps_of(&excluded);
-            answer.reasoning.complete = excluded.is_empty();
+            answer.reasoning.complete = gaps.is_empty();
+            answer.reasoning.gaps = gaps;
             let a = &q.answers;
             answer.equivalents = a.equivalents.then_some(d.equivalents);
             answer.superclasses = a.superclasses.then_some(d.superclasses);

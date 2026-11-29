@@ -1385,7 +1385,7 @@ fn r1_p1_4_excluded_decoding_pre_admits_json_before_value_tree_expansion() {
     let snap = ds.store().snapshot();
 
     // A 12 KiB JSON array of 4,000 empty objects expands into >160 KiB of `serde_json::Value`
-    // nodes before `read_axiom` even rejects it as invalid OWL. With a 32 KiB limit, decoding
+    // nodes before `read_axiom` even rejects it as invalid OWL. A 96 KiB limit fits the parser scratch and I/O buffer, but decoding
     // must trip `Error::BudgetExceeded` before allocating the full `Value` tree (not `Corrupt`).
     let mut big_json = String::with_capacity(13_000);
     big_json.push('[');
@@ -1413,7 +1413,7 @@ fn r1_p1_4_excluded_decoding_pre_admits_json_before_value_tree_expansion() {
     std::fs::write(&slot_path, wrap_spkclsf_v1(&body)).unwrap();
 
     let tight = QueryOptions {
-        max_memory_bytes: Some(32 * 1024),
+        max_memory_bytes: Some(96 * 1024),
         ..Default::default()
     };
     let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
@@ -2291,5 +2291,409 @@ fn r1_neon_p2_1_classify_kept_enforces_snapshot_pin_uniformly() {
     assert!(
         !c.reused,
         "classify at At::Commit({commit1}) must enforce SnapshotPin quad_count and not reuse tampered publication"
+    );
+}
+
+#[test]
+fn r3_p1_typed_exclusion_conversion_honors_cancellation_and_deadline() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let snap = ds.store().snapshot();
+    let classes: Vec<_> = (0..3000).map(|i| format!("urn:class:{i}")).collect();
+    let json = serde_json::json!({"type": "EquivalentClasses", "classes": classes}).to_string();
+    let body = craft_v1_body(
+        &ds,
+        &snap,
+        &[(&json, 0, "el", "outside")],
+        &[
+            (&[sparkles_owl::vocab::OWL_THING], &[], &[]),
+            (&[sparkles_owl::vocab::OWL_NOTHING], &[], &[]),
+        ],
+        &[],
+    );
+    let slot = persist::SlotKey::terminology(false);
+    let path = slot.path_in(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, wrap_spkclsf_v1(&body)).unwrap();
+    let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
+
+    let mut outcomes = Vec::new();
+    for timed in [false, true] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let deadline = timed.then(|| Instant::now() + Duration::from_millis(500));
+        persist::TYPED_DECODE_POLL.with(|hook| {
+            let mut polls = 0;
+            *hook.borrow_mut() = Some(Box::new(move || {
+                polls += 1;
+                if polls == 3 {
+                    if let Some(deadline) = deadline {
+                        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    } else {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+            }));
+        });
+        let opts = QueryOptions {
+            cancel: Some(cancel),
+            deadline,
+            ..Default::default()
+        };
+        let outcome = persist::read_slot(
+            dir.path(),
+            slot,
+            ds.store().branch_id(),
+            &snap,
+            snap.commit,
+            &expected,
+            &opts,
+            None,
+        );
+        persist::TYPED_DECODE_POLL.with(|hook| hook.borrow_mut().take());
+        outcomes.push(outcome.err());
+    }
+    assert!(
+        matches!(outcomes[0], Some(Error::Cancelled)),
+        "{:?}",
+        outcomes[0]
+    );
+    assert!(
+        matches!(outcomes[1], Some(Error::Timeout)),
+        "{:?}",
+        outcomes[1]
+    );
+}
+
+fn r3_superseded_flight_preserves_sidecar(compact: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    ds.update(&format!("{PREFIXES} INSERT DATA {{ :A a owl:Class . }}"))
+        .unwrap();
+    let req = OntologyRequest::default();
+    let c = ClassifyRequest::default();
+    let opts = QueryOptions::default();
+    ds.ontology().classify(&req, &c, &opts).unwrap();
+    let path = persist::SlotKey::terminology(false).path_in(dir.path());
+    let old_bytes = std::fs::read(&path).unwrap();
+    ds.update(&format!(
+        "{PREFIXES} INSERT DATA {{ GRAPH <urn:b> {{ :B a owl:Class . }} }}"
+    ))
+    .unwrap();
+    let before = ds.store().snapshot();
+    let hooked = ds.clone();
+    persist::AFTER_STAGE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if compact {
+                hooked.store().compact().unwrap();
+            } else {
+                hooked
+                    .update(&format!("{PREFIXES} INSERT DATA {{ :C a owl:Class . }}"))
+                    .unwrap();
+            }
+        }));
+    });
+    let req_b = OntologyRequest {
+        graphs: vec![GraphRef::Named("urn:b".into())],
+        ..Default::default()
+    };
+    let stale = ds.ontology().classify(&req_b, &c, &opts).unwrap();
+    let head = ds.store().snapshot();
+    assert_eq!(stale.publication.source.commit, before.commit);
+    if compact {
+        assert_eq!(head.commit, before.commit);
+        assert_ne!(head.generation.name, before.generation.name);
+    } else {
+        assert!(head.commit > before.commit);
+    }
+    assert!(
+        std::fs::read(path).unwrap() == old_bytes,
+        "superseded flight replaced the disk slot"
+    );
+    assert!(
+        !stale.retained(),
+        "superseded flight advertised a retained classification"
+    );
+}
+
+#[test]
+fn r3_p2_head_commit_advance_after_flight_preserves_sidecar() {
+    r3_superseded_flight_preserves_sidecar(false);
+}
+
+#[test]
+fn r3_p2_head_generation_advance_after_flight_preserves_sidecar() {
+    r3_superseded_flight_preserves_sidecar(true);
+}
+
+#[test]
+fn r3_p2_oversized_scope_prefix_mismatch_does_not_consume_reload_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = format!("urn:{}", "a".repeat(40 * 1024));
+    let req_a = OntologyRequest {
+        graphs: vec![GraphRef::Named(graph)],
+        ..Default::default()
+    };
+    let req_b = OntologyRequest::default();
+    let id = {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.ontology()
+            .classify(
+                &req_a,
+                &ClassifyRequest::default(),
+                &QueryOptions::default(),
+            )
+            .unwrap()
+            .publication
+            .id
+    };
+    let ds = Dataset::open(dir.path()).unwrap();
+    let tight = QueryOptions {
+        max_memory_bytes: Some(16 * 1024),
+        ..Default::default()
+    };
+    let b = ds
+        .ontology()
+        .kept_classification(&req_b, &KeptQuery::default(), &tight)
+        .unwrap();
+    assert_eq!(b.status, Status::Unavailable);
+    let a = ds
+        .ontology()
+        .kept_classification(&req_a, &KeptQuery::default(), &QueryOptions::default())
+        .unwrap();
+    assert_eq!(a.status, Status::Available);
+    assert_eq!(a.result.unwrap().result_id, id);
+}
+
+#[test]
+fn r3_p2_overlapping_main_and_branch_sidecars_share_quota() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let slot = persist::SlotKey::terminology(false);
+    let update = large_class_hierarchy_update(None, 500);
+    let sidecar_size = {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&update).unwrap();
+        ds.ontology()
+            .classify(
+                &OntologyRequest::default(),
+                &ClassifyRequest::default(),
+                &QueryOptions::default(),
+            )
+            .unwrap();
+        std::fs::metadata(slot.path_in(dir.path())).unwrap().len()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    ds.update(&update).unwrap();
+    ds.create_branch("exp", &crate::branch::BranchOptions::default())
+        .unwrap();
+    let branch = ds.branch("exp").unwrap();
+    let main_path = slot.path_in(ds.store().root().unwrap());
+    let branch_path = slot.path_in(branch.store().root().unwrap());
+    ds.store().set_quota(Some(u64::MAX)).unwrap();
+    ds.store().invalidate_quota();
+    let limit = ds.store().quota().used_bytes + sidecar_size + sidecar_size / 2;
+    ds.store().set_quota(Some(limit)).unwrap();
+    // Changing the configured limit also changes the size of quota.json.
+    ds.store().invalidate_quota();
+    let baseline = ds.store().quota().used_bytes;
+
+    let timeout = Duration::from_secs(15);
+    let (branch_ready, wait_ready) = mpsc::channel();
+    let (main_staged, wait_main) = mpsc::channel();
+    let (branch_done, wait_branch) = mpsc::channel();
+    let classify = |ds: &Dataset| {
+        ds.ontology()
+            .classify(
+                &OntologyRequest::default(),
+                &ClassifyRequest::default(),
+                &QueryOptions::default(),
+            )
+            .unwrap()
+    };
+    let (peak, main_staged_bytes) = std::thread::scope(|scope| {
+        let ds = &ds;
+        let main = scope.spawn(move || {
+            persist::BEFORE_STAGE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    wait_ready.recv_timeout(timeout).unwrap();
+                }));
+            });
+            // Pause the main stage before publication, while its temp file exists.
+            let observed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let seen = observed.clone();
+            let store = ds.clone();
+            persist::AFTER_STAGE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    store.store().invalidate_quota();
+                    let value = store.store().quota().used_bytes;
+                    seen.store(value, std::sync::atomic::Ordering::Relaxed);
+                    main_staged.send(()).unwrap();
+                    wait_branch.recv_timeout(timeout).unwrap();
+                }));
+            });
+            let result = classify(ds);
+            assert!(result.retained());
+            observed.load(std::sync::atomic::Ordering::Relaxed)
+        });
+        let observed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = observed.clone();
+        let store = branch.clone();
+        persist::BEFORE_STAGE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                branch_ready.send(()).unwrap();
+                wait_main.recv_timeout(timeout).unwrap();
+            }));
+        });
+        persist::AFTER_STAGE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                store.store().invalidate_quota();
+                seen.store(
+                    store.store().quota().used_bytes,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }));
+        });
+        let result = classify(&branch);
+        branch_done.send(()).unwrap();
+        persist::AFTER_STAGE.with(|hook| hook.borrow_mut().take());
+        assert!(result.retained());
+        (
+            observed.load(std::sync::atomic::Ordering::Relaxed),
+            main.join().unwrap(),
+        )
+    });
+    assert!(
+        main_staged_bytes > baseline,
+        "quota missed the staged main sidecar"
+    );
+    assert!(
+        peak <= limit,
+        "overlapping staging used {peak} bytes against {limit}"
+    );
+    let main_size = std::fs::metadata(&main_path).unwrap().len();
+    assert!(!branch_path.exists());
+    assert_eq!(ds.store().quota().used_bytes, baseline + main_size);
+    for path in [&main_path, &branch_path] {
+        let dir = path.parent().unwrap();
+        if dir.exists() {
+            assert!(
+                std::fs::read_dir(dir).unwrap().all(|e| !e
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-"))
+            );
+        }
+    }
+}
+
+fn r3_taxonomy_consistency_mismatch(consistent: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let snap = ds.store().snapshot();
+    let thing = sparkles_owl::vocab::OWL_THING;
+    let nothing = sparkles_owl::vocab::OWL_NOTHING;
+    let mut body = if consistent {
+        craft_v1_body(
+            &ds,
+            &snap,
+            &[],
+            &[(&[], &[], &[]), (&[nothing, thing], &[], &[])],
+            &[],
+        )
+    } else {
+        craft_v1_body(
+            &ds,
+            &snap,
+            &[],
+            &[(&[thing], &[], &[]), (&[nothing], &[], &[])],
+            &[],
+        )
+    };
+    if !consistent {
+        assert!(snap.generation.name.len() < 128);
+        let flags = 3 * 16 + 8 + 1 + snap.generation.name.len() + 2 * 8;
+        body[flags] &= !(1 << 4);
+    }
+    let slot = persist::SlotKey::terminology(false);
+    let path = slot.path_in(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, wrap_spkclsf_v1(&body)).unwrap();
+    let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
+    let outcome = persist::read_slot(
+        dir.path(),
+        slot,
+        ds.store().branch_id(),
+        &snap,
+        snap.commit,
+        &expected,
+        &QueryOptions::default(),
+        None,
+    );
+    assert!(
+        matches!(outcome, Err(Error::Corrupt(_))),
+        "contradictory consistency bit was not rejected"
+    );
+}
+
+#[test]
+fn r3_p2_empty_top_cannot_report_consistent() {
+    r3_taxonomy_consistency_mismatch(true);
+}
+
+#[test]
+fn r3_p2_populated_top_cannot_report_inconsistent() {
+    r3_taxonomy_consistency_mismatch(false);
+}
+
+#[test]
+fn r3_p2_wide_kept_answer_polls_while_ordering_classes() {
+    use super::super::dl_query::{BEFORE_KEPT_SORT, DlAnswers};
+    use std::sync::atomic::Ordering;
+
+    let ds = Dataset::memory();
+    ds.update(&large_class_hierarchy_update(None, 1500))
+        .unwrap();
+    let req = OntologyRequest::default();
+    let opts = QueryOptions::default();
+    ds.ontology()
+        .classify(&req, &ClassifyRequest::default(), &opts)
+        .unwrap();
+    let opened = ds.ontology().open(&req, &opts).unwrap();
+    let mut q = DlQueryRequest::new(ClassExpression::Class(Class::thing()));
+    q.reasoning = DlReasoning::El;
+    q.answers = DlAnswers {
+        subclasses: true,
+        ..DlAnswers::none()
+    };
+    let flag = Arc::new(AtomicBool::new(false));
+    let cancel = flag.clone();
+    BEFORE_KEPT_SORT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |count| {
+            assert!(count >= 1500);
+            flag.store(true, Ordering::Relaxed);
+        }));
+    });
+    let result = ds.ontology().dl_query_opened(
+        opened,
+        &req,
+        &q,
+        &QueryOptions {
+            cancel: Some(cancel),
+            ..opts
+        },
+    );
+    BEFORE_KEPT_SORT.with(|hook| hook.borrow_mut().take());
+    assert!(
+        matches!(result, Err(Error::Cancelled)),
+        "ordering a wide kept answer ignored cancellation"
     );
 }

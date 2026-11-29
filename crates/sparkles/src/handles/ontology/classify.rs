@@ -1143,12 +1143,18 @@ impl Ontologies {
             let mut flight = KeptFlight::begin(state, lock, key, el_only, o.snapshot.commit, kind);
             match f(flight.entry()) {
                 Ok((out, keep)) => {
-                    flight.finish(keep);
+                    let store = self.ds.store();
+                    let head = if keep {
+                        store.try_pin_published_writer()
+                    } else {
+                        None
+                    };
+                    flight.finish(head.is_some() && self.may_replace_kept(&o.snapshot), head);
                     Ok(Some(out))
                 }
                 Err(err) => {
                     let preserve = !flight.entry().mutated;
-                    flight.finish(preserve);
+                    flight.finish(preserve, None);
                     Err(err)
                 }
             }

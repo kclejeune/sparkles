@@ -627,3 +627,54 @@ impl LiveCredit {
         self.lease
     }
 }
+
+/// Order a slice in place, allowing its caller to stop within a wide sort.
+#[doc(hidden)]
+pub fn sort_checked<T: Ord, E>(
+    values: &mut [T],
+    mut poll: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    fn sift<T: Ord, E>(
+        values: &mut [T],
+        mut root: usize,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        while root < values.len() / 2 {
+            poll()?;
+            let left = 2 * root + 1;
+            let child = if left + 1 < values.len() && values[left] < values[left + 1] {
+                left + 1
+            } else {
+                left
+            };
+            if values[root] >= values[child] {
+                break;
+            }
+            values.swap(root, child);
+            root = child;
+        }
+        Ok(())
+    }
+
+    poll()?;
+    let mut sorted = true;
+    for pair in values.windows(2) {
+        poll()?;
+        if pair[0] > pair[1] {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted {
+        return Ok(());
+    }
+    for root in (0..values.len() / 2).rev() {
+        sift(values, root, &mut poll)?;
+    }
+    for end in (1..values.len()).rev() {
+        poll()?;
+        values.swap(0, end);
+        sift(&mut values[..end], 0, &mut poll)?;
+    }
+    Ok(())
+}

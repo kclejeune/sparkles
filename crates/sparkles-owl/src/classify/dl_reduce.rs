@@ -56,6 +56,7 @@ use super::{Error, Excluded, ScratchBudget};
 use crate::model::*;
 use crate::vocab;
 use rustc_hash::FxHasher;
+pub(crate) use sparkles_budget::sizes::btree_map_bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
@@ -871,27 +872,6 @@ pub(crate) fn btree_set_bytes<T>(len: usize) -> usize {
     )
 }
 
-/// Safe upper bound on heap bytes owned by a `BTreeMap<K, V>` of `len` entries at any height.
-///
-/// Only `len <= 10` is guaranteed to occupy a single leaf; `len == 11` can retain a 3-node
-/// shape (5 + 1 + 5) after removal and across `clone()`.
-#[inline]
-pub(crate) fn btree_map_bytes<K, V>(len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let entry = std::mem::size_of::<K>().saturating_add(std::mem::size_of::<V>());
-    let leaf = 32usize.saturating_add(11usize.saturating_mul(entry));
-    if len <= 10 {
-        return leaf;
-    }
-    let leaves = len.div_ceil(5);
-    let internals = (leaves / 4).saturating_add(1);
-    leaves.saturating_mul(leaf).saturating_add(
-        internals.saturating_mul(128usize.saturating_add(11usize.saturating_mul(entry))),
-    )
-}
-
 #[inline]
 pub(super) fn ind_retained_bytes(i: &Individual) -> usize {
     match i {
@@ -901,7 +881,7 @@ pub(super) fn ind_retained_bytes(i: &Individual) -> usize {
 }
 
 #[inline]
-fn lit_retained_bytes(l: &Literal) -> usize {
+pub(super) fn lit_retained_bytes(l: &Literal) -> usize {
     l.value()
         .len()
         .saturating_add(l.datatype().len())

@@ -456,9 +456,6 @@ pub(super) enum DiskState {
     Absent,
     /// Checked against the named generation and found pinned to another generation.
     MismatchedGen(String),
-    /// Checked against the named generation and found to hold a different `InputKey`
-    /// scope (retryable when a later request asks for that persisted scope).
-    ScopeChecked { generation: String, input: InputKey },
     /// Loaded from disk or populated by a live classification in this process.
     Loaded,
 }
@@ -581,7 +578,7 @@ impl<'a> KeptFlight<'a> {
     pub fn entry(&mut self) -> &mut CacheEntry {
         self.entry.as_mut().expect("owned flight")
     }
-    pub fn finish(mut self, keep: bool) {
+    pub fn finish(mut self, keep: bool, head: Option<sparkles_core::store::PublishedWriter>) {
         let entry = if keep { self.entry.take() } else { None };
         let publication = entry.as_ref().and_then(|e| e.result.clone());
         let slot_idx = SlotKey::terminology(self.el_only).index();
@@ -605,6 +602,7 @@ impl<'a> KeptFlight<'a> {
             (old_entry, old_result, old_active, other_retired)
         };
         self.finalized = true;
+        drop(head);
         drop(retired);
     }
 }
@@ -949,15 +947,7 @@ impl Ontologies {
                     DiskState::MismatchedGen(gen_name) if gen_name == &snapshot.generation.name => {
                         false
                     }
-                    DiskState::ScopeChecked { generation, input }
-                        if generation == &snapshot.generation.name && input != expected_input =>
-                    {
-                        false
-                    }
-                    DiskState::Unchecked
-                    | DiskState::Loaded
-                    | DiskState::MismatchedGen(_)
-                    | DiskState::ScopeChecked { .. } => {
+                    DiskState::Unchecked | DiskState::Loaded | DiskState::MismatchedGen(_) => {
                         if self.ds.store().root().is_none() {
                             slot.disk_state = DiskState::Absent;
                             false
@@ -999,15 +989,7 @@ impl Ontologies {
                     DiskState::MismatchedGen(gen_name) if gen_name == &snapshot.generation.name => {
                         return Ok(());
                     }
-                    DiskState::ScopeChecked { generation, input }
-                        if generation == &snapshot.generation.name && input != expected_input =>
-                    {
-                        return Ok(());
-                    }
-                    DiskState::Unchecked
-                    | DiskState::Loaded
-                    | DiskState::MismatchedGen(_)
-                    | DiskState::ScopeChecked { .. } => {}
+                    DiskState::Unchecked | DiskState::Loaded | DiskState::MismatchedGen(_) => {}
                 }
             }
 
@@ -1045,17 +1027,7 @@ impl Ontologies {
                     }
                     Ok(())
                 }
-                Ok(LoadOutcome::MismatchedScope(persisted_input)) => {
-                    let mut cache = state.classify_cache.lock();
-                    let slot = cache.slot_for_mut(slot_key);
-                    if slot.publication.is_none() && slot.active.is_none() {
-                        slot.disk_state = DiskState::ScopeChecked {
-                            generation: snapshot.generation.name.clone(),
-                            input: persisted_input,
-                        };
-                    }
-                    Ok(())
-                }
+                Ok(LoadOutcome::MismatchedScope) => Ok(()),
                 Ok(LoadOutcome::Loaded(mut p)) => {
                     let mut entry = CacheEntry::new(p.source.input.clone(), p.source.el_only);
                     let entry_aux = entry_aux_bytes(&entry);

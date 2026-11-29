@@ -86,8 +86,10 @@ current implementation publishes and reloads the two terminology slots (includin
 runs whose assertions add no logical content), while the two `assertions-*` slot names are
 reserved for roadmap item 590. Writes stream through a SHA-256
 hasher into a sibling temporary file, sync the file, atomically rename it into place and
-sync the directory, refusing to overwrite any existing file whose format version the
-reader does not recognize.
+sync the directory. Temporary growth shares the dataset's quota and free-space reserve
+with RDF writes. The rename requires the classified commit and generation to still be
+the published head. An unavailable writer pin or an unrecognized format version leaves
+the previous sidecar in place.
 
 On restart, `Ontologies::ensure_kept_loaded` reloads the slot lazily under a per-slot
 serialization lock without holding the cache mutex across disk I/O, verifying the 52-byte
@@ -95,10 +97,12 @@ envelope and format version before checking payload length or SHA-256 so unknown
 versions fail cleanly with `Error::Unsupported` without modifying the file. Every
 persisted snapshot is pinned to dataset family UUID, bound store or branch UUID,
 generation name, commit sequence, quad count, delta vocabulary length floor and the
-normalized `InputKey` and producer options. Reloads pre-admit allocations through the
-caller's limits or the dataset `QueryPool`, enforce the 1 GiB retention cap, poll
-cancellation and deadlines during streaming decode and validate the taxonomy's nodes,
-sorted edges and lookup table through `Taxonomy::from_parts_checked`. Corrupt or truncated
+normalized `InputKey` and producer options. A request for a different scope compares
+the scope prefix in bounded scratch and leaves the file available for a matching request.
+Reloads pre-admit allocations through the caller's limits or the dataset `QueryPool`,
+enforce the 1 GiB retention cap and poll cancellation and deadlines during streaming
+decode and OWL axiom conversion. The loader validates the taxonomy's nodes, sorted edges,
+lookup table and agreement with the stored consistency result. Corrupt or truncated
 files degrade to a cache miss without modifying disk, while a commit-mismatched file in
 the same generation reloads so reads report `Mismatch` with `staleCommit` at head and
 `Available` at the pinned commit. Named-class `dl_query` calls reuse the reloaded kept

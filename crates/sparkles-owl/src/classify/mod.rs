@@ -74,6 +74,7 @@
 
 #[cfg(test)]
 mod admission_test;
+mod copy;
 #[cfg(test)]
 mod coverage_memory_tests;
 mod data;
@@ -82,6 +83,7 @@ mod dl_clause;
 mod dl_data;
 mod dl_eq;
 mod dl_norm;
+pub use copy::copy_axiom_checked;
 mod dl_reduce;
 pub(crate) use dl_clause::{hash_table_bytes as hash_table_size, next_hash_table_bytes};
 pub(crate) use dl_reduce::{axiom_retained_heap_bytes, btree_map_bytes, btree_set_bytes};

@@ -17,6 +17,8 @@ use crate::error::{Budget, BudgetKind, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -110,8 +112,7 @@ pub(crate) struct Quota {
     own: RwLock<Option<u64>>,
     /// The cached walk and the padding of the stores it measures.
     measured: Mutex<Measurement>,
-    /// the records of grouped commits queued for their fence, which the leader writes to
-    /// the log later: counted as if they were in it
+    /// Grouped commits queued for a fence and chunks admitted for a sidecar append.
     queued: AtomicU64,
     /// the space that running group commit fences may preallocate, which the free-space
     /// reserve counts with the queued commits until the fence has written
@@ -170,8 +171,12 @@ impl Quota {
     /// On-disk bytes of the directory, walked again when the last walk is older than
     /// a second.
     pub(crate) fn used(&self) -> u64 {
+        let mut measured = self.measured.lock();
+        self.used_locked(&mut measured)
+    }
+
+    fn used_locked(&self, m: &mut Measurement) -> u64 {
         let Some(root) = &self.root else { return 0 };
-        let mut m = self.measured.lock();
         if m.at.is_none_or(|t| t.elapsed() >= MAX_AGE) {
             #[cfg(test)]
             if let Some(hook) = self.walking.lock().take() {
@@ -216,9 +221,10 @@ impl Quota {
         self.queued.load(Ordering::Relaxed)
     }
 
-    /// The bytes that queued grouped commits and the preallocations of running fences
-    /// will add to the disk, which the free-space reserve counts. A commit reserves its
-    /// bytes, and a fence promises its preallocation, before checking the reserve with
+    /// The bytes that queued commits, temporary sidecar appends and running fences'
+    /// preallocations will add to the disk, which the free-space reserve counts. A commit
+    /// or sidecar append reserves its bytes, and a fence promises its preallocation,
+    /// before checking the reserve with
     /// this sum, so of two that race the later check sees both. The increments and these
     /// loads are sequentially consistent, which that argument needs on a weakly ordered
     /// CPU: with relaxed ones, each could read the other's counter before its increment.
@@ -239,9 +245,8 @@ impl Quota {
         }
     }
 
-    /// A grouped commit queued `bytes` of records and new terms for its fence to write.
-    /// The quota counts them until the fence has written them, or until the reservation
-    /// is dropped with a commit that is never written.
+    /// Reserve `bytes` for a grouped commit or a temporary sidecar append. The quota
+    /// counts them until they are written, or until the failed reservation is dropped.
     pub(crate) fn reserve(self: &std::sync::Arc<Self>, bytes: u64) -> Reservation {
         self.queued.fetch_add(bytes, Ordering::SeqCst);
         Reservation {
@@ -596,6 +601,38 @@ impl Store {
         Ok(cap)
     }
 
+    /// Write an append to a derived sidecar's temporary file. The same reservation as an
+    /// RDF commit counts the chunk against all dataset writers until it is on disk.
+    #[doc(hidden)]
+    pub fn write_sidecar_chunk(&self, dir: &Path, file: &mut File, bytes: &[u8]) -> Result<usize> {
+        let quota = &self.quota;
+        let limit = quota.limit();
+        let mut measured = quota.measured.lock();
+        let reservation = quota.reserve(bytes.len() as u64);
+        if let Some(limit) = limit {
+            let projected = quota.used_locked(&mut measured);
+            if projected > limit {
+                return Err(Quota::exceeded(limit, projected));
+            }
+        }
+        if let Some(reserve) = self.opts.min_free_disk_bytes {
+            crate::disk::check_reserve(dir, reserve, quota.unwritten(), false)?;
+        }
+        // No directory walk can see a partial transfer from queued to physical bytes.
+        let written = file.write(bytes)?;
+        measured.physical_bytes = measured.physical_bytes.saturating_add(written as u64);
+        if self.opts.min_free_disk_bytes.is_some()
+            && written != 0
+            && let Some(root) = &quota.root
+        {
+            // RDF commits may use cached free space. Invalidate their samples before
+            // releasing the reservation now that these bytes are physically present.
+            crate::disk::invalidate_free_bytes(root);
+        }
+        drop(reservation);
+        Ok(written)
+    }
+
     /// Verify before atomically renaming a derived sidecar temporary file over its target
     /// (of size `old_target_bytes`) that the final directory usage remains within the
     /// dataset quota and free-space reserve.
@@ -622,8 +659,8 @@ impl Store {
     }
 }
 
-/// Bytes of a queued grouped commit that the quota counts before its fence writes them
-/// (see [`Quota::reserve`]). Dropping it releases what was not written.
+/// Queued commit or sidecar bytes that the quota counts before they reach disk
+/// (see [`Quota::reserve`]). Dropping the reservation releases its unwritten bytes.
 pub(crate) struct Reservation {
     quota: std::sync::Arc<Quota>,
     bytes: AtomicU64,
@@ -1038,6 +1075,47 @@ mod tests {
         assert_eq!(refused_limit, limit);
         assert!(wanted > limit);
         assert_eq!(dev.head_commit().seq, head.seq);
+    }
+
+    #[test]
+    fn sidecar_growth_invalidates_cached_free_space_for_main_and_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let reserve = 16 << 10;
+        let main = Store::open(
+            dir.path(),
+            StoreOptions {
+                min_free_disk_bytes: Some(reserve),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        main.create_branch("dev", &Default::default()).unwrap();
+        let branch = main.branch("dev").unwrap();
+        let root = main.root().unwrap();
+        let branch_root = branch.root().unwrap();
+        let budget = 8 << 10;
+        let _disk = crate::disk::fake::install_cached(root, dir_size(root) + reserve + budget);
+        main.check_disk(budget).unwrap();
+        branch.check_disk(budget).unwrap();
+
+        let mut tmp = File::create(branch_root.join(".sidecar-temp")).unwrap();
+        let bytes = [0; 6 << 10];
+        assert_eq!(
+            branch
+                .write_sidecar_chunk(branch_root, &mut tmp, &bytes)
+                .unwrap(),
+            bytes.len()
+        );
+        assert!(matches!(
+            main.check_disk(4 << 10),
+            Err(Error::StorageFull(_))
+        ));
+        assert!(matches!(
+            branch.check_disk(4 << 10),
+            Err(Error::StorageFull(_))
+        ));
+        assert_eq!(main.quota.unwritten(), 0);
+        main.check_disk(2 << 10).unwrap();
     }
 
     #[test]

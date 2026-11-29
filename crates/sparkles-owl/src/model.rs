@@ -47,6 +47,10 @@ impl<T> Multiset<T> {
         &self.0
     }
 
+    pub(crate) fn from_sorted_vec(values: Vec<T>) -> Self {
+        Self(values)
+    }
+
     pub fn into_vec(self) -> Vec<T> {
         self.0
     }
