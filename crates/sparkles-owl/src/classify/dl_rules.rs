@@ -3802,6 +3802,10 @@ impl Found {
     pub(super) fn products_len(&self) -> usize {
         self.prods.len()
     }
+    /// The premise lists of product `i`, for tests.
+    pub(super) fn product_lists(&self, i: usize) -> &[Vec<Side>] {
+        &self.prods[i].0
+    }
     /// The rule that each product is traced under, for tests.
     pub(super) fn product_rules(&self) -> Vec<&'static str> {
         self.prods.iter().map(|p| p.3).collect()
@@ -6519,8 +6523,23 @@ pub(super) fn at_most<S: Sink>(
                     }
                     CandKind::Unit => vec![unit()],
                     CandKind::Fixed => {
+                        // a fixed premise can be wide, such as a diagonal that arrives last,
+                        // so it is copied in spans of the activation's meter
                         let (_, p) = fixed.expect("fixed candidate");
-                        vec![(p.0.clone(), p.1.clone())]
+                        let meter = Meter::checks();
+                        let Some(side) = super::dl_root::merge_parts_read(
+                            &meter,
+                            &*guard,
+                            &empty_side,
+                            &p.0,
+                            &p.1,
+                            None,
+                            None,
+                        ) else {
+                            ok = false;
+                            break 'subsets;
+                        };
+                        vec![side]
                     }
                     CandKind::Refs(start, end) => {
                         let store = store.expect("dl store for role refs");

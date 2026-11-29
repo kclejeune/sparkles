@@ -13044,6 +13044,77 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_wide_diagonal_that_arrives_last_is_copied_where_it_is_read() {
+        // ≤1 s of H, with H(x) and the unit successor of ∃s.⊤ already here: the diagonal
+        // P(x) → D(x) ∨ C_0(y) ∨ ... ∨ C_{n-1}(y) arrives last and is the fixed candidate x,
+        // whose premise the product copies in spans of the meter
+        use super::super::dl_rules::meter_probe;
+        let n = 4096;
+        let mut s = Sig::new();
+        let (role, diagonal, hs) = self_count_ix(&mut s, 1);
+        let [p, g] = ["P", "G"].map(|c| s.class(c));
+        let cs: Vec<Ex> = (0..n).map(|i| s.class(&format!("C{i}"))).collect();
+        let e = s.some_h(role, TOP);
+        let ix = unrooted_ix(s);
+        let run = DlRun::new(false, Default::default());
+        let mut st = State::default();
+        st.subs.insert(e);
+        let store = &mut ds(&mut st).store;
+        assert!(
+            store
+                .add(Clause::new(vec![Lit::x(g)], vec![Lit::x(hs[0])]))
+                .is_some()
+        );
+        let mut max = Vec::new();
+        while store.next(&ix, None, &mut max).is_some() {}
+        let prem: Side = (vec![Lit::x(p)], cs.iter().map(|&c| Lit::y(c)).collect());
+        let attempt = |refuse: Option<usize>| {
+            let mut out = Stops::new(&run);
+            out.refuse = refuse.is_some();
+            out.after = refuse.unwrap_or(0);
+            out.grant = true;
+            out.cadence = Some(Default::default());
+            let mut found = Found::default();
+            let go = {
+                let mut guard = Guard::new(&mut out);
+                super::super::dl_rules::at_most_self(
+                    &ix, &st, diagonal, &prem, &mut found, &mut guard,
+                )
+            };
+            (go, found, out.held, out.polls.get())
+        };
+        let _ = meter_probe::take();
+        let _ = meter_probe::take_gap();
+        let (go, found, _, polls) = attempt(None);
+        let (reads, checks, between) = meter_probe::take();
+        let made = meter_probe::take_gap();
+        assert!(go);
+        assert_eq!(found.products_len(), 1);
+        assert!(
+            found
+                .product_lists(0)
+                .iter()
+                .any(|l| l == std::slice::from_ref(&prem)),
+            "the product keeps the diagonal's premise"
+        );
+        // the copy reads the head once to size it and once to fill it
+        assert!(reads >= 2 * n, "{reads} reads");
+        assert!(between <= METER_CHECK, "{between}");
+        assert!(
+            (METER_CHECK / 2..=METER_CHECK).contains(&made),
+            "{made} visits between two checks"
+        );
+        assert!(checks >= reads / METER_CHECK && polls >= checks);
+        // a refusal at any check stops the rule with nothing kept or held
+        for k in 0..polls {
+            let (go, found, held, _) = attempt(Some(k));
+            assert!(!go, "refused after {k}");
+            assert_eq!(found.products_len(), 0, "refused after {k}");
+            assert_eq!(held, 0, "refused after {k}");
+        }
+    }
+
+    #[test]
     fn known_query_equality_scans_poll_without_admitting_products() {
         use super::super::dl_eq::Eqs;
 

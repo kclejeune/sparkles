@@ -1646,6 +1646,9 @@ pub struct Store {
     /// whether a stop of the run cut off an inference of the rules, whose conclusions the
     /// store may lack
     pub interrupted: bool,
+    /// the clause that [`Store::next_prepare_id`] prepared last and whether it joins the
+    /// Pred list, which [`Store::next_commit`] takes instead of reading the head again
+    prepared: Option<(u32, bool)>,
 }
 
 impl Clone for Store {
@@ -1671,6 +1674,7 @@ impl Clone for Store {
             empty: self.empty.clone(),
             owned_bytes: 0,
             interrupted: self.interrupted,
+            prepared: self.prepared,
         };
         copy.owned_bytes = copy.compute_bytes();
         copy
@@ -2418,8 +2422,9 @@ impl Store {
 
     /// Computes the maximal literals of live queued clause `id` into `max` and returns the
     /// index-growth bound (`None` on overflow) without popping or mutating processing indexes.
+    /// It records whether the clause joins the Pred list, which [`Store::next_commit`] takes.
     pub fn next_prepare_id(
-        &self,
+        &mut self,
         ix: &Index,
         rooted: Option<&Rooted>,
         id: u32,
@@ -2431,6 +2436,7 @@ impl Store {
             Some(o) => self.clauses[id as usize].c.maximal_rooted(o, max),
         }
         let listed = self.pred_listed(rooted, id, max, lits);
+        self.prepared = Some((id, listed));
         self.next_growth_bound(ix, rooted, id, max, listed)
     }
 
@@ -2449,7 +2455,10 @@ impl Store {
         if popped.is_some() {
             dl.on_queue_pop(1);
         }
-        let listed = self.pred_listed(rooted, id, max, &dl.lits);
+        let listed = match self.prepared.take() {
+            Some((p, listed)) if p == id => listed,
+            _ => self.pred_listed(rooted, id, max, &dl.lits),
+        };
         self.index_processed(ix, rooted, id, max, listed)
     }
 
