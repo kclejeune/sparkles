@@ -2157,8 +2157,9 @@ cancellation.
 
 A quiet `atlas` run timed dcdf4726 against 5369883f, the batch just before the hand-off
 merged, at 1.05M triples in native JSON, with each build in streaming, default and eager
-execution. The range holds 852 commits, so the eager arms are the control for the
-changes outside the hand-off. Every cell failed the harness's same-binary spread
+execution. The range holds 852 commits, and the hand-off also changes the result
+encoders and the write path that eager answers share, so the eager arms do not assign a
+cause to any difference. Every cell failed the harness's same-binary spread
 diagnostic, at 12% to 25% with 12 threads and 3.7% to 4.6% with one against a limit of
 3%, so its ratios are observations rather than a confirmation. With 12 threads the
 streamed requests of the nine queries under 1 ms took 61 to 89 µs less wall time at the
@@ -2169,10 +2170,11 @@ at the tip these timings cannot tell an in-place drain, which answers without a 
 hop, from eager execution.
 `minus` and `expr-bind-group` took 0.905 and 0.898 of the base's default wall time and ran
 faster than both the tip's streamed and eager requests, which fits the drain. Streamed
-`optional-chain` and `order-by-full` took 1.009 and 1.018 times as long at the tip while
-their eager requests ran 5% faster, and both still finish sooner streamed than eager. Item
-534 stays open for a valid comparison that isolates the hand-off, and item 1680 follows
-the eager control's costs from the rest of the range. The
+`optional-chain`, `order-by-full` and `expr-agg-arg` took 1.009, 1.018 and 1.017 times as
+long at the tip while their eager wall times were lower, and the first two still finish
+sooner streamed than eager. Item 534 stays open for a valid comparison that isolates the
+hand-off and checks every query in all three modes, and item 1680 investigates the slower
+observations in the other modes across the range. The
 [synthetic results](../../benchmarks/synthetic/RESULTS.md#streamed-response-hand-off-on-atlas)
 give every ratio and the
 [run record](../../benchmarks/synthetic/runs/2026-11-28-streamed-response-atlas-dcdf4726/README.md)

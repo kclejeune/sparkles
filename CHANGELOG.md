@@ -10,8 +10,8 @@ A pool-routed cursor opens and serializes in one blocking task, and an eligible
 streamed wall time on the nine queries under 1 ms, and a streamed answer took 0.08 to
 0.20 ms more than an eager one on them, against 0.17 to 0.29 ms before. Every cell of the
 run failed the same-binary spread diagnostic, so item 534 stays open for a valid
-comparison of fbe62c12 against 5369883f. Item 1680 follows the costs that the eager
-control found elsewhere in the range, and the
+comparison of fbe62c12 against 5369883f. Item 1680 investigates the slower observations in
+the other modes across the range, and the
 [synthetic results](docs/benchmarks/synthetic/RESULTS.md#streamed-response-hand-off-on-atlas)
 give every ratio.
 
