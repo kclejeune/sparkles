@@ -3530,7 +3530,7 @@ mod tests {
             assert!(!s.subsumed_by_scan(cond.body(), cond.head(), cond.sig()));
             // the empty clause subsumes everything from the list
             assert!(s.add(Clause::new(vec![], vec![])).is_some());
-            assert_eq!(s.empty, vec![1]);
+            assert_eq!(s.empty.iter().map(|c| c.id).collect::<Vec<_>>(), vec![1]);
             assert!(s.subsumed(&unit, unit.sig()));
             assert!(s.subsumed(&cond, cond.sig()));
             s.check_anchor_layout();

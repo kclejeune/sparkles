@@ -1678,7 +1678,6 @@ impl Ontologies {
             None
         };
         let key = req.key(snap.commit, record.is_some());
-        check(opts)?;
         if keep {
             let mut cache = self.ds.state().ontology_cache.lock();
             if let Some(i) = cache.iter().position(|e| e.key == key) {
@@ -1705,6 +1704,7 @@ impl Ontologies {
                 return Ok(opened);
             }
         }
+        check(opts)?;
         let mut memory = crate::reasoning::memory::Memory::query(opts);
         let opening_bytes = 1024
             + req

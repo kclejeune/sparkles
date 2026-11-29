@@ -30725,6 +30725,7 @@ Ontology(
                 .axioms;
         let lim_split = Limits {
             threads: 1,
+            counting: false,
             rooted: true,
             rooted_merge: true,
             rooted_eq_split: true,

@@ -4080,7 +4080,8 @@ fn plan_keyed<'a, E>(
                 let pairs_bytes = budget.held - pair_base;
                 let count = key_axiom_count(subjects.len(), n, ops.len(), &data_key);
                 debug_assert!(
-                    uniform.is_some() || (!costs[keys].use_factored && costs[keys].chosen() == count)
+                    uniform.is_some()
+                        || (!costs[keys].use_factored && costs[keys].chosen() == count)
                 );
                 (Some(data_key), pairs_bytes, count)
             };
@@ -5294,10 +5295,24 @@ mod tests {
                 true
             },
         };
-        let (table, bytes) =
-            key_table_polled(&axioms, &bounds, None, 4, keys, &mut budget, &mut poller)
-                .unwrap()
-                .expect("the table is admitted");
+        let empty_cols = BTreeMap::new();
+        let inds: Vec<NamedIndividual> = (0..4)
+            .map(|i| NamedIndividual::new(format!("urn:test:i{i}")))
+            .collect();
+        let ind_refs: Vec<&NamedIndividual> = inds.iter().collect();
+        let (table, bytes) = key_table_polled(
+            &axioms,
+            &bounds,
+            &empty_cols,
+            None,
+            &ind_refs,
+            4,
+            keys,
+            &mut budget,
+            &mut poller,
+        )
+        .unwrap()
+        .expect("the table is admitted");
         assert_eq!(table.len(), keys);
         assert_eq!(bytes, keys * std::mem::size_of::<KeyCost>());
         assert_eq!(budget.held, bytes);
@@ -5309,7 +5324,7 @@ mod tests {
             table
                 .iter()
                 .enumerate()
-                .all(|(at, c)| *c == KeyCost::new(at, 4, 4, 1))
+                .all(|(at, c)| *c == KeyCost::object(at, 4, 4, 1))
         );
 
         let mut budget = PlanBudget {
@@ -5318,9 +5333,19 @@ mod tests {
             admit: &mut |_| false,
         };
         assert!(
-            key_table_polled(&axioms, &bounds, None, 4, keys, &mut budget, &mut poller)
-                .unwrap()
-                .is_none()
+            key_table_polled(
+                &axioms,
+                &bounds,
+                &empty_cols,
+                None,
+                &ind_refs,
+                4,
+                keys,
+                &mut budget,
+                &mut poller,
+            )
+            .unwrap()
+            .is_none()
         );
         assert_eq!(budget.held, 0);
 
@@ -5334,7 +5359,18 @@ mod tests {
             admit: &mut |_| true,
         };
         assert!(
-            key_table_polled(&axioms, &bounds, None, 4, keys, &mut budget, &mut poller).is_err(),
+            key_table_polled(
+                &axioms,
+                &bounds,
+                &empty_cols,
+                None,
+                &[],
+                4,
+                keys,
+                &mut budget,
+                &mut poller,
+            )
+            .is_err(),
             "filling the table polls for stops"
         );
     }
@@ -5344,6 +5380,7 @@ mod tests {
             at: 0,
             pair,
             factored,
+            can_factor: true,
             use_factored: false,
         }
     }
@@ -5465,7 +5502,7 @@ mod tests {
         let wide = format!("SubClassOf(:K ObjectOneOf({all}))");
         let narrow = "SubClassOf(:K ObjectOneOf(:i0 :i1 :i2))".to_owned();
         let same = "EquivalentClasses(:K ObjectOneOf(:i0 :i1 :i2))".to_owned();
-        let narrow_rules = key_axiom_count(3, 8, 1).unwrap();
+        let narrow_rules = object_key_axiom_count(3, 8, 1).unwrap();
         for (first, second) in [
             (&wide, &narrow),
             (&narrow, &wide),
@@ -6030,9 +6067,9 @@ mod tests {
         let doc = crate::ofn_read::parse(&input).unwrap();
         let axioms: Vec<_> = doc.axioms.iter().map(|ax| &ax.kind).collect();
         let n = 67;
-        let bounded = key_axiom_count(3, n, 1).unwrap();
+        let bounded = object_key_axiom_count(3, n, 1).unwrap();
         let wide = factored_key_count(n, n, 2).unwrap();
-        assert!(key_axiom_count(n, n, 2).unwrap() > KEY_AXIOMS);
+        assert!(object_key_axiom_count(n, n, 2).unwrap() > KEY_AXIOMS);
         let Plan::Ready(red) = encoded_plan(&axioms, None, KeyEncoding::Auto) else {
             panic!("the mixed keys must be admitted");
         };
@@ -6086,7 +6123,7 @@ mod tests {
             panic!("the key must be rewritten");
         };
         assert!(paired_key(&red, 0) && !factored_key(&red, 0));
-        assert_eq!(key_rules(&red), key_axiom_count(4, 4, 2).unwrap());
+        assert_eq!(key_rules(&red), object_key_axiom_count(4, 4, 2).unwrap());
     }
 
     #[test]

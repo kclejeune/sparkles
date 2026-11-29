@@ -133,24 +133,27 @@ HermiT-exact files plus the two counting-bound overruns with counting. The signe
 four-mode sweep compared `9390dcc5` against `da792f32` across `nocount`,
 `nocount-rooted`, `count` and `count-rooted`:
 
-| Mode (4 threads, `9390dcc5` vs `da792f32`) | Byte-equal taxonomies | Changed to complete | HermiT 1.4.5.519 exact matches | Extra pairs |
+| Mode (4 threads, `9390dcc5` vs `da792f32`) | Unchanged (taxonomy and coverage) | Changed to complete | HermiT 1.4.5.519 exact matches | Extra pairs |
 |---|---:|---:|---:|---:|
 | `nocount` | 206 / 206 | 0 | Unchanged | 0 |
 | `nocount-rooted` | 206 / 206 | 0 | Unchanged | 0 |
 | `count` | 197 / 206 | 9 | 9 / 9 | 0 |
 | `count-rooted` | 195 / 206 | 11 | 11 / 11 | 0 |
 
-The eleven newly complete files in `count-rooted` are the nine `count` files plus
-`ore_ont_10321` and `ore_ont_9904`. Across the four-thread `count` runs on `da792f32`,
-eight data-attempt files exceed twice their uncounted four-thread time (`ore_ont_1445`,
-`ore_ont_3231`, `ore_ont_7584`, `ore_ont_12536`, `ore_ont_13306`, `ore_ont_15273`,
-`ore_ont_8273` and `ore_ont_15993`). In `count-rooted`, three files pass the counting
-bound (`ore_ont_8273`, `ore_ont_15993` and `ore_ont_11895`), seven pass the rooted
-bound (`ore_ont_10594`, `ore_ont_10888`, `ore_ont_14767`, `ore_ont_16289`,
-`ore_ont_1823`, `ore_ont_3789` and `ore_ont_9002`), and two decline (`ore_ont_10409`
-and `ore_ont_1685`), all returning byte-identical taxonomies and unchanged coverage.
-Roadmap items 1665 and 1666 track recovery and quiet Intel confirmation for the
-counting default of item 896.
+Four of the newly complete files recover missing subsumptions, so 202 / 206 taxonomies
+remain byte-equal in both counting modes while 197 / 206 (`count`) and 195 / 206
+(`count-rooted`) are unchanged in both taxonomy and coverage. The eleven newly complete
+files in `count-rooted` are the nine `count` files plus `ore_ont_10321` and
+`ore_ont_9904`. Across the four-thread `count` runs on `da792f32`, eight data-attempt
+files exceed twice their uncounted four-thread time (`ore_ont_1445`, `ore_ont_3231`,
+`ore_ont_7584`, `ore_ont_12536`, `ore_ont_13306`, `ore_ont_15273`, `ore_ont_8273` and
+`ore_ont_15993`). In `count-rooted`, three files pass the counting bound
+(`ore_ont_8273`, `ore_ont_15993` and `ore_ont_11895`), seven pass the rooted bound
+(`ore_ont_10594`, `ore_ont_10888`, `ore_ont_14767`, `ore_ont_16289`, `ore_ont_1823`,
+`ore_ont_3789` and `ore_ont_9002`), and two of the 39 `count-rooted` declines exceed
+twice their baseline time (`ore_ont_10409` and `ore_ont_1685`), all returning
+byte-identical taxonomies and unchanged coverage. Roadmap items 1665 and 1666 track
+recovery and quiet Intel confirmation for the counting default of item 896.
 
 ## Rooted maximal literal selection
 

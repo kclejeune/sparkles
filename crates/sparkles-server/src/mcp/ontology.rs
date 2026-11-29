@@ -1668,7 +1668,6 @@ impl Tools<'_> {
     }
 }
 
-
 /// Every ontology tool definition this build offers.
 pub(super) fn tool_defs(cfg: &super::McpConfig) -> Vec<super::schemas::ToolDef> {
     vec![

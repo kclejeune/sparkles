@@ -3560,6 +3560,10 @@ fn normalize_within(
         drop(self_roles);
         drop(role_subs);
         drop(inv);
+        // the retry starts from nothing, and this pass's lists are gone
+        budget.set_fixed(0);
+        budget.set_accum(0);
+        drop(budget);
         if stop() {
             return Err(Halt::Stopped);
         }
@@ -3569,9 +3573,6 @@ fn normalize_within(
                 nodes_len: it.len(),
                 core_bytes: it.core_bytes(),
             });
-            // the retry starts from nothing, and this pass's lists are gone
-            budget.set_fixed(0);
-            budget.set_accum(0);
             if let Some(per) =
                 normalize_within(axioms, it, ax, limit, stop, allowed, relations, true, true)?
             {
@@ -3585,9 +3586,6 @@ fn normalize_within(
         {
             return Ok(None);
         }
-        // the retry starts from nothing, and this pass's lists are gone
-        budget.set_fixed(0);
-        budget.set_accum(0);
         return normalize_within(
             axioms, it, ax, limit, stop, allowed, relations, false, false,
         );

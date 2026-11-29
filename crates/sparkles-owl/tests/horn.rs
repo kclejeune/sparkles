@@ -474,22 +474,31 @@ fn negations_move_to_their_side() {
 
 #[test]
 fn axioms_the_horn_rules_cannot_take_stay_left_out() {
-    // a data property keeps Tier D out, so the Horn rules take what they can
-    let (out, ex) = run("SubClassOf(:A ObjectAllValuesFrom(:r :B))
+    // without Tier D's data attempt, a data property keeps Tier D out, so the Horn rules
+    // take what they can; with counting and data attempts on by default (items 896 and
+    // 1386), Tier D takes all four axioms outside OWL 2 EL
+    let with_data = "SubClassOf(:A ObjectAllValuesFrom(:r :B))
          SubClassOf(:A ObjectUnionOf(:B :C))
          SubClassOf(ObjectAllValuesFrom(:r :B) :D)
          SubClassOf(:A ObjectMaxCardinality(2 :r :B))
-         SubClassOf(:E DataSomeValuesFrom(:d owl:real))");
+         SubClassOf(:E DataSomeValuesFrom(:d owl:real))";
+    let (out, ex) = run_with(with_data, false);
     assert_eq!(ex.len(), 3, "{ex:#?}");
     assert_eq!(out.stats.outside_el.taken, 1);
     assert_eq!(out.stats.tier, Tier::Disjunctive);
+    let counting = Limits::default().counting;
+    if counting {
+        let (out, ex) = run(with_data);
+        assert_eq!(ex.len(), 0, "{ex:#?}");
+        assert_eq!(out.stats.outside_el.taken, 4);
+        assert_eq!(out.stats.tier, Tier::Disjunctive);
+    }
     // without it Tier D takes the union and the universals, and the maximum when it
     // counts, as it does by default (roadmap item 896) unless `SPARKLES_COUNTING=0`
     let (out, ex) = run("SubClassOf(:A ObjectAllValuesFrom(:r :B))
          SubClassOf(:A ObjectUnionOf(:B :C))
          SubClassOf(ObjectAllValuesFrom(:r :B) :D)
          SubClassOf(:A ObjectMaxCardinality(2 :r :B))");
-    let counting = Limits::default().counting;
     assert_eq!(ex.len(), usize::from(!counting), "{ex:#?}");
     assert_eq!(out.stats.outside_el.taken, if counting { 4 } else { 3 });
     // with an individual the Horn rules run beside the rules of individuals (item 692)

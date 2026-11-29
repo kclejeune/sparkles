@@ -46,7 +46,7 @@ fn selection(ds: &Dataset) -> Value {
 #[test]
 fn inferred_browse_kept_roots_and_children_read_only_pinned_pages() {
     let ds = fixture();
-    call(&ds, "classify", json!({"threads":1})).unwrap();
+    call(&ds, "classify", json!({"threads":1, "assertions":false})).unwrap();
     let head = ds.head_commit().seq;
     let roots = call(
         &ds,

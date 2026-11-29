@@ -595,6 +595,7 @@ impl Ontologies {
         self.check_pinned_opened(&o, req)?;
         let defaults = self.ds.with_query_defaults(opts);
         let opts = defaults.as_ref();
+        check(opts)?;
         if req.inferences {
             return Err(Error::invalid(
                 "a DL query reasons over the asserted axioms: leave out 'inferences'",

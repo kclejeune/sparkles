@@ -7,10 +7,11 @@
 //! clauses hold wherever the rules bring an element's facts together, in a context, at a
 //! constant or in the successor that two equal successors become. A clause `⊓S ⊑ ⊔Q`
 //! relates a set `S` of the component's head atoms, those a context may hold, to a set
-//! `Q` of its body atoms, those that occur negatively and so fire rules. It is valid when no element holds every atom of `S` and none of
-//! `Q`, which the checker decides as one problem over the properties of both sets and
-//! the properties above them, with their ranges, their functionality and the disjoint
-//! pairs among them. A clause with an empty `Q` is a conflict.
+//! `Q` of its body atoms, those that occur negatively and so fire rules. It is valid
+//! when no element holds every atom of `S` and none of `Q`, which the checker decides as
+//! one problem over the properties of both sets and the properties above them, with
+//! their ranges, their functionality and the disjoint pairs among them. A clause with an
+//! empty `Q` is a conflict.
 //!
 //! The enumeration emits each valid pair that no emitted pair subsumes, where `(S', Q')`
 //! subsumes `(S, Q)` when `S' ⊆ S` and `Q' ⊆ Q`. These are the minimal unsatisfiable sets

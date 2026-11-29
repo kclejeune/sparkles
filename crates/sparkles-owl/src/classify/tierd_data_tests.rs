@@ -1942,7 +1942,7 @@ fn the_probe_holds_no_copy_of_the_definitions() {
     for (name, tierd_data, counting, view) in [
         ("the probe", true, false, true),
         ("no data attempts", false, false, false),
-        ("counting", true, true, false),
+        ("counting", true, true, true),
     ] {
         for pool in [false, true] {
             let cap = 1usize << 30;

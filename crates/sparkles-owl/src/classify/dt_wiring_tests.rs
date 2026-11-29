@@ -859,11 +859,28 @@ fn a_functional_link_joins_the_atoms_of_its_targets() {
     );
     let (sat, ax) = run(&cover);
     assert!(!sub(&sat, "C", "E") && !sub(&sat, "C", "F"));
+    if Limits::default().counting {
+        assert!(sat.excluded().is_empty(), "{:?}", sat.excluded());
+    }
+    let mut horn_sat = Saturation::new();
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    horn_sat
+        .saturate(
+            &all,
+            None,
+            &Limits {
+                threads: 1,
+                tierd_data: false,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    assert!(!sub(&horn_sat, "C", "E") && !sub(&horn_sat, "C", "F"));
     for k in &ax[3..] {
         assert!(
-            matches!(gap_of(&sat, k), Some(Gap::Partial(_))),
+            matches!(gap_of(&horn_sat, k), Some(Gap::Partial(_))),
             "{k:?}: {:?}",
-            sat.excluded()
+            horn_sat.excluded()
         );
     }
 

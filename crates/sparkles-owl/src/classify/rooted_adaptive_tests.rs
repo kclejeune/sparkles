@@ -1518,7 +1518,13 @@ fn counting_allocator_rooted_adaptive_init_and_fallback() {
     assert!(pre_box_base > 0);
     let state_bytes = std::mem::size_of::<super::dl_rules::AdaptiveState>();
 
-    // Calibrate exact `(norm_peak, pre_sat_exact, pre_more)` on a single rooted attempt.
+    // Calibrate exact `(norm_peak, pre_sat_exact, pre_more)` on a single rooted attempt
+    // under the same refusable-budget regime (`b.may_refuse() == true`) that `(b1)`–`(b3)`
+    // run under, so `PairBudget::pooled` tracks the same normalization peak.
+    let cal_limits = Limits {
+        max_memory: Some(usize::MAX),
+        ..baseline_limits.clone()
+    };
     reset_adaptive_preadmit();
     LAST_ADAPTIVE_ATTEMPTS.with(|c| c.borrow_mut().clear());
     let (norm_peak, pre_sat_exact, pre_more) = with_rooted_adaptive_bound(true, || {
@@ -1529,7 +1535,7 @@ fn counting_allocator_rooted_adaptive_init_and_fallback() {
                 None,
                 None,
                 0,
-                &baseline_limits,
+                &cal_limits,
                 true,
                 AttemptProvenance::Ineligible,
             )
@@ -1819,7 +1825,7 @@ fn counting_allocator_rooted_adaptive_init_and_fallback() {
     //      answer whose `peak_memory` covers `sample.peak`.
     let (clf_norm_peak, clf_pre_sat, clf_pre_more) = with_rooted_adaptive_bound(true, || {
         let mut k = Classifier::of(&input);
-        let _ = k.classify(&baseline_limits).expect("calibrate classifier");
+        let _ = k.classify(&cal_limits).expect("calibrate classifier");
         last_adaptive_preadmit().expect("classifier must record pre-box adaptive admission")
     });
     assert!(
