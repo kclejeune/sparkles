@@ -274,6 +274,8 @@ export async function projectClassification(
     graph: view.selection.graph ?? 'default',
     imports: view.selection.imports,
     mode: view.mode,
+    // the kept classification is of the terminology alone
+    assertions: false,
     projection: 'frame',
     about: view.iri,
     limit: CLASSIFICATION_PAGE_SIZE,

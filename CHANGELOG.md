@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Classification with the assertions by default (item 1279)
+
+A classification reads the assertions the store or the file holds with the terminology by
+default, in Rust, over HTTP, in the Python, Node.js, JVM and FFI bindings, and in
+`sparkles ontology classify`, so an ontology with individuals answers for the whole
+ontology. `assertions: false` and `--no-assertions` classify the terminology alone, as
+the default did before, and `--assertions` stays accepted. A default run whose
+assertions have no logical content and all map to axioms answers as the run of the
+terminology alone, which the dataset keeps and reuses, and its `classificationSource`
+reports `producer.assertions` false. A default run over assertions with logical content
+is not kept, and roadmap item 590 records keeping it. A default run that writes its
+taxonomy refuses any commit between the classification and the write. The Ontology
+Workbench asks for the terminology alone, since it reads the kept classification.
+On GO, whose assertions have no logical content, the default costs nothing measurable.
+On GO with 400,000 individuals, each with one class assertion, the default answers
+complete and consistent where the terminology alone answered `unknown`, in a median of
+8.92 s cold against 5.86 s on an 8-vCPU Boat worker, and a repeat takes about 3.1 s
+instead of 2 ms, with the peak resident memory about 2.5 GB instead of 1.7 GB. These are
+approximate single-host numbers. See
+[the F24 outcome](docs/specs/F24-owl-classification/SPEC.md#classification-with-the-assertions-by-default).
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body

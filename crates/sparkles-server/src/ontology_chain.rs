@@ -186,8 +186,12 @@ pub struct MaterializeArgs {
 /// `classify` as a later command of a chain.
 #[derive(Args, Debug, Clone)]
 pub struct ClassifyStep {
-    /// Classify the assertions too: the types of each individual
-    #[arg(long)]
+    /// Classify the terminology alone, not the assertions, which a classification
+    /// reads by default
+    #[arg(long, conflicts_with = "assertions")]
+    pub no_assertions: bool,
+    /// Classify with the assertions, as the default does
+    #[arg(long, hide = true)]
     pub assertions: bool,
     /// Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom
     /// outside OWL 2 EL
@@ -411,7 +415,7 @@ fn run_step(step: Step, state: &mut Option<WorkingOntology>, opts: &StoreOptions
                 .map(|s| s.trim_start_matches('<').trim_end_matches('>').to_string());
             let c = ClassifyRequest {
                 about: about.clone(),
-                assertions: a.assertions,
+                assertions: !a.no_assertions,
                 el_only: a.el_only,
                 strict: a.strict,
                 ..c.clone()

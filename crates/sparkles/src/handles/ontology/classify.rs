@@ -71,11 +71,16 @@ pub const CACHE_MAX_BYTES: usize = 1 << 30;
 
 const PROV: &str = "http://www.w3.org/ns/prov#";
 
-/// What a classification covers and where it writes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What a classification covers and where it writes. The default classifies the whole
+/// ontology, the terminology with the assertions the store holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassifyRequest {
-    /// also classify with the assertions the store holds, which can make the ontology
-    /// inconsistent; such a run is never kept by the dataset
+    /// classify with the assertions the store holds, which the default does and which can
+    /// make the ontology inconsistent. False classifies the terminology alone, and any
+    /// assertion with logical content then counts as left out. The dataset keeps a run
+    /// with the assertions only when none of them has logical content and every one maps
+    /// to an axiom, since its answer is then the run of the terminology alone, which the
+    /// dataset keeps and the answer reports as its source.
     pub assertions: bool,
     /// the worker threads asked for (0: the most one call of the algorithm pool may
     /// take); the algorithm pool admits them
@@ -112,6 +117,23 @@ pub struct ClassifyRequest {
     /// every class is then incomplete and the consistency unknown when something is left
     /// out ([`sparkles_owl::classify::Limits::coverage`])
     pub skip_coverage: bool,
+}
+
+impl Default for ClassifyRequest {
+    fn default() -> Self {
+        Self {
+            assertions: true,
+            threads: 0,
+            target: None,
+            message: None,
+            about: None,
+            el_only: false,
+            partial: false,
+            expansion: Expansion::default(),
+            strict: false,
+            skip_coverage: false,
+        }
+    }
 }
 
 /// The code of a strict classification's refusal ([`ClassifyRequest::strict`]), whose
@@ -555,11 +577,26 @@ impl Ontologies {
         opts.graphs = opts.graphs.as_ref().map(|access| access.bound(&snap));
         let o = self.open_at(&snap, req, &opts)?;
         // a run that skips the modules' pass answers differently, so it is not kept
-        let shared = self.can_keep(&o, &opts)
-            && opts.graphs.is_none()
-            && snap.cacheable
-            && !c.assertions
-            && !c.skip_coverage;
+        let keepable =
+            self.can_keep(&o, &opts) && opts.graphs.is_none() && snap.cacheable && !c.skip_coverage;
+        // The run the caller asked for, whose flag the write's check of later commits
+        // reads. A run with assertions that add nothing answers as the kept run of the
+        // terminology alone.
+        let asked = c;
+        let terminology;
+        let c = if c.assertions
+            && keepable
+            && self.assertions_add_nothing(req, &o, c.el_only, &opts)?
+        {
+            terminology = ClassifyRequest {
+                assertions: false,
+                ..c.clone()
+            };
+            &terminology
+        } else {
+            c
+        };
+        let shared = keepable && !c.assertions;
         // a pinned read of an older commit reuses that commit's kept result, and on a
         // miss classifies without replacing the head's
         let keep = shared && self.may_replace_kept(&snap);
@@ -587,6 +624,9 @@ impl Ontologies {
             if c.assertions {
                 o.assertions_with_memory(&opts, Some(&work), |ax, t, _| {
                     match ax {
+                        // only the logical axioms are classified, so an annotation is
+                        // neither kept nor charged
+                        Some(ax) if !logical(&ax.kind) => {}
                         Some(ax) => {
                             stage_assertion(&work, &ax)?;
                             assertions.push(ax);
@@ -688,9 +728,48 @@ impl Ontologies {
                 ..opts
             };
             classified.written =
-                Some(self.write_taxonomy(req, &classified, target, c, &write_opts)?);
+                Some(self.write_taxonomy(req, &classified, target, asked, &write_opts)?);
         }
         Ok(classified)
+    }
+
+    /// Whether the assertions of `o` add nothing to its terminology: none has logical
+    /// content and every one maps to an axiom. A run with the assertions then reads the
+    /// same logical axioms and the same unmapped triples as the run of the terminology
+    /// alone, which reads every assertion and finds nothing to count as left out, so the
+    /// two answer alike. The kept run of the terminology at this commit, when there is
+    /// one, read every assertion up to the first that has logical content or maps to no
+    /// axiom, and answers without a read of its own.
+    fn assertions_add_nothing(
+        &self,
+        req: &OntologyRequest,
+        o: &Opened,
+        el_only: bool,
+        opts: &QueryOptions,
+    ) -> Result<bool> {
+        if let Some(p) = self.kept_publication_at(req, o, el_only)
+            && !p.classification.stats.coverage_stopped
+        {
+            let terminology = o
+                .ontology
+                .unmapped
+                .iter()
+                .filter(|i| !is_rdfs_property(&o.ontology.triples[**i]))
+                .count();
+            let not_read = p.excluded.iter().any(|e| {
+                matches!(&e.gap, sparkles_owl::classify::Gap::Outside { rule, .. }
+                    if rule == sparkles_owl::classify::NOT_READ)
+            });
+            return Ok(!not_read && p.classification.unmapped.count == terminology);
+        }
+        // A read of the assertions maps no declaration, so every logical axiom it gives
+        // is one the run with the assertions classifies.
+        let mut clean = true;
+        o.assertions(opts, |ax, _, _| {
+            clean = ax.is_some_and(|ax| !logical(&ax.kind));
+            Ok(clean)
+        })?;
+        Ok(clean)
     }
 
     /// Whether a run at `snap` may replace the dataset's kept classification state. A
@@ -989,6 +1068,10 @@ impl Ontologies {
             graph: Some(target.clone()),
             message: c.message.clone(),
         };
+        #[cfg(test)]
+        if let Some(before) = BEFORE_TAXONOMY_WRITE.with(|h| h.borrow_mut().take()) {
+            before();
+        }
         let read_commit = cl.opened.snapshot.commit;
         let read_kinds = kinds_of(&cl.opened);
         let mut classified_req = req.clone();
@@ -1140,6 +1223,10 @@ thread_local! {
     /// Makes the next kept classification on this thread answer as one whose modules'
     /// pass the deadline stopped.
     pub(super) static FORCE_COVERAGE_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs once on this thread after the classification and before its taxonomy write
+    /// takes the writer.
+    #[allow(clippy::type_complexity)]
+    pub(super) static BEFORE_TAXONOMY_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The threads of a classification, from the algorithm pool. A caller takes them before

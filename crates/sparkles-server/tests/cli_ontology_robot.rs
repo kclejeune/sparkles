@@ -241,7 +241,7 @@ fn classify_and_check_in_a_chain() {
         "{}",
         err(&o)
     );
-    // a classify later in a chain classifies the assertions only with --assertions, as
+    // a classify later in a chain classifies the assertions unless --no-assertions, as
     // classify alone does: the assertions of abox.ofn are inconsistent
     let first = |args: &[&str]| {
         let mut a = vec!["ontology"];
@@ -250,27 +250,59 @@ fn classify_and_check_in_a_chain() {
         let s = out(&o);
         (o.status.code(), s.lines().next().unwrap_or("").to_string())
     };
-    let without = first(&["relax", "-i", "abox.ofn", "classify", "--format", "text"]);
-    let with = first(&[
+    let without = first(&[
         "relax",
         "-i",
         "abox.ofn",
         "classify",
-        "--assertions",
+        "--no-assertions",
         "--format",
         "text",
     ]);
+    let with = first(&["relax", "-i", "abox.ofn", "classify", "--format", "text"]);
     assert_eq!(
         without,
-        first(&["classify", "abox.ofn", "--format", "text"])
+        first(&[
+            "classify",
+            "abox.ofn",
+            "--no-assertions",
+            "--format",
+            "text"
+        ])
     );
+    assert_eq!(with, first(&["classify", "abox.ofn", "--format", "text"]));
+    // --assertions, the default, is still accepted
     assert_eq!(
         with,
         first(&["classify", "abox.ofn", "--assertions", "--format", "text"])
     );
+    assert_eq!(
+        with,
+        first(&[
+            "relax",
+            "-i",
+            "abox.ofn",
+            "classify",
+            "--assertions",
+            "--format",
+            "text",
+        ])
+    );
     assert_eq!(without.0, Some(0), "{without:?}");
     assert_eq!(with.0, Some(1), "{with:?}");
     assert!(with.1.starts_with("inconsistent"), "{with:?}");
+    // the two flags contradict each other
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "classify",
+            "abox.ofn",
+            "--assertions",
+            "--no-assertions",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
     // a failing classification ends the chain with status 1
     let o = sparkles(
         dir,

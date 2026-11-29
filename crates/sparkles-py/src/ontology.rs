@@ -740,8 +740,9 @@ impl PyOntologies {
     /// `strict` raises `UnsupportedError`, with `code` `classification-incomplete`, when
     /// the classifier would leave an axiom out or use one only in part. With
     /// `el_only=True`, classifies by the OWL 2 EL rules alone, reproducing ELK's taxonomy
-    /// and caching separately from default runs.
-    #[pyo3(signature=(graph=None, *, assertions=false, el_only=false, about=None, nodes=false, limit=None, offset=None, threads=None, target=None, message=None, partial=false, strict=false, expansion=None, projection=None, lang=None, imports=true, mode="lenient", at=None, cancel=None, timeout=None))]
+    /// and caching separately from default runs. The run reads the assertions the store
+    /// holds by default, and `assertions=False` classifies the terminology alone.
+    #[pyo3(signature=(graph=None, *, assertions=true, el_only=false, about=None, nodes=false, limit=None, offset=None, threads=None, target=None, message=None, partial=false, strict=false, expansion=None, projection=None, lang=None, imports=true, mode="lenient", at=None, cancel=None, timeout=None))]
     #[allow(clippy::too_many_arguments)]
     fn classify<'py>(
         &self,

@@ -2446,11 +2446,11 @@ unmapped with `stats.unmapped` above zero, or for a partial answer, while `compl
 stays true whenever the run finished for the axioms it took. Every subsumption the answer
 gives is entailed, a complete answer has every entailed subsumption between named classes
 for the whole input ontology, and a class outside `incomplete` keeps its exact
-superclasses, equivalents and satisfiability even when axioms are left out. A run without
-`assertions: true` reads the terminology alone and reports any unread assertion with
+superclasses, equivalents and satisfiability even when axioms are left out. A run with
+`assertions: false` reads the terminology alone and reports any unread assertion with
 logical content under the `assertion-not-read` rule, leaving `complete` false, every class
 in `incomplete` and a consistent verdict `unknown` until the ontology is classified with
-`assertions: true`. `strict: true` in the body or query string refuses an incomplete
+its assertions. `strict: true` in the body or query string refuses an incomplete
 answer with `422` and code `classification-incomplete`, naming the left-out axioms and any
 unmapped triples, before writing a target graph.
 
@@ -2469,16 +2469,18 @@ taxonomy does not have is `404`, and a run that would write then writes nothing.
 and its direct superclasses, and `next` when more remain. Node 0 holds `owl:Thing` and
 node 1 holds `owl:Nothing` and the unsatisfiable classes. `format=ofn` answers the
 taxonomy as a functional-style document of `EquivalentClasses` and `SubClassOf` axioms,
-as ELK and ROBOT write one, and it is `400` with `target`. `assertions: true` also
-classifies with the assertions the
-store holds, which can make the ontology inconsistent. `elOnly: true` in the body or the
+as ELK and ROBOT write one, and it is `400` with `target`. A classification reads the
+assertions the store holds with the terminology by default, which can make the ontology
+inconsistent, and `assertions: false` in the body or the query string classifies the
+terminology alone, which counts an assertion with logical content as left out under
+`assertion-not-read`. `elOnly: true` in the body or the
 query string classifies by the OWL 2 EL rules alone, reproducing ELK's taxonomy and
 leaving out every axiom outside OWL 2 EL. `threads` asks for worker
 threads, which the algorithm pool admits up to its share for one call. `inferences` is
 `400`, since a classification reads the asserted axioms.
 
-The dataset keeps its last classification for callers who read every graph, without
-assertions, keyed separately for default and EL-only (`elOnly`) runs so neither mode
+The dataset keeps its last classification of the terminology alone for callers who read
+every graph, keyed separately for default and EL-only (`elOnly`) runs so neither mode
 clobbers or mis-serves the other. A classification of the same ontology and mode at the
 same commit answers from it with `reused: true`. One at a later commit gives the kept
 classifier the axioms that changed, so that it saturates again only the classes those
@@ -2487,6 +2489,11 @@ chains, reflexivity or ranges, or to an axiom with a data property or datatype, 
 everything again. The kept state costs memory for the time the dataset is open, about
 115 MB estimated and 190 MB resident for GO, and it is dropped after a run whose estimate
 passes one gigabyte, evicting the other mode's slot when both together pass that cap. A
+default run whose assertions add nothing, since none has logical content and every one
+maps to an axiom, answers as the run of the terminology alone and is kept as one, and its
+`classificationSource.producer.assertions` is false. A default run over assertions with
+logical content is not kept, and neither is one with `assertions: true` on a restricted
+view. A
 run is bounded by the request's deadline and memory budget, from indexing to the taxonomy
 and through the coverage pass that lists `incomplete`, and answers `507` with
 `budget: "memory"` past the budget.
@@ -2527,8 +2534,8 @@ provenance as annotations: `prov:wasGeneratedBy` a `urn:uuid:` activity,
 one, and a header without an IRI is `409`. A later write replaces the PROV-O
 annotations and the comment that the classifier wrote, and keeps other comments. When
 the terminology read changes between the classification and the write, the write is
-`409` and the classification can run again. With `assertions: true`, any commit in
-between is `409`. A write takes the parameters of the other writes, such as
+`409` and the classification can run again. With the assertions, the default, any
+commit in between is `409`. A write takes the parameters of the other writes, such as
 `dryRun` and `If-Match`, and needs write access to the target graph.
 
 ```json

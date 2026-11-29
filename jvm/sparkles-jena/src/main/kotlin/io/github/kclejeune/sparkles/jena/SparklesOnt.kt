@@ -767,7 +767,8 @@ public data class DlQuery @JvmOverloads public constructor(
 
 /** What a classification answers besides its counts, and where it writes the taxonomy. */
 public data class ClassifyQuery @JvmOverloads public constructor(
-    public val assertions: Boolean = false,
+    /** classify with the assertions the store holds, the default; false classifies the terminology alone */
+    public val assertions: Boolean = true,
     public val about: String? = null,
     public val nodes: Boolean = false,
     public val limit: Int = 100,

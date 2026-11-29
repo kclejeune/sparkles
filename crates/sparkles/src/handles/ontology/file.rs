@@ -412,7 +412,9 @@ impl OntologyFile {
         if c.assertions {
             self.assertions(&opts, |ax, t| {
                 match (ax, t) {
-                    (Some(ax), _) => owned.push(ax.into_owned()),
+                    // only the logical axioms are classified, so an annotation is not kept
+                    (Some(ax), _) if logical(&ax.kind) => owned.push(ax.into_owned()),
+                    (Some(_), _) => {}
                     (None, Some(t)) => unread.push(t),
                     (None, None) => unread.count += 1,
                 }

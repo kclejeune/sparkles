@@ -1023,6 +1023,11 @@ fn terminology_only_coverage_refuses_an_assertion_after_opening_fits() {
     .unwrap();
     let request = OntologyRequest::default();
     let handle = ds.ontology();
+    // the terminology alone, which counts the unread assertion as left out
+    let terminology = sparkles::handles::ontology::classify::ClassifyRequest {
+        assertions: false,
+        ..Default::default()
+    };
     let opts = QueryOptions {
         no_cache: true,
         max_memory_bytes: Some(128 << 10),
@@ -1033,14 +1038,14 @@ fn terminology_only_coverage_refuses_an_assertion_after_opening_fits() {
         1
     );
     let error = handle
-        .classify(&request, &Default::default(), &opts)
+        .classify(&request, &terminology, &opts)
         .err()
         .unwrap();
     assert!(matches!(error, Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory));
     let answer = handle
         .classify(
             &request,
-            &Default::default(),
+            &terminology,
             &QueryOptions {
                 max_memory_bytes: Some(8 * MIB),
                 ..opts

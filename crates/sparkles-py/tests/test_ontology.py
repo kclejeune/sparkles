@@ -75,7 +75,8 @@ def test_kept_classification_reads_pages_without_computing(ds: sparkles.Dataset)
     cancel.cancel()
     with pytest.raises(sparkles.CancelledError):
         onto.kept_classification(cancel=cancel)
-    frame = onto.classify(projection="frame", about=EX + "Professor", limit=1)
+    # the dataset keeps the classification of the terminology alone
+    frame = onto.classify(projection="frame", about=EX + "Professor", limit=1, assertions=False)
     assert "class" not in frame and "nodes" not in frame
     assert frame["frame"]["equivalents"]["truncated"]
     assert frame["frame"]["retention"]["kept"]
@@ -169,7 +170,8 @@ def test_strict_materialized_browse_and_kept_hierarchy_sources() -> None:
         :p a owl:ObjectProperty; rdfs:subPropertyOf :q .
         :q a owl:ObjectProperty; rdfs:subPropertyOf :r . :r a owl:ObjectProperty .
         :i a owl:NamedIndividual, :A . }}""")
-    d.ontology.classify(threads=1)
+    # the dataset keeps the classification of the terminology alone
+    d.ontology.classify(threads=1, assertions=False)
     before = d.head_commit.seq
     roots = d.ontology.kept_classification(part="roots", at=before)
     child = d.ontology.kept_classification(part="children", about=EX + "C", at=before,
@@ -403,16 +405,20 @@ def test_classify(ds: sparkles.Dataset) -> None:
         ":Teacher a owl:Class ; owl:equivalentClass [ a owl:Restriction ; "
         "owl:onProperty :teaches ; owl:someValuesFrom :Course ] . }"
     )
-    r = ds.ontology.classify(about=EX + "FullProfessor")
-    # the terminology alone leaves out the class assertion of :ann, which a run with
-    # the assertions reads
+    # the default reads the class assertion of :ann with the terminology
+    full = ds.ontology.classify()
+    assert full["complete"] and full["consistency"] == "consistent"
+    assert full["classificationSource"]["producer"]["assertions"]
+    r = ds.ontology.classify(about=EX + "FullProfessor", assertions=False)
+    # the terminology alone leaves out the class assertion of :ann
     assert r["consistent"] and not r["complete"] and r["completeForTaken"]
     assert r["consistency"] == "unknown"
-    assert ds.ontology.classify(assertions=True)["complete"]
     assert not r["reused"]
     assert EX + "Teacher" in r["class"]["superClasses"]
-    again = ds.ontology.classify()
+    # the dataset keeps the terminology alone, and not the run with the assertions
+    again = ds.ontology.classify(assertions=False)
     assert again["reused"]
+    assert not ds.ontology.classify()["reused"]
     page = ds.ontology.classify(nodes=True, limit=2)
     assert len(page["nodes"]) == 2 and page["next"] == 2
     with pytest.raises(sparkles.NotFoundError):

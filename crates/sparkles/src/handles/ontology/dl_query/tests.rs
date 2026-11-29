@@ -110,9 +110,12 @@ fn a_query_leaves_the_kept_classification_as_it_was() {
     let ds = dataset(UNI);
     let h = ds.ontology();
     let req = OntologyRequest::default();
-    let before = h
-        .classify(&req, &ClassifyRequest::default(), &Default::default())
-        .unwrap();
+    // the dataset keeps the classification of the terminology alone
+    let tbox = ClassifyRequest {
+        assertions: false,
+        ..Default::default()
+    };
+    let before = h.classify(&req, &tbox, &Default::default()).unwrap();
     for text in [
         "teaches some Course",
         "Person and teaches some Course",
@@ -120,9 +123,7 @@ fn a_query_leaves_the_kept_classification_as_it_was() {
     ] {
         query(&ds, text);
     }
-    let after = h
-        .classify(&req, &ClassifyRequest::default(), &Default::default())
-        .unwrap();
+    let after = h.classify(&req, &tbox, &Default::default()).unwrap();
     assert!(after.reused);
     assert_eq!(
         before.classification.taxonomy.axioms(),
@@ -674,9 +675,13 @@ fn a_query_refused_threads_leaves_the_kept_state_as_it_was() {
 fn the_kept_taxonomy_counts_beside_a_query_saturation() {
     let ds = dataset(UNI);
     let h = ds.ontology();
+    // the dataset keeps the classification of the terminology alone
     h.classify(
         &OntologyRequest::default(),
-        &ClassifyRequest::default(),
+        &ClassifyRequest {
+            assertions: false,
+            ..Default::default()
+        },
         &Default::default(),
     )
     .unwrap();

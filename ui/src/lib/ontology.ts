@@ -726,8 +726,12 @@ export async function classifyOntology(
     if (selected) params.set('at', selected);
     if (timeoutSec) params.set('timeout', timeoutSec);
     const query = params.size ? '?' + params : '';
+    // The tree reads the kept classification, which the dataset keeps only for the
+    // terminology alone, so the action classifies the terminology and leaves the
+    // assertions out, as the kept reads do.
     const payload: Record<string, unknown> = {
       ...selBody(input),
+      assertions: false,
       nodes: true,
       limit: 10_000,
       offset,

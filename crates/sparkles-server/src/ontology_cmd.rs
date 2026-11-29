@@ -104,8 +104,12 @@ pub enum OntologyCmd {
         at: Target,
         #[command(flatten)]
         read: Read,
-        /// Also classify with the assertions the store holds
-        #[arg(long)]
+        /// Classify the terminology alone, not the assertions, which a classification
+        /// reads by default
+        #[arg(long, conflicts_with = "assertions")]
+        no_assertions: bool,
+        /// Classify with the assertions, as the default does
+        #[arg(long, hide = true)]
         assertions: bool,
         /// Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom
         /// outside OWL 2 EL
@@ -441,7 +445,8 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             output,
             at,
             read,
-            assertions,
+            no_assertions,
+            assertions: _,
             el_only,
             target,
             message,
@@ -459,6 +464,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             {
                 bail!("unknown --format {format}: ofn, owx, omn, obo, obographs, json or text");
             }
+            let assertions = !no_assertions;
             let chain = chain_head(&file, &at, &rest, &output)?;
             if chain.is_some() && target.is_some() {
                 bail!("--target writes to a database: a chain from a FILE writes files");

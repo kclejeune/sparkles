@@ -54,7 +54,7 @@ async fn kept_entity_and_axiom_reads_never_disclose_shared_state_to_a_restricted
         "ofull",
         "POST",
         "/$/ontology/ont/classify",
-        &json!({"graph":"http://ex/open"}),
+        &json!({"graph":"http://ex/open", "assertions": false}),
     )
     .await;
     assert_eq!(run.status, StatusCode::OK, "{}", run.text());

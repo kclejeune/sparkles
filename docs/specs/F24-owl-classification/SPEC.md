@@ -7605,9 +7605,8 @@ against HermiT on the 640 cases of item 603 with and without the EL-only rules. 
 runs that left axioms out, the consistency stayed known in 379 and 1486 of 5914 classes
 were complete, with no mismatch.
 
-A classification of the terminology alone, which is the default of `ontology classify`,
-HTTP and the bindings without `assertions`, does not read the file's assertions, which are
-part of its ontology. Any assertion with logical content among them counts as left out,
+A classification of the terminology alone, which `assertions` false asks for on every
+surface, does not read the file's assertions, which are part of its ontology. Any assertion with logical content among them counts as left out,
 whether or not it could change an answer. The run reads the assertions up to the first
 such one and reports it in `excluded` under the rule `assertion-not-read`, with one entry
 for all of them. The answer is then not complete, every class of the taxonomy is
@@ -7618,7 +7617,9 @@ and the `assertion-not-read` entry, and as a class that is not found. An earlier
 let assertions that the module layers proved harmless leave the run complete. Three
 review rounds each found a case it missed, all of the kind of a class that only an
 assertion names, so it was removed, and roadmap item 1301 records a sound replacement.
-`assertions` true gives the complete answer, and roadmap item 1279 makes it the default.
+`assertions` true gives the complete answer, and item 1279 makes it the default of every
+surface, as [classification with the assertions by default](#classification-with-the-assertions-by-default)
+describes.
 
 A triple that maps to no axiom, such as an assertion that a strict read cannot map or
 the domain of a property that is not declared, may carry any logical
@@ -7693,6 +7694,60 @@ no OWL API reasoner adapter and its `ClassifyQuery` names no reasoner, so its `s
 stays off by default as the opt-in. The content fingerprint of a retained classification is
 version 2, since it now covers both flags. The server computes it in memory and stores it
 nowhere, so only a client that kept an older fingerprint sees a new value.
+
+### Classification with the assertions by default
+
+Item 1279 makes `assertions` true the default of every surface. `ClassifyRequest::default()`
+in Rust, `POST /$/ontology/{ds}/classify`, the `classify` operation of the Python, Node.js,
+JVM and FFI bindings, `ontology classify` and a `classify` later in a chain read the
+assertions the store or the file holds with the terminology, so an ontology with
+individuals answers for the whole ontology by default. `assertions` false classifies the
+terminology alone, as the default did before, and the CLI spells it `--no-assertions`,
+while `--assertions` stays accepted and contradicts `--no-assertions`. ROBOT's `reason`,
+`reduce` and `materialize` classify the document they read, whose assertions they
+already took, and are unchanged.
+
+The dataset keeps a classification only of the terminology alone, since its kept
+saturation compares the terminology between commits and not the assertions. A default
+run therefore first decides whether the assertions add nothing to the terminology, which
+holds when none has logical content and every one maps to an axiom. The run with the
+assertions then reads the same logical axioms and the same unmapped triples as the run
+of the terminology alone, whose modules' pass reads every assertion and counts nothing
+as left out, so the two answer alike. Such a default run takes the kept path as a run of
+the terminology alone, is kept, reuses the kept saturation at the same commit and
+incrementally at a later one, and names that run as its `classificationSource`, whose
+`producer.assertions` is false. A kept run of the terminology at the same commit already
+read the assertions up to the first that has logical content or maps to no axiom, so its
+`assertion-not-read` entry and its count of unmapped triples decide without a read, and
+otherwise the run streams the assertions and stops at the first such one. A store with an
+assertion that has logical content classifies with its assertions, and the dataset keeps
+nothing, as before for `assertions` true. A default run that writes its taxonomy refuses
+any commit between the classification and the write, as a run with the assertions always
+did, since that commit can add an assertion with logical content.
+
+The Ontology Workbench reads the kept classification for its tree, its frames and its
+pages of a full taxonomy, so its explicit classification actions ask for `assertions`
+false and keep their kept pages. Roadmap item 590 records keeping a classification with
+the assertions, after which those actions can follow the default.
+
+The cost was measured on an 8-vCPU, 16-GiB Boat worker with a release build of the change
+and the server's query memory limits off, so these are approximate single-host numbers
+that no benchmark report carries. Each run started a server, classified once cold and
+once again at the same commit, and three rounds alternated the order of the two modes.
+GO's release of 2026-07-26 holds no assertion with logical content, so a default run
+answers as the kept run of the terminology. Its cold run took a median of 5.41 s against
+5.50 s for `assertions` false, within the spread of the rounds, the repeat answered from
+the kept result in about 2 ms either way, and the peak resident memory stayed at about
+1.7 GB. GO with 400,000 individuals, each with one class assertion to a class chosen with
+a fixed seed, answers `assertion-not-read` with `consistency` `unknown` for the terminology
+alone. The default answers it complete and consistent in a median of 8.92 s cold against
+5.86 s, a repeat takes about 3.1 s against 2 ms, since the run with the assertions is not
+kept, and the peak resident memory rises from about 1.7 GB to about 2.5 GB. A store of
+200,000 individuals with random class assertions and `part_of` links is inconsistent with
+GO's axioms, which the default finds in a median of 8.74 s and the terminology alone
+leaves `unknown`. The repeat cost and the higher memory of a store with logical
+assertions are the price of the complete answer, and item 590 records recovering the
+repeat cost by keeping such a run.
 
 ### Roadmap follow-ups
 

@@ -254,7 +254,7 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         "POST",
         "/$/ontology/{ds}/classify",
         "/$/ontology/kept_excluded/classify",
-        Some(json!({"about":"urn:A","nodes":true,"limit":10})),
+        Some(json!({"about":"urn:A","nodes":true,"limit":10,"assertions":false})),
     )
     .await;
     assert_eq!(excluded_full["complete"], false, "{excluded_full}");
@@ -282,7 +282,7 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         "POST",
         "/$/ontology/{ds}/classify",
         "/$/ontology/kept_excluded/classify",
-        Some(json!({"projection":"frame","about":"urn:A","limit":10})),
+        Some(json!({"projection":"frame","about":"urn:A","limit":10,"assertions":false})),
     )
     .await;
     assert_eq!(

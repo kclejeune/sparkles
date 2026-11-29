@@ -2224,6 +2224,129 @@ mod classification {
         assert!(matches!(r, Err(Error::Timeout)), "{:?}", r.err());
     }
 
+    fn terminology() -> ClassifyRequest {
+        ClassifyRequest {
+            assertions: false,
+            ..Default::default()
+        }
+    }
+
+    /// The default classifies the whole ontology, the terminology with the assertions the
+    /// store holds (item 1279). A store with an assertion that has logical content
+    /// answers with it, and the run is not kept, while `assertions: false` reads the
+    /// terminology alone and counts the assertion as left out.
+    #[test]
+    fn the_default_classifies_with_the_assertions() {
+        use sparkles_owl::classify::{Consistency, Gap, NOT_READ};
+        assert!(ClassifyRequest::default().assertions);
+        let ds = dataset(&format!(
+            "{ONTO} :Cell owl:disjointWith :Organelle . :x a :Cell , :Organelle ."
+        ));
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        let all = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert_eq!(all.classification.consistency, Consistency::Inconsistent);
+        assert!(all.excluded.is_empty(), "{:?}", all.excluded);
+        assert!(!all.retained && !all.reused);
+        assert!(all.publication.metadata().assertions);
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
+        assert!(tbox.classification.consistent);
+        assert!(tbox.retained);
+        assert!(matches!(
+            &tbox.excluded[..],
+            [e] if matches!(&e.gap, Gap::Outside { rule, .. } if rule == NOT_READ)
+        ));
+        // the kept run of the terminology found the assertion, so the default reads the
+        // assertions again and keeps nothing
+        let again = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert_eq!(again.classification.consistency, Consistency::Inconsistent);
+        assert!(!again.retained && !again.reused);
+    }
+
+    /// A default run over assertions that add nothing to the terminology, such as labels
+    /// and comments, answers as the run of the terminology alone, which the dataset keeps
+    /// and reuses and which the answer names as its source. A commit that adds an
+    /// assertion with logical content makes the next default run read the assertions.
+    #[test]
+    fn a_default_run_whose_assertions_add_nothing_is_kept() {
+        let ds = dataset(&format!(
+            "{ONTO} :Cell rdfs:label \"cell\" . :doc rdfs:comment \"a note\" ."
+        ));
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        let first = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(first.classification.complete, "{:?}", first.excluded);
+        assert!(first.retained && !first.reused);
+        assert!(!first.publication.metadata().assertions);
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
+        assert!(tbox.reused && tbox.retained);
+        assert_eq!(tbox.publication.id, first.publication.id);
+        let again = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(again.reused && again.retained);
+        assert_eq!(again.publication.id, first.publication.id);
+        ds.update(&format!("{PREFIXES} INSERT DATA {{ :x a :Nucleus }}"))
+            .unwrap();
+        let after = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(after.classification.complete, "{:?}", after.excluded);
+        assert!(!after.retained && !after.reused);
+        assert!(after.publication.metadata().assertions);
+        // the kept run of the terminology at this commit read that assertion too
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
+        assert!(!tbox.classification.complete && tbox.retained);
+        let last = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(last.classification.complete && !last.retained);
+        assert!(last.publication.metadata().assertions);
+    }
+
+    /// A default run that writes its taxonomy refuses a commit between the
+    /// classification and the write, as a run with the assertions does, even when the
+    /// kept run of the terminology answered it, since that commit can add an assertion
+    /// with logical content. A run of the terminology alone writes across a commit that
+    /// leaves the terminology as it was.
+    #[test]
+    fn a_default_write_refuses_a_commit_after_the_classification() {
+        let ds = dataset(ONTO);
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        for assertions in [true, false] {
+            let racing = ds.clone();
+            super::super::classify::BEFORE_TAXONOMY_WRITE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    racing
+                        .update(&format!("{PREFIXES} INSERT DATA {{ :x a :Nucleus }}"))
+                        .unwrap();
+                }));
+            });
+            let write = ClassifyRequest {
+                assertions,
+                target: Some(named("http://ex.org/taxonomy")),
+                ..Default::default()
+            };
+            let out = h.classify(&req, &write, &opts());
+            if assertions {
+                assert!(
+                    matches!(&out, Err(Error::Conflict(m)) if m.contains("with its assertions")),
+                    "{:?}",
+                    out.err()
+                );
+            } else {
+                assert!(out.unwrap().written.unwrap().receipt.committed);
+            }
+        }
+    }
+
     #[test]
     fn assertions_can_make_the_ontology_inconsistent() {
         let ds = dataset(&format!(
@@ -2231,9 +2354,7 @@ mod classification {
         ));
         let h = ds.ontology();
         let req = OntologyRequest::default();
-        let tbox = h
-            .classify(&req, &ClassifyRequest::default(), &opts())
-            .unwrap();
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
         assert!(tbox.classification.consistent);
         let abox = ClassifyRequest {
             assertions: true,
@@ -2255,7 +2376,7 @@ mod classification {
         ));
         let strict = ClassifyRequest {
             strict: true,
-            ..Default::default()
+            ..terminology()
         };
         let err = h.classify(&req, &strict, &opts()).err().unwrap();
         assert!(
@@ -2273,18 +2394,14 @@ mod classification {
         let ds = dataset(&format!("{ONTO} :Cell rdfs:subClassOf :Thing2 ."));
         let h = ds.ontology();
         let req = OntologyRequest::default();
-        let first = h
-            .classify(&req, &ClassifyRequest::default(), &opts())
-            .unwrap();
+        let first = h.classify(&req, &terminology(), &opts()).unwrap();
         assert!(first.classification.complete, "{:?}", first.excluded);
         assert!(first.excluded.is_empty());
         ds.update(&format!(
             "{PREFIXES} INSERT DATA {{ :size a owl:DatatypeProperty . :x a :Cell ; :partOf :y . :y :size 3 . }}"
         ))
         .unwrap();
-        let c = h
-            .classify(&req, &ClassifyRequest::default(), &opts())
-            .unwrap();
+        let c = h.classify(&req, &terminology(), &opts()).unwrap();
         assert!(!c.reused);
         assert!(!c.classification.complete && c.classification.complete_for_taken);
         assert_eq!(c.classification.consistency, Consistency::Unknown);
@@ -2301,7 +2418,7 @@ mod classification {
         );
         let strict = ClassifyRequest {
             strict: true,
-            ..Default::default()
+            ..terminology()
         };
         assert!(h.classify(&req, &strict, &opts()).is_err());
         // with the assertions the same store is complete
@@ -2464,7 +2581,9 @@ mod classification {
                 )
                 .unwrap();
             let k = &c.classification;
-            assert!(!c.reused, "assertions {assertions}");
+            // the assertions add nothing, so the default run is the kept run of the
+            // terminology that the first pass of the loop made
+            assert_eq!(c.reused, assertions, "assertions {assertions}");
             assert!(
                 k.stats.unmapped > 0,
                 "assertions {assertions}: {:?}",
@@ -3218,9 +3337,7 @@ mod classification {
         let excl_file = super::file::OntologyFile::read(&excl_path, &req, 1)
             .unwrap()
             .expect("turtle file reads directly");
-        let excl_cls = excl_file
-            .classify(&ClassifyRequest::default(), &opts())
-            .unwrap();
+        let excl_cls = excl_file.classify(&terminology(), &opts()).unwrap();
         assert!(!excl_cls.excluded.is_empty());
         assert!(!excl_cls.complete());
 
