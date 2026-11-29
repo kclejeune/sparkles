@@ -395,7 +395,12 @@ fn a_rooted_run_past_its_bound_answers_without_the_rooted_rules() {
                 SubClassOf(ObjectSomeValuesFrom(:r :B) :D)";
     let ax = axioms(body);
     let mut plain = Classifier::of(&ax);
-    let want = plain.classify(&Limits::default()).unwrap();
+    let want = plain
+        .classify(&Limits {
+            rooted: false,
+            ..Limits::default()
+        })
+        .unwrap();
     assert!(!want.taxonomy.is_subclass(&c("A"), &c("D")));
     let left = plain.excluded().len();
     assert!(left > 0, "the EL path leaves the disjunctive axioms out");
@@ -1217,6 +1222,7 @@ fn declined(body: &str, plain: bool) -> Vec<String> {
         let mut p = Classifier::of(&ax);
         let default = p
             .classify(&Limits {
+                rooted: false,
                 counting: false,
                 ..Limits::default()
             })
@@ -1391,7 +1397,12 @@ fn without_the_rooted_run_keys_and_the_universal_property_are_left_as_they_are()
          SubClassOf(:A ObjectAllValuesFrom(owl:topObjectProperty :B))",
     );
     let mut k = Classifier::of(&ax);
-    let out = k.classify(&Limits::default()).unwrap();
+    let out = k
+        .classify(&Limits {
+            rooted: false,
+            ..Limits::default()
+        })
+        .unwrap();
     no_internal_names(&k, &out, &[Class::thing()]);
 }
 
@@ -1409,7 +1420,10 @@ fn the_names_of_axioms_the_rewriting_drops_stay_in_the_signature() {
         let mut k = Classifier::of(&axioms(body));
         let out = k.classify(&rooted_limits()).unwrap();
         let plain = Classifier::of(&axioms(body))
-            .classify(&Limits::default())
+            .classify(&Limits {
+                rooted: false,
+                ..Limits::default()
+            })
             .unwrap();
         assert!(k.describe(&c(class)).is_some(), "{body}");
         let has = |t: &sparkles_owl::classify::Taxonomy| {
@@ -2780,6 +2794,7 @@ fn keys_left(body: &str, tier_d: bool) -> Vec<String> {
         let limits = Limits {
             threads,
             expansion,
+            rooted: false,
             ..Limits::default()
         };
         let mut p = Classifier::of(&ax);
@@ -3872,7 +3887,13 @@ fn ineligible_lower_tier_rewrites_still_fall_back_to_original_axioms() {
         let mut k = Classifier::of(&ax);
         let out = k.classify(&rooted_limits()).unwrap();
         let mut plain = Classifier::of(&ax);
-        let default = plain.classify(&Limits::default()).unwrap();
+        let default = plain
+            .classify(&Limits {
+                rooted: false,
+                counting: false,
+                ..Limits::default()
+            })
+            .unwrap();
         assert!(!out.complete, "{label}: must stay incomplete");
         assert_eq!(out.taxonomy, default.taxonomy, "{label}: taxonomy");
         assert_eq!(out.consistency, default.consistency, "{label}: consistency");
@@ -3908,7 +3929,12 @@ fn ineligible_lower_tier_rewrites_still_fall_back_to_original_axioms() {
     let mut k = Classifier::of(&ax);
     let out = k.classify(&rooted_limits()).unwrap();
     let mut plain = Classifier::of(&ax);
-    let default = plain.classify(&Limits::default()).unwrap();
+    let default = plain
+        .classify(&Limits {
+            rooted: false,
+            ..Limits::default()
+        })
+        .unwrap();
     assert_eq!(out.taxonomy, default.taxonomy);
     assert_eq!(out.consistency, default.consistency);
     assert_eq!(k.excluded(), plain.excluded());
@@ -3944,7 +3970,12 @@ fn kept_rewritten_chain_range_stats_do_not_undercount_original_horn_chains() {
          SubObjectPropertyOf(:s owl:topObjectProperty)
          ObjectPropertyRange(owl:topObjectProperty :T)",
     );
-    let plain_under = Classifier::of(&under).classify(&Limits::default()).unwrap();
+    let plain_under = Classifier::of(&under)
+        .classify(&Limits {
+            rooted: false,
+            ..Limits::default()
+        })
+        .unwrap();
     assert_eq!(plain_under.stats.tier, Tier::Disjunctive);
     assert_eq!(plain_under.stats.outside_el.horn, 1);
     assert_eq!(plain_under.stats.outside_el.disjunctive, 1);
@@ -3991,7 +4022,12 @@ fn kept_rewritten_chain_range_stats_do_not_overcount_original_el_chains() {
          ObjectPropertyRange(:s :T)
          ObjectPropertyRange(owl:topObjectProperty :T)",
     );
-    let plain_over = Classifier::of(&over).classify(&Limits::default()).unwrap();
+    let plain_over = Classifier::of(&over)
+        .classify(&Limits {
+            rooted: false,
+            ..Limits::default()
+        })
+        .unwrap();
     assert_eq!(plain_over.stats.tier, Tier::Disjunctive);
     assert_eq!(plain_over.stats.outside_el.horn, 0);
     assert_eq!(plain_over.stats.outside_el.disjunctive, 1);
@@ -4187,12 +4223,14 @@ fn kept_rewritten_original_range_scan_respects_budget_polling_and_restart() {
         matches!(pool_err, Err(Error::Memory { .. })),
         "expected pool Error::Memory during original range scan, got {pool_err:?}"
     );
+    let plain_limits = Limits {
+        rooted: false,
+        ..Limits::default()
+    };
     let plain_fresh = Saturation::new()
-        .classify(&with_chain, None, &Limits::default())
+        .classify(&with_chain, None, &plain_limits)
         .unwrap();
-    let restarted_plain = sat_pool
-        .classify(&with_chain, None, &Limits::default())
-        .unwrap();
+    let restarted_plain = sat_pool.classify(&with_chain, None, &plain_limits).unwrap();
     assert_eq!(restarted_plain.taxonomy, plain_fresh.taxonomy);
     assert_eq!(restarted_plain.consistency, plain_fresh.consistency);
     assert_eq!(
@@ -4233,7 +4271,7 @@ fn kept_rewritten_original_range_scan_respects_budget_polling_and_restart() {
     assert_eq!(recovered_rooted.taxonomy, full.taxonomy);
     assert_eq!(recovered_rooted.stats.outside_el, full.stats.outside_el);
     let recovered_plain = sat_cancel
-        .classify(&with_chain, None, &Limits::default())
+        .classify(&with_chain, None, &plain_limits)
         .unwrap();
     assert_eq!(recovered_plain.taxonomy, plain_fresh.taxonomy);
 }

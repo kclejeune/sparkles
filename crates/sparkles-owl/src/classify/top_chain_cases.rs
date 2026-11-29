@@ -290,19 +290,12 @@ fn inactive_and_provenance_boundaries() {
     assert!(baseline.taxonomy.is_subclass(&class("A"), &class("D")));
     assert!(normal.sat.index.as_ref().unwrap().top_chain.is_some());
     let probe = observe(&mut normal.sat);
-    for limits in [
-        Limits {
-            el_only: true,
-            ..Limits::default()
-        },
-        Limits {
-            rooted: true,
-            ..Limits::default()
-        },
-    ] {
-        normal.classify(&limits).unwrap();
-        assert!(normal.sat.index.as_ref().unwrap().top_chain.is_none());
-    }
+    let el_only = Limits {
+        el_only: true,
+        ..Limits::default()
+    };
+    normal.classify(&el_only).unwrap();
+    assert!(normal.sat.index.as_ref().unwrap().top_chain.is_none());
     assert_eq!(probe.build_visits.load(Ordering::Relaxed), 0);
     assert_eq!(probe.global_messages.load(Ordering::Relaxed), 0);
     for body in [

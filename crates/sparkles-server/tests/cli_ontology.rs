@@ -1065,11 +1065,25 @@ ClassAssertion(:K :a)
 )
 ";
 
+/// An ontology with a self restriction on a transitive property inside a union, which
+/// OWL 2 DL does not allow and the classifier leaves out, leaving `:K` and `:S` incomplete.
+const INCOMPLETE_TRANSITIVE: &str = "Prefix(:=<http://example.org/irl#>)
+Ontology(<http://example.org/irl#inc>
+Declaration(Class(:K)) Declaration(Class(:S)) Declaration(Class(:D1)) Declaration(Class(:D2)) Declaration(Class(:Ans))
+Declaration(ObjectProperty(:r)) Declaration(ObjectProperty(:s)) Declaration(ObjectProperty(:t)) Declaration(NamedIndividual(:a))
+SubObjectPropertyOf(:r :s)
+TransitiveObjectProperty(:t)
+SubClassOf(:K ObjectSomeValuesFrom(:r :S))
+SubClassOf(:S ObjectUnionOf(:D1 ObjectHasSelf(:t)))
+ClassAssertion(:K :a)
+)
+";
+
 #[test]
 fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
-    std::fs::write(dir.join("irl1.ofn"), IRL1).unwrap();
+    std::fs::write(dir.join("irl1.ofn"), INCOMPLETE_TRANSITIVE).unwrap();
     let o = sparkles(
         dir,
         &[
@@ -3238,4 +3252,54 @@ fn classify_counts_by_default() {
     let j = classify(true);
     assert_eq!(j["complete"], false, "{j}");
     assert_eq!(j["unsatisfiableCount"], 0, "{j}");
+}
+
+/// The default of rooted classification (roadmap item 823): `sparkles ontology classify`
+/// runs rooted by default, and `SPARKLES_ROOTED=0` turns the default off for diagnostics,
+/// which leaves the union beside the assertion out.
+#[test]
+fn classify_is_rooted_by_default() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::write(dir.join("irl1.ofn"), IRL1).unwrap();
+    let classify = |off: bool| {
+        let mut c = Command::new(BIN);
+        c.args([
+            "ontology",
+            "classify",
+            "irl1.ofn",
+            "--assertions",
+            "--about",
+            "http://example.org/irl#K",
+            "--format",
+            "json",
+        ])
+        .current_dir(dir)
+        .env_remove("SPARKLES_SERVER")
+        .env_remove("SPARKLES_ROOTED");
+        if off {
+            c.env("SPARKLES_ROOTED", "0");
+        }
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+    };
+    let j = classify(false);
+    assert_eq!(j["complete"], true, "{j}");
+    assert!(
+        j["class"]["superClasses"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("http://example.org/irl#Ans")),
+        "{j}"
+    );
+    let j = classify(true);
+    assert_eq!(j["complete"], false, "{j}");
+    assert!(
+        !j["class"]["superClasses"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("http://example.org/irl#Ans")),
+        "{j}"
+    );
 }

@@ -3314,8 +3314,9 @@ async fn classify_reports_what_a_left_out_axiom_reaches_and_strict_refuses_it() 
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 :o a owl:Ontology .
-:A a owl:Class . :B a owl:Class . :C a owl:Class . :X a owl:Class . :Y a owl:Class .
-:A rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :B :C ) ] .
+:A a owl:Class . :B a owl:Class . :X a owl:Class . :Y a owl:Class .
+:r a owl:ObjectProperty , owl:TransitiveProperty .
+:A rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :B [ a owl:Restriction ; owl:onProperty :r ; owl:hasSelf true ] ) ] .
 :X rdfs:subClassOf :Y .
 :k a owl:NamedIndividual , :A .
 "#,
@@ -5077,4 +5078,46 @@ async fn kept_classification_http_assertions_slot_is_isolated_and_reused() {
     .await;
     assert_eq!(cross.json()["status"], "mismatch");
     assert_eq!(cross.json()["reason"], "resultChanged");
+}
+
+/// The default of rooted classification (roadmap item 823): `/$/ontology/{ds}/classify`
+/// takes individuals and unions together into the rooted run and answers in full.
+#[tokio::test]
+async fn classify_is_rooted_by_default() {
+    if std::env::var_os("SPARKLES_ROOTED").is_some_and(|v| v == "0") {
+        return;
+    }
+    let s = server_with_memory(
+        "@prefix : <http://ex.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:o a owl:Ontology .
+:K a owl:Class . :S a owl:Class . :D1 a owl:Class . :D2 a owl:Class . :Ans a owl:Class .
+:r a owl:ObjectProperty ; rdfs:subPropertyOf :s .
+:s a owl:ObjectProperty .
+:a a owl:NamedIndividual , :K .
+:K rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :S ] .
+:S rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :D1 :D2 ) ] .
+:D1 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :s ] ; owl:allValuesFrom :Ans ] .
+:D2 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :s ] ; owl:allValuesFrom :Ans ] .
+",
+        None,
+    );
+    let r = post(
+        &s.app,
+        "/$/ontology/t/classify",
+        json!({"assertions": true, "about": "http://ex.org/K"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["complete"], true, "{j}");
+    assert_eq!(j["excluded"], json!([]), "{j}");
+    assert!(
+        j["class"]["superClasses"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("http://ex.org/Ans")),
+        "{j}"
+    );
 }

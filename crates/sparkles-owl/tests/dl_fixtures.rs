@@ -648,6 +648,7 @@ fn the_rooted_run_is_exact_on_the_shoi_fixtures_within_its_bound() {
                     .classify(&Limits {
                         threads,
                         expansion,
+                        rooted: false,
                         ..Limits::default()
                     })
                     .unwrap();

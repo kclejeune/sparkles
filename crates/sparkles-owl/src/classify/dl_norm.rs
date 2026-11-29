@@ -900,11 +900,12 @@ fn axiom_counts_in(
 pub(super) fn any_counts<'a>(
     axioms: impl IntoIterator<Item = &'a AxiomKind>,
     rooted: bool,
+    data: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<bool, Halt> {
     let mut t = Ticks { visited: 0, stop };
     for k in axioms {
-        if axiom_counts_in(k, rooted, false, &mut t)? {
+        if axiom_counts_in(k, rooted, data, &mut t)? {
             return Ok(true);
         }
     }

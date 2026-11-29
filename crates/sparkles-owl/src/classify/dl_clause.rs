@@ -247,10 +247,21 @@ pub(super) fn map_vec_push_dedup<K: Eq + std::hash::Hash, T: PartialEq>(
 
 /// Exact retained bytes of a `FxHashMap<K, Vec<T>>` (table + inner vector capacities).
 pub(super) fn map_vec_bytes<K, T>(m: &FxHashMap<K, Vec<T>>) -> usize {
-    hash_table_bytes(m.capacity(), std::mem::size_of::<(K, Vec<T>)>())
-        + m.values()
-            .map(|v| v.capacity() * std::mem::size_of::<T>())
-            .sum::<usize>()
+    map_vec_bytes_poll(m, &mut |_| Ok::<(), std::convert::Infallible>(()))
+        .unwrap_or_else(|e| match e {})
+}
+
+/// Cooperatively polled variant of [`map_vec_bytes`], ticking `tick` for each map entry.
+pub(super) fn map_vec_bytes_poll<K, T, E>(
+    m: &FxHashMap<K, Vec<T>>,
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<usize, E> {
+    let mut total = hash_table_bytes(m.capacity(), std::mem::size_of::<(K, Vec<T>)>());
+    for v in m.values() {
+        tick(1)?;
+        total += v.capacity() * std::mem::size_of::<T>();
+    }
+    Ok(total)
 }
 
 /// One literal, packed: its kind in the top three bits, a function symbol in the next 29,

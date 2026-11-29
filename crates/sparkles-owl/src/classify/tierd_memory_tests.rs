@@ -7,7 +7,7 @@ use super::dl_clause::{
 use super::dl_rules::{Deriver, DlRun, Found, MREPAIR_ON, NoopDerive};
 use super::index::{Axioms, Ex, Index, Interner};
 use super::numeric::tests::{
-    measure, sample, take_watched_deallocations, watch_deallocations,
+    measure, restart_peak, sample, take_watched_deallocations, watch_deallocations,
     watched_deallocations_distinct,
 };
 use super::saturate::{Concl, Sink, State};
@@ -11102,4 +11102,1514 @@ fn a_context_s_repair_state_is_read_only_in_its_slot() {
     let _held = mrep_admit(ds(&mut st), &mut sink).expect("admitted");
     let x = super::dl_rules::dl(&st).expect("dl state");
     mrep_peek(x, &sink, |_| ());
+}
+
+/// Item 823 Round 2 P1: pre-planner discovery must cooperatively poll both wide
+/// expressions (such as a wide `ObjectUnionOf` beside a rewrite trigger) and long
+/// sequences of default-arm outside-EL axioms (such as `FunctionalObjectProperty`) inside
+/// the planner phase without scanning the whole input unpolled first.
+#[test]
+fn rooted_prescan_polls_wide_union_and_default_arm_axioms_inside_plan() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use parking_lot::Mutex;
+
+    // 1. Wide union + top-role domain + named assertion: cancellation tripped right after
+    //    the entry poll must stop inside the polled planner discovery (PlanStart -> PollErr).
+    let mut wide = String::from("SubClassOf(:A ObjectUnionOf(");
+    for i in 0..4096 {
+        use std::fmt::Write;
+        let _ = write!(&mut wide, ":U{i} ");
+    }
+    wide.push_str(
+        "))\n\
+         ObjectPropertyDomain(owl:topObjectProperty :B)\n\
+         ClassAssertion(:A :a)\n",
+    );
+    let wide_input = axioms(&wide);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_cb = polls.clone();
+    let phases: Arc<Mutex<Vec<MergePhase>>> = Arc::new(Mutex::new(Vec::new()));
+    let phases_probe = phases.clone();
+    let mut k_wide = Classifier::of(&wide_input);
+    let err = with_merge_probe(
+        move |phase| phases_probe.lock().push(phase),
+        || {
+            k_wide.classify(&Limits {
+                threads: 1,
+                rooted: true,
+                cancelled: Some(Arc::new(move || {
+                    polls_cb.fetch_add(1, Ordering::SeqCst) >= 1
+                })),
+                ..Limits::default()
+            })
+        },
+    )
+    .expect_err("wide union with trigger must stop on cancellation");
+    assert!(matches!(err, Error::Cancelled), "got {err:?}");
+    let trace = phases.lock().clone();
+    assert!(
+        trace.contains(&MergePhase::PlanStart { restarts: 0 }),
+        "cancellation must occur inside the polled planner discovery phase: {trace:?}"
+    );
+    assert!(
+        trace.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::PollErr,
+        }),
+        "wide-union stop must report PlanDone(PollErr): {trace:?}"
+    );
+
+    // 2. Long sequence of default-arm outside-EL axioms (`FunctionalObjectProperty`):
+    //    cancellation tripped right after the entry poll must stop inside discovery rather
+    //    than finishing the whole scan and reporting PlanDone(NotNeeded).
+    let mut funcs = String::from("SubClassOf(:A :B)\n");
+    for i in 0..2500 {
+        use std::fmt::Write;
+        let _ = writeln!(&mut funcs, "FunctionalObjectProperty(:fp{i})");
+    }
+    let funcs_input = axioms(&funcs);
+    let polls2 = Arc::new(AtomicUsize::new(0));
+    let polls2_cb = polls2.clone();
+    let phases2: Arc<Mutex<Vec<MergePhase>>> = Arc::new(Mutex::new(Vec::new()));
+    let phases2_probe = phases2.clone();
+    let mut k_funcs = Classifier::of(&funcs_input);
+    let err2 = with_merge_probe(
+        move |phase| phases2_probe.lock().push(phase),
+        || {
+            k_funcs.classify(&Limits {
+                threads: 1,
+                rooted: true,
+                cancelled: Some(Arc::new(move || {
+                    polls2_cb.fetch_add(1, Ordering::SeqCst) >= 1
+                })),
+                ..Limits::default()
+            })
+        },
+    )
+    .expect_err("default-arm outside-EL sequence must stop on cancellation");
+    assert!(matches!(err2, Error::Cancelled), "got {err2:?}");
+    let trace2 = phases2.lock().clone();
+    assert!(
+        trace2.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::PollErr,
+        }),
+        "default-arm outside-EL sequence must poll and report PlanDone(PollErr), not NotNeeded: {trace2:?}"
+    );
+    assert!(
+        !trace2.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::NotNeeded,
+        }),
+        "cancelled scan must not report PlanDone(NotNeeded): {trace2:?}"
+    );
+}
+
+/// Item 823 Round 2 P1: on a disjunctive ontology with outside-EL axioms and a rewrite
+/// trigger, pre-planner discovery must allocate zero uncharged heap scratch and delegate
+/// cleanly to the budgeted planner, where a refused charge declines the rewrite without
+/// pre-plan charges or pre-plan diagnostic growth.
+#[test]
+fn rooted_prescan_refused_charge_on_disjunctive_trigger_declines_without_preplan_scratch() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use parking_lot::Mutex;
+
+    let mut body = String::new();
+    for i in 0..128 {
+        use std::fmt::Write;
+        let _ = writeln!(&mut body, "FunctionalObjectProperty(:fp{i})");
+    }
+    body.push_str("SubClassOf(:A ObjectUnionOf(");
+    for i in 0..2048 {
+        use std::fmt::Write;
+        let _ = write!(&mut body, ":U{i} ");
+    }
+    body.push_str(
+        "))\n\
+         ObjectPropertyDomain(owl:topObjectProperty :B)\n\
+         ClassAssertion(:A :a)\n",
+    );
+    let input = axioms(&body);
+
+    let in_plan = Arc::new(AtomicBool::new(false));
+    let saw_plan_start = Arc::new(AtomicBool::new(false));
+    let charges_before_plan = Arc::new(AtomicUsize::new(0));
+    let refused_in_plan = Arc::new(AtomicBool::new(false));
+    let peak_at_first_refusal = Arc::new(AtomicUsize::new(usize::MAX));
+    let phases: Arc<Mutex<Vec<MergePhase>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let in_plan_probe = in_plan.clone();
+    let saw_start_probe = saw_plan_start.clone();
+    let phases_probe = phases.clone();
+    let in_plan_cb = in_plan.clone();
+    let saw_start_cb = saw_plan_start.clone();
+    let before_cb = charges_before_plan.clone();
+    let refused_cb = refused_in_plan.clone();
+    let peak_cb = peak_at_first_refusal.clone();
+    let charge = Arc::new(move |_bytes: usize| -> bool {
+        if !saw_start_cb.load(Ordering::SeqCst) {
+            before_cb.fetch_add(1, Ordering::SeqCst);
+        }
+        if in_plan_cb.load(Ordering::SeqCst) {
+            let _ = peak_cb.compare_exchange(
+                usize::MAX,
+                sample().peak,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            refused_cb.store(true, Ordering::SeqCst);
+            return false;
+        }
+        true
+    });
+
+    let axiom_refs: Vec<&AxiomKind> = input.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::default();
+    let (res, _total_sample) = measure(|| {
+        with_merge_probe(
+            move |phase| {
+                match phase {
+                    MergePhase::PlanStart { restarts: 0 } => {
+                        saw_start_probe.store(true, Ordering::SeqCst);
+                        in_plan_probe.store(true, Ordering::SeqCst);
+                    }
+                    MergePhase::PlanDone { restarts: 0, .. } => {
+                        in_plan_probe.store(false, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                phases_probe.lock().push(phase);
+            },
+            || {
+                sat.classify(
+                    &axiom_refs,
+                    None,
+                    &Limits {
+                        threads: 1,
+                        rooted: true,
+                        charge: Some(charge),
+                        ..Limits::default()
+                    },
+                )
+            },
+        )
+    });
+    let out = res.expect("refused planner charge must decline rewrite and fall back cleanly");
+    assert_eq!(
+        charges_before_plan.load(Ordering::SeqCst),
+        0,
+        "no charge may occur before PlanStart"
+    );
+    assert!(
+        refused_in_plan.load(Ordering::SeqCst),
+        "planner must attempt and hit charge refusal"
+    );
+    let pre_refusal_peak = peak_at_first_refusal.load(Ordering::SeqCst);
+    assert!(
+        pre_refusal_peak < 8 * 1024,
+        "pre-planner discovery allocated {pre_refusal_peak} bytes before the first planner admission check"
+    );
+    let trace = phases.lock().clone();
+    assert!(
+        trace.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::Declined,
+        }),
+        "disjunctive trigger with refused planner growth must emit PlanDone(Declined): {trace:?}"
+    );
+    assert!(out.consistent);
+}
+
+/// Item 823 Round 2 P2-1: EL/Horn ontologies with a rewrite trigger (`HasKey` or
+/// nontrivial `owl:topObjectProperty`) must still enter the budgeted planner so that
+/// memory refusal yields `Plan::Declined` and clears any active canonical merge partition
+/// (`canon_want` / `merge_disabled`) before the original build.
+#[test]
+fn rooted_prescan_preserves_plan_declined_on_horn_key_and_top_property_with_merge() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use parking_lot::Mutex;
+
+    let cases = [
+        (
+            "horn_has_key",
+            "Declaration(Class(:Person))\n\
+             Declaration(ObjectProperty(:id))\n\
+             Declaration(NamedIndividual(:a))\n\
+             Declaration(NamedIndividual(:b))\n\
+             HasKey(:Person (:id) ())\n\
+             ClassAssertion(:Person :a)\n\
+             SameIndividual(:a :b)\n",
+        ),
+        (
+            "horn_top_property_domain",
+            "Declaration(Class(:Person))\n\
+             Declaration(NamedIndividual(:a))\n\
+             Declaration(NamedIndividual(:b))\n\
+             ObjectPropertyDomain(owl:topObjectProperty :Person)\n\
+             ClassAssertion(:Person :a)\n\
+             SameIndividual(:a :b)\n",
+        ),
+    ];
+
+    for (name, body) in cases {
+        let input = axioms(body);
+        let mut k_unrooted = Classifier::of(&input);
+        let unrooted = k_unrooted
+            .classify(&Limits {
+                threads: 1,
+                rooted: false,
+                ..Limits::default()
+            })
+            .expect("unrooted reference");
+
+        let in_plan = Arc::new(AtomicBool::new(false));
+        let refused_in_plan = Arc::new(AtomicBool::new(false));
+        let phases: Arc<Mutex<Vec<MergePhase>>> = Arc::new(Mutex::new(Vec::new()));
+        let in_plan_probe = in_plan.clone();
+        let phases_probe = phases.clone();
+        let in_plan_cb = in_plan.clone();
+        let refused_cb = refused_in_plan.clone();
+        let charge = Arc::new(move |_bytes: usize| -> bool {
+            if in_plan_cb.load(Ordering::SeqCst) {
+                refused_cb.store(true, Ordering::SeqCst);
+                return false;
+            }
+            true
+        });
+
+        let mut k = Classifier::of(&input);
+        let out = with_merge_probe(
+            move |phase| {
+                match phase {
+                    MergePhase::PlanStart { restarts: 0 } => {
+                        in_plan_probe.store(true, Ordering::SeqCst);
+                    }
+                    MergePhase::PlanDone { restarts: 0, .. } => {
+                        in_plan_probe.store(false, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                phases_probe.lock().push(phase);
+            },
+            || {
+                k.classify(&Limits {
+                    threads: 1,
+                    rooted: true,
+                    rooted_merge: true,
+                    charge: Some(charge),
+                    ..Limits::default()
+                })
+            },
+        )
+        .expect("declined Horn trigger with merge must fall back cleanly");
+
+        let trace = phases.lock().clone();
+        assert!(
+            refused_in_plan.load(Ordering::SeqCst),
+            "{name}: budgeted planner must attempt admission and hit refusal; trace={trace:?}"
+        );
+        assert!(
+            trace.contains(&MergePhase::PlanDone {
+                restarts: 0,
+                outcome: PlanKind::Declined,
+            }),
+            "{name}: expected PlanDone(Declined) rather than NotNeeded; trace={trace:?}"
+        );
+        assert!(
+            k.sat.canon_want.is_none(),
+            "{name}: Plan::Declined must clear canon_want before the original build"
+        );
+        assert!(
+            k.sat.interner.canon.is_none(),
+            "{name}: Plan::Declined must not carry canonical partition into the original build"
+        );
+        assert_eq!(out.consistent, unrooted.consistent, "{name}: consistency");
+        assert_eq!(out.taxonomy, unrooted.taxonomy, "{name}: taxonomy");
+    }
+}
+
+/// Item 823 Round 3 P1: parallel pre-planner discovery must not allocate unadmitted
+/// worker handles or chunk result vectors before memory admission, even on a large
+/// ontology whose first chunk immediately hits a `HasKey` trigger.
+#[test]
+fn rooted_prescan_parallel_trigger_admits_before_allocating() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use parking_lot::Mutex;
+    use std::fmt::Write;
+
+    let mut body = String::from(
+        "Declaration(Class(:P0))\n\
+         Declaration(ObjectProperty(:k))\n\
+         Declaration(NamedIndividual(:a))\n\
+         HasKey(:P0 (:k) ())\n\
+         ClassAssertion(:P0 :a)\n",
+    );
+    for i in 0..8192 {
+        let _ = writeln!(&mut body, "SubClassOf(:C{i} :D{i})");
+    }
+    let input = axioms(&body);
+    let axiom_refs: Vec<&AxiomKind> = input.iter().map(|a| &a.kind).collect();
+
+    for threads in [2usize, 4usize] {
+        let in_plan = Arc::new(AtomicBool::new(false));
+        let saw_plan_start = Arc::new(AtomicBool::new(false));
+        let charges_before_plan = Arc::new(AtomicUsize::new(0));
+        let refused_in_plan = Arc::new(AtomicBool::new(false));
+        let live_at_plan_start = Arc::new(AtomicUsize::new(0));
+        let peak_at_first_refusal = Arc::new(AtomicUsize::new(usize::MAX));
+        let phases: Arc<Mutex<Vec<MergePhase>>> = Arc::new(Mutex::new(Vec::with_capacity(32)));
+
+        let in_plan_probe = in_plan.clone();
+        let saw_start_probe = saw_plan_start.clone();
+        let live_probe = live_at_plan_start.clone();
+        let phases_probe = phases.clone();
+        let in_plan_cb = in_plan.clone();
+        let saw_start_cb = saw_plan_start.clone();
+        let before_cb = charges_before_plan.clone();
+        let refused_cb = refused_in_plan.clone();
+        let peak_cb = peak_at_first_refusal.clone();
+        let charge = Arc::new(move |_bytes: usize| -> bool {
+            if !saw_start_cb.load(Ordering::SeqCst) {
+                before_cb.fetch_add(1, Ordering::SeqCst);
+            }
+            if in_plan_cb.load(Ordering::SeqCst) {
+                let _ = peak_cb.compare_exchange(
+                    usize::MAX,
+                    sample().peak,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                refused_cb.store(true, Ordering::SeqCst);
+                return false;
+            }
+            true
+        });
+
+        let mut sat = Saturation::default();
+        let (res, _total_sample) = measure(|| {
+            with_merge_probe(
+                move |phase| {
+                    match phase {
+                        MergePhase::PlanStart { restarts: 0 } => {
+                            saw_start_probe.store(true, Ordering::SeqCst);
+                            in_plan_probe.store(true, Ordering::SeqCst);
+                            live_probe.store(restart_peak(), Ordering::SeqCst);
+                        }
+                        MergePhase::PlanDone { restarts: 0, .. } => {
+                            in_plan_probe.store(false, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                    phases_probe.lock().push(phase);
+                },
+                || {
+                    sat.classify(
+                        &axiom_refs,
+                        None,
+                        &Limits {
+                            threads,
+                            rooted: true,
+                            charge: Some(charge),
+                            ..Limits::default()
+                        },
+                    )
+                },
+            )
+        });
+        let out = res.expect("parallel trigger with refused planner charge must fall back cleanly");
+        assert!(out.consistent);
+        assert_eq!(
+            charges_before_plan.load(Ordering::SeqCst),
+            0,
+            "threads={threads}: no charge may occur before PlanStart"
+        );
+        assert!(
+            refused_in_plan.load(Ordering::SeqCst),
+            "threads={threads}: planner path must hit admission refusal"
+        );
+        let pre_refusal_delta = peak_at_first_refusal
+            .load(Ordering::SeqCst)
+            .saturating_sub(live_at_plan_start.load(Ordering::SeqCst));
+        assert_eq!(
+            pre_refusal_delta, 0,
+            "threads={threads}: parallel pre-planner discovery allocated {pre_refusal_delta} bytes after PlanStart before the first admission check"
+        );
+        let trace = phases.lock().clone();
+        assert!(
+            trace.contains(&MergePhase::PlanDone {
+                restarts: 0,
+                outcome: PlanKind::Declined,
+            }),
+            "threads={threads}: refused planner must emit PlanDone(Declined); trace={trace:?}"
+        );
+    }
+}
+
+/// Item 823 Round 3 P1: on a trigger-free `DisjointClasses` axiom with a wide prefix of
+/// named classes before a trailing `ObjectUnionOf`, diagnostic first-violation discovery
+/// must keep polling cancellation through the prefix walk rather than traversing it
+/// unpolled and allocating the violation message before polling again.
+#[test]
+fn rooted_no_trigger_wide_prefix_diagnostic_walk_polls_cancellation() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use std::fmt::Write;
+
+    let mut body = String::from("DisjointClasses(");
+    for i in 0..4096 {
+        let _ = write!(&mut body, ":D{i:04} ");
+    }
+    body.push_str("ObjectUnionOf(:U0 :U1))\n");
+    let input = axioms(&body);
+    let axiom_refs: Vec<&AxiomKind> = input.iter().map(|a| &a.kind).collect();
+
+    let plan_done = Arc::new(AtomicBool::new(false));
+    let live_at_plan_done = Arc::new(AtomicUsize::new(0));
+    let post_plan_polls = Arc::new(AtomicUsize::new(0));
+    let post_plan_charges = Arc::new(AtomicUsize::new(0));
+
+    let plan_done_probe = plan_done.clone();
+    let live_probe = live_at_plan_done.clone();
+    let plan_done_cancel = plan_done.clone();
+    let polls_cancel = post_plan_polls.clone();
+    let plan_done_charge = plan_done.clone();
+    let charges_cb = post_plan_charges.clone();
+
+    let mut sat = Saturation::default();
+    let (res, total_sample) = measure(|| {
+        with_merge_probe(
+            move |phase| {
+                if phase
+                    == (MergePhase::PlanDone {
+                        restarts: 0,
+                        outcome: PlanKind::NotNeeded,
+                    })
+                {
+                    plan_done_probe.store(true, Ordering::SeqCst);
+                    live_probe.store(restart_peak(), Ordering::SeqCst);
+                }
+            },
+            || {
+                sat.classify(
+                    &axiom_refs,
+                    None,
+                    &Limits {
+                        threads: 1,
+                        rooted: true,
+                        cancelled: Some(Arc::new(move || {
+                            if plan_done_cancel.load(Ordering::SeqCst) {
+                                // Let the first post-discovery poll pass, then cancel on
+                                // the second poll inside the 4,096-operand prefix walk.
+                                polls_cancel.fetch_add(1, Ordering::SeqCst) >= 1
+                            } else {
+                                false
+                            }
+                        })),
+                        charge: Some(Arc::new(move |_bytes| {
+                            if plan_done_charge.load(Ordering::SeqCst) {
+                                charges_cb.fetch_add(1, Ordering::SeqCst);
+                            }
+                            true
+                        })),
+                        ..Limits::default()
+                    },
+                )
+            },
+        )
+    });
+    assert!(
+        plan_done.load(Ordering::SeqCst),
+        "trigger-free wide DisjointClasses must complete discovery with PlanDone(NotNeeded)"
+    );
+    assert!(
+        matches!(res, Err(Error::Cancelled)),
+        "expected Error::Cancelled during polled diagnostic prefix walk, got {res:?}"
+    );
+    assert_eq!(
+        post_plan_charges.load(Ordering::SeqCst),
+        0,
+        "cancellation mid-prefix must fire before any diagnostic charge or allocation"
+    );
+    let post_plan_delta = total_sample
+        .peak
+        .saturating_sub(live_at_plan_done.load(Ordering::SeqCst));
+    assert_eq!(
+        post_plan_delta, 0,
+        "polled diagnostic walk allocated {post_plan_delta} bytes after PlanDone before mid-prefix cancellation"
+    );
+}
+
+/// Item 823 Round 3 P1: on a trigger-free ontology with outside-EL axioms (both 1 axiom
+/// and >16 axioms that would overflow the old inline buffer), refusing the diagnostic
+/// admission charge must fail with `Error::Memory` without allocating diagnostic storage
+/// before or after the refusal and without falling back to an unpolled scan.
+#[test]
+fn rooted_no_trigger_refused_diagnostic_charge_fails_without_allocating_fallback() {
+    use super::admission_test::{MergePhase, with_merge_probe};
+    use std::fmt::Write;
+
+    let single = axioms(
+        "Declaration(Class(:A))\n\
+         Declaration(Class(:B))\n\
+         SubClassOf(:A :B)\n\
+         InverseObjectProperties(:r :s)\n",
+    );
+    let mut many_body = String::from(
+        "Declaration(Class(:A))\n\
+         Declaration(Class(:B))\n\
+         SubClassOf(:A :B)\n",
+    );
+    for i in 0..24 {
+        let _ = writeln!(&mut many_body, "FunctionalObjectProperty(:fp{i})");
+    }
+    let many = axioms(&many_body);
+
+    for (name, input) in [("single_outside", &single), ("overflow_24_outside", &many)] {
+        let refs: Vec<&AxiomKind> = input.iter().map(|a| &a.kind).collect();
+        // Refuse only the first charge (one-shot refusal): a fallback retry would
+        // silently succeed and recreate the refused diagnostics.
+        let charge_calls = Arc::new(AtomicUsize::new(0));
+        let live_at_plan_start = Arc::new(AtomicUsize::new(0));
+        let peak_at_refusal = Arc::new(AtomicUsize::new(usize::MAX));
+        let live_probe = live_at_plan_start.clone();
+        let calls_cb = charge_calls.clone();
+        let peak_cb = peak_at_refusal.clone();
+        let mut sat = Saturation::default();
+        let (res, total_sample) = measure(|| {
+            with_merge_probe(
+                move |phase| {
+                    if phase == (MergePhase::PlanStart { restarts: 0 }) {
+                        live_probe.store(restart_peak(), Ordering::SeqCst);
+                    }
+                },
+                || {
+                    sat.classify(
+                        &refs,
+                        None,
+                        &Limits {
+                            threads: 1,
+                            rooted: true,
+                            charge: Some(Arc::new(move |_bytes| {
+                                let prev = calls_cb.fetch_add(1, Ordering::SeqCst);
+                                if prev == 0 {
+                                    peak_cb.store(sample().peak, Ordering::SeqCst);
+                                    return false;
+                                }
+                                true
+                            })),
+                            ..Limits::default()
+                        },
+                    )
+                },
+            )
+        });
+        assert!(
+            matches!(res, Err(Error::Memory { .. })),
+            "{name}: refused diagnostic admission must return Error::Memory rather than recreating diagnostics in a fallback, got {res:?}"
+        );
+        assert_eq!(
+            charge_calls.load(Ordering::SeqCst),
+            1,
+            "{name}: diagnostic refusal must not retry or fall back to an unadmitted scan"
+        );
+        let base_live = live_at_plan_start.load(Ordering::SeqCst);
+        let before_refusal = peak_at_refusal
+            .load(Ordering::SeqCst)
+            .saturating_sub(base_live);
+        assert_eq!(
+            before_refusal, 0,
+            "{name}: diagnostic discovery allocated {before_refusal} bytes after PlanStart before admission"
+        );
+        let after_plan_peak = total_sample.peak.saturating_sub(base_live);
+        assert_eq!(
+            after_plan_peak, 0,
+            "{name}: refused diagnostic admission allocated {after_plan_peak} bytes after PlanStart"
+        );
+    }
+
+    // Parallel no-trigger ontology with >16 outside-EL axioms: refusing all charges must
+    // fall back from parallel discovery to zero-allocation serial discovery and then fail
+    // diagnostic admission with zero allocated diagnostic bytes.
+    let mut par_body = String::new();
+    for i in 0..8192 {
+        let _ = writeln!(&mut par_body, "SubClassOf(:C{i} :D{i})");
+    }
+    for i in 0..24 {
+        let _ = writeln!(&mut par_body, "FunctionalObjectProperty(:fp{i})");
+    }
+    let par_input = axioms(&par_body);
+    let par_refs: Vec<&AxiomKind> = par_input.iter().map(|a| &a.kind).collect();
+    let par_calls = Arc::new(AtomicUsize::new(0));
+    let par_live = Arc::new(AtomicUsize::new(0));
+    let par_live_probe = par_live.clone();
+    let par_calls_cb = par_calls.clone();
+    let mut sat_par = Saturation::default();
+    let (res_par, par_sample) = measure(|| {
+        with_merge_probe(
+            move |phase| {
+                if phase == (MergePhase::PlanStart { restarts: 0 }) {
+                    par_live_probe.store(restart_peak(), Ordering::SeqCst);
+                }
+            },
+            || {
+                sat_par.classify(
+                    &par_refs,
+                    None,
+                    &Limits {
+                        threads: 4,
+                        rooted: true,
+                        charge: Some(Arc::new(move |_bytes| {
+                            par_calls_cb.fetch_add(1, Ordering::SeqCst);
+                            false
+                        })),
+                        ..Limits::default()
+                    },
+                )
+            },
+        )
+    });
+    assert!(
+        matches!(res_par, Err(Error::Memory { .. })),
+        "parallel no-trigger refused diagnostic admission must return Error::Memory, got {res_par:?}"
+    );
+    assert!(
+        par_calls.load(Ordering::SeqCst) >= 2,
+        "parallel no-trigger refusal must consult admission for both worker spawn and diagnostics"
+    );
+    let par_delta = par_sample
+        .peak
+        .saturating_sub(par_live.load(Ordering::SeqCst));
+    assert_eq!(
+        par_delta, 0,
+        "parallel no-trigger refusal allocated {par_delta} bytes after PlanStart"
+    );
+}
+
+/// Item 823 Round 4 P1: still-live outside-EL diagnostics collected by
+/// `scan_outside_el_admitted` remain live through normalization, index construction, and
+/// report construction until dropped after `build_with` returns. Their retained vector
+/// and string capacities must be carried in the builder's floor so combined live memory
+/// cannot exceed `max_memory` or `charge` pool grants at a cap between the separate scan
+/// and build peaks and the combined overlap peak.
+#[test]
+fn rooted_no_trigger_live_outside_diagnostics_count_in_build_floor_and_report_overlap() {
+    use std::fmt::Write;
+
+    let mut body = String::from(
+        "Declaration(Class(:A))\n\
+         Declaration(Class(:B))\n\
+         SubClassOf(:A :B)\n",
+    );
+    for i in 0..2000 {
+        let n = i + 2;
+        let _ = writeln!(
+            &mut body,
+            "SubClassOf(:A ObjectExactCardinality({n} :p0 :B))"
+        );
+    }
+    let input = axioms(&body);
+    let refs: Vec<&AxiomKind> = input.iter().map(|a| &a.kind).collect();
+
+    // Compute exact live diagnostic vector + string capacities retained by `outside`.
+    let mut outside_count = 0usize;
+    let mut str_bytes = 0usize;
+    let mut visited = 0usize;
+    for &k in &refs {
+        if let Some(broken) =
+            crate::profiles::el_first_polled(k, RANGE_POLL_STEP, &mut visited, &mut || {
+                Ok::<(), Error>(())
+            })
+            .unwrap()
+        {
+            outside_count += 1;
+            str_bytes += broken.rule_len() + broken.msg_len();
+        }
+    }
+    assert_eq!(outside_count, 2000);
+    let mut vec_cap = 0usize;
+    let mut prev_cap = 0usize;
+    for n in 0..outside_count {
+        if n == vec_cap {
+            prev_cap = vec_cap;
+            vec_cap = (vec_cap * 2).max(8);
+        }
+    }
+    let entry_size = std::mem::size_of::<(usize, (String, String))>();
+    let outside_live_bytes = vec_cap * entry_size + str_bytes;
+    let scan_realloc_peak = (prev_cap + vec_cap) * entry_size + str_bytes;
+
+    // Unbounded baseline to measure the constructed exclusion report and total peak/charges.
+    let unbounded_charged = Arc::new(AtomicUsize::new(0));
+    let unbounded_cb = unbounded_charged.clone();
+    let mut base_sat = Saturation::default();
+    let base_out = base_sat
+        .classify(
+            &refs,
+            None,
+            &Limits {
+                threads: 1,
+                rooted: true,
+                counting: false,
+                cover_later: true,
+                charge: Some(Arc::new(move |bytes| {
+                    unbounded_cb.fetch_add(bytes, Ordering::SeqCst);
+                    true
+                })),
+                ..Limits::default()
+            },
+        )
+        .expect("unbounded classification must succeed");
+    assert_eq!(base_out.stats.outside_el.taken, 0);
+    assert_eq!(base_sat.excluded.len(), 2000);
+    let report_bytes = excluded_copy_bytes(&base_sat.excluded);
+
+    // Pick a cap strictly above both separate peaks (`scan_realloc_peak` and the build's
+    // standalone report/index estimate) and strictly below the combined overlap
+    // (`outside_live_bytes + report_bytes`).
+    let overlap_cap = report_bytes + outside_live_bytes / 2;
+    assert!(
+        overlap_cap > scan_realloc_peak + 64 * 1024,
+        "overlap_cap={overlap_cap} must comfortably admit the diagnostic scan (scan_realloc_peak={scan_realloc_peak})"
+    );
+    assert!(
+        overlap_cap < report_bytes + outside_live_bytes,
+        "overlap_cap={overlap_cap} must stay below combined live diagnostics + report ({})",
+        report_bytes + outside_live_bytes
+    );
+
+    assert!(
+        base_out.stats.peak_memory >= report_bytes + outside_live_bytes,
+        "unbounded peak_memory ({}) must include simultaneous live diagnostics ({outside_live_bytes}) and report ({report_bytes})",
+        base_out.stats.peak_memory
+    );
+    assert!(
+        unbounded_charged.load(Ordering::SeqCst) >= report_bytes + outside_live_bytes,
+        "unbounded pool charges ({}) must include simultaneous live diagnostics ({outside_live_bytes}) and report ({report_bytes})",
+        unbounded_charged.load(Ordering::SeqCst)
+    );
+
+    // 1. Hard `max_memory` cap at `overlap_cap`: scan must be admitted, then build/report
+    //    must refuse with `Error::Memory` before replacing `sat_max.excluded`.
+    let max_mem_charged = Arc::new(AtomicUsize::new(0));
+    let max_mem_cb = max_mem_charged.clone();
+    let mut sat_max = Saturation::default();
+    let res_max = sat_max.classify(
+        &refs,
+        None,
+        &Limits {
+            threads: 1,
+            rooted: true,
+            counting: false,
+            cover_later: true,
+            max_memory: Some(overlap_cap),
+            charge: Some(Arc::new(move |bytes| {
+                max_mem_cb.fetch_add(bytes, Ordering::SeqCst);
+                true
+            })),
+            ..Limits::default()
+        },
+    );
+    assert!(
+        matches!(res_max, Err(Error::Memory { .. })),
+        "max_memory={overlap_cap} must refuse combined live diagnostics + build/report overlap, got {res_max:?}"
+    );
+    assert!(
+        sat_max.excluded.is_empty(),
+        "report must not be published when build/report overlap refuses on max_memory"
+    );
+    assert!(
+        max_mem_charged.load(Ordering::SeqCst) >= outside_live_bytes,
+        "scan must have been admitted ({} >= {outside_live_bytes}) before the build/report overlap refused",
+        max_mem_charged.load(Ordering::SeqCst)
+    );
+
+    // 2. Pool `charge` cap at `overlap_cap` (with `max_memory: None`): scan must be
+    //    admitted, then the later build/report grant must be refused by the pool.
+    let pool_granted = Arc::new(AtomicUsize::new(0));
+    let pool_refused = Arc::new(AtomicUsize::new(0));
+    let granted_cb = pool_granted.clone();
+    let refused_cb = pool_refused.clone();
+    let mut sat_pool = Saturation::default();
+    let res_pool = sat_pool.classify(
+        &refs,
+        None,
+        &Limits {
+            threads: 1,
+            rooted: true,
+            counting: false,
+            cover_later: true,
+            max_memory: None,
+            charge: Some(Arc::new(move |bytes| {
+                let mut cur = granted_cb.load(Ordering::SeqCst);
+                loop {
+                    let Some(next) = cur.checked_add(bytes) else {
+                        refused_cb.fetch_add(1, Ordering::SeqCst);
+                        return false;
+                    };
+                    if next > overlap_cap {
+                        refused_cb.fetch_add(1, Ordering::SeqCst);
+                        return false;
+                    }
+                    match granted_cb.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            })),
+            ..Limits::default()
+        },
+    );
+    assert!(
+        matches!(res_pool, Err(Error::Memory { .. })),
+        "pool cap {overlap_cap} must refuse combined live diagnostics + build/report overlap, got {res_pool:?}"
+    );
+    assert!(
+        sat_pool.excluded.is_empty(),
+        "report must not be published when build/report overlap refuses on pool charge"
+    );
+    assert!(
+        pool_granted.load(Ordering::SeqCst) >= outside_live_bytes,
+        "pool must have admitted the scan ({} >= {outside_live_bytes}) before refusing the build/report overlap",
+        pool_granted.load(Ordering::SeqCst)
+    );
+    assert!(
+        pool_refused.load(Ordering::SeqCst) >= 1,
+        "pool callback must refuse the overlapping build/report grant"
+    );
+    assert!(
+        pool_granted.load(Ordering::SeqCst) <= overlap_cap,
+        "total pool grants ({}) must never exceed overlap_cap ({overlap_cap})",
+        pool_granted.load(Ordering::SeqCst)
+    );
+}
+
+/// Item 823 Round 4 P2: on a large, pure-EL incremental classification with retained
+/// classes and object roles, parallel worker admission in `scan_for_planner` must
+/// cooperatively poll cancellation during its retained-state estimate rather than walking
+/// the entire retained index and context table unpolled before the first scan poll.
+#[test]
+fn rooted_parallel_retained_pure_el_worker_admission_polls_cancellation() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use std::fmt::Write;
+
+    let mut body = String::new();
+    for i in 0..2500 {
+        let _ = writeln!(&mut body, "SubClassOf(:C{i:04} :D{i:04})");
+    }
+    for i in 0..2500 {
+        let _ = writeln!(&mut body, "SubObjectPropertyOf(:r{i:04} :s{i:04})");
+    }
+    let base = axioms(&body);
+    let base_refs: Vec<&AxiomKind> = base.iter().map(|a| &a.kind).collect();
+
+    let mut sat = Saturation::default();
+    let initial = sat
+        .classify(
+            &base_refs,
+            None,
+            &Limits {
+                threads: 4,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .expect("initial pure-EL classification must succeed");
+    assert!(initial.consistent);
+    assert!(
+        sat.index.is_some(),
+        "classifier must retain its index for the incremental edit"
+    );
+    assert!(
+        sat.ctx.len() >= 5000,
+        "expected >= 5000 retained contexts, got {}",
+        sat.ctx.len()
+    );
+
+    // Direct parity and bounded-tick verification on the retained state.
+    let exact_live = sat.pre_plan_live_bytes(0);
+    let mut noop_ticks = 0usize;
+    let polled_live = sat
+        .pre_plan_live_bytes_with_tick(0, &mut |w| {
+            noop_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("uninterrupted polled retained-state estimate must succeed");
+    assert_eq!(polled_live, exact_live);
+    assert!(
+        noop_ticks > RANGE_POLL_STEP,
+        "expected > {RANGE_POLL_STEP} ticks across retained roles and contexts, got {noop_ticks}"
+    );
+    let mut stop_ticks = 0usize;
+    let stopped = sat.pre_plan_live_bytes_with_tick(0, &mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+
+    let added = axioms("SubClassOf(:Fresh :D0000)");
+    let added_refs: Vec<&AxiomKind> = added.iter().map(|a| &a.kind).collect();
+    let mut edited_refs = base_refs.clone();
+    edited_refs.extend_from_slice(&added_refs);
+    let changes = Changes {
+        added: &added_refs,
+        removed: &[],
+    };
+
+    let plan_started = Arc::new(AtomicBool::new(false));
+    let polls_after_plan_start = Arc::new(AtomicUsize::new(0));
+    let charges_after_plan_start = Arc::new(AtomicUsize::new(0));
+    let phases: Arc<parking_lot::Mutex<Vec<MergePhase>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+    let started_probe = plan_started.clone();
+    let phases_probe = phases.clone();
+    let started_cancel = plan_started.clone();
+    let polls_cancel = polls_after_plan_start.clone();
+    let started_charge = plan_started.clone();
+    let charges_cb = charges_after_plan_start.clone();
+
+    let res = with_merge_probe(
+        move |phase| {
+            if phase == (MergePhase::PlanStart { restarts: 0 }) {
+                started_probe.store(true, Ordering::SeqCst);
+            }
+            phases_probe.lock().push(phase);
+        },
+        || {
+            sat.classify(
+                &edited_refs,
+                Some(changes),
+                &Limits {
+                    threads: 4,
+                    rooted: true,
+                    cancelled: Some(Arc::new(move || {
+                        if started_cancel.load(Ordering::SeqCst) {
+                            // Allow the initial `poll(limits)` right after `PlanStart`,
+                            // then cancel on the next poll inside worker admission's
+                            // retained-state estimate.
+                            polls_cancel.fetch_add(1, Ordering::SeqCst) >= 1
+                        } else {
+                            false
+                        }
+                    })),
+                    charge: Some(Arc::new(move |_bytes| {
+                        if started_charge.load(Ordering::SeqCst) {
+                            charges_cb.fetch_add(1, Ordering::SeqCst);
+                        }
+                        true
+                    })),
+                    ..Limits::default()
+                },
+            )
+        },
+    );
+
+    assert!(
+        matches!(res, Err(Error::Cancelled)),
+        "cancellation during retained-state parallel worker admission must return Error::Cancelled, got {res:?}"
+    );
+    assert_eq!(
+        charges_after_plan_start.load(Ordering::SeqCst),
+        0,
+        "cancellation must fire during the retained-state estimate before worker admission charges the pool or spawns workers"
+    );
+    let trace = phases.lock().clone();
+    assert!(
+        trace.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::PollErr,
+        }),
+        "expected PlanDone(PollErr) on cancellation during worker admission; trace={trace:?}"
+    );
+}
+
+/// Helper for Round 5 P2 fail-first tests: runs a parallel rooted incremental edit over a
+/// retained `Saturation` and cancels on the first poll after the initial `PlanStart` poll,
+/// asserting that cancellation fires during `pre_plan_live_bytes_poll` before worker
+/// admission charges the pool or spawns workers.
+fn assert_parallel_worker_admission_cancels_before_grant(
+    sat: &mut Saturation,
+    base_refs: &[&AxiomKind],
+    label: &str,
+) {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+
+    let pad_target = MIN_AXIOMS + 64;
+    let pad_needed = pad_target.saturating_sub(base_refs.len());
+    let mut pad_body = String::from("SubClassOf(:Fresh :B)\n");
+    for _ in 0..pad_needed {
+        pad_body.push_str("Declaration(Class(:A))\n");
+    }
+    let added = axioms(&pad_body);
+    let added_refs: Vec<&AxiomKind> = added.iter().map(|a| &a.kind).collect();
+    let mut edited_refs = base_refs.to_vec();
+    edited_refs.extend_from_slice(&added_refs);
+    assert!(
+        edited_refs.len() > MIN_AXIOMS,
+        "{label}: edited axiom count {} must exceed MIN_AXIOMS ({MIN_AXIOMS}) to enter parallel worker admission",
+        edited_refs.len()
+    );
+    let changes = Changes {
+        added: &added_refs,
+        removed: &[],
+    };
+
+    let plan_started = Arc::new(AtomicBool::new(false));
+    let polls_after_plan_start = Arc::new(AtomicUsize::new(0));
+    let charges_after_plan_start = Arc::new(AtomicUsize::new(0));
+    let phases: Arc<parking_lot::Mutex<Vec<MergePhase>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+    let started_probe = plan_started.clone();
+    let phases_probe = phases.clone();
+    let started_cancel = plan_started.clone();
+    let polls_cancel = polls_after_plan_start.clone();
+    let started_charge = plan_started.clone();
+    let charges_cb = charges_after_plan_start.clone();
+
+    let res = with_merge_probe(
+        move |phase| {
+            if phase == (MergePhase::PlanStart { restarts: 0 }) {
+                started_probe.store(true, Ordering::SeqCst);
+            }
+            phases_probe.lock().push(phase);
+        },
+        || {
+            sat.classify(
+                &edited_refs,
+                Some(changes),
+                &Limits {
+                    threads: 4,
+                    rooted: true,
+                    cancelled: Some(Arc::new(move || {
+                        if started_cancel.load(Ordering::SeqCst) {
+                            polls_cancel.fetch_add(1, Ordering::SeqCst) >= 1
+                        } else {
+                            false
+                        }
+                    })),
+                    charge: Some(Arc::new(move |_bytes| {
+                        if started_charge.load(Ordering::SeqCst) {
+                            charges_cb.fetch_add(1, Ordering::SeqCst);
+                        }
+                        true
+                    })),
+                    ..Limits::default()
+                },
+            )
+        },
+    );
+
+    assert!(
+        matches!(res, Err(Error::Cancelled)),
+        "{label}: cancellation during retained-state parallel worker admission must return Error::Cancelled, got {res:?}"
+    );
+    assert_eq!(
+        charges_after_plan_start.load(Ordering::SeqCst),
+        0,
+        "{label}: cancellation must fire during pre_plan_live_bytes_poll before worker admission charges the pool"
+    );
+    let trace = phases.lock().clone();
+    assert!(
+        trace.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::PollErr,
+        }),
+        "{label}: expected PlanDone(PollErr) on cancellation during worker admission; trace={trace:?}"
+    );
+}
+
+/// Item 823 Round 5 P2: a retained datatype index whose `comps` map records hundreds of
+/// non-checker data properties (activated by one `rdf:langString` range) must tick the
+/// shared `pre_plan_live_bytes_poll` counter through `Comps::bytes_poll` and cancel before
+/// any parallel worker grant.
+#[test]
+fn rooted_parallel_retained_nested_dt_comps_polls_cancellation() {
+    use std::fmt::Write;
+
+    let mut body = String::from("SubClassOf(:A :B)\nDataPropertyRange(:p_trig rdf:langString)\n");
+    let extra_props = 400usize;
+    for i in 0..extra_props {
+        let _ = writeln!(&mut body, "SubDataPropertyOf(:p{i:04} :p_hub)");
+    }
+    let base = axioms(&body);
+    let base_refs: Vec<&AxiomKind> = base.iter().map(|a| &a.kind).collect();
+
+    let mut sat = Saturation::default();
+    let initial = sat
+        .classify(
+            &base_refs,
+            None,
+            &Limits {
+                threads: 4,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .expect("initial classification with retained DtIx must succeed");
+    assert!(initial.consistent);
+    let dt = sat
+        .index
+        .as_ref()
+        .and_then(|ix| ix.dt.as_deref())
+        .expect("rdf:langString range must activate and retain DtIx");
+    assert!(
+        sat.ctx.len() < 100,
+        "fixture should stay small outside DtIx.comps; got {} contexts",
+        sat.ctx.len()
+    );
+
+    let mut dt_ticks = 0usize;
+    let dt_polled = dt
+        .bytes_poll(&mut |w| {
+            dt_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("DtIx::bytes_poll must succeed");
+    let dt_unpolled = dt.bytes();
+
+    let exact_live = sat.pre_plan_live_bytes(0);
+    let mut total_ticks = 0usize;
+    let polled_live = sat
+        .pre_plan_live_bytes_with_tick(0, &mut |w| {
+            total_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("pre_plan_live_bytes_with_tick must succeed");
+    let mut stop_ticks = 0usize;
+    let stopped = sat.pre_plan_live_bytes_with_tick(0, &mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+
+    assert_parallel_worker_admission_cancels_before_grant(&mut sat, &base_refs, "DtIx.comps");
+
+    assert_eq!(dt_polled, dt_unpolled);
+    assert!(
+        dt_ticks > extra_props,
+        "DtIx::bytes_poll must tick across comps entries (expected > {extra_props}, got {dt_ticks})",
+    );
+    assert_eq!(polled_live, exact_live);
+    assert!(
+        total_ticks >= RANGE_POLL_STEP,
+        "expected >= {RANGE_POLL_STEP} shared ticks with DtIx.comps included, got {total_ticks}"
+    );
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+}
+
+/// Item 823 Round 5 P2: a retained `ElDeps` entry whose `WorldDep::watched_keys` holds
+/// many keys must tick the shared `pre_plan_live_bytes_poll` counter through
+/// `WorldDep::bytes_poll` and cancel before any parallel worker grant.
+#[test]
+fn rooted_parallel_retained_nested_world_dep_polls_cancellation() {
+    let base = axioms("SubClassOf(:A :B)");
+    let base_refs: Vec<&AxiomKind> = base.iter().map(|a| &a.kind).collect();
+
+    let mut sat = Saturation::default();
+    let initial = sat
+        .classify(
+            &base_refs,
+            None,
+            &Limits {
+                threads: 4,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .expect("initial classification must succeed");
+    assert!(initial.consistent);
+
+    let key_count = RANGE_POLL_STEP + 512;
+    let dep = world::WorldDep {
+        watched_keys: (0..key_count as u32)
+            .map(|i| index::Key {
+                class: i,
+                objects: vec![i],
+                data: Vec::new(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut world_dep_ticks = 0usize;
+    let world_dep_polled = dep
+        .bytes_poll(&mut |w| {
+            world_dep_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("WorldDep::bytes_poll must succeed");
+    assert_eq!(world_dep_polled, dep.bytes());
+    assert_eq!(world_dep_ticks, key_count);
+    sat.el_deps.phase2_ran = true;
+    sat.el_deps.world_deps.insert(0, dep);
+
+    let mut deps_ticks = 0usize;
+    let deps_polled = sat
+        .el_deps
+        .bytes_poll(&mut |w| {
+            deps_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("ElDeps::bytes_poll must succeed");
+    let deps_unpolled = sat.el_deps.bytes();
+
+    let exact_live = sat.pre_plan_live_bytes(0);
+    let polled_live = sat
+        .pre_plan_live_bytes_with_tick(0, &mut |_| Ok::<(), Error>(()))
+        .unwrap();
+    let mut stop_ticks = 0usize;
+    let stopped = sat.pre_plan_live_bytes_with_tick(0, &mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+
+    assert_parallel_worker_admission_cancels_before_grant(
+        &mut sat,
+        &base_refs,
+        "WorldDep.watched_keys",
+    );
+
+    assert_eq!(deps_polled, deps_unpolled);
+    assert!(
+        deps_ticks >= key_count,
+        "ElDeps::bytes_poll must tick across WorldDep.watched_keys (expected >= {key_count}, got {deps_ticks})"
+    );
+    assert_eq!(polled_live, exact_live);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+}
+
+/// Item 823 Round 5 P2: retained Tier D context state (`DlSt::pred_in` and
+/// `DlSt::promoted`) must tick the shared `pre_plan_live_bytes_poll` counter through
+/// `Extra::bytes_poll` -> `DlSt::bytes_poll` and cancel before any parallel worker grant.
+#[test]
+fn rooted_parallel_retained_nested_dl_st_polls_cancellation() {
+    let base = axioms("SubClassOf(:A :B)");
+    let base_refs: Vec<&AxiomKind> = base.iter().map(|a| &a.kind).collect();
+
+    let mut sat = Saturation::default();
+    let initial = sat
+        .classify(
+            &base_refs,
+            None,
+            &Limits {
+                threads: 4,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .expect("initial classification must succeed");
+    assert!(initial.consistent);
+
+    let entries = RANGE_POLL_STEP + 64;
+    let mut dl_st = dl_rules::DlSt::default();
+    for i in 0..entries as u32 {
+        dl_st.pred_in.insert(i, vec![i]);
+        dl_st.promoted.insert(vec![Lit::x(i)].into_boxed_slice());
+    }
+
+    let ctx_slot = sat
+        .ctx
+        .iter()
+        .find_map(|c| c.get())
+        .expect("retained classification must hold at least one initialized context");
+    let (st_polled, st_unpolled, st_ticks) = {
+        let mut st = ctx_slot.st.lock();
+        st.extra().dl = Some(Box::new(dl_st));
+        let mut st_ticks = 0usize;
+        let st_polled = st
+            .bytes_poll(&mut |w| {
+                st_ticks += w;
+                Ok::<(), Error>(())
+            })
+            .expect("State::bytes_poll must succeed");
+        (st_polled, st.bytes(), st_ticks)
+    };
+
+    let exact_live = sat.pre_plan_live_bytes(0);
+    let polled_live = sat
+        .pre_plan_live_bytes_with_tick(0, &mut |_| Ok::<(), Error>(()))
+        .unwrap();
+    let mut stop_ticks = 0usize;
+    let stopped = sat.pre_plan_live_bytes_with_tick(0, &mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+
+    assert_parallel_worker_admission_cancels_before_grant(&mut sat, &base_refs, "DlSt");
+
+    assert_eq!(st_polled, st_unpolled);
+    assert!(
+        st_ticks >= 2 * entries,
+        "State::bytes_poll must tick across DlSt.pred_in and DlSt.promoted (expected >= {}, got {st_ticks})",
+        2 * entries
+    );
+    assert_eq!(polled_live, exact_live);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+}
+
+/// Item 823 Round 5 P2: retained Tier D index lazy-head and guard tables (`DlIx::lazy`
+/// and `DlIx::lazy_by_guard`) must tick the shared `pre_plan_live_bytes_poll` counter
+/// through `DlIx::bytes_poll` and cancel before any parallel worker grant.
+#[test]
+fn rooted_parallel_retained_nested_dl_ix_lazy_polls_cancellation() {
+    let base = axioms("SubClassOf(:A :B)\nSubObjectPropertyOf(:r :s)");
+    let base_refs: Vec<&AxiomKind> = base.iter().map(|a| &a.kind).collect();
+
+    let mut sat = Saturation::default();
+    let initial = sat
+        .classify(
+            &base_refs,
+            None,
+            &Limits {
+                threads: 4,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .expect("initial classification must succeed");
+    assert!(initial.consistent);
+
+    let entries = RANGE_POLL_STEP + 64;
+    let mut dl_ax = dl_norm::DlAx {
+        counting: true,
+        ..Default::default()
+    };
+    for i in 0..entries as u32 {
+        dl_ax
+            .lazy
+            .push((Some(i + 10), 1, 0, index::TOP, vec![i + 20]));
+    }
+    let dl_ix = {
+        let ix = sat.index.as_ref().expect("retained index");
+        dl_rules::DlIx::new(&dl_ax, &[], ix, sat.ctx.len())
+    };
+    let mut dl_ticks = 0usize;
+    let dl_polled = dl_ix
+        .bytes_poll(&mut |w| {
+            dl_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("DlIx::bytes_poll must succeed");
+    let dl_unpolled = dl_ix
+        .bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+        .unwrap();
+
+    sat.index.as_mut().expect("retained index").dl = Some(Box::new(dl_ix));
+
+    let exact_live = sat.pre_plan_live_bytes(0);
+    let polled_live = sat
+        .pre_plan_live_bytes_with_tick(0, &mut |_| Ok::<(), Error>(()))
+        .unwrap();
+    let mut stop_ticks = 0usize;
+    let stopped = sat.pre_plan_live_bytes_with_tick(0, &mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+
+    assert_parallel_worker_admission_cancels_before_grant(
+        &mut sat,
+        &base_refs,
+        "DlIx.lazy+lazy_by_guard",
+    );
+
+    assert_eq!(dl_polled, dl_unpolled);
+    assert!(
+        dl_ticks >= 2 * entries,
+        "DlIx::bytes_poll must tick across lazy and lazy_by_guard (expected >= {}, got {dl_ticks})",
+        2 * entries
+    );
+    assert_eq!(polled_live, exact_live);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+}
+
+/// Audit coverage: when an `Interner` still holds a `DtRun` with many data-property
+/// components, `Interner::bytes_poll` must thread `tick` through `DtRun::bytes_poll`
+/// while preserving byte-count parity with `Interner::bytes`.
+#[test]
+fn interner_bytes_poll_ticks_across_dt_run_and_matches_bytes() {
+    use std::fmt::Write;
+
+    let mut body = String::from("DataPropertyRange(:p_trig rdf:langString)\n");
+    let extra_props = RANGE_POLL_STEP + 64;
+    for i in 0..extra_props {
+        let _ = writeln!(&mut body, "SubDataPropertyOf(:p{i:04} :p_hub)");
+    }
+    let ax = axioms(&body);
+    let refs: Vec<&AxiomKind> = ax.iter().map(|a| &a.kind).collect();
+
+    let defs = super::dtcheck::range::Defs::default();
+    let comps = super::dtcheck::comp::Comps::of(&refs, &defs, &|| false)
+        .expect("Comps::of must build component map");
+    let mut it = Interner::new();
+    it.dt_run = Some(Box::new(super::dtcheck::atoms::DtRun {
+        comps,
+        defs,
+        stop: super::dtcheck::atoms::Stop::default(),
+        budget: None,
+        stopped: None,
+    }));
+
+    let dt_run = it.dt_run.as_deref().expect("retained dt_run");
+    let mut run_ticks = 0usize;
+    let run_polled = dt_run
+        .bytes_poll(&mut |w| {
+            run_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("DtRun::bytes_poll must succeed");
+    assert_eq!(run_polled, dt_run.bytes());
+    assert!(run_ticks > extra_props);
+
+    let mut ticks = 0usize;
+    let polled = it
+        .bytes_poll(&mut |w| {
+            ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("Interner::bytes_poll must succeed");
+    assert_eq!(polled, it.bytes());
+    assert!(
+        ticks > extra_props,
+        "Interner::bytes_poll must tick across DtRun comps (expected > {extra_props}, got {ticks})",
+    );
+
+    let mut stop_ticks = 0usize;
+    let stopped = it.bytes_poll(&mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
 }

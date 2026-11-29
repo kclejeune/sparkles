@@ -158,8 +158,17 @@ impl DtRun {
         self.defs.memo_bytes()
     }
 
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         self.static_bytes().saturating_add(self.memo_bytes())
+    }
+
+    /// Retained bytes of the component, definition, and conversion memo tables, ticking
+    /// `tick` for each component key, definition, and definition range AST node.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        Ok(self
+            .static_bytes_poll(&mut || tick(1))?
+            .saturating_add(self.memo_bytes()))
     }
 
     fn admit_with<T>(

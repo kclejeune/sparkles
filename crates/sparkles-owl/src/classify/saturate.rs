@@ -492,39 +492,51 @@ pub struct Group {
 }
 
 impl Extra {
-    fn bytes(&self) -> usize {
-        std::mem::size_of::<Extra>()
+    fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = std::mem::size_of::<Extra>()
             + self.noms.capacity() * 4
             + self.members.bytes()
             + self.links.capacity() * 8
-            + self
-                .groups
-                .iter()
-                .map(|g| (g.funs.capacity() + g.roles.capacity()) * 4 + g.val.owned_bytes())
-                .sum::<usize>()
             + self.groups.capacity() * std::mem::size_of::<Group>()
             + self.horn.bytes()
-            + self.dl.as_ref().map_or(0, |d| d.bytes())
-            + self.dt.capacity() * std::mem::size_of::<super::dt_sat::DtSt>()
-            + self
-                .dt
-                .iter()
-                .map(|s| s.held.capacity() * std::mem::size_of::<Ex>())
-                .sum::<usize>()
+            + self.dl.as_ref().map_or(Ok(0), |d| d.bytes_poll(tick))?
+            + self.dt.capacity() * std::mem::size_of::<super::dt_sat::DtSt>();
+        for g in &self.groups {
+            tick(1)?;
+            total += (g.funs.capacity() + g.roles.capacity()) * 4 + g.val.owned_bytes();
+        }
+        for s in &self.dt {
+            tick(1)?;
+            total += s.held.capacity() * std::mem::size_of::<Ex>();
+        }
+        Ok(total)
     }
 }
 
 impl State {
     /// The bytes the state's tables and lists take, roughly.
     pub fn bytes(&self) -> usize {
-        self.subs.bytes()
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Cooperatively polled variant of [`State::bytes`], ticking `tick` across variable
+    /// per-context lists.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = self.subs.bytes()
             + self.props.capacity() * 8
             + self.back.capacity() * std::mem::size_of::<(Role, Small<Ex>)>()
-            + self.back.iter().map(|(_, v)| v.bytes()).sum::<usize>()
             + self.fwd.bytes()
             + table_bytes(self.disj.capacity(), 8)
-            + self.loops.capacity() * 4
-            + self.extra.as_ref().map_or(0, |x| x.bytes())
+            + self.loops.capacity() * 4;
+        for (_, v) in &self.back {
+            tick(1)?;
+            total += v.bytes();
+        }
+        if let Some(x) = &self.extra {
+            total += x.bytes_poll(tick)?;
+        }
+        Ok(total)
     }
 
     pub fn extra(&mut self) -> &mut Extra {
@@ -3880,11 +3892,23 @@ impl Dynamic {
 
     /// Tables/cores and the states of initialized contexts, without creating any.
     pub fn retained_bytes(&self) -> usize {
-        self.bytes()
-            + (0..self.len() as Ex)
-                .filter_map(|i| self.slot(self.base + i).ctx.get())
-                .map(|c| c.st.lock().bytes())
-                .sum::<usize>()
+        self.retained_bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Cooperatively polled variant of [`Dynamic::retained_bytes`].
+    pub fn retained_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let mut total = self.bytes();
+        for i in 0..self.len() as Ex {
+            tick(1)?;
+            if let Some(c) = self.slot(self.base + i).ctx.get() {
+                total += c.st.lock().bytes_poll(tick)?;
+            }
+        }
+        Ok(total)
     }
 }
 

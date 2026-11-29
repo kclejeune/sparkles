@@ -319,7 +319,12 @@ fn an_anonymous_individual_keeps_the_disjunctive_rules_from_a_run_that_is_not_ro
                 ClassAssertion(:E _:x)";
     let ax = axioms(body);
     let mut k = Classifier::of(&ax);
-    let out = k.classify(&Limits::default()).unwrap();
+    let out = k
+        .classify(&Limits {
+            rooted: false,
+            ..Limits::default()
+        })
+        .unwrap();
     assert!(!out.taxonomy.is_subclass(&c("A"), &c("D")));
     assert_eq!(k.excluded().len(), 1);
     assert!(matches!(k.excluded()[0].axiom, AxiomKind::SubClassOf(..)));

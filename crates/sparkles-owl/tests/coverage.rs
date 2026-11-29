@@ -47,12 +47,16 @@ SubClassOf(:A ObjectSomeValuesFrom(:s ObjectOneOf(:u)))
 
 #[test]
 fn a_run_that_leaves_an_axiom_out_is_not_complete_and_names_the_classes_it_reaches() {
+    let unrooted = Limits {
+        rooted: false,
+        ..Limits::default()
+    };
     for (body, missed, incomplete) in [
         (IRL1, ("K", "Ans"), vec![c("K"), c("S")]),
         (M1, ("A", "H"), vec![c("A")]),
     ] {
         let mut k = Classifier::of(&axioms(body));
-        let out = k.classify(&Limits::default()).unwrap();
+        let out = k.classify(&unrooted).unwrap();
         assert!(!k.excluded().is_empty());
         assert!(!out.taxonomy.is_subclass(&c(missed.0), &c(missed.1)));
         assert!(!out.complete);
@@ -79,11 +83,15 @@ fn a_run_that_takes_everything_is_complete() {
 
 #[test]
 fn a_strict_run_refuses_to_leave_an_axiom_out() {
+    let unrooted = Limits {
+        rooted: false,
+        ..Limits::default()
+    };
     let mut k = Classifier::of(&axioms(M1));
     let e = k
         .classify(&Limits {
             strict: true,
-            ..Limits::default()
+            ..unrooted.clone()
         })
         .unwrap_err();
     let Error::Incomplete(excluded) = &e else {
@@ -102,7 +110,7 @@ fn a_strict_run_refuses_to_leave_an_axiom_out() {
     );
     assert!(m.contains("OWL 2 Profiles"), "{m}");
     // the classifier keeps the run, and a run that is not strict answers
-    let out = k.classify(&Limits::default()).unwrap();
+    let out = k.classify(&unrooted).unwrap();
     assert!(!out.complete);
     // so does a saturation of the caller's axioms
     let ax = axioms(M1);
@@ -114,12 +122,12 @@ fn a_strict_run_refuses_to_leave_an_axiom_out() {
             None,
             &Limits {
                 strict: true,
-                ..Limits::default()
+                ..unrooted.clone()
             },
         )
         .unwrap_err();
     assert!(matches!(e, Error::Incomplete(_)));
-    let out = s.classify(&kinds, None, &Limits::default()).unwrap();
+    let out = s.classify(&kinds, None, &unrooted).unwrap();
     assert_eq!(out.incomplete, [c("A")]);
 }
 
@@ -145,6 +153,7 @@ fn a_run_without_the_modules_pass_leaves_every_class_incomplete() {
     let mut k = Classifier::of(&axioms(M1));
     let out = k
         .classify(&Limits {
+            rooted: false,
             coverage: false,
             ..Limits::default()
         })
@@ -156,6 +165,7 @@ fn a_run_without_the_modules_pass_leaves_every_class_incomplete() {
     // a bound of no work decides nothing, and says so
     let out = k
         .classify(&Limits {
+            rooted: false,
             coverage_work: Some(0),
             ..Limits::default()
         })

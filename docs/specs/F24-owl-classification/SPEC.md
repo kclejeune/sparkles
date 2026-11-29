@@ -77,6 +77,59 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+Item 823 turns rooted classification on by default. `Limits::default()` sets `rooted` to
+`true` unless `SPARKLES_ROOTED=0` is set in the environment, `el_classify` and
+`incremental_classify` take `--no-rooted`, and `rooted: false` stays available for
+differential comparison until item 1430 consolidates the switches. Default rooted runs keep
+`AttemptProvenance::OriginalDefault` rather than `Ineligible` so item 663's named-domain
+top-property projection stays active on the default path when no disjunctive rewrite runs.
+
+On Boat worker `bx_azx7qhs7`, four-thread release `el_classify` runs built from commit
+`65d0e0e2` (tree `4ea2de5d`, Rust 1.99.1 and Boxington) across all 206 readable
+unsealed ORE 2015 DL development files (`ore_ont_9881` fails to parse in both arms; 120 files
+name individuals, nominals, keys or value restrictions) show five files becoming complete
+under the default (`ore_ont_10321`, `ore_ont_10362`, `ore_ont_15803`, `ore_ont_5857` and
+`ore_ont_9904`), zero files losing completeness, and two files (`ore_ont_3250` and
+`ore_ont_10006`) taking more axioms soundly without completing. Across the 96
+HermiT 1.4.5.519-completed development files with individuals or changed answers, all 49
+complete Sparkles runs match HermiT exactly (65 of 96 match exactly overall including 16 of
+47 partial runs), and all 96 produce zero unsound extra subsumptions, zero extra
+unsatisfiable classes and zero false inconsistencies (raw summary in
+`.artifacts/lanes/wc-823-rooted-default/ore-dev-hermit-summary.json`). `ore_ont_15803` times
+out in HermiT at 120 s on Boat, completes all 398,583 classes, and matches the current
+`--no-rooted` taxonomy byte for byte; separately, the earlier factored-key benchmark record in
+[EL classification results](../../benchmarks/el-classification/RESULTS.md#factored-object-keys-in-rooted-classification)
+confirmed semantic HermiT-exact taxonomy equality (named subsumption, equivalence, bottom
+classes and consistency) on earlier builds. Across 3,040 fresh generated fixtures (250 per family across 12 families plus
+40 hand cases, seed `8232026`, raw report in
+`.artifacts/lanes/wc-823-rooted-default/gen3000-report.json`), all 2,554 complete Sparkles
+runs match HermiT 1.4.5.519 exactly (2,891 of 3,019 exact overall including 337 of 465
+partial runs), and all 3,019 HermiT-completed cases produce zero unsound extra subsumptions,
+zero extra unsatisfiable classes and zero false inconsistencies, alongside all `shoi`,
+nominal, `dl_nom`, `dl_root`, `dl603`, `dl712`, `dl897`, `dl1324`, `dl_repair_bounds` and
+`horn_ranges` test suites. All 361 EL runs (298 `ore-el` files, 59 EL-tier development files,
+`go.ofn` and `chebi_lite.ofn` at one and four threads) produce byte-for-byte identical
+taxonomies. On quiet Intel host `atlas` (13th Gen Intel Core i5-13500, pinned to physical
+P-cores, one release `el_classify` binary built on `wally` from commit `fdf32b0b` and
+`crates` tree `177b8307` with `rustc 1.99.1`, `mbx 1.29.1`, `clang 21.1.8` and
+`MBX_LEARNED_INCREMENTAL=false`, SHA-256 `89c2f0f74ecdf4e0`, raw record
+`.artifacts/lanes/wc-823-rooted-default/intel-el-atlas-r3.json`, superseding the earlier
+`17588657` measurement in `intel-el-atlas-r2.json`), six same-binary interleaved `A,B,B,A`
+rounds per cell with the allocation-free, cooperatively polled pre-planner EL and
+rewrite-trigger scan place seven of ten benchmark cells within the Intel noise floor
+(`go.ofn` 0.9977x at 1t and 1.0004x at 4t, `chebi_lite.ofn` 1.0002x at 1t and 0.9980x at 4t,
+`ore_ont_15059.owl` 1.0002x, `ore_ont_3836.owl` 1.0053x and `ore_ont_868.owl` 1.0011x, both
+paired and round-level 95% intervals covering `1.0`). Three single-thread `ore-el` cells
+measure small costs of `+0.67%` to `+0.72%`: `ore_ont_1559.owl` at `1.0070x` (`926.80` to
+`931.26 ms`, `+4.46 ms`, paired 95% interval `1.0040` to `1.0142`), `ore_ont_3524.owl` at
+`1.0067x` (`535.41` to `538.95 ms`, `+3.54 ms`, paired 95% interval `1.0048` to `1.0120`) and
+`ore_ont_13482.owl` at `1.0072x` (`909.40` to `916.77 ms`, `+7.37 ms`, paired 95% interval
+`1.0045` to `1.0099`), all tracked under item 1690 alongside quiet Intel confirmation of the
+ORE 2015 DL development corpus. Four-thread development screens also record slowdowns on
+files whose rooted attempt fails and falls back, including `ore_ont_16462` (623 ms to 10.1 s),
+`ore_ont_1673` (1.05 s to 8.96 s), `ore_ont_10754` (21.1 ms to 805 ms, peak estimate
+15.4 MiB to 690.5 MiB) and `ore_ont_15288` (74.0 ms to 1.26 s), which item 1691 tracks.
+
 Item 1283 builds the journal's Nom rule for the at-most restrictions of a rooted run with
 counting, as [the Nom rule](#the-nom-rule) describes, and lifts the refusal of a nominal,
 an inverse property and an at-most restriction or a functional property that meet in such a
@@ -1718,7 +1771,7 @@ construction or how its literal is discharged. The fifth is a live clause in mod
 subsumes a producer and drops the returned body literal. The sixth is that counting is not
 covered and that the filter of the return is checked only against the uses of the return
 that the argument names. No measured run loses an entailment to any of them. Item 1220's
-proof, which item 823 waits for, takes them up, and the next paragraphs record which of them
+proof takes them up, and the next paragraphs record which of them
 it closes. An earlier design also proposed
 selecting one ground body literal for Join and pruning a product early against the store.
 The consult on the design found that the first needs the holder argument above, which is
@@ -7908,11 +7961,11 @@ classes of an unfolding are numbered by its automaton's states.
 ### Nominals in the disjunctive rules
 
 This section is the design of item 603's sixth phase, which extends the disjunctive rules
-to nominals. The rules it describes are built, apart from keys and the universal property,
-which item 805 builds. They run when `Limits::rooted` asks for them, and it is off by
-default, because the completeness of the calculus as item 804 departed from the journal's
-rules is not proved. Two of the 50 `shoi` fixtures of the phase's gate pass the work
-bound of a rooted run without item 1061's merging and item 1075's equality split. Without the option the disjunctive rules
+to nominals. The rules it describes are built, including keys and the universal property of
+item 805, and run by default since item 823 (`Limits::rooted` defaults to `true`, with
+`rooted: false` and `SPARKLES_ROOTED=0` as explicit opt-outs until item 1430), while the
+completeness proof for item 804's departures remains open under item 1220. Two of the 50 `shoi` fixtures of the phase's gate pass the work
+bound of a rooted run without item 1061's merging and item 1075's equality split. With `rooted: false` the disjunctive rules
 refuse ontologies with individuals and nominals as the section above says, and every run
 takes the paths it took before these rules existed. The option changes nothing for an
 ontology without individuals, nominals or the universal object property. The measurements of the journal's rules are at the end of

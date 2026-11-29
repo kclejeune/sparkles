@@ -208,7 +208,12 @@ fn axioms_outside_el_are_reported() {
         ),
         ax(AxiomKind::InverseObjectProperties(ope("r"), ope("s"))),
     ]);
-    let out = k.classify(&Limits::default()).unwrap();
+    let out = k
+        .classify(&Limits {
+            rooted: false,
+            ..Limits::default()
+        })
+        .unwrap();
     assert!(out.taxonomy.is_subclass(&c("A"), &c("D")));
     // classes of axioms left out are still in the taxonomy
     assert!(out.taxonomy.node_of(&c("B")).is_some());

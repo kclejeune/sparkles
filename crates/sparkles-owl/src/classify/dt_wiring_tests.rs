@@ -35,6 +35,8 @@ fn run_consistent(body: &str, threads: usize) -> (Saturation, Vec<AxiomKind>, bo
             None,
             &Limits {
                 threads,
+                counting: false,
+                rooted: false,
                 ..Limits::default()
             },
         )
@@ -670,6 +672,7 @@ fn classify_checker_gaps(body: &str, reason: &'static str, expected: &[usize]) -
     classifier.add(&axioms);
     let limits = Limits {
         threads: 1,
+        rooted: false,
         ..Limits::default()
     };
     let out = classifier.classify(&limits).unwrap();

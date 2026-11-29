@@ -316,7 +316,10 @@ fn the_counting_test_stops_inside_a_wide_disjointness() {
         calls.set(calls.get() + 1);
         false
     };
-    assert_eq!(dl_norm::any_counts(few.iter(), false, &never), Ok(false));
+    assert_eq!(
+        dl_norm::any_counts(few.iter(), false, false, &never),
+        Ok(false)
+    );
     assert_eq!(calls.get(), 0);
 }
 
@@ -2006,6 +2009,7 @@ fn the_probe_keeps_nothing_per_matching_definition() {
         let g = granted.clone();
         let mut l = Limits {
             threads: 1,
+            rooted: false,
             ..Limits::default()
         };
         if pool {

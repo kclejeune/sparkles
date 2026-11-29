@@ -54,8 +54,8 @@ pub(super) mod count;
 
 use super::dl_clause::{
     Clause, Lit, Made, RTerm, Rooted, XL, XLit, admit_lit, hash_table_bytes, hash_table_grow_bound,
-    map_vec_bytes, map_vec_push_bound, map_vec_push_dedup, next_vec_cap, set_insert_bound,
-    set_insert_delta, terms_of, vec_grow_bound, vec_push_delta,
+    map_vec_bytes, map_vec_bytes_poll, map_vec_push_bound, map_vec_push_dedup, next_vec_cap,
+    set_insert_bound, set_insert_delta, terms_of, vec_grow_bound, vec_push_delta,
 };
 use super::dl_rules::{
     Bill, DlIx, DlSt, Found, MREPAIR_CF, MREPAIR_HOLDER, MREPAIR_NO_REPLAY, MREPAIR_NO_RETURN,
@@ -472,13 +472,21 @@ impl RootSt {
         self.by_succ.get(&w).map_or(&[][..], |v| v)
     }
 
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
-        std::mem::size_of::<RootSt>()
-            + map_vec_bytes(&self.by_const)
-            + map_vec_bytes(&self.roles_of)
-            + map_vec_bytes(&self.edges)
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Retained heap and inline bytes of `self`, ticking `tick` across every nested
+    /// per-key map table.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        Ok(std::mem::size_of::<RootSt>()
+            + map_vec_bytes_poll(&self.by_const, tick)?
+            + map_vec_bytes_poll(&self.roles_of, tick)?
+            + map_vec_bytes_poll(&self.edges, tick)?
             + hash_table_bytes(self.edge_set.capacity(), std::mem::size_of::<(Ex, u32)>())
-            + map_vec_bytes(&self.ready)
+            + map_vec_bytes_poll(&self.ready, tick)?
             + hash_table_bytes(self.seen.capacity(), std::mem::size_of::<u32>())
             + hash_table_bytes(self.edged.capacity(), std::mem::size_of::<u32>())
             + self.ground.capacity() * std::mem::size_of::<Lit>()
@@ -486,9 +494,9 @@ impl RootSt {
             + hash_table_bytes(self.gsent.capacity(), std::mem::size_of::<(Ex, Lit)>())
             + hash_table_bytes(self.gmarks.capacity(), std::mem::size_of::<Lit>())
             + hash_table_bytes(self.succ_set.capacity(), std::mem::size_of::<(Ex, u32)>())
-            + map_vec_bytes(&self.by_succ)
-            + map_vec_bytes(&self.pred_pending)
-            + hash_table_bytes(self.seeded_aux.capacity(), std::mem::size_of::<u32>())
+            + map_vec_bytes_poll(&self.by_succ, tick)?
+            + map_vec_bytes_poll(&self.pred_pending, tick)?
+            + hash_table_bytes(self.seeded_aux.capacity(), std::mem::size_of::<u32>()))
     }
 
     /// Pre-admits and inserts `v` into `set`. Returns `Some(true)` when inserted,
@@ -19930,5 +19938,37 @@ Ontology(<http://example.org/g6>
                 .any(|e| !e.dead && e.c.body().is_empty() && e.c.head() == [lm]),
             "dl_root::flush must seed owl:Thing consequence M({aux}) into the root store"
         );
+    }
+
+    #[test]
+    fn root_st_bytes_poll_ticks_across_nested_tables_and_matches_bytes() {
+        let mut root = RootSt::default();
+        let entries = 200u32;
+        for i in 0..entries {
+            root.by_const.insert(i, vec![i]);
+            root.roles_of.insert(i, vec![i]);
+            root.edges.insert(i, vec![i]);
+            root.ready.insert(i, vec![i]);
+            root.by_succ.insert(i, vec![(i, i)]);
+            root.pred_pending.insert(i, vec![i]);
+        }
+
+        let mut ticks = 0usize;
+        let polled = root
+            .bytes_poll(&mut |w| {
+                ticks += w;
+                Ok::<(), ()>(())
+            })
+            .expect("RootSt::bytes_poll must succeed");
+        assert_eq!(polled, root.bytes());
+        assert_eq!(ticks, 6 * entries as usize);
+
+        let mut stop_ticks = 0usize;
+        let stopped = root.bytes_poll(&mut |w| {
+            stop_ticks += w;
+            if stop_ticks >= 512 { Err(()) } else { Ok(()) }
+        });
+        assert!(stopped.is_err());
+        assert_eq!(stop_ticks, 512);
     }
 }
