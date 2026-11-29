@@ -288,6 +288,7 @@ impl Run<'_, '_> {
             grant: crate::server_memory::current_grant(),
 
             preparation: None,
+            stored_writes: None,
         };
         Ok(self
             .ctx

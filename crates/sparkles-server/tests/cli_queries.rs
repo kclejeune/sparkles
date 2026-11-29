@@ -143,6 +143,54 @@ fn stored_queries_from_the_command_line() {
     expect(d, &["queries", "delete", "--loc", "db", "adults"], 1);
 }
 
+/// A repeated `--set` binds a list parameter's values, and two runs of one definition
+/// with different lists give different answers.
+#[test]
+fn list_parameters_from_the_command_line() {
+    let dir = setup();
+    let d = dir.path();
+    std::fs::write(
+        d.join("ages.json"),
+        r#"{"query": "PREFIX ex: <http://ex.org/> SELECT ?who WHERE { ?who ?p ?o FILTER(?who != ex:Student) }", "parameters": {"who": {"type": "iri", "list": true}}}"#,
+    )
+    .unwrap();
+    expect(
+        d,
+        &[
+            "queries",
+            "put",
+            "--loc",
+            "db",
+            "who",
+            "--json",
+            "ages.json",
+        ],
+        0,
+    );
+    let run = |values: &[&str]| {
+        let mut args = vec!["queries", "run", "--loc", "db", "who", "--results", "csv"];
+        for v in values {
+            args.extend(["--set", v]);
+        }
+        out(&expect(d, &args, 0))
+    };
+    let al = run(&["who=<http://ex.org/al>"]);
+    assert!(
+        al.contains("http://ex.org/al") && !al.contains("http://ex.org/bo"),
+        "{al}"
+    );
+    let bo = run(&["who=<http://ex.org/bo>"]);
+    assert!(
+        bo.contains("http://ex.org/bo") && !bo.contains("http://ex.org/al"),
+        "{bo}"
+    );
+    let both = run(&["who=<http://ex.org/al>", "who=<http://ex.org/bo>"]);
+    assert!(
+        both.contains("http://ex.org/al") && both.contains("http://ex.org/bo"),
+        "{both}"
+    );
+}
+
 /// A stored query runs with the dataset's DESCRIBE setting and RDFS on read, as
 /// `/{ds}/queries/{name}` does.
 #[test]

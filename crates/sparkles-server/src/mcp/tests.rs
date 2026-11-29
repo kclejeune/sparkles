@@ -2534,6 +2534,7 @@ fn question_schema_ranking_cannot_reveal_a_hidden_predicate_from_cached_report()
             grant: None,
 
             preparation: None,
+            stored_writes: None,
         };
         let args = json!({"dataset":"t","graph":"union","query":"secret predicate","limit":1});
         match server
@@ -2585,6 +2586,7 @@ fn real_request_preparation_survives_branch_continuation_and_aggregate_refusal()
         held: None,
         grant: Some(grant.clone()),
         preparation: None,
+        stored_writes: None,
     };
     server.prepare_call(&mut call).unwrap();
     // The request root charges the layouts it allocates.

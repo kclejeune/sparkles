@@ -598,6 +598,7 @@ fn tool_as(s: &AuthServer, user: &str, name: &str, args: serde_json::Value) -> s
         held: None,
         grant: None,
         preparation: None,
+        stored_writes: None,
     };
     let serde_json::Value::Object(mut m) = args else {
         panic!("arguments are an object")

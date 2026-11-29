@@ -887,6 +887,7 @@ impl Asking<'_, '_> {
             held: None,
             grant: self.o.grant.clone(),
             preparation: Some(self.preparation.clone()),
+            stored_writes: None,
         };
         Ok((m, call, step_deadline))
     }

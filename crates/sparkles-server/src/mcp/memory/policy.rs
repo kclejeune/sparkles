@@ -86,6 +86,7 @@ pub(crate) fn redirect(
             grant: call.grant.clone(),
 
             preparation: call.preparation.clone(),
+            stored_writes: call.stored_writes,
         },
         notice,
     )))

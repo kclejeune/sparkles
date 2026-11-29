@@ -625,6 +625,56 @@ fn per_owner_cap_counts_every_move() {
 }
 
 #[test]
+fn naming_an_owner_without_the_query_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Catalog::open(Some(dir.path())).unwrap();
+    let d = def(PEOPLE, json!({ "min": { "type": "integer" } }));
+    c.put("q", d.clone(), Change::default(), Viewer::TRUSTED)
+        .unwrap();
+    let before = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+    let admin = Viewer {
+        name: Some("root"),
+        admin: true,
+        owner: None,
+    };
+    let mut other = d.clone();
+    other.description = Some("other".into());
+    // bob has no private query `q`, with and without If-None-Match
+    for if_version in [Some(0), None] {
+        let e = c
+            .put(
+                "q",
+                other.clone(),
+                Change {
+                    if_version,
+                    ..Change::default()
+                },
+                admin.with_owner(Some("user:bob")),
+            )
+            .unwrap_err();
+        assert!(matches!(e, Error::NotFound(_)), "{e}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(FILE)).unwrap(),
+        before
+    );
+    let versions: Vec<u64> = c
+        .versions_visible("q", admin)
+        .unwrap()
+        .iter()
+        .map(|v| v.version)
+        .collect();
+    assert_eq!(versions, [1]);
+    assert_eq!(
+        c.get_visible("q", None, admin)
+            .unwrap()
+            .definition
+            .description,
+        None
+    );
+}
+
+#[test]
 fn private_queries_persist_under_their_owner() {
     let dir = tempfile::tempdir().unwrap();
     let c = Catalog::open(Some(dir.path())).unwrap();
@@ -722,177 +772,298 @@ fn empty_lists_bind_no_rows() {
     assert_eq!(count(), before - 1);
 }
 
+/// The list `who` = `ex:a`, `ex:c` that the differential tests bind, and the `VALUES`
+/// block an author would write for it.
+fn who() -> (Vec<(String, Vec<Term>)>, &'static str) {
+    let a = Term::NamedNode(NamedNode::new("http://ex.org/a").unwrap());
+    let c = Term::NamedNode(NamedNode::new("http://ex.org/c").unwrap());
+    (
+        vec![("who".to_string(), vec![a, c])],
+        "VALUES ?who { <http://ex.org/a> <http://ex.org/c> }",
+    )
+}
+
+/// The algebra of a parsed query or update, with the random names the parser gives
+/// aggregate results replaced, so that two parses of one text compare equal.
+fn algebra(parsed: &impl std::fmt::Debug) -> String {
+    format!("{parsed:?}")
+        .split('"')
+        .map(|part| {
+            if part.len() == 32 && part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                "_"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\"")
+}
+
+/// Each query is a template whose `@` marks the start of its outermost WHERE group. Run
+/// with the list, it must parse to the algebra of the same text with the `VALUES` block
+/// written at `@`, and give the same variables and rows.
 #[test]
 fn list_bindings_match_explicit_values() {
     let s = store();
-    let run = |q: &str, lists: Vec<(String, Vec<Term>)>| {
-        let opts = QueryOptions {
-            list_bindings: lists,
-            ..Default::default()
-        };
-        let mut rows: Vec<String> = query(s.snapshot(), q, &opts)
-            .unwrap()
+    let (list, values) = who();
+    let opts = |lists: Vec<(String, Vec<Term>)>| QueryOptions {
+        list_bindings: lists,
+        ..Default::default()
+    };
+    let answer = |q: &str, lists: Vec<(String, Vec<Term>)>| {
+        let r = query(s.snapshot(), q, &opts(lists)).unwrap();
+        // `SELECT *` orders its columns by first appearance, so rows compare by name
+        let mut vars: Vec<String> = r.variables().to_vec();
+        let mut rows: Vec<String> = r
             .test_application_rows()
             .into_iter()
-            .map(|r| format!("{r:?}"))
+            .map(|row| {
+                let mut cells: Vec<String> = vars
+                    .iter()
+                    .zip(row)
+                    .map(|(v, t)| format!("{v}={t:?}"))
+                    .collect();
+                cells.sort();
+                cells.join(" ")
+            })
             .collect();
         rows.sort();
-        rows
+        vars.sort();
+        (vars, rows, r.boolean, r.triples().len())
     };
-    let a = Term::NamedNode(NamedNode::new("http://ex.org/a").unwrap());
-    let c = Term::NamedNode(NamedNode::new("http://ex.org/c").unwrap());
-    let list = vec![("who".to_string(), vec![a, c])];
-    let values = "VALUES ?who { <http://ex.org/a> <http://ex.org/c> }";
-    // an outer FILTER on the list variable
-    let q = "SELECT ?name WHERE { ?p <http://ex.org/name> ?name FILTER(?p = ?who) }";
-    let explicit = format!(
-        "SELECT ?name WHERE {{ {values} ?p <http://ex.org/name> ?name FILTER(?p = ?who) }}"
-    );
-    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
-    assert_eq!(run(q, list.clone()).len(), 2);
-    // a WHERE group that is one subquery with LIMIT and a projection
-    let q = "SELECT ?name WHERE { { SELECT ?p ?name WHERE { ?p <http://ex.org/name> ?name } ORDER BY ?name LIMIT 10 } FILTER(?p = ?who) }";
-    let explicit = format!(
-        "SELECT ?name WHERE {{ {values} {{ SELECT ?p ?name WHERE {{ ?p <http://ex.org/name> ?name }} ORDER BY ?name LIMIT 10 }} FILTER(?p = ?who) }}"
-    );
-    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
-    assert_eq!(run(q, list.clone()).len(), 2);
-    // a subquery with its own LIMIT that is the whole WHERE group
-    let q = "SELECT ?name WHERE { { SELECT ?name WHERE { ?p <http://ex.org/name> ?name FILTER(?p = ?who) } LIMIT 10 } }";
-    let explicit = format!(
-        "SELECT ?name WHERE {{ {values} {{ SELECT ?name WHERE {{ ?p <http://ex.org/name> ?name FILTER(?p = ?who) }} LIMIT 10 }} }}"
-    );
-    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
-    assert!(run(q, list.clone()).is_empty());
-    // a filter in a nested group sees the variable unbound, as with explicit VALUES
-    let q = "SELECT ?name WHERE { ?x <http://ex.org/age> ?age { ?p <http://ex.org/name> ?name FILTER(?p = ?who) } }";
-    let explicit = format!(
-        "SELECT ?name WHERE {{ {values} ?x <http://ex.org/age> ?age {{ ?p <http://ex.org/name> ?name FILTER(?p = ?who) }} }}"
-    );
-    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
-    assert!(run(q, list.clone()).is_empty());
-    // a WHERE clause of one nested group parses as that group, so its filter sees the list
-    let q = "SELECT ?name WHERE { { ?p <http://ex.org/name> ?name FILTER(?p = ?who) } }";
-    assert_eq!(run(q, list.clone()).len(), 2);
-    // aggregates and HAVING see the list
-    let q = "SELECT (COUNT(?p) AS ?n) WHERE { ?p <http://ex.org/name> ?name FILTER(?p = ?who) } HAVING(COUNT(?p) > 0)";
-    let explicit = format!(
-        "SELECT (COUNT(?p) AS ?n) WHERE {{ {values} ?p <http://ex.org/name> ?name FILTER(?p = ?who) }} HAVING(COUNT(?p) > 0)"
-    );
-    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
-    assert_eq!(run(q, list.clone()).len(), 1);
-    // a VALUES clause after the WHERE clause leaves the filters of the WHERE group in reach
-    let q = "SELECT ?name WHERE { ?p <http://ex.org/name> ?name FILTER(?p = ?who) } VALUES ?name { \"Ann\" \"Bob\" }";
-    let explicit = format!(
-        "SELECT ?name WHERE {{ {values} ?p <http://ex.org/name> ?name FILTER(?p = ?who) }} VALUES ?name {{ \"Ann\" \"Bob\" }}"
-    );
-    assert_eq!(run(q, list.clone()), run(&explicit, vec![]));
-    assert_eq!(run(q, list.clone()).len(), 1);
-    // OPTIONAL and MINUS see the list, as later elements of the group see a leading VALUES
-    for (q, n) in [
+    // the seeded parse, and whether its options lost their list bindings
+    let seed = |q: &str| {
+        crate::sparql::parse_query_for(q, &opts(list.clone()))
+            .map(|(parsed, rest)| (parsed, rest.list_bindings.is_empty()))
+            .unwrap()
+    };
+    let name = "<http://ex.org/name>";
+    let age = "<http://ex.org/age>";
+    let knows = "<http://ex.org/knows>";
+    for (template, expect) in [
+        // an outer FILTER sees the list
         (
-            "SELECT ?p ?n WHERE { ?p <http://ex.org/age> ?age OPTIONAL { ?p <http://ex.org/name> ?n FILTER(?p = ?who) } }",
+            format!("SELECT ?name WHERE {{@ ?p {name} ?name FILTER(?p = ?who) }}"),
+            2,
+        ),
+        // `SELECT *` projects the list variable, which only a FILTER mentions
+        (
+            format!("SELECT * WHERE {{@ ?p {name} ?name FILTER(?p = ?who) }}"),
+            2,
+        ),
+        // a subquery with its own LIMIT, and a FILTER outside it
+        (
+            format!(
+                "SELECT ?name WHERE {{@ {{ SELECT ?p ?name WHERE {{ ?p {name} ?name }} ORDER BY ?name LIMIT 10 }} FILTER(?p = ?who) }}"
+            ),
+            2,
+        ),
+        // a subquery does not see the list
+        (
+            format!(
+                "SELECT ?name WHERE {{@ {{ SELECT ?name WHERE {{ ?p {name} ?name FILTER(?p = ?who) }} LIMIT 10 }} }}"
+            ),
+            0,
+        ),
+        // nor does a nested group's FILTER
+        (
+            format!(
+                "SELECT ?name WHERE {{@ ?x {age} ?age {{ ?p {name} ?name FILTER(?p = ?who) }} }}"
+            ),
+            0,
+        ),
+        (
+            format!("SELECT ?name WHERE {{@ {{ ?p {name} ?name FILTER(?p = ?who) }} }}"),
+            0,
+        ),
+        // a first nested group keeps the list out of its MINUS: the operands share no
+        // variable, so it removes nothing, and every subject stays once per value
+        (
+            format!(
+                "SELECT ?s WHERE {{@ {{ ?s {name} ?o MINUS {{ ?who {knows} <http://ex.org/a> }} }} ?s {age} ?x }}"
+            ),
+            6,
+        ),
+        // OPTIONAL and MINUS of the group itself see it
+        (
+            format!(
+                "SELECT ?p ?n WHERE {{@ ?p {age} ?age OPTIONAL {{ ?p {name} ?n FILTER(?p = ?who) }} }}"
+            ),
             6,
         ),
         (
-            "SELECT ?x ?n WHERE { ?x <http://ex.org/name> ?n OPTIONAL { ?x <http://ex.org/knows> ?who } }",
+            format!("SELECT ?x ?n WHERE {{@ ?x {name} ?n OPTIONAL {{ ?x {knows} ?who }} }}"),
             6,
         ),
         (
-            "SELECT ?x WHERE { ?x <http://ex.org/name> ?n MINUS { ?x <http://ex.org/knows> ?who } }",
+            format!("SELECT ?x WHERE {{@ ?x {name} ?n MINUS {{ ?x {knows} ?who }} }}"),
             5,
         ),
+        // aggregates and HAVING
+        (
+            format!(
+                "SELECT (COUNT(?p) AS ?n) WHERE {{@ ?p {name} ?name FILTER(?p = ?who) }} HAVING(COUNT(?p) > 0)"
+            ),
+            1,
+        ),
+        // a VALUES clause after the WHERE clause
+        (
+            format!(
+                "SELECT ?name WHERE {{@ ?p {name} ?name FILTER(?p = ?who) }} VALUES ?name {{ \"Ann\" \"Bob\" }}"
+            ),
+            1,
+        ),
+        // ASK and CONSTRUCT over a subquery and a FILTER
+        (
+            format!("ASK {{@ {{ SELECT ?p WHERE {{ ?p {name} ?name }} }} FILTER(?p = ?who) }}"),
+            0,
+        ),
+        (
+            format!(
+                "CONSTRUCT {{ ?p <http://ex.org/picked> true }} WHERE {{@ {{ SELECT ?p WHERE {{ ?p {name} ?name }} }} FILTER(?p = ?who) }}"
+            ),
+            0,
+        ),
     ] {
-        let explicit = q.replacen("WHERE { ", &format!("WHERE {{ {values} "), 1);
-        assert_eq!(run(q, list.clone()), run(&explicit, vec![]), "{q}");
-        assert_eq!(run(q, list.clone()).len(), n, "{q}");
+        let stored = template.replace('@', "");
+        let explicit = template.replace('@', &format!(" {values}"));
+        let (seeded, cleared) = seed(&stored);
+        assert!(cleared, "{stored}");
+        assert_eq!(
+            algebra(&seeded),
+            algebra(&crate::sparql::parse_query(&explicit, None, &[]).unwrap()),
+            "{stored}"
+        );
+        let got = answer(&stored, list.clone());
+        assert_eq!(got, answer(&explicit, vec![]), "{stored}");
+        if expect > 0 {
+            assert_eq!(got.1.len(), expect, "{stored}");
+        }
+        if template.starts_with("SELECT *") {
+            assert!(got.0.contains(&"who".to_string()), "{got:?}");
+        }
+        if template.starts_with("ASK") {
+            assert!(got.2, "{stored}");
+        }
+        if template.starts_with("CONSTRUCT") {
+            assert_eq!(got.3, 2, "{stored}");
+        }
     }
-    // CONSTRUCT, whose WHERE group is a subquery with an outer filter
-    let triples = |q: &str, lists: Vec<(String, Vec<Term>)>| {
-        let opts = QueryOptions {
-            list_bindings: lists,
-            ..Default::default()
-        };
-        query(s.snapshot(), q, &opts).unwrap().triples().len()
-    };
-    let q = "CONSTRUCT { ?p <http://ex.org/picked> true } WHERE { { SELECT ?p WHERE { ?p <http://ex.org/name> ?name } } FILTER(?p = ?who) }";
-    let explicit = format!(
-        "CONSTRUCT {{ ?p <http://ex.org/picked> true }} WHERE {{ {values} {{ SELECT ?p WHERE {{ ?p <http://ex.org/name> ?name }} }} FILTER(?p = ?who) }}"
+    // a WHERE group that is one subquery joins the list with it
+    let stored = format!("SELECT ?p WHERE {{ SELECT ?p WHERE {{ ?p {name} ?name }} }}");
+    let explicit =
+        format!("SELECT ?p WHERE {{ {values} {{ SELECT ?p WHERE {{ ?p {name} ?name }} }} }}");
+    let (seeded, _) = seed(&stored);
+    assert_eq!(
+        seeded,
+        crate::sparql::parse_query(&explicit, None, &[]).unwrap()
     );
-    assert_eq!(triples(q, list.clone()), triples(&explicit, vec![]));
-    assert_eq!(triples(q, list.clone()), 2);
-
-    // ASK, whose WHERE group is a subquery and an outer filter
-    let ask = |q: &str, lists: Vec<(String, Vec<Term>)>| {
-        let opts = QueryOptions {
-            list_bindings: lists,
-            ..Default::default()
-        };
-        query(s.snapshot(), q, &opts).unwrap().boolean
-    };
-    let q = "ASK { { SELECT ?p WHERE { ?p <http://ex.org/name> ?name } } FILTER(?p = ?who) }";
-    let explicit = format!(
-        "ASK {{ {values} {{ SELECT ?p WHERE {{ ?p <http://ex.org/name> ?name }} }} FILTER(?p = ?who) }}"
+    assert_eq!(answer(&stored, list.clone()).1.len(), 6);
+    // CONSTRUCT WHERE and DESCRIBE without WHERE join the list with their pattern
+    let got = answer(
+        &format!("CONSTRUCT WHERE {{ ?who {name} ?n }}"),
+        list.clone(),
     );
-    assert_eq!(ask(q, list.clone()), ask(&explicit, vec![]));
-    assert!(ask(q, list.clone()));
-    let none = vec![(
-        "who".to_string(),
-        vec![Term::NamedNode(NamedNode::new("http://ex.org/z").unwrap())],
-    )];
-    assert!(!ask(q, none));
+    assert_eq!(got.3, 2);
+    let (seeded, _) = seed("DESCRIBE ?who");
+    assert_eq!(
+        seeded,
+        crate::sparql::parse_query(&format!("DESCRIBE ?who WHERE {{ {values} }}"), None, &[])
+            .unwrap()
+    );
+    // EXISTS is a nested pattern: it does not see the list
+    let template = format!(
+        "SELECT ?p WHERE {{@ ?p {name} ?n FILTER EXISTS {{ ?p {knows} ?k FILTER(?k = ?who) }} }}"
+    );
+    let (seeded, _) = seed(&template.replace('@', ""));
+    assert_eq!(
+        seeded,
+        crate::sparql::parse_query(&template.replace('@', &format!(" {values}")), None, &[])
+            .unwrap()
+    );
+    // a query already parsed refuses list bindings rather than leave the variable free
+    let parsed = crate::sparql::parse_query("SELECT * WHERE { ?who ?p ?o }", None, &[]).unwrap();
+    let Err(e) = crate::sparql::execute_query(s.snapshot(), &parsed, &opts(list.clone()), 0.0)
+    else {
+        panic!("a parsed query ran with list bindings");
+    };
+    let e = e.to_string();
+    assert!(e.contains("list parameters"), "{e}");
+}
 
-    // an update whose WHERE group is a subquery and an outer filter deletes what the list names
-    let a = Term::NamedNode(NamedNode::new("http://ex.org/a").unwrap());
-    let count = || {
-        query(
+/// Updates: each operation's WHERE group starts with the list, which a nested group's
+/// MINUS does not see.
+#[test]
+fn list_bindings_in_updates_match_explicit_values() {
+    let (list, values) = who();
+    let name = "<http://ex.org/name>";
+    let age = "<http://ex.org/age>";
+    let knows = "<http://ex.org/knows>";
+    let opts = |lists: Vec<(String, Vec<Term>)>| QueryOptions {
+        list_bindings: lists,
+        ..Default::default()
+    };
+    let names = |s: &Store| {
+        let mut r: Vec<String> = query(
             s.snapshot(),
-            "SELECT * WHERE { ?s ?p ?o }",
+            &format!("SELECT ?s WHERE {{ ?s {name} ?o }}"),
             &QueryOptions::default(),
         )
         .unwrap()
         .test_application_rows()
-        .len()
+        .into_iter()
+        .map(|row| format!("{row:?}"))
+        .collect();
+        r.sort();
+        r
     };
-    let before = count();
-    let opts = QueryOptions {
-        list_bindings: vec![("who".to_string(), vec![a])],
-        ..Default::default()
-    };
+    for (template, left) in [
+        // a subquery and a FILTER: ex:a and ex:c lose their names
+        (
+            format!(
+                "DELETE {{ ?s {name} ?o }} WHERE {{@ {{ SELECT ?s ?o WHERE {{ ?s {name} ?o }} }} FILTER(?s = ?who) }}"
+            ),
+            1,
+        ),
+        // MINUS of the group sees the list: it removes ex:c for ex:a, which ex:c knows,
+        // but not for ex:c, so every name goes
+        (
+            format!(
+                "DELETE {{ ?x {name} ?n }} WHERE {{@ ?x {name} ?n MINUS {{ ?x {knows} ?who }} }}"
+            ),
+            0,
+        ),
+        // a first nested group's MINUS does not: inside the group it removes ex:a, which
+        // ex:c knows, so ex:a keeps its name
+        (
+            format!(
+                "DELETE {{ ?s {name} ?o }} WHERE {{@ {{ ?s {name} ?o MINUS {{ ?who {knows} ?s }} }} ?s {age} ?x }}"
+            ),
+            1,
+        ),
+    ] {
+        let stored = template.replace('@', "");
+        let explicit = template.replace('@', &format!(" {values}"));
+        assert_eq!(
+            crate::sparql::update::parse_update(&stored, &opts(list.clone())).unwrap(),
+            crate::sparql::update::parse_update(&explicit, &QueryOptions::default()).unwrap(),
+            "{stored}"
+        );
+        let (a, b) = (store(), store());
+        crate::sparql::update::update(&a, &stored, &opts(list.clone())).unwrap();
+        crate::sparql::update::update(&b, &explicit, &QueryOptions::default()).unwrap();
+        assert_eq!(names(&a), names(&b), "{stored}");
+        assert_eq!(names(&a).len(), left, "{stored}: {:?}", names(&a));
+    }
+    // DELETE WHERE joins the list with its pattern
+    let a = store();
     crate::sparql::update::update(
-        &s,
-        "DELETE { ?s ?p ?o } WHERE { { SELECT ?s ?p ?o WHERE { ?s ?p ?o } } FILTER(?s = ?who) }",
-        &opts,
+        &a,
+        &format!("DELETE WHERE {{ ?who {name} ?o }}"),
+        &opts(list.clone()),
     )
     .unwrap();
-    // ex:a has a name and an age
-    assert_eq!(count(), before - 2);
-
-    // an update with MINUS deletes what a leading VALUES would
-    let s = store();
-    let names = || {
-        query(
-            s.snapshot(),
-            "SELECT * WHERE { ?s <http://ex.org/name> ?o }",
-            &QueryOptions::default(),
-        )
-        .unwrap()
-        .test_application_rows()
-        .len()
-    };
-    let b = Term::NamedNode(NamedNode::new("http://ex.org/b").unwrap());
-    let opts = QueryOptions {
-        list_bindings: vec![("who".to_string(), vec![b])],
-        ..Default::default()
-    };
-    crate::sparql::update::update(
-        &s,
-        "DELETE { ?x <http://ex.org/name> ?n } WHERE { ?x <http://ex.org/name> ?n MINUS { ?x <http://ex.org/knows> ?who } }",
-        &opts,
-    )
-    .unwrap();
-    // ex:c knows ex:a, not ex:b, so MINUS keeps it and every name goes
-    assert_eq!(names(), 0);
+    assert_eq!(names(&a).len(), 1);
 }
 
 #[test]

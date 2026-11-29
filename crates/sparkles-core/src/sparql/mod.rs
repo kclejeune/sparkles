@@ -634,7 +634,7 @@ impl QueryResult {
 }
 
 pub fn parse_query(q: &str, base: Option<&str>, prefixes: &[(String, String)]) -> Result<Query> {
-    parse_query_inner(q, base, prefixes, None)
+    parse_query_inner(q, base, prefixes, None, Vec::new())
 }
 
 /// Like [`parse_query`], while bounding cumulative resolved IRI bytes materialized by
@@ -646,7 +646,94 @@ pub fn parse_query_with_max_resolved_iri_bytes(
     prefixes: &[(String, String)],
     max_resolved_iri_bytes: usize,
 ) -> Result<Query> {
-    parse_query_inner(q, base, prefixes, Some(max_resolved_iri_bytes))
+    parse_query_inner(q, base, prefixes, Some(max_resolved_iri_bytes), Vec::new())
+}
+
+/// Parse query `q` with the base IRI, prefixes and list bindings of `opts`. Each list
+/// binding is a `VALUES` block written first in the query's outermost WHERE group (see
+/// [`SparqlParser::with_leading_values`]), so it has the scope a block written there has.
+/// The options returned are `opts` without its list bindings, which the parsed query
+/// carries now, so that nothing downstream applies them again. They are a copy only
+/// when there are list bindings.
+pub fn parse_query_for<'o>(
+    q: &str,
+    opts: &'o QueryOptions,
+) -> Result<(Query, std::borrow::Cow<'o, QueryOptions>)> {
+    if opts.list_bindings.is_empty() {
+        let parsed = parse_query_inner(
+            q,
+            opts.base_iri.as_deref(),
+            &opts.prefixes,
+            None,
+            Vec::new(),
+        )?;
+        return Ok((parsed, std::borrow::Cow::Borrowed(opts)));
+    }
+    let values = list_values(&opts.list_bindings)?;
+    let parsed = parse_query_inner(q, opts.base_iri.as_deref(), &opts.prefixes, None, values)?;
+    let mut rest = opts.clone();
+    rest.list_bindings.clear();
+    Ok((parsed, std::borrow::Cow::Owned(rest)))
+}
+
+/// [`parse_query`] with the list bindings `lists` as `VALUES` blocks written first in
+/// the outermost WHERE group, as [`parse_query_for`] places them, for a caller that
+/// parses before it has its options. The options it then runs with carry no list
+/// bindings.
+pub fn parse_query_listed(
+    q: &str,
+    base: Option<&str>,
+    prefixes: &[(String, String)],
+    lists: &[(String, Vec<Term>)],
+) -> Result<Query> {
+    parse_query_inner(q, base, prefixes, None, list_values(lists)?)
+}
+
+/// [`parse_query_for`] on options the caller owns, which lose their list bindings in
+/// place.
+fn parse_query_taking(q: &str, opts: &mut QueryOptions) -> Result<Query> {
+    let values = list_values(&std::mem::take(&mut opts.list_bindings))?;
+    parse_query_inner(q, opts.base_iri.as_deref(), &opts.prefixes, None, values)
+}
+
+/// The `VALUES` blocks of list bindings, one per list, in order. An empty list is an
+/// empty block, which has no solutions. A value that is not an IRI or a literal is an
+/// error.
+pub(crate) fn list_values(lists: &[(String, Vec<Term>)]) -> Result<Vec<GraphPattern>> {
+    let mut blocks = Vec::with_capacity(lists.len());
+    for (name, terms) in lists {
+        let mut bindings: Vec<Vec<Option<spargebra::term::GroundTerm>>> =
+            Vec::with_capacity(terms.len());
+        for t in terms {
+            let g = match t {
+                Term::NamedNode(n) => spargebra::term::GroundTerm::NamedNode(n.clone()),
+                Term::Literal(l) => spargebra::term::GroundTerm::Literal(l.clone()),
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "list parameter '{name}': {t} is not an IRI or a literal"
+                    )));
+                }
+            };
+            bindings.push(vec![Some(g)]);
+        }
+        blocks.push(GraphPattern::Values {
+            variables: vec![spargebra::term::Variable::new_unchecked(name)],
+            bindings,
+        });
+    }
+    Ok(blocks)
+}
+
+/// The refusal of list bindings that reach a query already parsed, which cannot take
+/// them: a list left out would leave its variable free.
+fn refuse_list_bindings(opts: &QueryOptions) -> Result<()> {
+    if opts.list_bindings.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::invalid(
+            "list parameters apply when the query is parsed from its text",
+        ))
+    }
 }
 
 fn parse_query_inner(
@@ -654,8 +741,12 @@ fn parse_query_inner(
     base: Option<&str>,
     prefixes: &[(String, String)],
     max_resolved_iri_bytes: Option<usize>,
+    leading_values: Vec<GraphPattern>,
 ) -> Result<Query> {
     let mut p = aggext::register(SparqlParser::new());
+    if !leading_values.is_empty() {
+        p = p.with_leading_values(leading_values);
+    }
     if let Some(limit) = max_resolved_iri_bytes {
         p = p.with_max_resolved_iri_bytes(limit);
     }
@@ -1395,7 +1486,8 @@ pub fn query_source(
     source.validate_query_instance(store)?;
     source.query_input().2.check()?;
     let started = Instant::now();
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
     let mut result = execute_retained_source(source, &parsed, opts, parse_ms, None)?;
     if result.kind == QueryKind::Select {
@@ -1425,7 +1517,7 @@ pub fn query_snapshot_prepared(
     let source = prepared.read_source();
     preparation.check()?;
     let started = Instant::now();
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let parsed = parse_query_taking(q, &mut opts)?;
     let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
     preparation.check()?;
     let mut result = execute_retained_source(source, &parsed, &opts, parse_ms, None)?;
@@ -1445,7 +1537,8 @@ pub(crate) fn query_prepared_source(
     opts: &QueryOptions,
 ) -> Result<QueryResult> {
     source.query_input().2.check()?;
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     execute_retained_source(source, &parsed, opts, 0.0, None)
 }
 
@@ -1457,7 +1550,8 @@ pub(crate) fn query_pattern(
     q: &str,
     opts: &QueryOptions,
 ) -> Result<QueryResult> {
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     let stack = depth::check_query(&parsed)?;
     depth::with_stack(stack, || {
         let start = Instant::now();
@@ -1489,7 +1583,8 @@ pub(crate) fn query_prepared_pattern_source(
     opts: &QueryOptions,
 ) -> Result<QueryResult> {
     source.query_input().2.check()?;
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     execute_retained_source(
         source,
         &parsed,
@@ -1568,7 +1663,8 @@ pub fn query_with_plan(
     opts: &QueryOptions,
 ) -> std::result::Result<QueryResult, Box<Failed>> {
     let t0 = Instant::now();
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut r = execute_query_with_plan(snap, &parsed, opts, parse_ms)?;
     if r.kind == QueryKind::Select {
@@ -1916,9 +2012,8 @@ fn prepare_query_input_policy(
         .map(|(name, term)| planner.bind_initial(name, term))
         .collect();
     let saved_pattern = pattern;
-    // list bindings: each becomes a VALUES block joined with the WHERE pattern
-    let list_applied = inject_list_values(pattern, &opts.list_bindings, ListTarget::Query)?;
-    let pattern_ref = list_applied.as_ref().unwrap_or(pattern);
+    refuse_list_bindings(opts)?;
+    let pattern_ref = pattern;
     let (kind, pattern) = match parsed {
         Query::Select { .. } => (QueryKind::Select, pattern_ref.clone()),
         Query::Ask { .. } => (
@@ -1935,12 +2030,6 @@ fn prepare_query_input_policy(
     planner.view_patterns = inherited.and_then(|view| view.patterns.as_deref());
     let input = if planner.view_patterns.is_some() {
         debug_assert!(matches!(kind, QueryKind::Select | QueryKind::Construct));
-        // a view rebuild plans its saved pattern, which has no list values joined
-        if list_applied.is_some() {
-            return Err(Error::invalid(
-                "list parameters do not apply to a view rebuild",
-            ));
-        }
         saved_pattern
     } else {
         &pattern
@@ -2268,7 +2357,8 @@ fn graph_root(kind: QueryKind, mut where_plan: PlanInfo, stage: Instant) -> Plan
 /// EXPLAIN: source algebra (SSE) and the plan with the request's bindings applied,
 /// without executing it.
 pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(String, PlanInfo)> {
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     let depth = depth::check_query(&parsed)?;
     depth::with_stack(depth, || {
         let (_, dataset, base) = split(&parsed);
@@ -2306,9 +2396,8 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
         for (name, term) in &opts.initial_bindings {
             planner.bind_initial(name, term);
         }
-        // list bindings: each becomes a VALUES block joined with the WHERE pattern
-        let pattern = inject_list_values(pattern, &opts.list_bindings, ListTarget::Query)?
-            .unwrap_or_else(|| pattern.clone());
+        refuse_list_bindings(opts)?;
+        let pattern = pattern.clone();
         // the shape that execution plans: ASK as a slice of one solution
         let kind = match parsed {
             Query::Select { .. } => QueryKind::Select,
@@ -2341,190 +2430,6 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
         }
         Ok((parsed.to_sse(), info))
     })
-}
-
-/// Where list parameters of a stored definition are joined.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListTarget {
-    /// The pattern of a query of any form, which spargebra wraps in its solution
-    /// modifiers and a projection.
-    Query,
-    /// The WHERE pattern of an update, which has no solution modifiers of its own.
-    Update,
-}
-
-/// Inject `VALUES` blocks for list parameters, or `None` when there are none (so the
-/// ordinary path does not copy the pattern). Each list becomes a `Values` node joined at
-/// the top of the WHERE group, inside its FILTER, so that the group's filters, LIMIT and
-/// aggregates see the bound variable. This is the same as writing `VALUES ?v { ... }`
-/// first in the WHERE group: a nested group or subquery that uses the variable on its
-/// own does not see it. The parser cannot tell a WHERE clause made of one nested group from
-/// that group, or a VALUES clause after the WHERE clause from a VALUES block that ends it,
-/// so in those forms the filters of the nested group see the variable too. An empty list is an empty `VALUES` block, which has no
-/// solutions. A value that is not an IRI or a literal is an error.
-pub fn inject_list_values(
-    pattern: &GraphPattern,
-    lists: &[(String, Vec<Term>)],
-    target: ListTarget,
-) -> Result<Option<GraphPattern>> {
-    if lists.is_empty() {
-        return Ok(None);
-    }
-    let mut values_nodes = Vec::with_capacity(lists.len());
-    for (name, terms) in lists {
-        let var = spargebra::term::Variable::new_unchecked(name);
-        let mut bindings: Vec<Vec<Option<spargebra::term::GroundTerm>>> =
-            Vec::with_capacity(terms.len());
-        for t in terms {
-            let g = match t {
-                Term::NamedNode(n) => spargebra::term::GroundTerm::NamedNode(n.clone()),
-                Term::Literal(l) => spargebra::term::GroundTerm::Literal(l.clone()),
-                _ => {
-                    return Err(Error::invalid(format!(
-                        "list parameter '{name}': {t} is not an IRI or a literal"
-                    )));
-                }
-            };
-            bindings.push(vec![Some(g)]);
-        }
-        values_nodes.push(GraphPattern::Values {
-            variables: vec![var],
-            bindings,
-        });
-    }
-    let level = match target {
-        ListTarget::Query => Level::Slice,
-        ListTarget::Update => Level::Where,
-    };
-    Ok(Some(inject_values_inner(
-        pattern.clone(),
-        &values_nodes,
-        level,
-    )))
-}
-
-/// How far the descent of [`inject_values_inner`] has come. spargebra nests a query's
-/// solution modifiers in this order, outermost first, above its WHERE pattern, and every
-/// query form has the projection. A node met out of this order belongs to a subquery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Level {
-    Slice,
-    Distinct,
-    Project,
-    OrderBy,
-    /// Select expressions, a VALUES clause after the WHERE clause, HAVING and the
-    /// binding of aggregates.
-    Expressions,
-    /// The WHERE group, whose own FILTER and BIND sit above the rest of it.
-    Where,
-    /// The left-deep chain of the WHERE group's elements. A FILTER here belongs to a
-    /// nested group.
-    Chain,
-}
-
-/// Descend through the query's own solution modifiers, the FILTER of its WHERE group and
-/// the left operands of the group's chain of joins, OPTIONALs, MINUSes and BINDs, then
-/// join the VALUES blocks with the first element of the group. This is where spargebra
-/// puts a `VALUES` block written first in the group, so the group's filters and every
-/// later element see the bound variables. The descent stops at a subquery, a UNION, a
-/// GRAPH, a SERVICE and a nested group's FILTER, which see the variable only when it is
-/// joined from outside.
-fn inject_values_inner(p: GraphPattern, values: &[GraphPattern], level: Level) -> GraphPattern {
-    let down =
-        |inner: Box<GraphPattern>, next: Level| Box::new(inject_values_inner(*inner, values, next));
-    match p {
-        GraphPattern::Slice {
-            inner,
-            start,
-            length,
-        } if level == Level::Slice => GraphPattern::Slice {
-            inner: down(inner, Level::Distinct),
-            start,
-            length,
-        },
-        GraphPattern::Distinct { inner } if level <= Level::Distinct => GraphPattern::Distinct {
-            inner: down(inner, Level::Project),
-        },
-        GraphPattern::Reduced { inner } if level <= Level::Distinct => GraphPattern::Reduced {
-            inner: down(inner, Level::Project),
-        },
-        GraphPattern::Project { inner, variables } if level <= Level::Project => {
-            GraphPattern::Project {
-                inner: down(inner, Level::OrderBy),
-                variables,
-            }
-        }
-        GraphPattern::OrderBy { inner, expression } if level <= Level::OrderBy => {
-            GraphPattern::OrderBy {
-                inner: down(inner, Level::Expressions),
-                expression,
-            }
-        }
-        GraphPattern::Group {
-            inner,
-            variables,
-            aggregates,
-        } if level <= Level::Expressions => GraphPattern::Group {
-            inner: down(inner, Level::Where),
-            variables,
-            aggregates,
-        },
-        GraphPattern::Filter { inner, expr } if level <= Level::Where => GraphPattern::Filter {
-            inner: down(inner, level.max(Level::Expressions)),
-            expr,
-        },
-        GraphPattern::Extend {
-            inner,
-            variable,
-            expression,
-        } => GraphPattern::Extend {
-            inner: down(inner, level.max(Level::Expressions)),
-            variable,
-            expression,
-        },
-        // a VALUES clause after the WHERE clause, above HAVING and GROUP BY
-        GraphPattern::Join { left, right }
-            if level <= Level::Expressions && matches!(*right, GraphPattern::Values { .. }) =>
-        {
-            GraphPattern::Join {
-                left: down(left, Level::Expressions),
-                right,
-            }
-        }
-        // the elements of the WHERE group, which spargebra joins left to right, met below
-        // the projection or deeper
-        GraphPattern::Join { left, right } if level > Level::Project => GraphPattern::Join {
-            left: down(left, Level::Chain),
-            right,
-        },
-        GraphPattern::LeftJoin {
-            left,
-            right,
-            expression,
-        } if level > Level::Project => GraphPattern::LeftJoin {
-            left: down(left, Level::Chain),
-            right,
-            expression,
-        },
-        GraphPattern::Minus { left, right } if level > Level::Project => GraphPattern::Minus {
-            left: down(left, Level::Chain),
-            right,
-        },
-        GraphPattern::Lateral { left, right } if level > Level::Project => GraphPattern::Lateral {
-            left: down(left, Level::Chain),
-            right,
-        },
-        other => {
-            let mut result = other;
-            for v in values {
-                result = GraphPattern::Join {
-                    left: Box::new(v.clone()),
-                    right: Box::new(result),
-                };
-            }
-            result
-        }
-    }
 }
 
 /// Instantiate a template term (CONSTRUCT / INSERT), recursing into RDF 1.2 triple

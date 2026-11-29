@@ -300,6 +300,21 @@ impl Tools<'_> {
         let Some(tool) = self.server.stored_tool(&self.call.principal, name) else {
             return Err(ToolError::internal(&self.call.request_id));
         };
+        // the HTTP request was admitted and charged as the kind its tool had then; a
+        // redefinition of the other kind since would run under the wrong class
+        let writes = tool.kind == Kind::Update;
+        if let Some(admitted) = self.call.stored_writes
+            && admitted != writes
+        {
+            return Err(ToolError::new(
+                "conflict",
+                409,
+                format!(
+                    "the stored query {} of dataset {} changed kind while the call waited; call it again",
+                    tool.query, tool.dataset.name
+                ),
+            ));
+        }
 
         if tool.kind == Kind::Update {
             return self.stored_update(tool, args);

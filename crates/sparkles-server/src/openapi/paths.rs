@@ -2845,17 +2845,23 @@ fn queries(p: &mut Paths) {
         ),
     ] {
         let mut o = op(m.clone(), "/{ds}/queries/{name}", id, "SPARQL", summary)
-            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only.")
+            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.")
             .see("stored-queries")
-            .params(&["format", "timeout", "reasoning", "nocache", "at", "send", "execution"])
+            .params(&["format", "reasoning", "nocache", "at", "send", "execution"])
             .query("version", int(), "Run an older version.")
-            .header("Sparkles-Query-Owner", s(), "The owner of the private query to run. Only an admin names another owner.");
+            .header("Sparkles-Query-Owner", s(), "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.");
         if m == POST {
-            o = o
+            // a stored update takes the parameters of every write, which include `timeout`
+            o = write_params(o)
                 .query(
-                    "dryRun",
-                    json!({ "type": "boolean" }),
-                    "A stored update: preview the write instead of committing it.",
+                    "using-graph-uri",
+                    json!({ "type": "array", "items": { "type": "string" } }),
+                    "A stored update: `USING` graphs.",
+                )
+                .query(
+                    "using-named-graph-uri",
+                    json!({ "type": "array", "items": { "type": "string" } }),
+                    "A stored update: `USING NAMED` graphs.",
                 )
                 .query(
                     "ifHead",
@@ -2871,16 +2877,31 @@ fn queries(p: &mut Paths) {
                     "application/x-www-form-urlencoded": { "schema": { "type": "object", "additionalProperties": true } },
                 }),
             );
+        } else {
+            o = o.param("timeout");
         }
-        p.add(
+        let version = json!({ "Sparkles-Query-Version": { "description": "The version run.", "schema": { "type": "integer" } } });
+        let o = if m == POST {
+            // a stored query's results, or a stored update's reply as `/{ds}/update` gives it
+            let mut content = query_results();
+            content["application/json"] = json!({ "schema": { "anyOf": [sref("UpdateResult"), sref("Receipt"), sref("DryRunReport")] } });
+            content["application/x-sparkles+json"] =
+                json!({ "schema": { "anyOf": [sref("SparklesResult"), sref("UpdateResult")] } });
+            content["application/rdf-patch"] = text();
+            let mut headers = commit_headers();
+            headers["Sparkles-Query-Version"] = version["Sparkles-Query-Version"].clone();
             o.resp_h(
                 "200",
-                "The results.",
-                Some(query_results()),
-                json!({ "Sparkles-Query-Version": { "description": "The version run.", "schema": { "type": "integer" } } }),
+                "A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked.",
+                Some(content),
+                headers,
             )
-            .errors(&[400, 403, 404, 405, 408, 412, 422, 507]),
-        );
+            .errors(&[400, 403, 404, 405, 408, 409, 412, 413, 415, 422, 503, 507])
+        } else {
+            o.resp_h("200", "The results.", Some(query_results()), version)
+                .errors(&[400, 403, 404, 405, 408, 412, 422, 507])
+        };
+        p.add(o);
     }
 }
 

@@ -6,19 +6,20 @@
 //! and dry-run support as `/{ds}/update`. Private definitions are visible only to their
 //! owner and to admins, and never leak existence or metadata to other callers.
 
-use super::{
-    AdminBody, ApiError, ApiResult, Params, QueryBody, St, blocking, content_type, dataset, err,
-};
+use super::{AdminBody, ApiError, ApiResult, Params, St, blocking, content_type, dataset, err};
 use crate::auth::{Endpoint, Level, Principal};
-use crate::state::Dataset;
+use crate::ratelimit::StoredRun;
+use crate::state::{AppState, Dataset};
 use axum::Extension;
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::Path;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value as J, json};
 use sparkles::stored::{Change, DefKind, Definition, RESERVED, RESERVED_UPDATE, Stored};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The version of the stored query a run used.
 pub const SPARKLES_QUERY_VERSION: &str = "sparkles-query-version";
@@ -91,6 +92,46 @@ pub(super) async fn list(
         out["warning"] = e.into();
     }
     Ok(Json(out))
+}
+
+/// The version in the URI of a stored run and the owner its `Sparkles-Query-Owner` header
+/// names, which the auth layer resolves at admission as the run does. A version that
+/// does not parse is left to the run to refuse.
+pub(crate) fn run_target(uri: &Uri, headers: &HeaderMap) -> (Option<u64>, Option<String>) {
+    let version = version_param(&Params::from_query(uri)).ok().flatten();
+    (version, owner_header(headers))
+}
+
+/// The owner a `Sparkles-Query-Owner` header names, trimmed, or `None` when it is absent
+/// or blank.
+fn owner_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(SPARKLES_QUERY_OWNER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .map(str::to_string)
+}
+
+/// The body of a stored run, read under the body limit of the kind it was admitted as:
+/// `--max-update-body-mb` for a stored update and `--max-query-body-mb` otherwise. It
+/// carries the admitted kind, which the run checks against the definition it resolves.
+pub(super) struct StoredRunBody(Bytes, Option<StoredRun>);
+
+impl axum::extract::FromRequest<Arc<AppState>> for StoredRunBody {
+    type Rejection = ApiError;
+
+    async fn from_request(req: axum::extract::Request, st: &Arc<AppState>) -> ApiResult<Self> {
+        let admitted = req.extensions().get::<StoredRun>().copied();
+        let (limit, flag) = if admitted.is_some_and(|a| a.writes) {
+            (st.limits.max_update_body_bytes, "--max-update-body-mb")
+        } else {
+            (st.limits.max_query_body_bytes, "--max-query-body-mb")
+        };
+        super::read_body(req.into_body(), limit, flag)
+            .await
+            .map(|b| StoredRunBody(b, admitted))
+    }
 }
 
 fn version_param(params: &Params) -> ApiResult<Option<u64>> {
@@ -433,7 +474,7 @@ pub(super) async fn run(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    QueryBody(body): QueryBody,
+    StoredRunBody(body, admitted): StoredRunBody,
 ) -> ApiResult {
     let ds = dataset(&st, &ds_name)?;
     let mut params = Params::from_query(&uri);
@@ -457,12 +498,7 @@ pub(super) async fn run(
         }
     }
     let version = version_param(&params)?;
-    let owner = headers
-        .get(SPARKLES_QUERY_OWNER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|o| !o.is_empty())
-        .map(str::to_string);
+    let owner = owner_header(&headers);
     let queries = ds.dataset.queries();
     // one lookup resolves the name for the caller and checks the requested version's own
     // visibility, and the run binds exactly that version
@@ -470,8 +506,27 @@ pub(super) async fn run(
         .get_visible(&name, version, p.viewer(&ds.name, owner.as_deref()))
         .ok_or_else(|| not_found(&ds.name, &name))?;
     let v = stored.version.version;
+    let writes = stored.definition.kind == DefKind::Update;
+    // the run was admitted and charged as the kind the auth layer resolved from the URI;
+    // a body `version` of the other kind, or a redefinition while the request waited,
+    // would run under the wrong class
+    if let Some(a) = admitted
+        && a.writes != writes
+    {
+        let (was, is) = if writes {
+            ("query", "update")
+        } else {
+            ("update", "query")
+        };
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!(
+                "version {v} of the stored query '{name}' is a stored {is}, and the request was admitted as a stored {was}; name the version in the URI"
+            ),
+        ));
+    }
 
-    if stored.definition.kind == DefKind::Update {
+    if writes {
         if method != Method::POST {
             return Err(err(
                 StatusCode::METHOD_NOT_ALLOWED,

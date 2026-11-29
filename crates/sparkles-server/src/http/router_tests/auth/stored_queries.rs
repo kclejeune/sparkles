@@ -244,13 +244,13 @@ async fn readers_keep_private_queries() {
     // a reader of the dataset keeps a private query of its own
     let r = put(&s.app, "/$/queries/wiki/mine", "dave", private, &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    assert_eq!(r.json()["owner"], "dave");
+    assert_eq!(r.json()["owner"], "user:dave");
     // an owner in the body is ignored
     let spoof =
         r#"{"query": "SELECT * WHERE { ?s ?p ?o }", "visibility": "private", "owner": "bob"}"#;
     let r = put(&s.app, "/$/queries/wiki/spoof", "dave", spoof, &[]).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    assert_eq!(r.json()["owner"], "dave");
+    assert_eq!(r.json()["owner"], "user:dave");
     // another reader sees nothing of it
     let r = get_as(&s.app, "/$/queries/wiki/mine", Some(&b("bob"))).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
@@ -277,13 +277,25 @@ async fn readers_keep_private_queries() {
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
-    assert_eq!(r.json()["owner"], "bob");
-    // naming another owner needs an admin
-    let r = get_as(&s.app, "/$/queries/wiki/mine?owner=dave", Some(&b("bob"))).await;
+    assert_eq!(r.json()["owner"], "user:bob");
+    // naming another owner needs an admin, and names the owner with its kind
+    let r = get_as(
+        &s.app,
+        "/$/queries/wiki/mine?owner=user:dave",
+        Some(&b("bob")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
     let r = get_as(&s.app, "/$/queries/wiki/mine?owner=dave", Some(&b("carol"))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    let r = get_as(
+        &s.app,
+        "/$/queries/wiki/mine?owner=user:dave",
+        Some(&b("carol")),
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    assert_eq!(r.json()["owner"], "dave");
+    assert_eq!(r.json()["owner"], "user:dave");
     // dataset-visible definitions and updates need an admin
     let shared = r#"{"query": "SELECT * WHERE { ?s ?p ?o }"}"#;
     let r = put(&s.app, "/$/queries/wiki/shared", "dave", shared, &[]).await;
@@ -358,4 +370,137 @@ async fn a_stored_update_round_trips_through_get_and_put() {
     let bad = r#"{"kind": "bogus", "query": "SELECT * WHERE { ?s ?p ?o }"}"#;
     let r = put(&s.app, "/$/queries/wiki/bad", "carol", bad, &[]).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+}
+
+#[tokio::test]
+async fn a_session_and_basic_auth_share_an_owner() {
+    let s = server();
+    let private = r#"{"query": "SELECT * WHERE { ?s ?p ?o }", "visibility": "private"}"#;
+    let r = put(&s.app, "/$/queries/wiki/mine", "dave", private, &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let (cookie, _) = password_session(&s, "dave").await;
+    let r = call(
+        &s.app,
+        "GET",
+        "/$/queries/wiki/mine",
+        &[("cookie", cookie.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["owner"], "user:dave");
+}
+
+#[tokio::test]
+async fn naming_an_owner_without_the_query_changes_nothing() {
+    let s = server();
+    let shared = r#"{"query": "SELECT * WHERE { ?s ?p ?o }", "description": "shared"}"#;
+    let r = put(&s.app, "/$/queries/wiki/h", "carol", shared, &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let other = r#"{"query": "ASK { ?s ?p ?o }", "description": "other"}"#;
+    for extra in [&[("if-none-match", "*")][..], &[][..]] {
+        let r = put(
+            &s.app,
+            "/$/queries/wiki/h?owner=user:bob",
+            "carol",
+            other,
+            extra,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    }
+    let r = get_as(&s.app, "/$/queries/wiki/h", Some(&b("dave"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.header("etag"), "\"v1\"");
+    assert_eq!(r.json()["description"], "shared");
+    let r = get_as(&s.app, "/$/queries/wiki/h/versions", Some(&b("dave"))).await;
+    assert_eq!(
+        r.json()["versions"].as_array().unwrap().len(),
+        1,
+        "{}",
+        r.text()
+    );
+}
+
+/// Define `flip` as a stored update at version 1 and a query at version 2, or the reverse.
+async fn define_flip(s: &AuthServer, update_first: bool) {
+    let query = r#"{"query": "SELECT * WHERE { ?s ?p ?o FILTER(?s = ?item) }", "parameters": { "item": { "type": "iri" } }}"#;
+    let (first, second) = if update_first {
+        (MARK, query)
+    } else {
+        (query, MARK)
+    };
+    let r = put(&s.app, "/$/queries/wiki/flip", "carol", first, &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let r = put(&s.app, "/$/queries/wiki/flip", "carol", second, &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["version"]["version"], 2);
+}
+
+#[tokio::test]
+async fn a_historical_version_is_charged_as_its_own_kind() {
+    let form = "application/x-www-form-urlencoded";
+    // version 1 is an update and the latest a query: the run of version 1 is charged as
+    // an update
+    let s = server_with(vec!["update@wiki=1/min"]);
+    define_flip(&s, true).await;
+    let uri = format!("/wiki/queries/flip?version=1&{ITEM}");
+    let r = post(&s.app, &uri, "bob", form, "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = post(&s.app, &uri, "bob", form, "").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text());
+    // version 1 is a query and the latest an update: the run of version 1 is a query,
+    // which the update limit does not count
+    let s = server_with(vec!["update@wiki=1/min"]);
+    define_flip(&s, false).await;
+    let uri = format!("/wiki/queries/flip?version=1&{ITEM}");
+    for _ in 0..3 {
+        let r = post(&s.app, &uri, "bob", form, "").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+}
+
+#[tokio::test]
+async fn a_body_version_of_the_other_kind_is_refused() {
+    let form = "application/x-www-form-urlencoded";
+    for update_first in [true, false] {
+        let s = server();
+        define_flip(&s, update_first).await;
+        let before = head(&s.state, "wiki");
+        let body = format!("version=1&{ITEM}");
+        let r = post(&s.app, "/wiki/queries/flip", "bob", form, &body).await;
+        assert_eq!(
+            r.status,
+            StatusCode::CONFLICT,
+            "{update_first}: {}",
+            r.text()
+        );
+        assert_eq!(head(&s.state, "wiki"), before);
+        // the same version in the URI runs
+        let r = post(
+            &s.app,
+            &format!("/wiki/queries/flip?version=1&{ITEM}"),
+            "bob",
+            form,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{update_first}: {}", r.text());
+    }
+}
+
+#[tokio::test]
+async fn a_blank_owner_header_is_ignored_at_admission() {
+    let s = server_with(vec!["update@wiki=1/min"]);
+    define_mark(&s).await;
+    let a = b("carol");
+    let headers = [
+        ("authorization", a.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+        ("sparkles-query-owner", "  "),
+    ];
+    let r = call(&s.app, "POST", "/wiki/queries/mark", &headers, ITEM).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = call(&s.app, "POST", "/wiki/queries/mark", &headers, ITEM).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text());
 }

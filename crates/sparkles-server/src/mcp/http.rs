@@ -426,7 +426,7 @@ impl Endpoint {
         if req.method() != Method::POST {
             return self.forward(req, &p).await;
         }
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
         let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
             return error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -457,9 +457,18 @@ impl Endpoint {
         if let Some(name) = message.pointer("/params/name").and_then(Value::as_str)
             && charge.class.is_some()
             && message.get("method").and_then(Value::as_str) == Some("tools/call")
-            && let Some((ds, writes)) = self.stored_target(&p, name)
+            && !self.server.offers(name)
+            && name.contains("__")
         {
-            charge.dataset = Some(ds);
+            let target = self.stored_target(&p, name);
+            let writes = target.as_ref().is_some_and(|(_, writes)| *writes);
+            // the call runs the kind it is charged as, or is refused
+            parts
+                .extensions
+                .insert(crate::ratelimit::StoredRun { writes });
+            if let Some((ds, _)) = target {
+                charge.dataset = Some(ds);
+            }
             // a stored update writes, as sparql_update does
             if writes {
                 charge.class = Some(Class::Update);

@@ -258,6 +258,7 @@ fn call_for(principal: Principal) -> Call {
         held: None,
         grant: None,
         preparation: None,
+        stored_writes: None,
     }
 }
 

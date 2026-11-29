@@ -778,6 +778,9 @@ pub struct Principal {
     /// the server's access epoch read before this principal was authenticated, when the
     /// policy decides its views; a long-lived read ends once the epoch moves (C22 §6.3)
     epoch: Option<u64>,
+    /// the owner of this caller's private stored queries, its kind-qualified log name
+    /// (`user:bob`), set from `kind` and `name` when the principal is made
+    stored_owner: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for Principal {
@@ -806,11 +809,14 @@ impl Principal {
             hidden: None,
             guard: None,
             epoch: None,
+            stored_owner: None,
         });
         LOCAL.clone()
     }
 
     pub fn new(kind: Kind, name: &str, scheme: Scheme, access: Access) -> Principal {
+        let stored_owner = (!matches!(kind, Kind::Local | Kind::Anonymous) && !name.is_empty())
+            .then(|| format!("{}:{name}", kind.as_str()).into());
         Principal {
             kind,
             name: name.into(),
@@ -821,6 +827,7 @@ impl Principal {
             hidden: None,
             guard: None,
             epoch: None,
+            stored_owner,
         }
     }
 
@@ -877,12 +884,12 @@ impl Principal {
         self.kind == Kind::Anonymous
     }
 
-    /// The name that identifies this caller as the owner of private stored queries:
-    /// `None` for the anonymous and the local caller, which have no identity of their
-    /// own.
+    /// The name that identifies this caller as the owner of private stored queries: its
+    /// kind-qualified log name (`user:bob`, `oidc:…`, `token:tok_…`, `token:cfg-NAME`),
+    /// so that callers of different kinds with one name never share an owner. `None` for
+    /// the anonymous and the local caller, which have no identity of their own.
     pub fn identity(&self) -> Option<&str> {
-        (!self.is_anonymous() && !self.is_local() && !self.name.is_empty())
-            .then_some(self.name.as_ref())
+        self.stored_owner.as_deref()
     }
 
     /// This caller as the stored-query catalog sees it on dataset `ds`, naming the
@@ -1132,6 +1139,32 @@ impl Principal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_query_owners_carry_their_kind() {
+        let who = |kind, scheme| Principal::new(kind, "bob", scheme, Access::of(Grants::default()));
+        // a Basic-auth user and a UI session of the same user are one owner
+        assert_eq!(who(Kind::User, Scheme::Basic).identity(), Some("user:bob"));
+        assert_eq!(
+            who(Kind::User, Scheme::Session).identity(),
+            Some("user:bob")
+        );
+        // callers of other kinds with the same name are not
+        assert_eq!(
+            who(Kind::Oidc, Scheme::Session).identity(),
+            Some("oidc:bob")
+        );
+        assert_eq!(
+            who(Kind::Proxy, Scheme::Proxy).identity(),
+            Some("proxy:bob")
+        );
+        assert_eq!(
+            who(Kind::Token, Scheme::Bearer).identity(),
+            Some("token:bob")
+        );
+        assert_eq!(who(Kind::Anonymous, Scheme::None).identity(), None);
+        assert_eq!(Principal::local().identity(), None);
+    }
 
     #[test]
     fn globs() {

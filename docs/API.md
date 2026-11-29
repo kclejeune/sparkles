@@ -3941,14 +3941,15 @@ parameter with `list: true` accepts several values. The HTTP form repeats the na
 (`?city=a&city=b`), JSON takes an array, and the MCP tool's input schema declares an
 array. `minItems` and `maxItems` (default 1,000, ceiling 10,000) bound the count, of the
 `default` as well as of a run's values. A definition has at most 16 list parameters, and
-one run binds at most 10,000 list values in all. The values are joined as a `VALUES`
-block at the top of the WHERE group, as with an explicit `VALUES` written first there.
-A filter of the group and the OPTIONAL and MINUS parts that follow see them, and a
-nested group's filter or a subquery that uses the variable on its own does not. The parser cannot tell a WHERE clause that consists of one nested group
-from that group, or a `VALUES` clause after the WHERE clause from a `VALUES` block that
-ends it, so in those forms the filters of the nested group see the values too. An empty list is an empty `VALUES`
-block, so the query has no solutions and an update changes nothing. An optional list parameter that a run leaves out stays
-unbound.
+one run binds at most 10,000 list values in all. The parser places the values as a
+`VALUES` block at the start of the outermost WHERE group, exactly where an explicit
+`VALUES` written first in that group goes. A filter of the group and the OPTIONAL and
+MINUS parts that follow see them, and a nested group or a subquery that uses the
+variable on its own does not. `SELECT *` projects the list variables. A WHERE clause
+that is one subquery, `CONSTRUCT WHERE`, `DELETE WHERE` and `DESCRIBE` without a WHERE
+clause join the values with their whole pattern. An empty list is an empty `VALUES`
+block, so the query has no solutions and an update changes nothing. An optional list
+parameter that a run leaves out stays unbound.
 
 | `type` | Value | Bound as |
 |---|---|---|
@@ -3980,7 +3981,8 @@ from `[A-Za-z0-9_-]` and starts with a letter or digit.
 `If-Match: "v<N>"` on a `PUT` stores only over version N, and `If-None-Match: *` stores
 only when the caller has no query of the name, otherwise the answer is `412`. The
 management routes take `?owner=NAME` to reach the private query of another owner, which
-only an admin may name.
+only an admin may name. A write that names an owner without a private query of that name
+answers `404` and changes nothing.
 
 Each version records `version`, `parent`, `created`, `author` (the caller's name),
 `message`, `datasetCommit` (the dataset's head when it was saved) and `digest`, a hex
@@ -4013,20 +4015,28 @@ branch selection, the commit author and the receipt. `ifHead=N` writes only whil
 N is the head, and answers `412` otherwise. `message` sets the commit message, as the
 `Sparkles-Commit-Message` header does. An update's parameters may not be named `dryRun`,
 `message`, `ifHead`, `branch`, `validate`, `validationLimit`, `timeoutSeconds`,
-`changes`, `entailments`, `maxMemory`, `using-graph-uri` or `using-named-graph-uri`, in
-addition to the names reserved for queries. A run is charged to the `update` rate-limit
-class.
+`changes`, `entailments`, `maxMemory`, `using-graph-uri`, `using-named-graph-uri`,
+`profile`, `rules`, `inputs`, `vocabularies`, `geoDefaultGeometry`, `maxInferred` or
+`threads`, in addition to the names reserved for queries. A run is charged to the
+`update` rate-limit class and reads its body under `--max-update-body-mb`. The server
+resolves the definition from the URI's `version` and the owner header before it charges
+the run, so a form body's `version` that names a definition of the other kind answers
+`409`, and so does a redefinition of the other kind while the request waits.
 
 **Private definitions.** A definition with `visibility: "private"` belongs to the caller
 that stores it, and any caller with `read` through the `query` endpoint keeps private
 queries of its own, at most 200 of them. The server sets `owner` from the authenticated
-caller and ignores one in the body, and the anonymous caller cannot own a query. A
+caller and ignores one in the body. The owner is the caller's name with its kind, such
+as `user:bob` or `oidc:alice@example.org`. A Basic-auth user and a UI session of the
+same user are one owner. A minted token is its own owner, `token:tok_…`, and so is a
+static token, `token:cfg-NAME`, so a token never reaches the private queries of the
+user who minted it. The anonymous caller cannot own a query. A
 private query is listed, read and run only for its owner and for the dataset's admins.
 Each owner has its own private names, so a name that another owner uses is free and
 answers as an unused name, and nothing in an answer tells that it exists. A private
 name that a dataset query has answers `409`, and so does a dataset name that another
 owner's private query has, which only an admin meets. An admin publishes a private query
-with a `PUT` of `visibility: "dataset"` and `?owner=NAME`, which keeps its history, and
+with a `PUT` of `visibility: "dataset"` and `?owner=user:bob`, which keeps its history, and
 readers then see only its dataset-visible versions. An admin's edit of a private query
 keeps its owner. A run names another owner's private query with the
 `Sparkles-Query-Owner` header.

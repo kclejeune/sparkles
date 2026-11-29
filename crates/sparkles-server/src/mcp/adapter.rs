@@ -187,6 +187,9 @@ impl Adapter {
                 .map(|g| g.0.clone()),
 
             preparation: None,
+            stored_writes: parts
+                .and_then(|p| p.extensions.get::<crate::ratelimit::StoredRun>())
+                .map(|r| r.writes),
         };
         self.server
             .admit_call(&mut call)

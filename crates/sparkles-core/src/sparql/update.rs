@@ -137,8 +137,9 @@ pub fn update_in(txn: &mut WriteTxn<'_>, u: &str, opts: &QueryOptions) -> Result
     })
 }
 
-/// Parse an update request with the base IRI and prefixes of `opts`, and the protocol's
-/// `using-graph-uri` and `using-named-graph-uri` from `opts`.
+/// Parse an update request with the base IRI, prefixes and list bindings of `opts`, and
+/// the protocol's `using-graph-uri` and `using-named-graph-uri` from `opts`. Each list
+/// binding is a `VALUES` block written first in the WHERE group of every operation.
 pub fn parse_update(u: &str, opts: &QueryOptions) -> Result<spargebra::Update> {
     let mut p = super::aggext::register(SparqlParser::new());
     if let Some(b) = &opts.base_iri {
@@ -150,6 +151,10 @@ pub fn parse_update(u: &str, opts: &QueryOptions) -> Result<spargebra::Update> {
         p = p
             .with_prefix(k, v)
             .map_err(|e| Error::invalid(e.to_string()))?;
+    }
+    // each list binding is a VALUES block written first in every operation's WHERE group
+    if !opts.list_bindings.is_empty() {
+        p = p.with_leading_values(super::list_values(&opts.list_bindings)?);
     }
     let mut parsed = p.parse_update(u)?;
     protocol_dataset(&mut parsed, opts)?;
@@ -519,15 +524,7 @@ fn run_op(
                 ctx.rdfs = Some(r.schema_in_ctx(&ctx)?);
             }
             let pattern = super::rdfs::apply(&ctx, pattern);
-            // list bindings: inject VALUES blocks into the WHERE clause
-            let pattern = match super::inject_list_values(
-                &pattern,
-                &req.opts.list_bindings,
-                super::ListTarget::Update,
-            )? {
-                Some(p) => std::borrow::Cow::Owned(p),
-                None => pattern,
-            };
+            // list bindings were joined by the parser (see `parse_update`)
             let mut planner = Planner::new(&ctx);
             // initial bindings: substitute variables in the WHERE clause
             for (name, term) in &req.opts.initial_bindings {

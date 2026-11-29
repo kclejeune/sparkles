@@ -5155,13 +5155,13 @@ export interface paths {
         };
         /**
          * Run a stored query
-         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only.
+         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
          */
         get: operations["runStoredQuery"];
         put?: never;
         /**
          * Run a stored query or update (POST)
-         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only.
+         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
          */
         post: operations["runStoredQueryPost"];
         delete?: never;
@@ -13760,7 +13760,7 @@ export interface components {
             /** @description Whether the MCP server offers it as a tool. */
             mcp?: boolean;
             name?: string;
-            /** @description The owner of a private definition, set by the server from the caller. A PUT ignores it. */
+            /** @description The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it. */
             owner?: string;
             /** @description The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default). */
             parameters?: {
@@ -13769,9 +13769,8 @@ export interface components {
             query: string;
             /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
             questions?: string[];
-            results?: {
-                [key: string]: unknown;
-            };
+            /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
+            results?: string;
             version?: {
                 author?: string;
                 created: string;
@@ -13800,7 +13799,7 @@ export interface components {
             /** @description Whether the MCP server offers it as a tool. */
             mcp?: boolean;
             name?: string;
-            /** @description The owner of a private definition, set by the server from the caller. A PUT ignores it. */
+            /** @description The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it. */
             owner?: string;
             /** @description The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default). */
             parameters?: {
@@ -13809,9 +13808,8 @@ export interface components {
             query: string;
             /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
             questions?: string[];
-            results?: {
-                [key: string]: unknown;
-            };
+            /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
+            results?: string;
             version?: {
                 author?: string;
                 created: string;
@@ -13842,7 +13840,7 @@ export interface components {
                 /** @description Whether the MCP server offers it as a tool. */
                 mcp?: boolean;
                 name: string;
-                /** @description The owner of a private definition, set by the server from the caller. A PUT ignores it. */
+                /** @description The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it. */
                 owner?: string;
                 /** @description The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default). */
                 parameters?: {
@@ -13850,9 +13848,8 @@ export interface components {
                 };
                 /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
                 questions?: string[];
-                results?: {
-                    [key: string]: unknown;
-                };
+                /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
+                results?: string;
                 version: {
                     author?: string;
                     created: string;
@@ -29846,8 +29843,6 @@ export interface operations {
             query?: {
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
-                /** @description Seconds. Capped at the server's `--max-timeout`. */
-                timeout?: components["parameters"]["timeout"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
                 /** @description Bypass the query result cache. */
@@ -29860,9 +29855,11 @@ export interface operations {
                 execution?: components["parameters"]["execution"];
                 /** @description Run an older version. */
                 version?: number;
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
             };
             header?: {
-                /** @description The owner of the private query to run. Only an admin names another owner. */
+                /** @description The owner of the private query to run, such as `user:bob`. Only an admin names another owner. */
                 "Sparkles-Query-Owner"?: string;
             };
             path: {
@@ -29917,8 +29914,6 @@ export interface operations {
             query?: {
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
-                /** @description Seconds. Capped at the server's `--max-timeout`. */
-                timeout?: components["parameters"]["timeout"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
                 /** @description Bypass the query result cache. */
@@ -29931,16 +29926,54 @@ export interface operations {
                 execution?: components["parameters"]["execution"];
                 /** @description Run an older version. */
                 version?: number;
-                /** @description A stored update: preview the write instead of committing it. */
-                dryRun?: boolean;
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
+                dryRun?: components["parameters"]["dryRun"];
+                /** @description With `dryRun`: list up to this many changed quads. */
+                changes?: components["parameters"]["changes"];
+                /** @description Add a commit receipt to the body. */
+                receipt?: components["parameters"]["receipt"];
+                /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
+                validate?: components["parameters"]["validate"];
+                /** @description The most validation results reported when a write is rejected. */
+                validationLimit?: number;
+                /** @description Include complete candidate entailment changes in a JSON dry run. Requires dryRun=true. */
+                entailments?: boolean;
+                /** @description The shared reasoning profile. Omit it to use the recorded program. */
+                profile?: string;
+                /** @description Jena rule text for the rules profile. */
+                rules?: string;
+                /** @description JSON AnalysisInputs with dataGraphs, ontologyGraphs, imports and locationMapping. */
+                inputs?: string;
+                /** @description A JSON array of built-in vocabulary names. */
+                vocabularies?: string;
+                /** @description Include GeoSPARQL default geometry inference. */
+                geoDefaultGeometry?: boolean;
+                /** @description The analysis memory allowance in bytes, capped at the server budget. */
+                maxMemory?: number;
+                /** @description The most inferred triples, capped at the server reasoning limit. */
+                maxInferred?: number;
+                /** @description HTTP uses the server reasoning pool. */
+                threads?: number;
+                /** @description A stored update: `USING` graphs. */
+                "using-graph-uri"?: string[];
+                /** @description A stored update: `USING NAMED` graphs. */
+                "using-named-graph-uri"?: string[];
                 /** @description A stored update: write only while this commit is the head. */
                 ifHead?: number;
                 /** @description A stored update: the commit message. */
                 message?: string;
             };
             header?: {
-                /** @description The owner of the private query to run. Only an admin names another owner. */
+                /** @description The owner of the private query to run, such as `user:bob`. Only an admin names another owner. */
                 "Sparkles-Query-Owner"?: string;
+                /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
+                "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
+                /** @description `true` runs the write as a preview. */
+                "Sparkles-Dry-Run"?: components["parameters"]["dryRunHeader"];
             };
             path: {
                 /** @description The dataset name. */
@@ -29962,14 +29995,23 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The results. */
+            /** @description A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked. */
             200: {
                 headers: {
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
                     /** @description The version run. */
                     "Sparkles-Query-Version"?: number;
                     [name: string]: unknown;
                 };
                 content: {
+                    "application/json": components["schemas"]["UpdateResult"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"];
                     "application/ld+json": string;
                     "application/n-quads": string;
                     "application/n-triples": string;
@@ -29977,11 +30019,12 @@ export interface operations {
                     "application/rdf+protobuf": string;
                     "application/rdf+thrift": string;
                     "application/rdf+xml": string;
+                    "application/rdf-patch": string;
                     "application/sparql-results+json": components["schemas"]["SparqlResults"];
                     "application/sparql-results+thrift": string;
                     "application/sparql-results+xml": string;
                     "application/trig": string;
-                    "application/x-sparkles+json": components["schemas"]["SparklesResult"];
+                    "application/x-sparkles+json": components["schemas"]["SparklesResult"] | components["schemas"]["UpdateResult"];
                     "text/csv": string;
                     "text/tab-separated-values": string;
                     "text/turtle": string;
@@ -29993,8 +30036,12 @@ export interface operations {
             404: components["responses"]["NotFound"];
             405: components["responses"]["MethodNotAllowed"];
             408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
+            413: components["responses"]["PayloadTooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
             422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };

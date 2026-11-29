@@ -100,6 +100,13 @@ pub const RESERVED_UPDATE: &[&str] = &[
     "maxMemory",
     "using-graph-uri",
     "using-named-graph-uri",
+    "profile",
+    "rules",
+    "inputs",
+    "vocabularies",
+    "geoDefaultGeometry",
+    "maxInferred",
+    "threads",
 ];
 
 /// The most list parameters one definition may declare. Each adds one `VALUES` join, so
@@ -1358,6 +1365,18 @@ impl Catalog {
                 })?)
             }
             (None, Visibility::Dataset) => {
+                // a named owner without such a private query has nothing to publish, and
+                // the dataset entry the name may have is not the one named
+                if let Some(o) = v.owner {
+                    return Err(Error::NotFound(format!(
+                        "owner '{o}' has no private query '{name}'"
+                    )));
+                }
+                if doc.queries.contains_key(name) {
+                    return Err(Error::Conflict(format!(
+                        "a dataset query is named '{name}'"
+                    )));
+                }
                 if other_private(&doc, name, None) {
                     return Err(Error::Conflict(format!(
                         "a private query is named '{name}'; rename it or publish it with its owner"
@@ -1444,6 +1463,14 @@ impl Catalog {
                 .or_default(),
         };
         slot_entry.versions.append(&mut entry.versions);
+        // the new version follows the history it lands on, or the history is not the one
+        // the precondition was checked against
+        let last = slot_entry.versions.last().map_or(0, |s| s.version.version);
+        if last != have {
+            return Err(Error::Conflict(format!(
+                "query '{name}' is at version {last} where version {have} was expected"
+            )));
+        }
         slot_entry.versions.push(stored.clone());
         if slot_entry.versions.len() > MAX_VERSIONS {
             let drop = slot_entry.versions.len() - MAX_VERSIONS;

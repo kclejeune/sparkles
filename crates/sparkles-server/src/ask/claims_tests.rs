@@ -1596,6 +1596,7 @@ fn mcp_tool_with_cfg(
         held: None,
         grant: None,
         preparation: None,
+        stored_writes: None,
     };
     let Value::Object(mut m) = args else {
         panic!("arguments must be an object");

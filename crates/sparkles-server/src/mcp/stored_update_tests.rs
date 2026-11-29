@@ -67,6 +67,7 @@ fn call_for(principal: Principal) -> Call {
         held: None,
         grant: None,
         preparation: None,
+        stored_writes: None,
     }
 }
 
@@ -232,20 +233,44 @@ async fn private_queries_stay_with_their_owner() {
         "visibility": "private"
     }))
     .unwrap();
-    d.owner = Some("alice".into());
+    d.owner = Some("user:alice".into());
     ds.queries
         .put(
             "people",
             d,
             sparkles::stored::Change::default(),
-            sparkles::stored::Viewer::user("alice"),
+            sparkles::stored::Viewer::user("user:alice"),
         )
         .unwrap();
     let alice = user("alice", vec![grant(Level::Read, None)]);
     let bob = user("bob", vec![grant(Level::Read, None)]);
     let admin = user("root", vec![grant(Level::Admin, None)]);
+    // an OIDC login with the same name is another owner
+    let oidc_alice = Principal::new(
+        PrincipalKind::Oidc,
+        "alice",
+        Scheme::Session,
+        Access::of(Grants {
+            restricted: vec![grant(Level::Read, None)],
+            ..Default::default()
+        }),
+    );
     assert!(s.stored_tool(&alice, "t__people").is_some());
     assert!(s.stored_tool(&bob, "t__people").is_none());
+    assert!(s.stored_tool(&oidc_alice, "t__people").is_none());
+    // a call admitted as the other kind than its tool has now is refused, and one admitted
+    // as its own kind runs
+    for (admitted, refused) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let mut c = call_for(alice.clone());
+        c.stored_writes = admitted;
+        match s.call("t__people", serde_json::Map::new(), c).await {
+            Ok(Err(e)) if refused => assert_eq!(e.status, 409, "{}", e.text()),
+            Ok(Ok(_)) if !refused => {}
+            Ok(Err(e)) => panic!("{admitted:?}: {}", e.text()),
+            Ok(Ok(_)) => panic!("{admitted:?}: a mismatched call ran"),
+            Err(_) => panic!("unknown tool"),
+        }
+    }
     // not even an admin is offered another owner's query as a tool
     assert!(s.stored_tool(&admin, "t__people").is_none());
     // similar_queries ranks only what the caller may see
@@ -278,30 +303,125 @@ async fn private_queries_stay_with_their_owner() {
     .unwrap();
     assert!(!out.to_string().contains("mark"), "{out}");
 
-    // a subscription to the resource of another owner's query sees no change
+    // a subscription to the resource of a private query tells its owner of a change, and
+    // another caller nothing
+    let uri = "sparkles://t/queries/people";
     let w = crate::mcp::notify::Watch {
         tools: false,
         resources: false,
-        uris: vec!["sparkles://datasets/t/queries/people".into()],
+        uris: vec![uri.into()],
     };
+    let mut owner_watcher = s.watcher(alice.clone(), &w);
     let mut watcher = s.watcher(bob.clone(), &w);
     let mut d2: sparkles::stored::Definition = serde_json::from_value(json!({
         "query": "PREFIX ex: <http://ex.org/>\nSELECT ?p WHERE { ?p a ex:Person } LIMIT 1",
         "visibility": "private"
     }))
     .unwrap();
-    d2.owner = Some("alice".into());
+    d2.owner = Some("user:alice".into());
     ds.queries
         .put(
             "people",
             d2,
             sparkles::stored::Change::default(),
-            sparkles::stored::Viewer::user("alice"),
+            sparkles::stored::Viewer::user("user:alice"),
         )
         .unwrap();
     let wait = s.cfg().watch_interval * 3;
+    assert_eq!(
+        tokio::time::timeout(wait * 10, owner_watcher.next())
+            .await
+            .expect("the owner is told of a change to the private query"),
+        crate::mcp::notify::Change::Updated(uri.into())
+    );
     assert!(
         tokio::time::timeout(wait, watcher.next()).await.is_err(),
         "bob was told of a change to alice's private query"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_tools_bind_list_parameters() {
+    let s = writable();
+    let ds = s.state.get("t").unwrap();
+    for (name, def) in [
+        (
+            "ages",
+            json!({
+                "query": "PREFIX ex: <http://ex.org/>\nSELECT ?who ?age WHERE { ?who ex:age ?age }",
+                "parameters": { "who": { "type": "iri", "list": true } }
+            }),
+        ),
+        (
+            "tick",
+            json!({
+                "kind": "update",
+                "query": "PREFIX ex: <http://ex.org/>\nINSERT { ?who ex:ticked true } WHERE { ?who a ex:Person }",
+                "parameters": { "who": { "type": "iri", "list": true } }
+            }),
+        ),
+    ] {
+        let d: sparkles::stored::Definition = serde_json::from_value(def).unwrap();
+        ds.queries
+            .put(
+                name,
+                d,
+                sparkles::stored::Change::default(),
+                sparkles::stored::Viewer::TRUSTED,
+            )
+            .unwrap();
+    }
+    let writer = user("w", vec![grant(Level::Write, None)]);
+    // one text with two lists gives two answers
+    let ages = |who: &'static str| {
+        let s = &s;
+        let writer = &writer;
+        async move {
+            let args = json!({"who": [format!("<http://ex.org/{who}>")]});
+            match s
+                .call(
+                    "t__ages",
+                    args.as_object().cloned().unwrap(),
+                    call_for(writer.clone()),
+                )
+                .await
+            {
+                Ok(Ok(Outcome::Structured(v))) => v.to_string(),
+                Ok(Ok(Outcome::Text(t))) => t,
+                Ok(Ok(Outcome::Retained(p))) => p.as_str().to_string(),
+                Ok(Err(e)) => panic!("{}", e.text()),
+                Err(_) => panic!("unknown tool t__ages"),
+            }
+        }
+    };
+    let out = ages("alice").await;
+    assert!(out.contains("alice") && !out.contains("bob"), "{out}");
+    let out = ages("bob").await;
+    assert!(out.contains("bob") && !out.contains("alice"), "{out}");
+    // an update binds its list too, and an empty list changes nothing
+    let before = head(&s, "t");
+    run(&s, &writer, "t__tick", json!({"who": []}))
+        .await
+        .unwrap();
+    assert_eq!(head(&s, "t"), before);
+    run(
+        &s,
+        &writer,
+        "t__tick",
+        json!({"who": ["<http://ex.org/bob>"]}),
+    )
+    .await
+    .unwrap();
+    let ticked = |who: &str| {
+        let snap = s.state.get("t").unwrap().store.snapshot();
+        sparkles::sparql::query(
+            snap,
+            &format!("ASK {{ <http://ex.org/{who}> <http://ex.org/ticked> true }}"),
+            &sparkles::sparql::QueryOptions::default(),
+        )
+        .unwrap()
+        .boolean
+    };
+    assert!(ticked("bob"), "bob is ticked");
+    assert!(!ticked("alice"), "alice is not ticked");
 }

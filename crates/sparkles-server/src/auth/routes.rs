@@ -1353,15 +1353,17 @@ pub async fn middleware(State(st): State<Arc<AppState>>, mut req: Request, next:
         return r;
     }
     let local = Principal::local();
-    mark_stored_update(&st, &local, &mut req);
+    mark_stored_run(&st, &local, &mut req);
     req.extensions_mut().insert(local);
     next.run(req).await
 }
 
-/// Mark a `POST /{ds}/queries/{name}` whose definition, as `p` resolves it, is a stored
-/// update, so that the rate limiter and the memory admission behind this layer charge
-/// it as an update ([`crate::ratelimit::StoredUpdate`]).
-fn mark_stored_update(st: &AppState, p: &Principal, req: &mut Request) {
+/// Mark a `POST /{ds}/queries/{name}` with the kind of the definition that `p` resolves
+/// for the version in its URI and the owner it names, so that the rate limiter and the
+/// memory admission behind this layer charge a stored update as an update and the run
+/// refuses a definition of the other kind ([`crate::ratelimit::StoredRun`]). A name
+/// that resolves to nothing is marked as a query.
+fn mark_stored_run(st: &AppState, p: &Principal, req: &mut Request) {
     if req.method() != Method::POST {
         return;
     }
@@ -1381,22 +1383,15 @@ fn mark_stored_update(st: &AppState, p: &Principal, req: &mut Request) {
     };
     let (ds, name) = (decode(ds.trim_start_matches('/')), decode(name));
     let ds = super::split_branch(&ds).0.to_string();
-    let Some(open) = st.get(&ds) else {
-        return;
-    };
-    let owner = req
-        .headers()
-        .get(crate::http::queries::SPARKLES_QUERY_OWNER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let writes = open
-        .dataset
-        .queries()
-        .get_visible(&name, None, p.viewer(&ds, owner.as_deref()))
-        .is_some_and(|s| s.definition.kind == sparkles::stored::DefKind::Update);
-    if writes {
-        req.extensions_mut().insert(crate::ratelimit::StoredUpdate);
-    }
+    let (version, owner) = crate::http::queries::run_target(req.uri(), req.headers());
+    let writes = st.get(&ds).is_some_and(|open| {
+        open.dataset
+            .queries()
+            .get_visible(&name, version, p.viewer(&ds, owner.as_deref()))
+            .is_some_and(|s| s.definition.kind == sparkles::stored::DefKind::Update)
+    });
+    req.extensions_mut()
+        .insert(crate::ratelimit::StoredRun { writes });
 }
 
 #[cfg(feature = "auth")]
@@ -1791,7 +1786,7 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
 
     // pass
     let report = report_of(&p, None);
-    mark_stored_update(st, &p, &mut req);
+    mark_stored_run(st, &p, &mut req);
     req.extensions_mut().insert(p);
     let mut resp = next.run(req).await;
     if route.starts_with("/$/") && !resp.headers().contains_key(header::CACHE_CONTROL) {

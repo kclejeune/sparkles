@@ -93,6 +93,7 @@ async fn run(
         grant: crate::server_memory::current_grant(),
 
         preparation: None,
+        stored_writes: None,
     };
     let mode = if write { Mode::Write } else { Mode::Internal };
     let server = McpServer::new(st.clone(), config(&st, mode));

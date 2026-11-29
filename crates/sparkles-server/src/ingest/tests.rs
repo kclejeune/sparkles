@@ -4060,6 +4060,7 @@ async fn claims_upload_and_replan_link_already_registered_changed_revision() {
                     held: None,
                     grant: None,
                     preparation: None,
+                    stored_writes: None,
                 };
                 let args = json!({
                     "dataset": "org",
@@ -6122,6 +6123,7 @@ async fn claims_source_mode_and_upload_pin_head_across_concurrent_registration()
             held: None,
             grant: None,
             preparation: None,
+            stored_writes: None,
         };
         let args = json!({
             "dataset": "org",
@@ -6978,6 +6980,7 @@ async fn claims_source_retry_refuses_masked_byte_update_digest() {
                     held: None,
                     grant: None,
                     preparation: None,
+                    stored_writes: None,
                 };
                 let args = json!({
                     "dataset": "org",

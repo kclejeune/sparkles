@@ -157,6 +157,7 @@ pub(super) fn branch_call(
         grant: call.grant.clone(),
 
         preparation: call.preparation.clone(),
+        stored_writes: call.stored_writes,
     }))
 }
 

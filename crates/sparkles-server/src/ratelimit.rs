@@ -101,15 +101,26 @@ impl Class {
     }
 }
 
-/// Put in a request's extensions by the auth layer when a `POST /{ds}/queries/{name}`
-/// runs a stored update, which [`classify_request`] charges as an update.
-#[derive(Clone, Copy, Debug)]
-pub struct StoredUpdate;
+/// The kind of stored definition that a `POST /{ds}/queries/{name}`, or an MCP call of a
+/// stored tool, was admitted as. The auth layer or the MCP endpoint resolves the
+/// definition once and puts this in the request's extensions. [`classify_request`]
+/// charges a run that writes as an update, and the run refuses a definition of the other
+/// kind with `409`, so a run is never charged as the wrong class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredRun {
+    /// whether the admitted definition is a stored update
+    pub writes: bool,
+}
 
 /// [`classify`] for a request, with a stored update's run as [`Class::Update`].
 pub fn classify_request(route: Option<&str>, req: &Request) -> Option<Class> {
     let class = classify(route, req.method(), req.uri(), req.headers());
-    if class == Some(Class::Query) && req.extensions().get::<StoredUpdate>().is_some() {
+    if class == Some(Class::Query)
+        && req
+            .extensions()
+            .get::<StoredRun>()
+            .is_some_and(|r| r.writes)
+    {
         Some(Class::Update)
     } else {
         class

@@ -807,8 +807,20 @@ impl Tools<'_> {
         prefixes: &BTreeMap<String, String>,
         ctx: &ErrorContext,
     ) -> Result<Query, ToolError> {
+        self.parse_query_listed(q, prefixes, &[], ctx)
+    }
+
+    /// [`Tools::parse_query`] with the list bindings of a stored query, which the parser
+    /// places as `VALUES` blocks at the start of the outermost WHERE group.
+    pub(crate) fn parse_query_listed(
+        &self,
+        q: &str,
+        prefixes: &BTreeMap<String, String>,
+        lists: &[(String, Vec<Term>)],
+        ctx: &ErrorContext,
+    ) -> Result<Query, ToolError> {
         let pv = prefix_vec(prefixes);
-        sparql::parse_query(q, None, &pv).map_err(|e| {
+        sparql::parse_query_listed(q, None, &pv, lists).map_err(|e| {
             if is_update(q, &pv) {
                 let hint = if self.server.offers("sparql_update") {
                     "use sparql_update"
@@ -1341,7 +1353,8 @@ impl Tools<'_> {
         let mode = Self::reasoning_mode(&ds, a.reasoning.as_ref())?;
         let reasoning = mode.reads_inferences() && ds.read_reasoning().is_some();
         let t0 = Instant::now();
-        let mut parsed = self.parse_query(&a.query, &prefix_map, &ctx)?;
+        // a stored query's lists are part of the parse, so the options carry none
+        let mut parsed = self.parse_query_listed(&a.query, &prefix_map, &bindings.lists, &ctx)?;
         let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
         // exactTotal=false: stop after offset+maxRows+1 solutions
         let capped = !exact_total && matches!(parsed, Query::Select { .. });
@@ -1379,7 +1392,6 @@ impl Tools<'_> {
             opts.aggregate_errors = Some(m);
         }
         opts.initial_bindings = bindings.initial;
-        opts.list_bindings = bindings.lists;
         let request = self
             .call
             .preparation

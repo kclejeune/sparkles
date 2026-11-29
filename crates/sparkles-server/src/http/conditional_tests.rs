@@ -489,3 +489,38 @@ async fn cors_allows_the_conditional_headers() {
         assert!(allowed.contains(h), "{allowed}");
     }
 }
+
+#[tokio::test]
+async fn cors_allows_the_stored_query_owner_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    st.cors_origins = vec!["https://app.example".into()];
+    let state = Arc::new(st);
+    state.attach("h", DbType::Mem, None).unwrap();
+    let app = router(state);
+    let r = call(
+        &app,
+        "OPTIONS",
+        "/h/queries/people",
+        &[
+            ("origin", "https://app.example"),
+            ("access-control-request-method", "POST"),
+            (
+                "access-control-request-headers",
+                "content-type,sparkles-query-owner",
+            ),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(
+        r.header("access-control-allow-origin").as_deref(),
+        Some("https://app.example")
+    );
+    let allowed = r
+        .header("access-control-allow-headers")
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(allowed.contains("sparkles-query-owner"), "{allowed}");
+}

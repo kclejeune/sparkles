@@ -426,29 +426,37 @@ parameters ([C11](C11-mcp-server.md#outcome)).
   as `/{ds}/update` (`execute_update` in `http.rs`), with the file-load and outbound
   policy, USING graphs, the update timeout, the guard, `dryRun`, branch selection, the
   commit message and author, and the receipt. HTTP adds `ifHead` and `message`
-  parameters, and refuses request parameters in a JSON body. Creating an update
+  parameters, and refuses request parameters in a JSON body. The auth layer resolves the
+  definition once, from the URI's `version` and the trimmed owner header, and the run
+  reads its body under the limit of that kind and refuses a definition of the other kind
+  with `409`, which a form `version` or a redefinition during admission can name. MCP
+  carries the admitted kind of a stored tool into the call and refuses the same mismatch.
+  The entailment-preview controls are reserved names of an update. Creating an update
   definition needs `admin`. MCP offers stored updates as tools only when the server's
   update tool is enabled, to callers that write the dataset on some branch, with the
   arguments, preview-first flow, write annotations and result of `sparql_update`, on the
   branch the call names.
 - **List parameters.** `Parameter` gains `list: true` with `minItems` and `maxItems`
   (default at most 1,000), which bound a `default` too. Each value is checked as a single
-  value. The parameter's variable is joined with a `VALUES` block at the top of the
-  WHERE group, inside its FILTER, which the planner treats as any `VALUES` leaf. This is
-  the scope of an explicit `VALUES` there, so a nested group or subquery that uses the
-  variable on its own does not see it. The rewrite passes only the query's own solution
-  modifiers, a `VALUES` clause after the WHERE clause, the FILTER and BIND of the WHERE
-  group and the left operands of its joins, OPTIONALs and MINUSes. The values therefore
-  join with the first element of the group, where the parser puts a leading `VALUES`, and
-  the rewrite never enters a subquery. The parser cannot tell a WHERE clause of one
-  nested group from that group, or a trailing `VALUES` clause from a `VALUES` block that
-  ends the WHERE group, so in those forms the filters of the nested group see the values
-  too. An empty list is an empty `VALUES` block with no solutions. A definition has at most 16 list parameters and a run at most 10,000 list
-  values in all, which bounds the joins the rewrite adds. The HTTP form repeats the
+  value. The vendored SPARQL parser takes the `VALUES` blocks of a run and places them at
+  the start of the outermost WHERE group, before its first triples block, exactly where
+  an explicit `VALUES` written first in that group goes. The planner treats them as any
+  `VALUES` leaf. The seed passes as an argument of the grammar rules from the top-level
+  query forms and the update's `Modify`, so subqueries and nested groups never receive
+  it, a nested group or subquery that uses the variable on its own does not see the
+  values, and `SELECT *` projects the list variables. A WHERE clause that is one
+  subquery, `CONSTRUCT WHERE`, `DELETE WHERE` and `DESCRIBE` without a WHERE clause join
+  the blocks with their whole pattern. Lists bind only where query text is parsed, and a
+  query planned from an already parsed form with list bindings is refused, so a list is
+  never dropped. An empty list is an empty `VALUES` block with no solutions. A definition has at most 16 list parameters and a run at most 10,000 list
+  values in all, which bounds the joins the blocks add. The HTTP form repeats the
   parameter (`?city=a&city=b`), JSON takes an array, and the MCP tool's input schema
   declares an array with bounds.
 - **Private queries.** Private definitions are scoped by owner. The catalog sets
-  `owner` from the caller's identity, which the anonymous and local callers lack, and a
+  `owner` from the caller's identity, the principal's log name with its kind, such as
+  `user:bob`, `oidc:…`, `token:tok_…` for a minted token or `token:cfg-NAME` for a
+  static one. A Basic-auth user and a UI session of the same user are one owner, a token
+  is its own owner, and the anonymous and local callers have no identity. A
   caller resolves a name to its own private query first and then to the dataset query.
   Another owner's query of the same name therefore answers as an unused name. A private
   name that a dataset query has, and a dataset name that another owner's private query
@@ -456,7 +464,8 @@ parameters ([C11](C11-mcp-server.md#outcome)).
   through the `query` endpoint keeps private queries, at most 200 per owner, counted on
   every move into the owner's set. Admins name another owner with `?owner=` or the
   `Sparkles-Query-Owner` header, keep the owner when they edit, and publish a private
-  query with its history. Each version is filtered by its own visibility, so readers of a
+  query with its history. A write that names an owner without a private query of that
+  name answers `404` and changes nothing. Each version is filtered by its own visibility, so readers of a
   published query see none of its private versions. MCP tools, `similar_queries` and
   resource subscriptions use the caller's own view, so another owner's query is never a
   tool, a ranked example or a change notification, even for an admin.
