@@ -3415,7 +3415,7 @@ impl Index {
                 .capacity()
                 .saturating_mul(std::mem::size_of::<Key>())
             + self.horn.as_ref().map_or(0, |h| h.bytes())
-            + self.dt.as_ref().map_or(0, |d| d.bytes());
+            + self.dt.as_ref().map_or(Ok(0), |d| d.bytes_poll(tick))?;
         for k in &self.keys {
             tick(1)?;
             total = total.saturating_add(
@@ -4227,17 +4227,25 @@ impl RefireMap {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.table_bytes().saturating_add(
-            self.table
-                .iter()
-                .map(|entry| {
-                    entry
-                        .components
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<u32>())
-                })
-                .sum::<usize>(),
-        )
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    pub(super) fn bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let mut total = self.table_bytes();
+        for entry in self.table.iter() {
+            tick(1)?;
+            total = total.saturating_add(
+                entry
+                    .components
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            );
+        }
+        Ok(total)
     }
 
     pub(super) fn logical_bytes(&self) -> usize {

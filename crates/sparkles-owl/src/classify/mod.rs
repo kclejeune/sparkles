@@ -3645,18 +3645,23 @@ impl ElDeps {
     }
 
     fn bytes(&self) -> usize {
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
         if self.is_empty() {
-            return 0;
+            return Ok(0);
         }
-        self.real_parent
+        let mut total = self
+            .real_parent
             .capacity()
             .saturating_mul(std::mem::size_of::<Ex>())
-            .saturating_add(self.universals_bytes())
             .saturating_add(
-                self.key_merges
-                    .iter()
-                    .map(world::KeyMergeDep::bytes)
-                    .sum::<usize>(),
+                self.universals
+                    .capacity()
+                    .saturating_sub(self.universals.len())
+                    .saturating_mul(std::mem::size_of::<world::UniversalSupport>()),
             )
             .saturating_add(
                 self.key_merges
@@ -3664,16 +3669,23 @@ impl ElDeps {
                     .saturating_sub(self.key_merges.len())
                     .saturating_mul(std::mem::size_of::<world::KeyMergeDep>()),
             )
-            .saturating_add(self.world_deps.table_bytes())
-            .saturating_add(
-                self.world_deps
-                    .values()
-                    .map(|w| {
-                        w.bytes()
-                            .saturating_sub(std::mem::size_of::<world::WorldDep>())
-                    })
-                    .sum::<usize>(),
-            )
+            .saturating_add(self.world_deps.table_bytes());
+        for u in &self.universals {
+            tick(1)?;
+            total = total.saturating_add(u.bytes());
+        }
+        for k in &self.key_merges {
+            tick(1)?;
+            total = total.saturating_add(k.bytes());
+        }
+        for w in self.world_deps.values() {
+            tick(1)?;
+            total = total.saturating_add(
+                w.bytes()
+                    .saturating_sub(std::mem::size_of::<world::WorldDep>()),
+            );
+        }
+        Ok(total)
     }
 }
 
@@ -4112,14 +4124,19 @@ fn scan_for_planner(
     allow_data_keys: bool,
     threads: usize,
     limits: &Limits,
-    admit_workers: &mut impl FnMut(usize) -> bool,
+    admit_workers: &mut impl FnMut(usize) -> Result<bool, Error>,
 ) -> Result<PlannerPreScan, Error> {
     let start = Instant::now();
     let mut eff_threads = threads.clamp(1, axioms.len().div_ceil(MIN_AXIOMS).max(1));
     if eff_threads > 1 && (limits.max_memory.is_some() || limits.charge.is_some()) {
         let worker_scratch = (eff_threads - 1).checked_mul(SCAN_WORKER_SPAWN_BYTES);
-        if !worker_scratch.is_some_and(&mut *admit_workers) {
-            eff_threads = 1;
+        match worker_scratch {
+            Some(scratch) => {
+                if !admit_workers(scratch)? {
+                    eff_threads = 1;
+                }
+            }
+            None => eff_threads = 1,
         }
     }
     let abort = std::sync::atomic::AtomicBool::new(false);
@@ -4208,6 +4225,32 @@ fn any_outside_el_polled(axioms: &[&AxiomKind], limits: &Limits) -> Result<bool,
 
 /// Index and `(rule, message)` diagnostic for a logical axiom outside OWL 2 EL.
 type OutsideDiagnostic = (usize, (String, String));
+
+/// Live heap bytes retained by `outside` diagnostics (vector backing capacity plus each
+/// entry's `rule` and `message` string capacities), polled at `RANGE_POLL_STEP` cadence.
+fn outside_diagnostics_bytes(
+    outside: &Vec<OutsideDiagnostic>,
+    limits: &Limits,
+) -> Result<usize, Error> {
+    let mem_err = || Error::Memory {
+        limit: limits.max_memory.unwrap_or(usize::MAX),
+        used: usize::MAX,
+    };
+    let mut bytes = outside
+        .capacity()
+        .checked_mul(std::mem::size_of::<OutsideDiagnostic>())
+        .ok_or_else(mem_err)?;
+    for (idx, (_, (rule, message))) in outside.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(RANGE_POLL_STEP) {
+            poll(limits)?;
+        }
+        bytes = bytes
+            .checked_add(rule.capacity())
+            .and_then(|n| n.checked_add(message.capacity()))
+            .ok_or_else(mem_err)?;
+    }
+    Ok(bytes)
+}
 
 /// Cooperatively polled, memory-admitted outside-EL diagnostic scan.
 /// Uses a zero-vector parallel pure-EL pre-check when `check_pure_el_parallel` is true
@@ -4651,28 +4694,41 @@ pub fn axiom_copy_bytes(axiom: &AxiomKind) -> usize {
 /// including anonymous blank-node labels, literals, containers, repeated AST payloads,
 /// and `Gap::Outside` strings. This is not a process RSS bound.
 pub fn excluded_copy_bytes(excluded: &Vec<Excluded>) -> usize {
-    excluded_slice_copy_bytes(excluded)
-        .saturating_add((excluded.capacity() - excluded.len()) * std::mem::size_of::<Excluded>())
+    excluded_copy_bytes_poll(excluded, &mut |_| Ok::<(), std::convert::Infallible>(()))
+        .unwrap_or_else(|e| match e {})
+}
+
+fn excluded_copy_bytes_poll<E>(
+    excluded: &Vec<Excluded>,
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<usize, E> {
+    Ok(excluded_slice_copy_bytes_poll(excluded, tick)?
+        .saturating_add((excluded.capacity() - excluded.len()) * std::mem::size_of::<Excluded>()))
 }
 
 #[doc(hidden)]
 pub fn excluded_slice_copy_bytes(excluded: &[Excluded]) -> usize {
-    excluded
+    excluded_slice_copy_bytes_poll(excluded, &mut |_| Ok::<(), std::convert::Infallible>(()))
+        .unwrap_or_else(|e| match e {})
+}
+
+fn excluded_slice_copy_bytes_poll<E>(
+    excluded: &[Excluded],
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<usize, E> {
+    let mut total = excluded
         .len()
-        .saturating_mul(std::mem::size_of::<Excluded>())
-        .saturating_add(
-            excluded
-                .iter()
-                .map(|e| {
-                    dl_reduce::axiom_retained_heap_bytes(&e.axiom).saturating_add(match &e.gap {
-                        Gap::Outside { rule, message } => {
-                            rule.capacity().saturating_add(message.capacity())
-                        }
-                        Gap::Partial(_) => 0,
-                    })
-                })
-                .sum::<usize>(),
-        )
+        .saturating_mul(std::mem::size_of::<Excluded>());
+    for e in excluded {
+        tick(1)?;
+        let ax_bytes = dl_reduce::axiom_retained_heap_bytes_poll(&e.axiom, tick)?;
+        let gap_bytes = match &e.gap {
+            Gap::Outside { rule, message } => rule.capacity().saturating_add(message.capacity()),
+            Gap::Partial(_) => 0,
+        };
+        total = total.saturating_add(ax_bytes).saturating_add(gap_bytes);
+    }
+    Ok(total)
 }
 
 /// The threads a run takes.
@@ -9443,13 +9499,20 @@ impl Saturation {
         attempt: AttemptProvenance,
         delta: Option<Delta<'_>>,
     ) -> Result<(Axioms, Index, usize, OutsideEl, usize, Option<Axioms>), Error> {
-        let budget = numeric::Budget::new(
-            limits,
-            held_bytes
-                .saturating_add(kept_bytes)
-                .saturating_add(self.merge_extra_bytes()),
-            self.interner.ranges.ledger.clone(),
-        );
+        let outside_bytes = outside_diagnostics_bytes(outside, limits)?;
+        let build_floor_held = held_bytes.checked_add(outside_bytes).ok_or(Error::Memory {
+            limit: limits.max_memory.unwrap_or(usize::MAX),
+            used: usize::MAX,
+        })?;
+        let budget_floor = build_floor_held
+            .checked_add(kept_bytes)
+            .and_then(|n| n.checked_add(self.merge_extra_bytes()))
+            .ok_or(Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used: usize::MAX,
+            })?;
+        let budget =
+            numeric::Budget::new(limits, budget_floor, self.interner.ranges.ledger.clone());
         let init_interner = if self.interner.len() == 0 {
             Interner::EMPTY_INIT_BYTES
         } else {
@@ -9478,7 +9541,14 @@ impl Saturation {
                 None => None,
             };
             self.build_inner(
-                axioms, outside, reduction, threads, held_bytes, limits, attempt, delta,
+                axioms,
+                outside,
+                reduction,
+                threads,
+                build_floor_held,
+                limits,
+                attempt,
+                delta,
             )
             .map(|built| (built, premises))
         });
@@ -10562,24 +10632,13 @@ impl Saturation {
         }
         self.interner.dt_run = None;
         self.interner.end_run();
-        // Reduced report construction and restoration both overlap the profile
-        // diagnostics, including those filtered from the report, and the tier buffers.
+        // Reduced report construction and restoration overlap the tier buffers; the live
+        // `outside` profile diagnostics (vector and string capacities) are already in the
+        // build budget's floor for their entire lifetime on both ordinary and reduced paths.
         let profile_bytes = if reduction.is_some() {
-            let diagnostic_slots = outside
+            candidates
                 .capacity()
-                .saturating_mul(std::mem::size_of::<(usize, (String, String))>());
-            outside
-                .iter()
-                .fold(diagnostic_slots, |bytes, (_, (rule, message))| {
-                    bytes
-                        .saturating_add(rule.capacity())
-                        .saturating_add(message.capacity())
-                })
-                .saturating_add(
-                    candidates
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<&AxiomKind>()),
-                )
+                .saturating_mul(std::mem::size_of::<&AxiomKind>())
                 .saturating_add(dl_clause::hash_table_bytes(
                     taken.capacity(),
                     std::mem::size_of::<&AxiomKind>(),
@@ -10939,17 +10998,25 @@ impl Saturation {
                 .charge
                 .as_deref()
                 .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
-            let mut admit_workers = |worker_scratch: usize| -> bool {
-                let plan_base = self.pre_plan_live_bytes(held_bytes);
+            let mut cached_plan_base: Option<usize> = None;
+            let mut admit_workers = |worker_scratch: usize| -> Result<bool, Error> {
+                let plan_base = match cached_plan_base {
+                    Some(b) => b,
+                    None => {
+                        let b = self.pre_plan_live_bytes_poll(held_bytes, limits)?;
+                        cached_plan_base = Some(b);
+                        b
+                    }
+                };
                 let Some(used) = plan_base.checked_add(worker_scratch) else {
-                    return false;
+                    return Ok(false);
                 };
                 let ok = cover_memory(used, limits.max_memory, worker_charge, &mut worker_paid);
                 if ok {
                     *call_peak = (*call_peak).max(used);
                     admitted.store(worker_paid, Ordering::Relaxed);
                 }
-                ok
+                Ok(ok)
             };
             let pre_scan = match scan_for_planner(
                 axioms,
@@ -10993,7 +11060,23 @@ impl Saturation {
                     pre_start = Some(start);
                 }
                 PlannerPreScan::NeedsPlanner => {
-                    let plan_base = self.pre_plan_live_bytes(held_bytes);
+                    let plan_base = match cached_plan_base {
+                        Some(b) => b,
+                        None => match self.pre_plan_live_bytes_poll(held_bytes, limits) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                #[cfg(test)]
+                                admission_test::emit_merge_phase(
+                                    admission_test::MergePhase::PlanDone {
+                                        restarts: self.merge.restarts,
+                                        outcome: admission_test::PlanKind::PollErr,
+                                    },
+                                );
+                                self.dirty = true;
+                                return Err(e);
+                            }
+                        },
+                    };
                     let mut paid = admitted.load(Ordering::Relaxed);
                     let charge_fn = limits
                         .charge
@@ -16883,24 +16966,62 @@ impl Saturation {
 
     /// Retained bytes of the `self.worlds` map and its subsumer vectors.
     fn worlds_bytes(&self) -> usize {
-        self.worlds.table_bytes().saturating_add(
-            self.worlds
-                .values()
-                .map(|(_, v)| v.capacity().saturating_mul(std::mem::size_of::<Ex>()))
-                .sum::<usize>(),
-        )
+        self.worlds_bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
     }
 
-    /// Live bytes held by `self` alongside `held_bytes` at the start of `dl_reduce::plan`.
+    fn worlds_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let mut total = self.worlds.table_bytes();
+        for (_, v) in self.worlds.values() {
+            tick(1)?;
+            total = total.saturating_add(v.capacity().saturating_mul(std::mem::size_of::<Ex>()));
+        }
+        Ok(total)
+    }
+
+    #[cfg(test)]
     fn pre_plan_live_bytes(&self, held_bytes: usize) -> usize {
+        self.pre_plan_live_bytes_with_tick(held_bytes, &mut |_| {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|e| match e {})
+    }
+
+    /// Live bytes held by `self` alongside `held_bytes` at the start of `dl_reduce::plan`,
+    /// cooperatively polled at `RANGE_POLL_STEP` cadence across every retained table walk.
+    fn pre_plan_live_bytes_poll(&self, held_bytes: usize, limits: &Limits) -> Result<usize, Error> {
+        let mut since_poll = 0usize;
+        let mut tick = |work: usize| -> Result<(), Error> {
+            since_poll = since_poll.saturating_add(work);
+            if since_poll >= RANGE_POLL_STEP {
+                poll(limits)?;
+                since_poll = 0;
+            }
+            Ok(())
+        };
+        self.pre_plan_live_bytes_with_tick(held_bytes, &mut tick)
+    }
+
+    fn pre_plan_live_bytes_with_tick<E>(
+        &self,
+        held_bytes: usize,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
         let base = held_bytes
-            .saturating_add(excluded_copy_bytes(&self.excluded))
-            .saturating_add(self.worlds_bytes())
-            .saturating_add(self.el_deps.bytes());
-        if let Some(ix) = &self.index {
-            base.saturating_add(self.index_bytes(ix))
-                .saturating_add(self.context_bytes())
-                .saturating_add(self.dynamic.as_ref().map_or(0, |d| d.retained_bytes()))
+            .saturating_add(excluded_copy_bytes_poll(&self.excluded, tick)?)
+            .saturating_add(self.worlds_bytes_poll(tick)?)
+            .saturating_add(self.el_deps.bytes_poll(tick)?);
+        Ok(if let Some(ix) = &self.index {
+            base.saturating_add(self.index_bytes_poll(ix, tick)?)
+                .saturating_add(self.context_bytes_poll(tick)?)
+                .saturating_add(
+                    self.dynamic
+                        .as_ref()
+                        .map_or(Ok(0), |d| d.retained_bytes_poll(tick))?,
+                )
                 .saturating_add(self.dl_run.as_ref().map_or(0, |d| {
                     d.table.bytes() + d.lits.bytes() + d.split_meta_bytes()
                 }))
@@ -16913,7 +17034,7 @@ impl Saturation {
             .saturating_add(self.merge.uf_bytes())
             .saturating_add(self.canon_live_bytes())
             .saturating_add(self.active_hub.as_ref().map_or(0, |h| h.as_str().len()))
-        }
+        })
     }
 
     fn index_bytes(&self, ix: &Index) -> usize {
@@ -17131,13 +17252,23 @@ impl Saturation {
     }
 
     fn context_bytes(&self) -> usize {
-        self.ctx.capacity() * std::mem::size_of::<std::sync::OnceLock<Box<saturate::Ctx>>>()
-            + self
-                .ctx
-                .iter()
-                .filter_map(|c| c.get())
-                .map(|c| std::mem::size_of::<saturate::Ctx>() + c.st.lock().bytes())
-                .sum::<usize>()
+        self.context_bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    fn context_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let mut total =
+            self.ctx.capacity() * std::mem::size_of::<std::sync::OnceLock<Box<saturate::Ctx>>>();
+        for c in &self.ctx {
+            tick(1)?;
+            if let Some(ctx) = c.get() {
+                total += std::mem::size_of::<saturate::Ctx>() + ctx.st.lock().bytes_poll(tick)?;
+            }
+        }
+        Ok(total)
     }
 
     /// Whether a kept EL run must use index comparison (`old_ix` vs `new_ix`) and

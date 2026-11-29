@@ -11783,3 +11783,351 @@ fn rooted_no_trigger_refused_diagnostic_charge_fails_without_allocating_fallback
         "parallel no-trigger refusal allocated {par_delta} bytes after PlanStart"
     );
 }
+
+/// Item 823 Round 4 P1: still-live outside-EL diagnostics collected by
+/// `scan_outside_el_admitted` remain live through normalization, index construction, and
+/// report construction until dropped after `build_with` returns. Their retained vector
+/// and string capacities must be carried in the builder's floor so combined live memory
+/// cannot exceed `max_memory` or `charge` pool grants at a cap between the separate scan
+/// and build peaks and the combined overlap peak.
+#[test]
+fn rooted_no_trigger_live_outside_diagnostics_count_in_build_floor_and_report_overlap() {
+    use std::fmt::Write;
+
+    let mut body = String::from(
+        "Declaration(Class(:A))\n\
+         Declaration(Class(:B))\n\
+         SubClassOf(:A :B)\n",
+    );
+    for i in 0..2000 {
+        let n = i + 2;
+        let _ = writeln!(
+            &mut body,
+            "SubClassOf(:A ObjectExactCardinality({n} :p0 :B))"
+        );
+    }
+    let input = axioms(&body);
+    let refs: Vec<&AxiomKind> = input.iter().map(|a| &a.kind).collect();
+
+    // Compute exact live diagnostic vector + string capacities retained by `outside`.
+    let mut outside_count = 0usize;
+    let mut str_bytes = 0usize;
+    let mut visited = 0usize;
+    for &k in &refs {
+        if let Some(broken) =
+            crate::profiles::el_first_polled(k, RANGE_POLL_STEP, &mut visited, &mut || {
+                Ok::<(), Error>(())
+            })
+            .unwrap()
+        {
+            outside_count += 1;
+            str_bytes += broken.rule_len() + broken.msg_len();
+        }
+    }
+    assert_eq!(outside_count, 2000);
+    let mut vec_cap = 0usize;
+    let mut prev_cap = 0usize;
+    for n in 0..outside_count {
+        if n == vec_cap {
+            prev_cap = vec_cap;
+            vec_cap = (vec_cap * 2).max(8);
+        }
+    }
+    let entry_size = std::mem::size_of::<(usize, (String, String))>();
+    let outside_live_bytes = vec_cap * entry_size + str_bytes;
+    let scan_realloc_peak = (prev_cap + vec_cap) * entry_size + str_bytes;
+
+    // Unbounded baseline to measure the constructed exclusion report and total peak/charges.
+    let unbounded_charged = Arc::new(AtomicUsize::new(0));
+    let unbounded_cb = unbounded_charged.clone();
+    let mut base_sat = Saturation::default();
+    let base_out = base_sat
+        .classify(
+            &refs,
+            None,
+            &Limits {
+                threads: 1,
+                rooted: true,
+                counting: false,
+                cover_later: true,
+                charge: Some(Arc::new(move |bytes| {
+                    unbounded_cb.fetch_add(bytes, Ordering::SeqCst);
+                    true
+                })),
+                ..Limits::default()
+            },
+        )
+        .expect("unbounded classification must succeed");
+    assert_eq!(base_out.stats.outside_el.taken, 0);
+    assert_eq!(base_sat.excluded.len(), 2000);
+    let report_bytes = excluded_copy_bytes(&base_sat.excluded);
+
+    // Pick a cap strictly above both separate peaks (`scan_realloc_peak` and the build's
+    // standalone report/index estimate) and strictly below the combined overlap
+    // (`outside_live_bytes + report_bytes`).
+    let overlap_cap = report_bytes + outside_live_bytes / 2;
+    assert!(
+        overlap_cap > scan_realloc_peak + 64 * 1024,
+        "overlap_cap={overlap_cap} must comfortably admit the diagnostic scan (scan_realloc_peak={scan_realloc_peak})"
+    );
+    assert!(
+        overlap_cap < report_bytes + outside_live_bytes,
+        "overlap_cap={overlap_cap} must stay below combined live diagnostics + report ({})",
+        report_bytes + outside_live_bytes
+    );
+
+    assert!(
+        base_out.stats.peak_memory >= report_bytes + outside_live_bytes,
+        "unbounded peak_memory ({}) must include simultaneous live diagnostics ({outside_live_bytes}) and report ({report_bytes})",
+        base_out.stats.peak_memory
+    );
+    assert!(
+        unbounded_charged.load(Ordering::SeqCst) >= report_bytes + outside_live_bytes,
+        "unbounded pool charges ({}) must include simultaneous live diagnostics ({outside_live_bytes}) and report ({report_bytes})",
+        unbounded_charged.load(Ordering::SeqCst)
+    );
+
+    // 1. Hard `max_memory` cap at `overlap_cap`: scan must be admitted, then build/report
+    //    must refuse with `Error::Memory` before replacing `sat_max.excluded`.
+    let max_mem_charged = Arc::new(AtomicUsize::new(0));
+    let max_mem_cb = max_mem_charged.clone();
+    let mut sat_max = Saturation::default();
+    let res_max = sat_max.classify(
+        &refs,
+        None,
+        &Limits {
+            threads: 1,
+            rooted: true,
+            counting: false,
+            cover_later: true,
+            max_memory: Some(overlap_cap),
+            charge: Some(Arc::new(move |bytes| {
+                max_mem_cb.fetch_add(bytes, Ordering::SeqCst);
+                true
+            })),
+            ..Limits::default()
+        },
+    );
+    assert!(
+        matches!(res_max, Err(Error::Memory { .. })),
+        "max_memory={overlap_cap} must refuse combined live diagnostics + build/report overlap, got {res_max:?}"
+    );
+    assert!(
+        sat_max.excluded.is_empty(),
+        "report must not be published when build/report overlap refuses on max_memory"
+    );
+    assert!(
+        max_mem_charged.load(Ordering::SeqCst) >= outside_live_bytes,
+        "scan must have been admitted ({} >= {outside_live_bytes}) before the build/report overlap refused",
+        max_mem_charged.load(Ordering::SeqCst)
+    );
+
+    // 2. Pool `charge` cap at `overlap_cap` (with `max_memory: None`): scan must be
+    //    admitted, then the later build/report grant must be refused by the pool.
+    let pool_granted = Arc::new(AtomicUsize::new(0));
+    let pool_refused = Arc::new(AtomicUsize::new(0));
+    let granted_cb = pool_granted.clone();
+    let refused_cb = pool_refused.clone();
+    let mut sat_pool = Saturation::default();
+    let res_pool = sat_pool.classify(
+        &refs,
+        None,
+        &Limits {
+            threads: 1,
+            rooted: true,
+            counting: false,
+            cover_later: true,
+            max_memory: None,
+            charge: Some(Arc::new(move |bytes| {
+                let mut cur = granted_cb.load(Ordering::SeqCst);
+                loop {
+                    let Some(next) = cur.checked_add(bytes) else {
+                        refused_cb.fetch_add(1, Ordering::SeqCst);
+                        return false;
+                    };
+                    if next > overlap_cap {
+                        refused_cb.fetch_add(1, Ordering::SeqCst);
+                        return false;
+                    }
+                    match granted_cb.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            })),
+            ..Limits::default()
+        },
+    );
+    assert!(
+        matches!(res_pool, Err(Error::Memory { .. })),
+        "pool cap {overlap_cap} must refuse combined live diagnostics + build/report overlap, got {res_pool:?}"
+    );
+    assert!(
+        sat_pool.excluded.is_empty(),
+        "report must not be published when build/report overlap refuses on pool charge"
+    );
+    assert!(
+        pool_granted.load(Ordering::SeqCst) >= outside_live_bytes,
+        "pool must have admitted the scan ({} >= {outside_live_bytes}) before refusing the build/report overlap",
+        pool_granted.load(Ordering::SeqCst)
+    );
+    assert!(
+        pool_refused.load(Ordering::SeqCst) >= 1,
+        "pool callback must refuse the overlapping build/report grant"
+    );
+    assert!(
+        pool_granted.load(Ordering::SeqCst) <= overlap_cap,
+        "total pool grants ({}) must never exceed overlap_cap ({overlap_cap})",
+        pool_granted.load(Ordering::SeqCst)
+    );
+}
+
+/// Item 823 Round 4 P2: on a large, pure-EL incremental classification with retained
+/// classes and object roles, parallel worker admission in `scan_for_planner` must
+/// cooperatively poll cancellation during its retained-state estimate rather than walking
+/// the entire retained index and context table unpolled before the first scan poll.
+#[test]
+fn rooted_parallel_retained_pure_el_worker_admission_polls_cancellation() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use std::fmt::Write;
+
+    let mut body = String::new();
+    for i in 0..2500 {
+        let _ = writeln!(&mut body, "SubClassOf(:C{i:04} :D{i:04})");
+    }
+    for i in 0..2500 {
+        let _ = writeln!(&mut body, "SubObjectPropertyOf(:r{i:04} :s{i:04})");
+    }
+    let base = axioms(&body);
+    let base_refs: Vec<&AxiomKind> = base.iter().map(|a| &a.kind).collect();
+
+    let mut sat = Saturation::default();
+    let initial = sat
+        .classify(
+            &base_refs,
+            None,
+            &Limits {
+                threads: 4,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .expect("initial pure-EL classification must succeed");
+    assert!(initial.consistent);
+    assert!(
+        sat.index.is_some(),
+        "classifier must retain its index for the incremental edit"
+    );
+    assert!(
+        sat.ctx.len() >= 5000,
+        "expected >= 5000 retained contexts, got {}",
+        sat.ctx.len()
+    );
+
+    // Direct parity and bounded-tick verification on the retained state.
+    let exact_live = sat.pre_plan_live_bytes(0);
+    let mut noop_ticks = 0usize;
+    let polled_live = sat
+        .pre_plan_live_bytes_with_tick(0, &mut |w| {
+            noop_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("uninterrupted polled retained-state estimate must succeed");
+    assert_eq!(polled_live, exact_live);
+    assert!(
+        noop_ticks > RANGE_POLL_STEP,
+        "expected > {RANGE_POLL_STEP} ticks across retained roles and contexts, got {noop_ticks}"
+    );
+    let mut stop_ticks = 0usize;
+    let stopped = sat.pre_plan_live_bytes_with_tick(0, &mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+
+    let added = axioms("SubClassOf(:Fresh :D0000)");
+    let added_refs: Vec<&AxiomKind> = added.iter().map(|a| &a.kind).collect();
+    let mut edited_refs = base_refs.clone();
+    edited_refs.extend_from_slice(&added_refs);
+    let changes = Changes {
+        added: &added_refs,
+        removed: &[],
+    };
+
+    let plan_started = Arc::new(AtomicBool::new(false));
+    let polls_after_plan_start = Arc::new(AtomicUsize::new(0));
+    let charges_after_plan_start = Arc::new(AtomicUsize::new(0));
+    let phases: Arc<parking_lot::Mutex<Vec<MergePhase>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+    let started_probe = plan_started.clone();
+    let phases_probe = phases.clone();
+    let started_cancel = plan_started.clone();
+    let polls_cancel = polls_after_plan_start.clone();
+    let started_charge = plan_started.clone();
+    let charges_cb = charges_after_plan_start.clone();
+
+    let res = with_merge_probe(
+        move |phase| {
+            if phase == (MergePhase::PlanStart { restarts: 0 }) {
+                started_probe.store(true, Ordering::SeqCst);
+            }
+            phases_probe.lock().push(phase);
+        },
+        || {
+            sat.classify(
+                &edited_refs,
+                Some(changes),
+                &Limits {
+                    threads: 4,
+                    rooted: true,
+                    cancelled: Some(Arc::new(move || {
+                        if started_cancel.load(Ordering::SeqCst) {
+                            // Allow the initial `poll(limits)` right after `PlanStart`,
+                            // then cancel on the next poll inside worker admission's
+                            // retained-state estimate.
+                            polls_cancel.fetch_add(1, Ordering::SeqCst) >= 1
+                        } else {
+                            false
+                        }
+                    })),
+                    charge: Some(Arc::new(move |_bytes| {
+                        if started_charge.load(Ordering::SeqCst) {
+                            charges_cb.fetch_add(1, Ordering::SeqCst);
+                        }
+                        true
+                    })),
+                    ..Limits::default()
+                },
+            )
+        },
+    );
+
+    assert!(
+        matches!(res, Err(Error::Cancelled)),
+        "cancellation during retained-state parallel worker admission must return Error::Cancelled, got {res:?}"
+    );
+    assert_eq!(
+        charges_after_plan_start.load(Ordering::SeqCst),
+        0,
+        "cancellation must fire during the retained-state estimate before worker admission charges the pool or spawns workers"
+    );
+    let trace = phases.lock().clone();
+    assert!(
+        trace.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::PollErr,
+        }),
+        "expected PlanDone(PollErr) on cancellation during worker admission; trace={trace:?}"
+    );
+}

@@ -196,70 +196,67 @@ impl DtIx {
     /// that read this, the base before the saturation and the retained state after it,
     /// are built from the tables alone, so nothing is counted twice.
     pub fn bytes(&self) -> usize {
-        let cache_bytes = {
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut cache_bytes = {
             let cache = self.cache.lock();
-            map_backing_bytes(&cache).saturating_add(
-                cache
-                    .iter()
-                    .map(|(k, v)| entry_payload_bytes(k, v))
-                    .sum::<usize>(),
-            )
+            let mut sum = map_backing_bytes(&cache);
+            for (k, v) in cache.iter() {
+                tick(1)?;
+                sum = sum.saturating_add(entry_payload_bytes(k, v));
+            }
+            sum
         };
-        std::mem::size_of::<DtIx>()
+        let mut total = std::mem::size_of::<DtIx>()
             .saturating_add(
                 self.keys
                     .capacity()
                     .saturating_mul(std::mem::size_of::<DtKey>()),
             )
-            .saturating_add(map_backing_bytes(&self.roles))
-            .saturating_add(
-                self.roles
-                    .values()
-                    .map(|r| {
-                        r.supers
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<Role>())
-                            .saturating_add(
-                                r.ranges
-                                    .capacity()
-                                    .saturating_mul(std::mem::size_of::<Rid>()),
-                            )
-                    })
-                    .sum::<usize>(),
-            )
-            .saturating_add(
-                self.body
+            .saturating_add(map_backing_bytes(&self.roles));
+        for r in self.roles.values() {
+            tick(1)?;
+            total = total.saturating_add(
+                r.supers
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<Vec<Body>>()),
-            )
-            .saturating_add(
-                self.body
-                    .iter()
-                    .map(|v| {
-                        v.capacity()
-                            .saturating_mul(std::mem::size_of::<Body>())
-                            .saturating_add(
-                                v.iter()
-                                    .map(|b| {
-                                        b.told
-                                            .as_ref()
-                                            .map_or(0, |t| t.len() * std::mem::size_of::<Ex>())
-                                    })
-                                    .sum::<usize>(),
-                            )
-                    })
-                    .sum::<usize>(),
-            )
+                    .saturating_mul(std::mem::size_of::<Role>())
+                    .saturating_add(
+                        r.ranges
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<Rid>()),
+                    ),
+            );
+        }
+        total = total.saturating_add(
+            self.body
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<Body>>()),
+        );
+        for v in &self.body {
+            tick(1)?;
+            total = total.saturating_add(v.capacity().saturating_mul(std::mem::size_of::<Body>()));
+            for b in v {
+                tick(1)?;
+                if let Some(t) = &b.told {
+                    total = total.saturating_add(t.len() * std::mem::size_of::<Ex>());
+                }
+            }
+        }
+        total = total
             .saturating_add(
                 self.disjoint
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(Role, Role)>()),
             )
-            .saturating_add(self.refire.bytes())
+            .saturating_add(self.refire.bytes_poll(tick)?)
             .saturating_add(self.sticky.lock().capacity())
             .saturating_add(self.comps.bytes())
-            .saturating_add(self.ranges.lock().bytes())
-            .saturating_add(cache_bytes)
+            .saturating_add(self.ranges.lock().bytes());
+        cache_bytes = total.saturating_add(cache_bytes);
+        Ok(cache_bytes)
     }
 
     pub fn logical_bytes(&self) -> usize {
