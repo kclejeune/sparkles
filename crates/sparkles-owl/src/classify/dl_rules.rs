@@ -4286,6 +4286,23 @@ fn fold<S: Sink, D: Deriver>(
         s.1.sort_unstable();
         s.1.dedup();
     };
+    let union_sizes = |a: &Side, t: &Side| {
+        let body = a.0.len().checked_add(t.0.len())?;
+        let head = a.1.len().checked_add(t.1.len())?;
+        let bytes = body
+            .checked_add(head)?
+            .checked_mul(std::mem::size_of::<Lit>())?;
+        Some((body, head, bytes))
+    };
+    let union = |a: &Side, t: &Side, body: usize, head: usize| {
+        let mut s = (Vec::with_capacity(body), Vec::with_capacity(head));
+        s.0.extend_from_slice(&a.0);
+        s.0.extend_from_slice(&t.0);
+        s.1.extend_from_slice(&a.1);
+        s.1.extend_from_slice(&t.1);
+        norm(&mut s);
+        s
+    };
     let lits_bytes = |s: &Side| (s.0.capacity() + s.1.capacity()) * std::mem::size_of::<Lit>();
     norm(&mut base);
     // Guard is declared before `acc` (and before every step's `seen`/`next`/`drained`) so
@@ -4303,6 +4320,47 @@ fn fold<S: Sink, D: Deriver>(
     let mut built = 0usize;
     let mut streaming = false;
     for (i, l) in lists.iter().enumerate() {
+        let acc_live = acc.capacity() * SIDE + acc_lits;
+        // A unique accumulator and a single premise have no duplicate union to
+        // remember. Keep the same choice and work checks and reuse the slot.
+        if let ([a], [t]) = (acc.as_slice(), l.as_slice()) {
+            if guard.stopped() {
+                mark_interrupted(st);
+                return false;
+            }
+            if !t.0.is_empty() || !t.1.is_empty() {
+                let Some((body, head, peak)) = union_sizes(a, t)
+                    .and_then(|(b, h, bytes)| Some((b, h, acc_live.checked_add(bytes)?)))
+                else {
+                    guard.speculative_overflow();
+                    mark_interrupted(st);
+                    return false;
+                };
+                if !guard.ensure_admitted(peak) {
+                    mark_interrupted(st);
+                    return false;
+                }
+                let s = union(a, t, body, head);
+                acc_lits = lits_bytes(&s);
+                acc[0] = s;
+            }
+            if i < last {
+                built += 1;
+                if built > FOLD_PRUNE {
+                    guard.worked(1);
+                }
+            }
+            st.dl_choices += 1;
+            if st.dl_choices as usize >= PRODUCT_POLL {
+                st.dl_choices = 0;
+                if !guard.go_on() {
+                    mark_interrupted(st);
+                    return false;
+                }
+            }
+            guard.release_to(acc.capacity() * SIDE + acc_lits);
+            continue;
+        }
         let mut seen: FxHashSet<Side> = FxHashSet::default();
         let mut next: Vec<Side> = Vec::new();
         let mut seen_lits = 0usize;
@@ -4313,19 +4371,11 @@ fn fold<S: Sink, D: Deriver>(
                     mark_interrupted(st);
                     return false;
                 }
-                let Some((cand_b, cand_h, cand_bytes)) = (|| {
-                    let cb = a.0.len().checked_add(t.0.len())?;
-                    let ch = a.1.len().checked_add(t.1.len())?;
-                    let bytes = cb
-                        .checked_add(ch)?
-                        .checked_mul(std::mem::size_of::<Lit>())?;
-                    Some((cb, ch, bytes))
-                })() else {
+                let Some((cand_b, cand_h, cand_bytes)) = union_sizes(a, t) else {
                     guard.speculative_overflow();
                     mark_interrupted(st);
                     return false;
                 };
-                let acc_live = acc.capacity() * SIDE + acc_lits;
                 let seen_table = hash_table_bytes(seen.capacity(), SIDE);
                 let next_live = next.capacity() * SIDE + next_lits;
                 let Some(cand_peak) = acc_live
@@ -4342,14 +4392,7 @@ fn fold<S: Sink, D: Deriver>(
                     mark_interrupted(st);
                     return false;
                 }
-                let mut body = Vec::with_capacity(cand_b);
-                body.extend_from_slice(&a.0);
-                body.extend_from_slice(&t.0);
-                let mut head = Vec::with_capacity(cand_h);
-                head.extend_from_slice(&a.1);
-                head.extend_from_slice(&t.1);
-                let mut s = (body, head);
-                norm(&mut s);
+                let s = union(a, t, cand_b, cand_h);
                 if !seen.contains(&s) {
                     let s_lits = lits_bytes(&s);
                     let cloned_lits = (s.0.len() + s.1.len()) * std::mem::size_of::<Lit>();
