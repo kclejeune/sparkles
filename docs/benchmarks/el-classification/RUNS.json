@@ -1823,9 +1823,9 @@
    }
   },
   {
-   "run_id": "sha256-83e9e701cef13560cc25607930bf71a010977d740731caad382356b3f51b622a",
+   "run_id": "sha256-27912f09bedfe96dad58e3f18f799123936a7e1e0a32669e494296e24d29ae3c",
    "path": "runs/2026-11-28-disjunctive-bound-form-boat-e45808db/record.json",
-   "sha256": "83e9e701cef13560cc25607930bf71a010977d740731caad382356b3f51b622a",
+   "sha256": "27912f09bedfe96dad58e3f18f799123936a7e1e0a32669e494296e24d29ae3c",
    "format": "legacy-assessment",
    "context": {
     "suite": "el-classification",
@@ -1836,8 +1836,8 @@
      "binaries": "binaries.sha256"
     },
     "settings": {
-     "threads": "one in the triage; eight in the unbounded run; one, four and eight, three runs each, in the drop-share matrix; two, four and eight, ten runs each, for ore_ont_2738; one and four in the base checks and the copies",
-     "scope": "each classification in a systemd user scope of 6, 8 or 12 GiB without swap, with a timeout of 120 s for the extra ore_ont_2738 runs, 300 s for the triages and the matrix's capped runs, 600 s for the copies, 900 s for the unbounded runs and 1,800 s for the base checks",
+     "threads": "one in the triage; eight in the unbounded run; one, four and eight, three runs each, in the drop-share matrix; two, four and eight, ten runs each, for ore_ont_2738; one and four in the paired base checks of ore_ont_1603 and ore_ont_2738 and in the copies; eight in the base check of ore_ont_3215",
+     "scope": "each classification in a systemd user scope of 6, 8 or 12 GiB without swap, with a timeout of 120 s for the extra ore_ont_2738 runs, 300 s for the triages and the matrix's capped runs, 600 s for the copies, 900 s for the unbounded runs, 1,800 s in a 12 GiB scope for the paired base checks of ore_ont_1603 and ore_ont_2738, and 900 s in a 12 GiB scope for the eight-thread base check of ore_ont_3215",
      "commands": "el_classify --threads N [--dl-attempt-work 0|8388608|2400000] [--dl-attempt-width 0] [--taxonomy FILE] INPUT"
     },
     "durability_classes": [],

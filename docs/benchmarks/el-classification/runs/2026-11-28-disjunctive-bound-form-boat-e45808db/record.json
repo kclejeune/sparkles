@@ -14,8 +14,8 @@
     "binaries": "binaries.sha256"
   },
   "settings": {
-    "threads": "one in the triage; eight in the unbounded run; one, four and eight, three runs each, in the drop-share matrix; two, four and eight, ten runs each, for ore_ont_2738; one and four in the base checks and the copies",
-    "scope": "each classification in a systemd user scope of 6, 8 or 12 GiB without swap, with a timeout of 120 s for the extra ore_ont_2738 runs, 300 s for the triages and the matrix's capped runs, 600 s for the copies, 900 s for the unbounded runs and 1,800 s for the base checks",
+    "threads": "one in the triage; eight in the unbounded run; one, four and eight, three runs each, in the drop-share matrix; two, four and eight, ten runs each, for ore_ont_2738; one and four in the paired base checks of ore_ont_1603 and ore_ont_2738 and in the copies; eight in the base check of ore_ont_3215",
+    "scope": "each classification in a systemd user scope of 6, 8 or 12 GiB without swap, with a timeout of 120 s for the extra ore_ont_2738 runs, 300 s for the triages and the matrix's capped runs, 600 s for the copies, 900 s for the unbounded runs, 1,800 s in a 12 GiB scope for the paired base checks of ore_ont_1603 and ore_ont_2738, and 900 s in a 12 GiB scope for the eight-thread base check of ore_ont_3215",
     "commands": "el_classify --threads N [--dl-attempt-work 0|8388608|2400000] [--dl-attempt-width 0] [--taxonomy FILE] INPUT"
   },
   "results": {
@@ -52,7 +52,7 @@
       "four_threads": "3 runs per file and 10 more of ore_ont_2738: finish 0.409 to 0.696, memory budget 0.000 to 0.319",
       "eight_threads": "3 runs per file and 10 more of ore_ont_2738: finish 0.390 to 0.678, memory budget 0.000 to 0.287"
     },
-    "verdict": "Within the measured samples the drop share separates the two cohorts within each number of threads but no one share separates them on every number, the largest store, the work per store and the growth of the live clauses overlap, and the bound keeps its form"
+    "verdict": "Within the measured samples the drop share separates the above-floor cohorts that finish and that pass their memory budget within one, four and eight threads, but no one share separates them on every number of threads; on the same cohorts the largest store, the work per store and the growth of the live clauses overlap, and the bound keeps its form"
   },
   "files": {
     "base-checks.txt": "03c222d757cf60647f73d9fa6b5dcb553d4a1b23ff53a2715d0c7300b7790640",

@@ -1986,19 +1986,19 @@ times on one, four and eight threads. The files that finish ran with the bound o
 others ran with a bound of 8,388,608, at which 52 of their 54 runs ended, and the other two
 ended at their memory budget. ore_ont_2738 ran ten more times on two, four and eight
 threads with a bound of 2,400,000. The share of the stored or subsumed conclusions that
-the stores drop as subsumed separates the two groups within each number of threads that
-measured both. The files that finish drop 0.638 to 0.709 of them on one thread, 0.409 to
-0.696 on four and 0.390 to 0.678 on eight, and the files that pass their budget drop at
-most 0.469, 0.319 and 0.287, so in these samples no one share separates them on every
-number of threads. On four and eight threads ore_ont_2738 alone sets the lower end of the
-files that finish. The largest store does not separate them. ore_ont_1603 finishes with
-346,700 clauses in one store, and at 2,097,152 conclusions in the eight-thread run the
-largest store of ore_ont_11695 holds 8,442 clauses against 13,131 for ore_ont_13103, which
-finishes. At that checkpoint of that run the work per store that holds clauses is 282 to
-2,731 on the files that finish and 152 to 47,663 on the files that pass their budget, so it
-does not separate them either. Nor does the growth of the live
-clauses from the checkpoint at 2,097,152 to the one at 4,194,304 conclusions, which on one
-thread is 1.46 for ore_ont_3215 and 1.35 to 1.52 for the files that finish. The bound
+the stores drop as subsumed separates the two groups within one, four and eight threads,
+the numbers of threads that measured both. The files that finish drop 0.638 to 0.709 of
+them on one thread, 0.409 to 0.696 on four and 0.390 to 0.678 on eight, and the files that
+pass their budget drop at most 0.469, 0.319 and 0.287, so in these samples no one share
+separates them on every number of threads. On four and eight threads ore_ont_2738 alone
+sets the lower end of the files that finish. The other signals, read on the same two
+cohorts, overlap. At 2,097,152 conclusions in the eight-thread run, the largest store,
+counted as the length of its clause array with deleted entries included, holds 13,131 to
+24,934 entries on the files that finish and 770 to 109,484 on the files that pass their
+budget, and the work per store that holds clauses is 282 to 713 and 152 to 47,663. On one
+thread the live clauses grow 1.46 times for ore_ont_3215 from the checkpoint at 2,097,152
+to the one at 4,194,304 conclusions, and 1.35 to 1.52 times for the files that finish and
+reach both checkpoints, since ore_ont_13103 finishes before the second. The bound
 therefore keeps its form, and item 1011 follows a stopping rule that lets such attempts
 finish. The
 [benchmark report](../../benchmarks/el-classification/RESULTS.md#the-bound-on-the-disjunctive-attempt-beyond-the-development-set)

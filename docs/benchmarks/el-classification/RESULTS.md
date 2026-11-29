@@ -2220,7 +2220,8 @@ file three times per number of threads. The files that finish ran with the bound
 others ran with a bound of 8,388,608, at which 52 of their 54 runs ended, and the other two
 ended at their memory budget. `ore_ont_2738` ran ten more times per number of threads with a
 bound of 2,400,000. The share that the stores drop as subsumed separates the two groups
-within each number of threads, but no one share separates them on every number.
+within one, four and eight threads, the numbers of threads that measured both, but no one
+share separates them on every number.
 
 | Threads | Runs | Files that finish | Files that pass their memory budget |
 |---:|---|---:|---:|
@@ -2230,8 +2231,8 @@ within each number of threads, but no one share separates them on every number.
 | 8 | 3 per file and 10 more of `ore_ont_2738` | 0.390 to 0.678 | 0.000 to 0.287 |
 
 On four and eight threads only `ore_ont_2738` sets the lower end for the files that
-finish. The largest clause store, the work per store and the growth of the live clauses
-from two to four million conclusions overlap between the two groups, as the
+finish. On the same two groups the largest clause store, the work per store and the growth
+of the live clauses from two to four million conclusions overlap, as the
 [F24 outcome](../../specs/F24-owl-classification/SPEC.md#outcome) details, so the bound
 keeps its form and item 1011 stays open. The
 [record](runs/2026-11-28-disjunctive-bound-form-boat-e45808db/record.json) holds every
