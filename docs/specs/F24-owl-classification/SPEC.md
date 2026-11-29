@@ -556,7 +556,7 @@ axiom. Each kept run is compared with a fresh run on its taxonomy, its consisten
 the satisfiability and instances of every class, and with the oracle's normalization and
 counted build. A stop at a poll and a refused admission inside the read of the met
 individuals start again with a fresh run's answer, and the bound of what the state
-allocates covers an edit of 900 assertions over 600 new individuals. On the synthetic
+allocates covers an edit of 900 assertions over 900 new individuals. On the synthetic
 ontology with 5,000 individuals, one class assertion each and 3,000 property assertions
 over a role without a range added, on Boat worker `bx_z8s55a5v` in three rounds of
 alternating runs of `e45808db` and `c351c8ed` with edits of assertions, every run passed
