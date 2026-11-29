@@ -602,6 +602,9 @@ pub struct AppState {
     pub notifier: crate::notify::Notifier,
     /// watches on entities and the follower's record of their matches (spec U12)
     pub watches: crate::watches::Watches,
+    /// active Ontology Workbench co-editing presence rooms and live SSE streams (spec U12, item 629)
+    #[cfg(feature = "ontology")]
+    pub coedit: Arc<crate::http::ontology::coedit::CoeditHub>,
     /// ingestion tasks and the PDF workers (spec C18 Phase 4)
     #[cfg(feature = "mcp")]
     pub ingest: crate::ingest::Runtime,
@@ -932,6 +935,8 @@ impl AppState {
             asks: Default::default(),
             notifier: Default::default(),
             watches: Default::default(),
+            #[cfg(feature = "ontology")]
+            coedit: Arc::new(crate::http::ontology::coedit::CoeditHub::default()),
             #[cfg(feature = "mcp")]
             ingest: Default::default(),
             #[cfg(all(test, feature = "ontology"))]
@@ -1011,6 +1016,8 @@ impl AppState {
             asks: Default::default(),
             notifier: Default::default(),
             watches: Default::default(),
+            #[cfg(feature = "ontology")]
+            coedit: Arc::new(crate::http::ontology::coedit::CoeditHub::default()),
             #[cfg(feature = "mcp")]
             ingest: Default::default(),
             #[cfg(any(feature = "backup", feature = "mcp"))]

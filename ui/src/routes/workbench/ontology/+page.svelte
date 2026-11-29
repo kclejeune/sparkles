@@ -108,6 +108,14 @@
   import OntoPatterns from '$components/OntoPatterns.svelte';
   import { PatternCommitCoordinator, patternCommitToast } from '$lib/ontology-patterns';
   import OntoImports from '$components/OntoImports.svelte';
+  import PresenceBadges from '$components/PresenceBadges.svelte';
+  import {
+    createCoeditSessionId,
+    joinPresence,
+    leavePresence,
+    streamCoedit,
+    type CoeditEditor,
+  } from '$lib/coedit';
   import { isDiscussionGraph } from '$lib/discussions';
   import TreeCrumbs from '$components/TreeCrumbs.svelte';
 
@@ -1361,6 +1369,125 @@
     policyOpen = false;
   }
 
+  // --- real-time co-editing presence and live entity delta stream (item 629) ------------------
+  const coeditSessionId = createCoeditSessionId();
+  let coeditEditors = $state<CoeditEditor[]>([]);
+  let coeditDrafting = $state(false);
+  let coeditEditingAxiom = $state<string | null>(null);
+  let coeditHeartbeatBump = $state(0);
+
+  function onFrameDraftChange(drafting: boolean, editingAxiom: string | null) {
+    if (coeditDrafting === drafting && coeditEditingAxiom === editingAxiom) return;
+    coeditDrafting = drafting;
+    coeditEditingAxiom = editingAxiom;
+    coeditHeartbeatBump++;
+  }
+
+  $effect(() => {
+    const t = target;
+    const entity = selected;
+    const g = graph;
+    const canEdit = !readonly;
+    if (!name || !entity) {
+      coeditEditors = [];
+      return;
+    }
+    const ctl = new AbortController();
+    let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+    let deltaTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const sendHeartbeat = () => {
+      const mode = canEdit && coeditDrafting ? 'editing' : 'viewing';
+      const editingAxiom = mode === 'editing' ? coeditEditingAxiom : null;
+      void joinPresence(
+        t,
+        {
+          entity,
+          graph: g,
+          sessionId: coeditSessionId,
+          displayName: auth.who?.principal?.name ?? undefined,
+          mode,
+          editingAxiom,
+        },
+        ctl.signal,
+      )
+        .then((res) => {
+          if (!ctl.signal.aborted) coeditEditors = res.editors;
+        })
+        .catch(() => {
+          /* ignore transient or unsupported coedit endpoint errors */
+        });
+    };
+
+    const runStream = async () => {
+      const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      let first = true;
+      while (!ctl.signal.aborted) {
+        if (!first) await pause(1500);
+        first = false;
+        if (ctl.signal.aborted) return;
+        try {
+          await streamCoedit(
+            t,
+            { entity, graph: g, sessionId: coeditSessionId },
+            (ev) => {
+              if (ctl.signal.aborted) return;
+              if (ev.type === 'presence' || ev.type === 'resync') {
+                coeditEditors = ev.editors;
+              } else if (ev.type === 'delta') {
+                if (!session.own.has(ev.commit) && ev.commit > (frameCommit ?? -1)) {
+                  clearTimeout(deltaTimer);
+                  deltaTimer = setTimeout(() => {
+                    void loadAll();
+                    void loadFrame();
+                  }, 150);
+                }
+              }
+            },
+            ctl.signal,
+          );
+        } catch {
+          if (ctl.signal.aborted) return;
+          return;
+        }
+      }
+    };
+
+    sendHeartbeat();
+    heartbeatTimer = setInterval(sendHeartbeat, 20_000);
+    void runStream();
+
+    return () => {
+      ctl.abort();
+      clearInterval(heartbeatTimer);
+      clearTimeout(deltaTimer);
+      void leavePresence(t, entity, coeditSessionId, g).catch(() => {});
+    };
+  });
+
+  // Push an immediate presence update when local drafting mode toggles.
+  $effect(() => {
+    void coeditHeartbeatBump;
+    const t = target;
+    const entity = selected;
+    const g = graph;
+    if (!name || !entity) return;
+    const mode = !readonly && coeditDrafting ? 'editing' : 'viewing';
+    const editingAxiom = mode === 'editing' ? coeditEditingAxiom : null;
+    void joinPresence(t, {
+      entity,
+      graph: g,
+      sessionId: coeditSessionId,
+      displayName: auth.who?.principal?.name ?? undefined,
+      mode,
+      editingAxiom,
+    })
+      .then((res) => {
+        coeditEditors = res.editors;
+      })
+      .catch(() => {});
+  });
+
   // --- live refresh ---------------------------------------------------------------------------
   /** Bumped to follow the change feed again after it stopped. */
   let followRun = $state(0);
@@ -2077,6 +2204,7 @@
                 title="Open this entity's page in Browse"
                 ><Icon name="book" size={13} /> Open page</a
               >
+              <PresenceBadges editors={coeditEditors} selfSessionId={coeditSessionId} />
               <WatchButton dataset={name} branch={branch ?? MAIN} {graph} entity={selected!} />
               {#if !readonly && frameKinds.length}
                 <button class="btn sm" onclick={() => openRename(selected!)}
@@ -2155,6 +2283,7 @@
                     {parse}
                     onedit={editFrame}
                     onopen={(iri) => nav({ iri, view: null })}
+                    ondraftchange={onFrameDraftChange}
                   />
                   {#if frameKind === 'Class'}
                     {#key importsRev}
@@ -2254,6 +2383,7 @@
   op={session.previewOp}
   {etag}
   head={summary?.commit ?? null}
+  entity={selected}
   pin={previewPin}
   {describe}
   oncommitted={(op, a) => void session.committed(op, a)}

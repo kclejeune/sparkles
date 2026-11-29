@@ -1533,7 +1533,10 @@ fn ontology(p: &mut Paths) {
                         "remove": { "type": "array", "items": axiom_in },
                         "declare": { "type": "boolean" },
                         "target": { "type": "string", "description": "The graph that takes the added axioms." },
-                        "message": { "type": "string" }
+                        "message": { "type": "string" },
+                        "ifHead": { "type": "integer", "minimum": 0, "description": "Base commit sequence for concurrent axiom-level merge when `merge` is true." },
+                        "merge": { "type": "boolean", "description": "When true, rebase non-conflicting concurrent axiom edits from `ifHead` (or `If-Match`) onto the current head under the writer lock, or return `409` (`coedit-conflict`) if the same axiom or entity was concurrently modified or removed." },
+                        "entity": { "type": "string", "description": "Optional entity IRI being co-edited, used to scope conflict reports and broadcast delta events." }
                     }
                 } } }),
             )
@@ -1554,11 +1557,15 @@ fn ontology(p: &mut Paths) {
                         "inserted": { "type": "integer" },
                         "deleted": { "type": "integer" },
                         "kept": { "type": "integer" },
-                        "committed": { "type": "boolean" }
+                        "committed": { "type": "boolean" },
+                        "merged": { "type": "boolean", "description": "Whether a concurrent commit was merged under `merge: true`." },
+                        "baseCommit": { "type": "integer", "description": "Base commit sequence used for concurrent merge." },
+                        "remoteAdded": { "type": "array", "items": { "type": "object", "properties": { "axiom": {}, "ofn": { "type": "string" } } } },
+                        "remoteRemoved": { "type": "array", "items": { "type": "object", "properties": { "axiom": {}, "ofn": { "type": "string" } } } }
                     }
                 } } })),
             )
-            .errors(&[400, 403, 404, 408, 412, 422, 507]),
+            .errors(&[400, 403, 404, 408, 409, 412, 422, 507]),
     );
     let import_entry = json!({ "type": "object", "properties": {
         "iri": { "type": "string", "description": "The import IRI or version IRI." },
@@ -1939,6 +1946,101 @@ fn ontology(p: &mut Paths) {
                 Some(json!({ "application/json": { "schema": { "anyOf": [sref("DryRunReport"), sref("Error")] } } })),
                 dry_run_headers,
             ),
+    );
+    let coedit_editor = json!({
+        "type": "object",
+        "properties": {
+            "sessionId": { "type": "string" },
+            "user": { "type": "string" },
+            "displayName": { "type": "string" },
+            "mode": { "type": "string", "enum": ["viewing", "editing"] },
+            "editingAxiom": { "type": "string" },
+            "joinedAt": { "type": "integer" },
+            "lastSeen": { "type": "integer" }
+        }
+    });
+    let coedit_presence_resp = json!({ "application/json": { "schema": {
+        "type": "object",
+        "properties": {
+            "dataset": { "type": "string" },
+            "branch": { "type": "string" },
+            "graph": { "type": ["string", "null"] },
+            "entity": { "type": "string" },
+            "sessionId": { "type": "string" },
+            "ttlSeconds": { "type": "integer" },
+            "editors": { "type": "array", "items": coedit_editor.clone() }
+        }
+    } } });
+    p.add(
+        op(GET, "/$/ontology/{ds}/coedit/presence", "getOntologyCoeditPresence", "Ontology", "List active co-editors on an entity")
+            .doc("Lists active co-editing sessions for one entity in a dataset, branch and graph. Requires read access to the dataset, branch and graph.")
+            .see("ontology")
+            .param("ds")
+            .query("entity", s(), "The entity IRI.")
+            .query("graph", s(), "Optional named graph IRI (defaults to the default graph).")
+            .resp("200", "Active co-editors and session TTL.", Some(coedit_presence_resp.clone()))
+            .errors(&[400, 403, 404]),
+    );
+    p.add(
+        op(POST, "/$/ontology/{ds}/coedit/presence", "updateOntologyCoeditPresence", "Ontology", "Join or refresh co-editing presence on an entity")
+            .doc("Registers or refreshes an editor presence session on one entity and broadcasts the update to connected co-editing streams. Setting `mode: \"editing\"` or `editingAxiom` requires write access to the dataset, branch and graph.")
+            .see("ontology")
+            .param("ds")
+            .body(
+                true,
+                "Presence heartbeat payload.",
+                json!({ "application/json": { "schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["entity", "sessionId"],
+                    "properties": {
+                        "entity": { "type": "string" },
+                        "graph": { "type": ["string", "null"] },
+                        "sessionId": { "type": "string" },
+                        "displayName": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["viewing", "editing"] },
+                        "editingAxiom": { "type": ["string", "null"] }
+                    }
+                } } }),
+            )
+            .resp("200", "Updated active co-editors list.", Some(coedit_presence_resp))
+            .errors(&[400, 403, 404, 429]),
+    );
+    p.add(
+        op(DELETE, "/$/ontology/{ds}/coedit/presence", "leaveOntologyCoeditPresence", "Ontology", "Leave co-editing presence on an entity")
+            .doc("Removes an active presence session owned by the caller (or any session as dataset admin) and broadcasts the departure.")
+            .see("ontology")
+            .param("ds")
+            .query("entity", s(), "The entity IRI.")
+            .query("sessionId", s(), "The session identifier to remove.")
+            .query("graph", s(), "Optional named graph IRI.")
+            .resp(
+                "200",
+                "Whether the session was removed and the remaining editors.",
+                Some(json!({ "application/json": { "schema": {
+                    "type": "object",
+                    "properties": {
+                        "removed": { "type": "boolean" },
+                        "editors": { "type": "array", "items": coedit_editor }
+                    }
+                } } })),
+            )
+            .errors(&[400, 403, 404]),
+    );
+    p.add(
+        op(GET, "/$/ontology/{ds}/coedit/stream", "streamOntologyCoedit", "Ontology", "Stream live co-editing presence and entity deltas")
+            .doc("Opens a Server-Sent Events stream (`text/event-stream`) delivering `presence`, `delta`, `resync` and `error` events for one entity in a dataset, branch and graph. Enforces read grants, triple-protection masking, stream capacity limits, access revocation and clean shutdown drain.")
+            .see("ontology")
+            .param("ds")
+            .query("entity", s(), "The entity IRI.")
+            .query("graph", s(), "Optional named graph IRI.")
+            .query("sessionId", s(), "Optional presence session identifier bound to this stream's lifetime.")
+            .resp(
+                "200",
+                "Server-Sent Events stream of co-editing events.",
+                Some(json!({ "text/event-stream": { "schema": { "type": "string" } } })),
+            )
+            .errors(&[400, 403, 404, 429]),
     );
     p.add(
         write_params(sel(op(DELETE, "/$/ontology/{ds}/entity", "removeOntologyEntity", "Ontology", "Remove an entity")))

@@ -92,6 +92,12 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     // pattern-based axiom generation (U12): preview reads, apply writes
     ("/$/ontology/{ds}/patterns/preview", &["POST"]),
     ("/$/ontology/{ds}/patterns/apply", &["POST"]),
+    // real-time co-editing presence and SSE stream (U12, item 629)
+    (
+        "/$/ontology/{ds}/coedit/presence",
+        &["GET", "POST", "DELETE"],
+    ),
+    ("/$/ontology/{ds}/coedit/stream", &["GET"]),
     ("/$/graph/{ds}/groups", &["POST"]),
     ("/$/graph/{ds}/facets", &["POST"]),
     // editing forms (U02): the check and the save check write on the branch they name
@@ -624,6 +630,9 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/ontology/{ds}/classification"
         | "/$/ontology/{ds}/term"
         | "/$/ontology/{ds}/patterns/preview"
+        // co-editing presence checks write in the handler when mode is editing
+        | "/$/ontology/{ds}/coedit/presence"
+        | "/$/ontology/{ds}/coedit/stream"
         | "/$/graph/{ds}/groups"
         | "/$/graph/{ds}/facets"
         | "/$/forms/{ds}"
@@ -847,6 +856,9 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/$/ontology/{ds}/classification"
         | "/$/ontology/{ds}/term"
         | "/$/ontology/{ds}/patterns/preview"
+        // co-editing presence checks write in the handler when mode is editing
+        | "/$/ontology/{ds}/coedit/presence"
+        | "/$/ontology/{ds}/coedit/stream"
         | "/$/ontology/{ds}/entity" => Endpoint::Query,
         "/$/ontology/{ds}/axioms" if get => Endpoint::Query,
         "/$/ontology/{ds}/axioms" | "/$/ontology/{ds}/patterns/apply" => Endpoint::Update,

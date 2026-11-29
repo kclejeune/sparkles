@@ -897,6 +897,10 @@ export type WriteOpts = {
   head?: number | null;
   /** Immutable identity of the captured authoring source. */
   sourceId?: string;
+  /** Enable concurrent axiom-level merge on `POST /$/ontology/{ds}/axioms`. */
+  merge?: boolean;
+  /** Optional entity IRI being co-edited, for conflict scoping and delta broadcast. */
+  entity?: string | null;
   signal?: AbortSignal;
 };
 
@@ -948,6 +952,8 @@ export async function editAxioms(
     add: edit.add ?? [],
     remove: edit.remove ?? [],
     ...(edit.declare === false ? { declare: false } : {}),
+    ...(o.merge && o.head != null ? { merge: true, ifHead: o.head } : {}),
+    ...(o.entity ? { entity: o.entity } : {}),
   };
   const r = await previewOr<EditAnswer>(
     () =>

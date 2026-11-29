@@ -190,8 +190,7 @@ DL Query tab, the SKOS editor, the web UI shell of item 632 and the visual SHACL
 editor of item 617, the inferred entity frames of item 622 and the inferred trees of
 item 609, vocabulary governance and change requests (627) follow item 459.
 
-Tagging documents with concepts (628) belongs to Wave B's ingest work, and real-time
-co-editing (629) comes last.
+Tagging documents with concepts (628) belongs to Wave B's ingest work.
 
 Item 746 adds a standalone desktop application after the shared shell and the first
 two workbench groups above. Its framework evaluation may run alongside later UI work
@@ -1154,7 +1153,6 @@ Rows that need backend work name it first.
 | 771 | **Batched entity kinds.** A bulk move checks the kinds of up to 1,000 listed entities from their `rdf:type` values, so an entity that the ontology's lenient read types only by its use, such as an untyped individual or a data property known from its assertions, can be moved under a class. Add a route that answers the lenient kinds of many IRIs at one commit, with grants and a bound, and use it for the check. | [U12](specs/U12-ontology-workbench/SPEC.md#bulk-edits) | S |
 | 627 | **Vocabulary governance and change requests.** Editor, reviewer and approver roles per vocabulary, and change requests that collect edits on a branch for review and approval before they merge, on top of item 459's checks. | [U12](specs/U12-ontology-workbench/SPEC.md#candidate-phases) | L |
 | 628 | **Tagging documents with concepts.** Suggest a thesaurus's concepts for ingested documents from their labels and embeddings, with review, as EDG's tagger does, through the C18 ingest pipeline. | [U12](specs/U12-ontology-workbench/SPEC.md#candidate-phases) | M–L |
-| 629 | **Real-time co-editing.** Show other editors' presence and merge concurrent edits to one entity live, which U05 §1 leaves open. | [U12](specs/U12-ontology-workbench/SPEC.md#candidate-phases) | L |
 | 706 | **The remaining forms of the browser's edit mode.** Edit SKOS-XL labels and collection members on a browser page, and give property assertions, keys and property chains forms of their own instead of the add row of any axiom. | [U12](specs/U12-ontology-workbench/SPEC.md#ontology-browser-edit-mode) | S |
 | 707 | **A fast first preview on large ontologies.** A browser page's first dry run waits for the axioms route to open the whole ontology, about 5 s for GO on a debug build. Map only the axioms an edit touches, or keep the opened ontology warm per branch, so the first preview answers as fast as later ones. | [U12](specs/U12-ontology-workbench/SPEC.md#ontology-browser-edit-mode) | M |
 | 723 | **One resource page for any IRI.** Browse's term page could serve instances as well as classes, properties and concepts, with the sections that fit each kind, and Explore would become the canvas workspace that opens those pages. Decide once the design review of item 633 has settled. | [Web UI](visualization/README.md#browse-and-the-workbench) | M |
@@ -1311,6 +1309,8 @@ for them.
 | 70 | **Jena-compatible GeoSPARQL mode.** Not adopted. Sparkles keeps the answers that [COMPARISON.md](COMPARISON.md#geosparql) describes, and the number stays listed so that it is not reused. | [G01](specs/G01-geosparql/OUTCOME.md#roadmap-follow-ups-2026-10-12) | M |
 
 ## Completed
+
+- **629.** Real-time co-editing in the Ontology Workbench. Added bounded server-side presence rooms and SSE streams (`/$/ontology/{ds}/coedit/presence` and `/$/ontology/{ds}/coedit/stream`) with dataset, branch, graph and triple-protection isolation, TTL expiry and clean shutdown drain, concurrent axiom-level merge on `POST /$/ontology/{ds}/axioms` (`merge`, `ifHead`, `entity`) with deterministic `409 coedit-conflict` reports, and Workbench presence badges, live non-conflicting merge and conflict resolution UI. [U12](specs/U12-ontology-workbench/SPEC.md#real-time-co-editing)
 
 - **1520.** Ordinary counting selects maximum, lazy cardinality and qualification rules by role. The lookup preserves rule order and uses the original eligibility checks. The classifier pre-admits the tables and retains the scan for small tables, dense matches and memory refusals. Item 1535 follows the rooted path. [F24](specs/F24-owl-classification/SPEC.md#item-1520-ordinary-counting-rule-dispatch)
 - **1523.** Ordinary successor edges in disjunctive classification filter out processed clause holders that have no universal consequences. The index stores one bit per expression, and the rule preserves the order of conclusions. [F24](specs/F24-owl-classification/SPEC.md#outcome)

@@ -8,6 +8,7 @@
   // handed to the page as an operation, which previews it and commits it.
   import {
     annotationAssertion,
+    annotationKey,
     buildFrame,
     characteristicsOf,
     diffAxioms,
@@ -34,6 +35,7 @@
   } from '$lib/ontology';
   import type { NameOption } from '$lib/manchester-complete';
   import type { PrefixMap } from '$lib/rdf';
+  import { classifyRemoteEntityUpdate } from '$lib/coedit';
   import AnnotationRows from './AnnotationRows.svelte';
   import Icon from './Icon.svelte';
   import ManchesterEditor from './ManchesterEditor.svelte';
@@ -55,6 +57,7 @@
     parse,
     onedit,
     onopen,
+    ondraftchange,
   }: {
     kind: EntityKind;
     iri: string;
@@ -79,14 +82,27 @@
     ) => Promise<{ ok: true; parsed: Parsed } | { ok: false; problem: ManchesterProblem }>;
     onedit: (op: Op, label: string, source: string) => void;
     onopen: (iri: string) => void;
+    /** Notify parent when local unsaved draft state changes (for co-editing presence). */
+    ondraftchange?: (drafting: boolean, editingAxiom: string | null) => void;
   } = $props();
 
   let acceptedSource = $state(untrack(() => source));
   let acceptedCommit = $state(untrack(() => commit));
   let acceptedItems = $state(untrack(() => items));
-  let annotationDrafts = $state(new Set<string>());
+  /** Incremented only on explicit discard, so live merges never unmount unsaved inputs. */
+  let draftResetTick = $state(0);
+  /** Maps draft slot id -> OFN string of the existing axiom being edited (or null for new). */
+  let annotationDrafts = $state<Map<string, string | null>>(new Map());
+  let mergedNotice = $state<string | null>(null);
+  let remoteConflict = $state<{
+    fromCommit: number | null;
+    toCommit: number | null;
+    conflictingOfns: string[];
+    remoteAdded: AxiomItem[];
+    remoteRemoved: AxiomItem[];
+  } | null>(null);
   const frame = $derived(buildFrame(kind, iri, acceptedItems));
-  const readonly = $derived(parentReadonly || source !== acceptedSource);
+  const readonly = $derived(parentReadonly || remoteConflict !== null || source !== acceptedSource);
   const label = $derived(name(iri));
   const chars = $derived(characteristicsOf(iri, acceptedItems));
   /** The axiom rows whose annotations are open, by section and row. */
@@ -111,35 +127,95 @@
       !!assertValue.trim() ||
       busy !== null,
   );
+  const activeDraftOfns = $derived.by(() => {
+    const out = new Set<string>();
+    for (const ofn of annotationDrafts.values()) {
+      if (ofn) out.add(ofn);
+    }
+    return out;
+  });
   $effect(() => {
-    if (source === acceptedSource || !drafting) {
+    const editingAxiom = [...activeDraftOfns][0] ?? null;
+    ondraftchange?.(drafting, editingAxiom);
+  });
+  $effect(() => {
+    if (source === acceptedSource) return;
+    if (!drafting) {
       acceptedItems = items;
       acceptedSource = source;
       acceptedCommit = commit;
+      remoteConflict = null;
+      return;
+    }
+    const res = classifyRemoteEntityUpdate(acceptedItems, items, activeDraftOfns);
+    if (res.status !== 'conflict') {
+      acceptedItems = items;
+      acceptedSource = source;
+      acceptedCommit = commit;
+      remoteConflict = null;
+      if (res.status === 'merged') {
+        const parts: string[] = [];
+        if (res.remoteAdded.length) parts.push(`${res.remoteAdded.length} added`);
+        if (res.remoteRemoved.length) parts.push(`${res.remoteRemoved.length} removed`);
+        mergedNotice = `Merged live update (commit ${commit ?? '?'}): ${parts.join(', ')}. Your unsaved edits were preserved.`;
+      }
+    } else {
+      remoteConflict = {
+        fromCommit: acceptedCommit,
+        toCommit: commit,
+        conflictingOfns: res.conflictingOfns,
+        remoteAdded: res.remoteAdded,
+        remoteRemoved: res.remoteRemoved,
+      };
     }
   });
   onDestroy(() => {
     alive = false;
     parsing++;
+    ondraftchange?.(false, null);
   });
-  function annotationDraft(id: string, active: boolean) {
-    if (annotationDrafts.has(id) === active) return;
-    const next = new Set(annotationDrafts);
-    if (active) next.add(id);
+  function annotationDraft(id: string, active: boolean, ofn: string | null = null) {
+    const has = annotationDrafts.has(id);
+    if (!active && !has) return;
+    if (active && has && annotationDrafts.get(id) === ofn) return;
+    const next = new Map(annotationDrafts);
+    if (active) next.set(id, ofn);
     else next.delete(id);
     annotationDrafts = next;
+  }
+  function entityAnnotationOfn(targetKey: string | null | undefined): string | null {
+    if (!targetKey) return null;
+    const hit = frame.annotations.find(
+      (a) =>
+        annotationKey({
+          property: String(a.axiom.property),
+          value: a.axiom.value as Annotation['value'],
+          ...(a.axiom.annotations ? { annotations: a.axiom.annotations } : {}),
+        }) === targetKey,
+    );
+    return hit?.ofn ?? null;
+  }
+  function rebaseDraftOnLatest() {
+    acceptedItems = items;
+    acceptedSource = source;
+    acceptedCommit = commit;
+    remoteConflict = null;
+    mergedNotice = `Rebased your local draft onto commit ${commit ?? '?'}. Review and preview before committing.`;
   }
   function discardDraft() {
     parsing++;
     adding = {};
     problems = {};
     assertProp = assertValue = assertLang = '';
-    annotationDrafts = new Set();
+    annotationDrafts = new Map();
     openAnn = new Set();
     busy = null;
+    remoteConflict = null;
+    mergedNotice = null;
     acceptedItems = items;
     acceptedSource = source;
     acceptedCommit = commit;
+    draftResetTick++;
   }
   function dispatch(op: Op, title: string, origin = acceptedSource) {
     if (!alive || readonly || origin !== source || origin !== acceptedSource) return;
@@ -336,7 +412,29 @@
 </script>
 
 <div class="frame" data-iri={iri}>
-  {#if source !== acceptedSource}
+  {#if remoteConflict}
+    <div class="conflict-box" role="alert" data-coedit-conflict>
+      <p>
+        <strong>Concurrent edit conflict</strong> (commit {remoteConflict.fromCommit} → commit {remoteConflict.toCommit}):
+        another editor modified or removed an axiom you are editing locally.
+      </p>
+      {#if remoteConflict.conflictingOfns.length}
+        <ul class="conflict-list">
+          {#each remoteConflict.conflictingOfns as ofn (ofn)}
+            <li class="mono small">{ofn}</li>
+          {/each}
+        </ul>
+      {/if}
+      <div class="conflict-acts">
+        <button class="btn sm primary" disabled={parentReadonly} onclick={rebaseDraftOnLatest}
+          >Keep my draft on commit {commit}</button
+        >
+        <button class="btn sm" disabled={parentReadonly} onclick={discardDraft}
+          >Accept remote and discard draft</button
+        >
+      </div>
+    </div>
+  {:else if source !== acceptedSource}
     <p class="faint" role="status">
       Draft based on commit {acceptedCommit}; current frame commit {commit}. Draft text is preserved
       until you discard it.
@@ -344,8 +442,13 @@
     <button class="btn sm" disabled={parentReadonly} onclick={discardDraft}
       >Discard draft and load current frame</button
     >
+  {:else if mergedNotice}
+    <div class="merged-notice" role="status" data-coedit-merged>
+      <span>{mergedNotice}</span>
+      <button class="btn ghost sm" onclick={() => (mergedNotice = null)}>Dismiss</button>
+    </div>
   {/if}
-  {#key acceptedSource}
+  {#key draftResetTick}
     <section class="block" aria-labelledby="ann-{uid}">
       <h3 id="ann-{uid}">Annotations</h3>
       <AnnotationRows
@@ -360,7 +463,8 @@
         {readonly}
         {label}
         onchange={entityAnnotations}
-        ondraft={(active) => annotationDraft('entity', active)}
+        ondraft={(active, targetKey) =>
+          annotationDraft('entity', active, active ? entityAnnotationOfn(targetKey) : null)}
       />
     </section>
 
@@ -459,7 +563,12 @@
                         {readonly}
                         label={r.item.ofn}
                         onchange={(next, what) => axiomAnnotations(r.item.axiom, next, what)}
-                        ondraft={(active) => annotationDraft(`${id}:${r.item.ofn}`, active)}
+                        ondraft={(active) =>
+                          annotationDraft(
+                            `${id}:${r.item.ofn}`,
+                            active,
+                            active ? r.item.ofn : null,
+                          )}
                       />
                     </div>
                   {/if}
@@ -762,5 +871,35 @@
     color: var(--text-2);
     font-size: var(--fs-xs);
     overflow-wrap: anywhere;
+  }
+  .conflict-box {
+    border: 1px solid var(--danger);
+    border-radius: var(--r-sm);
+    padding: 10px 12px;
+    display: grid;
+    gap: 8px;
+    background: color-mix(in srgb, var(--danger) 8%, transparent);
+  }
+  .conflict-list {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 2px;
+  }
+  .conflict-acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .merged-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border);
+    font-size: var(--fs-sm);
+    color: var(--text-2);
   }
 </style>

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Real-time co-editing in the Ontology Workbench (item 629)
+
+The Ontology Workbench supports live editor presence and concurrent axiom-level merging
+for one entity. `/$/ontology/{ds}/coedit/presence` and `/$/ontology/{ds}/coedit/stream`
+track active editors per dataset, branch, graph and entity with read/write and graph
+authorization, triple-protection masking, bounded room/session/stream caps, heartbeat
+TTL expiry and clean shutdown drain. `POST /$/ontology/{ds}/axioms` accepts `merge`,
+`ifHead` and `entity` to rebase non-conflicting concurrent edits onto the current head
+under the writer lock or return `409 coedit-conflict` with a deterministic conflict
+report. The Workbench UI displays active co-editor presence badges, applies
+non-conflicting remote updates live without clobbering unsaved drafts, and surfaces
+conflict resolution controls when a remote edit touches a locally edited axiom.
+
 ### Universal restriction lookup on ordinary edges
 
 The disjunctive OWL classifier skips processed clause holders that cannot

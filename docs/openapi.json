@@ -47104,10 +47104,23 @@
                   "declare": {
                     "type": "boolean"
                   },
+                  "entity": {
+                    "description": "Optional entity IRI being co-edited, used to scope conflict reports and broadcast delta events.",
+                    "type": "string"
+                  },
                   "graph": {
                     "description": "A graph IRI or `default`, or a list of them."
                   },
+                  "ifHead": {
+                    "description": "Base commit sequence for concurrent axiom-level merge when `merge` is true.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
                   "imports": {
+                    "type": "boolean"
+                  },
+                  "merge": {
+                    "description": "When true, rebase non-conflicting concurrent axiom edits from `ifHead` (or `If-Match`) onto the current head under the writer lock, or return `409` (`coedit-conflict`) if the same axiom or entity was concurrently modified or removed.",
                     "type": "boolean"
                   },
                   "message": {
@@ -47184,6 +47197,10 @@
                       "description": "Whether `addedAxioms` or `removedAxioms` was cut at 10,000.",
                       "type": "boolean"
                     },
+                    "baseCommit": {
+                      "description": "Base commit sequence used for concurrent merge.",
+                      "type": "integer"
+                    },
                     "committed": {
                       "type": "boolean"
                     },
@@ -47202,8 +47219,36 @@
                     "kept": {
                       "type": "integer"
                     },
+                    "merged": {
+                      "description": "Whether a concurrent commit was merged under `merge: true`.",
+                      "type": "boolean"
+                    },
                     "present": {
                       "type": "integer"
+                    },
+                    "remoteAdded": {
+                      "items": {
+                        "properties": {
+                          "axiom": {},
+                          "ofn": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "remoteRemoved": {
+                      "items": {
+                        "properties": {
+                          "axiom": {},
+                          "ofn": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
                     },
                     "removed": {
                       "type": "integer"
@@ -47247,6 +47292,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -47900,6 +47948,488 @@
           }
         ],
         "summary": "Classify an ontology and optionally project a bounded class frame",
+        "tags": [
+          "Ontology"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/ontology/{ds}/coedit/presence": {
+      "delete": {
+        "description": "Removes an active presence session owned by the caller (or any session as dataset admin) and broadcasts the departure.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
+        },
+        "operationId": "leaveOntologyCoeditPresence",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The entity IRI.",
+            "in": "query",
+            "name": "entity",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The session identifier to remove.",
+            "in": "query",
+            "name": "sessionId",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional named graph IRI.",
+            "in": "query",
+            "name": "graph",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "editors": {
+                      "items": {
+                        "properties": {
+                          "displayName": {
+                            "type": "string"
+                          },
+                          "editingAxiom": {
+                            "type": "string"
+                          },
+                          "joinedAt": {
+                            "type": "integer"
+                          },
+                          "lastSeen": {
+                            "type": "integer"
+                          },
+                          "mode": {
+                            "enum": [
+                              "viewing",
+                              "editing"
+                            ],
+                            "type": "string"
+                          },
+                          "sessionId": {
+                            "type": "string"
+                          },
+                          "user": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "removed": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Whether the session was removed and the remaining editors."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Leave co-editing presence on an entity",
+        "tags": [
+          "Ontology"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "get": {
+        "description": "Lists active co-editing sessions for one entity in a dataset, branch and graph. Requires read access to the dataset, branch and graph.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
+        },
+        "operationId": "getOntologyCoeditPresence",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The entity IRI.",
+            "in": "query",
+            "name": "entity",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional named graph IRI (defaults to the default graph).",
+            "in": "query",
+            "name": "graph",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "branch": {
+                      "type": "string"
+                    },
+                    "dataset": {
+                      "type": "string"
+                    },
+                    "editors": {
+                      "items": {
+                        "properties": {
+                          "displayName": {
+                            "type": "string"
+                          },
+                          "editingAxiom": {
+                            "type": "string"
+                          },
+                          "joinedAt": {
+                            "type": "integer"
+                          },
+                          "lastSeen": {
+                            "type": "integer"
+                          },
+                          "mode": {
+                            "enum": [
+                              "viewing",
+                              "editing"
+                            ],
+                            "type": "string"
+                          },
+                          "sessionId": {
+                            "type": "string"
+                          },
+                          "user": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "entity": {
+                      "type": "string"
+                    },
+                    "graph": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "sessionId": {
+                      "type": "string"
+                    },
+                    "ttlSeconds": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Active co-editors and session TTL."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List active co-editors on an entity",
+        "tags": [
+          "Ontology"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "post": {
+        "description": "Registers or refreshes an editor presence session on one entity and broadcasts the update to connected co-editing streams. Setting `mode: \"editing\"` or `editingAxiom` requires write access to the dataset, branch and graph.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
+        },
+        "operationId": "updateOntologyCoeditPresence",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "displayName": {
+                    "type": "string"
+                  },
+                  "editingAxiom": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "entity": {
+                    "type": "string"
+                  },
+                  "graph": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "mode": {
+                    "enum": [
+                      "viewing",
+                      "editing"
+                    ],
+                    "type": "string"
+                  },
+                  "sessionId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "entity",
+                  "sessionId"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "Presence heartbeat payload.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "branch": {
+                      "type": "string"
+                    },
+                    "dataset": {
+                      "type": "string"
+                    },
+                    "editors": {
+                      "items": {
+                        "properties": {
+                          "displayName": {
+                            "type": "string"
+                          },
+                          "editingAxiom": {
+                            "type": "string"
+                          },
+                          "joinedAt": {
+                            "type": "integer"
+                          },
+                          "lastSeen": {
+                            "type": "integer"
+                          },
+                          "mode": {
+                            "enum": [
+                              "viewing",
+                              "editing"
+                            ],
+                            "type": "string"
+                          },
+                          "sessionId": {
+                            "type": "string"
+                          },
+                          "user": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "entity": {
+                      "type": "string"
+                    },
+                    "graph": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "sessionId": {
+                      "type": "string"
+                    },
+                    "ttlSeconds": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Updated active co-editors list."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Join or refresh co-editing presence on an entity",
+        "tags": [
+          "Ontology"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/ontology/{ds}/coedit/stream": {
+      "get": {
+        "description": "Opens a Server-Sent Events stream (`text/event-stream`) delivering `presence`, `delta`, `resync` and `error` events for one entity in a dataset, branch and graph. Enforces read grants, triple-protection masking, stream capacity limits, access revocation and clean shutdown drain.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
+        },
+        "operationId": "streamOntologyCoedit",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "The entity IRI.",
+            "in": "query",
+            "name": "entity",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional named graph IRI.",
+            "in": "query",
+            "name": "graph",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional presence session identifier bound to this stream's lifetime.",
+            "in": "query",
+            "name": "sessionId",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Server-Sent Events stream of co-editing events."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Stream live co-editing presence and entity deltas",
         "tags": [
           "Ontology"
         ],

@@ -2804,6 +2804,25 @@ default), any error refuses the commit with `422` (`pattern-errors`) and writes 
 are returned alongside the edit outcome under `pattern`. Request-wide budget failures and
 structural specification errors refuse the commit under either error policy.
 
+### Real-time co-editing (Ontology Workbench)
+
+`GET /$/ontology/{ds}/coedit/presence`, `POST /$/ontology/{ds}/coedit/presence`,
+`DELETE /$/ontology/{ds}/coedit/presence` and `GET /$/ontology/{ds}/coedit/stream`
+coordinate live editor presence and entity-axiom delta broadcasts per dataset, branch,
+graph and entity IRI. Read access on the dataset, branch and requested graph is required
+for all four routes; announcing `mode: "editing"` or an `editingAxiom` requires write
+access on the dataset, branch and graph. Sessions expire after a 45-second heartbeat TTL
+and streams enforce bounded room, session and connection limits (`429` when full), clean
+shutdown drain, credential revocation checks and masked delta recomputation under triple
+protections.
+
+`POST /$/ontology/{ds}/axioms` accepts optional `merge: true`, `ifHead` (base commit
+sequence, falling back to a single commit `If-Match` tag) and `entity` IRI. Under the
+writer lock, non-conflicting concurrent axiom edits rebase onto the current head and
+commit cleanly (`merged: true`), while conflicting edits to the same axiom or a remotely
+deleted entity are refused with `409 Conflict` (`code: "coedit-conflict"`) and a
+deterministic conflict list without writing.
+
 ## Per-dataset SPARQL protocol (Fuseki compatible)
 
 | Method     | Path                  | Description |

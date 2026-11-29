@@ -1274,3 +1274,42 @@ whole ontology, and later previews took 0.16 to 0.4 s.
 editor, and property assertions, keys and chains have no form of their own, 706.
 The first preview's wait on a large ontology is 707. Phone dialogs dock as bottom
 sheets after the design review of item 633.
+
+### Real-time co-editing
+
+Item 629 adds real-time co-editing to the Ontology Workbench for one entity at a time.
+The server tracks active editor sessions per `(dataset, branch, graph, entity)` in a
+bounded in-memory hub (`CoeditHub`) with a 45-second heartbeat TTL, up to 256 active
+rooms, 32 editors per room, 1,024 total sessions, 256 active SSE streams and 32 streams
+per room. `GET /$/ontology/{ds}/coedit/presence` lists active editors,
+`POST /$/ontology/{ds}/coedit/presence` joins or refreshes a session and broadcasts
+updates, `DELETE /$/ontology/{ds}/coedit/presence` removes a session owned by the
+caller or any session as dataset admin, and `GET /$/ontology/{ds}/coedit/stream` streams
+`presence`, `delta`, `resync` and `error` events over Server-Sent Events. Every route
+enforces dataset, branch and graph read authorization. Announcing `mode: "editing"` or
+an active `editingAxiom` requires write access to the dataset, branch and target graph,
+and authenticated principals cannot spoof display names or remove another caller's
+session. Streams check credential and policy revocation, drain cleanly on server
+shutdown, remove a bound presence session when the connection drops, and recompute
+entity deltas through the subscriber's own masked view whenever triple-level
+protections apply so hidden graphs and triples never leak.
+
+`POST /$/ontology/{ds}/axioms` accepts optional `merge`, `ifHead` and `entity` fields.
+When `merge` is true, the handler compares the local axiom additions and removals
+against all remote axiom changes in the target graph between `ifHead` (or a single
+commit `If-Match` tag) and the current head under the writer lock. Non-conflicting
+concurrent edits to different axioms rebase and commit cleanly with `merged: true` and
+the remote entity diff in the response. Concurrent edits that remove or alter the same
+axiom, add an axiom whose core matches a remotely added axiom with different
+annotations, or add axioms to an entity whose declaration was removed remotely are
+refused with `409 Conflict` (`coedit-conflict`) and a deterministic conflict report
+without writing.
+
+In the Ontology Workbench, `PresenceBadges` shows other active editors on the open
+entity with their viewing or editing state. `OntoFrame` classifies incoming remote
+entity updates against active local drafts and applies non-conflicting changes live
+without unmounting or clobbering unsaved local inputs. When a remote commit alters or
+removes an axiom that the user is editing locally, or when `OntoPreview` receives
+`409 coedit-conflict`, the UI surfaces a conflict resolution panel to rebase the local
+draft onto the latest commit or accept the remote state. Real-time co-editing for
+notebooks stays out of scope for [U05](../U05-notebooks.md#1-summary-goals-non-goals).

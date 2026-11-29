@@ -2701,6 +2701,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/ontology/{ds}/coedit/presence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List active co-editors on an entity
+         * @description Lists active co-editing sessions for one entity in a dataset, branch and graph. Requires read access to the dataset, branch and graph.
+         */
+        get: operations["getOntologyCoeditPresence"];
+        put?: never;
+        /**
+         * Join or refresh co-editing presence on an entity
+         * @description Registers or refreshes an editor presence session on one entity and broadcasts the update to connected co-editing streams. Setting `mode: "editing"` or `editingAxiom` requires write access to the dataset, branch and graph.
+         */
+        post: operations["updateOntologyCoeditPresence"];
+        /**
+         * Leave co-editing presence on an entity
+         * @description Removes an active presence session owned by the caller (or any session as dataset admin) and broadcasts the departure.
+         */
+        delete: operations["leaveOntologyCoeditPresence"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ontology/{ds}/coedit/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream live co-editing presence and entity deltas
+         * @description Opens a Server-Sent Events stream (`text/event-stream`) delivering `presence`, `delta`, `resync` and `error` events for one entity in a dataset, branch and graph. Enforces read grants, triple-protection masking, stream capacity limits, access revocation and clean shutdown drain.
+         */
+        get: operations["streamOntologyCoedit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/ontology/{ds}/diff": {
         parameters: {
             query?: never;
@@ -22238,9 +22286,15 @@ export interface operations {
                 "application/json": {
                     add?: (Record<string, never> | string)[];
                     declare?: boolean;
+                    /** @description Optional entity IRI being co-edited, used to scope conflict reports and broadcast delta events. */
+                    entity?: string;
                     /** @description A graph IRI or `default`, or a list of them. */
                     graph?: unknown;
+                    /** @description Base commit sequence for concurrent axiom-level merge when `merge` is true. */
+                    ifHead?: number;
                     imports?: boolean;
+                    /** @description When true, rebase non-conflicting concurrent axiom edits from `ifHead` (or `If-Match`) onto the current head under the writer lock, or return `409` (`coedit-conflict`) if the same axiom or entity was concurrently modified or removed. */
+                    merge?: boolean;
                     message?: string;
                     /** @enum {string} */
                     mode?: "lenient" | "strict";
@@ -22268,12 +22322,24 @@ export interface operations {
                         }[];
                         /** @description Whether `addedAxioms` or `removedAxioms` was cut at 10,000. */
                         axiomsTruncated?: boolean;
+                        /** @description Base commit sequence used for concurrent merge. */
+                        baseCommit?: number;
                         committed?: boolean;
                         declared?: string[];
                         deleted?: number;
                         inserted?: number;
                         kept?: number;
+                        /** @description Whether a concurrent commit was merged under `merge: true`. */
+                        merged?: boolean;
                         present?: number;
+                        remoteAdded?: {
+                            axiom?: unknown;
+                            ofn?: string;
+                        }[];
+                        remoteRemoved?: {
+                            axiom?: unknown;
+                            ofn?: string;
+                        }[];
                         removed?: number;
                         /** @description The axioms the edit wrote or removed, at most 10,000, each with its `type`, its functional-style form `ofn` and its JSON form `axiom`, so that a client can undo the edit. */
                         removedAxioms?: {
@@ -22289,6 +22355,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
@@ -22522,6 +22589,198 @@ export interface operations {
             409: components["responses"]["Conflict"];
             422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getOntologyCoeditPresence: {
+        parameters: {
+            query?: {
+                /** @description The entity IRI. */
+                entity?: string;
+                /** @description Optional named graph IRI (defaults to the default graph). */
+                graph?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active co-editors and session TTL. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        branch?: string;
+                        dataset?: string;
+                        editors?: {
+                            displayName?: string;
+                            editingAxiom?: string;
+                            joinedAt?: number;
+                            lastSeen?: number;
+                            /** @enum {string} */
+                            mode?: "viewing" | "editing";
+                            sessionId?: string;
+                            user?: string;
+                        }[];
+                        entity?: string;
+                        graph?: string | null;
+                        sessionId?: string;
+                        ttlSeconds?: number;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    updateOntologyCoeditPresence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description Presence heartbeat payload. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    displayName?: string;
+                    editingAxiom?: string | null;
+                    entity: string;
+                    graph?: string | null;
+                    /** @enum {string} */
+                    mode?: "viewing" | "editing";
+                    sessionId: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Updated active co-editors list. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        branch?: string;
+                        dataset?: string;
+                        editors?: {
+                            displayName?: string;
+                            editingAxiom?: string;
+                            joinedAt?: number;
+                            lastSeen?: number;
+                            /** @enum {string} */
+                            mode?: "viewing" | "editing";
+                            sessionId?: string;
+                            user?: string;
+                        }[];
+                        entity?: string;
+                        graph?: string | null;
+                        sessionId?: string;
+                        ttlSeconds?: number;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
+            default: components["responses"]["Error"];
+        };
+    };
+    leaveOntologyCoeditPresence: {
+        parameters: {
+            query?: {
+                /** @description The entity IRI. */
+                entity?: string;
+                /** @description The session identifier to remove. */
+                sessionId?: string;
+                /** @description Optional named graph IRI. */
+                graph?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Whether the session was removed and the remaining editors. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        editors?: {
+                            displayName?: string;
+                            editingAxiom?: string;
+                            joinedAt?: number;
+                            lastSeen?: number;
+                            /** @enum {string} */
+                            mode?: "viewing" | "editing";
+                            sessionId?: string;
+                            user?: string;
+                        }[];
+                        removed?: boolean;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    streamOntologyCoedit: {
+        parameters: {
+            query?: {
+                /** @description The entity IRI. */
+                entity?: string;
+                /** @description Optional named graph IRI. */
+                graph?: string;
+                /** @description Optional presence session identifier bound to this stream's lifetime. */
+                sessionId?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-Sent Events stream of co-editing events. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
             default: components["responses"]["Error"];
         };
     };

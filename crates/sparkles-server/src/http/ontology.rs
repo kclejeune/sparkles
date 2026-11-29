@@ -56,6 +56,11 @@ pub(super) use imports::{
 };
 mod patterns;
 pub(super) use patterns::{apply as patterns_apply, preview as patterns_preview};
+pub(crate) mod coedit;
+pub(super) use coedit::{
+    presence_delete as coedit_presence_delete, presence_get as coedit_presence_get,
+    presence_post as coedit_presence_post, stream as coedit_stream,
+};
 
 /// The ontology the query parameters name, with the import map and the vocabulary
 /// resources its imports may resolve through (spec U12, import resolution).
@@ -853,10 +858,41 @@ pub(super) async fn edit(
     let o = body_object(
         &bytes,
         &[
-            "graph", "imports", "mode", "add", "remove", "declare", "target", "message",
+            "graph", "imports", "mode", "add", "remove", "declare", "target", "message", "ifHead",
+            "merge", "entity",
         ],
     )?;
     let req = request_body(&o, request_of(&st, &ds, &params)?)?;
+    let merge = match o.get("merge") {
+        None | Some(J::Null) => false,
+        Some(J::Bool(b)) => *b,
+        Some(_) => return Err(bad("merge: true or false")),
+    };
+    let if_head = match o.get("ifHead") {
+        None | Some(J::Null) => None,
+        Some(J::Number(n)) => Some(
+            n.as_u64()
+                .ok_or_else(|| bad("ifHead: non-negative integer commit number"))?,
+        ),
+        Some(_) => return Err(bad("ifHead: non-negative integer commit number")),
+    };
+    let entity_hint = match o.get("entity") {
+        None | Some(J::Null) => None,
+        Some(J::String(s)) => {
+            let iri = s.trim().trim_start_matches('<').trim_end_matches('>');
+            oxrdf::NamedNode::new(iri)
+                .map_err(|e| bad(format!("entity: invalid IRI {s:?}: {e}")))?;
+            Some(iri.to_string())
+        }
+        Some(_) => return Err(bad("entity: an IRI string")),
+    };
+    let merge_base = if merge {
+        let base =
+            if_head.or_else(|| conditional::if_match_commit(&headers, ds.store.dataset_id()));
+        Some(base.ok_or_else(|| bad("merge requires ifHead or a single commit If-Match header"))?)
+    } else {
+        None
+    };
     let prefixes: Vec<(String, String)> = ds.dataset.prefixes().into_iter().collect();
     let edit = EditRequest {
         add: axiom_list(&o, "add", &prefixes)?,
@@ -887,7 +923,7 @@ pub(super) async fn edit(
     let wanted = receipt_wanted(&params, &headers);
     let (mut wopts, _cancel_on_drop) = body_write_options(&st, &params, &headers, Some(&p))?;
     wopts.opts.graphs = opts.graphs.clone();
-    if wopts.opts.precondition.is_none() {
+    if merge_base.is_none() && wopts.opts.precondition.is_none() {
         wopts.opts.precondition =
             conditional::write_precondition(&headers, ds.store.dataset_id(), &Target::Dataset);
     }
@@ -913,15 +949,133 @@ pub(super) async fn edit(
     opts.cancel = wopts.cancel.clone();
     opts.deadline = wopts.deadline;
     opts.timeout = None;
+    let commit_msg = edit
+        .message
+        .clone()
+        .or_else(|| wopts.message.as_ref().map(|m| m.to_string()));
     opts.write = wopts;
+    let target_graph = edit
+        .graph
+        .clone()
+        .unwrap_or_else(|| req.graphs.first().cloned().unwrap_or(GraphRef::Default));
+    let st_for_broadcast = Arc::clone(&st);
+    let p_for_broadcast = p.clone();
     blocking(move || {
-        let r = ds.dataset.ontology().edit(&req, &edit, &opts);
-        let e = match (r, dry) {
-            (Err(Error::DryRun(preview)), Some(d)) => return Ok(d.respond(&ds, &preview)),
-            (Err(e @ Error::Invalid(_)), _) => return Err(ontology_error(e)),
-            (r, _) => r.map_err(|e| write_error(e, restricted))?,
+        let (e, merge_outcome) = if let Some(base_commit) = merge_base {
+            let mut diff_opts = opts.clone();
+            diff_opts.write = Default::default();
+            const MAX_MERGE_ATTEMPTS: usize = 3;
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                let (checked_head, mo) = coedit::plan_concurrent_merge(
+                    &ds,
+                    &req,
+                    &target_graph,
+                    &edit,
+                    base_commit,
+                    entity_hint.as_deref(),
+                    &diff_opts,
+                )
+                .map_err(|e| e.into_api_error(&ds))?;
+                let r = ds.dataset.ontology().edit_from_head(
+                    &req,
+                    edit.graph.as_ref(),
+                    edit.message.as_deref(),
+                    &opts,
+                    |_head, _r| {},
+                    |opened| {
+                        if opened.snapshot.commit != checked_head {
+                            return Err(opened.snapshot.commit);
+                        }
+                        Ok((edit.clone(), ()))
+                    },
+                );
+                match (r, &dry) {
+                    (
+                        Err(sparkles::handles::ontology::EditFromHeadError::Store(Error::DryRun(
+                            preview,
+                        ))),
+                        Some(d),
+                    ) => return Ok(d.respond(&ds, &preview)),
+                    (
+                        Err(sparkles::handles::ontology::EditFromHeadError::Build(actual_head)),
+                        _,
+                    ) => {
+                        if attempt < MAX_MERGE_ATTEMPTS {
+                            continue;
+                        }
+                        return Err(coedit::MergePlanError::HeadMoved {
+                            base: checked_head,
+                            head: actual_head,
+                        }
+                        .into_api_error(&ds));
+                    }
+                    (
+                        Err(sparkles::handles::ontology::EditFromHeadError::Store(
+                            e @ Error::Invalid(_),
+                        )),
+                        _,
+                    ) => {
+                        return Err(ontology_error(e));
+                    }
+                    (Err(sparkles::handles::ontology::EditFromHeadError::Store(e)), _) => {
+                        return Err(write_error(e, restricted));
+                    }
+                    (Ok((e, ())), _) => break (e, Some(mo)),
+                }
+            }
+        } else {
+            let r = ds.dataset.ontology().edit(&req, &edit, &opts);
+            let e = match (r, dry) {
+                (Err(Error::DryRun(preview)), Some(d)) => return Ok(d.respond(&ds, &preview)),
+                (Err(e @ Error::Invalid(_)), _) => return Err(ontology_error(e)),
+                (r, _) => r.map_err(|e| write_error(e, restricted))?,
+            };
+            (e, None)
         };
-        let body = edit_body(&e, &renderer(&ds));
+        st_for_broadcast.coedit.broadcast_commit(
+            &ds,
+            &target_graph,
+            &p_for_broadcast,
+            &e,
+            entity_hint.as_deref(),
+            commit_msg.as_deref(),
+        );
+        let r = renderer(&ds);
+        let mut body = edit_body(&e, &r);
+        if let Some(mo) = merge_outcome
+            && let Some(map) = body.as_object_mut()
+        {
+            map.insert("merged".into(), json!(mo.merged));
+            map.insert("baseCommit".into(), json!(mo.base_commit));
+            if mo.merged {
+                map.insert(
+                    "remoteAdded".into(),
+                    json!(
+                        mo.remote_added
+                            .iter()
+                            .map(|a| json!({
+                                "axiom": onto::wire::axiom_json(a, None, &r),
+                                "ofn": r.axiom(a),
+                            }))
+                            .collect::<Vec<_>>()
+                    ),
+                );
+                map.insert(
+                    "remoteRemoved".into(),
+                    json!(
+                        mo.remote_removed
+                            .iter()
+                            .map(|a| json!({
+                                "axiom": onto::wire::axiom_json(a, None, &r),
+                                "ofn": r.axiom(a),
+                            }))
+                            .collect::<Vec<_>>()
+                    ),
+                );
+            }
+        }
         Ok(write_response(
             &ds,
             StatusCode::OK,
@@ -1002,7 +1156,11 @@ pub(super) async fn remove_entity(
     opts.cancel = wopts.cancel.clone();
     opts.deadline = wopts.deadline;
     opts.timeout = None;
+    let commit_msg = wopts.message.as_ref().map(|m| m.to_string());
     opts.write = wopts;
+    let target_graph = req.graphs.first().cloned().unwrap_or(GraphRef::Default);
+    let st_for_broadcast = Arc::clone(&st);
+    let p_for_broadcast = p.clone();
     blocking(move || {
         let r = ds.dataset.ontology().remove_entity(&req, &iri, &opts);
         let e = match (r, dry) {
@@ -1010,6 +1168,14 @@ pub(super) async fn remove_entity(
             (Err(e @ Error::Invalid(_)), _) => return Err(ontology_error(e)),
             (r, _) => r.map_err(|e| write_error(e, restricted))?,
         };
+        st_for_broadcast.coedit.broadcast_commit(
+            &ds,
+            &target_graph,
+            &p_for_broadcast,
+            &e,
+            Some(&iri),
+            commit_msg.as_deref(),
+        );
         let body = edit_body(&e, &renderer(&ds));
         Ok(write_response(
             &ds,

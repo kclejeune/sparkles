@@ -5,6 +5,7 @@
   // with the same precondition, so another writer's commit in between is refused. An undo or
   // a redo is a revert of one commit, which expects the head the editor shows instead.
   import { ApiError, errorMessage } from '$lib/api';
+  import { parseCoeditConflict, type CoeditConflictBody } from '$lib/coedit';
   import { splitTarget } from '$lib/branches';
   import { fmtCount, fmtInt } from '$lib/format';
   import {
@@ -29,6 +30,7 @@
     op,
     etag,
     head,
+    entity = null,
     pin,
     describe,
     oncommitted,
@@ -43,6 +45,8 @@
     etag: string | null;
     /** The head commit the editor shows, which a revert expects. */
     head: number | null;
+    /** Optional entity IRI being co-edited, enabling concurrent axiom-level merge. */
+    entity?: string | null;
     /** Captured synchronously when the edit was accepted, before reactive refresh. */
     pin?: {
       op: Op;
@@ -68,6 +72,8 @@
   let message = $state('');
   /** The dry run of a revert found that the head moved on. */
   let movedOn = $state(false);
+  /** Structured concurrent co-edit conflict returned with 409 `coedit-conflict`. */
+  let coeditConflict = $state<CoeditConflictBody | null>(null);
   let ran: Op | null = null;
   let dryCtl: AbortController | null = null;
   /** The tag and head of the state the dry run read, which the commit names too. */
@@ -117,6 +123,7 @@
     preview = null;
     error = null;
     movedOn = false;
+    coeditConflict = null;
     busy = true;
     try {
       const r = await runOp(ranTarget, ranSel, o, {
@@ -124,6 +131,8 @@
         etag: tag,
         head: at,
         sourceId,
+        merge: o.kind === 'axioms' && at != null,
+        entity,
         signal: ctl.signal,
       });
       if (ran !== o || ctl.signal.aborted) return;
@@ -131,7 +140,9 @@
       else error = 'The server answered a dry run without its preview.';
     } catch (e) {
       if (ran !== o || ctl.signal.aborted) return;
-      if (isStale(e)) movedOn = true;
+      const conflict = parseCoeditConflict(e);
+      if (conflict) coeditConflict = conflict;
+      else if (isStale(e)) movedOn = true;
       else error = problemOf(e);
     } finally {
       if (ran === o) busy = false;
@@ -154,6 +165,8 @@
         etag: tag,
         head: at,
         sourceId,
+        merge: operation.kind === 'axioms' && at != null,
+        entity,
         message: message.trim() || title,
       });
       if (ran !== operation || !open) return;
@@ -162,7 +175,10 @@
       oncommitted(operation, r, message.trim() || title);
     } catch (e) {
       if (ran !== operation || !open) return;
-      if (isStale(e)) {
+      const conflict = parseCoeditConflict(e);
+      if (conflict) {
+        coeditConflict = conflict;
+      } else if (isStale(e)) {
         open = false;
         onstale();
       } else error = problemOf(e);
@@ -214,6 +230,31 @@
 
     {#if busy && !preview}
       <p class="faint"><span class="spinner"></span> Running the edit as a dry run…</p>
+    {/if}
+    {#if coeditConflict}
+      <div class="conflict-panel" role="alert" data-coedit-conflict-dialog>
+        <p class="warn-text">
+          <strong
+            >Concurrent edit conflict (commit {coeditConflict.baseCommit} → commit {coeditConflict.headCommit})</strong
+          >
+        </p>
+        <p class="faint">
+          Another editor concurrently changed or removed an axiom touched by this edit.
+        </p>
+        {#if coeditConflict.conflicts.length}
+          <ul class="axioms del">
+            {#each coeditConflict.conflicts as c, i (i)}
+              <li>{c.message}</li>
+            {/each}
+          </ul>
+        {/if}
+        {#if coeditConflict.remoteAdded.length}
+          <h3>Remote additions</h3>
+          <ul class="axioms ins">
+            {#each coeditConflict.remoteAdded as a, i (i)}<li>{a.ofn}</li>{/each}
+          </ul>
+        {/if}
+      </div>
     {/if}
     {#if movedOn}
       <p class="outcome warn-text" data-outcome="precondition-failed">
@@ -270,13 +311,13 @@
   </div>
   {#snippet actions()}
     <button class="btn" disabled={committing} onclick={() => (open = false)}>Cancel</button>
-    {#if stale}
+    {#if stale || coeditConflict}
       <button
         class="btn primary"
         onclick={() => {
           open = false;
           onstale();
-        }}>Reload</button
+        }}>Reload latest</button
       >
     {:else if spent && op}
       <button

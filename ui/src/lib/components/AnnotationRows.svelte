@@ -42,7 +42,7 @@
     label: string;
     onchange: (next: Annotation[], what: string) => void;
     /** Preserve the owning frame's source while an annotation draft is open. */
-    ondraft?: (active: boolean) => void;
+    ondraft?: (active: boolean, targetKey?: string | null) => void;
   } = $props();
 
   /** The key of the row being edited, `'new'` for a new row, or null. */
@@ -102,10 +102,10 @@
       isIriValue = false;
     }
     started = fields();
-    ondraft?.(true);
+    ondraft?.(true, a ? annotationKey(a) : null);
   }
 
-  onDestroy(() => ondraft?.(false));
+  onDestroy(() => ondraft?.(false, null));
 
   function save() {
     if (readonly)
@@ -139,7 +139,7 @@
     }
     editing = null;
     original = null;
-    ondraft?.(false);
+    ondraft?.(false, null);
     onchange(next, what);
   }
 
@@ -262,7 +262,7 @@
         onclick={() => {
           editing = null;
           original = null;
-          ondraft?.(false);
+          ondraft?.(false, null);
         }}>Cancel</button
       >
       <button class="btn sm primary" type="submit" data-preview disabled={readonly}>Preview</button>
