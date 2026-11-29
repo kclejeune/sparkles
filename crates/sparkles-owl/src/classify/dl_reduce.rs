@@ -35,8 +35,11 @@
 //! pair encoding when the pair encodings of all keys fit the axiom limit. Otherwise keys
 //! move to the factored encoding in order of the inclusions that the move saves, largest
 //! first and equal savings by the key axiom's structural order, until the total fits. A
-//! key with several bounds takes the one with the fewest canonical subjects. `SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored
-//! encoding and `SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding.
+//! key with several bounds takes the one with the fewest canonical subjects. It counts
+//! each candidate's subjects before it collects the subject lists of the fewest, so the
+//! selection's temporary memory does not depend on the order of the bounds.
+//! `SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored encoding and
+//! `SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding.
 //!
 //! Every fresh name has the IRI prefix [`PREFIX`], and an ontology that names anything with
 //! it is left to the run without the reductions. The run hides the classes among them from
@@ -1777,6 +1780,178 @@ pub(super) fn class_eq_polled<E>(
     eq_ce_polled(a, b, &mut poller)
 }
 
+/// Compares two sequences in the order that the derived `Ord` gives them, polling once per
+/// element.
+fn cmp_seq_polled<'x, 'p, T: 'x, E, F: FnMut() -> Result<(), E>>(
+    xs: impl IntoIterator<Item = &'x T>,
+    ys: impl IntoIterator<Item = &'x T>,
+    poller: &mut Poller<'p, E, F>,
+    mut cmp: impl FnMut(&'x T, &'x T, &mut Poller<'p, E, F>) -> Result<std::cmp::Ordering, E>,
+) -> Result<std::cmp::Ordering, E> {
+    use std::cmp::Ordering;
+    let (mut xs, mut ys) = (xs.into_iter(), ys.into_iter());
+    loop {
+        poller.tick()?;
+        match (xs.next(), ys.next()) {
+            (None, None) => return Ok(Ordering::Equal),
+            (None, Some(_)) => return Ok(Ordering::Less),
+            (Some(_), None) => return Ok(Ordering::Greater),
+            (Some(x), Some(y)) => {
+                let order = cmp(x, y, poller)?;
+                if order.is_ne() {
+                    return Ok(order);
+                }
+            }
+        }
+    }
+}
+
+/// Compares two leaves of the same kind, which hold no nested expression or set.
+fn cmp_leaf_polled<'p, T: Ord, E, F: FnMut() -> Result<(), E>>(
+    x: &T,
+    y: &T,
+    _: &mut Poller<'p, E, F>,
+) -> Result<std::cmp::Ordering, E> {
+    Ok(x.cmp(y))
+}
+
+/// Compares two optional expressions, with `None` first as the derived `Ord` has it.
+fn cmp_opt_polled<'x, 'p, T, E, F: FnMut() -> Result<(), E>>(
+    x: Option<&'x T>,
+    y: Option<&'x T>,
+    poller: &mut Poller<'p, E, F>,
+    cmp: impl FnOnce(&'x T, &'x T, &mut Poller<'p, E, F>) -> Result<std::cmp::Ordering, E>,
+) -> Result<std::cmp::Ordering, E> {
+    use std::cmp::Ordering;
+    match (x, y) {
+        (None, None) => Ok(Ordering::Equal),
+        (None, Some(_)) => Ok(Ordering::Less),
+        (Some(_), None) => Ok(Ordering::Greater),
+        (Some(x), Some(y)) => cmp(x, y, poller),
+    }
+}
+
+/// Cooperatively polled structural order of `DataRange`, equal to its derived `Ord`.
+fn cmp_dr_polled<'p, E, F: FnMut() -> Result<(), E>>(
+    a: &DataRange,
+    b: &DataRange,
+    poller: &mut Poller<'p, E, F>,
+) -> Result<std::cmp::Ordering, E> {
+    use DataRange as D;
+    poller.tick()?;
+    match (a, b) {
+        (D::Datatype(x), D::Datatype(y)) => Ok(x.cmp(y)),
+        (D::IntersectionOf(xs), D::IntersectionOf(ys)) | (D::UnionOf(xs), D::UnionOf(ys)) => {
+            cmp_seq_polled(xs, ys, poller, cmp_dr_polled)
+        }
+        (D::ComplementOf(x), D::ComplementOf(y)) => cmp_dr_polled(x, y, poller),
+        (D::OneOf(xs), D::OneOf(ys)) => cmp_seq_polled(xs, ys, poller, cmp_leaf_polled),
+        (D::DatatypeRestriction(dx, fx), D::DatatypeRestriction(dy, fy)) => match dx.cmp(dy) {
+            std::cmp::Ordering::Equal => cmp_seq_polled(fx, fy, poller, cmp_leaf_polled),
+            order => Ok(order),
+        },
+        _ => {
+            // different kinds compare by their discriminants alone
+            debug_assert_ne!(std::mem::discriminant(a), std::mem::discriminant(b));
+            Ok(a.cmp(b))
+        }
+    }
+}
+
+/// Cooperatively polled structural order of `ClassExpression`, equal to its derived `Ord`.
+fn cmp_ce_polled<'p, E, F: FnMut() -> Result<(), E>>(
+    a: &ClassExpression,
+    b: &ClassExpression,
+    poller: &mut Poller<'p, E, F>,
+) -> Result<std::cmp::Ordering, E> {
+    use ClassExpression as C;
+    use std::cmp::Ordering;
+    poller.tick()?;
+    match (a, b) {
+        (C::Class(x), C::Class(y)) => Ok(x.cmp(y)),
+        (C::ObjectIntersectionOf(xs), C::ObjectIntersectionOf(ys))
+        | (C::ObjectUnionOf(xs), C::ObjectUnionOf(ys)) => {
+            cmp_seq_polled(xs, ys, poller, cmp_ce_polled)
+        }
+        (C::ObjectComplementOf(x), C::ObjectComplementOf(y)) => cmp_ce_polled(x, y, poller),
+        (C::ObjectOneOf(xs), C::ObjectOneOf(ys)) => cmp_seq_polled(xs, ys, poller, cmp_leaf_polled),
+        (C::ObjectSomeValuesFrom(px, fx), C::ObjectSomeValuesFrom(py, fy))
+        | (C::ObjectAllValuesFrom(px, fx), C::ObjectAllValuesFrom(py, fy)) => match px.cmp(py) {
+            Ordering::Equal => cmp_ce_polled(fx, fy, poller),
+            order => Ok(order),
+        },
+        (C::ObjectHasValue(px, ix), C::ObjectHasValue(py, iy)) => Ok((px, ix).cmp(&(py, iy))),
+        (C::ObjectHasSelf(px), C::ObjectHasSelf(py)) => Ok(px.cmp(py)),
+        (C::ObjectMinCardinality(nx, px, fx), C::ObjectMinCardinality(ny, py, fy))
+        | (C::ObjectMaxCardinality(nx, px, fx), C::ObjectMaxCardinality(ny, py, fy))
+        | (C::ObjectExactCardinality(nx, px, fx), C::ObjectExactCardinality(ny, py, fy)) => {
+            match (nx, px).cmp(&(ny, py)) {
+                Ordering::Equal => {
+                    cmp_opt_polled(fx.as_deref(), fy.as_deref(), poller, cmp_ce_polled)
+                }
+                order => Ok(order),
+            }
+        }
+        (C::DataSomeValuesFrom(px, rx), C::DataSomeValuesFrom(py, ry))
+        | (C::DataAllValuesFrom(px, rx), C::DataAllValuesFrom(py, ry)) => {
+            match cmp_seq_polled(px, py, poller, cmp_leaf_polled)? {
+                Ordering::Equal => cmp_dr_polled(rx, ry, poller),
+                order => Ok(order),
+            }
+        }
+        (C::DataHasValue(px, lx), C::DataHasValue(py, ly)) => Ok((px, lx).cmp(&(py, ly))),
+        (C::DataMinCardinality(nx, px, rx), C::DataMinCardinality(ny, py, ry))
+        | (C::DataMaxCardinality(nx, px, rx), C::DataMaxCardinality(ny, py, ry))
+        | (C::DataExactCardinality(nx, px, rx), C::DataExactCardinality(ny, py, ry)) => {
+            match (nx, px).cmp(&(ny, py)) {
+                Ordering::Equal => cmp_opt_polled(rx.as_ref(), ry.as_ref(), poller, cmp_dr_polled),
+                order => Ok(order),
+            }
+        }
+        _ => {
+            // different kinds compare by their discriminants alone
+            debug_assert_ne!(std::mem::discriminant(a), std::mem::discriminant(b));
+            Ok(a.cmp(b))
+        }
+    }
+}
+
+/// Cooperatively polled structural order of the key and bound axioms, equal to the derived
+/// `Ord`. The key and bound tie-breaks pass only these kinds.
+fn cmp_axiom_polled<'p, E, F: FnMut() -> Result<(), E>>(
+    a: &AxiomKind,
+    b: &AxiomKind,
+    poller: &mut Poller<'p, E, F>,
+) -> Result<std::cmp::Ordering, E> {
+    use AxiomKind as K;
+    use std::cmp::Ordering;
+    poller.tick()?;
+    match (a, b) {
+        (K::SubClassOf(sx, cx), K::SubClassOf(sy, cy)) => match cmp_ce_polled(sx, sy, poller)? {
+            Ordering::Equal => cmp_ce_polled(cx, cy, poller),
+            order => Ok(order),
+        },
+        (K::EquivalentClasses(xs), K::EquivalentClasses(ys)) => {
+            cmp_seq_polled(xs, ys, poller, cmp_ce_polled)
+        }
+        (K::HasKey(cx, ox, dx), K::HasKey(cy, oy, dy)) => {
+            let mut order = cmp_ce_polled(cx, cy, poller)?;
+            if order.is_eq() {
+                order = cmp_seq_polled(ox, oy, poller, cmp_leaf_polled)?;
+            }
+            if order.is_eq() {
+                order = cmp_seq_polled(dx, dy, poller, cmp_leaf_polled)?;
+            }
+            Ok(order)
+        }
+        _ => {
+            // different kinds compare by their discriminants alone
+            debug_assert_ne!(std::mem::discriminant(a), std::mem::discriminant(b));
+            Ok(a.cmp(b))
+        }
+    }
+}
+
 struct DisjointImage {
     expr: ClassExpression,
     bytes: usize,
@@ -2438,7 +2613,13 @@ struct SelectedBound<'a> {
 /// list, then the key's own enumeration and then the smaller bounding axiom, so the choice
 /// depends on the bounds and not on the order of the axioms. The counting pass and the
 /// emission call it alike, so they count, emit and record the same bound. Returns
-/// `Ok(Err(()))` when `budget` declines a subject list.
+/// `Ok(Err(()))` when `budget` declines a count or a subject list.
+///
+/// With several candidates, a first pass counts each one's canonical subjects with one
+/// candidate's tree at a time and keeps only the counts, and a second pass collects the
+/// subject lists of the candidates with the fewest subjects. Every list held at once
+/// therefore has the same length, so the temporary memory that the selection asks
+/// `budget` to admit does not depend on the order of the candidates.
 #[allow(clippy::type_complexity)]
 fn select_key_bound<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     c: &'a ClassExpression,
@@ -2448,29 +2629,99 @@ fn select_key_bound<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>
     budget: &mut PlanBudget<'_, F>,
     poller: &mut Poller<'_, E, P>,
 ) -> Result<Result<Option<SelectedBound<'a>>, ()>, E> {
-    let mut best = None;
-    if let Some(individuals) = named_nominal(c, poller)? {
-        let own = KeyBound {
-            class: c,
-            individuals,
-            origin: None,
-        };
-        if !consider_key_bound(own, axioms, canon, &mut best, budget, poller)? {
-            return Ok(Err(()));
-        }
-    }
+    let own = named_nominal(c, poller)?.map(|individuals| KeyBound {
+        class: c,
+        individuals,
+        origin: None,
+    });
     let hash = hash_ce_polled(c, poller)?;
+    let mut candidates = 0usize;
+    let mut only = None;
+    visit_key_bounds(c, own, hash, bounds, poller, |bound, _| {
+        candidates += 1;
+        only = Some(bound);
+        Ok(true)
+    })?;
+    let Some(only) = only else {
+        return Ok(Ok(None));
+    };
+    if candidates == 1 {
+        let Some((subjects, bytes)) = key_subjects(only.individuals, canon, budget, poller)? else {
+            return Ok(Err(()));
+        };
+        return Ok(Ok(Some(SelectedBound {
+            bound: only,
+            subjects,
+            bytes,
+        })));
+    }
+    let Some(count_bytes) = candidates.checked_mul(std::mem::size_of::<usize>()) else {
+        return Ok(Err(()));
+    };
+    if !budget.try_add(count_bytes) {
+        return Ok(Err(()));
+    }
+    let mut counts = Vec::with_capacity(candidates);
+    let counted = visit_key_bounds(c, own, hash, bounds, poller, |bound, poller| {
+        let Some(count) = key_subject_count(bound.individuals, canon, budget, poller)? else {
+            return Ok(false);
+        };
+        counts.push(count);
+        Ok(true)
+    })?;
+    let mut best = None;
+    let mut collected = counted;
+    if counted {
+        let mut fewest = usize::MAX;
+        for &count in &counts {
+            poller.tick()?;
+            fewest = fewest.min(count);
+        }
+        let mut at = 0;
+        collected = visit_key_bounds(c, own, hash, bounds, poller, |bound, poller| {
+            at += 1;
+            if counts[at - 1] != fewest {
+                return Ok(true);
+            }
+            consider_key_bound(bound, axioms, canon, &mut best, budget, poller)
+        })?;
+    }
+    drop(counts);
+    budget.release(count_bytes);
+    if !collected {
+        if let Some(kept) = best.take() {
+            drop(kept.subjects);
+            budget.release(kept.bytes);
+        }
+        return Ok(Err(()));
+    }
+    Ok(Ok(best))
+}
+
+/// Calls `visit` with the key's own enumeration and then with each indexed bound of a
+/// structurally equal class, in index order, and stops when `visit` returns `false`.
+fn visit_key_bounds<'a, 'p, E, P: FnMut() -> Result<(), E>>(
+    c: &'a ClassExpression,
+    own: Option<KeyBound<'a>>,
+    hash: u64,
+    bounds: &KeyBounds<'a>,
+    poller: &mut Poller<'p, E, P>,
+    mut visit: impl FnMut(KeyBound<'a>, &mut Poller<'p, E, P>) -> Result<bool, E>,
+) -> Result<bool, E> {
+    if let Some(own) = own
+        && !visit(own, poller)?
+    {
+        return Ok(false);
+    }
     for bound in bounds
         .range((hash, 0)..=(hash, usize::MAX))
         .map(|(_, bound)| *bound)
     {
-        if eq_ce_polled(c, bound.class, poller)?
-            && !consider_key_bound(bound, axioms, canon, &mut best, budget, poller)?
-        {
-            return Ok(Err(()));
+        if eq_ce_polled(c, bound.class, poller)? && !visit(bound, poller)? {
+            return Ok(false);
         }
     }
-    Ok(Ok(best))
+    Ok(true)
 }
 
 /// Keeps `bound` in `best` when it precedes the bound kept so far, and releases the subject
@@ -2501,12 +2752,12 @@ fn consider_key_bound<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E
             }
             if order.is_eq() {
                 // Equal subject lists give the same reduction, and the bounding axiom
-                // decides only the provenance. The comparison is linear in the two axioms.
+                // decides only the provenance.
                 order = match (bound.origin, kept.bound.origin) {
                     (None, None) => std::cmp::Ordering::Equal,
                     (None, Some(_)) => std::cmp::Ordering::Less,
                     (Some(_), None) => std::cmp::Ordering::Greater,
-                    (Some(a), Some(b)) => axioms[a].cmp(axioms[b]),
+                    (Some(a), Some(b)) => cmp_axiom_polled(axioms[a], axioms[b], poller)?,
                 };
             }
             order.is_lt()
@@ -2529,14 +2780,15 @@ fn consider_key_bound<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E
     Ok(true)
 }
 
-/// Collects the subjects of one bound with the same canonical names as the key's full
-/// value domain. The tree orders and deduplicates their representatives one at a time.
-fn key_subjects<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+/// The distinct canonical images of a bound's names in a tree whose bytes `budget` holds,
+/// with those bytes. Returns `Ok(None)` when `budget` declines the tree.
+#[allow(clippy::type_complexity)]
+fn key_subject_tree<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     inds: &'a BTreeSet<Individual>,
     canon: Option<&'a super::index::CanonMap>,
     budget: &mut PlanBudget<'_, F>,
     poller: &mut Poller<'_, E, P>,
-) -> Result<Option<(Vec<&'a NamedIndividual>, usize)>, E> {
+) -> Result<Option<(BTreeSet<&'a NamedIndividual>, usize)>, E> {
     let mut subjects: BTreeSet<&NamedIndividual> = BTreeSet::new();
     let mut tree_bytes = 0;
     for i in inds {
@@ -2548,19 +2800,52 @@ fn key_subjects<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
         if !subjects.contains(&i) {
             let bytes = btree_set_bytes::<&NamedIndividual>(subjects.len() + 1);
             if !budget.try_add(bytes - tree_bytes) {
+                budget.release(tree_bytes);
                 return Ok(None);
             }
             subjects.insert(i);
             tree_bytes = bytes;
         }
     }
+    Ok(Some((subjects, tree_bytes)))
+}
+
+/// Counts the canonical subjects of one bound and releases the tree that counts them.
+fn key_subject_count<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    inds: &'a BTreeSet<Individual>,
+    canon: Option<&'a super::index::CanonMap>,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<Option<usize>, E> {
+    let Some((subjects, tree_bytes)) = key_subject_tree(inds, canon, budget, poller)? else {
+        return Ok(None);
+    };
+    let count = subjects.len();
+    drop(subjects);
+    budget.release(tree_bytes);
+    Ok(Some(count))
+}
+
+/// Collects the subjects of one bound with the same canonical names as the key's full
+/// value domain. The tree orders and deduplicates their representatives one at a time.
+fn key_subjects<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    inds: &'a BTreeSet<Individual>,
+    canon: Option<&'a super::index::CanonMap>,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<Option<(Vec<&'a NamedIndividual>, usize)>, E> {
+    let Some((subjects, tree_bytes)) = key_subject_tree(inds, canon, budget, poller)? else {
+        return Ok(None);
+    };
     let Some(bytes) = subjects
         .len()
         .checked_mul(std::mem::size_of::<&NamedIndividual>())
     else {
+        budget.release(tree_bytes);
         return Ok(None);
     };
     if !budget.try_add(bytes) {
+        budget.release(tree_bytes);
         return Ok(None);
     }
     let mut sorted = Vec::with_capacity(subjects.len());
@@ -2810,13 +3095,13 @@ fn choose_key_encodings<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>
         }
     }
     let mut scratch = vec![0usize; moves];
-    let precedes = |a: usize, b: usize| {
+    let precedes = |a: usize, b: usize, poller: &mut Poller<'_, E, P>| -> Result<bool, E> {
         let (x, y) = (&costs[a], &costs[b]);
-        y.saving()
-            .cmp(&x.saving())
-            .then_with(|| axioms[x.at].cmp(axioms[y.at]))
-            .then(x.at.cmp(&y.at))
-            .is_lt()
+        let mut order = y.saving().cmp(&x.saving());
+        if order.is_eq() {
+            order = cmp_axiom_polled(axioms[x.at], axioms[y.at], poller)?;
+        }
+        Ok(order.then(x.at.cmp(&y.at)).is_lt())
     };
     sort_polled(&mut order, &mut scratch, precedes, poller)?;
     drop(scratch);
@@ -2834,12 +3119,12 @@ fn choose_key_encodings<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>
 }
 
 /// Sorts `items` stably by `precedes` with a bottom-up merge through `scratch`, which has
-/// the same length, polling once per comparison.
-fn sort_polled<E, P: FnMut() -> Result<(), E>>(
+/// the same length, polling once per comparison and passing the poller to `precedes`.
+fn sort_polled<'p, E, P: FnMut() -> Result<(), E>>(
     items: &mut [usize],
     scratch: &mut [usize],
-    precedes: impl Fn(usize, usize) -> bool,
-    poller: &mut Poller<'_, E, P>,
+    mut precedes: impl FnMut(usize, usize, &mut Poller<'p, E, P>) -> Result<bool, E>,
+    poller: &mut Poller<'p, E, P>,
 ) -> Result<(), E> {
     let len = items.len();
     debug_assert_eq!(scratch.len(), len);
@@ -2852,7 +3137,7 @@ fn sort_polled<E, P: FnMut() -> Result<(), E>>(
             let (mut a, mut b, mut out) = (start, mid, start);
             while a < mid && b < end {
                 poller.tick()?;
-                if precedes(items[b], items[a]) {
+                if precedes(items[b], items[a], poller)? {
                     scratch[out] = items[b];
                     b += 1;
                 } else {
@@ -4162,9 +4447,11 @@ mod tests {
         assert_eq!(chosen, Ok(false));
         assert!(!asked, "no order is made when the floor cannot fit");
 
+        // distinct savings keep the structural tie-break out of the comparisons
         let mut wide = vec![cost(Some(10), Some(5)); 3 * POLL_WORK];
         for (at, c) in wide.iter_mut().enumerate() {
             c.at = at;
+            c.pair = Some(10 + at);
         }
         let ids = identity(wide.len());
         let refs: Vec<_> = ids.iter().collect();
@@ -4456,20 +4743,402 @@ mod tests {
         );
     }
 
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    fn test_names(len: usize) -> BTreeSet<Individual> {
+        (0..len)
+            .map(|i| Individual::named(format!("urn:test:i{i:03}")))
+            .collect()
+    }
+
+    /// Selects the bound of `key` among the bounds that `axioms` index, and returns the
+    /// selected origin and subject count, or `None` when `admit` refuses the selection.
+    fn select_with(
+        axioms: &[&AxiomKind],
+        key: &ClassExpression,
+        admit: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<(Option<usize>, usize)> {
+        let mut poller = Poller {
+            steps: 0,
+            poll: &mut || Ok::<_, ()>(()),
+        };
+        let mut bounds = KeyBounds::new();
+        let mut index_budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |_| true,
+        };
+        for (i, &k) in axioms.iter().enumerate() {
+            assert!(index_key_bounds(k, i, &mut bounds, &mut index_budget, &mut poller).unwrap());
+        }
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut |n| admit(n),
+        };
+        match select_key_bound(key, axioms, &bounds, None, &mut budget, &mut poller).unwrap() {
+            Err(()) => {
+                assert_eq!(budget.held, 0, "a refusal releases the selection's scratch");
+                None
+            }
+            Ok(None) => panic!("the key has a bound"),
+            Ok(Some(selected)) => {
+                assert_eq!(
+                    budget.held, selected.bytes,
+                    "only the selected list stays held"
+                );
+                Some((selected.bound.origin, selected.subjects.len()))
+            }
+        }
+    }
+
+    #[test]
+    fn competing_bounds_ask_for_the_same_memory_in_any_order() {
+        let key = ClassExpression::Class(Class::new("urn:test:K"));
+        let bound =
+            |len| AxiomKind::SubClassOf(key.clone(), ClassExpression::ObjectOneOf(test_names(len)));
+        let all = [bound(1), bound(127), bound(128)];
+        // a selection that keeps the 128-name list while it collects the 127-name list
+        // asks for more than this, and one that counts before it collects does not
+        let ptr = std::mem::size_of::<&NamedIndividual>();
+        let cap = btree_set_bytes::<&NamedIndividual>(128) + 129 * ptr;
+        let mut peaks = BTreeSet::new();
+        for order in ORDERS {
+            let axioms: Vec<&AxiomKind> = order.iter().map(|&i| &all[i]).collect();
+            let mut peak = 0;
+            let selected = select_with(&axioms, &key, &mut |n| {
+                peak = peak.max(n);
+                n <= cap
+            });
+            let Some((Some(origin), subjects)) = selected else {
+                panic!("the cap admits the selection: {order:?}");
+            };
+            assert_eq!(subjects, 1, "{order:?}");
+            assert_eq!(*axioms[origin], all[0], "{order:?}");
+            peaks.insert(peak);
+        }
+        assert_eq!(
+            peaks.len(),
+            1,
+            "every order asks for the same peak: {peaks:?}"
+        );
+    }
+
+    #[test]
+    fn competing_bounds_admit_the_plan_in_any_order_under_a_fixed_cap() {
+        let set = |len: usize| {
+            (0..len)
+                .map(|i| format!(":i{i}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let bounds = [1, 127, 128].map(|len| format!("SubClassOf(:K ObjectOneOf({}))", set(len)));
+        let singleton = key_doc(&bounds[0], &[], 0)[1].kind.clone();
+        let run = |order: [usize; 3], cap: usize| {
+            let head = order.map(|i| bounds[i].as_str()).join(" ");
+            let doc = key_doc(&head, &["HasKey(:K (:p) ())"], 128);
+            let axioms: Vec<_> = doc.iter().map(|a| &a.kind).collect();
+            let mut peak = 0;
+            let plan = plan_with_keys(
+                &axioms,
+                None,
+                None,
+                0,
+                &mut || Ok::<(), ()>(()),
+                &mut |n| {
+                    peak = peak.max(n);
+                    n <= cap
+                },
+                KeyEncoding::Auto,
+            )
+            .unwrap();
+            let recorded = match &plan {
+                Plan::Ready(red) => Some(red.key_bounds.get(&4).map(|&o| axioms[o].clone())),
+                _ => None,
+            };
+            (recorded, peak)
+        };
+        // the peak of the order that the old selection admitted with the least memory
+        let (recorded, cap) = run([0, 1, 2], usize::MAX);
+        assert_eq!(recorded, Some(Some(singleton.clone())));
+        for order in ORDERS {
+            let (recorded, peak) = run(order, cap);
+            assert_eq!(recorded, Some(Some(singleton.clone())), "{order:?}");
+            assert_eq!(peak, cap, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn equal_counts_take_the_smaller_list_and_then_the_own_enumeration() {
+        let key = ClassExpression::Class(Class::new("urn:test:K"));
+        let one_of = |names: [&str; 3]| {
+            ClassExpression::ObjectOneOf(
+                names
+                    .iter()
+                    .map(|n| Individual::named(format!("urn:test:{n}")))
+                    .collect(),
+            )
+        };
+        let low = AxiomKind::SubClassOf(key.clone(), one_of(["a", "b", "c"]));
+        let high = AxiomKind::SubClassOf(key.clone(), one_of(["a", "b", "d"]));
+        for axioms in [[&low, &high], [&high, &low]] {
+            let (origin, subjects) = select_with(&axioms, &key, &mut |_| true).unwrap();
+            assert_eq!(subjects, 3);
+            assert_eq!(*axioms[origin.unwrap()], low);
+        }
+        let own: ClassExpression =
+            ClassExpression::ObjectIntersectionOf([key.clone(), one_of(["a", "b", "c"])].into());
+        let same = AxiomKind::SubClassOf(own.clone(), one_of(["a", "b", "c"]));
+        for axioms in [[&same, &high], [&high, &same]] {
+            let (origin, subjects) = select_with(&axioms, &own, &mut |_| true).unwrap();
+            assert_eq!(
+                (origin, subjects),
+                (None, 3),
+                "the own enumeration wins a tie"
+            );
+        }
+    }
+
+    /// A union of `width` shared classes and a last class of its own.
+    fn wide_union(width: usize, own: &str) -> ClassExpression {
+        ClassExpression::ObjectUnionOf(
+            (0..width)
+                .map(|i| ClassExpression::Class(Class::new(format!("urn:test:C{i:05}"))))
+                .chain([ClassExpression::Class(Class::new(format!(
+                    "urn:test:Z{own}"
+                )))])
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_wide_key_tie_polls_inside_its_comparison() {
+        let run = |width: usize, fail_at: usize| {
+            let p = ObjectPropertyExpression::Property(ObjectProperty::new("urn:test:p"));
+            let keys = ["1", "2"].map(|own| {
+                AxiomKind::HasKey(wide_union(width, own), [p.clone()].into(), BTreeSet::new())
+            });
+            let refs: Vec<_> = keys.iter().collect();
+            let mut costs = keyed([cost(Some(10), Some(5)), cost(Some(10), Some(5))]);
+            let mut polls = 0usize;
+            let mut poll = || {
+                polls += 1;
+                if polls == fail_at { Err(()) } else { Ok(()) }
+            };
+            let mut poller = Poller {
+                steps: 0,
+                poll: &mut poll,
+            };
+            let mut budget = PlanBudget {
+                live_base: 0,
+                held: 0,
+                admit: &mut |_| true,
+            };
+            let result = choose_key_encodings(
+                &mut costs,
+                &refs,
+                KeyEncoding::Auto,
+                15,
+                &mut budget,
+                &mut poller,
+            );
+            (result, polls)
+        };
+        let (narrow, base) = run(1, usize::MAX);
+        assert_eq!(narrow, Ok(true));
+        let width = 64 * POLL_WORK;
+        let (wide, polls) = run(width, usize::MAX);
+        assert_eq!(wide, Ok(true));
+        assert!(polls >= base + 60, "the tie polls: {base} {polls}");
+        assert_eq!(
+            run(width, base + 2).0,
+            Err(()),
+            "a stop inside the tie ends the choice"
+        );
+    }
+
+    #[test]
+    fn a_wide_bound_tie_polls_inside_its_comparison() {
+        let key = ClassExpression::Class(Class::new("urn:test:K"));
+        let run = |width: usize, fail_at: usize| {
+            let axioms = ["1", "2"].map(|own| {
+                AxiomKind::SubClassOf(
+                    key.clone(),
+                    ClassExpression::ObjectIntersectionOf(
+                        [
+                            ClassExpression::ObjectOneOf(test_names(2)),
+                            wide_union(width, own),
+                        ]
+                        .into(),
+                    ),
+                )
+            });
+            let refs: Vec<_> = axioms.iter().collect();
+            let mut bounds = KeyBounds::new();
+            let mut index_poller = Poller {
+                steps: 0,
+                poll: &mut || Ok::<_, ()>(()),
+            };
+            let mut budget = PlanBudget {
+                live_base: 0,
+                held: 0,
+                admit: &mut |_| true,
+            };
+            for (i, &k) in refs.iter().enumerate() {
+                assert!(
+                    index_key_bounds(k, i, &mut bounds, &mut budget, &mut index_poller).unwrap()
+                );
+            }
+            let mut polls = 0usize;
+            let mut poll = || {
+                polls += 1;
+                if polls == fail_at { Err(()) } else { Ok(()) }
+            };
+            let mut poller = Poller {
+                steps: 0,
+                poll: &mut poll,
+            };
+            let result = select_key_bound(&key, &refs, &bounds, None, &mut budget, &mut poller)
+                .map(|r| r.map(|s| s.map(|s| (s.bound.origin, s.subjects.len()))));
+            (result, polls)
+        };
+        let (narrow, base) = run(1, usize::MAX);
+        assert_eq!(narrow, Ok(Ok(Some((Some(0), 2)))));
+        let width = 64 * POLL_WORK;
+        let (wide, polls) = run(width, usize::MAX);
+        assert_eq!(wide, Ok(Ok(Some((Some(0), 2)))));
+        assert!(polls >= base + 60, "the tie polls: {base} {polls}");
+        assert_eq!(
+            run(width, base + 2).0,
+            Err(()),
+            "a stop inside the tie ends the selection"
+        );
+    }
+
+    #[test]
+    fn polled_orders_match_the_derived_orders() {
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<urn:test:>) Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>) Ontology(
+            Declaration(ObjectProperty(:p)) Declaration(ObjectProperty(:q))
+            Declaration(DataProperty(:d)) Declaration(DataProperty(:e))
+            SubClassOf(:X :A) SubClassOf(:X :B)
+            SubClassOf(:X ObjectIntersectionOf(:A :B)) SubClassOf(:X ObjectIntersectionOf(:A :C))
+            SubClassOf(:X ObjectUnionOf(:A :B)) SubClassOf(:X ObjectUnionOf(:A ObjectIntersectionOf(:B :C)))
+            SubClassOf(:X ObjectComplementOf(:A)) SubClassOf(:X ObjectComplementOf(:B))
+            SubClassOf(:X ObjectOneOf(:a :b)) SubClassOf(:X ObjectOneOf(:a))
+            SubClassOf(:X ObjectSomeValuesFrom(:p :A)) SubClassOf(:X ObjectSomeValuesFrom(:q :A))
+            SubClassOf(:X ObjectSomeValuesFrom(:p :B))
+            SubClassOf(:X ObjectAllValuesFrom(:p :A)) SubClassOf(:X ObjectAllValuesFrom(ObjectInverseOf(:p) :A))
+            SubClassOf(:X ObjectHasValue(:p :a)) SubClassOf(:X ObjectHasValue(:p :b))
+            SubClassOf(:X ObjectHasSelf(:p)) SubClassOf(:X ObjectHasSelf(:q))
+            SubClassOf(:X ObjectMinCardinality(1 :p)) SubClassOf(:X ObjectMinCardinality(1 :p :A))
+            SubClassOf(:X ObjectMinCardinality(2 :p :A))
+            SubClassOf(:X ObjectMaxCardinality(1 :p :A)) SubClassOf(:X ObjectMaxCardinality(1 :p :B))
+            SubClassOf(:X ObjectExactCardinality(1 :q :A)) SubClassOf(:X ObjectExactCardinality(1 :q))
+            SubClassOf(:X DataSomeValuesFrom(:d xsd:integer)) SubClassOf(:X DataSomeValuesFrom(:e xsd:integer))
+            SubClassOf(:X DataSomeValuesFrom(:d DataIntersectionOf(xsd:integer xsd:decimal)))
+            SubClassOf(:X DataSomeValuesFrom(:d DataUnionOf(xsd:integer xsd:string)))
+            SubClassOf(:X DataSomeValuesFrom(:d DataUnionOf(xsd:integer xsd:boolean)))
+            SubClassOf(:X DataSomeValuesFrom(:d DataComplementOf(xsd:integer)))
+            SubClassOf(:X DataSomeValuesFrom(:d DataOneOf(\"a\" \"b\")))
+            SubClassOf(:X DataSomeValuesFrom(:d DataOneOf(\"a\")))
+            SubClassOf(:X DataSomeValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive \"1\"^^xsd:integer)))
+            SubClassOf(:X DataSomeValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive \"2\"^^xsd:integer)))
+            SubClassOf(:X DataAllValuesFrom(:d xsd:integer))
+            SubClassOf(:X DataHasValue(:d \"1\"^^xsd:integer)) SubClassOf(:X DataHasValue(:d \"2\"^^xsd:integer))
+            SubClassOf(:X DataMinCardinality(1 :d)) SubClassOf(:X DataMinCardinality(1 :d xsd:integer))
+            SubClassOf(:X DataMaxCardinality(1 :d xsd:string)) SubClassOf(:X DataMaxCardinality(1 :d xsd:integer))
+            SubClassOf(:X DataExactCardinality(2 :d)) SubClassOf(:X DataExactCardinality(1 :e))
+            SubClassOf(:A :X) EquivalentClasses(:A :B) EquivalentClasses(:A :B :C) EquivalentClasses(:A :C)
+            HasKey(:K (:p) ()) HasKey(:K (:p :q) ()) HasKey(:K (:q) ()) HasKey(:K (:p) (:d))
+            HasKey(:K () (:d :e)) HasKey(:L (:p) ())
+            )",
+        )
+        .unwrap()
+        .axioms;
+        let kinds: Vec<_> = doc
+            .iter()
+            .map(|a| &a.kind)
+            .filter(|k| {
+                matches!(
+                    k,
+                    AxiomKind::SubClassOf(..)
+                        | AxiomKind::EquivalentClasses(_)
+                        | AxiomKind::HasKey(..)
+                )
+            })
+            .collect();
+        let classes: Vec<_> = kinds
+            .iter()
+            .filter_map(|k| match k {
+                AxiomKind::SubClassOf(_, sup) => Some(sup),
+                _ => None,
+            })
+            .collect();
+        let ranges: Vec<_> = classes
+            .iter()
+            .filter_map(|c| match c {
+                ClassExpression::DataSomeValuesFrom(_, r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((classes.len(), ranges.len(), kinds.len()), (46, 10, 55));
+        let mut poller = Poller {
+            steps: 0,
+            poll: &mut || Ok::<_, ()>(()),
+        };
+        for &a in &classes {
+            for &b in &classes {
+                assert_eq!(
+                    cmp_ce_polled(a, b, &mut poller),
+                    Ok(a.cmp(b)),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        for &a in &ranges {
+            for &b in &ranges {
+                assert_eq!(
+                    cmp_dr_polled(a, b, &mut poller),
+                    Ok(a.cmp(b)),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+        for &a in &kinds {
+            for &b in &kinds {
+                assert_eq!(
+                    cmp_axiom_polled(a, b, &mut poller),
+                    Ok(a.cmp(b)),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_move_order_polls_while_it_sorts() {
         let len = 8 * POLL_WORK;
         let ids = identity(len);
         let refs: Vec<_> = ids.iter().collect();
+        // distinct savings keep the structural tie-break out of the comparisons
         let fresh = || {
             let mut costs = vec![cost(Some(10), Some(5)); len];
             for (at, c) in costs.iter_mut().enumerate() {
                 c.at = at;
+                c.pair = Some(10 + at);
             }
             costs
         };
         // one move fits, so the sort is the only long step after the order is filled
-        let limit = 10 * len - 5;
+        let limit = 10 * len + len * (len - 1) / 2 - (len + 4);
         let run = |fail_at: usize| {
             let mut polls = 0usize;
             let mut poll = || {

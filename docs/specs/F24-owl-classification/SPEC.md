@@ -135,13 +135,30 @@ encoding does, and a report that leaves the bound out or uses it in part marks t
 as partially used. Two named instances can denote one subject through aliases, as in
 item 1227's proof.
 
-A key whose class has several matching bounds takes the one with the fewest canonical
-subjects. Equal counts go to the smaller sorted subject list, then to an enumeration in
-the key's own class expression, and then to the structurally smaller bounding axiom.
-Every bound is sound, so the choice changes only the size of the reduction and the
-recorded provenance. Item 1227 took the first bound in axiom order, so the choice and
-its count no longer depend on the order of the axioms. The counting pass and the
-emission make the same selection, and the key records the selected bound's axiom.
+The candidate bounds are the enumerations that item 1227's bound discovery finds. A
+subclass axiom offers the first enumeration of named individuals that the conjunctions of
+its superclass reach, as a bound of its subclass. An equivalence offers the first
+operand that has such an enumeration, as a bound of each of its operands. The key's own
+class expression offers its first enumeration in the same way. A later enumeration in
+the same conjunction or equivalence therefore never competes, even when it names fewer
+subjects. A key whose class has several candidates takes the one with the fewest
+canonical subjects. Equal counts go to the smaller sorted subject list, then to an
+enumeration in the key's own class expression, and then to the structurally smaller
+bounding axiom. Every candidate is sound. Its count sets the size of the reduction, its
+subjects decide which generated inclusions name them, and its axiom is the recorded
+provenance. Item 1227 took the first bound in axiom order, so the choice and its count
+no longer depend on the order of the axioms. The counting pass and the emission make the
+same selection, and the key records the selected bound's axiom.
+
+The selection first counts the canonical subjects of each candidate, with one
+candidate's tree admitted at a time and one count per candidate held. It then collects
+the subject lists of only the candidates with the fewest subjects. Every list held at
+once therefore has the same length, so the memory that the selection asks the budget to
+admit does not depend on the order of the candidates. A candidate too large to count
+within the budget still declines the plan, even when a smaller candidate exists. The
+rest of the plan's admission depends on what it already holds, which can change with the
+order of the axioms. The structural comparisons of tied keys and tied bounding axioms
+poll for stops within each comparison.
 
 The plan counts every key under both encodings before it emits any key. Every key takes
 the pair encoding while the pair encodings of all keys fit the axiom limit. Every

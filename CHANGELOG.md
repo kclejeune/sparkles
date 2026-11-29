@@ -10,8 +10,10 @@ factored encoding in order of the inclusions they save. Sparse keys with 64 and 
 which the pair limit refused, now finish with HermiT's taxonomy. The factored encoding
 uses a named enumeration that bounds the key class, for `n + s(m + 1)` inclusions over
 `s` subjects, `n` names and `m` properties. A key with several such bounds takes the one
-with the fewest subjects, so neither the bound nor the encoding depends on axiom order. `SPARKLES_ROOTED_FACTORED_KEYS=1` forces the
-factored encoding and `SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding. See the
+with the fewest subjects. Once admitted, neither the bound nor the encoding depends on
+axiom order, and the memory that the bound selection asks for does not either.
+`SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored encoding and
+`SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding. See the
 [comparison](docs/benchmarks/el-classification/RESULTS.md#object-key-encoding-per-key).
 
 ### Universal restriction lookup on ordinary edges
