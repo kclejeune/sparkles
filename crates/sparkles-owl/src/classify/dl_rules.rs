@@ -44,7 +44,8 @@ use super::dl_clause::{
 };
 use super::index::{BOTTOM, Ex, Index, Node, POLL_CHANGED, Role, TOP};
 use super::saturate::{Concl, DlGuard, DynamicBudget, Guard, Sink, State, flatten, table_bytes};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use std::hash::BuildHasher;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -4279,6 +4280,7 @@ fn fold<S: Sink, D: Deriver>(
     deriver: &D,
 ) -> bool {
     const SIDE: usize = std::mem::size_of::<Side>();
+    const ENTRY: usize = std::mem::size_of::<(u64, usize)>();
     const PRUNE_ELEM: usize = std::mem::size_of::<(Side, u64, u64, bool)>();
     let norm = |s: &mut Side| {
         s.0.sort_unstable();
@@ -4303,10 +4305,17 @@ fn fold<S: Sink, D: Deriver>(
     let mut built = 0usize;
     let mut streaming = false;
     for (i, l) in lists.iter().enumerate() {
+        // When every union stays in `next` for this stage, compare through it and
+        // store only its index. A last stage that can switch to streaming still
+        // needs a copy it can compare against after the side has been emitted.
+        let indexed = i < last || acc.len().saturating_mul(l.len()) <= FOLD_PRUNE;
+        let elem = if indexed { ENTRY } else { SIDE };
+        let mut indices: hashbrown::HashTable<(u64, usize)> = hashbrown::HashTable::new();
         let mut seen: FxHashSet<Side> = FxHashSet::default();
         let mut next: Vec<Side> = Vec::new();
         let mut seen_lits = 0usize;
         let mut next_lits = 0usize;
+        let acc_live = acc.capacity() * SIDE + acc_lits;
         for a in &acc {
             for t in l {
                 if guard.stopped() {
@@ -4325,8 +4334,12 @@ fn fold<S: Sink, D: Deriver>(
                     mark_interrupted(st);
                     return false;
                 };
-                let acc_live = acc.capacity() * SIDE + acc_lits;
-                let seen_table = hash_table_bytes(seen.capacity(), SIDE);
+                let seen_cap = if indexed {
+                    indices.capacity()
+                } else {
+                    seen.capacity()
+                };
+                let seen_table = hash_table_bytes(seen_cap, elem);
                 let next_live = next.capacity() * SIDE + next_lits;
                 let Some(cand_peak) = acc_live
                     .checked_add(seen_table)
@@ -4350,11 +4363,26 @@ fn fold<S: Sink, D: Deriver>(
                 head.extend_from_slice(&t.1);
                 let mut s = (body, head);
                 norm(&mut s);
-                if !seen.contains(&s) {
+                let hash = if indexed {
+                    FxBuildHasher.hash_one(&s)
+                } else {
+                    0
+                };
+                let unique = if indexed {
+                    indices.find(hash, |&(_, at)| next[at] == s).is_none()
+                } else {
+                    !seen.contains(&s)
+                };
+                if unique {
                     let s_lits = lits_bytes(&s);
-                    let cloned_lits = (s.0.len() + s.1.len()) * std::mem::size_of::<Lit>();
-                    let seen_rehash = if seen.len() >= seen.capacity() {
-                        let Some(b) = next_hash_table_bytes(seen.capacity(), SIDE) else {
+                    let cloned_lits = if indexed {
+                        0
+                    } else {
+                        (s.0.len() + s.1.len()) * std::mem::size_of::<Lit>()
+                    };
+                    let seen_len = if indexed { indices.len() } else { seen.len() };
+                    let seen_rehash = if seen_len >= seen_cap {
+                        let Some(b) = next_hash_table_bytes(seen_cap, elem) else {
                             guard.speculative_overflow();
                             mark_interrupted(st);
                             return false;
@@ -4416,10 +4444,13 @@ fn fold<S: Sink, D: Deriver>(
                         mark_interrupted(st);
                         return false;
                     }
-                    let cloned = s.clone();
-                    let actual_cloned_lits = lits_bytes(&cloned);
-                    seen.insert(cloned);
-                    seen_lits += actual_cloned_lits;
+                    if indexed {
+                        indices.insert_unique(hash, (hash, next.len()), |&(hash, _)| hash);
+                    } else {
+                        let cloned = s.clone();
+                        seen_lits += lits_bytes(&cloned);
+                        seen.insert(cloned);
+                    }
                     if i < last {
                         next.push(s);
                         next_lits += s_lits;
@@ -4472,9 +4503,16 @@ fn fold<S: Sink, D: Deriver>(
                 st.dl_choices += 1;
                 if st.dl_choices as usize >= PRODUCT_POLL {
                     st.dl_choices = 0;
-                    let live_now = (acc.capacity() * SIDE + acc_lits)
-                        + (hash_table_bytes(seen.capacity(), SIDE) + seen_lits)
-                        + (next.capacity() * SIDE + next_lits);
+                    let seen_cap = if indexed {
+                        indices.capacity()
+                    } else {
+                        seen.capacity()
+                    };
+                    let live_now = acc_live
+                        + hash_table_bytes(seen_cap, elem)
+                        + seen_lits
+                        + next.capacity() * SIDE
+                        + next_lits;
                     let go = guard.ensure_admitted(live_now) && guard.go_on();
                     if !go {
                         mark_interrupted(st);
@@ -4483,11 +4521,18 @@ fn fold<S: Sink, D: Deriver>(
                 }
             }
         }
+        drop(indices);
         drop(seen);
         // Reserve `prune`'s temporary scratch before running `prune(&mut next)`: stable
         // `sort_by_key` uses up to `next.len() * SIDE` bytes and frees it before `keep`
         // allocates `next.len() * PRUNE_ELEM` bytes.
-        if next.len() >= 2 && next.len() <= FOLD_PRUNE {
+        // A subset of the same size would be equal, and the unions are distinct.
+        if next.len() >= 2
+            && next.len() <= FOLD_PRUNE
+            && next[1..]
+                .iter()
+                .any(|s| s.0.len() + s.1.len() != next[0].0.len() + next[0].1.len())
+        {
             let sort_bytes = next.len().saturating_mul(SIDE);
             let keep_bytes = next.len().saturating_mul(PRUNE_ELEM);
             let prune_scratch = sort_bytes.max(keep_bytes);
@@ -8000,6 +8045,9 @@ fn pred<S: Sink>(
                       found: &mut Found,
                       guard: &mut Guard<'_, S>|
      -> bool {
+        // Pred usually has only a few needs. Keep their counts from the admission
+        // pass so exact-capacity allocation need not walk their postings again.
+        let mut counts = [0; 8];
         // Pass 1 (zero allocations): count borrowed partner premises and exact bytes.
         let (prod_bytes, prune_scratch, empty_pos) = {
             let c = guard.dl().table.get(cid);
@@ -8053,6 +8101,9 @@ fn pred<S: Sink>(
                 if count == 0 {
                     empty_pos = true;
                     return false;
+                }
+                if let Some(saved) = counts.get_mut(j) {
+                    *saved = count;
                 }
                 max_list_len = max_list_len.max(count);
                 let Some(pos_bytes) = count
@@ -8155,19 +8206,22 @@ fn pred<S: Sink>(
                 {
                     lists.push(vec![(side.0.clone(), side.1.clone())]);
                 } else {
-                    let mut count = 0usize;
-                    let mut count_cb = |_: &[Lit], _: &[Lit], _: Option<Lit>| {
-                        count += 1;
-                        true
-                    };
-                    match n.kind() {
-                        RL if dx.counting => {
-                            for_each_partner_rl(ix, dx, st, f, n.atom(), &mut count_cb);
+                    let count = counts.get(j).copied().unwrap_or_else(|| {
+                        let mut count = 0usize;
+                        let mut count_cb = |_: &[Lit], _: &[Lit], _: Option<Lit>| {
+                            count += 1;
+                            true
+                        };
+                        match n.kind() {
+                            RL if dx.counting => {
+                                for_each_partner_rl(ix, dx, st, f, n.atom(), &mut count_cb);
+                            }
+                            _ => {
+                                for_each_partner_succ(ix, dx, st, n, &mut count_cb);
+                            }
                         }
-                        _ => {
-                            for_each_partner_succ(ix, dx, st, n, &mut count_cb);
-                        }
-                    }
+                        count
+                    });
                     let mut v = Vec::with_capacity(count);
                     let mut push_cb = |pb: &[Lit], ph: &[Lit], without: Option<Lit>| {
                         v.push(merge_parts(&empty_side, pb, ph, without, None));
@@ -9292,7 +9346,7 @@ mod tests {
         }
     }
 
-    /// Runs [`fold`] over the lists and gives the heads it derived, sorted.
+    /// Runs [`fold`] over the lists and gives the heads in derivation order.
     fn folded(lists: &[Vec<Side>], out: &mut Charges) -> Vec<Vec<Lit>> {
         struct CollectHeads(std::cell::RefCell<Vec<Vec<Lit>>>);
         impl Deriver for CollectHeads {
@@ -9314,9 +9368,7 @@ mod tests {
             out,
             &derive
         ));
-        let mut got = derive.0.into_inner();
-        got.sort();
-        got
+        derive.0.into_inner()
     }
 
     /// A product derives only the least unions of one premise from each list (item 969).
@@ -9347,6 +9399,22 @@ mod tests {
         assert_eq!(got.len(), 1 << 14);
         let built: usize = (1..14).map(|k| 1usize << k).sum();
         assert_eq!(out.work, built - FOLD_PRUNE);
+    }
+
+    /// Buffered and streaming stages both emit equal-size unions once, in
+    /// first-occurrence order.
+    #[test]
+    fn a_product_preserves_first_occurrence_order() {
+        for width in [FOLD_PRUNE - 2, FOLD_PRUNE + 2] {
+            let ordered: Vec<Side> = (1..=width as Ex).rev().map(|lit| side(&[lit])).collect();
+            let mut choices = ordered.clone();
+            choices.insert(FOLD_PRUNE - 3, ordered[5].clone());
+            choices.push(ordered[0].clone());
+            let mut out = Charges::default();
+            let got = folded(&[choices], &mut out);
+            assert_eq!(got, ordered.into_iter().map(|s| s.1).collect::<Vec<_>>());
+            assert_eq!(out.reserved, out.released);
+        }
     }
 
     /// A last step of more than [`FOLD_PRUNE`] unions derives them as it makes them, each
@@ -9412,10 +9480,13 @@ mod tests {
                 &NoopDerive,
             )
         };
-        // a step of 2,048 unions, which ends at a check of the bounds, charges each
-        // union's two copies, which gives the bytes of one copy
+        // Stage 4,097 candidates to use the streaming path, but keep only 2,048
+        // distinct unions. The stage holds both copies of each union throughout.
+        let mut calibration = wide(2048);
+        calibration[0].extend(wide(2048).pop().unwrap());
+        calibration[0].push(side(&[1]));
         let mut out = Charges::default();
-        assert!(run(&wide(2048), &mut out));
+        assert!(run(&calibration, &mut out));
         let unit = out.reserved / 4096;
         // 6,000 unions hold at most 8,194 copies at once, the two of the 4,097 kept
         // before the step turns to deriving and one of each union after it

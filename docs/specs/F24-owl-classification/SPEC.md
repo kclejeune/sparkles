@@ -89,6 +89,9 @@ Item 1405 adds [cases over the universal property](#item-1405-cases-over-the-uni
 to small rooted runs. The cases simplify axioms before normalization and share the
 original run's work bound with constant merging and the named equality split.
 
+Items 1606 and 950 measure [the cost of the completing counting run](#counting-cost-on-ore_ont_6485)
+and the step driver on the development file `ore_ont_6485`.
+
 Item 1284 checks the [rooted work bound on development files](#the-rooted-work-bound-on-development-files).
 Item 1410 records the [shared root atom experiment](#the-shared-root-atom-experiment).
 The equality cut preserves the conclusions of the implemented calculus and polls
@@ -5976,6 +5979,49 @@ build, and a run that falls back takes less, since it makes its attempt once. On
 thread the fallback of ore_ont_6485 takes 55 ms longer, and that of ore_ont_14817 takes
 10 s against 132 s without steps. The times above are from one host under load, and
 none is from the benchmark host.
+
+#### Counting cost on ore_ont_6485
+
+The version combining the counting default of item 896 at `03ec90bc` and the
+self-counting rules of item 1450 at `95d9de31` classifies the ORE development file
+`ore_ont_6485` in 31.1 ms with counting and 7.7 ms without it on one thread on Boat
+worker `bx_her43qgt`. These are medians of seven rotated rounds of five release
+classifications per process with Rust 1.99.1 and the standard limits. The paired ratio
+is 4.11. The counted run agrees with Konclude on 121 classes and 135 direct
+subsumptions, without incomplete classes or fallback.
+
+Counting with steps disabled takes 30.3 ms and gives the same taxonomy. Both counted
+runs apply 30,056 conclusions. The run in steps spends 38,429 units of disjunctive work
+and stores 15,164 clauses, against 38,380 work and 15,184 clauses with steps disabled.
+The difference includes the work of the two schedules.
+
+A separate user-cycle profile of the counted run puts 28.5% in building premise unions
+and their admission and 4.8% in pruning products. Pred's reaching and partner scans
+take 10.1%, with another 8.9% in constructing and replaying its inferences. Forward
+and backward subsumption take 8.8% together. The maximum and lazy rules and counting
+dispatch take 4.4%. Normalization takes 0.8%, and the step driver's dispatch and delivery
+take 0.6%. The cost of the successful run lies chiefly inside the activations.
+
+A separate instrumented run counted 78,179 Pred union candidates and 57,906 distinct
+intermediate unions. Its 29 steps delivered 10,313 messages. The serial driver trial
+reused the caller's buffers and delivered messages in append order. It kept the same
+work and taxonomy, with a paired time of 1.013 times the current driver over twenty
+one-thread rounds. Item 950 remains open for the cost of shared steps and small
+ontologies.
+
+The product fold now records the positions of buffered unions and compares the
+canonical sides at those positions. Equal-size distinct unions need no subset
+comparisons. A final stage that may stream keeps its own duplicate record. Pred
+reuses premise counts from admission when it builds its first eight lists.
+These changes reduce the allocation and scanning work without changing the
+derived conclusions or their order.
+
+In twelve interleaved one-thread rounds on the same worker, the combined changes
+reduced the counted median from 33.0 to 30.6 ms. The paired time ratio was 0.925,
+with a 95% interval of 0.901 to 0.943. The uncounted medians were 8.04 and 8.01 ms.
+Counted work and the taxonomy agreed. The paired cost of counting fell from 4.04
+to 3.81 times the uncounted run. Item 1606 still has room to recover before it
+reaches twice the uncounted time.
 
 ### The datatype checker
 
