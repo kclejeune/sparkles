@@ -2742,12 +2742,6 @@ fn for_each_partner_rl(
     t: Role,
     mut cb: impl FnMut(&[Lit], &[Lit], Option<Lit>) -> bool,
 ) -> bool {
-    // A qualified role is below only itself. With one maximal literal per
-    // clause, the exact-literal posting has the same premises in the same order
-    // as the function posting filtered to this role.
-    if t >= dx.base && dx.root.is_none() {
-        return for_each_partner_succ(ix, dx, st, Lit::rl(f, t), cb);
-    }
     if st.subs.contains(&f) && role_of(ix, f).is_some_and(|r| dx.sub(ix, r, t)) {
         return cb(&[], &[], None);
     }
