@@ -533,13 +533,10 @@ fn reconcile(
     let candidates = match target_head {
         None => Vec::new(),
         Some(_) if m.baseline => Vec::new(),
-        Some(target_head) => {
-            #[cfg(all(test, feature = "auth"))]
-            st.governance.record_merge_history_read();
-            ds.store
-                .merge_commits_of(target_id, target_head, own_ref, m.target, m.target_bound)
-                .map_err(|e| unreadable(&e.to_string()))?
-        }
+        Some(target_head) => ds
+            .store
+            .merge_commits_of(target_id, target_head, own_ref, m.target, m.target_bound)
+            .map_err(|e| unreadable(&e.to_string()))?,
     };
     let mut want: Option<sparkles::branch::CommitRef> = None;
     let mut pending_index: HashMap<

@@ -2574,6 +2574,8 @@ impl Store {
         after_seq: Option<u64>,
         exact_next: bool,
     ) -> Result<Vec<u64>> {
+        #[cfg(any(test, feature = "failpoints"))]
+        self.merge_history_reads.fetch_add(1, Ordering::SeqCst);
         let set = self.owned_set()?;
         let want = set.normalize(source);
         set.ensure_merges_open(target_id)?;
@@ -2596,6 +2598,21 @@ impl Store {
             })
             .map(|m| m.seq)
             .collect())
+    }
+
+    /// Reset the test-only counter of [`Store::merge_commits_of`] calls on this store.
+    #[cfg(any(test, feature = "failpoints"))]
+    #[doc(hidden)]
+    pub fn reset_merge_history_reads(&self) {
+        self.merge_history_reads.store(0, Ordering::SeqCst);
+    }
+
+    /// Number of [`Store::merge_commits_of`] calls made on this store since creation or
+    /// the last [`Store::reset_merge_history_reads`] call.
+    #[cfg(any(test, feature = "failpoints"))]
+    #[doc(hidden)]
+    pub fn merge_history_reads(&self) -> usize {
+        self.merge_history_reads.load(Ordering::SeqCst)
     }
 
     /// Whether commit `(branch_id, at_seq)` descends from `ancestor`, covering listed,

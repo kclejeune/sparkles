@@ -1915,7 +1915,7 @@ async fn legacy_reconciliation_reads_target_history_once_across_many_pending_pee
             Ok(())
         })
         .unwrap();
-    s.st.governance.reset_merge_history_reads();
+    ds.store.reset_merge_history_reads();
     let (code, j) = s
         .call(
             "PATCH",
@@ -1927,7 +1927,7 @@ async fn legacy_reconciliation_reads_target_history_once_across_many_pending_pee
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{j}");
     assert_eq!(j["code"], "branch-unreadable", "{j}");
     assert_eq!(
-        s.st.governance.merge_history_reads(),
+        ds.store.merge_history_reads(),
         1,
         "reconcile must read target merge history once across {peer_count}+ pending peers"
     );
@@ -1940,7 +1940,7 @@ async fn legacy_reconciliation_reads_target_history_once_across_many_pending_pee
             Ok(())
         })
         .unwrap();
-    s.st.governance.reset_merge_history_reads();
+    ds.store.reset_merge_history_reads();
     let (code, j) = s
         .call(
             "GET",
@@ -1953,8 +1953,283 @@ async fn legacy_reconciliation_reads_target_history_once_across_many_pending_pee
     assert_eq!(j["status"], "merged", "{j}");
     assert_eq!(j["mergedCommit"], t0 + 2, "{j}");
     assert_eq!(
-        s.st.governance.merge_history_reads(),
+        ds.store.merge_history_reads(),
         1,
         "reconcile must read target merge history once when resolving across {peer_count} peers"
     );
+}
+
+/// At `MAX_REQUESTS`, a slot-bound or baseline pending intent must NOT block eviction of
+/// unrelated historical merge records (such as an oldest commit-less merged row) in favor
+/// of a younger rejected row or trigger `409 governance-limit` when only commit-less closed
+/// rows exist, while an overlapping legacy intent still protects that row (Astra r5 P2).
+#[tokio::test]
+async fn pruning_allows_evicting_unrelated_history_for_slot_bound_and_baseline_intents() {
+    let s = server();
+    s.govern(&["user:app1", "user:app2"]).await;
+    let ds = s.st.get("ds").unwrap();
+    for br in ["dev_open1", "dev_open2", "dev_open3", "dev_open4"] {
+        ds.store
+            .create_branch(br, &sparkles::branch::BranchOptions::default())
+            .unwrap();
+    }
+    s.edit("ed", "dev", "urn:r5-p2").await;
+    let h1 = s.head("dev");
+    let t0 = s.head("main");
+    let did = ds.store.dataset_id();
+    let dev_id = ds.store.branch_id_of("dev").unwrap();
+    let main_id = ds.store.branch_id_of("main").unwrap();
+
+    let make_row =
+        |id: &str, updated: &str, status: Status, merging: Option<Merging>| ChangeRequest {
+            id: id.into(),
+            vocabulary: "onto".into(),
+            dataset: "ds".into(),
+            dataset_id: did,
+            source: "dev".into(),
+            source_id: dev_id,
+            target: "main".into(),
+            target_id: main_id,
+            title: id.into(),
+            description: String::new(),
+            author: "user:ed".into(),
+            created: updated.into(),
+            updated: updated.into(),
+            status,
+            events: Vec::new(),
+            merging,
+        };
+    let make_commitless_merged = |id: &str, updated: &str| {
+        let mut r = make_row(id, updated, Status::Merged, None);
+        let mut ev = Event::new(EventKind::Merged, "user:app1");
+        ev.head = Some(h1);
+        ev.commit = None;
+        r.events.push(ev);
+        r
+    };
+
+    // Subcase A: Slot-bound-only intent + oldest commit-less merged row + younger rejected
+    // row. Opening a new request on another source must evict the oldest commit-less row
+    // and preserve the younger rejected row.
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            b.requests.clear();
+            b.requests.push(make_commitless_merged(
+                "oldest-commitless",
+                "2020-01-01T00:00:00.000Z",
+            ));
+            b.requests.push(make_row(
+                "younger-rejected",
+                "2020-01-01T00:00:05.000Z",
+                Status::Rejected,
+                None,
+            ));
+            b.requests.push(make_row(
+                "pending-slot-bound",
+                "2022-01-01T00:00:00.000Z",
+                Status::Review,
+                Some(Merging {
+                    head: h1,
+                    by: "user:app1".into(),
+                    at: now(),
+                    target: Some(t0),
+                    baseline: false,
+                    target_bound: true,
+                }),
+            ));
+            let fill = MAX_REQUESTS - b.requests.len();
+            for i in 0..fill {
+                let mut r = make_row(
+                    &format!("pad-a-{i}"),
+                    "2021-01-01T00:00:00.000Z",
+                    Status::Rejected,
+                    None,
+                );
+                r.source_id = uuid::Uuid::new_v4();
+                b.requests.push(r);
+            }
+            assert_eq!(b.requests.len(), MAX_REQUESTS);
+            Ok(())
+        })
+        .unwrap();
+
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev_open1", "title": "Slot bound prune", "review": false }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let body = s.st.governance.read().unwrap();
+    assert!(!body.requests.iter().any(|r| r.id == "oldest-commitless"));
+    assert!(body.requests.iter().any(|r| r.id == "younger-rejected"));
+    drop(body);
+
+    // Subcase B: With ONLY commit-less closed rows on that release + a slot-bound intent,
+    // creation succeeds (201) rather than returning 409 governance-limit.
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            b.requests.clear();
+            b.requests.push(make_commitless_merged(
+                "only-commitless",
+                "2020-01-01T00:00:00.000Z",
+            ));
+            b.requests.push(make_row(
+                "pending-slot-bound",
+                "2022-01-01T00:00:00.000Z",
+                Status::Review,
+                Some(Merging {
+                    head: h1,
+                    by: "user:app1".into(),
+                    at: now(),
+                    target: Some(t0),
+                    baseline: false,
+                    target_bound: true,
+                }),
+            ));
+            let fill = MAX_REQUESTS - b.requests.len();
+            for i in 0..fill {
+                let mut r = make_row(
+                    &format!("pad-b-{i}"),
+                    "2021-01-01T00:00:00.000Z",
+                    Status::Merged,
+                    None,
+                );
+                r.source_id = uuid::Uuid::new_v4();
+                b.requests.push(r);
+            }
+            assert_eq!(b.requests.len(), MAX_REQUESTS);
+            Ok(())
+        })
+        .unwrap();
+
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev_open2", "title": "Only commitless", "review": false }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let body = s.st.governance.read().unwrap();
+    assert!(!body.requests.iter().any(|r| r.id == "only-commitless"));
+    drop(body);
+
+    // Subcase C: Baseline-only intent allows eviction of the oldest commit-less row and
+    // keeps the younger rejected row.
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            b.requests.clear();
+            b.requests.push(make_commitless_merged(
+                "oldest-commitless",
+                "2020-01-01T00:00:00.000Z",
+            ));
+            b.requests.push(make_row(
+                "younger-rejected",
+                "2020-01-01T00:00:05.000Z",
+                Status::Rejected,
+                None,
+            ));
+            b.requests.push(make_row(
+                "pending-baseline",
+                "2022-01-01T00:00:00.000Z",
+                Status::Review,
+                Some(Merging {
+                    head: h1,
+                    by: "user:app1".into(),
+                    at: now(),
+                    target: Some(t0),
+                    baseline: true,
+                    target_bound: false,
+                }),
+            ));
+            let fill = MAX_REQUESTS - b.requests.len();
+            for i in 0..fill {
+                let mut r = make_row(
+                    &format!("pad-c-{i}"),
+                    "2021-01-01T00:00:00.000Z",
+                    Status::Rejected,
+                    None,
+                );
+                r.source_id = uuid::Uuid::new_v4();
+                b.requests.push(r);
+            }
+            assert_eq!(b.requests.len(), MAX_REQUESTS);
+            Ok(())
+        })
+        .unwrap();
+
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev_open3", "title": "Baseline prune", "review": false }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let body = s.st.governance.read().unwrap();
+    assert!(!body.requests.iter().any(|r| r.id == "oldest-commitless"));
+    assert!(body.requests.iter().any(|r| r.id == "younger-rejected"));
+    drop(body);
+
+    // Subcase D: Overlapping legacy intent still protects the oldest commit-less row and
+    // evicts the younger rejected row instead.
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            b.requests.clear();
+            b.requests.push(make_commitless_merged(
+                "oldest-commitless",
+                "2020-01-01T00:00:00.000Z",
+            ));
+            b.requests.push(make_row(
+                "younger-rejected",
+                "2020-01-01T00:00:05.000Z",
+                Status::Rejected,
+                None,
+            ));
+            b.requests.push(make_row(
+                "pending-legacy",
+                "2022-01-01T00:00:00.000Z",
+                Status::Review,
+                Some(Merging {
+                    head: h1,
+                    by: "user:app1".into(),
+                    at: now(),
+                    target: Some(t0),
+                    baseline: false,
+                    target_bound: false,
+                }),
+            ));
+            let fill = MAX_REQUESTS - b.requests.len();
+            for i in 0..fill {
+                let mut r = make_row(
+                    &format!("pad-d-{i}"),
+                    "2021-01-01T00:00:00.000Z",
+                    Status::Rejected,
+                    None,
+                );
+                r.source_id = uuid::Uuid::new_v4();
+                b.requests.push(r);
+            }
+            assert_eq!(b.requests.len(), MAX_REQUESTS);
+            Ok(())
+        })
+        .unwrap();
+
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev_open4", "title": "Legacy protects", "review": false }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let body = s.st.governance.read().unwrap();
+    assert!(body.requests.iter().any(|r| r.id == "oldest-commitless"));
+    assert!(!body.requests.iter().any(|r| r.id == "younger-rejected"));
 }

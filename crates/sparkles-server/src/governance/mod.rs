@@ -27,7 +27,7 @@ use crate::auth::{Kind, Principal};
 use crate::watches::Owner;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -510,8 +510,6 @@ pub struct Governance {
     after_write_hook: Mutex<Option<AfterWriteHook>>,
     #[cfg(all(test, feature = "backup"))]
     skip_forget_after_swap: std::sync::atomic::AtomicBool,
-    #[cfg(all(test, feature = "auth"))]
-    merge_history_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for Governance {
@@ -537,32 +535,12 @@ impl Governance {
             after_write_hook: Mutex::new(None),
             #[cfg(all(test, feature = "backup"))]
             skip_forget_after_swap: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(all(test, feature = "auth"))]
-            merge_history_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_after_write_hook(&self, hook: Option<AfterWriteHook>) {
         *self.after_write_hook.lock() = hook;
-    }
-
-    #[cfg(all(test, feature = "auth"))]
-    pub(crate) fn record_merge_history_read(&self) {
-        self.merge_history_reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[cfg(all(test, feature = "auth"))]
-    pub(crate) fn reset_merge_history_reads(&self) {
-        self.merge_history_reads
-            .store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[cfg(all(test, feature = "auth"))]
-    pub(crate) fn merge_history_reads(&self) -> usize {
-        self.merge_history_reads
-            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Test helper scoped to this server's governance store: simulate a shutdown right
@@ -1090,28 +1068,55 @@ pub(crate) fn after_open(
     Ok(())
 }
 
-/// For each `(dataset_id, target_id)` with an outstanding pending merge intent, the
-/// minimum admission target commit `t0` (`None` when any pending intent has no lower
-/// bound).
-fn pending_target_floors(
+/// Summary of what historical merge evidence outstanding non-baseline pending merge
+/// intents on one `(dataset_id, target_id)` can still consult during crash reconciliation.
+#[derive(Default)]
+struct PendingReconcileNeeds {
+    /// Minimum admission target commit `t0` among legacy (`!target_bound && !baseline`)
+    /// intents: `None` means no legacy intent on this target, `Some(None)` means an
+    /// unbounded legacy intent, and `Some(Some(t0))` covers commits `seq > t0`.
+    /// Legacy intents also consult commit-less historical merges on the same target.
+    legacy_floor: Option<Option<u64>>,
+    /// Exact admitted commit slots (`target + 1`) of non-baseline `target_bound` intents.
+    bound_slots: HashSet<u64>,
+    /// Whether a non-baseline `target_bound` intent lacks `target`, so any explicit merged
+    /// commit on this target may be checked against `claimed`.
+    bound_unbounded: bool,
+}
+
+/// Summarize per-`(dataset_id, target_id)` reconciliation evidence needs from all
+/// outstanding pending merge intents. Baseline intents generate no candidates and need no
+/// historical records.
+fn pending_reconcile_needs(
     requests: &[ChangeRequest],
-) -> HashMap<(uuid::Uuid, uuid::Uuid), Option<u64>> {
-    let mut floors: HashMap<(uuid::Uuid, uuid::Uuid), Option<u64>> = HashMap::new();
+) -> HashMap<(uuid::Uuid, uuid::Uuid), PendingReconcileNeeds> {
+    let mut needs: HashMap<(uuid::Uuid, uuid::Uuid), PendingReconcileNeeds> = HashMap::new();
     for r in requests {
         let Some(m) = &r.merging else {
             continue;
         };
-        floors
-            .entry((r.dataset_id, r.target_id))
-            .and_modify(|floor| {
-                *floor = match (*floor, m.target) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    _ => None,
-                };
-            })
-            .or_insert(m.target);
+        if m.baseline {
+            continue;
+        }
+        let entry = needs.entry((r.dataset_id, r.target_id)).or_default();
+        if m.target_bound {
+            match m.target {
+                Some(t0) => {
+                    if let Some(slot) = t0.checked_add(1) {
+                        entry.bound_slots.insert(slot);
+                    }
+                }
+                None => entry.bound_unbounded = true,
+            }
+        } else {
+            entry.legacy_floor = Some(match (entry.legacy_floor, m.target) {
+                (None, t) => t,
+                (Some(Some(a)), Some(b)) => Some(a.min(b)),
+                (Some(_), _) => None,
+            });
+        }
     }
-    floors
+    needs
 }
 
 /// Whether a closed request carries merge ownership evidence that an outstanding
@@ -1119,22 +1124,35 @@ fn pending_target_floors(
 /// crash reconciliation.
 fn needed_for_pending_reconcile(
     r: &ChangeRequest,
-    floors: &HashMap<(uuid::Uuid, uuid::Uuid), Option<u64>>,
+    needs: &HashMap<(uuid::Uuid, uuid::Uuid), PendingReconcileNeeds>,
 ) -> bool {
-    let Some(min_target) = floors.get(&(r.dataset_id, r.target_id)) else {
+    let Some(need) = needs.get(&(r.dataset_id, r.target_id)) else {
         return false;
     };
     let mut saw_merged_event = false;
     for e in &r.events {
         if e.kind == EventKind::Merged {
             saw_merged_event = true;
-            match (e.commit, min_target) {
-                (Some(seq), Some(t0)) if seq <= *t0 => {}
-                _ => return true,
+            match e.commit {
+                Some(seq) => {
+                    if need.bound_unbounded || need.bound_slots.contains(&seq) {
+                        return true;
+                    }
+                    if let Some(floor) = need.legacy_floor
+                        && floor.is_none_or(|t0| seq > t0)
+                    {
+                        return true;
+                    }
+                }
+                None => {
+                    if need.legacy_floor.is_some() {
+                        return true;
+                    }
+                }
             }
         }
     }
-    r.status == Status::Merged && !saw_merged_event
+    need.legacy_floor.is_some() && r.status == Status::Merged && !saw_merged_event
 }
 
 /// Keep the requests within [`MAX_REQUESTS`] by dropping the oldest closed ones that are
@@ -1143,14 +1161,14 @@ fn prune(b: &mut Body) -> Result<(), Refusal> {
     if b.requests.len() <= MAX_REQUESTS {
         return Ok(());
     }
-    let floors = pending_target_floors(&b.requests);
+    let needs = pending_reconcile_needs(&b.requests);
     while b.requests.len() > MAX_REQUESTS {
         let Some(i) = b
             .requests
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                !r.status.open() && r.merging.is_none() && !needed_for_pending_reconcile(r, &floors)
+                !r.status.open() && r.merging.is_none() && !needed_for_pending_reconcile(r, &needs)
             })
             .min_by(|x, y| x.1.updated.cmp(&y.1.updated))
             .map(|(i, _)| i)
@@ -1490,5 +1508,199 @@ mod unit_tests {
         prune(&mut body).unwrap();
         assert_eq!(body.requests.len(), MAX_REQUESTS);
         assert!(!body.requests.iter().any(|r| r.id == "pinned-commit"));
+    }
+
+    #[test]
+    fn prune_slot_bound_and_baseline_intents_do_not_pin_unrelated_merges() {
+        let did = uuid::Uuid::new_v4();
+        let tid = uuid::Uuid::new_v4();
+        let make = |id: &str, updated: &str, status: Status| ChangeRequest {
+            id: id.into(),
+            vocabulary: "v".into(),
+            dataset: "ds".into(),
+            dataset_id: did,
+            source: "dev".into(),
+            source_id: uuid::Uuid::new_v4(),
+            target: "main".into(),
+            target_id: tid,
+            title: "T".into(),
+            description: String::new(),
+            author: "user:ed".into(),
+            created: updated.into(),
+            updated: updated.into(),
+            status,
+            events: Vec::new(),
+            merging: None,
+        };
+        let make_merged = |id: &str, updated: &str, commit: Option<u64>| {
+            let mut r = make(id, updated, Status::Merged);
+            let mut ev = Event::new(EventKind::Merged, "user:app1");
+            ev.head = Some(5);
+            ev.commit = commit;
+            r.events.push(ev);
+            r
+        };
+
+        // Case 1: Slot-bound intent at target = 10 protects ONLY commit 11 (target + 1).
+        // Oldest commit-less merge and later commit 12 must be evicted before younger rejected
+        // rows, while exact slot commit 11 stays protected.
+        let mut body = Body::default();
+        body.requests.push(make_merged(
+            "oldest-commitless",
+            "2020-01-01T00:00:00.000Z",
+            None,
+        ));
+        body.requests.push(make_merged(
+            "older-commit-12",
+            "2020-01-01T00:00:01.000Z",
+            Some(12),
+        ));
+        body.requests.push(make_merged(
+            "pinned-slot-11",
+            "2020-01-01T00:00:02.000Z",
+            Some(11),
+        ));
+        body.requests.push(make(
+            "younger-rejected",
+            "2020-01-01T00:00:03.000Z",
+            Status::Rejected,
+        ));
+        let mut bound = make("pending-bound", "2022-01-01T00:00:00.000Z", Status::Review);
+        bound.merging = Some(Merging {
+            head: 5,
+            by: "user:app1".into(),
+            at: now(),
+            target: Some(10),
+            baseline: false,
+            target_bound: true,
+        });
+        body.requests.push(bound);
+        let fill = MAX_REQUESTS - body.requests.len();
+        for i in 0..fill {
+            body.requests.push(make(
+                &format!("open-{i}"),
+                "2023-01-01T00:00:00.000Z",
+                Status::Review,
+            ));
+        }
+        assert_eq!(body.requests.len(), MAX_REQUESTS);
+
+        // First overflow evicts `oldest-commitless`, preserving `younger-rejected`.
+        body.requests
+            .push(make("new-1", "2024-01-01T00:00:00.000Z", Status::Review));
+        prune(&mut body).unwrap();
+        assert!(!body.requests.iter().any(|r| r.id == "oldest-commitless"));
+        assert!(body.requests.iter().any(|r| r.id == "younger-rejected"));
+
+        // Second overflow evicts `older-commit-12` (not the exact target + 1 slot).
+        body.requests
+            .push(make("new-2", "2024-01-01T00:00:01.000Z", Status::Review));
+        prune(&mut body).unwrap();
+        assert!(!body.requests.iter().any(|r| r.id == "older-commit-12"));
+        assert!(body.requests.iter().any(|r| r.id == "younger-rejected"));
+
+        // Third overflow protects `pinned-slot-11` (exact target + 1 slot) and evicts
+        // `younger-rejected` instead.
+        body.requests
+            .push(make("new-3", "2024-01-01T00:00:02.000Z", Status::Review));
+        prune(&mut body).unwrap();
+        assert!(body.requests.iter().any(|r| r.id == "pinned-slot-11"));
+        assert!(!body.requests.iter().any(|r| r.id == "younger-rejected"));
+
+        // Case 2: Baseline-only intent protects nothing (neither commit-less merges nor
+        // exact target + 1 commits).
+        let mut body = Body::default();
+        body.requests.push(make_merged(
+            "oldest-commitless",
+            "2020-01-01T00:00:00.000Z",
+            None,
+        ));
+        body.requests.push(make_merged(
+            "older-commit-11",
+            "2020-01-01T00:00:01.000Z",
+            Some(11),
+        ));
+        body.requests.push(make(
+            "younger-rejected",
+            "2020-01-01T00:00:02.000Z",
+            Status::Rejected,
+        ));
+        let mut base = make(
+            "pending-baseline",
+            "2022-01-01T00:00:00.000Z",
+            Status::Review,
+        );
+        base.merging = Some(Merging {
+            head: 5,
+            by: "user:app1".into(),
+            at: now(),
+            target: Some(10),
+            baseline: true,
+            target_bound: false,
+        });
+        body.requests.push(base);
+        let fill = MAX_REQUESTS - body.requests.len();
+        for i in 0..fill {
+            body.requests.push(make(
+                &format!("open-{i}"),
+                "2023-01-01T00:00:00.000Z",
+                Status::Review,
+            ));
+        }
+        body.requests
+            .push(make("new-1", "2024-01-01T00:00:00.000Z", Status::Review));
+        body.requests
+            .push(make("new-2", "2024-01-01T00:00:01.000Z", Status::Review));
+        prune(&mut body).unwrap();
+        assert!(!body.requests.iter().any(|r| r.id == "oldest-commitless"));
+        assert!(!body.requests.iter().any(|r| r.id == "older-commit-11"));
+        assert!(body.requests.iter().any(|r| r.id == "younger-rejected"));
+
+        // Case 3: Adding an overlapping legacy intent still protects the oldest commit-less
+        // merge and evicts `younger-rejected` instead.
+        let mut body = Body::default();
+        body.requests.push(make_merged(
+            "oldest-commitless",
+            "2020-01-01T00:00:00.000Z",
+            None,
+        ));
+        body.requests.push(make(
+            "younger-rejected",
+            "2020-01-01T00:00:01.000Z",
+            Status::Rejected,
+        ));
+        let mut bound = make("pending-bound", "2022-01-01T00:00:00.000Z", Status::Review);
+        bound.merging = Some(Merging {
+            head: 5,
+            by: "user:app1".into(),
+            at: now(),
+            target: Some(10),
+            baseline: false,
+            target_bound: true,
+        });
+        body.requests.push(bound);
+        let mut legacy = make("pending-legacy", "2022-01-01T00:00:01.000Z", Status::Review);
+        legacy.merging = Some(Merging {
+            head: 5,
+            by: "user:app1".into(),
+            at: now(),
+            target: Some(10),
+            baseline: false,
+            target_bound: false,
+        });
+        body.requests.push(legacy);
+        let fill = MAX_REQUESTS - body.requests.len();
+        for i in 0..fill {
+            body.requests.push(make(
+                &format!("open-{i}"),
+                "2023-01-01T00:00:00.000Z",
+                Status::Review,
+            ));
+        }
+        body.requests
+            .push(make("new-1", "2024-01-01T00:00:00.000Z", Status::Review));
+        prune(&mut body).unwrap();
+        assert!(body.requests.iter().any(|r| r.id == "oldest-commitless"));
+        assert!(!body.requests.iter().any(|r| r.id == "younger-rejected"));
     }
 }
