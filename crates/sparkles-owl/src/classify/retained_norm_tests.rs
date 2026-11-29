@@ -4131,8 +4131,21 @@ fn patch_fallback_refuses_oversized_full_build() {
     let (mut sat, warm) = kept("SubClassOf(:A :B)\nDisjointClasses(:A :C)");
     let next = kinds("SubClassOf(:A :B)\nDisjointClasses(:A :C)\nDisjointClasses(:B :D)");
     let _miss = retained_norm::Scoped::set(&index::PATCH_MISS, true);
-    let _extra = retained_norm::Scoped::set(&index::BUILD_SPAN_EXTRA, u32::MAX as usize);
+    let _extra = retained_norm::Scoped::set(
+        &index::BUILD_SPAN_EXTRA,
+        Some((index::SpanGuard::DisjointMembers, u32::MAX as usize)),
+    );
+    let _last = retained_norm::Scoped::set(&index::LAST_SPAN_REFUSAL, None);
     let err = edit_with(&mut sat, &warm, &next, &lim(1)).unwrap_err();
+    assert!(
+        !index::PATCH_MISS.with(|c| c.get()),
+        "the patch must run and consume PATCH_MISS to trigger the full-build fallback"
+    );
+    assert_eq!(
+        index::LAST_SPAN_REFUSAL.with(|c| c.get()),
+        Some(index::SpanGuard::DisjointMembers),
+        "fallback full build must refuse at the early disjointness membership guard"
+    );
     assert!(
         matches!(
             err,
