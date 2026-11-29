@@ -4672,7 +4672,11 @@ async fn el_only_http_classify_kept_and_dl_query_reproduce_elk_separately() {
     assert_eq!(kept_full.json()["result"]["elOnly"], false);
     assert_eq!(kept_full.json()["result"]["resultId"], fj["resultId"]);
 
-    let kept_elk = get(&app, "/$/ontology/horn/classification?assertions=true&elOnly=true").await;
+    let kept_elk = get(
+        &app,
+        "/$/ontology/horn/classification?assertions=true&elOnly=true",
+    )
+    .await;
     assert_eq!(kept_elk.json()["status"], "available");
     assert_eq!(kept_elk.json()["result"]["elOnly"], true);
     assert_eq!(kept_elk.json()["result"]["resultId"], ej["resultId"]);

@@ -3410,11 +3410,13 @@ independent `(assertions, el_only)` slots keyed by the graphs, imports and mode.
 `assertions=true`. A compatible classification at the
 same commit answers from the retained result. At a later commit eligible EL additions
 and removals, including edits involving individuals, nominals, keys, merges, universal
-roles and conditional worlds, reuse unaffected contexts and worlds, as do edits of class
-axioms after a Horn run without individuals and a disjunctive run that does not count,
-while the other Horn and disjunctive runs rebuild after edits. Item 753 covers incremental
-native DL maintenance under item 603, and item 664 delivered the EL individual, merge, key
-and world invalidation tracking. One kept classification
+roles and conditional worlds, reuse unaffected contexts and worlds, as do Horn runs with
+or without individuals, keys, universal properties and data restrictions and unrooted
+cautious and eager disjunctive runs (including counting and `tierd_data` attempts), while
+rooted runs and runs whose counting, property or data-attempt tables change rebuild after
+edits. Item 753 delivered incremental native DL maintenance under item 603 on top of item
+590's assertion retention and item 664's EL individual, merge, key and world invalidation
+tracking. One kept classification
 runs at a time, and a second caller waits for it under
 its own deadline. The dataset keeps the saturation, the ontology it read (whose axioms
 the open ontology shares) and, for `assertions: true` slots, the memory-admitted
@@ -9780,38 +9782,58 @@ repeat cost by keeping such a run.
 #### Incremental native DL classification
 
 Item 753 delivers item 603's affected-module maintenance for axiom insertions and
-deletions in two kinds of run. The first is a run with the Horn rules whose index has no
-individuals, universal properties, keys or data. It includes a run whose Horn
-normalization gives the index no rule that can fire, such as a pair of inverse
-properties beside OWL 2 EL axioms in ChEBI, which the EL rules then saturate. The second
-is a run of the disjunctive rules with the cautious strategy and without counting or a root.
-Both keep their contexts, the contexts of conjunctions or of tests, and for the
-disjunctive rules the table of the clauses that contexts sent one another. The other
-runs start again after every edit: Horn runs with individuals, which wait on items 590
-and 664, and runs whose bound on derived conclusions decides their rules, which a
-counting run and a rooted run have and which item 953 follows, since that bound counts
-derivations in an order that a kept context would change. The run that starts again
-without counting after a passed counting bound keeps no contexts either. The bound of a run of the disjunctive rules that neither counts nor is rooted,
-past which the Horn rules answer, is counted across kept runs instead, as described
-below.
+deletions across both Horn and unrooted disjunctive runs. First, a run with the
+Horn rules keeps its contexts both without individuals and with individuals,
+keys, universal properties (`owl:topObjectProperty`) and data restrictions
+(`HornFull` alongside datatype tables), reusing item 664's EL dependency
+tracking (`ElDeps`, conditional worlds, key merges and real-parent chains via
+inline `HornSt::real_parent` across static and dynamically created contexts)
+and coordinating dataset assertion deltas with item 590's `KeptAssertions` and
+item 589's durable and automatic `classify` jobs. This includes a run whose
+Horn normalization gives the index no rule that can fire, such as a pair of
+inverse properties beside OWL 2 EL axioms in ChEBI, which the EL rules then
+saturate. Horn runs that combine both a datatype table and a universal data
+property still start again after edits. Second, an unrooted run of the
+disjunctive rules keeps its contexts under both `Expansion::Cautious` and
+`Expansion::Eager`, with or without counting (`Limits::counting`, default on)
+and across `tierd_data` data attempts when an edit is tier-neutral and leaves
+the counting and data-attempt tables unchanged. Both tiers keep their contexts,
+the contexts of conjunctions or tests, and for the disjunctive rules the table
+of clauses that contexts sent one another. Runs that still start again after an
+edit are rooted runs (`d.root.is_some()`), runs whose counting tables,
+data-attempt tables or non-expression-keyed property tables change, runs whose
+universal-role broadcast facts lose all grounded supports, and runs that start
+again without counting after a passed counting bound (tracked for bound parity
+in item 953). The bound of an unrooted disjunctive run is counted across kept
+runs as described below.
 
-A run with changes holds the last index until the new one is built and compares the two
-by expression. An expression is changed when its successor, its told superexpressions,
-its conjunctions, its negative existential restrictions or its disjointness sets differ,
-when a Horn flag on it or on a universal's filler differs, and for the disjunctive rules
-when a clause with the expression in its body exists in only one index or its
-hypothetical successor, its successor's core or its rank in the order of atoms differs.
-A context is cleared when it holds a changed expression. For the Horn rules its
-subsumers are what it holds. For the disjunctive rules they are its units, its markers
-and every literal of every clause its store took, including the clauses a later one
-subsumed, since each premise of an inference is one of these and the rules read the
-index by the atoms and successor terms of their premises. The run also clears every
-source of a backward link into a cleared context and every predecessor that registered
-with one, since a predecessor holds what its successors sent back, and the class of a
-cleared test that had held. Kept contexts drop the cleared ones from their predecessors,
-which register again and are answered again. The tables that no expression keys, the
-property hierarchy, chains, ranges and inverses, must be equal on the properties of the
-last index, or the run starts again.
+A run with changes holds the last index until the new one is built and compares
+the two by expression. An expression is changed when its successor, its told
+superexpressions, its conjunctions, its negative existential restrictions or
+its disjointness sets differ, when a Horn flag on it or on a universal's filler
+differs, and for the disjunctive rules when a clause with the expression in its
+body exists in only one index or its hypothetical successor, its successor's
+core or its rank in the order of atoms differs. A context is cleared when it
+holds a changed expression. For the Horn rules its subsumers are what it holds,
+together with item 664's conditional worlds, nominal and same-individual links,
+forward successors into singular or nominal contexts, `HornSt::real_parent`
+chains across static and dynamic contexts, and key-merge dependencies; dynamic
+context indices in `ElDeps`, `World::build_dep` and `HornSt::real_parent` shift
+in place during rebase without per-context atomic allocation. For the
+disjunctive rules they are its units, its markers, its pending queue and every
+literal of every clause its store took (including equality and inequality terms
+and clauses a later one subsumed), since each premise of an inference is one of
+these and the rules read the index by the atoms and successor terms of their
+premises. The run also clears every source of a backward link into a cleared
+context and every predecessor that registered with one, since a predecessor
+holds what its successors sent back, and the class of a cleared test that had
+held. Kept contexts drop the cleared ones from their predecessors, which
+register again and are answered again. The tables that no expression keys—the
+property hierarchy, chains, ranges, inverses, Horn backward-counting role sets
+(`counts_back`), and Tier D counting tables (`base`, `order`, `quals`,
+`atmosts`, `lazy`, `rdis`, `carry`, self-loop and inequality tables, blockers,
+witnesses)—must be equal on the properties and rules of the last index, or the
+run starts again.
 
 The fresh classes of a normalization are named by scope, so that a later run over the
 same interner gives the same axiom, unfolded universal or hypothetical successor the
@@ -9875,24 +9897,47 @@ much starts again once in a while.
 starts again, in subsumptions, taxonomy, unsatisfiable classes, consistency,
 completeness and the axioms left out, on 1, 4 and 8 threads. It covers fixed edits that
 take away the last support of a subsumption, of a test that held and of a clause that a
-successor sent back, random and seeded sequences over generated Horn and disjunctive
-ontologies, removals and returns of axioms over the 640 fixtures of item 603 and the
+successor sent back, Horn runs with individuals, assertion edits, keys, universal
+properties and data restrictions, unrooted counting runs under both `Cautious` and
+`Eager` expansion, `tierd_data` data attempts under default counting and eager
+expansion, clean rooted fallback without stale answers, random and seeded multi-step
+oracle sequences across Horn-with-individuals and counting cautious/eager ontologies,
+removals and returns of axioms over the 640 fixtures of item 603 and the
 generated ontologies of item 897, the ORE files that `SPARKLES_ORE_DIR` names, a memory
-budget that only a kept run passes, with and without a large data value, cancellation and a deadline during a kept run, and
-the bound on kept state. `tests/dl_attempt.rs` checks on one thread, whose order fixes
+budget that only a kept run passes, with and without a large data value, cancellation and a deadline during a kept run (preserving prior kept state and recovering cleanly), and
+the bound on kept state. In `sparkles`, `handles::ontology::kept::assertions_tests`
+verifies dataset-level `assertions: true` coordination with item 590's `KeptAssertions`
+and item 589's durable `classify` jobs across Horn ontologies with individuals, keys,
+universal properties, data restrictions and eager counting runs. `tests/dl_attempt.rs` checks on one thread, whose order fixes
 the counts, that a kept run past the bound of item 990 starts again in full and answers
 in full when a run that starts again keeps the bound, and that a kept and a fresh run
 over the ontology of the test give the same answer, with or without the Horn
-rules' fallback, at every bound from one conclusion to past what both derive. `examples/incremental_classify.rs` times kept runs after
+rules' fallback, at every bound from one conclusion to past what both derive. `examples/incremental_classify.rs` (including `--abox`, `--counting` and `--eager`) times kept runs after
 single-axiom edits against a classifier that starts again and checks their taxonomies.
 
 A kept run still normalizes every axiom and builds its index and its taxonomy again, so
 an edit saves the saturation of the kept contexts and not those steps, which item 955
 follows. The memory tradeoff is the last index beside the new one during the
-comparison, the copies of the axioms outside OWL 2 EL, and the expressions, tests and
+comparison, the copies of the axioms outside OWL 2 EL, the retained `ElDeps` records
+for Horn-with-individuals runs, and the expressions, tests and
 clauses that nothing reaches until the run starts again.
 
-The figures below are development measurements on a laptop that ran other work, with
+Approximate development measurements on Boat worker `bx_z8s55a5v` (`crates` tree
+`325f4dfd`, 240 of 240 parity checks exact across all 12 configurations) are
+recorded in the [benchmark report](../../benchmarks/el-classification/RESULTS.md#incremental-native-dl-classification).
+On the 11,517-axiom Horn workload with 1,500 individuals, keys, universal
+properties and data restrictions, kept single-axiom edits run 24.3× to 26.7×
+faster than fresh full classification on one thread and 9.25× to 10.3× faster
+on four threads, with retained classifier memory within 0.02% of cold. On the
+unrooted counting ALCHIQ workload, kept edits run 2.16× to 5.74× faster across
+cautious and eager expansion on one and four threads, and on the `tierd_data`
+counting workload, tier-neutral edits run 1.84× to 2.85× faster while
+data-restriction edits fall back cleanly to full classification. Benchmark-host
+confirmation on `atlas` is tracked in roadmap item 1725. Earlier laptop
+development measurements on ORE 2015 DL files, Gene Ontology and ChEBI lite
+follow below.
+
+The figures below are earlier development measurements on a laptop that ran other work, with
 `examples/incremental_classify.rs`, and are not benchmark-host results. Each file takes
 20 removals of one class axiom, each followed by its return, and the time of a kept run
 after a removal is compared with a classifier that starts again over the same axioms,
@@ -9913,8 +9958,10 @@ ORE files. On the Gene Ontology a kept run saturates in 0.4 ms where a full run 
 comparison against 52 ms in a full run, and 30 ms on the taxonomy in both. An edit that
 clears most contexts therefore costs more than a run that starts again: the removal
 that clears 331 of the 440 contexts of `ore_ont_12141` takes 94 ms on one thread, where
-the full runs take 80 to 95 ms. Item 954 follows the cost of the comparison. A counting
-run of `ore_ont_6485` keeps nothing and takes the time of a full run.
+the full runs take 80 to 95 ms. Item 954 follows the cost of the comparison. In that earlier build, a counting
+run of `ore_ont_6485` kept nothing and took the time of a full run; item 753's
+unrooted counting maintenance now keeps contexts across edits that leave the
+counting tables unchanged.
 
 The retained state after the 20 edits is within 3% of the state after the first run,
 151 against 147 MB for the Gene Ontology and 653 against 636 MB for ChEBI lite. The
@@ -9922,10 +9969,11 @@ peak of a kept run on four threads is 1.3 to 1.45 times that of the first run, 2
 against 147 MB for the Gene Ontology and 863 against 651 MB for ChEBI lite, since the
 run holds the last index and the chunks of the parallel normalization at once.
 
-Item 590 owns assertion retention, and item 664 delivered EL individual, merge, key and
-world invalidation. Coordinate their dependency records before making those changes eligible
-for native DL reuse. Terminology-only maintenance can ship with a safe full fallback
-before those items finish. Item 589 owns durable automatic scheduling after item 339.
+Item 590 delivered assertion retention, item 664 delivered EL individual, merge, key and
+world invalidation, and item 589 delivered durable automatic scheduling after item 339.
+Item 753 coordinates all three with native DL incremental reuse across Horn runs with
+individuals, keys, universal properties and data restrictions and across unrooted
+cautious and eager disjunctive runs.
 
 A completed incremental run must equal a fresh full run at the same revision and
 options in subsumptions, equivalence groups, direct taxonomy edges, unsatisfiable

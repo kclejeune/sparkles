@@ -4,6 +4,58 @@ This report is a manual import of the retained run records and includes
 working measurements where noted. Read the [methodology](README.md) with
 each result.
 
+## Incremental native DL classification
+
+The item 753 development comparison runs the release `incremental_classify`
+example (`crates` tree `325f4dfd273678cf44ab045513cb090cd0430ef1`) with Rust
+1.99.1 and Boxington 1.29.1 on Boat worker `bx_z8s55a5v` (AMD Ryzen 9 9950X,
+8 vCPU, Linux 6.8.0-117-generic). Three deterministic functional-style
+workloads exercise the regimes that item 753 extends:
+`horn_indiv_keys_univ_data.ofn` (SHA-256
+`0deb95d3a081060f85933e0eb64b691a4de485bb5165025d135c85ad54c52836`, 11,517
+axioms, 3,007 classes, 1,500 named individuals, `HasKey`,
+`owl:topObjectProperty`, inverse and functional data properties, and datatype
+restrictions), `counting_alchiq.ofn` (SHA-256
+`16998d75cc05183c298a45576dcda1d0826707e8ba5480edc1c9c3d4b624ec48`, 3,670
+axioms, 1,680 classes, 2,463–2,478 contexts, disjunctions, and qualified
+at-most and at-least restrictions), and `tierd_data_disj.ofn` (SHA-256
+`e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4`, 2,642
+axioms, 1,201 classes, 1,881 contexts, disjunctions, and datatype restrictions
+under default counting). Each configuration runs 10 seeded single-axiom
+removals and matching returns (`--edits 10 --seed 7 --check`), checking exact
+taxonomy and consistency parity against a fresh classifier on all 20 runs per
+configuration (240 of 240 checked runs matched). On `tierd_data_disj.ofn`, one
+sampled removal touched a data-restriction axiom and triggered a clean full
+fallback on removal and return, leaving 18 of 20 runs incremental. Classifier
+memory columns report `Stats::memory` and `Stats::peak_memory` in MiB (bytes
+divided by 1,048,576) after the cold run and across the kept edits, and
+process resident memory reports the first edit's `VmRSS` / `VmHWM` from
+`/proc/self/status`. These are approximate Boat development measurements
+pending confirmation on `atlas` (roadmap item 1725).
+
+| Workload and mode | Threads | Incremental | Cold (ms) | Fresh full median (ms) | Kept removal median (ms) | Kept return median (ms) | Kept / fresh saturation (ms) | Cold / kept retained (MiB) | Cold / kept peak (MiB) | First-edit RSS peak (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Horn + indiv/keys/univ/data, TBox | 1 | 20 / 20 | 2,681.01 | 2,258.80 | 88.16 (25.6×) | 85.83 (26.3×) | 29.88 / 2,226.54 | 147.70 / 147.70 | 294.22 / 294.22 | 296.36 |
+| Horn + indiv/keys/univ/data, TBox | 4 | 20 / 20 | 2,110.87 | 1,753.89 | 171.50 (10.2×) | 169.67 (10.3×) | 65.53 / 1,712.76 | 211.70 / 211.73 | 396.00 / 396.00 | 478.47 |
+| Horn + indiv/keys/univ/data, ABox | 1 | 20 / 20 | 3,069.11 | 2,393.32 | 98.40 (24.3×) | 89.54 (26.7×) | 33.08 / 2,371.94 | 147.70 / 147.70 | 294.22 / 294.22 | 204.83 |
+| Horn + indiv/keys/univ/data, ABox | 4 | 20 / 20 | 1,496.05 | 856.92 | 92.62 (9.25×) | 86.61 (9.89×) | 34.14 / 842.14 | 232.11 / 232.11 | 389.70 / 389.70 | 663.36 |
+| Counting ALCHIQ, cautious | 1 | 20 / 20 | 9.12 | 6.05 | 1.97 (3.08×) | 2.54 (2.38×) | 0.19 / 4.44 | 6.82 / 6.84 | 6.84 / 6.84 | 29.38 |
+| Counting ALCHIQ, cautious | 4 | 20 / 20 | 15.47 | 15.87 | 2.77 (5.74×) | 3.24 (4.90×) | 0.22 / 13.67 | 6.82 / 6.84 | 6.84 / 6.84 | 31.77 |
+| Counting ALCHIQ, eager | 1 | 20 / 20 | 9.92 | 8.03 | 1.90 (4.24×) | 3.02 (2.66×) | 0.22 / 5.87 | 6.86 / 6.88 | 6.88 / 6.88 | 29.42 |
+| Counting ALCHIQ, eager | 4 | 20 / 20 | 7.81 | 7.92 | 2.20 (3.60×) | 3.66 (2.16×) | 0.23 / 4.81 | 6.86 / 6.88 | 6.88 / 6.88 | 31.79 |
+| Tier D data + counting, cautious | 1 | 18 / 20 | 11.56 | 10.48 | 4.82 (2.18×) | 5.02 (2.09×) | 0.19 / 4.37 | 4.99 / 4.99 | 5.14 / 6.40 | 25.77 |
+| Tier D data + counting, cautious | 4 | 18 / 20 | 12.65 | 13.34 | 4.68 (2.85×) | 5.87 (2.27×) | 0.20 / 7.55 | 4.99 / 4.99 | 5.14 / 6.40 | 30.20 |
+| Tier D data + counting, eager | 1 | 18 / 20 | 7.31 | 6.61 | 2.94 (2.25×) | 3.59 (1.84×) | 0.11 / 2.89 | 4.99 / 4.99 | 5.14 / 6.40 | 25.66 |
+| Tier D data + counting, eager | 4 | 18 / 20 | 15.80 | 12.53 | 4.48 (2.80×) | 4.90 (2.56×) | 0.16 / 6.49 | 4.99 / 4.99 | 5.14 / 6.40 | 29.96 |
+
+The median kept edit clears 4 contexts on TBox edits and 2 contexts on ABox
+edits of `horn_indiv_keys_univ_data.ofn`, 6 contexts on `counting_alchiq.ofn`,
+and 3 contexts on `tierd_data_disj.ofn`. Retained classifier memory stays
+within 0.4% of the cold run across all twelve configurations, and peak
+classifier memory matches the cold run on the Horn and counting workloads while
+rising from 5.14 MiB to 6.40 MiB (+24.5%) on `tierd_data_disj.ofn` where the
+old and new indexes overlap during comparison.
+
 ## Per-holder witness inequalities beside counted loops
 
 This Boat census is an approximate working development measurement of coverage, derived

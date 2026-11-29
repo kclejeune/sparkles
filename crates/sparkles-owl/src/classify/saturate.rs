@@ -715,7 +715,9 @@ impl State {
             self.fwd.map_poll(|(r, f)| (r, up(f)), tick)?;
         }
         if let Some(x) = self.extra.as_mut() {
-            debug_assert!(x.noms.is_empty() && x.links.is_empty());
+            debug_assert!(
+                x.noms.iter().all(|&n| n < from) && x.links.iter().all(|&(_, n)| n < from)
+            );
             if let Some(d) = x.dl.as_deref_mut() {
                 d.shift_contexts(from, delta, tick)?;
             }
@@ -725,6 +727,9 @@ impl State {
             let h = &mut x.horn;
             debug_assert!(h.pending.is_empty() && h.merges.is_empty());
             h.forget_dominance();
+            if h.real_parent != REAL_NONE && h.real_parent != REAL_ROOT && h.real_parent >= from {
+                h.real_parent += delta;
+            }
             if any_poll(&h.succ.list, |&(_, n)| n >= from, tick)? {
                 h.succ.map_poll(|(r, n)| (r, up(n)), tick)?;
             }
@@ -6019,6 +6024,9 @@ fn apply_real<S: Sink>(ix: &Index, me: Ex, st: &mut State, from: Ex, out: &mut S
         return false;
     }
     st.real = true;
+    if ix.horn.is_some() {
+        st.extra().horn.real_parent = from;
+    }
     out.became_real(me, from);
     if st.bottom {
         if let Some(x) = &st.extra {

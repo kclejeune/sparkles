@@ -3165,9 +3165,9 @@ impl Index {
         self.same_tables_inner(old, false, stop)
     }
 
-    /// Like [`Index::same_tables_with_stop`], for strictly OWL 2 EL runs that track
+    /// Like [`Index::same_tables_with_stop`], for OWL 2 EL and Horn runs that track
     /// individuals, keys, merges, universal roles, and conditional worlds incrementally
-    /// (roadmap item 664).
+    /// (roadmap items 664 and 753).
     pub fn same_tables_el_with_stop(&self, old: &Index, stop: &dyn Fn() -> bool) -> Option<bool> {
         self.same_tables_inner(old, true, stop)
     }
@@ -3198,9 +3198,7 @@ impl Index {
             return Some(false);
         }
         if el_individuals {
-            if old.horn.is_some()
-                || self.horn.is_some()
-                || old.dl.is_some()
+            if old.dl.is_some()
                 || self.dl.is_some()
                 || old.nominal_selfs != self.nominal_selfs
                 || (old.tops[0].is_some() && old.tops[0] != self.tops[0])
@@ -3225,7 +3223,11 @@ impl Index {
         }
         match (&old.dl, &self.dl) {
             (None, None) => {}
-            (Some(da), Some(db)) if da.keyed_by_expressions() && db.keyed_by_expressions() => {}
+            (Some(da), Some(db)) => {
+                if !db.same_tables_with_stop(da, stop)? {
+                    return Some(false);
+                }
+            }
             _ => return Some(false),
         }
         let mut ticks = 0usize;
@@ -3287,6 +3289,16 @@ impl Index {
             || !slice_eq_poll(&old.selfs, &self.selfs, &mut ticks, stop)?
         {
             return Some(false);
+        }
+        if let (Some(ha), Some(hb)) = (&old.horn, &self.horn) {
+            for r in 0..n as Role {
+                if tick_changed(&mut ticks, stop) {
+                    return None;
+                }
+                if ha.counts_back(r) != hb.counts_back(r) {
+                    return Some(false);
+                }
+            }
         }
         if let (Some(a_dt), Some(b_dt)) = (&old.dt, &self.dt)
             && !b_dt.modes_compatible_with_stop(a_dt, n, stop)?

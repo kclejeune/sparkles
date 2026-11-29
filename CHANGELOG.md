@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Incremental native DL classification
+
+Incremental OWL 2 DL classification now keeps contexts across Horn ontologies
+with individuals, keys, universal properties (`owl:topObjectProperty`) and data
+restrictions, across unrooted counting disjunctive runs under both cautious and
+eager expansion, and across `tierd_data` data attempts under default counting
+(roadmap item 753). Horn runs with individuals reuse EL dependency tracking
+(`ElDeps`, conditional worlds, key merges and inline `HornSt::real_parent`
+chains across static and dynamic contexts) and coordinate assertion edits with
+item 590's `KeptAssertions` and item 589's durable and automatic `classify`
+jobs. Unrooted counting and `tierd_data` runs verify counting-table,
+data-attempt and pending-queue equality and fall back cleanly to fresh
+classification on rooted runs, counting or property table changes, universal
+support loss or passed work bounds while preserving budget, cancellation and
+deadline enforcement. `examples/incremental_classify.rs` adds `--eager`. In
+approximate development measurements on Boat worker `bx_z8s55a5v` (`crates`
+tree `325f4dfd`, 240 of 240 checked runs matching fresh classification), kept
+small edits run 9.25× to 26.7× faster on the Horn workload with individuals,
+keys, universal properties and data restrictions, 2.16× to 5.74× faster on
+unrooted counting ALCHIQ under cautious and eager expansion, and 1.84× to 2.85×
+faster on tier-neutral edits of `tierd_data` counting workloads, with retained
+classifier memory within 0.4% of cold. See the
+[comparison](docs/benchmarks/el-classification/RESULTS.md#incremental-native-dl-classification)
+and roadmap item 1725 for benchmark-host confirmation on `atlas`.
+
 ### Object-key encoding per key
 
 Rooted classification chooses the reduction of each object key. Keys keep the pair

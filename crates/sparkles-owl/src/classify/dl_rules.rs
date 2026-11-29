@@ -413,6 +413,168 @@ impl DlIx {
             && self.witnesses.is_empty()
     }
 
+    /// Whether a Tier D run may retain its contexts for incremental comparison across
+    /// edits (roadmap item 753): any unrooted run (non-counting or counting, cautious
+    /// or eager), since rooted runs rewrite and merge constants in a global root context.
+    pub fn incremental_comparable(&self) -> bool {
+        if self.counting {
+            self.root.is_none() && self.consts.is_empty()
+        } else {
+            self.keyed_by_expressions()
+        }
+    }
+
+    /// Whether kept contexts saturated under `old` read identical global Tier D tables
+    /// here when they hold no expression marked by [`DlIx::changed`] (roadmap item 753).
+    /// Returns `None` if `stop` fires during cooperative polling.
+    pub fn same_tables_with_stop(&self, old: &DlIx, stop: &dyn Fn() -> bool) -> Option<bool> {
+        if self.counting != old.counting
+            || self.root.is_some()
+            || old.root.is_some()
+            || !self.consts.is_empty()
+            || !old.consts.is_empty()
+            || self.self_loops != old.self_loops
+            || self.irreflexive != old.irreflexive
+        {
+            return Some(false);
+        }
+        if !self.counting {
+            return Some(self.keyed_by_expressions() && old.keyed_by_expressions());
+        }
+        if self.base != old.base
+            || self.order != old.order
+            || self.quals.len() != old.quals.len()
+            || self.atmosts.len() != old.atmosts.len()
+            || self.lazy.len() != old.lazy.len()
+            || self.rdis.len() != old.rdis.len()
+            || self.carry.len() != old.carry.len()
+            || self.self_of.len() != old.self_of.len()
+            || self.self_quals.len() != old.self_quals.len()
+            || self.self_atoms.len() != old.self_atoms.len()
+            || self.self_rows.len() != old.self_rows.len()
+            || self.ne_of.len() != old.ne_of.len()
+            || self.blockers.len() != old.blockers.len()
+            || self.skip_weaken.len() != old.skip_weaken.len()
+            || self.witnesses.len() != old.witnesses.len()
+        {
+            return Some(false);
+        }
+        let mut ticks = 0usize;
+        let tick = |ticks: &mut usize| -> bool {
+            *ticks += 1;
+            if *ticks >= POLL_CHANGED {
+                *ticks = 0;
+                return stop();
+            }
+            false
+        };
+        for (a, b) in self.quals.iter().zip(&old.quals) {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if a != b {
+                return Some(false);
+            }
+        }
+        for (a, b) in self.atmosts.iter().zip(&old.atmosts) {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if a != b {
+                return Some(false);
+            }
+        }
+        for (a, b) in self.lazy.iter().zip(&old.lazy) {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if a != b {
+                return Some(false);
+            }
+        }
+        for (a, b) in self.rdis.iter().zip(&old.rdis) {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if a != b {
+                return Some(false);
+            }
+        }
+        for (a, b) in self.carry.iter().zip(&old.carry) {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if a != b {
+                return Some(false);
+            }
+        }
+        for (k, v) in &self.self_of {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if old.self_of.get(k) != Some(v) {
+                return Some(false);
+            }
+        }
+        for (a, b) in self.self_quals.iter().zip(&old.self_quals) {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if a != b {
+                return Some(false);
+            }
+        }
+        for (a, b) in self.self_atoms.iter().zip(&old.self_atoms) {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if a != b {
+                return Some(false);
+            }
+        }
+        for (a, b) in self.self_rows.iter().zip(&old.self_rows) {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if a != b {
+                return Some(false);
+            }
+        }
+        for (k, v) in &self.ne_of {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if old.ne_of.get(k) != Some(v) {
+                return Some(false);
+            }
+        }
+        for (k, v) in &self.blockers {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if old.blockers.get(k) != Some(v) {
+                return Some(false);
+            }
+        }
+        for (k, v) in &self.skip_weaken {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if old.skip_weaken.get(k) != Some(v) {
+                return Some(false);
+            }
+        }
+        for (k, v) in &self.witnesses {
+            if tick(&mut ticks) {
+                return None;
+            }
+            if old.witnesses.get(k) != Some(v) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// Upper bound on peak scratch bytes that [`DlIx::changed`] allocates for the
     /// comparison with `old`: both pre-sized clause-key hash sets and their sorted head
     /// copies.
@@ -2161,6 +2323,12 @@ impl DlSt {
                 return Ok(true);
             }
         }
+        for &a in &self.pending {
+            tick(1)?;
+            if hit(a) {
+                return Ok(true);
+            }
+        }
         for s in &self.store.clauses {
             tick(1)?;
             for l in s.c.body().iter().chain(s.c.head()) {
@@ -2170,6 +2338,13 @@ impl DlSt {
                     F => hit(l.fun()) || hit(l.atom()),
                     RL => hit(l.fun()),
                     RY => false,
+                    EQ | NE => {
+                        hit(l.fun())
+                            || match l.term() {
+                                Term::Fun(g) => hit(g),
+                                Term::X | Term::Y => false,
+                            }
+                    }
                     _ => true,
                 };
                 if matched {

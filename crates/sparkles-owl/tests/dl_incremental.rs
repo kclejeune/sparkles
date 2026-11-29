@@ -903,19 +903,26 @@ fn changes_that_tier_d_does_not_follow_start_again() {
     add(&mut k, &mut held, "ClassAssertion(:A :a)");
     let out = same_as_fresh(&mut k, &held, 1, "after an assertion");
     assert!(!out.stats.incremental);
-    // a run that counts has a bound on its conclusions and starts again
+    // an unrooted run that counts keeps its contexts across class edits that leave its
+    // counting tables unchanged, and starts again when a counting axiom changes
     let counting = Limits {
         counting: true,
         ..Limits::default()
     };
-    let held = axioms(&format!(
+    let mut held = axioms(&format!(
         "{UNIONS} SubClassOf(:A ObjectMaxCardinality(2 :r :B))"
     ));
     let mut k = Classifier::of(&held);
     k.classify(&counting).unwrap();
-    let more = axioms("SubClassOf(:M :K)");
-    k.add(&more);
-    let out = k.classify(&counting).unwrap();
+    add(&mut k, &mut held, "SubClassOf(:M :K)");
+    let out = same_as_fresh_with(&mut k, &held, &counting, "counting leaf edit");
+    assert!(out.stats.incremental);
+    add(
+        &mut k,
+        &mut held,
+        "SubClassOf(:A ObjectMaxCardinality(1 :r :B))",
+    );
+    let out = same_as_fresh_with(&mut k, &held, &counting, "counting table edit");
     assert!(!out.stats.incremental);
 }
 
@@ -1760,7 +1767,8 @@ fn eager_switch_rooted_and_counting_stay_on_full_rebuild() {
     let out = same_as_fresh_with(&mut k, &held, &eager_limits(1), "staying in eager");
     assert!(out.stats.incremental);
 
-    // Counting runs under Expansion::Eager must stay on full rebuild.
+    // Unrooted counting runs under Expansion::Eager keep contexts across edits that
+    // preserve counting tables, and fall back to a full rebuild when counting tables change.
     let counting_eager = Limits {
         counting: true,
         expansion: Expansion::Eager,
@@ -1772,7 +1780,14 @@ fn eager_switch_rooted_and_counting_stay_on_full_rebuild() {
     let mut kc = Classifier::of(&held_c);
     kc.classify(&counting_eager).unwrap();
     add(&mut kc, &mut held_c, "SubClassOf(:M :K)");
-    let out = same_as_fresh_with(&mut kc, &held_c, &counting_eager, "counting eager");
+    let out = same_as_fresh_with(&mut kc, &held_c, &counting_eager, "counting eager leaf");
+    assert!(out.stats.incremental);
+    add(
+        &mut kc,
+        &mut held_c,
+        "SubClassOf(:A ObjectMaxCardinality(1 :r :B))",
+    );
+    let out = same_as_fresh_with(&mut kc, &held_c, &counting_eager, "counting eager table");
     assert!(!out.stats.incremental);
 
     // Rooted runs under Expansion::Eager must stay on full rebuild.
@@ -3216,4 +3231,720 @@ fn random_horn_el_data_and_dtix_edit_sequences_match_fresh() {
         kept_some > 0,
         "expected incremental data/DtIx runs to keep untouched classes"
     );
+}
+
+// ============================================================================
+// Item 753 completion: Horn with individuals, keys, universal properties,
+// data restrictions, counting (cautious & eager), tierd_data under default
+// counting, rooted rewrite clean fallback, randomized oracles, and budget/
+// cancellation/deadline recovery.
+// ============================================================================
+
+fn full_axioms(body: &str) -> Vec<Axiom> {
+    let doc = ofn_read::parse(&format!(
+        "Prefix(:=<{EX}>)\n\
+         Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n\
+         Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)\n\
+         Ontology(\n{body}\n)"
+    ))
+    .unwrap();
+    doc.axioms
+}
+
+#[test]
+fn horn_with_individuals_incremental_edits_match_fresh() {
+    let base = "
+        InverseObjectProperties(:r :rinv)
+        InverseObjectProperties(:p :pinv)
+        SubClassOf(:A ObjectSomeValuesFrom(:r :B))
+        SubClassOf(:A ObjectAllValuesFrom(:r :C))
+        SubClassOf(ObjectSomeValuesFrom(:r ObjectIntersectionOf(:B :C)) :D)
+        SubClassOf(:S ObjectMaxCardinality(1 :rinv owl:Thing))
+        SubClassOf(:E ObjectSomeValuesFrom(:r :S))
+        SubClassOf(:F ObjectSomeValuesFrom(:r :S))
+        SubClassOf(ObjectOneOf(:i1) :E)
+        SubClassOf(ObjectOneOf(:i2) :F)
+        ClassAssertion(:S :s0)
+        ObjectPropertyAssertion(:r :i1 :s0)
+        ObjectPropertyAssertion(:r :i2 :s0)
+        SubClassOf(:E :TagE)
+        SubClassOf(:K :L)
+        SubClassOf(:L :M)
+        Declaration(Class(:Leaf))
+    ";
+    for threads in [1usize, 4] {
+        let lim = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let mut held = full_axioms(base);
+        let mut k = Classifier::of(&held);
+        let init = same_as_fresh_with(&mut k, &held, &lim, "horn indiv init");
+        assert!(!init.stats.incremental);
+
+        // 1. Unaffected leaf class edit keeps all Horn+individual contexts.
+        let leaf = full_axioms("SubClassOf(:Leaf :M)");
+        k.add(&leaf);
+        held.extend(leaf.clone());
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn indiv leaf add");
+        assert!(out.stats.incremental, "expected incremental Horn+indiv run");
+        assert!(out.stats.cleared <= 2, "cleared={}", out.stats.cleared);
+
+        // 2. Assertion edit adding a property assertion into a singular target (R7 Same).
+        let a_add = full_axioms("ClassAssertion(:A :i3)\nObjectPropertyAssertion(:r :i3 :s0)");
+        k.add(&a_add);
+        held.extend(a_add.clone());
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn indiv R7 add");
+        assert!(out.stats.incremental);
+
+        // 3. Removing the singular assertion support must retract R7 Same conclusions.
+        let r_s0 = full_axioms("ObjectPropertyAssertion(:r :i2 :s0)");
+        k.remove(&r_s0);
+        held.retain(|a| !r_s0.iter().any(|g| g.kind == a.kind));
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn indiv R7 remove");
+        assert!(out.stats.incremental);
+
+        // 4. Adding DifferentIndividuals causes inconsistency, then removing restores consistency.
+        let diff = full_axioms("DifferentIndividuals(:i1 :i3)");
+        k.add(&diff);
+        held.extend(diff.clone());
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn indiv clash add");
+        assert!(out.stats.incremental);
+        assert!(!out.consistent);
+
+        k.remove(&diff);
+        held.retain(|a| !diff.iter().any(|g| g.kind == a.kind));
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn indiv clash remove");
+        assert!(out.stats.incremental);
+        assert!(out.consistent);
+
+        // 5. Removing and re-adding a real parent of a Horn dynamic successor exercises
+        //    `reseed_real` over `horn.succ` without losing `st.real`.
+        let p_a = full_axioms(
+            "ClassAssertion(:P1 :p1)\nClassAssertion(:P2 :p2)\n\
+             SubClassOf(:P1 ObjectSomeValuesFrom(:r :B))\n\
+             SubClassOf(:P1 ObjectAllValuesFrom(:r :C))\n\
+             SubClassOf(:P2 ObjectSomeValuesFrom(:r :B))\n\
+             SubClassOf(:P2 ObjectAllValuesFrom(:r :C))",
+        );
+        k.add(&p_a);
+        held.extend(p_a);
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn indiv two real parents");
+        assert!(out.stats.incremental);
+        let drop_p1 = full_axioms("ClassAssertion(:P1 :p1)");
+        k.remove(&drop_p1);
+        held.retain(|a| !drop_p1.iter().any(|g| g.kind == a.kind));
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn indiv reseed_real");
+        assert!(out.stats.incremental);
+
+        // 6. Adding an at-most restriction on a previously uncounted role (`:pinv`) changes
+        //    `HornIx::counts_back` and falls back cleanly to a fresh run.
+        let count_p = full_axioms("SubClassOf(:K ObjectMaxCardinality(1 :pinv owl:Thing))");
+        k.add(&count_p);
+        held.extend(count_p);
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn indiv uncounted->counted");
+        assert!(!out.stats.incremental);
+    }
+}
+
+#[test]
+fn horn_with_keys_universal_and_data_incremental_edits_match_fresh() {
+    let base = "
+        InverseObjectProperties(:r :rinv)
+        FunctionalDataProperty(:code)
+        HasKey(:Person (:hasId) (:code))
+        SubClassOf(:Person ObjectAllValuesFrom(:r :Tag))
+        SubClassOf(:HasGlob ObjectSomeValuesFrom(owl:topObjectProperty :Glob))
+        SubClassOf(:Trigger ObjectAllValuesFrom(owl:topObjectProperty :Broadcast))
+        SubClassOf(:DataHolder DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive \"18\"^^xsd:integer xsd:maxInclusive \"30\"^^xsd:integer)))
+        SubClassOf(:DataBad DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive \"40\"^^xsd:integer)))
+        SubClassOf(:DataHolder :Adult)
+        ClassAssertion(:Person :alice)
+        ClassAssertion(:Person :bob)
+        ObjectPropertyAssertion(:hasId :alice :id1)
+        ObjectPropertyAssertion(:hasId :bob :id1)
+        DataPropertyAssertion(:code :alice \"42\"^^xsd:integer)
+        DataPropertyAssertion(:code :bob \"42\"^^xsd:integer)
+        ClassAssertion(:Trigger :t1)
+        ClassAssertion(:K :k0)
+        SubClassOf(:K :L)
+        SubClassOf(:W1 ObjectSomeValuesFrom(:r :Person))
+        SubClassOf(:W2 ObjectSomeValuesFrom(:r :Tag))
+        Declaration(Class(:Leaf))
+    ";
+    for threads in [1usize, 4] {
+        let lim = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let mut held = full_axioms(base);
+        let mut k = Classifier::of(&held);
+        let init = same_as_fresh_with(&mut k, &held, &lim, "horn keys/univ/data init");
+        assert!(!init.stats.incremental);
+
+        // 1. Unaffected leaf edit keeps contexts and conditional worlds.
+        let leaf = full_axioms("SubClassOf(:Leaf :L)");
+        k.add(&leaf);
+        held.extend(leaf.clone());
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn keys/univ/data leaf add");
+        assert!(out.stats.incremental);
+
+        // 2. Removing a key-supporting assertion retracts the key merge cleanly.
+        let drop_key_a = full_axioms("DataPropertyAssertion(:code :bob \"42\"^^xsd:integer)");
+        k.remove(&drop_key_a);
+        held.retain(|a| !drop_key_a.iter().any(|g| g.kind == a.kind));
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn key merge retracted");
+        assert!(out.stats.incremental);
+
+        // 3. Re-adding the key assertion restores the merge incrementally.
+        k.add(&drop_key_a);
+        held.extend(drop_key_a);
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn key merge restored");
+        assert!(out.stats.incremental);
+
+        // 4. Data assertion edit on checker property matches fresh incrementally.
+        let data_edit = full_axioms("SubClassOf(:Adult :Mature)");
+        k.add(&data_edit);
+        held.extend(data_edit);
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn data class edit");
+        assert!(out.stats.incremental);
+
+        // 5. Removing the sole support of a broadcast universal fact (`:t1 :Trigger`)
+        //    must restart cleanly and never leave stale `:Broadcast` subsumptions.
+        let drop_trig = full_axioms("ClassAssertion(:Trigger :t1)");
+        k.remove(&drop_trig);
+        held.retain(|a| !drop_trig.iter().any(|g| g.kind == a.kind));
+        let out = same_as_fresh_with(&mut k, &held, &lim, "horn universal support removed");
+        assert!(!out.stats.incremental);
+        assert!(!out.taxonomy.is_subclass(&c("Leaf"), &c("Broadcast")));
+    }
+}
+
+#[test]
+fn counting_cautious_and_eager_incremental_edits_match_fresh() {
+    let base = "
+        SubClassOf(:A ObjectUnionOf(:B :C))
+        SubClassOf(:B ObjectSomeValuesFrom(:r :F1))
+        SubClassOf(:B ObjectSomeValuesFrom(:r :F2))
+        SubClassOf(:C ObjectSomeValuesFrom(:r :F1))
+        SubClassOf(:C ObjectSomeValuesFrom(:r :F2))
+        SubClassOf(:F1 :Q)
+        SubClassOf(:F2 :Q)
+        DisjointClasses(:F1 :F2)
+        SubClassOf(:A ObjectMaxCardinality(1 :r :Q))
+        SubClassOf(:Guard ObjectMinCardinality(2 :r :Q))
+        SubClassOf(ObjectMinCardinality(2 :r :Q) :Many)
+        SubClassOf(:P ObjectSomeValuesFrom(:s :B))
+        SubClassOf(:K :L)
+        Declaration(Class(:Leaf))
+    ";
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        for threads in [1usize, 4] {
+            let lim = Limits {
+                threads,
+                counting: true,
+                expansion,
+                ..Limits::default()
+            };
+            let mut held = full_axioms(base);
+            let mut k = Classifier::of(&held);
+            let init = same_as_fresh_with(&mut k, &held, &lim, "counting init");
+            assert!(!init.stats.incremental);
+            assert!(init.taxonomy.is_unsatisfiable(&c("A")));
+
+            // 1. Unaffected brand-new leaf edit clears 0 contexts; declared leaf clears only itself.
+            let fresh_leaf = full_axioms("SubClassOf(:FreshLeaf :L)");
+            k.add(&fresh_leaf);
+            held.extend(fresh_leaf);
+            let out = same_as_fresh_with(
+                &mut k,
+                &held,
+                &lim,
+                &format!("counting {expansion:?} fresh leaf"),
+            );
+            assert!(out.stats.incremental, "{expansion:?} threads={threads}");
+            assert_eq!(out.stats.cleared, 0);
+
+            let leaf = full_axioms("SubClassOf(:Leaf :L)");
+            k.add(&leaf);
+            held.extend(leaf.clone());
+            let out =
+                same_as_fresh_with(&mut k, &held, &lim, &format!("counting {expansion:?} leaf"));
+            assert!(out.stats.incremental, "{expansion:?} threads={threads}");
+            assert_eq!(out.stats.cleared, 1);
+
+            // 2. Affected class edit removing DisjointClasses(:F1 :F2) makes :A satisfiable
+            //    incrementally without rebuilding counting tables.
+            let disj = full_axioms("DisjointClasses(:F1 :F2)");
+            k.remove(&disj);
+            held.retain(|a| !disj.iter().any(|g| g.kind == a.kind));
+            let out = same_as_fresh_with(
+                &mut k,
+                &held,
+                &lim,
+                &format!("counting {expansion:?} remove disjoint"),
+            );
+            assert!(out.stats.incremental, "{expansion:?} threads={threads}");
+            assert!(out.stats.cleared > 0);
+            assert!(!out.taxonomy.is_unsatisfiable(&c("A")));
+
+            // 3. Re-adding DisjointClasses(:F1 :F2) restores unsatisfiability incrementally.
+            k.add(&disj);
+            held.extend(disj);
+            let out = same_as_fresh_with(
+                &mut k,
+                &held,
+                &lim,
+                &format!("counting {expansion:?} re-add disjoint"),
+            );
+            assert!(out.stats.incremental, "{expansion:?} threads={threads}");
+            assert!(out.taxonomy.is_unsatisfiable(&c("A")));
+
+            // 4. Editing a cardinality bound changes counting tables and falls back cleanly.
+            let new_card = full_axioms("SubClassOf(:P ObjectMaxCardinality(2 :s :Q))");
+            k.add(&new_card);
+            held.extend(new_card);
+            let out = same_as_fresh_with(
+                &mut k,
+                &held,
+                &lim,
+                &format!("counting {expansion:?} table change"),
+            );
+            assert!(!out.stats.incremental);
+        }
+    }
+}
+
+#[test]
+fn tierd_data_default_counting_and_eager_incremental_edits_match_fresh() {
+    let base = "
+        SubClassOf(:A ObjectUnionOf(:B :C))
+        SubClassOf(:B DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive \"10\"^^xsd:integer xsd:maxInclusive \"20\"^^xsd:integer)))
+        SubClassOf(:C DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive \"15\"^^xsd:integer xsd:maxInclusive \"25\"^^xsd:integer)))
+        SubClassOf(DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive \"10\"^^xsd:integer xsd:maxInclusive \"25\"^^xsd:integer)) :InRange)
+        SubClassOf(:K :L)
+        Declaration(Class(:Leaf))
+    ";
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        for threads in [1usize, 4] {
+            // Default `counting: true` + `tierd_data: true`.
+            let lim = Limits {
+                threads,
+                expansion,
+                ..Limits::default()
+            };
+            let mut held = full_axioms(base);
+            let mut k = Classifier::of(&held);
+            let init = same_as_fresh_with(&mut k, &held, &lim, "tierd_data init");
+            assert!(init.taxonomy.is_subclass(&c("A"), &c("InRange")));
+            assert!(k.excluded().is_empty());
+
+            // 1. `tier_neutral` class edit stays incremental even under default `counting: true`.
+            let leaf = full_axioms("SubClassOf(:Leaf :L)");
+            k.add(&leaf);
+            held.extend(leaf.clone());
+            let out = same_as_fresh_with(
+                &mut k,
+                &held,
+                &lim,
+                &format!("tierd_data {expansion:?} neutral add"),
+            );
+            assert!(
+                out.stats.incremental,
+                "tierd_data neutral edit must stay incremental under default counting ({expansion:?})"
+            );
+            assert!(out.taxonomy.is_subclass(&c("A"), &c("InRange")));
+
+            // 2. Removing the neutral edit stays incremental.
+            k.remove(&leaf);
+            held.retain(|a| !leaf.iter().any(|g| g.kind == a.kind));
+            let out = same_as_fresh_with(
+                &mut k,
+                &held,
+                &lim,
+                &format!("tierd_data {expansion:?} neutral remove"),
+            );
+            assert!(out.stats.incremental);
+
+            // 3. Editing a data restriction falls back cleanly to a fresh data attempt with
+            //    exact parity and no stale subsumptions.
+            let data_edit = full_axioms(
+                "SubClassOf(:C DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive \"30\"^^xsd:integer)))",
+            );
+            k.add(&data_edit);
+            held.extend(data_edit);
+            let out = same_as_fresh_with(
+                &mut k,
+                &held,
+                &lim,
+                &format!("tierd_data {expansion:?} data edit"),
+            );
+            assert!(!out.stats.incremental);
+        }
+    }
+}
+
+#[test]
+fn rooted_keys_and_universal_rewrites_fall_back_cleanly_without_stale_answers() {
+    let base = "
+        HasKey(:Person (:id) ())
+        SubClassOf(:A ObjectUnionOf(:B :C))
+        SubClassOf(:B ObjectAllValuesFrom(owl:topObjectProperty :GlobalTag))
+        SubClassOf(:C ObjectAllValuesFrom(owl:topObjectProperty :GlobalTag))
+        SubClassOf(:Person ObjectUnionOf(:P1 :P2))
+        ClassAssertion(:Person :a)
+        ClassAssertion(:Person :b)
+        ObjectPropertyAssertion(:id :a :k1)
+        ObjectPropertyAssertion(:id :b :k1)
+        ClassAssertion(:A :a)
+        SubClassOf(:K :L)
+        Declaration(Class(:Leaf))
+    ";
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        let lim = Limits {
+            threads: 1,
+            rooted: true,
+            counting: true,
+            expansion,
+            ..Limits::default()
+        };
+        let mut held = full_axioms(base);
+        let mut k = Classifier::of(&held);
+        let init = same_as_fresh_with(&mut k, &held, &lim, "rooted rewrite init");
+        assert!(init.taxonomy.is_subclass(&c("K"), &c("GlobalTag")));
+
+        // Unaffected edit on a rooted rewritten ontology falls back cleanly and agrees with fresh.
+        let leaf = full_axioms("SubClassOf(:Leaf :L)");
+        k.add(&leaf);
+        held.extend(leaf);
+        let out = same_as_fresh_with(&mut k, &held, &lim, "rooted rewrite leaf");
+        assert!(!out.stats.incremental);
+        assert!(out.taxonomy.is_subclass(&c("Leaf"), &c("GlobalTag")));
+
+        // Affected edit removing the universal trigger must retract :GlobalTag completely.
+        let drop_a = full_axioms("ClassAssertion(:A :a)");
+        k.remove(&drop_a);
+        held.retain(|a| !drop_a.iter().any(|g| g.kind == a.kind));
+        let out = same_as_fresh_with(&mut k, &held, &lim, "rooted rewrite drop trigger");
+        assert!(!out.stats.incremental);
+        assert!(!out.taxonomy.is_subclass(&c("Leaf"), &c("GlobalTag")));
+    }
+}
+
+#[test]
+fn seeded_randomized_oracle_horn_individuals_keys_universal_data() {
+    let mut seed = 0x753B_A109_C3D4_E5F7u64;
+    let mut next = || -> usize {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    let rand_ax = |next: &mut dyn FnMut() -> usize| -> String {
+        let c1 = next() % 6;
+        let c2 = next() % 6;
+        let c3 = next() % 6;
+        let r = next() % 2;
+        let i1 = next() % 3;
+        let i2 = next() % 3;
+        match next() % 18 {
+            0..=2 => format!("SubClassOf(:C{c1} :C{c2})"),
+            3 => format!("SubClassOf(:C{c1} ObjectIntersectionOf(:C{c2} :C{c3}))"),
+            4 => format!("SubClassOf(:C{c1} ObjectSomeValuesFrom(:r{r} :C{c2}))"),
+            5 => format!("SubClassOf(ObjectSomeValuesFrom(:r{r} :C{c2}) :C{c1})"),
+            6 => format!("SubClassOf(:C{c1} ObjectAllValuesFrom(:r{r} :C{c2}))"),
+            7 => format!("SubClassOf(:C{c1} ObjectAllValuesFrom(ObjectInverseOf(:r{r}) :C{c2}))"),
+            8 => format!("DisjointClasses(:C{c1} :C{c2})"),
+            9 => format!("ClassAssertion(:C{c1} :i{i1})"),
+            10 => format!("ObjectPropertyAssertion(:r{r} :i{i1} :i{i2})"),
+            11 => format!("SameIndividual(:i{i1} :i{i2})"),
+            12 => {
+                if i1 == i2 {
+                    format!("ClassAssertion(:C{c1} :i{i1})")
+                } else {
+                    format!("DifferentIndividuals(:i{i1} :i{i2})")
+                }
+            }
+            13 => format!("SubClassOf(ObjectOneOf(:i{i1}) :C{c1})"),
+            14 => format!("SubClassOf(:C{c1} ObjectSomeValuesFrom(owl:topObjectProperty :C{c2}))"),
+            15 => format!("SubClassOf(:C{c1} ObjectAllValuesFrom(owl:topObjectProperty :C{c2}))"),
+            16 => format!(
+                "DataPropertyAssertion(:d0 :i{i1} \"{}\"^^xsd:integer)",
+                next() % 3
+            ),
+            _ => format!(
+                "SubClassOf(:C{c1} DataSomeValuesFrom(:d1 DatatypeRestriction(xsd:integer xsd:minInclusive \"{}\"^^xsd:integer)))",
+                (next() % 3) * 10
+            ),
+        }
+    };
+
+    let (mut total, mut incremental, mut kept_some) = (0usize, 0usize, 0usize);
+    for round in 0..48usize {
+        let threads = [1usize, 4][round % 2];
+        let lim = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let mut held = full_axioms(
+            "InverseObjectProperties(:r0 :r0i)
+             InverseObjectProperties(:r1 :r1i)
+             FunctionalDataProperty(:d0)
+             HasKey(:C0 (:r0) (:d0))
+             SubClassOf(:C1 ObjectMaxCardinality(1 :r0i owl:Thing))
+             SubClassOf(:C0 ObjectAllValuesFrom(:r0 :C2))
+             ClassAssertion(:C0 :i0)
+             SubClassOf(:LeafA :LeafB)
+             Declaration(Class(:LeafA))
+             Declaration(Class(:LeafB))",
+        );
+        let fixed_prefix = held.len();
+        for _ in 0..8 {
+            for a in full_axioms(&rand_ax(&mut next)) {
+                if !held.iter().any(|h| h.kind == a.kind) {
+                    held.push(a);
+                }
+            }
+        }
+        let mut k = Classifier::of(&held);
+        same_as_fresh_with(&mut k, &held, &lim, &format!("horn oracle r{round} init"));
+        for step in 0..6 {
+            for _ in 0..(next() % 2) {
+                if held.len() > fixed_prefix {
+                    let idx = fixed_prefix + (next() % (held.len() - fixed_prefix));
+                    let gone = held.remove(idx);
+                    k.remove([&gone]);
+                }
+            }
+            for _ in 0..(1 + next() % 2) {
+                for a in full_axioms(&rand_ax(&mut next)) {
+                    if !held.iter().any(|h| h.kind == a.kind) {
+                        k.add([&a]);
+                        held.push(a);
+                    }
+                }
+            }
+            let out = same_as_fresh_with(
+                &mut k,
+                &held,
+                &lim,
+                &format!("horn oracle r{round} s{step} t{threads}"),
+            );
+            total += 1;
+            if out.stats.incremental {
+                incremental += 1;
+                if out.stats.cleared < out.taxonomy.classes().count() {
+                    kept_some += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        incremental * 2 >= total,
+        "expected majority incremental Horn+indiv oracle steps: {incremental}/{total}"
+    );
+    assert!(
+        kept_some > 0,
+        "expected Horn+indiv oracle runs to retain untouched classes"
+    );
+}
+
+#[test]
+fn seeded_randomized_oracle_counting_cautious_and_eager() {
+    let mut seed = 0xC007_1753_BEEF_4242u64;
+    let mut next = || -> usize {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
+    };
+    let rand_ax = |next: &mut dyn FnMut() -> usize| -> String {
+        let c1 = next() % 6;
+        let c2 = next() % 6;
+        let c3 = (c2 + 1 + next() % 5) % 6;
+        let r = next() % 2;
+        match next() % 14 {
+            0..=2 => format!("SubClassOf(:C{c1} :C{c2})"),
+            3 | 4 => format!("SubClassOf(:C{c1} ObjectUnionOf(:C{c2} :C{c3}))"),
+            5 => format!("SubClassOf(:C{c1} ObjectComplementOf(:C{c2}))"),
+            6 | 7 => format!("SubClassOf(:C{c1} ObjectSomeValuesFrom(:r{r} :C{c2}))"),
+            8 => format!("SubClassOf(ObjectSomeValuesFrom(:r{r} :C{c2}) :C{c1})"),
+            9 => format!("SubClassOf(:C{c1} ObjectAllValuesFrom(:r{r} :C{c2}))"),
+            10 => format!("DisjointClasses(:C{c1} :C{c2})"),
+            11 => format!("SubClassOf(:C{c1} ObjectIntersectionOf(:C{c2} :C{c3}))"),
+            12 => format!("SubClassOf(:LeafA :C{c1})"),
+            _ => format!("SubClassOf(:C{c1} ObjectMaxCardinality(2 :r{r} :C{c2}))"),
+        }
+    };
+
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        let (mut total, mut incremental, mut cleared_none, mut kept_some) = (0usize, 0, 0, 0);
+        for round in 0..32usize {
+            let threads = [1usize, 4][round % 2];
+            let lim = Limits {
+                threads,
+                counting: true,
+                expansion,
+                ..Limits::default()
+            };
+            let mut held = full_axioms(
+                "SubClassOf(:C0 ObjectUnionOf(:C1 :C2))
+                 SubClassOf(:C0 ObjectMaxCardinality(1 :r0 :C3))
+                 SubClassOf(:C1 ObjectSomeValuesFrom(:r0 :C3))
+                 SubClassOf(:C2 ObjectSomeValuesFrom(:r0 :C3))
+                 SubClassOf(:LeafA :LeafB)
+                 Declaration(Class(:LeafA))
+                 Declaration(Class(:LeafB))",
+            );
+            let fixed_prefix = held.len();
+            for _ in 0..6 {
+                for a in full_axioms(&rand_ax(&mut next)) {
+                    if !held.iter().any(|h| h.kind == a.kind) {
+                        held.push(a);
+                    }
+                }
+            }
+            let mut k = Classifier::of(&held);
+            same_as_fresh_with(
+                &mut k,
+                &held,
+                &lim,
+                &format!("counting {expansion:?} r{round} init"),
+            );
+            for step in 0..6 {
+                for _ in 0..(next() % 2) {
+                    if held.len() > fixed_prefix {
+                        let idx = fixed_prefix + (next() % (held.len() - fixed_prefix));
+                        let gone = held.remove(idx);
+                        k.remove([&gone]);
+                    }
+                }
+                for _ in 0..(1 + next() % 2) {
+                    for a in full_axioms(&rand_ax(&mut next)) {
+                        if !held.iter().any(|h| h.kind == a.kind) {
+                            k.add([&a]);
+                            held.push(a);
+                        }
+                    }
+                }
+                let out = same_as_fresh_with(
+                    &mut k,
+                    &held,
+                    &lim,
+                    &format!("counting {expansion:?} r{round} s{step} t{threads}"),
+                );
+                total += 1;
+                if out.stats.incremental {
+                    incremental += 1;
+                    if out.stats.cleared == 0 {
+                        cleared_none += 1;
+                    } else if out.stats.cleared < out.taxonomy.classes().count() {
+                        kept_some += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            incremental * 3 >= total,
+            "{expansion:?}: expected substantial incremental counting steps: {incremental}/{total}"
+        );
+        assert!(
+            cleared_none > 0 || kept_some > 0,
+            "{expansion:?}: expected partial/zero clearing on kept counting runs"
+        );
+    }
+}
+
+#[test]
+fn incremental_horn_individuals_and_counting_budget_cancel_deadline_recovery() {
+    use sparkles_owl::classify::Error;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let horn_base = full_axioms(
+        "InverseObjectProperties(:r :rinv)
+         HasKey(:Person (:r) ())
+         SubClassOf(:Person ObjectAllValuesFrom(:r :Tag))
+         ClassAssertion(:Person :a)
+         ClassAssertion(:Person :b)
+         ObjectPropertyAssertion(:r :a :x)
+         ObjectPropertyAssertion(:r :b :x)
+         SubClassOf(:K :L)",
+    );
+    let counting_base = full_axioms(
+        "SubClassOf(:A ObjectUnionOf(:B :C))
+         SubClassOf(:A ObjectMaxCardinality(1 :r :Q))
+         SubClassOf(:B ObjectSomeValuesFrom(:r :Q))
+         SubClassOf(:C ObjectSomeValuesFrom(:r :Q))
+         SubClassOf(:K :L)",
+    );
+
+    for (label, base, expansion) in [
+        ("horn_indiv", horn_base, Expansion::Cautious),
+        ("counting_eager", counting_base, Expansion::Eager),
+    ] {
+        let normal = Limits {
+            threads: 1,
+            counting: true,
+            expansion,
+            ..Limits::default()
+        };
+        let mut held = base.clone();
+        let mut k = Classifier::of(&held);
+        k.classify(&normal).unwrap();
+
+        let leaf = full_axioms("SubClassOf(:Leaf :K)");
+        k.add(&leaf);
+        held.extend(leaf);
+
+        // 1. Cancellation refuses non-vacuously and recovers cleanly on the next run.
+        let stop = Arc::new(AtomicBool::new(true));
+        let cancelled = Limits {
+            cancelled: Some(Arc::new({
+                let stop = stop.clone();
+                move || stop.load(Ordering::Relaxed)
+            })),
+            ..normal.clone()
+        };
+        assert!(
+            matches!(k.classify(&cancelled), Err(Error::Cancelled)),
+            "{label}: expected Cancelled"
+        );
+        let recovered =
+            same_as_fresh_with(&mut k, &held, &normal, &format!("{label} after cancel"));
+        assert!(!recovered.stats.incremental);
+
+        // 2. Expired deadline refuses non-vacuously and recovers cleanly.
+        let leaf2 = full_axioms("SubClassOf(:Leaf2 :L)");
+        k.add(&leaf2);
+        held.extend(leaf2);
+        let expired = Limits {
+            deadline: Some(Instant::now() - Duration::from_secs(1)),
+            ..normal.clone()
+        };
+        assert!(
+            matches!(k.classify(&expired), Err(Error::Timeout)),
+            "{label}: expected Timeout"
+        );
+        let recovered =
+            same_as_fresh_with(&mut k, &held, &normal, &format!("{label} after timeout"));
+        assert!(!recovered.stats.incremental);
+
+        // 3. Tight memory budget refuses non-vacuously and recovers cleanly.
+        let leaf3 = full_axioms("SubClassOf(:Leaf3 :L)");
+        k.add(&leaf3);
+        held.extend(leaf3);
+        let tight = Limits {
+            max_memory: Some(1),
+            ..normal.clone()
+        };
+        assert!(
+            matches!(k.classify(&tight), Err(Error::Memory { .. })),
+            "{label}: expected Memory"
+        );
+        let recovered =
+            same_as_fresh_with(&mut k, &held, &normal, &format!("{label} after memory"));
+        assert!(!recovered.stats.incremental);
+    }
 }

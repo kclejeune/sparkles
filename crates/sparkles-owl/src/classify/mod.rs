@@ -3677,6 +3677,44 @@ impl ElDeps {
         *self = Self::default();
     }
 
+    fn shift_contexts(
+        &mut self,
+        from: Ex,
+        delta: Ex,
+        tick: &mut impl FnMut(usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let up = |e: Ex| if e >= from { e + delta } else { e };
+        for u in &mut self.universals {
+            tick(1)?;
+            for (_, w) in &mut u.supports {
+                tick(1)?;
+                *w = up(*w);
+            }
+        }
+        for m in &mut self.key_merges {
+            tick(1)?;
+            m.a = up(m.a);
+            m.b = up(m.b);
+            for r in &mut m.real_deps {
+                tick(1)?;
+                *r = up(*r);
+            }
+            for c in &mut m.ctx_deps {
+                tick(1)?;
+                *c = up(*c);
+            }
+        }
+        for dep in self.world_deps.inner.values_mut() {
+            tick(1)?;
+            for c in &mut dep.used_contexts {
+                tick(1)?;
+                *c = up(*c);
+            }
+            dep.used_contexts.sort_unstable();
+        }
+        Ok(())
+    }
+
     fn universals_bytes(&self) -> usize {
         self.universals
             .iter()
@@ -10934,7 +10972,6 @@ impl Saturation {
         let direct = attempt_kept
             && probe_on
             && limits.tierd_data
-            && !limits.counting
             && changes.is_some_and(|c| c.added.iter().chain(c.removed).all(|k| tier_neutral(k)));
         if attempt_kept && !direct {
             self.kept = None;
@@ -11454,7 +11491,9 @@ impl Saturation {
         }
         let el_index_diff = kept.as_ref().is_some_and(|k| k.tier == KeptTier::El)
             && self.uses_el_index_diff(changes);
-        let keep_el_state = el_index_diff;
+        let horn_indiv_diff = kept.as_ref().is_some_and(|k| k.tier == KeptTier::Horn)
+            && self.uses_horn_indiv_diff(changes);
+        let keep_el_state = el_index_diff || horn_indiv_diff;
         // A kept OWL 2 EL run that tracks individuals, keys or data and whose edit the
         // normalized axioms may patch patches the last index in place and reads the
         // expressions whose rules changed from the patch, instead of comparing the last
@@ -11712,21 +11751,20 @@ impl Saturation {
             stats.clauses = d.clauses.len();
         }
         // the rules of this run, when a later run may keep its contexts: the EL rules,
-        // the Horn rules without individuals, universal roles or keys (including EL data
-        // lattice, functional data properties and datatype-checker components), whose
-        // contexts depend on one another only along their links, or Tier D (cautious or
-        // eager) when it neither counts nor is rooted, since the bound of a run that
-        // counts or is rooted decides its rules and counts derivations in an order that
-        // a kept context would change. The run that starts again without counting after
-        // a passed counting bound keeps no contexts either
+        // the Horn rules (including individuals, keys, universal roles, EL data lattice,
+        // functional data properties and datatype-checker components, except top data
+        // property combined with datatype-checker components), or unrooted Tier D
+        // (cautious or eager, non-counting or counting). The run that starts again
+        // without counting after a passed counting bound keeps no contexts (roadmap
+        // item 753).
         let tier = match (horn, disj) {
             (false, false) => Some(KeptTier::El),
             // also a run whose Horn normalization gave the index no rule that can fire,
             // which the EL rules saturate: its contexts follow from the same entries
-            (true, false) if ix.comparable() => Some(KeptTier::Horn),
+            (true, false) if !(ix.dt.is_some() && ix.tops[1].is_some()) => Some(KeptTier::Horn),
             (false, true)
                 if ix.horn.is_none()
-                    && ix.dl.as_deref().is_some_and(|d| d.keyed_by_expressions())
+                    && ix.dl.as_deref().is_some_and(|d| d.incremental_comparable())
                     && saturate::plain(&ix)
                     && ix.comparable()
                     && !self.no_counting =>
@@ -11744,7 +11782,7 @@ impl Saturation {
                 normalized_peak,
             }));
         }
-        let el_indiv_reuse = el_index_diff && !horn && !disj;
+        let el_indiv_reuse = (el_index_diff || horn_indiv_diff) && !disj;
         let reuse = match &old_ix {
             Some(old) => {
                 let stopped = std::cell::RefCell::new(None);
@@ -11907,7 +11945,12 @@ impl Saturation {
                             + rebase_ctx_bytes
                             + dyn_retained_bytes
                             + dl_run.as_ref().map_or(0, |r| r.bytes())
-                            + old_ix_bytes;
+                            + old_ix_bytes
+                            + if keep_el_state {
+                                self.worlds_bytes().saturating_add(self.el_deps.bytes())
+                            } else {
+                                0
+                            };
                         // Check for a stop after the scratch scan and before admission or mutation.
                         poll(limits)?;
                         let rebase_held = rebase_live.saturating_add(rebase_scratch);
@@ -11943,6 +11986,9 @@ impl Saturation {
                             if let Some(c) = d.get_ctx(from + i) {
                                 c.st.lock().shift_contexts(from, delta, &mut tick)?;
                             }
+                        }
+                        if keep_el_state && !self.el_deps.is_empty() {
+                            self.el_deps.shift_contexts(from, delta, &mut tick)?;
                         }
                         #[cfg(test)]
                         admission_test::hit(admission_test::Point::RebaseDynamicStart);
@@ -12066,6 +12112,7 @@ impl Saturation {
                     self.el_deps.universals.len(),
                     ix.keys.len(),
                     el_old_diff_retained_bound,
+                    ix.horn.is_some(),
                 )
             } else {
                 invalidation_scratch_peak(slots)
@@ -12223,6 +12270,7 @@ impl Saturation {
                         .capacity()
                         .saturating_mul(std::mem::size_of::<Ex>())
                         .saturating_add(ix.keys.len()),
+                    ix.horn.is_some(),
                 )
             } else {
                 invalidation_scratch_peak(slots)
@@ -12289,6 +12337,7 @@ impl Saturation {
                 match self.invalidate_changed_el(
                     changed,
                     &ix,
+                    dynamic.as_ref(),
                     dt_align.as_ref(),
                     &last_roots,
                     &roots,
@@ -12703,71 +12752,78 @@ impl Saturation {
         // Record whether the prior completed run ran Phase 2 BEFORE any optional
         // tracking teardown so `!entangled` runs always clear stale `st.real` marks.
         let prev_phase2_ran = self.el_deps.phase2_ran;
-        let el_indiv_eligible = !horn && !disj && ix.has_individuals() && ix.top_chain.is_none();
+        let el_indiv_eligible = !disj && ix.has_individuals() && ix.top_chain.is_none();
+        let use_horn_real_parent = ix.horn.is_some();
+        let pre_sat_dyn_len = dynamic.as_ref().map_or(0, |d| d.len());
         let want_track_el = el_indiv_eligible && !self.el_no_track;
         let mut track_el = false;
         let mut el_tracking_dropped = el_indiv_eligible && self.el_no_track;
         let mut real_parent_atomics: Vec<std::sync::atomic::AtomicU32> = Vec::new();
         let mut real_parent_bytes = 0usize;
         // Only pre-admit `real_parent_atomics` before Phase 1 when kept `st.real == true`
-        // contexts (`prev_phase2_ran`) can propagate `Concl::Real` during Phase 1. Fresh
-        // runs and runs without prior Phase 2 defer allocation to Phase 2 entry so Phase 1
-        // never carries optional EL tracking overhead.
+        // contexts (`prev_phase2_ran`) can propagate `Concl::Real` during Phase 1 and the
+        // Horn inline `real_parent` field is not active. Fresh runs and runs without prior
+        // Phase 2 defer allocation to Phase 2 entry so Phase 1 never carries optional EL
+        // tracking overhead.
         if want_track_el && prev_phase2_ran {
-            let need = self
-                .ctx
-                .len()
-                .checked_mul(std::mem::size_of::<std::sync::atomic::AtomicU32>());
-            let candidate_sat = need.and_then(|n| pre_sat.checked_add(n));
-            #[cfg(test)]
-            let force_refuse = FORCE_REFUSE_REAL_PARENT.with(|c| c.replace(false));
-            #[cfg(not(test))]
-            let force_refuse = false;
-            let admitted = match (need, candidate_sat) {
-                (Some(n), Some(used))
-                    if !force_refuse
-                        && pre_cap.is_none_or(|m| used <= m)
-                        && (charge_fn.is_none()
-                            || cover_memory(used, pre_cap, charge_fn, &mut paid_after_pre)) =>
-                {
-                    let mut v = Vec::new();
-                    if v.try_reserve_exact(self.ctx.len()).is_ok() {
-                        for i in 0..self.ctx.len() {
-                            let init_parent = self
-                                .el_deps
-                                .real_parent
-                                .get(i)
-                                .copied()
-                                .unwrap_or(saturate::REAL_NONE);
-                            v.push(std::sync::atomic::AtomicU32::new(init_parent));
-                        }
-                        real_parent_atomics = v;
-                        real_parent_bytes = n;
-                        base = base.saturating_add(n);
-                        peak_after_pre = peak_after_pre.max(used);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            };
-            if admitted {
+            if use_horn_real_parent {
                 track_el = true;
             } else {
-                el_tracking_dropped = true;
-                el_old_diff = ElOldDiff::default();
-                modified_atomics = Vec::new();
-                pre_dirty_keys = Vec::new();
-                base = base
-                    .saturating_sub(kept_el_deps_in_totals)
-                    .saturating_sub(kept_worlds_in_totals)
-                    .saturating_sub(kept_el_aux_in_totals);
-                kept_el_deps_in_totals = 0;
-                kept_worlds_in_totals = 0;
-                kept_el_aux_in_totals = 0;
-                self.worlds = PhysHashMap::default();
-                self.el_deps.clear();
+                let need = self
+                    .ctx
+                    .len()
+                    .checked_mul(std::mem::size_of::<std::sync::atomic::AtomicU32>());
+                let candidate_sat = need.and_then(|n| pre_sat.checked_add(n));
+                #[cfg(test)]
+                let force_refuse = FORCE_REFUSE_REAL_PARENT.with(|c| c.replace(false));
+                #[cfg(not(test))]
+                let force_refuse = false;
+                let admitted = match (need, candidate_sat) {
+                    (Some(n), Some(used))
+                        if !force_refuse
+                            && pre_cap.is_none_or(|m| used <= m)
+                            && (charge_fn.is_none()
+                                || cover_memory(used, pre_cap, charge_fn, &mut paid_after_pre)) =>
+                    {
+                        let mut v = Vec::new();
+                        if v.try_reserve_exact(self.ctx.len()).is_ok() {
+                            for i in 0..self.ctx.len() {
+                                let init_parent = self
+                                    .el_deps
+                                    .real_parent
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(saturate::REAL_NONE);
+                                v.push(std::sync::atomic::AtomicU32::new(init_parent));
+                            }
+                            real_parent_atomics = v;
+                            real_parent_bytes = n;
+                            base = base.saturating_add(n);
+                            peak_after_pre = peak_after_pre.max(used);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if admitted {
+                    track_el = true;
+                } else {
+                    el_tracking_dropped = true;
+                    el_old_diff = ElOldDiff::default();
+                    modified_atomics = Vec::new();
+                    pre_dirty_keys = Vec::new();
+                    base = base
+                        .saturating_sub(kept_el_deps_in_totals)
+                        .saturating_sub(kept_worlds_in_totals)
+                        .saturating_sub(kept_el_aux_in_totals);
+                    kept_el_deps_in_totals = 0;
+                    kept_worlds_in_totals = 0;
+                    kept_el_aux_in_totals = 0;
+                    self.worlds = PhysHashMap::default();
+                    self.el_deps.clear();
+                }
             }
         }
         if let Some((policy, enforce, diag_on, policy_name, effective_cap)) = pending_adaptive
@@ -12828,8 +12884,7 @@ impl Saturation {
         if stats.incremental {
             admission_test::hit(admission_test::Point::KeptSaturationStart);
         }
-        let phase1_has_sheddable_el = !horn
-            && !disj
+        let phase1_has_sheddable_el = !disj
             && !self.el_no_track
             && (real_parent_bytes > 0
                 || kept_el_deps_in_totals > 0
@@ -13350,56 +13405,60 @@ impl Saturation {
             phase2_started = true;
             // Deferred pre-admission of `real_parent_atomics` when `!prev_phase2_ran`.
             if want_track_el && !track_el && !el_tracking_dropped {
-                let need = self
-                    .ctx
-                    .len()
-                    .checked_mul(std::mem::size_of::<std::sync::atomic::AtomicU32>());
-                let candidate_mem = need.and_then(|n| totals.memory.checked_add(n));
-                let admitted = match (need, candidate_mem) {
-                    (Some(n), Some(used))
-                        if limits.max_memory.is_none_or(|m| used <= m)
-                            && (charge_fn.is_none()
-                                || cover_memory(
-                                    used,
-                                    limits.max_memory,
-                                    charge_fn,
-                                    &mut totals.paid,
-                                )) =>
-                    {
-                        let mut v = Vec::new();
-                        if v.try_reserve_exact(self.ctx.len()).is_ok() {
-                            for _ in 0..self.ctx.len() {
-                                v.push(std::sync::atomic::AtomicU32::new(saturate::REAL_NONE));
-                            }
-                            real_parent_atomics = v;
-                            real_parent_bytes = n;
-                            totals.memory = used;
-                            totals.peak = totals.peak.max(used);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    _ => false,
-                };
-                if admitted {
+                if use_horn_real_parent {
                     track_el = true;
                 } else {
-                    el_tracking_dropped = true;
-                    el_old_diff = ElOldDiff::default();
-                    modified_atomics = Vec::new();
-                    pre_dirty_keys = Vec::new();
-                    totals.memory = totals
-                        .memory
-                        .saturating_sub(kept_el_deps_in_totals)
-                        .saturating_sub(kept_worlds_in_totals)
-                        .saturating_sub(kept_el_aux_in_totals);
-                    kept_el_aux_in_totals = 0;
-                    if kept_el_deps_in_totals > 0 || kept_worlds_in_totals > 0 {
-                        self.worlds = PhysHashMap::default();
-                        self.el_deps.clear();
-                        kept_el_deps_in_totals = 0;
-                        kept_worlds_in_totals = 0;
+                    let need = self
+                        .ctx
+                        .len()
+                        .checked_mul(std::mem::size_of::<std::sync::atomic::AtomicU32>());
+                    let candidate_mem = need.and_then(|n| totals.memory.checked_add(n));
+                    let admitted = match (need, candidate_mem) {
+                        (Some(n), Some(used))
+                            if limits.max_memory.is_none_or(|m| used <= m)
+                                && (charge_fn.is_none()
+                                    || cover_memory(
+                                        used,
+                                        limits.max_memory,
+                                        charge_fn,
+                                        &mut totals.paid,
+                                    )) =>
+                        {
+                            let mut v = Vec::new();
+                            if v.try_reserve_exact(self.ctx.len()).is_ok() {
+                                for _ in 0..self.ctx.len() {
+                                    v.push(std::sync::atomic::AtomicU32::new(saturate::REAL_NONE));
+                                }
+                                real_parent_atomics = v;
+                                real_parent_bytes = n;
+                                totals.memory = used;
+                                totals.peak = totals.peak.max(used);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if admitted {
+                        track_el = true;
+                    } else {
+                        el_tracking_dropped = true;
+                        el_old_diff = ElOldDiff::default();
+                        modified_atomics = Vec::new();
+                        pre_dirty_keys = Vec::new();
+                        totals.memory = totals
+                            .memory
+                            .saturating_sub(kept_el_deps_in_totals)
+                            .saturating_sub(kept_worlds_in_totals)
+                            .saturating_sub(kept_el_aux_in_totals);
+                        kept_el_aux_in_totals = 0;
+                        if kept_el_deps_in_totals > 0 || kept_worlds_in_totals > 0 {
+                            self.worlds = PhysHashMap::default();
+                            self.el_deps.clear();
+                            kept_el_deps_in_totals = 0;
+                            kept_worlds_in_totals = 0;
+                        }
                     }
                 }
             }
@@ -13497,7 +13556,7 @@ impl Saturation {
                         }
                     }
                     for &(e, _) in &reseed_real {
-                        if let Some(x) = self.ctx.get(e as usize).and_then(|x| x.get()) {
+                        if let Some(x) = get_ctx(e) {
                             inspect_dest(x, 1, 1);
                         }
                     }
@@ -13590,7 +13649,6 @@ impl Saturation {
                     };
                     let mut transfer_used = try_admit_transfer(totals.memory, &mut totals.paid);
                     if transfer_used.is_none()
-                        && !horn
                         && !disj
                         && (track_el
                             || real_parent_bytes > 0
@@ -13653,8 +13711,7 @@ impl Saturation {
                                         }
                                     }
                                     for &(e, _) in &reseed_real {
-                                        if self.ctx.get(e as usize).and_then(|x| x.get()).is_some()
-                                        {
+                                        if get_ctx(e).is_some() {
                                             woken.push(e);
                                         }
                                     }
@@ -13810,7 +13867,7 @@ impl Saturation {
                             limit: limits.max_memory.unwrap_or(usize::MAX),
                             used: attempted,
                         };
-                        if reseed_real_bytes > 0 && !horn && !disj && !self.el_no_track {
+                        if reseed_real_bytes > 0 && !disj && !self.el_no_track {
                             self.el_track_memory_stop = Some(totals.peak.max(totals.paid));
                             return Err(err);
                         }
@@ -13861,7 +13918,7 @@ impl Saturation {
                         }
                     }
                     for (e, p) in reseed_real.drain(..) {
-                        if let Some(x) = self.ctx.get(e as usize).and_then(|x| x.get()) {
+                        if let Some(x) = get_ctx(e) {
                             x.todo.lock().push(saturate::Concl::Real(p));
                         }
                     }
@@ -14006,8 +14063,7 @@ impl Saturation {
                 let mut univ_retry_plain = false;
                 let facts = loop {
                     let pre_univ_peak = totals.peak;
-                    let can_shed_univ = !horn
-                        && !disj
+                    let can_shed_univ = !disj
                         && !univ_retry_plain
                         && (track_el
                             || real_parent_bytes > 0
@@ -14333,8 +14389,7 @@ impl Saturation {
                     if !facts.is_empty() {
                         el_test_hooks::record_phase2_key_base(key_base);
                     }
-                    let can_shed_key = !horn
-                        && !disj
+                    let can_shed_key = !disj
                         && !key_retry_plain
                         && (track_el
                             || real_parent_bytes > 0
@@ -14540,7 +14595,7 @@ impl Saturation {
             totals.memory = totals.memory.saturating_sub(pending_facts_in_totals);
             drop(pending_merges);
             totals.memory = totals.memory.saturating_sub(pending_merges_in_totals);
-        } else if !horn && !disj && halted.is_none() && prev_phase2_ran {
+        } else if !disj && halted.is_none() && prev_phase2_ran {
             // Phase 2 is no longer needed (e.g., the last merge/key/universal rule was
             // removed): clear stale `real` marks on kept contexts and discard worlds.
             let mut since_poll = 0usize;
@@ -14560,6 +14615,35 @@ impl Saturation {
                     let mut st = c.st.lock();
                     if st.real {
                         st.real = false;
+                        if let Some(x) = st.extra.as_mut() {
+                            x.horn.real_parent = saturate::REAL_NONE;
+                        }
+                    }
+                }
+            }
+            if halted.is_none()
+                && let Some(d) = dynamic.as_ref()
+            {
+                for off in 0..d.len() as Ex {
+                    since_poll = since_poll.saturating_add(1);
+                    if since_poll >= POLL_INVALIDATE {
+                        since_poll = 0;
+                        if let Err(e) = poll(limits) {
+                            if partial {
+                                halted = Some(e);
+                                break;
+                            }
+                            return Err(e);
+                        }
+                    }
+                    if let Some(c) = d.get_ctx(d.base() + off) {
+                        let mut st = c.st.lock();
+                        if st.real {
+                            st.real = false;
+                            if let Some(x) = st.extra.as_mut() {
+                                x.horn.real_parent = saturate::REAL_NONE;
+                            }
+                        }
                     }
                 }
             }
@@ -14608,7 +14692,7 @@ impl Saturation {
                     &witnesses,
                 ))
             };
-            if !horn && !disj && !self.worlds.is_empty() {
+            if !disj && !self.worlds.is_empty() {
                 if added_global_universals {
                     // New global universal facts can initialize world-only contexts that
                     // were never globally initialized (and therefore had no `modified`
@@ -14676,6 +14760,20 @@ impl Saturation {
                                     *dirty = true;
                                 }
                             }
+                            let get_ctx_p3 = |e: Ex| -> Option<&saturate::Ctx> {
+                                if let Some(c) = self.ctx.get(e as usize) {
+                                    c.get().map(Box::as_ref)
+                                } else if let Some(d) = dynamic.as_ref() {
+                                    let base = d.base();
+                                    if e >= base && ((e - base) as usize) < d.len() {
+                                        d.get_ctx(e)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
                             if tick3(0) && !ix.keys.is_empty() && dirty_keys.iter().any(|&d| !d) {
                                 'mod_scan: for (wi, word) in modified_atomics.iter().enumerate() {
                                     if !tick3(1) {
@@ -14689,9 +14787,7 @@ impl Saturation {
                                         let tz = bits.trailing_zeros() as usize;
                                         bits &= bits - 1;
                                         let e = (wi * 64 + tz) as Ex;
-                                        if let Some(c) =
-                                            self.ctx.get(e as usize).and_then(|c| c.get())
-                                        {
+                                        if let Some(c) = get_ctx_p3(e) {
                                             let st = c.st.lock();
                                             if st.init {
                                                 for (ki, key) in ix.keys.iter().enumerate() {
@@ -14715,6 +14811,46 @@ impl Saturation {
                                                             Ok(true) => dirty_keys[ki] = true,
                                                             Ok(false) => {}
                                                             Err(()) => break 'mod_scan,
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if tick3(0)
+                                    && dirty_keys.iter().any(|&d| !d)
+                                    && let Some(d) = dynamic.as_ref()
+                                {
+                                    'dyn_scan: for off in pre_sat_dyn_len..d.len() {
+                                        if !tick3(1) {
+                                            break 'dyn_scan;
+                                        }
+                                        let e = d.base() + off as Ex;
+                                        if let Some(c) = d.get_ctx(e) {
+                                            let st = c.st.lock();
+                                            if st.init {
+                                                for (ki, key) in ix.keys.iter().enumerate() {
+                                                    if !tick3(1) {
+                                                        break 'dyn_scan;
+                                                    }
+                                                    if !dirty_keys[ki] {
+                                                        match world::context_touches_key_polled(
+                                                            &ix,
+                                                            e,
+                                                            &st,
+                                                            key,
+                                                            &mut |w| {
+                                                                if tick3(w) {
+                                                                    Ok(())
+                                                                } else {
+                                                                    Err(())
+                                                                }
+                                                            },
+                                                        ) {
+                                                            Ok(true) => dirty_keys[ki] = true,
+                                                            Ok(false) => {}
+                                                            Err(()) => break 'dyn_scan,
                                                         }
                                                     }
                                                 }
@@ -14782,7 +14918,6 @@ impl Saturation {
                                     kept_el_deps_in_totals.saturating_sub(freed_wd);
                             } else if tick3(0) {
                                 let el_deps_worlds = &mut self.el_deps.world_deps;
-                                let ctx_ref = &self.ctx;
                                 self.worlds.retain(|&d, _| {
                                     if !tick3(1) {
                                         return false;
@@ -14827,9 +14962,7 @@ impl Saturation {
                                                 if !tick3(1) {
                                                     return false;
                                                 }
-                                                if ctx_ref
-                                                    .get(e as usize)
-                                                    .and_then(|c| c.get())
+                                                if get_ctx_p3(e)
                                                     .is_some_and(|c| c.st.lock().subs.contains(&f))
                                                 {
                                                     hit = true;
@@ -14990,8 +15123,7 @@ impl Saturation {
                 let mut phase3_retry_plain = false;
                 loop {
                     let pre_phase3_peak = totals.peak;
-                    let can_shed_phase3 = !horn
-                        && !disj
+                    let can_shed_phase3 = !disj
                         && !phase3_retry_plain
                         && (track_el
                             || real_parent_bytes > 0
@@ -15186,7 +15318,6 @@ impl Saturation {
                             let mut join_used =
                                 try_admit_join(totals.memory, held_now, &mut totals.paid);
                             if join_used.is_none()
-                                && !horn
                                 && !disj
                                 && (track_el
                                     || real_parent_bytes > 0
@@ -15633,7 +15764,6 @@ impl Saturation {
                             let mut join_used =
                                 try_admit_join(totals.memory, held_now, &mut totals.paid);
                             if join_used.is_none()
-                                && !horn
                                 && !disj
                                 && (track_el
                                     || real_parent_bytes > 0
@@ -15845,7 +15975,7 @@ impl Saturation {
                     }
                 }
             }
-            self.entangled = if horn || disj || el_tracking_dropped {
+            self.entangled = if disj || el_tracking_dropped {
                 entangled
             } else {
                 false
@@ -16308,8 +16438,7 @@ impl Saturation {
                         .saturating_add(scratch),
                 );
             }
-            let can_shed_prune = !horn
-                && !disj
+            let can_shed_prune = !disj
                 && (track_el
                     || new_world_deps.staging_bytes() > 0
                     || new_world_deps.payload_bytes() > 0
@@ -17248,6 +17377,27 @@ impl Saturation {
             })
     }
 
+    /// Whether a kept Horn run must use tracked individual/key/universal/world
+    /// invalidation (`invalidate_changed_el`) instead of plain `invalidate_changed`
+    /// (roadmap item 753).
+    fn uses_horn_indiv_diff(&self, changes: Option<Changes<'_>>) -> bool {
+        self.index.as_ref().is_some_and(|ix| {
+            ix.has_individuals()
+                || !ix.keys.is_empty()
+                || !ix.universal.is_empty()
+                || ix.nominal_selfs
+                || ix.tops[0].is_some()
+                || ix.tops[1].is_some()
+        }) || self.el_deps.phase2_ran
+            || !self.worlds.is_empty()
+            || changes.is_some_and(|c| {
+                c.added
+                    .iter()
+                    .chain(c.removed)
+                    .any(|k| mentions_el_individual_or_key(k))
+            })
+    }
+
     /// Whether a run with the changes `c` after the run `k` starts again with a new
     /// interner, by what the changed axioms are. The run decides its tier over the
     /// interner, which keeps the expressions of removed axioms, so a change that can
@@ -17273,7 +17423,8 @@ impl Saturation {
             return true;
         }
         let in_play = k.outside || !outside.is_empty();
-        if in_play && changed().any(|a| logical(a) && !horn_neutral(a)) {
+        if in_play && k.tier != KeptTier::Horn && changed().any(|a| logical(a) && !horn_neutral(a))
+        {
             return true;
         }
         match k.tier {
@@ -17283,8 +17434,7 @@ impl Saturation {
                         && self.interner.len() > 2 * k.nodes + KEPT_SLACK)
             }
             KeptTier::Horn => {
-                changed().any(mentions_el_individual_or_key)
-                    || !outside.is_empty() && disj_in_play
+                (!outside.is_empty() && disj_in_play)
                     || self.interner.len() > 2 * k.nodes + KEPT_SLACK
                     || self.dynamic.as_ref().map_or(0, |d| d.len()) > 2 * k.dynamic + KEPT_SLACK
             }
@@ -17299,16 +17449,21 @@ impl Saturation {
         }
     }
 
-    /// Incremental invalidation for strictly OWL 2 EL runs with individuals, merges,
-    /// keys, universal roles, and conditional worlds (roadmap item 664).
+    /// Incremental invalidation for OWL 2 EL and Horn runs with individuals, merges,
+    /// keys, universal roles, and conditional worlds (roadmap items 664 and 753).
     ///
     /// Computes the exact fixed-point closure of:
-    /// 1. Contexts holding changed index expressions, changed datatype-checker
-    ///    components, dead roots, or dead nominals.
+    /// 1. Static and dynamic contexts holding changed index expressions, changed
+    ///    dynamic conjunction cores, changed datatype-checker components, dead roots,
+    ///    or dead nominals.
     /// 2. Backward existential links (`st.back`), nominal member links
-    ///    (`extra.members`), and real-to-nominal merge edges (`st.real && extra.noms`).
+    ///    (`extra.members`), real-to-nominal merge edges (`st.real && extra.noms`, or
+    ///    unconditional `extra.noms` under Horn), Horn equality partners (`horn.same`),
+    ///    and Horn forward successors into singular or nominal contexts (covering R7
+    ///    co-predecessor `Same`/clash, R8 singular clash, and `send_named` writes).
     /// 3. Grounded acyclic `real_parent` forest invalidation (`real_broken`), cascading
-    ///    into `extra.noms` whenever a real-merged context loses its grounded real root.
+    ///    into `extra.noms` and Horn singular/nominal forward successors whenever a
+    ///    real context loses its grounded real root.
     /// 4. Grounded `KeyMergeDep` invalidation whenever a key disappears or any of its
     ///    `real_deps` / `ctx_deps` is affected or `real_broken`.
     /// 5. Grounded `UniversalSupport` verification (restarting fresh if any previously
@@ -17318,6 +17473,7 @@ impl Saturation {
         &mut self,
         changed: Vec<bool>,
         ix: &Index,
+        dynamic: Option<&saturate::Dynamic>,
         dt_align: Option<&dt_sat::DtAlign>,
         last_roots: &[Ex],
         new_roots: &[Ex],
@@ -17327,7 +17483,10 @@ impl Saturation {
         live_base: usize,
         normalized_peak: &mut usize,
     ) -> Result<ElInvalidateOutcome, Error> {
-        let slots = self.ctx.len();
+        let base = dynamic.map_or(self.ctx.len() as Ex, |d| d.base());
+        let d_len = dynamic.map_or(0, |d| d.len());
+        let slots = self.ctx.len() + d_len;
+        let use_horn = ix.horn.is_some();
         let mut since_poll = 0usize;
         let mut tick = |work: usize| -> Result<(), Error> {
             since_poll = since_poll.saturating_add(work);
@@ -17340,11 +17499,19 @@ impl Saturation {
             Ok(())
         };
         let (affected, real_broken, affected_bytes, real_broken_bytes) = {
+            let ctx_ref = &self.ctx;
+            let ctx_of = |e: Ex| -> Option<&saturate::Ctx> {
+                if e < base {
+                    ctx_ref.get(e as usize).and_then(|c| c.get()).map(|c| &**c)
+                } else {
+                    dynamic.and_then(|d| d.get_ctx(e))
+                }
+            };
             let mut affected: FxHashSet<Ex> = FxHashSet::default();
             let mut queue: Vec<Ex> = Vec::new();
             for e in 0..slots as Ex {
                 tick(1)?;
-                let Some(c) = self.ctx[e as usize].get() else {
+                let Some(c) = ctx_of(e) else {
                     continue;
                 };
                 let st = c.st.lock();
@@ -17358,6 +17525,13 @@ impl Saturation {
                         hit = true;
                         break;
                     }
+                }
+                if !hit
+                    && e >= base
+                    && let Some(d) = dynamic
+                    && dl_rules::core_changed_poll(d.core(e), &changed, &mut tick)?
+                {
+                    hit = true;
                 }
                 if !hit
                     && let Some(align) = dt_align
@@ -17384,7 +17558,7 @@ impl Saturation {
                 tick(1)?;
                 if (r as usize) < slots
                     && new_roots.binary_search(&r).is_err()
-                    && self.ctx[r as usize].get().is_some_and(|c| c.st.lock().init)
+                    && ctx_of(r).is_some_and(|c| c.st.lock().init)
                     && affected.insert(r)
                 {
                     push_capped(&mut queue, r, slots);
@@ -17393,7 +17567,7 @@ impl Saturation {
             for &n in &el_old_diff.dead_nominals {
                 tick(1)?;
                 if (n as usize) < slots
-                    && self.ctx[n as usize].get().is_some_and(|c| c.st.lock().init)
+                    && ctx_of(n).is_some_and(|c| c.st.lock().init)
                     && affected.insert(n)
                 {
                     push_capped(&mut queue, n, slots);
@@ -17487,11 +17661,25 @@ impl Saturation {
             let mut real_broken: FxHashSet<Ex> = FxHashSet::default();
             let mut real_queue: Vec<Ex> = Vec::new();
             if self.el_deps.phase2_ran {
+                let real_parent_of = |e: Ex| -> Ex {
+                    if use_horn {
+                        ctx_of(e)
+                            .and_then(|c| c.st.lock().extra.as_ref().map(|x| x.horn.real_parent))
+                            .unwrap_or(saturate::REAL_NONE)
+                    } else {
+                        self.el_deps
+                            .real_parent
+                            .get(e as usize)
+                            .copied()
+                            .unwrap_or(saturate::REAL_NONE)
+                    }
+                };
                 child_off = vec![0u32; slots + 2];
                 let mut edge_count = 0usize;
-                for (i, &p) in self.el_deps.real_parent.iter().enumerate() {
+                for i in 0..slots {
                     tick(1)?;
                     let e = i as Ex;
+                    let p = real_parent_of(e);
                     if p == saturate::REAL_ROOT {
                         if e != TOP
                             && ix.nominals.binary_search(&e).is_err()
@@ -17511,8 +17699,9 @@ impl Saturation {
                     *off = acc;
                 }
                 child_ids = vec![0; edge_count];
-                for (i, &p) in self.el_deps.real_parent.iter().enumerate() {
+                for i in 0..slots {
                     tick(1)?;
+                    let p = real_parent_of(i as Ex);
                     if p != saturate::REAL_ROOT && p != saturate::REAL_NONE && (p as usize) < slots
                     {
                         let pos = child_off[p as usize + 1] as usize;
@@ -17524,20 +17713,23 @@ impl Saturation {
                 // is conservatively treated as `real_broken`.
                 for e in 0..slots as Ex {
                     tick(1)?;
-                    if let Some(c) = self.ctx[e as usize].get() {
+                    if let Some(c) = ctx_of(e) {
                         let st = c.st.lock();
-                        if st.init
-                            && st.real
-                            && self
-                                .el_deps
-                                .real_parent
-                                .get(e as usize)
-                                .copied()
-                                .unwrap_or(saturate::REAL_NONE)
-                                == saturate::REAL_NONE
-                            && real_broken.insert(e)
-                        {
-                            push_capped(&mut real_queue, e, slots);
+                        if st.init && st.real {
+                            let rp = if use_horn {
+                                st.extra
+                                    .as_ref()
+                                    .map_or(saturate::REAL_NONE, |x| x.horn.real_parent)
+                            } else {
+                                self.el_deps
+                                    .real_parent
+                                    .get(e as usize)
+                                    .copied()
+                                    .unwrap_or(saturate::REAL_NONE)
+                            };
+                            if rp == saturate::REAL_NONE && real_broken.insert(e) {
+                                push_capped(&mut real_queue, e, slots);
+                            }
                         }
                     }
                 }
@@ -17553,6 +17745,7 @@ impl Saturation {
                 FxHashSet::default()
             };
 
+            let mut fwd_targets: Vec<Ex> = Vec::new();
             loop {
                 let mut progressed = false;
                 while let Some(e) = queue.pop() {
@@ -17568,35 +17761,85 @@ impl Saturation {
                             }
                         }
                     }
-                    let Some(c) = self.ctx.get(e as usize).and_then(|c| c.get()) else {
+                    let Some(c) = ctx_of(e) else {
                         continue;
                     };
-                    let st = c.st.lock();
-                    for (_, srcs) in &st.back {
-                        for &s in &srcs.list {
-                            if affected.insert(s) {
-                                push_capped(&mut queue, s, slots);
-                                progressed = true;
-                            }
-                            tick(1)?;
-                        }
-                    }
-                    if let Some(x) = st.extra.as_ref() {
-                        for &m in &x.members.list {
-                            if affected.insert(m) {
-                                push_capped(&mut queue, m, slots);
-                                progressed = true;
-                            }
-                            tick(1)?;
-                        }
-                        if st.real {
-                            for &n in &x.noms {
-                                if affected.insert(n) {
-                                    push_capped(&mut queue, n, slots);
+                    fwd_targets.clear();
+                    {
+                        let st = c.st.lock();
+                        for (_, srcs) in &st.back {
+                            for &s in &srcs.list {
+                                if affected.insert(s) {
+                                    push_capped(&mut queue, s, slots);
                                     progressed = true;
                                 }
                                 tick(1)?;
                             }
+                        }
+                        if let Some(x) = st.extra.as_ref() {
+                            for &m in &x.members.list {
+                                if affected.insert(m) {
+                                    push_capped(&mut queue, m, slots);
+                                    progressed = true;
+                                }
+                                tick(1)?;
+                            }
+                            if use_horn || st.real {
+                                for &n in &x.noms {
+                                    if affected.insert(n) {
+                                        push_capped(&mut queue, n, slots);
+                                        progressed = true;
+                                    }
+                                    tick(1)?;
+                                }
+                            }
+                            if use_horn {
+                                for &m in &x.horn.same.list {
+                                    if affected.insert(m) {
+                                        push_capped(&mut queue, m, slots);
+                                        progressed = true;
+                                    }
+                                    tick(1)?;
+                                }
+                                for &(_, n) in &x.horn.succ.list {
+                                    tick(1)?;
+                                    if !affected.contains(&n) {
+                                        push_capped(&mut fwd_targets, n, slots);
+                                    }
+                                }
+                            }
+                        }
+                        if use_horn {
+                            for &s in &st.subs {
+                                tick(1)?;
+                                let h = ix.head(s);
+                                if matches!(h.node, Node::Exist(..)) && !affected.contains(&h.succ)
+                                {
+                                    push_capped(&mut fwd_targets, h.succ, slots);
+                                }
+                            }
+                        }
+                    }
+                    // Check Horn forward successors outside `c.st`'s lock so we never hold
+                    // two context locks concurrently: a singular or nominal target may have
+                    // emitted R7 co-predecessor `Same`/clash, R8 clash, or `send_named`.
+                    for &n in &fwd_targets {
+                        tick(1)?;
+                        if affected.contains(&n) {
+                            continue;
+                        }
+                        let is_nom = n < base && matches!(ix.head(n).node, Node::Nominal(_));
+                        let is_sing = !is_nom
+                            && ctx_of(n).is_some_and(|nc| {
+                                nc.st
+                                    .lock()
+                                    .extra
+                                    .as_ref()
+                                    .is_some_and(|nx| nx.horn.singular)
+                            });
+                        if (is_nom || is_sing) && affected.insert(n) {
+                            push_capped(&mut queue, n, slots);
+                            progressed = true;
                         }
                     }
                 }
@@ -17614,16 +17857,57 @@ impl Saturation {
                         }
                     }
                     if !affected.contains(&e)
-                        && let Some(c) = self.ctx.get(e as usize).and_then(|c| c.get())
+                        && let Some(c) = ctx_of(e)
                     {
-                        let st = c.st.lock();
-                        if st.init && st.real && !st.noms().is_empty() {
-                            for &n in st.noms() {
-                                tick(1)?;
-                                if affected.insert(n) {
-                                    push_capped(&mut queue, n, slots);
-                                    progressed = true;
+                        fwd_targets.clear();
+                        {
+                            let st = c.st.lock();
+                            if st.init && st.real {
+                                for &n in st.noms() {
+                                    tick(1)?;
+                                    if affected.insert(n) {
+                                        push_capped(&mut queue, n, slots);
+                                        progressed = true;
+                                    }
                                 }
+                                if use_horn {
+                                    if let Some(x) = st.extra.as_ref() {
+                                        for &(_, n) in &x.horn.succ.list {
+                                            tick(1)?;
+                                            if !affected.contains(&n) {
+                                                push_capped(&mut fwd_targets, n, slots);
+                                            }
+                                        }
+                                    }
+                                    for &s in &st.subs {
+                                        tick(1)?;
+                                        let h = ix.head(s);
+                                        if matches!(h.node, Node::Exist(..))
+                                            && !affected.contains(&h.succ)
+                                        {
+                                            push_capped(&mut fwd_targets, h.succ, slots);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for &n in &fwd_targets {
+                            tick(1)?;
+                            if affected.contains(&n) {
+                                continue;
+                            }
+                            let is_nom = n < base && matches!(ix.head(n).node, Node::Nominal(_));
+                            let is_sing = !is_nom
+                                && ctx_of(n).is_some_and(|nc| {
+                                    nc.st
+                                        .lock()
+                                        .extra
+                                        .as_ref()
+                                        .is_some_and(|nx| nx.horn.singular)
+                                });
+                            if (is_nom || is_sing) && affected.insert(n) {
+                                push_capped(&mut queue, n, slots);
+                                progressed = true;
                             }
                         }
                     }
@@ -17674,6 +17958,15 @@ impl Saturation {
             (affected, real_broken, affected_bytes, real_broken_bytes)
         };
 
+        let ctx_ref = &self.ctx;
+        let ctx_of = |e: Ex| -> Option<&saturate::Ctx> {
+            if e < base {
+                ctx_ref.get(e as usize).and_then(|c| c.get()).map(|c| &**c)
+            } else {
+                dynamic.and_then(|d| d.get_ctx(e))
+            }
+        };
+
         // Verify that every previously broadcast global universal fact still has at least
         // one intact, grounded pre-broadcast support. Otherwise restart fresh cleanly.
         let mut surviving_universals = Vec::with_capacity(self.el_deps.universals.len());
@@ -17686,14 +17979,10 @@ impl Saturation {
                 if ix.universal.binary_search(&(f, u.fact)).is_ok()
                     && !affected.contains(&w)
                     && !real_broken.contains(&w)
-                    && self
-                        .ctx
-                        .get(w as usize)
-                        .and_then(|c| c.get())
-                        .is_some_and(|c| {
-                            let st = c.st.lock();
-                            st.init && st.real && st.subs.contains(&f)
-                        })
+                    && ctx_of(w).is_some_and(|c| {
+                        let st = c.st.lock();
+                        st.init && st.real && st.subs.contains(&f)
+                    })
                 {
                     push_capped(&mut kept_supports, (f, w), u.supports.len());
                 }
@@ -17714,7 +18003,7 @@ impl Saturation {
         if !self.worlds.is_empty() && !ix.keys.is_empty() {
             for &e in affected.iter().chain(real_broken.iter()) {
                 tick(1)?;
-                if let Some(c) = self.ctx.get(e as usize).and_then(|c| c.get()) {
+                if let Some(c) = ctx_of(e) {
                     let st = c.st.lock();
                     if st.init {
                         for (ki, key) in ix.keys.iter().enumerate() {
@@ -17737,7 +18026,7 @@ impl Saturation {
                 if affected.contains(&e) {
                     continue;
                 }
-                let Some(c) = self.ctx[e as usize].get() else {
+                let Some(c) = ctx_of(e) else {
                     continue;
                 };
                 let st = c.st.lock();
@@ -17807,7 +18096,7 @@ impl Saturation {
         let mut reset_real_list: Vec<Ex> = Vec::new();
         for e in 0..slots as Ex {
             tick(1)?;
-            let Some(c) = self.ctx[e as usize].get() else {
+            let Some(c) = ctx_of(e) else {
                 continue;
             };
             if affected.contains(&e) {
@@ -17816,13 +18105,21 @@ impl Saturation {
                 }
                 c.clear();
                 mark_mod(e);
-                if let Some(rp) = self.el_deps.real_parent.get_mut(e as usize) {
+                if !use_horn && let Some(rp) = self.el_deps.real_parent.get_mut(e as usize) {
                     *rp = saturate::REAL_NONE;
                 }
             } else {
                 let mut st = c.st.lock();
                 if st.init {
                     st.drop_predecessors_poll(&affected, &mut tick)?;
+                    if use_horn
+                        && !real_broken.is_empty()
+                        && let Some(x) = st.extra.as_mut()
+                    {
+                        x.horn
+                            .real_preds
+                            .retain_poll(|m| !real_broken.contains(m), &mut tick)?;
+                    }
                     if renumbered && !st.disj.is_empty() {
                         st.reindex_disjoint_poll(ix, &mut tick)?;
                     }
@@ -17832,7 +18129,11 @@ impl Saturation {
                     if real_broken.contains(&e) && st.real {
                         st.real = false;
                         mark_mod(e);
-                        if let Some(rp) = self.el_deps.real_parent.get_mut(e as usize) {
+                        if use_horn {
+                            if let Some(x) = st.extra.as_mut() {
+                                x.horn.real_parent = saturate::REAL_NONE;
+                            }
+                        } else if let Some(rp) = self.el_deps.real_parent.get_mut(e as usize) {
                             *rp = saturate::REAL_NONE;
                         }
                         push_capped(&mut reset_real_list, e, slots);
@@ -17846,7 +18147,8 @@ impl Saturation {
 
         // For any kept context whose `real` flag was reset because its previous causal
         // parent was invalidated, check whether another kept real context still links
-        // directly to it via an existential restriction so Phase 2 re-seeds `Concl::Real`.
+        // directly to it via an existential restriction or Horn successor so Phase 2
+        // re-seeds `Concl::Real`.
         let mut reseed_real: Vec<(Ex, Ex)> = Vec::new();
         let mut candidates: Vec<Ex> = Vec::new();
         let mut cand_seen = if reset_real_list.is_empty() {
@@ -17857,7 +18159,7 @@ impl Saturation {
         for e in reset_real_list {
             tick(1)?;
             candidates.clear();
-            if let Some(c) = self.ctx[e as usize].get() {
+            if let Some(c) = ctx_of(e) {
                 let st = c.st.lock();
                 for (_, srcs) in &st.back {
                     tick(1)?;
@@ -17878,7 +18180,7 @@ impl Saturation {
             candidates.sort_unstable();
             for &p in &candidates {
                 tick(1)?;
-                if let Some(pc) = self.ctx.get(p as usize).and_then(|c| c.get()) {
+                if let Some(pc) = ctx_of(p) {
                     let pst = pc.st.lock();
                     if pst.init && pst.real && !pst.bottom {
                         let mut linked = false;
@@ -17888,6 +18190,18 @@ impl Saturation {
                             if matches!(h.node, Node::Exist(..)) && h.succ == e {
                                 linked = true;
                                 break;
+                            }
+                        }
+                        if !linked
+                            && use_horn
+                            && let Some(px) = pst.extra.as_ref()
+                        {
+                            for &(_, n) in &px.horn.succ.list {
+                                tick(1)?;
+                                if n == e {
+                                    linked = true;
+                                    break;
+                                }
                             }
                         }
                         if linked {
@@ -18723,6 +19037,7 @@ fn el_invalidation_scratch_peak(
     universals_len: usize,
     keys_len: usize,
     el_old_diff_retained: usize,
+    use_horn: bool,
 ) -> usize {
     let base_pair = invalidation_scratch_peak(slots);
     let ex = std::mem::size_of::<Ex>();
@@ -18733,10 +19048,16 @@ fn el_invalidation_scratch_peak(
     let new_key_set_bytes =
         dl_clause::hash_table_grow_bound(0, 0, keys_len, std::mem::size_of::<&index::Key>())
             .unwrap_or(usize::MAX);
+    let fwd_bytes = if use_horn {
+        capped_vec_peak(slots, ex)
+    } else {
+        0
+    };
     let closure_peak = base_pair
         .saturating_mul(2)
         .saturating_add(csr_bytes)
         .saturating_add(new_key_set_bytes)
+        .saturating_add(fwd_bytes)
         .saturating_add(el_old_diff_retained);
     let sets_live = dl_clause::hash_table_bytes(slots, ex).saturating_mul(2);
     let words_bytes = slots
@@ -30681,12 +31002,12 @@ Ontology(
 
     #[test]
     fn taxonomy_admission_reclaims_freed_expression_buffer() {
-        // Use a non-kept Horn ontology (individuals disable incremental root retention)
-        // so `roots` is freed before taxonomy admission and its bytes are reclaimed.
+        // Use a non-kept rooted Tier D ontology (rooted runs disable incremental root
+        // retention) so `roots` is freed before taxonomy admission and its bytes are
+        // reclaimed.
         let mut text = String::from(
             "Prefix(:=<urn:tax-reclaim:>)\nOntology(\n\
-             InverseObjectProperties(:r :rinv)\n\
-             SubClassOf(:C0000 ObjectAllValuesFrom(:r :Super0000))\n\
+             SubClassOf(:C0000 ObjectUnionOf(:Super0000 :Super0001))\n\
              ClassAssertion(:C0000 :ind)\n",
         );
         for i in 0..400 {
@@ -30697,6 +31018,7 @@ Ontology(
         let kinds: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
         let limits = Limits {
             threads: 1,
+            rooted: true,
             ..Limits::default()
         };
         let observed_retained = Arc::new(parking_lot::Mutex::new(None));
@@ -30740,6 +31062,7 @@ Ontology(
                 None,
                 &Limits {
                     threads: 1,
+                    rooted: true,
                     max_memory: Some(cap),
                     ..Limits::default()
                 },
