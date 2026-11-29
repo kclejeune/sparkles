@@ -646,33 +646,66 @@ fn sub_ope_json(p: &SubObjectPropertyExpression, r: &Renderer) -> J {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntityBodyPhase {
+    AnnotationsScan,
+    StructuralScan,
+    OperandScan,
+    Render,
+}
+
 fn extend_other_operands<T: Clone + Ord>(
     out: &mut BTreeSet<T>,
     xs: &sparkles_owl::Multiset<T>,
     x: &T,
-) {
+    poll: &mut impl FnMut(EntityBodyPhase) -> Result<()>,
+) -> Result<()> {
     if !xs.contains(x) {
-        return;
+        return Ok(());
     }
     let mut skipped = false;
-    for e in xs.iter() {
+    for (i, e) in xs.iter().enumerate() {
+        if i & 255 == 0 {
+            poll(EntityBodyPhase::OperandScan)?;
+        }
         if !skipped && e == x {
             skipped = true;
         } else {
             out.insert(e.clone());
         }
     }
+    Ok(())
+}
+
+fn extend_other_set<T: Clone + Ord>(
+    out: &mut BTreeSet<T>,
+    xs: &BTreeSet<T>,
+    x: &T,
+    poll: &mut impl FnMut(EntityBodyPhase) -> Result<()>,
+) -> Result<()> {
+    if !xs.contains(x) {
+        return Ok(());
+    }
+    for (i, e) in xs.iter().enumerate() {
+        if i & 255 == 0 {
+            poll(EntityBodyPhase::OperandScan)?;
+        }
+        if e != x {
+            out.insert(e.clone());
+        }
+    }
+    Ok(())
 }
 
 fn render_polled<T>(
     items: impl IntoIterator<Item = T>,
-    poll: &mut impl FnMut() -> Result<()>,
+    poll: &mut impl FnMut(EntityBodyPhase) -> Result<()>,
     mut render: impl FnMut(&T) -> J,
 ) -> Result<J> {
     let mut out = Vec::new();
     for (i, item) in items.into_iter().enumerate() {
         if i & 255 == 0 {
-            poll()?;
+            poll(EntityBodyPhase::Render)?;
         }
         out.push(render(&item));
     }
@@ -690,7 +723,7 @@ pub fn entity_body(
     q: &EntityQuery,
     opts: &QueryOptions,
 ) -> Result<J> {
-    entity_body_with_poll(name, o, req, r, q, opts, || super::check(opts))
+    entity_body_with_poll(name, o, req, r, q, opts, |_| super::check(opts))
 }
 
 fn entity_body_with_poll(
@@ -700,7 +733,7 @@ fn entity_body_with_poll(
     r: &Renderer,
     q: &EntityQuery,
     opts: &QueryOptions,
-    mut poll: impl FnMut() -> Result<()>,
+    mut poll: impl FnMut(EntityBodyPhase) -> Result<()>,
 ) -> Result<J> {
     let onto = &o.ontology;
     let iri = q.iri.as_str();
@@ -720,12 +753,12 @@ fn entity_body_with_poll(
     let mut j = opened_json(name, o, req);
     j["iri"] = json!(iri);
     j["kinds"] = json!(kinds.iter().map(|k| k.name()).collect::<Vec<_>>());
-    poll()?;
+    poll(EntityBodyPhase::AnnotationsScan)?;
     let mut raw_labels: BTreeSet<sparkles_owl::Literal> = BTreeSet::new();
     let mut raw_annotations: BTreeSet<sparkles_owl::Annotation> = BTreeSet::new();
     for (i, ax) in onto.axiom_set().enumerate() {
         if i & 255 == 0 {
-            poll()?;
+            poll(EntityBodyPhase::AnnotationsScan)?;
         }
         if let AxiomKind::AnnotationAssertion(p, sparkles_owl::AnnotationSubject::Iri(s), v) =
             &ax.kind
@@ -750,7 +783,7 @@ fn entity_body_with_poll(
         |a| json!({ "ofn": r.annotation(a), "annotation": sparkles_owl::json::annotation(a) }),
     )?;
     for k in &kinds {
-        poll()?;
+        poll(EntityBodyPhase::StructuralScan)?;
         match k {
             EntityKind::Class => {
                 let c = sparkles_owl::Class::new(iri);
@@ -783,7 +816,7 @@ fn entity_body_with_poll(
                 )> = BTreeSet::new();
                 for (idx, ax) in onto.axiom_set().enumerate() {
                     if idx & 255 == 0 {
-                        poll()?;
+                        poll(EntityBodyPhase::StructuralScan)?;
                     }
                     match &ax.kind {
                         AxiomKind::ClassAssertion(x, i) if !q.assertions && *x == ce => {
@@ -797,14 +830,14 @@ fn entity_body_with_poll(
                                 raw_sub.insert(a.clone());
                             }
                         }
-                        AxiomKind::EquivalentClasses(cs) if cs.contains(&ce) => {
-                            raw_eq.extend(cs.iter().filter(|x| **x != ce).cloned());
+                        AxiomKind::EquivalentClasses(cs) => {
+                            extend_other_set(&mut raw_eq, cs, &ce, &mut poll)?;
                         }
                         AxiomKind::DisjointClasses(cs) => {
-                            extend_other_operands(&mut raw_disj, cs, &ce);
+                            extend_other_operands(&mut raw_disj, cs, &ce, &mut poll)?;
                         }
                         AxiomKind::DisjointUnion(x, cs) => {
-                            extend_other_operands(&mut raw_disj, cs, &ce);
+                            extend_other_operands(&mut raw_disj, cs, &ce, &mut poll)?;
                             if *x == c {
                                 raw_disj_unions.insert(cs.clone());
                             }
@@ -818,7 +851,7 @@ fn entity_body_with_poll(
                 if !q.assertions {
                     for (idx, i) in raw_instances.into_iter().enumerate() {
                         if idx & 255 == 0 {
-                            poll()?;
+                            poll(EntityBodyPhase::Render)?;
                         }
                         if !each(i) {
                             break;
@@ -832,14 +865,14 @@ fn entity_body_with_poll(
                 let mut disjoint_unions = Vec::with_capacity(raw_disj_unions.len());
                 for (idx, cs) in raw_disj_unions.iter().enumerate() {
                     if idx & 255 == 0 {
-                        poll()?;
+                        poll(EntityBodyPhase::Render)?;
                     }
                     disjoint_unions.push(render_polled(cs.iter(), &mut poll, |x| ce_json(x, r))?);
                 }
                 let mut keys = Vec::with_capacity(raw_keys.len());
                 for (idx, (ps, ds)) in raw_keys.iter().enumerate() {
                     if idx & 255 == 0 {
-                        poll()?;
+                        poll(EntityBodyPhase::Render)?;
                     }
                     keys.push(json!({
                         "objectProperties": render_polled(ps.iter(), &mut poll, |x| ope_json(x, r))?,
@@ -868,7 +901,7 @@ fn entity_body_with_poll(
                 let mut raw_chars: BTreeSet<AxiomType> = BTreeSet::new();
                 for (idx, ax) in onto.axiom_set().enumerate() {
                     if idx & 255 == 0 {
-                        poll()?;
+                        poll(EntityBodyPhase::StructuralScan)?;
                     }
                     match &ax.kind {
                         AxiomKind::ObjectPropertyDomain(x, c) if *x == p => {
@@ -887,11 +920,11 @@ fn entity_body_with_poll(
                                 raw_sub.insert(a.clone());
                             }
                         }
-                        AxiomKind::EquivalentObjectProperties(ps) if ps.contains(&p) => {
-                            raw_eq.extend(ps.iter().filter(|x| **x != p).cloned());
+                        AxiomKind::EquivalentObjectProperties(ps) => {
+                            extend_other_set(&mut raw_eq, ps, &p, &mut poll)?;
                         }
                         AxiomKind::DisjointObjectProperties(ps) => {
-                            extend_other_operands(&mut raw_disj, ps, &p);
+                            extend_other_operands(&mut raw_disj, ps, &p, &mut poll)?;
                         }
                         AxiomKind::InverseObjectProperties(a, b) => {
                             if *a == p {
@@ -937,7 +970,7 @@ fn entity_body_with_poll(
                 let mut functional = false;
                 for (idx, ax) in onto.axiom_set().enumerate() {
                     if idx & 255 == 0 {
-                        poll()?;
+                        poll(EntityBodyPhase::StructuralScan)?;
                     }
                     match &ax.kind {
                         AxiomKind::DataPropertyDomain(x, c) if *x == p => {
@@ -954,11 +987,11 @@ fn entity_body_with_poll(
                                 raw_sub.insert(a.clone());
                             }
                         }
-                        AxiomKind::EquivalentDataProperties(ps) if ps.contains(&p) => {
-                            raw_eq.extend(ps.iter().filter(|x| **x != p).cloned());
+                        AxiomKind::EquivalentDataProperties(ps) => {
+                            extend_other_set(&mut raw_eq, ps, &p, &mut poll)?;
                         }
                         AxiomKind::DisjointDataProperties(ps) => {
-                            extend_other_operands(&mut raw_disj, ps, &p);
+                            extend_other_operands(&mut raw_disj, ps, &p, &mut poll)?;
                         }
                         AxiomKind::FunctionalDataProperty(x) if *x == p => {
                             functional = true;
@@ -984,7 +1017,7 @@ fn entity_body_with_poll(
                 let mut raw_ranges: BTreeSet<sparkles_owl::Iri> = BTreeSet::new();
                 for (idx, ax) in onto.axiom_set().enumerate() {
                     if idx & 255 == 0 {
-                        poll()?;
+                        poll(EntityBodyPhase::StructuralScan)?;
                     }
                     match &ax.kind {
                         AxiomKind::SubAnnotationPropertyOf(a, b) => {
@@ -1016,7 +1049,7 @@ fn entity_body_with_poll(
                 let mut raw_defs: BTreeSet<DataRange> = BTreeSet::new();
                 for (idx, ax) in onto.axiom_set().enumerate() {
                     if idx & 255 == 0 {
-                        poll()?;
+                        poll(EntityBodyPhase::StructuralScan)?;
                     }
                     if let AxiomKind::DatatypeDefinition(x, dr) = &ax.kind
                         && *x == d
@@ -1060,7 +1093,10 @@ fn entity_body_with_poll(
                     o.equalities(&i, opts, |ax, _| {
                         match &ax.kind {
                             AxiomKind::SameIndividual(set) => {
-                                for x in set.iter().filter(|x| **x != i) {
+                                for (idx, x) in set.iter().filter(|x| **x != i).enumerate() {
+                                    if idx & 255 == 0 {
+                                        poll(EntityBodyPhase::OperandScan)?;
+                                    }
                                     if same.contains(x) {
                                         continue;
                                     }
@@ -1074,14 +1110,21 @@ fn entity_body_with_poll(
                             }
                             AxiomKind::DifferentIndividuals(bag) => {
                                 let mut skipped = false;
-                                for x in bag.iter().filter(|x| {
-                                    if !skipped && **x == i {
-                                        skipped = true;
-                                        false
-                                    } else {
-                                        true
+                                for (idx, x) in bag
+                                    .iter()
+                                    .filter(|x| {
+                                        if !skipped && **x == i {
+                                            skipped = true;
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    })
+                                    .enumerate()
+                                {
+                                    if idx & 255 == 0 {
+                                        poll(EntityBodyPhase::OperandScan)?;
                                     }
-                                }) {
                                     if different.contains(x) {
                                         continue;
                                     }
@@ -1105,7 +1148,7 @@ fn entity_body_with_poll(
                     let mut different: BTreeSet<Individual> = BTreeSet::new();
                     for (idx, ax) in onto.axiom_set().enumerate() {
                         if idx & 255 == 0 {
-                            poll()?;
+                            poll(EntityBodyPhase::StructuralScan)?;
                         }
                         match &ax.kind {
                             AxiomKind::ClassAssertion(c, x) if *x == i => {
@@ -1119,18 +1162,18 @@ fn entity_body_with_poll(
                             {
                                 raw_assertions.insert(ax.clone());
                             }
-                            AxiomKind::SameIndividual(is) if is.contains(&i) => {
-                                same.extend(is.iter().filter(|x| **x != i).cloned());
+                            AxiomKind::SameIndividual(is) => {
+                                extend_other_set(&mut same, is, &i, &mut poll)?;
                             }
                             AxiomKind::DifferentIndividuals(is) => {
-                                extend_other_operands(&mut different, is, &i);
+                                extend_other_operands(&mut different, is, &i, &mut poll)?;
                             }
                             _ => {}
                         }
                     }
                     for (idx, c) in raw_types.iter().enumerate() {
                         if idx & 255 == 0 {
-                            poll()?;
+                            poll(EntityBodyPhase::Render)?;
                         }
                         if types.len() >= q.limit {
                             truncated = true;
@@ -1140,7 +1183,7 @@ fn entity_body_with_poll(
                     }
                     for (idx, ax) in raw_assertions.iter().enumerate() {
                         if idx & 255 == 0 {
-                            poll()?;
+                            poll(EntityBodyPhase::Render)?;
                         }
                         if assertions.len() >= q.limit {
                             truncated = true;
@@ -3122,49 +3165,140 @@ mod tests {
             limit: 1,
         };
 
-        let mut full_polls = 0usize;
-        let body = entity_body_with_poll("t", &o, &req, &r, &q, &opts, || {
-            full_polls += 1;
+        let mut full_structural_polls = 0usize;
+        let mut full_render_polls = 0usize;
+        let body = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::StructuralScan => full_structural_polls += 1,
+                EntityBodyPhase::Render => full_render_polls += 1,
+                EntityBodyPhase::AnnotationsScan | EntityBodyPhase::OperandScan => {}
+            }
             Ok(())
         })
         .unwrap();
         assert_eq!(body["class"]["subClasses"].as_array().unwrap().len(), 800);
-
-        // Labels/annotations scan does 1 pre-poll + ceil(axiom_count / 256) polls,
-        // then 1 pre-kind poll, then ceil(axiom_count / 256) polls in the Class structural scan,
-        // then ceil(800 / 256) polls rendering subClasses.
-        let scan_windows = axiom_count.div_ceil(256);
-        let mid_structural_poll = 1 + scan_windows + 1 + 2;
         assert!(
-            mid_structural_poll < full_polls,
-            "mid_structural_poll={mid_structural_poll}, full_polls={full_polls}"
+            full_structural_polls >= 5,
+            "expected >= 5 structural-scan polls, got {full_structural_polls}"
+        );
+        assert!(
+            full_render_polls >= 4,
+            "expected >= 4 render polls, got {full_render_polls}"
         );
 
-        let mut stopped_polls = 0usize;
-        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, || {
-            stopped_polls += 1;
-            if stopped_polls == mid_structural_poll {
-                return Err(Error::Cancelled);
+        // Cancel strictly inside the Class structural scan (3rd structural poll = idx 256,
+        // after 1 pre-kind poll and 1 idx==0 poll), before rendering starts.
+        let mut structural_polls = 0usize;
+        let mut render_polls = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::StructuralScan => {
+                    structural_polls += 1;
+                    if structural_polls == 3 {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                EntityBodyPhase::Render => render_polls += 1,
+                EntityBodyPhase::AnnotationsScan | EntityBodyPhase::OperandScan => {}
             }
             Ok(())
         })
         .expect_err("mid-structural-scan cancellation must stop entity_body");
         assert!(matches!(err, Error::Cancelled), "got {err:?}");
-        assert_eq!(stopped_polls, mid_structural_poll);
-        assert!(stopped_polls < full_polls);
+        assert_eq!(structural_polls, 3);
+        assert!(structural_polls < full_structural_polls);
+        assert_eq!(render_polls, 0, "must stop before rendering starts");
 
-        // Also cancel mid-way through rendering the 800 subClasses (before the final poll).
-        let mid_render_poll = full_polls - 1;
+        // Cancel strictly inside the subClasses render loop (2nd render poll = idx 256),
+        // after the full structural scan completes.
+        let mut structural_polls = 0usize;
         let mut render_polls = 0usize;
-        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, || {
-            render_polls += 1;
-            if render_polls == mid_render_poll {
-                return Err(Error::Cancelled);
+        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::StructuralScan => structural_polls += 1,
+                EntityBodyPhase::Render => {
+                    render_polls += 1;
+                    if render_polls == 2 {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                EntityBodyPhase::AnnotationsScan | EntityBodyPhase::OperandScan => {}
             }
             Ok(())
         })
         .expect_err("mid-render cancellation must stop entity_body");
         assert!(matches!(err, Error::Cancelled), "got {err:?}");
-        assert_eq!(render_polls, mid_render_poll);
+        assert_eq!(structural_polls, full_structural_polls);
+        assert_eq!(render_polls, 2);
+        assert!(render_polls < full_render_polls);
+    }
+
+    #[test]
+    fn entity_body_stops_mid_wide_disjoint_operand_scan_when_cancelled() {
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex.org/> .\n\
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             ex:Target a owl:Class .\n\
+             [] a owl:AllDisjointClasses ; owl:members ( ",
+        );
+        for _ in 0..800 {
+            ttl.push_str("ex:Target ");
+        }
+        ttl.push_str(") .\n");
+        let ds = Dataset::memory();
+        ds.load_str(&ttl, oxrdfio::RdfFormat::Turtle).unwrap();
+        let req = OntologyRequest::default();
+        let opts = QueryOptions::default();
+        let o = ds.ontology().open(&req, &opts).unwrap();
+        assert_eq!(
+            o.ontology.axioms.len(),
+            2,
+            "expected declaration + single wide AllDisjointClasses axiom"
+        );
+        let r = renderer(&ds);
+        let q = EntityQuery {
+            iri: "http://ex.org/Target".to_string(),
+            kind: Some(EntityKind::Class),
+            assertions: false,
+            limit: 1,
+        };
+
+        let mut full_operand_polls = 0usize;
+        let body = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            if phase == EntityBodyPhase::OperandScan {
+                full_operand_polls += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            body["class"]["disjointClasses"].as_array().unwrap().len(),
+            1
+        );
+        assert!(
+            full_operand_polls >= 4,
+            "expected >= 4 operand-scan polls for 800-member disjointness list, got {full_operand_polls}"
+        );
+
+        let mut operand_polls = 0usize;
+        let mut render_polls = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::OperandScan => {
+                    operand_polls += 1;
+                    if operand_polls == 2 {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                EntityBodyPhase::Render => render_polls += 1,
+                EntityBodyPhase::AnnotationsScan | EntityBodyPhase::StructuralScan => {}
+            }
+            Ok(())
+        })
+        .expect_err("mid-operand-scan cancellation must stop entity_body");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(operand_polls, 2);
+        assert!(operand_polls < full_operand_polls);
+        assert_eq!(render_polls, 0, "must stop before rendering starts");
     }
 }
