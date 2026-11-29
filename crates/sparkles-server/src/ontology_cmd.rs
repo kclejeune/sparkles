@@ -775,7 +775,15 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 let out = handle.dl_query_opened_admitted(opened, &req, &q, &dl_opts)?;
                 let vocab = match parsed_vocab {
                     Some(v) => v,
-                    None => handle.vocabulary_admitted(&out.opened, &opts)?,
+                    None => {
+                        let vocab_opts = sparkles::sparql::QueryOptions {
+                            max_memory_bytes: opts
+                                .max_memory_bytes
+                                .map(|limit| limit.saturating_sub(out.admitted_bytes())),
+                            ..opts.clone()
+                        };
+                        handle.vocabulary_admitted(&out.opened, &vocab_opts)?
+                    }
                 };
                 Ok(onto::wire::dl_query_body(
                     name,

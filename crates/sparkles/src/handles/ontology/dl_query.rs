@@ -293,6 +293,16 @@ impl AdmittedDlQueryAnswer {
     fn into_value(self) -> DlQueryAnswer {
         Arc::into_inner(self.0).expect("unshared DL answer").value
     }
+
+    /// Bytes currently held by this admitted answer's memory credit.
+    pub fn admitted_bytes(&self) -> u64 {
+        self.0
+            ._memory
+            .iter()
+            .flatten()
+            .map(Memory::bytes)
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 impl std::ops::Deref for AdmittedDlQueryAnswer {

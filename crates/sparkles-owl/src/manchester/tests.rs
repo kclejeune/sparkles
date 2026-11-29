@@ -1110,3 +1110,85 @@ fn parse_with_stops_during_lex_parse_and_before_return() {
     .unwrap_err();
     assert_eq!(err, "stopped-before-return");
 }
+
+#[test]
+fn parse_with_admits_prefixed_annotation_iri_and_stops_during_bucket_lookup() {
+    let long_ns = format!("http://ex.org/{}/", "n".repeat(16_384));
+    let mut v = Vocabulary::new([("ex", "http://ex.org/"), ("big", long_ns.as_str())]);
+    v.add_entity(Entity::AnnotationProperty(AnnotationProperty::new(
+        "http://ex.org/label",
+    )));
+    for i in 0..128 {
+        let iri = format!("http://ex.org/ns{i}/Dup");
+        v.add_entity(Entity::Class(Class::new(&iri)));
+    }
+
+    // 1) Short prefixed annotation range fits lexer budget (< 2 KiB), but its expanded
+    //    16 KiB IRI is rejected by `Parser::iri` BEFORE allocating the expanded string.
+    let mut admitted = 0usize;
+    let err = parse_with(
+        "ex:label Range big:T",
+        What::Axiom,
+        &v,
+        || Ok(()),
+        |bytes| {
+            admitted += bytes;
+            if admitted > 2048 {
+                Err("iri-budget-exceeded")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "iri-budget-exceeded");
+    assert!(
+        admitted > 16_384,
+        "controller must see the full expanded IRI length before expansion: admitted={admitted}"
+    );
+
+    // 2) Large same-name bucket: stop INSIDE `charge_names_budget` while traversing the
+    //    bucket (well before all 128 entities are allocated or ambiguity formatting runs).
+    let mut bucket_admits = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || Ok(()),
+        |bytes| {
+            bucket_admits += 1;
+            if bucket_admits >= 5 {
+                Err("stopped-during-bucket-lookup")
+            } else {
+                let _ = bytes;
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-during-bucket-lookup");
+    assert!(
+        bucket_admits < 10,
+        "must stop early during bucket traversal, not after allocating all 128 entities: {bucket_admits}"
+    );
+
+    // Also verify `check()` stops inside `charge_names_budget` on the 32-entry poll stride.
+    let mut checks = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || {
+            checks += 1;
+            // lex start (1) + lex end (2) + whole (3) + resolve (4) + bucket idx 0 (5) + idx 32 (6)
+            if checks == 6 {
+                Err("stopped-in-bucket-check")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-bucket-check");
+}

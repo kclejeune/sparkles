@@ -463,11 +463,35 @@ impl ServerHandler for Adapter {
                     let cancel = Arc::new(AtomicBool::new(ctx.ct.is_cancelled()));
                     let mut control = sparkles::task::Control::with_cancel(cancel.clone());
                     control.deadline = Instant::now().checked_add(self.server.cfg().max_timeout);
-                    let frame_budget = result.fresh_frame_budget(control).map_err(|error| {
-                        context_error(ContextError::Tool(
-                            self.server.call_error_with_id(&ctx.id.to_string(), error),
-                        ))
-                    })?;
+                    let frame_budget = match result.fresh_frame_budget(control) {
+                        Ok(fb) => fb,
+                        Err(error) => {
+                            if let Some(compact) = result.committed_fallback() {
+                                let modern = result.modern();
+                                let mut fallback_call = CallToolResult::structured(compact.clone());
+                                if modern {
+                                    let meta =
+                                        fallback_call.meta.get_or_insert_with(MetaObject::default);
+                                    if let Ok(v) = serde_json::to_value(implementation()) {
+                                        meta.insert(SERVER_INFO.to_string(), v);
+                                    }
+                                } else {
+                                    fallback_call.result_type = None;
+                                }
+                                let obj = serde_json::to_value(&fallback_call)
+                                    .ok()
+                                    .and_then(|v| v.as_object().cloned())
+                                    .unwrap_or_default();
+                                return Ok(GetTaskResult::new(DetailedTask::new(
+                                    task,
+                                    TaskPayload::Completed { result: obj },
+                                )));
+                            }
+                            return Err(context_error(ContextError::Tool(
+                                self.server.call_error_with_id(&ctx.id.to_string(), error),
+                            )));
+                        }
+                    };
                     if ctx.ct.is_cancelled() {
                         cancel.store(true, Ordering::Relaxed);
                         return Err(McpError::internal_error("request cancelled", None));

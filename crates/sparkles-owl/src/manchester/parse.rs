@@ -65,7 +65,7 @@ const BOUNDED_DIAGNOSTIC_MAX_BYTES: usize = 512;
 /// Maximum bytes copied from a single name, IRI, or ontology label in bounded diagnostics.
 const BOUNDED_SNIPPET_BYTES: usize = 64;
 
-pub(super) trait Control {
+pub(crate) trait Control {
     fn check(&mut self) -> bool;
     fn admit(&mut self, bytes: usize) -> bool;
 }
@@ -395,7 +395,10 @@ impl<'v, 'c> Parser<'v, 'c> {
         what: &str,
     ) -> Result<Vec<Entity>, Error> {
         self.poll()?;
-        let found = match self.v.lookup_bounded(n, want, &mut self.budget) {
+        let found = match self
+            .v
+            .lookup_bounded(n, want, &mut self.budget, self.ctrl.as_deref_mut())
+        {
             Ok(f) => f,
             Err(()) => {
                 return Err(Error::syntax(
@@ -406,11 +409,6 @@ impl<'v, 'c> Parser<'v, 'c> {
         };
         match found {
             Found::Entities(es) => {
-                let resolved_bytes: usize = es
-                    .iter()
-                    .map(|e| e.iri().as_str().len().saturating_add(64))
-                    .sum();
-                self.admit_bytes(resolved_bytes)?;
                 let iris: BTreeSet<&str> = es.iter().map(|e| e.iri().as_str()).collect();
                 if iris.len() > 1 {
                     if let Some(max_bytes) = self.max_error_bytes {
@@ -1393,11 +1391,11 @@ impl<'v, 'c> Parser<'v, 'c> {
 
     /// An IRI, as the domain or range of an annotation property names one.
     fn iri(&mut self) -> Result<Iri, Error> {
+        self.poll()?;
         let span = self.here();
         let iri = match self.peek() {
             Some(Tok::Name(Name::Iri(i))) => {
                 let len = i.len();
-                let owned = i.clone();
                 if let Some(b) = self.budget.as_mut()
                     && b.charge(len).is_err()
                 {
@@ -1406,11 +1404,14 @@ impl<'v, 'c> Parser<'v, 'c> {
                         "resolved term bytes exceeded the expression budget",
                     ));
                 }
-                owned
+                self.admit_bytes(len.saturating_add(64))?;
+                match self.peek() {
+                    Some(Tok::Name(Name::Iri(i))) => i.clone(),
+                    _ => unreachable!("peeked"),
+                }
             }
             Some(Tok::Name(Name::Word(w))) if self.v.expanded_len(w).is_some() => {
                 let exp_len = self.v.expanded_len(w).expect("checked");
-                let w = w.clone();
                 if let Some(b) = self.budget.as_mut()
                     && b.charge(exp_len).is_err()
                 {
@@ -1419,7 +1420,11 @@ impl<'v, 'c> Parser<'v, 'c> {
                         "resolved term bytes exceeded the expression budget",
                     ));
                 }
-                self.v.expand(&w).expect("checked")
+                self.admit_bytes(exp_len.saturating_add(64))?;
+                match self.peek() {
+                    Some(Tok::Name(Name::Word(w))) => self.v.expand(w).expect("checked"),
+                    _ => unreachable!("peeked"),
+                }
             }
             Some(Tok::Name(n)) => {
                 let n = n.clone();

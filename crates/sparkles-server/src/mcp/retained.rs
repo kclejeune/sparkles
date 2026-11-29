@@ -643,6 +643,12 @@ impl RetainedCallResult {
         &self.inner.budget
     }
 
+    /// Pre-built compact receipt for a committed `ontology_classify` write, used when
+    /// post-commit task-poll or wire-frame admission cannot deliver the full payload.
+    pub(super) fn committed_fallback(&self) -> Option<&Value> {
+        self.inner.committed_fallback.as_deref()
+    }
+
     pub(super) fn trim_grant(&self) {
         self.inner.preparation.trim_grant();
     }

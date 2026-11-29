@@ -176,35 +176,46 @@ fn truncate_for_json_bytes(s: &str, max_json_bytes: usize) -> String {
     out
 }
 
+/// Number of bytes `s` occupies inside a JSON string (excluding surrounding quotes).
+fn json_escaped_bytes(s: &str) -> usize {
+    s.chars()
+        .map(|ch| match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum()
+}
+
 /// Cap a `ManchesterFailure` tool error (JSON-encoded text + structured metadata) to
 /// `max_bytes` while preserving `reason`, UTF-16 `start`/`end` offsets, and as many
-/// `candidates` as fit.
+/// `candidates` as fit without materializing discarded candidates.
 fn bounded_manchester_error(
     f: &onto::dl_query::ManchesterFailure,
     raw_message: &str,
     max_bytes: usize,
 ) -> ToolError {
-    let full = f.json();
-    let full_err = ToolError::new("invalid-manchester", 400, raw_message).data(full.clone());
     let encoded_size = |err: &ToolError| {
         let text_len = serde_json::to_vec(&err.text()).map_or(usize::MAX, |v| v.len());
         let meta_len = serde_json::to_vec(&err.meta()).map_or(usize::MAX, |v| v.len());
         text_len.saturating_add(meta_len)
     };
     let fits = |err: &ToolError| encoded_size(err) <= max_bytes;
-    if fits(&full_err) {
-        return full_err;
+    let total_candidates = f.error.candidates.len();
+    // Only materialize the full candidate payload when it has a chance of fitting.
+    if raw_message
+        .len()
+        .saturating_mul(2)
+        .saturating_add(total_candidates.saturating_mul(40))
+        <= max_bytes
+    {
+        let full_err = ToolError::new("invalid-manchester", 400, raw_message).data(f.json());
+        if fits(&full_err) {
+            return full_err;
+        }
     }
-    let total_candidates = full
-        .get("candidates")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let reason = full
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("syntax");
-    let start = full.get("start").and_then(Value::as_u64).unwrap_or(0);
-    let end = full.get("end").and_then(Value::as_u64).unwrap_or(start);
+    let reason = f.error.kind.as_str();
+    let (start, end) = f.error.span.utf16(&f.text);
     let make_with_msg = |msg: &str, cands: Vec<Value>, truncated: bool| {
         let mut d = json!({
             "error": msg,
@@ -257,25 +268,40 @@ fn bounded_manchester_error(
             }
         }
     };
-    if let Some(all) = full.get("candidates").and_then(Value::as_array) {
-        // Size candidates incrementally against the truncated base envelope so we do not
-        // re-clone and re-serialize the prefix on every candidate.
+    if total_candidates > 0 {
+        // Each candidate appears twice in `encoded_size`: once as plain JSON in `meta`
+        // and once as JSON-escaped text embedded in `ToolError::text()`. Build entries
+        // directly from `&f.error.candidates` so discarded candidates are never cloned.
         let base_truncated = encoded_size(&make_with_msg(&short_msg, Vec::new(), true));
         let mut used = base_truncated;
         let mut kept = Vec::new();
-        for c in all {
-            let c_len = serde_json::to_vec(c).map_or(usize::MAX, |v| v.len());
-            let extra = c_len.saturating_add(usize::from(!kept.is_empty()));
+        for cand in &f.error.candidates {
+            let c_val = json!({
+                "iri": cand.entity.iri().as_str(),
+                "kind": cand.entity.kind().name(),
+                "label": cand.label,
+            });
+            let c_str = c_val.to_string();
+            let comma = usize::from(!kept.is_empty());
+            let extra = c_str
+                .len()
+                .saturating_add(json_escaped_bytes(&c_str))
+                .saturating_add(comma.saturating_mul(2));
             if used.saturating_add(extra) > max_bytes {
                 break;
             }
             used = used.saturating_add(extra);
-            kept.push(c.clone());
+            kept.push(c_val);
         }
-        let truncated = kept.len() < total_candidates;
-        let candidate_err = make_with_msg(&short_msg, kept, truncated);
-        if fits(&candidate_err) {
-            return candidate_err;
+        loop {
+            let truncated = kept.len() < total_candidates;
+            let candidate_err = make_with_msg(&short_msg, kept.clone(), truncated);
+            if fits(&candidate_err) {
+                return candidate_err;
+            }
+            if kept.pop().is_none() {
+                break;
+            }
         }
     }
     let fallback = make_with_msg(&short_msg, Vec::new(), total_candidates > 0);
@@ -1024,20 +1050,21 @@ impl Tools<'_> {
                 drop(receipt_reserve);
                 return Err(ontology_tool_error(e, &ctx, max_bytes));
             }
-            Ok(out) => {
-                drop(receipt_reserve);
-                out
-            }
+            Ok(out) => out,
         };
         let mut body = match classify_body(&ds.name, &out, &req, &renderer, &q) {
             Ok(body) => body,
             Err(_) if out.written.as_ref().is_some_and(|w| w.receipt.committed) => {
                 let w = out.written.as_ref().expect("checked");
+                drop(receipt_reserve);
                 return Ok(Outcome::Structured(compact_classify_write_receipt(
                     &ds.name, &out, w, &req,
                 )));
             }
-            Err(e) => return Err(ontology_tool_error(e, &ctx, max_bytes)),
+            Err(e) => {
+                drop(receipt_reserve);
+                return Err(ontology_tool_error(e, &ctx, max_bytes));
+            }
         };
         if let Some(w) = &out.written {
             if let Some(written_obj) = body.get_mut("written").and_then(Value::as_object_mut) {
@@ -1049,6 +1076,7 @@ impl Tools<'_> {
         } else {
             evidence_bytes(&body, max_bytes, &ctx)?;
         }
+        drop(receipt_reserve);
         Ok(Outcome::Structured(body))
     }
 
@@ -1130,9 +1158,17 @@ impl Tools<'_> {
             .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
         let vocab = match parsed_vocab {
             Some(v) => v,
-            None => handle
-                .vocabulary_admitted(&out.opened, &opts)
-                .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?,
+            None => {
+                let vocab_opts = sparkles::sparql::QueryOptions {
+                    max_memory_bytes: opts
+                        .max_memory_bytes
+                        .map(|limit| limit.saturating_sub(out.admitted_bytes())),
+                    ..opts.clone()
+                };
+                handle
+                    .vocabulary_admitted(&out.opened, &vocab_opts)
+                    .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?
+            }
         };
         let body = onto::wire::dl_query_body(&ds.name, &out, &req, &renderer, &vocab, limit);
         drop(vocab);

@@ -1609,3 +1609,257 @@ fn ontology_parse_budget_and_non_main_branch_budget() {
         "{branch_err:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn classify_write_task_poll_returns_compact_receipt_when_frame_budget_refuses() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let cfg = McpConfig {
+        allow_update: true,
+        ..McpConfig::default()
+    };
+    let server = writable_with(cfg.clone(), EL_ONTO);
+    let ds = server.state.get("t").unwrap();
+    let head_before = ds.dataset.head_commit().seq;
+
+    // Perform a real committed taxonomy write so head advances.
+    let committed = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_classify",
+        json!({"target": "http://ex.org/inferred", "nodes": true}),
+    )
+    .unwrap();
+    let actual_head = ds.dataset.head_commit().seq;
+    assert!(actual_head > head_before);
+    let compact = super::super::retained::bounded_committed_classify_receipt(&committed)
+        .expect("committed write yields compact receipt");
+
+    // Admit the committed result into a bounded `Preparation`, then consume the remaining
+    // headroom (as a large retained payload or saturated shared pool does) so
+    // `fresh_frame_budget` refuses when `tasks/get` polls the completed task.
+    let prep = sparkles::access::Preparation::new(sparkles::task::Control::none(), 65_536).unwrap();
+    let retained = super::super::retained::RetainedCallResult::from_structured_ref_with_fallback(
+        &committed,
+        &prep,
+        true,
+        Some(compact.clone()),
+    )
+    .unwrap();
+    let blocker_budget = sparkles::sparql::output::NativeBudget::from_preparation(&prep).unwrap();
+    let mut blockers = Vec::new();
+    while let Ok(r) = blocker_budget.reserve(64) {
+        blockers.push(r);
+    }
+    assert!(
+        retained
+            .fresh_frame_budget(sparkles::task::Control::none())
+            .is_err(),
+        "precondition: fresh_frame_budget must refuse for this test"
+    );
+
+    // Register the completed retained result in the real task registry, then poll it
+    // through `Adapter::get_task` over a real stdio transport with `ResponseSlot`.
+    let owner = crate::auth::Principal::local().access_id();
+    let work = tokio::spawn(async move { super::super::tasks::TaskOutcome::Retained(retained) });
+    let task_id = server
+        .shared
+        .tasks
+        .try_start_retained(
+            owner,
+            work,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        )
+        .ok()
+        .expect("task started")
+        .task_id;
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_io);
+    let serve_handle = tokio::spawn(super::super::adapter::serve(
+        super::super::adapter::Adapter::new(server),
+        sr,
+        sw,
+    ));
+    let (cr, mut cw) = tokio::io::split(client_io);
+    let mut lines = BufReader::new(cr).lines();
+
+    let mut completed_reply = None;
+    for poll_id in 1..=20u64 {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": poll_id,
+            "method": "tasks/get",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "extensions": { "io.modelcontextprotocol/tasks": {} }
+                    }
+                },
+                "taskId": task_id
+            }
+        });
+        let mut s = serde_json::to_string(&req).unwrap();
+        s.push('\n');
+        cw.write_all(s.as_bytes()).await.unwrap();
+        cw.flush().await.unwrap();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert!(
+            reply.get("error").is_none(),
+            "tasks/get must never return a protocol error for a committed classify write: {reply}"
+        );
+        if reply["result"]["status"] == "completed" {
+            completed_reply = Some(reply);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let reply = completed_reply.expect("task completed");
+    let structured = &reply["result"]["result"]["structuredContent"];
+    assert_eq!(structured["written"]["committed"], true, "{reply}");
+    assert_eq!(structured["written"]["commit"], actual_head, "{reply}");
+    assert_eq!(structured["truncated"], true, "{reply}");
+
+    drop(blockers);
+    drop(cw);
+    drop(lines);
+    let _ = serve_handle.await;
+}
+
+#[test]
+fn functional_and_json_dl_query_enforce_combined_answer_and_vocab_local_cap() {
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         ex:partOf a owl:ObjectProperty .\n",
+    );
+    for i in 0..80 {
+        ttl.push_str(&format!(
+            "ex:Class{i:03} a owl:Class ; rdfs:label \"Biological entity number {i:03} with descriptive label\" ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:partOf ; owl:someValuesFrom ex:Class000 ] .\n"
+        ));
+    }
+    // Pool-free server (`pool: None`) so local `query_memory_bytes` is the sole cap.
+    let base_server = writable_with(McpConfig::default(), &ttl);
+    let ds = base_server.state.get("t").unwrap();
+    let handle = ds.dataset.ontology();
+    let req = sparkles::handles::ontology::OntologyRequest::default();
+    let probe_pool = sparkles::sparql::pool::QueryPool::new(128 << 20);
+    let probe_grant = Arc::new(probe_pool.empty_grant());
+    let probe_opts = sparkles::sparql::QueryOptions {
+        grant: Some(probe_grant.clone()),
+        ..Default::default()
+    };
+    let opened = handle.open(&req, &probe_opts).unwrap();
+    let opened_bytes = probe_grant.used();
+    let unrestricted = sparkles::sparql::QueryOptions::default();
+    let vocab = handle.vocabulary_admitted(&opened, &unrestricted).unwrap();
+    let vocab_bytes = vocab.admitted_bytes();
+    let q = sparkles::handles::ontology::dl_query::DlQueryRequest::new(
+        sparkles::owl::ClassExpression::some(
+            sparkles::owl::ObjectProperty::new("http://ex.org/partOf"),
+            sparkles::owl::Class::new("http://ex.org/Class000"),
+        ),
+    );
+    let answer = handle
+        .dl_query_opened_admitted(opened.clone(), &req, &q, &unrestricted)
+        .unwrap();
+    let answer_bytes = answer.admitted_bytes();
+    drop(vocab);
+    drop(answer);
+    drop(opened);
+    assert!(vocab_bytes > 0 && answer_bytes > 0);
+
+    // Choose a local cap where `opened + vocab` fits AND `opened + answer` fits,
+    // but `opened + answer + vocab` exceeds the cap.
+    let single_max = opened_bytes + vocab_bytes.max(answer_bytes);
+    let combined = opened_bytes + vocab_bytes + answer_bytes;
+    assert!(combined > single_max);
+    let cap = single_max + (combined - single_max) / 2;
+
+    let capped_server = McpServer::new(
+        base_server.state.clone(),
+        McpConfig {
+            query_memory_bytes: Some(cap),
+            ..McpConfig::default()
+        },
+    );
+
+    // Functional-style DL query must fail with budget-memory under the combined cap.
+    let fn_err = call_as(
+        &capped_server,
+        crate::auth::Principal::local(),
+        "ontology_dl_query",
+        json!({
+            "expression": "ObjectSomeValuesFrom(ex:partOf ex:Class000)",
+            "syntax": "functional"
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(fn_err.code.as_ref(), "budget-memory", "{fn_err:?}");
+
+    // JSON-form DL query must also fail with budget-memory under the combined cap.
+    let json_err = call_as(
+        &capped_server,
+        crate::auth::Principal::local(),
+        "ontology_dl_query",
+        json!({
+            "expression": {
+                "some": {
+                    "property": "http://ex.org/partOf",
+                    "filler": "http://ex.org/Class000"
+                }
+            }
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(json_err.code.as_ref(), "budget-memory", "{json_err:?}");
+}
+
+#[test]
+fn bounded_ambiguity_retains_fitting_candidates_at_1024_bytes() {
+    let mut ttl = String::from(
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n",
+    );
+    let label_51 = "a".repeat(51);
+    for i in 0..5 {
+        ttl.push_str(&format!(
+            "<http://ex.org/ns{i}/Dup> a owl:Class ; rdfs:label \"{label_51}\" .\n"
+        ));
+    }
+    let server = writable_with(
+        McpConfig {
+            max_bytes: 1024,
+            ..McpConfig::default()
+        },
+        &ttl,
+    );
+    let err = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "Dup"}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code.as_ref(), "invalid-manchester");
+    let encoded_total = serde_json::to_vec(&err.text()).unwrap().len()
+        + serde_json::to_vec(&err.meta()).unwrap().len();
+    assert!(
+        encoded_total <= 1024,
+        "bounded ambiguity exceeded 1024 bytes: {encoded_total}"
+    );
+    let meta = err.meta();
+    assert_eq!(meta["data"]["reason"], "ambiguous");
+    assert_eq!(meta["data"]["candidateCount"], 5);
+    assert_eq!(meta["data"]["candidatesTruncated"], true);
+    let kept = meta["data"]["candidates"].as_array().unwrap();
+    assert_eq!(
+        kept.len(),
+        2,
+        "must retain the 2 candidates that fit at 1024 bytes (total={encoded_total}): {meta}"
+    );
+}
