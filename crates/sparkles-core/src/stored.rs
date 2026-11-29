@@ -750,6 +750,30 @@ impl Catalog {
         }
     }
 
+    /// [`get`](Self::get) that waits for a catalog write, which holds the catalog while
+    /// it saves the file, only while `check` answers `Ok`, and answers its error
+    /// otherwise. A merge gate looks stored queries up this way under a branch writer.
+    pub fn get_until(
+        &self,
+        name: &str,
+        version: Option<u64>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<Stored>> {
+        let doc = loop {
+            check()?;
+            if let Some(doc) = self.doc.try_read_for(std::time::Duration::from_millis(20)) {
+                break doc;
+            }
+        };
+        let Some(e) = doc.queries.get(name) else {
+            return Ok(None);
+        };
+        Ok(match version {
+            None => e.versions.last().cloned(),
+            Some(v) => e.versions.iter().find(|s| s.version.version == v).cloned(),
+        })
+    }
+
     /// The kept versions of a query, newest first.
     pub fn versions(&self, name: &str) -> Option<Vec<Version>> {
         let doc = self.doc.read();

@@ -768,8 +768,9 @@ fn gate_json(
     gate_json_of(name, store, &required, deadline, cancel)
 }
 
-/// [`gate_json`] of the suites `required`.
-fn gate_json_of(
+/// [`gate_json`] of the suites `required`. A state assembled after the deadline or the
+/// cancel is not answered, whatever the reads found.
+pub(super) fn gate_json_of(
     name: &str,
     store: &sparkles::store::Store,
     required: &[sparkles::store::RequiredSuite],
@@ -777,6 +778,16 @@ fn gate_json_of(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> sparkles::Result<J> {
     use sparkles::gate::merge::{RunRecord, Staleness, read_suite_stopping};
+    let stopped = || -> sparkles::Result<()> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(sparkles::Error::Cancelled);
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(sparkles::Error::Timeout);
+        }
+        Ok(())
+    };
+    stopped()?;
     let snap = store.branch(name)?.snapshot();
     // a shapes graph that several suites read is digested once
     let mut staleness = Staleness::new(&snap, None, deadline, cancel);
@@ -812,6 +823,7 @@ fn gate_json_of(
             }))
         })
         .collect::<sparkles::Result<_>>()?;
+    stopped()?;
     Ok(json!({ "branch": name, "suites": suites }))
 }
 
@@ -2220,8 +2232,9 @@ fn refused_override(name: &str, op: &Op, o: &MergeOptions, dry_run: bool, e: Api
 
 /// The options of the preview that gives a dry run's merge fields: no dry run, and
 /// bound to the target the dry run wrote to and, when it ran a gate, to the source the
-/// verdict judged, so the fields and the verdict describe one candidate.
-fn bind_preview(
+/// verdict judged, so the fields and the verdict describe one candidate. The MCP
+/// `merge_branch` dry run binds its preview the same way.
+pub(crate) fn bind_preview(
     po: &mut MergeOptions,
     target_id: uuid::Uuid,
     target_head: u64,

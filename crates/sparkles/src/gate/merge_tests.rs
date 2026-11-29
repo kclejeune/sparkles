@@ -720,3 +720,290 @@ fn a_long_run_history_is_paged_to_its_end() {
     }
     assert_eq!(seen, (1..=40).collect::<Vec<u64>>());
 }
+
+/// A gate with the budget `bytes` for its reports.
+fn with_report_budget(ds: &Dataset, bytes: usize) {
+    ds.store().set_merge_gate(Some(std::sync::Arc::new(
+        super::merge::SuiteGate::new(ds.store().root()).with_budgets(super::merge::GateBudgets {
+            gate_report_bytes: bytes,
+            ..Default::default()
+        }),
+    )));
+}
+
+/// An unjudged suite's report is charged against the gate's budget like a judged one's:
+/// beside a judged suite with findings, two missing suites with long names are marked
+/// `gate-report-too-large` under some budget that holds the judged report, rather than
+/// each keeping its whole diagnostic outside the budget (C31).
+#[test]
+fn an_unjudged_report_is_charged_against_the_gate_budget() {
+    let (_dir, ds) = gated();
+    let mut required = ds.store().required_suites(MAIN).unwrap();
+    for n in 0..2 {
+        required.push(sparkles_core::store::RequiredSuite {
+            iri: format!("urn:example:missing:{n}:{}", "m".repeat(4000)),
+            revision: format!("sha256:{}", "b".repeat(64)),
+            inputs: Default::default(),
+        });
+    }
+    ds.store().set_required_suites(MAIN, &required).unwrap();
+    ds.branch("dev")
+        .unwrap()
+        .update(
+            "INSERT DATA { <urn:x1> a <urn:Bad> . <urn:x2> a <urn:Bad> . <urn:x3> a <urn:Bad> }",
+        )
+        .unwrap();
+    let codes = |bytes: usize| -> Vec<Option<String>> {
+        with_report_budget(&ds, bytes);
+        let e = ds.merge("dev", MAIN, &Default::default()).unwrap_err();
+        let Error::GateFailed(v) = &e else {
+            panic!("not refused by the gate: {e}");
+        };
+        v.suites.iter().map(|s| s.error.clone()).collect()
+    };
+    let large = Some("gate-report-too-large".to_string());
+    let missing = Some("suite-missing".to_string());
+    assert_eq!(codes(64 << 20), vec![None, missing.clone(), missing]);
+    let held = (0..200)
+        .map(|i| codes(i * 256))
+        .any(|c| c == vec![None, large.clone(), large.clone()]);
+    assert!(
+        held,
+        "no budget held the judged report without the unjudged ones"
+    );
+}
+
+/// The record a gate admits under its report budget is read back by a page of run
+/// history within the same budget: the gate charges the whole record, the report and
+/// the input digests it repeats, as the page charges it (C31).
+#[test]
+fn a_record_the_gate_admits_fits_the_history_budget() {
+    use sparkles_core::guard::{GateOptions, GateRecordContext, MergeGate};
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("ds")).unwrap();
+    let shapes: Vec<String> = (0..4)
+        .map(|n| format!("urn:example:shapes:{n}:{}", "s".repeat(1500)))
+        .collect();
+    let mut body = format!("<{SUITE}> a chk:Suite .\n");
+    for (n, g) in shapes.iter().enumerate() {
+        body.push_str(&format!(
+            "<{SUITE}> chk:check <{CHECK}-{n}> .
+             <{CHECK}-{n}> a chk:ShaclCheck ; chk:shapesGraph <{g}> .\n"
+        ));
+    }
+    let mut graphs = String::new();
+    for g in &shapes {
+        graphs.push_str(&format!(
+            "GRAPH <{g}> {{ <urn:shape> a sh:NodeShape ; sh:targetClass <urn:Person> ;
+               sh:property <urn:shape-name> . <urn:shape-name> sh:path <urn:name> ; sh:minCount 1 . }}\n"
+        ));
+    }
+    ds.update(&format!(
+        "PREFIX chk: <urn:x-sparkles:checks#>
+         PREFIX sh: <http://www.w3.org/ns/shacl#>
+         INSERT DATA {{ GRAPH <{SUITE}> {{ {body} }} {graphs}
+           <urn:alice> a <urn:Person> ; <urn:name> \"Alice\" . }}"
+    ))
+    .unwrap();
+    ds.set_branch_protected(MAIN, true).unwrap();
+    let required = require(ds.store(), MAIN, &[SUITE.to_string()]).unwrap();
+    assert_eq!(required[0].inputs.len(), 4);
+    let snap = std::sync::Arc::new(ds.store().snapshot());
+    let admitted = |bytes: usize| {
+        let gate = super::merge::SuiteGate::new(ds.store().root()).with_budgets(
+            super::merge::GateBudgets {
+                gate_report_bytes: bytes,
+                ..Default::default()
+            },
+        );
+        let v = gate
+            .check(&snap, &snap, &required, &GateOptions::default())
+            .unwrap();
+        v.passed.then_some((gate, v))
+    };
+    // the smallest budget that admits the passing suite, and the verdict it admitted
+    let (mut lo, mut hi) = (0usize, 1usize << 20);
+    assert!(admitted(hi).is_some());
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if admitted(mid).is_some() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let (gate, verdict) = admitted(hi).expect("admitted at the smallest budget");
+    // the records go into a dataset of their own, since the gated main takes merges only
+    let out = Dataset::open(dir.path().join("out")).unwrap();
+    let id = out.store().branch_id();
+    let at = sparkles_core::branch::NamedCommitRef {
+        branch: Some(MAIN.into()),
+        branch_id: id,
+        seq: 12_345,
+    };
+    let ctx = GateRecordContext {
+        source: at.clone(),
+        target: at,
+        at_millis: 1_790_000_000_000,
+    };
+    let quads = gate.record(&verdict, &ctx).unwrap();
+    let mut txn = out.store().write();
+    let mut labels = std::collections::HashMap::new();
+    for q in &quads {
+        let ids = txn.encode_quad(q, &mut labels).unwrap();
+        txn.insert(ids).unwrap();
+    }
+    txn.commit().unwrap();
+    let budget = super::merge::RunsBudget {
+        page_bytes: usize::MAX,
+        merge_bytes: hi,
+    };
+    let read = |snap: &sparkles_core::store::Snapshot| {
+        super::merge::runs_page_within(snap, &id.to_string(), None, 10, budget, None, None).unwrap()
+    };
+    let page = read(&out.store().snapshot());
+    assert_eq!(
+        page.runs.len(),
+        1,
+        "the admitted record was passed over at {hi} bytes"
+    );
+    assert_eq!(page.runs[0].inputs.len(), 4);
+    // and once its terms are in the compacted vocabulary
+    out.compact().unwrap();
+    let page = read(&out.store().snapshot());
+    assert_eq!(page.runs.len(), 1, "after compaction, at {hi} bytes");
+}
+
+/// Write one run record of merge `parent` into the runs graph, with `extra` quads beside
+/// the ones a gate writes.
+fn write_run(
+    ds: &Dataset,
+    parent: u64,
+    report: oxrdf::Term,
+    extra: &[(oxrdf::NamedNode, oxrdf::Term)],
+) {
+    let id = ds.store().branch_id().to_string();
+    let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
+        sparkles_core::guard::RUNS_GRAPH,
+    ));
+    let chk = |l: &str| oxrdf::NamedNode::new_unchecked(format!("{}{l}", super::NS));
+    let s = oxrdf::NamedNode::new_unchecked(format!("urn:x-sparkles:checks:run:{id}:{parent}:0"));
+    let lit = |v: String| oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(v));
+    let mut txn = ds.store().write();
+    let mut labels = std::collections::HashMap::new();
+    let mut quads = vec![
+        (
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+            oxrdf::Term::NamedNode(chk("Run")),
+        ),
+        (chk("targetBranch"), lit(id.clone())),
+        (chk("parentCommit"), lit(parent.to_string())),
+        (chk("report"), report),
+    ];
+    quads.extend(extra.iter().cloned());
+    for (p, o) in quads {
+        let q = oxrdf::Quad::new(s.clone(), p, o, g.clone());
+        let ids = txn.encode_quad(&q, &mut labels).unwrap();
+        txn.insert(ids).unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+/// A page of run history charges a literal's datatype as well as its value, so a record
+/// whose report carries a long datatype IRI is passed over within a small budget, while
+/// quads of predicates a record does not use are not decoded or charged (C31).
+#[test]
+fn a_run_page_charges_every_term_it_keeps_and_skips_the_rest() {
+    use super::merge::{RunsBudget, runs_page_within};
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("ds")).unwrap();
+    let id = ds.store().branch_id().to_string();
+    let typed = oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+        "{}",
+        oxrdf::NamedNode::new_unchecked(format!("urn:type:{}", "t".repeat(10_000))),
+    ));
+    write_run(&ds, 1, typed, &[]);
+    let junk: Vec<(oxrdf::NamedNode, oxrdf::Term)> = (0..2_000)
+        .map(|n| {
+            (
+                oxrdf::NamedNode::new_unchecked(format!("urn:junk:{n}")),
+                oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("j".repeat(100))),
+            )
+        })
+        .collect();
+    let plain = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("{}"));
+    write_run(&ds, 2, plain, &junk);
+    // a term past the decode bound, twice the budget and 4 KiB, is refused before its
+    // decoding reserves it
+    let huge = oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+        "{}",
+        oxrdf::NamedNode::new_unchecked(format!("urn:type:{}", "h".repeat(40_000))),
+    ));
+    write_run(&ds, 3, huge, &[]);
+    let budget = RunsBudget {
+        page_bytes: usize::MAX,
+        merge_bytes: 5_000,
+    };
+    let check = |label: &str| {
+        let snap = ds.store().snapshot();
+        let page = runs_page_within(&snap, &id, None, 10, budget, None, None).unwrap();
+        let parents: Vec<u64> = page.runs.iter().map(|r| r.parent_commit).collect();
+        assert_eq!(
+            parents,
+            vec![2],
+            "{label}: the datatypes are charged, the junk is not"
+        );
+        assert_eq!(page.next, None, "{label}");
+        // one merge a page: the cursor moves past each merge passed over
+        let mut seen = Vec::new();
+        let mut after = None;
+        for _ in 0..5 {
+            let page = runs_page_within(&snap, &id, after, 1, budget, None, None).unwrap();
+            seen.push((
+                page.runs
+                    .iter()
+                    .map(|r| r.parent_commit)
+                    .collect::<Vec<_>>(),
+                page.next,
+            ));
+            match page.next {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![(vec![], Some(1)), (vec![2], Some(2)), (vec![], None)],
+            "{label}"
+        );
+    };
+    check("delta");
+    // and from the compacted vocabulary
+    ds.compact().unwrap();
+    check("compacted");
+}
+
+/// What a staleness pass remembers of the suites it read stays within its bound however
+/// many distinct suites a page names, and its answers stay right when it forgets (C31).
+#[test]
+fn a_staleness_pass_remembers_within_its_bound() {
+    let (_dir, ds) = gated();
+    let dev = ds.branch("dev").unwrap();
+    dev.update("INSERT DATA { <urn:x> a <urn:Good> }").unwrap();
+    ds.merge("dev", MAIN, &Default::default()).unwrap();
+    let snap = ds.store().snapshot();
+    let current = runs(&snap).unwrap().remove(0);
+    let cap = 4_096;
+    let mut stale = super::merge::Staleness::new(&snap, None, None, None).with_memo_bytes(cap);
+    for n in 0..64 {
+        let mut other = current.clone();
+        other.suite = format!("urn:example:gone:{n}:{}", "g".repeat(200));
+        assert_eq!(stale.of(&other).unwrap(), vec![other.suite.clone()]);
+        assert!(
+            stale.memo_bytes() <= cap,
+            "{} after {n}",
+            stale.memo_bytes()
+        );
+        assert!(stale.of(&current).unwrap().is_empty(), "after {n}");
+    }
+}

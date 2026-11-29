@@ -428,6 +428,8 @@ impl Store {
         target: &str,
         o: &MergeOptions,
     ) -> Result<MergeReport> {
+        // before any permit or lock, so a test hook can move a branch here
+        self.failpoint("merge-preview");
         match self.merge_inner(source, target, o, true)? {
             MergeOutcome::UpToDate(r) | MergeOutcome::Merged(r) => Ok(r),
             MergeOutcome::Conflicts(_) => unreachable!("a preview reports conflicts"),
@@ -1095,9 +1097,10 @@ pub(crate) fn check_options(o: &MergeOptions) -> Result<()> {
                 "a gate override records who overrides and why",
             ));
         }
-        if g.reason.len() > 4096 || g.checks.len() > 4096 {
+        if g.principal.len() > 4096 || g.reason.len() > 4096 || g.checks.len() > 4096 {
             return Err(branch::invalid_merge(
-                "a gate override's reason is at most 4096 bytes and it names at most 4096 checks",
+                "a gate override's principal and reason are each at most 4096 bytes and it \
+                 names at most 4096 checks",
             ));
         }
     }

@@ -404,6 +404,30 @@ impl Coordinator {
         }
     }
 
+    /// Wait under `o` until the group is idle with nothing queued, without leading a
+    /// fence. A head read under a merge's controls uses it, since a fence it led would
+    /// write and synchronize inline, past those controls, while the merge holds another
+    /// writer. Every queued commit is led by its own committer, which enqueues under the
+    /// writer, releases it and then waits on its ticket, which leads the fence without the
+    /// writer. A failed group answers as [`drain`](Self::drain) does.
+    pub fn await_led(&self, store: &Store, o: &crate::guard::WriteOptions) -> Result<()> {
+        store.failpoint("group-settling");
+        loop {
+            o.check()?;
+            let mut s = self.state.lock();
+            if s.failed {
+                if !s.busy() {
+                    return Err(Error::Poisoned);
+                }
+            } else if !s.busy() && s.queue.is_empty() {
+                return Ok(());
+            } else if o.no_wait {
+                return Err(Error::WriterBusy);
+            }
+            self.changed.wait_for(&mut s, Duration::from_millis(20));
+        }
+    }
+
     /// Seal exactly the ready prefix, write and synchronize it, and publish it after the
     /// prefix before it. Appends during the fence belong to the next fence.
     fn drive(&self, store: &Store, ticket: Option<&Ticket>) -> Result<bool> {
@@ -1355,6 +1379,80 @@ mod tests {
             "a no_wait write behind a running fence: {r:?}"
         );
         assert_eq!(s.snapshot().commit, seeded + 1);
+    }
+
+    fn within(ms: u64) -> crate::guard::WriteOptions {
+        crate::guard::WriteOptions {
+            deadline: Some(Instant::now() + Duration::from_millis(ms)),
+            ..Default::default()
+        }
+    }
+
+    /// A head read under a merge's controls never leads a queued prefix whose committer
+    /// has released the writer and not yet led it, since that fence would write and
+    /// synchronize past the read's deadline. It waits under its controls, and the
+    /// committer leads the fence while the read holds the writer (C31).
+    #[test]
+    fn a_controlled_head_read_never_leads_a_queued_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Store::open(&dir.path().join("db"), options()).unwrap());
+        insert(&s, "prior").unwrap();
+        let before = s.head_commit().seq;
+        let (hit, go) = pause(&s, "group-appended");
+        let first = {
+            let s = s.clone();
+            thread::spawn(move || insert(&s, "queued"))
+        };
+        hit.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r = s.head_commit_until(&within(200));
+        assert!(
+            matches!(r, Err(Error::Timeout)),
+            "the read led the queued fence: {r:?}"
+        );
+        assert_eq!(
+            s.snapshot().commit,
+            before,
+            "nothing was published by the read"
+        );
+        go.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap().commit.seq, before + 1);
+        assert_eq!(s.head_commit_until(&within(5_000)).unwrap().seq, before + 1);
+        // while the read waits holding the writer, the committer leads its own fence
+        let (hit, go) = pause(&s, "group-appended");
+        let second = {
+            let s = s.clone();
+            thread::spawn(move || insert(&s, "led-by-its-committer"))
+        };
+        hit.recv_timeout(Duration::from_secs(5)).unwrap();
+        let read = {
+            let s = s.clone();
+            thread::spawn(move || s.head_commit_until(&within(5_000)).map(|c| c.seq))
+        };
+        thread::sleep(Duration::from_millis(50));
+        go.send(()).unwrap();
+        assert_eq!(second.join().unwrap().unwrap().commit.seq, before + 2);
+        assert_eq!(read.join().unwrap().unwrap(), before + 2);
+    }
+
+    /// A head read under a merge's controls behind a fence that is already running ends
+    /// at its deadline, and answers the published head once the fence is done (C31).
+    #[test]
+    fn a_controlled_head_read_waits_out_an_active_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Store::open(&dir.path().join("db"), options()).unwrap());
+        insert(&s, "prior").unwrap();
+        let before = s.head_commit().seq;
+        let (hit, go) = pause(&s, "group-sealed");
+        let first = {
+            let s = s.clone();
+            thread::spawn(move || insert(&s, "fenced"))
+        };
+        hit.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r = s.head_commit_until(&within(200));
+        assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+        go.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap().commit.seq, before + 1);
+        assert_eq!(s.head_commit_until(&within(5_000)).unwrap().seq, before + 1);
     }
 
     fn pause(s: &Store, name: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {

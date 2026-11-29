@@ -5394,9 +5394,10 @@ impl Store {
                 break w;
             }
         };
-        // a pending group commit is waited for under the same controls, and a head the
-        // wait was stopped before is not answered
-        if self.drain_group(&mut w, Some(o)).is_err() {
+        // A pending group commit is waited for under the same controls, and a head the
+        // wait was stopped before is not answered. The read never leads the fence
+        // itself, which would write and synchronize past those controls.
+        if self.settle_group(&mut w, o).is_err() {
             o.check()?;
         }
         Ok(w.head)
@@ -6706,8 +6707,22 @@ impl Store {
         w: &mut WriterState,
         o: Option<&crate::guard::WriteOptions>,
     ) -> Result<()> {
+        self.finish_group(w, |group| group.drain(self, o))
+    }
+
+    /// [`drain_group`](Self::drain_group) that waits for the committers to lead their
+    /// fences ([`group::Coordinator::await_led`]) instead of leading one.
+    fn settle_group(&self, w: &mut WriterState, o: &crate::guard::WriteOptions) -> Result<()> {
+        self.finish_group(w, |group| group.await_led(self, o))
+    }
+
+    fn finish_group(
+        &self,
+        w: &mut WriterState,
+        wait: impl FnOnce(&group::Coordinator) -> Result<()>,
+    ) -> Result<()> {
         if let Some(group) = &self.group {
-            if let Err(e) = group.drain(self, o) {
+            if let Err(e) = wait(group) {
                 if group.failed() {
                     w.poisoned = true;
                     let durable = self.current.load().commit;

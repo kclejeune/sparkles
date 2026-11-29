@@ -686,37 +686,52 @@ fn a_gate_setting_never_reaches_a_replacement_branch() {
             revision: revision(),
             inputs: Default::default(),
         }];
-        let r = s.set_required_suites_with("rel", &Default::default(), |_| {
-            // under the old incarnation's writer, another thread replaces the branch
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            std::thread::scope(|scope| {
-                let (s, replacement) = (&s, &replacement);
-                let worker = scope.spawn(move || {
-                    let force = crate::branch::DeleteOptions {
-                        force: true,
-                        ..Default::default()
-                    };
-                    s.delete_branch_with("rel", &force).unwrap();
-                    s.create_branch("rel", &BranchOptions::default()).unwrap();
-                    s.set_branch_protected("rel", true).unwrap();
-                    s.set_required_suites("rel", replacement).unwrap();
-                    done_tx.send(()).unwrap();
-                });
-                done_rx
-                    .recv_timeout(std::time::Duration::from_secs(30))
-                    .expect("the replacement finished");
-                worker.join().unwrap();
+        // The replacement runs on a thread outside the setter, which signals it under
+        // the old incarnation's writer. A replacement that waited for that writer times
+        // the callback out, which then lets the writer go, so the test cannot hang.
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut timed_out = false;
+        let r = std::thread::scope(|scope| {
+            let (s2, replacement) = (&s, &replacement);
+            scope.spawn(move || {
+                if go_rx.recv().is_err() {
+                    return;
+                }
+                let force = crate::branch::DeleteOptions {
+                    force: true,
+                    ..Default::default()
+                };
+                s2.delete_branch_with("rel", &force).unwrap();
+                s2.create_branch("rel", &BranchOptions::default()).unwrap();
+                s2.set_branch_protected("rel", true).unwrap();
+                s2.set_required_suites("rel", replacement).unwrap();
+                let _ = done_tx.send(());
             });
-            Ok(if clear {
-                Vec::new()
-            } else {
-                vec![RequiredSuite {
-                    iri: SUITE.into(),
-                    revision: revision(),
-                    inputs: Default::default(),
-                }]
+            s.set_required_suites_with("rel", &Default::default(), |_| {
+                go_tx.send(()).unwrap();
+                if done_rx
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .is_err()
+                {
+                    timed_out = true;
+                    return Err(Error::Timeout);
+                }
+                Ok(if clear {
+                    Vec::new()
+                } else {
+                    vec![RequiredSuite {
+                        iri: SUITE.into(),
+                        revision: revision(),
+                        inputs: Default::default(),
+                    }]
+                })
             })
         });
+        assert!(
+            !timed_out,
+            "clear {clear}: the replacement waited for the old writer"
+        );
         let e = r.unwrap_err();
         assert!(matches!(e, Error::PreconditionFailed(_)), "{clear}: {e}");
         assert_eq!(

@@ -342,16 +342,20 @@ fn run_check(c: &Check, inputs: &Inputs<'_>, controls: &GateControls) -> CheckRe
 }
 
 /// Cut `m` to at most [`MAX_MESSAGE_BYTES`] at a character boundary, ending it with `…`.
-fn cut_message(m: &mut String) {
+/// The message keeps no allocation past its length.
+pub(super) fn cut_message(m: &mut String) {
     if m.len() <= MAX_MESSAGE_BYTES {
+        m.shrink_to_fit();
         return;
     }
     let mut end = MAX_MESSAGE_BYTES - '…'.len_utf8();
     while !m.is_char_boundary(end) {
         end -= 1;
     }
-    m.truncate(end);
-    m.push('…');
+    let mut cut = String::with_capacity(end + '…'.len_utf8());
+    cut.push_str(&m[..end]);
+    cut.push('…');
+    *m = cut;
 }
 
 fn within_deadline(
@@ -398,15 +402,18 @@ fn dispatch(c: &Check, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
 }
 
 fn result(c: &Check, outcome: Outcome, t0: Instant) -> CheckResult {
-    let (status, findings, code, mut messages, notes) = match outcome {
+    let (status, findings, code, mut messages, mut notes) = match outcome {
         Ok((0, m, notes)) => (Status::Passed, 0, None, m, notes),
         Ok((n, m, notes)) => (Status::Failed, n, None, m, notes),
         Err((code, m)) => (Status::Error, 0, Some(code), vec![m], Vec::new()),
     };
+    // the report keeps no capacity past what it is charged for
     messages.truncate(MAX_MESSAGES);
+    messages.shrink_to_fit();
     for m in &mut messages {
         cut_message(m);
     }
+    notes.shrink_to_fit();
     CheckResult {
         check: c.iri.clone(),
         kind: c.kind.type_name(),
@@ -725,11 +732,15 @@ fn diagnostics_check(_: Vec<String>, _: bool, _: &Inputs<'_>, _: &Bound<'_>) -> 
 /// The text of version `version` of stored query `name`, checked as a gate check runs
 /// it: the suite pins its digest, the catalog holds the version, it takes no parameters
 /// and its text has the pinned digest.
+///
+/// The catalog lookup waits for a catalog write only while `stop` answers `Ok`, and
+/// otherwise answers what `stop` answered.
 pub(super) fn resolve_stored(
     stored: Option<&crate::stored::Catalog>,
     name: &str,
     version: u64,
     digest: Option<&String>,
+    stop: &mut dyn FnMut() -> Result<(), (&'static str, String)>,
 ) -> Result<String, (&'static str, String)> {
     let Some(digest) = digest else {
         return Err((
@@ -745,12 +756,25 @@ pub(super) fn resolve_stored(
             "the dataset's stored queries are not available".to_string(),
         )
     })?;
-    let s = catalog.get(name, Some(version)).ok_or_else(|| {
-        (
-            "input-missing",
-            format!("no version {version} of the stored query {name:?}"),
-        )
-    })?;
+    let mut stopped = None;
+    let found = catalog.get_until(name, Some(version), &mut || {
+        stop().map_err(|e| {
+            stopped = Some(e);
+            sparkles_core::Error::Cancelled
+        })
+    });
+    let s = match found {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return Err((
+                "input-missing",
+                format!("no version {version} of the stored query {name:?}"),
+            ));
+        }
+        Err(e) => {
+            return Err(stopped.unwrap_or_else(|| ("input-missing", e.to_string())));
+        }
+    };
     if !s.definition.parameters.is_empty() {
         return Err((
             "input-invalid",
@@ -776,7 +800,9 @@ fn query(q: &Query, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
             name,
             version,
             digest,
-        } => resolve_stored(inputs.stored, name, *version, digest.as_ref())?,
+        } => resolve_stored(inputs.stored, name, *version, digest.as_ref(), &mut || {
+            bound.check()
+        })?,
     };
     bound.check()?;
     let opts = bound.query_options();
@@ -844,6 +870,36 @@ mod tests {
         );
         assert!(r.messages[0].ends_with('…'));
         assert_eq!(r.messages[1], "short");
+    }
+
+    /// A message cut to its limit keeps no more than the limit allocated, and one within
+    /// it keeps no spare capacity, so the report holds only what it is charged for.
+    #[test]
+    fn a_cut_message_keeps_no_allocation_past_its_limit() {
+        let check = Check {
+            iri: oxrdf::NamedNode::new_unchecked("urn:check"),
+            severity: Severity::Violation,
+            label: None,
+            kind: CheckKind::Query(Query::Inline("ASK {}".into())),
+        };
+        let long = "x".repeat(1 << 20);
+        let mut short = String::with_capacity(1 << 20);
+        short.push_str("short");
+        let r = result(
+            &check,
+            Ok((2, vec![long, short], Vec::new())),
+            Instant::now(),
+        );
+        assert!(
+            r.messages[0].capacity() <= MAX_MESSAGE_BYTES,
+            "{}",
+            r.messages[0].capacity()
+        );
+        assert!(
+            r.messages[1].capacity() <= MAX_MESSAGE_BYTES,
+            "{}",
+            r.messages[1].capacity()
+        );
     }
 
     #[test]

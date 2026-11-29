@@ -5313,7 +5313,7 @@ override covers it. An advisory check's error is reported in the suite's report 
 not change the verdict, and a blocking check that proved a violation before it stopped,
 such as diagnostics cut short after a finding, is a judged failure that an override can
 cover. The override records the caller's
-authenticated name and the reason. Changes to the required suites and accepted overrides
+authenticated name and the reason, each at most 4096 bytes. Changes to the required suites and accepted overrides
 are also written to the `sparkles::audit` log as `gate_requirement` and `gate_override`
 events, whether the merge answers at once or runs as a task with
 `Prefer: respond-async`. An override that does not merge writes a
@@ -5341,12 +5341,17 @@ row and produced-row limits and its query memory pool, and under the gate's own 
 of 2 GiB of query memory and 1 billion produced rows per check, whichever is lower. A
 check retains at most 100,000 results and 16 MiB of report while it runs. Its result
 keeps at most 20 messages of at most 4 KiB each. One gate holds at most 64 MiB of
-reports, and each result is charged against that budget as it is retained. A suite graph
+reports, and each result is charged against that budget as it is retained. Each suite is
+then charged the whole run record it writes, as a page of run history charges it, and a
+suite that could not be judged is charged its report too. A suite graph
 is read up to its 1 MiB limit and a shapes graph is digested up to 64 MiB of N-Triples.
-A check past one of its budgets ends with `budget-exceeded`. A suite whose results would
-pass the gate's report budget stops at that check and is left unjudged with
+A check past one of its budgets ends with `budget-exceeded`. A suite whose results or
+record would pass the gate's report budget is left unjudged with
 `gate-report-too-large`, and so is every later suite, which is not read. The gate reads
-stored queries from the dataset's open catalog.
+stored queries from the dataset's catalog, which it opens before a merge takes the
+writer lock, and a lookup that waits for a stored-query write stops at the check's
+bound. The heads a merge reads wait for a pending group commit under the merge's deadline
+and cancel, and they never write a commit group themselves.
 
 Each gated merge writes one run record per required suite into the graph
 `urn:x-sparkles:checks:runs` in the merge commit itself. A record names the suite and its
@@ -5358,8 +5363,11 @@ the records of the gated merges into the branch, oldest first, leaving out the r
 it inherited from its upstream. It answers one page of at least `limit` records (100 by
 default, at most 1,000) in whole merges, and `next`, when set, is the `after` parameter
 of the next page. A page ends after the merge that brings its decoded records past
-16 MiB, and the records of one merge past 80 MiB are passed over, since a gate keeps its
-reports within 64 MiB. The cursor still moves past such a merge. Only subjects named
+16 MiB, and the records of one merge past 80 MiB are passed over, since a gate charges
+each record as a page does and keeps them within 64 MiB, which leaves 16 MiB for the
+override's name and reason. The cursor still moves past such a merge. A page decodes
+only the properties a record uses, and it charges each literal its value, datatype and
+language. Only subjects named
 `urn:x-sparkles:checks:run:{branch}:{parent}:{i}`, with `i` below 32 in its plain form,
 are read as records. Each page scans the subjects of the whole runs graph, so its cost
 grows with the number of records the branch holds. A record is marked `stale` when the suite, a shapes graph or a pinned

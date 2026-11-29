@@ -20,7 +20,7 @@ use sparkles_core::guard::{
 use sparkles_core::index::{Key, Perm};
 use sparkles_core::store::{Chunk, RequiredSuite, Snapshot, Store};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -46,14 +46,17 @@ pub const DEFAULT_GATE_RESULTS: usize = 100_000;
 pub const DEFAULT_GATE_REPORT_BYTES: u64 = 16 << 20;
 
 /// The most bytes of suite reports one gate holds, unless the gate sets fewer. Each
-/// check's result is charged as it is retained. A suite whose results would pass it
-/// stops at that check and is left unjudged with `gate-report-too-large`, and so is
-/// every later suite, which is not read.
+/// check's result is charged as it is retained, and each suite is then charged the run
+/// record it writes, as a page of run history charges it. A suite whose results or
+/// record would pass it is left unjudged with `gate-report-too-large`, and so is every
+/// later suite, which is not read. The compact verdicts of those suites are set aside
+/// from the budget before the first suite runs.
 pub const MAX_GATE_REPORT_BYTES: usize = 64 << 20;
 
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const DCT_CREATED: &str = "http://purl.org/dc/terms/created";
 
@@ -67,16 +70,14 @@ pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The merge gate that runs gate suites with this crate's runner.
 pub struct SuiteGate {
-    /// the dataset directory, for its stored queries
-    root: Option<PathBuf>,
     /// the bound on the whole gate when the merge brings no earlier deadline
     gate_timeout: Duration,
     /// the bound on each check when the merge sets none
     check_timeout: Duration,
     /// the gate's own budgets for each check, which a merge's limits lower
     budgets: GateBudgets,
-    /// the dataset's open stored-query catalog (`None`: read from `root` when a suite
-    /// has a stored-query check)
+    /// the dataset's stored-query catalog, opened before any merge takes a writer
+    /// (`None`: a dataset in memory without one, whose stored-query checks cannot run)
     catalog: Option<Arc<sparkles_core::stored::Catalog>>,
 }
 
@@ -107,15 +108,25 @@ impl Default for GateBudgets {
 }
 
 impl SuiteGate {
-    /// A gate that reads stored queries from the dataset at `root`, with the default
-    /// bounds [`DEFAULT_GATE_TIMEOUT`] and [`DEFAULT_CHECK_TIMEOUT`].
+    /// A gate that reads stored queries from the catalog of the dataset at `root`, which
+    /// it opens now, so that a gated merge reads no file under the target's writer lock,
+    /// with the default bounds [`DEFAULT_GATE_TIMEOUT`] and [`DEFAULT_CHECK_TIMEOUT`].
+    /// The gate sees the stored queries as they were when it was made, which suits a
+    /// process that merges once, such as the CLI. A dataset that keeps its catalog open,
+    /// as [`crate::Dataset`] does, passes it with [`with_catalog`](Self::with_catalog) or
+    /// [`install_with_catalog`], so its gate sees each change.
     pub fn new(root: Option<&Path>) -> SuiteGate {
+        SuiteGate::with_stored(
+            root.map(|r| Arc::new(sparkles_core::stored::Catalog::open_or_broken(Some(r)))),
+        )
+    }
+
+    fn with_stored(catalog: Option<Arc<sparkles_core::stored::Catalog>>) -> SuiteGate {
         SuiteGate {
-            root: root.map(Path::to_path_buf),
             gate_timeout: DEFAULT_GATE_TIMEOUT,
             check_timeout: DEFAULT_CHECK_TIMEOUT,
             budgets: GateBudgets::default(),
-            catalog: None,
+            catalog,
         }
     }
 
@@ -184,9 +195,7 @@ pub fn install(store: &Store) {
 /// [`install`] with the dataset's open stored-query catalog, which a [`crate::Dataset`]
 /// passes once it has opened the catalog, so that a gated merge reads no file.
 pub fn install_with_catalog(store: &Store, catalog: Arc<sparkles_core::stored::Catalog>) {
-    store.set_merge_gate(Some(Arc::new(
-        SuiteGate::new(store.root()).with_catalog(catalog),
-    )));
+    store.set_merge_gate(Some(Arc::new(SuiteGate::with_stored(Some(catalog)))));
 }
 
 fn expired(deadline: Option<Instant>) -> bool {
@@ -390,9 +399,8 @@ pub fn read_suite_stopping(
 ) -> sparkles_core::Result<Result<Suite, Unjudged>> {
     let stop = Stop { deadline, cancel };
     let r = read_suite_until(snap, iri, stop);
-    if r.is_err() {
-        stop.check()?;
-    }
+    // a suite whose read ended after the stop is no answer either
+    stop.check()?;
     Ok(r)
 }
 
@@ -449,7 +457,8 @@ fn input_digests(
         .collect()
 }
 
-fn unjudged(r: &RequiredSuite, (code, message): Unjudged) -> SuiteVerdict {
+fn unjudged(r: &RequiredSuite, (code, mut message): Unjudged) -> SuiteVerdict {
+    super::run::cut_message(&mut message);
     SuiteVerdict {
         suite_iri: r.iri.clone(),
         revision: r.revision.clone(),
@@ -480,12 +489,8 @@ impl MergeGate for SuiteGate {
             cancel: opts.cancel.as_deref(),
         };
         stop.check()?;
-        // without the dataset's open catalog, the file is read once, and only for a
-        // suite with a stored-query check
-        let mut opened: Option<sparkles_core::stored::Catalog> = None;
         let controls = self.controls(opts, deadline);
         let timeout = Some(opts.timeout_per_check.unwrap_or(self.check_timeout));
-        let mut left = self.budgets.gate_report_bytes;
         let mut full = false;
         let too_large = |r: &RequiredSuite| {
             unjudged(
@@ -499,7 +504,33 @@ impl MergeGate for SuiteGate {
                 ),
             )
         };
+        // The compact verdict of every suite is set aside first, so a suite past the
+        // budget can always be answered. Every other verdict is charged the run record
+        // it writes against the rest.
+        let reserved = required
+            .iter()
+            .map(|r| record_bytes(&too_large(r)))
+            .fold(0usize, usize::saturating_add);
+        let mut left = self.budgets.gate_report_bytes.saturating_sub(reserved);
         let mut suites = Vec::with_capacity(required.len());
+        // a verdict whose record passes what is left becomes `gate-report-too-large`
+        let admit = |r: &RequiredSuite,
+                     v: SuiteVerdict,
+                     spent: usize,
+                     left: &mut usize,
+                     full: &mut bool| {
+            let more = record_bytes(&v).saturating_sub(spent);
+            match left.checked_sub(more) {
+                Some(rest) => {
+                    *left = rest;
+                    v
+                }
+                None => {
+                    *full = true;
+                    too_large(r)
+                }
+            }
+        };
         for r in required {
             stop.check()?;
             // once the reports fill the budget, the later suites are not read
@@ -512,22 +543,28 @@ impl MergeGate for SuiteGate {
                 Err(e) => {
                     // a read cut short by a cancel or the deadline is no verdict
                     stop.check()?;
-                    suites.push(unjudged(r, e));
+                    suites.push(admit(r, unjudged(r, e), 0, &mut left, &mut full));
                     continue;
                 }
             };
             let revision = suite.revision();
             if revision != r.revision {
-                suites.push(unjudged(
+                suites.push(admit(
                     r,
-                    (
-                        "suite-revision-mismatch",
-                        format!(
-                            "the gate suite <{}> is at revision {revision}, not the pinned {}; \
+                    unjudged(
+                        r,
+                        (
+                            "suite-revision-mismatch",
+                            format!(
+                                "the gate suite <{}> is at revision {revision}, not the pinned {}; \
                              require it again to pin the new revision",
-                            r.iri, r.revision
+                                r.iri, r.revision
+                            ),
                         ),
                     ),
+                    0,
+                    &mut left,
+                    &mut full,
                 ));
                 continue;
             }
@@ -535,7 +572,13 @@ impl MergeGate for SuiteGate {
                 Ok(i) => i,
                 Err(e) => {
                     stop.check()?;
-                    suites.push(unjudged(r, ("suite-invalid", e)));
+                    suites.push(admit(
+                        r,
+                        unjudged(r, ("suite-invalid", e)),
+                        0,
+                        &mut left,
+                        &mut full,
+                    ));
                     continue;
                 }
             };
@@ -549,41 +592,32 @@ impl MergeGate for SuiteGate {
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                suites.push(unjudged(
+                suites.push(admit(
                     r,
-                    (
-                        "suite-input-changed",
-                        format!(
-                            "the inputs of the gate suite <{}> are not the ones pinned with it \
+                    unjudged(
+                        r,
+                        (
+                            "suite-input-changed",
+                            format!(
+                                "the inputs of the gate suite <{}> are not the ones pinned with it \
                              (changed: {}); require it again to pin them",
-                            r.iri,
-                            changed
-                                .iter()
-                                .map(|g| format!("<{g}>"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                                r.iri,
+                                changed
+                                    .iter()
+                                    .map(|g| format!("<{g}>"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
                         ),
                     ),
+                    0,
+                    &mut left,
+                    &mut full,
                 ));
                 continue;
             }
-            let stored = match &self.catalog {
-                Some(c) => Some(&**c),
-                None if suite
-                    .checks()
-                    .iter()
-                    .any(|c| matches!(c.kind, CheckKind::Query(super::Query::Stored { .. }))) =>
-                {
-                    if opened.is_none() {
-                        opened = Some(sparkles_core::stored::Catalog::open_or_broken(
-                            self.root.as_deref(),
-                        ));
-                        stop.check()?;
-                    }
-                    opened.as_ref()
-                }
-                None => None,
-            };
+            let stored = self.catalog.as_deref();
+            let before = left;
             // the suite's header and its inputs, then each result as it is retained
             let header = json_len(&serde_json::json!({
                 "suite": r.iri,
@@ -624,7 +658,7 @@ impl MergeGate for SuiteGate {
                 .failed()
                 .find(|c| c.status == super::Status::Error)
                 .map(|c| c.code.unwrap_or("check-error").to_string());
-            suites.push(SuiteVerdict {
+            let verdict = SuiteVerdict {
                 suite_iri: r.iri.clone(),
                 revision: r.revision.clone(),
                 passed: report.passed(),
@@ -634,7 +668,11 @@ impl MergeGate for SuiteGate {
                     .collect(),
                 error,
                 report_json: json,
-            });
+            };
+            drop(report);
+            // the results were charged as they were retained, and the rest of the
+            // record now
+            suites.push(admit(r, verdict, before - left, &mut left, &mut full));
         }
         Ok(GateVerdict {
             passed: suites.iter().all(|s| s.passed),
@@ -650,67 +688,144 @@ impl MergeGate for SuiteGate {
         verdict: &GateVerdict,
         ctx: &GateRecordContext,
     ) -> sparkles_core::Result<Vec<Quad>> {
-        let g = GraphName::NamedNode(NamedNode::new_unchecked(RUNS_GRAPH));
-        let chk = |local: &str| NamedNode::new_unchecked(format!("{}{local}", super::NS));
-        let int =
-            |n: u64| Term::Literal(Literal::new_typed_literal(n.to_string(), nn(XSD_INTEGER)));
-        let text = |s: &str| Term::Literal(Literal::new_simple_literal(s));
         let mut out = Vec::new();
         for (i, s) in verdict.suites.iter().enumerate() {
-            let run = NamedNode::new_unchecked(format!(
-                "urn:x-sparkles:checks:run:{}:{}:{i}",
-                ctx.target.branch_id, ctx.target.seq
-            ));
-            let mut add = |p: NamedNode, o: Term| {
-                out.push(Quad::new(run.clone(), p, o, g.clone()));
-            };
-            add(nn(RDF_TYPE), chk("Run").into());
-            add(
-                chk("suite"),
-                Term::NamedNode(
-                    NamedNode::new(&s.suite_iri)
-                        .map_err(|e| sparkles_core::Error::invalid(format!("suite IRI: {e}")))?,
-                ),
-            );
-            add(chk("revision"), text(&s.revision));
-            add(
-                chk("passed"),
-                Term::Literal(Literal::new_typed_literal(
-                    s.passed.to_string(),
-                    nn(XSD_BOOLEAN),
-                )),
-            );
-            add(chk("sourceBranch"), text(&ctx.source.branch_id.to_string()));
-            add(chk("sourceCommit"), int(ctx.source.seq));
-            add(chk("targetBranch"), text(&ctx.target.branch_id.to_string()));
-            add(chk("parentCommit"), int(ctx.target.seq));
-            add(chk("report"), text(&s.report_json.to_string()));
-            if let Some(inputs) = s.report_json.get("inputs").and_then(|i| i.as_object()) {
-                for (graph, digest) in inputs {
-                    if let Some(d) = digest.as_str() {
-                        add(chk("input"), text(&format!("{graph} {d}")));
-                    }
-                }
-            }
-            add(
-                nn(DCT_CREATED),
-                Term::Literal(Literal::new_typed_literal(
-                    sparkles_core::commit::rfc3339_ms(ctx.at_millis),
-                    nn(XSD_DATETIME),
-                )),
-            );
-            if let Some(o) = verdict.overridden.as_ref().filter(|_| !s.passed) {
-                add(chk("overriddenBy"), text(&o.principal));
-                add(chk("overrideReason"), text(&o.reason));
-                for c in &s.blocked {
-                    if let Ok(c) = NamedNode::new(c) {
-                        add(chk("overriddenCheck"), c.into());
-                    }
-                }
-            }
+            let overridden = verdict.overridden.as_ref().filter(|_| !s.passed);
+            out.extend(suite_record(i, s, overridden, ctx)?);
         }
         Ok(out)
     }
+}
+
+/// The quads of the run record of suite `s`, the `i`th of its merge.
+fn suite_record(
+    i: usize,
+    s: &SuiteVerdict,
+    overridden: Option<&GateOverride>,
+    ctx: &GateRecordContext,
+) -> sparkles_core::Result<Vec<Quad>> {
+    let g = GraphName::NamedNode(NamedNode::new_unchecked(RUNS_GRAPH));
+    let chk = |local: &str| NamedNode::new_unchecked(format!("{}{local}", super::NS));
+    let int = |n: u64| Term::Literal(Literal::new_typed_literal(n.to_string(), nn(XSD_INTEGER)));
+    let text = |s: &str| Term::Literal(Literal::new_simple_literal(s));
+    let mut out = Vec::new();
+    let run = NamedNode::new_unchecked(format!(
+        "urn:x-sparkles:checks:run:{}:{}:{i}",
+        ctx.target.branch_id, ctx.target.seq
+    ));
+    let mut add = |p: NamedNode, o: Term| {
+        out.push(Quad::new(run.clone(), p, o, g.clone()));
+    };
+    add(nn(RDF_TYPE), chk("Run").into());
+    add(
+        chk("suite"),
+        Term::NamedNode(
+            NamedNode::new(&s.suite_iri)
+                .map_err(|e| sparkles_core::Error::invalid(format!("suite IRI: {e}")))?,
+        ),
+    );
+    add(chk("revision"), text(&s.revision));
+    add(
+        chk("passed"),
+        Term::Literal(Literal::new_typed_literal(
+            s.passed.to_string(),
+            nn(XSD_BOOLEAN),
+        )),
+    );
+    add(chk("sourceBranch"), text(&ctx.source.branch_id.to_string()));
+    add(chk("sourceCommit"), int(ctx.source.seq));
+    add(chk("targetBranch"), text(&ctx.target.branch_id.to_string()));
+    add(chk("parentCommit"), int(ctx.target.seq));
+    add(chk("report"), text(&s.report_json.to_string()));
+    if let Some(inputs) = s.report_json.get("inputs").and_then(|i| i.as_object()) {
+        for (graph, digest) in inputs {
+            if let Some(d) = digest.as_str() {
+                add(chk("input"), text(&format!("{graph} {d}")));
+            }
+        }
+    }
+    add(
+        nn(DCT_CREATED),
+        Term::Literal(Literal::new_typed_literal(
+            sparkles_core::commit::rfc3339_ms(ctx.at_millis),
+            nn(XSD_DATETIME),
+        )),
+    );
+    if let Some(o) = overridden {
+        add(chk("overriddenBy"), text(&o.principal));
+        add(chk("overrideReason"), text(&o.reason));
+        for c in &s.blocked {
+            if let Ok(c) = NamedNode::new(c) {
+                add(chk("overriddenCheck"), c.into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The bytes a page of run history charges for the quad of predicate `p` and object
+/// `o`, or `None` for an object it does not keep.
+fn quad_bytes(p: &str, o: &Term) -> Option<usize> {
+    let object = match o {
+        Term::Literal(l) => l
+            .value()
+            .len()
+            .saturating_add(l.datatype().as_str().len())
+            .saturating_add(l.language().map_or(0, str::len)),
+        Term::NamedNode(n) => n.as_str().len(),
+        _ => return None,
+    };
+    Some(
+        RUN_QUAD_BYTES
+            .saturating_add(p.len())
+            .saturating_add(object),
+    )
+}
+
+/// The bytes a typed value that the store keeps inline, such as a commit number or a
+/// timestamp, is charged beyond its written form, since it can decode to a longer
+/// canonical form.
+const INLINE_TERM_SLACK: usize = 32;
+
+/// The bytes a page of run history charges at most for the record of `s`. The record is
+/// built with the widest context a merge can give it, and every blocked check is
+/// charged the `chk:overriddenCheck` quad an override would add. An override's
+/// principal and reason are not charged, and [`MAX_RUN_MERGE_BYTES`] leaves room for
+/// them.
+fn record_bytes(s: &SuiteVerdict) -> usize {
+    let widest = sparkles_core::branch::NamedCommitRef {
+        branch: None,
+        branch_id: uuid::Uuid::nil(),
+        seq: u64::MAX,
+    };
+    let ctx = GateRecordContext {
+        source: widest.clone(),
+        target: widest,
+        // the last millisecond of the year 9999, the widest timestamp of four digits
+        at_millis: 253_402_300_799_999,
+    };
+    let Ok(quads) = suite_record(0, s, None, &ctx) else {
+        return usize::MAX;
+    };
+    let typed = |o: &Term| matches!(o, Term::Literal(l) if l.datatype().as_str() != XSD_STRING && l.language().is_none());
+    let check = format!("{}overriddenCheck", super::NS);
+    quads
+        .iter()
+        .filter_map(|q| {
+            quad_bytes(q.predicate.as_str(), &q.object).map(|n| {
+                n.saturating_add(if typed(&q.object) {
+                    INLINE_TERM_SLACK
+                } else {
+                    0
+                })
+            })
+        })
+        .chain(s.blocked.iter().map(|c| {
+            RUN_QUAD_BYTES
+                .saturating_add(check.len())
+                .saturating_add(c.len())
+        }))
+        .fold(0, usize::saturating_add)
 }
 
 fn nn(iri: &str) -> NamedNode {
@@ -914,9 +1029,12 @@ pub const MAX_RUNS_PAGE: usize = 1000;
 /// end of the merge that passes them. A page holds at least one whole merge.
 pub const MAX_RUNS_PAGE_BYTES: usize = 16 << 20;
 
-/// The most bytes of decoded run records of one merge. A gate keeps its reports within
-/// [`MAX_GATE_REPORT_BYTES`], so a merge's records fit. Records past it are passed over
-/// as records a gate cannot have written, and the next page starts after that merge.
+/// The most bytes of decoded run records of one merge. A gate under the default budgets
+/// charges each record as a page charges it and keeps them within
+/// [`MAX_GATE_REPORT_BYTES`], so a merge's records fit. The 16 MiB beyond it hold an
+/// override's principal and reason, each at most 4096 bytes, on every record. Records
+/// past it are passed over as records a gate cannot have written, and the next page
+/// starts after that merge.
 pub const MAX_RUN_MERGE_BYTES: usize = MAX_GATE_REPORT_BYTES + (16 << 20);
 
 /// The bytes each decoded quad of a run record is charged at least.
@@ -1057,6 +1175,7 @@ pub fn runs_page_within(
         },
     )?;
     let found: Vec<(u64, u64, u64)> = found.into_iter().collect();
+    let predicates = RunPredicates::of(snap);
     // whole merges: the page ends at a parent commit
     let mut end = found.len().min(limit);
     while end < found.len() && end > 0 && found[end].0 == found[end - 1].0 {
@@ -1081,10 +1200,11 @@ pub fn runs_page_within(
         let mut merge_bytes = 0usize;
         let mut over = false;
         let start = out.len();
-        for &(_, _, sid) in &found[i..group_end] {
+        for &(parent, index, sid) in &found[i..group_end] {
             stop.check()?;
             let left = budget.merge_bytes.saturating_sub(merge_bytes);
-            match decode_run(snap, g.0, sid, left, stop)? {
+            let iri = format!("{prefix}{parent}:{index}");
+            match decode_run(snap, g.0, sid, iri, &predicates, left, stop)? {
                 Some((r, n)) => {
                     merge_bytes += n;
                     if r.target_branch == branch_id {
@@ -1109,20 +1229,71 @@ pub fn runs_page_within(
     Ok(RunsPage { runs: out, next })
 }
 
-/// The run record of subject `sid` of graph `g` and the bytes it was charged, or `None`
-/// once it would be charged more than `left`. A subject that holds no run record
-/// decodes to a default record, which names no branch.
+/// The ids of the predicates a run record holds, which a page resolves once. A quad with
+/// another predicate is passed over without its object being decoded.
+struct RunPredicates(Vec<(u64, String)>);
+
+impl RunPredicates {
+    fn of(snap: &Snapshot) -> RunPredicates {
+        let chk = [
+            "suite",
+            "revision",
+            "passed",
+            "sourceBranch",
+            "sourceCommit",
+            "targetBranch",
+            "parentCommit",
+            "report",
+            "input",
+            "overriddenBy",
+            "overrideReason",
+            "overriddenCheck",
+        ]
+        .map(|l| format!("{}{l}", super::NS));
+        RunPredicates(
+            [RDF_TYPE.to_string(), DCT_CREATED.to_string()]
+                .into_iter()
+                .chain(chk)
+                .filter_map(|p| Some((snap.lookup_iri(&p)?.0, p)))
+                .collect(),
+        )
+    }
+
+    fn get(&self, id: u64) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, p)| p.as_str())
+    }
+}
+
+/// The bytes past twice what is left of a page's budget that one term's decoding may
+/// reserve before the term is refused. Decoding reserves at most the term's own stored
+/// key: a delta term reserves its key's length, and the vocabulary grows its scratch
+/// exactly to the prefix and suffix of the wanted key, never to a neighbour's. The key
+/// holds the value, the datatype and the language with a few bytes of tags, so the
+/// bound never refuses a term that a page would keep.
+const TERM_SCRATCH_SLACK: usize = 4096;
+
+/// The run record of subject `sid` of graph `g`, named `iri`, and the bytes it was
+/// charged, or `None` once it would be charged more than `left`. Only the quads of
+/// `predicates` are decoded, and only their literal and IRI objects are kept, each
+/// charged [`quad_bytes`]. A term is refused before its decoding reserves more than
+/// twice `left`. A subject that holds no run record decodes to a default record, which
+/// names no branch.
 fn decode_run(
     snap: &Snapshot,
     g: u64,
     sid: u64,
+    iri: String,
+    predicates: &RunPredicates,
     left: usize,
     stop: Stop<'_>,
 ) -> sparkles_core::Result<Option<(RunRecord, usize)>> {
-    let mut iri = None;
     let mut props: Vec<(String, Term)> = Vec::new();
     let mut charged = 0usize;
     let mut over = false;
+    let scratch = left.saturating_mul(2).saturating_add(TERM_SCRATCH_SLACK);
     snap.scan_checked(
         Perm::Gspo,
         &[g, sid],
@@ -1130,26 +1301,45 @@ fn decode_run(
         |c| {
             let mut add = |k: Key| -> sparkles_core::Result<bool> {
                 let q = Perm::Gspo.to_quad(&k);
-                let q = snap.quad_to_terms(&q).ok_or_else(|| {
-                    sparkles_core::Error::invalid(format!("cannot decode quad {q:?}"))
-                })?;
-                let object = match &q.object {
-                    Term::Literal(l) => l.value().len(),
-                    Term::NamedNode(n) => n.as_str().len(),
-                    _ => 0,
+                let Some(p) = predicates.get(q[1].0) else {
+                    return Ok(true);
                 };
-                charged = charged
-                    .saturating_add(RUN_QUAD_BYTES)
-                    .saturating_add(q.predicate.as_str().len())
-                    .saturating_add(object);
+                if charged.saturating_add(RUN_QUAD_BYTES + p.len()) > left {
+                    over = true;
+                    return Ok(false);
+                }
+                let mut refused = false;
+                let term = snap.term_controlled(
+                    q[2],
+                    &mut |n| {
+                        if n > scratch {
+                            refused = true;
+                            return Err(sparkles_core::Error::invalid(
+                                "a run record term past the page's budget",
+                            ));
+                        }
+                        Ok(())
+                    },
+                    &mut || stop.check(),
+                );
+                let term = match term {
+                    Ok(Some(t)) => t,
+                    Ok(None) => return Ok(true),
+                    Err(_) if refused => {
+                        over = true;
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                };
+                let Some(n) = quad_bytes(p, &term) else {
+                    return Ok(true);
+                };
+                charged = charged.saturating_add(n);
                 if charged > left {
                     over = true;
                     return Ok(false);
                 }
-                if let oxrdf::NamedOrBlankNode::NamedNode(s) = q.subject {
-                    iri.get_or_insert_with(|| s.into_string());
-                }
-                props.push((q.predicate.into_string(), q.object));
+                props.push((p.to_string(), term));
                 Ok(true)
             };
             match c {
@@ -1169,8 +1359,7 @@ fn decode_run(
         return Ok(None);
     }
     Ok(Some((
-        iri.and_then(|iri| decode_record(iri, &props))
-            .unwrap_or_default(),
+        decode_record(iri, &props).unwrap_or_default(),
         charged,
     )))
 }
@@ -1185,14 +1374,42 @@ pub fn stale_inputs(record: &RunRecord, snap: &Snapshot) -> Vec<String> {
         .unwrap_or_else(|_| vec![record.suite.clone()])
 }
 
+/// The most bytes of what a [`Staleness`] remembers of the suites and input graphs it
+/// read, past which it forgets them and reads them again when a later record names them.
+pub const MAX_STALENESS_MEMO_BYTES: usize = 16 << 20;
+
+/// What the staleness of a record needs of its suite: its revision, the input graphs it
+/// reads, and the checks whose pinned stored query no longer resolves.
+struct SuiteFacts {
+    revision: String,
+    inputs: Vec<String>,
+    unresolved: Vec<String>,
+}
+
+impl SuiteFacts {
+    fn bytes(&self) -> usize {
+        self.revision.len()
+            + self
+                .inputs
+                .iter()
+                .chain(&self.unresolved)
+                .map(|s| s.len() + 24)
+                .sum::<usize>()
+            + 64
+    }
+}
+
 /// The staleness of run records against one state, which reads each suite and digests
-/// each input graph once however many records name it.
+/// each input graph once however many records name it, within
+/// [`MAX_STALENESS_MEMO_BYTES`] of what it remembers.
 pub struct Staleness<'a> {
     snap: &'a Snapshot,
     stored: Option<&'a crate::stored::Catalog>,
     stop: Stop<'a>,
-    suites: BTreeMap<String, Option<Suite>>,
+    suites: BTreeMap<String, Option<SuiteFacts>>,
     digests: BTreeMap<String, Option<String>>,
+    memo_bytes: usize,
+    memo_cap: usize,
 }
 
 impl<'a> Staleness<'a> {
@@ -1211,54 +1428,133 @@ impl<'a> Staleness<'a> {
             stop: Stop { deadline, cancel },
             suites: BTreeMap::new(),
             digests: BTreeMap::new(),
+            memo_bytes: 0,
+            memo_cap: MAX_STALENESS_MEMO_BYTES,
         }
+    }
+
+    /// The same staleness remembering at most `bytes` of what it read.
+    pub fn with_memo_bytes(mut self, bytes: usize) -> Staleness<'a> {
+        self.memo_cap = bytes;
+        self
+    }
+
+    /// The bytes of what it remembers now.
+    pub fn memo_bytes(&self) -> usize {
+        self.memo_bytes
+    }
+
+    /// Make room for an entry of `bytes`: `false` when it is larger than the whole memo
+    /// and is not remembered, and otherwise the memo is forgotten when it would pass
+    /// its bound.
+    fn room(&mut self, bytes: usize) -> bool {
+        if bytes > self.memo_cap {
+            return false;
+        }
+        if self.memo_bytes.saturating_add(bytes) > self.memo_cap {
+            self.suites.clear();
+            self.digests.clear();
+            self.memo_bytes = 0;
+        }
+        self.memo_bytes += bytes;
+        true
+    }
+
+    /// The facts of the suite `iri`, or `None` when it is missing or invalid. `Err` when
+    /// the reads were stopped.
+    fn facts(&self, iri: &str) -> sparkles_core::Result<Option<SuiteFacts>> {
+        let Ok(suite) = read_suite_until(self.snap, iri, self.stop) else {
+            self.stop.check()?;
+            return Ok(None);
+        };
+        self.stop.check()?;
+        let mut unresolved = Vec::new();
+        if let Some(catalog) = self.stored {
+            for c in suite.checks() {
+                if let CheckKind::Query(super::Query::Stored {
+                    name,
+                    version,
+                    digest,
+                }) = &c.kind
+                {
+                    let mut stopped = None;
+                    let r = super::run::resolve_stored(
+                        Some(catalog),
+                        name,
+                        *version,
+                        digest.as_ref(),
+                        &mut || {
+                            self.stop.check().map_err(|e| {
+                                stopped = Some(e);
+                                ("stopped", String::new())
+                            })
+                        },
+                    );
+                    // a lookup the stop ended is no answer, never a stale check
+                    if let Some(e) = stopped {
+                        return Err(e);
+                    }
+                    if r.is_err() {
+                        unresolved.push(c.iri.as_str().to_string());
+                    }
+                }
+            }
+        }
+        Ok(Some(SuiteFacts {
+            revision: suite.revision(),
+            inputs: input_graphs(&suite),
+            unresolved,
+        }))
     }
 
     /// The inputs of `record` that the state holds differently, as [`stale_inputs`]
     /// gives them. `Err` when the reads were stopped.
     pub fn of(&mut self, record: &RunRecord) -> sparkles_core::Result<Vec<String>> {
         self.stop.check()?;
-        let (snap, stop) = (self.snap, self.stop);
-        let suite = self
-            .suites
-            .entry(record.suite.clone())
-            .or_insert_with(|| read_suite_until(snap, &record.suite, stop).ok());
-        self.stop.check()?;
         let mut out = Vec::new();
-        let Some(s) = suite.as_ref().filter(|s| s.revision() == record.revision) else {
+        // a suite too large to remember is used once
+        let mut once = None;
+        if !self.suites.contains_key(&record.suite) {
+            let f = self.facts(&record.suite)?;
+            let bytes = record.suite.len() + f.as_ref().map_or(64, SuiteFacts::bytes);
+            if self.room(bytes) {
+                self.suites.insert(record.suite.clone(), f);
+            } else {
+                once = Some(f);
+            }
+        }
+        let facts = match &once {
+            Some(f) => f.as_ref(),
+            None => self.suites.get(&record.suite).and_then(Option::as_ref),
+        };
+        let Some(f) = facts.filter(|f| f.revision == record.revision) else {
             out.push(record.suite.clone());
             return Ok(out);
         };
-        let now: Vec<String> = input_graphs(s);
-        let recorded: Vec<&String> = record.inputs.keys().collect();
-        if now.iter().collect::<Vec<_>>() != recorded {
+        if !f.inputs.iter().eq(record.inputs.keys()) {
             out.push(record.suite.clone());
             return Ok(out);
         }
-        if let Some(catalog) = self.stored {
-            for c in s.checks() {
-                if let CheckKind::Query(super::Query::Stored {
-                    name,
-                    version,
-                    digest,
-                }) = &c.kind
-                    && super::run::resolve_stored(Some(catalog), name, *version, digest.as_ref())
-                        .is_err()
-                {
-                    out.push(c.iri.as_str().to_string());
-                }
-            }
-        }
+        out.extend(f.unresolved.iter().cloned());
         for (g, d) in &record.inputs {
-            let now = self
-                .digests
-                .entry(g.clone())
-                .or_insert_with(|| graph_digest_until(snap, g, stop).ok());
-            self.stop.check()?;
+            let now = match self.digests.get(g) {
+                Some(now) => now.clone(),
+                None => {
+                    let now = graph_digest_until(self.snap, g, self.stop).ok();
+                    self.stop.check()?;
+                    let bytes = g.len() + now.as_ref().map_or(0, String::len) + 64;
+                    if self.room(bytes) {
+                        self.digests.insert(g.clone(), now.clone());
+                    }
+                    now
+                }
+            };
             if now.as_ref() != Some(d) {
                 out.push(g.clone());
             }
         }
+        // an answer assembled after the stop is no answer
+        self.stop.check()?;
         Ok(out)
     }
 }

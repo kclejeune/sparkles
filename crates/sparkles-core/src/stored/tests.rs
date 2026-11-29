@@ -322,3 +322,44 @@ fn old_versions_are_dropped() {
     assert_eq!(v[0].version, MAX_VERSIONS as u64 + 5);
     assert!(c.get("q", Some(1)).is_none());
 }
+
+/// A lookup that a catalog write holds up ends when its check stops it, and does not wait
+/// for the write (C31: a merge gate looks stored queries up under a branch writer).
+#[test]
+fn a_lookup_stops_while_a_write_holds_the_catalog() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let c = Catalog::open(None).unwrap();
+    c.put("q", def("ASK {}", json!({})), Change::default())
+        .unwrap();
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let c = &c;
+        scope.spawn(move || {
+            let _doc = c.doc.write();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+        });
+        held_rx.recv().unwrap();
+        scope.spawn(move || {
+            let until = Instant::now() + Duration::from_millis(100);
+            let r = c.get_until("q", None, &mut || {
+                if Instant::now() >= until {
+                    Err(Error::Timeout)
+                } else {
+                    Ok(())
+                }
+            });
+            let _ = done_tx.send(r.map(|s| s.is_some()));
+        });
+        let r = done_rx.recv_timeout(Duration::from_secs(5));
+        // the writer is let go whatever the lookup did, so the scope always ends
+        release_tx.send(()).unwrap();
+        let r = r.expect("the lookup waited for the catalog write past its check");
+        assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    });
+    // with the write done, the lookup answers
+    assert!(c.get_until("q", None, &mut || Ok(())).unwrap().is_some());
+}

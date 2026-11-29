@@ -638,8 +638,16 @@ impl Tools<'_> {
             });
             let prefix_map = dataset_prefixes(&ds);
             let prefixes = Prefixes::new(&prefix_map);
+            // the preview below is bound to the target and source the dry run judged
+            let mut bound = o.clone();
             let mut out = match ds.store.merge(&source, &target, &po) {
                 Err(Error::DryRun(pv)) => {
+                    crate::http::branches::bind_preview(
+                        &mut bound,
+                        pv.branch_id,
+                        pv.head.seq,
+                        pv.gate.as_ref(),
+                    );
                     let mut doc = super::update::preview_json(
                         &ds.name,
                         &pv,
@@ -682,10 +690,11 @@ impl Tools<'_> {
                 }
                 Err(e) => return Err(refused(e)),
             };
-            // the heads the merge itself must send as `expect`
+            // the heads the merge itself must send as `expect`, of the candidate the dry
+            // run judged: a head that moved since is refused with head-moved
             let fields = ds
                 .store
-                .preview_merge(&source, &target, &o)
+                .preview_merge(&source, &target, &bound)
                 .map_err(refused)?;
             out["expect"] = json!({ "source": fields.source.seq, "target": fields.target.seq });
             let mut m = crate::http::branches::merge_json(&fields, None);

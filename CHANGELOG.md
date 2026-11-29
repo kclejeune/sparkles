@@ -44,6 +44,16 @@ refused under the target's writer. The gate and the history read stored queries 
 the dataset's open catalog. `gate_requirement` is written by the worker that saves the
 suites.
 
+The gate also charges each suite the whole run record it writes, and an unjudged suite
+its report, so a record it admits always fits a history page, and a cut message keeps no
+larger allocation. A history page decodes only the properties a record uses, charges a
+literal's datatype and language, and the staleness pass remembers at most 16 MiB of
+suites. Stored-query lookups, the heads a merge reads and the gate status all observe the
+caller's deadline and cancel, and the head read never writes a pending commit group
+itself. The local CLI merge opens the stored-query catalog before it takes the writer.
+An MCP dry run binds its merge fields to the source the verdict judged. An override's
+principal is at most 4096 bytes.
+
 - **Format.** `branches.json` is stamped format 4 while a branch requires gate suites.
   Older builds refuse such a dataset.
 - **Rust compatibility.** `MergeOptions` has a new public field `gate_override`, and
@@ -54,7 +64,10 @@ suites.
   `RequiredSuite` has `inputs`, and `Preview` has `gate`. `MergeOptions` has
   `whole_access_required`, `GateBudgets` has `gate_report_bytes`, and
   `DatasetState::queries` is an `Arc<stored::Catalog>`. `sparkles::gate::merge::install`
-  keeps a gate that is already installed.
+  keeps a gate that is already installed. `SuiteGate::new` opens the stored-query
+  catalog of its root when it is made and sees the stored queries of that moment, while
+  a `Dataset` installs its gate with its open catalog. `stored::Catalog` has `get_until`, and
+  `Staleness` has `with_memo_bytes` and `memo_bytes`.
 
 ### View access by grant containment
 

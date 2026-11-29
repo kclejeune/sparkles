@@ -647,3 +647,19 @@ async fn grouped_diffs_read_classes_on_each_branch() {
     let (r, _) = get(&app, "/ds/diff?fromBranch=main&toBranch=nope&group=class").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
+
+/// A gate status assembled after its deadline or cancel is no answer, even when it
+/// requires no suite or every read finished, so a stop is never answered as a status
+/// (C31).
+#[test]
+fn a_gate_status_after_its_stop_is_an_error() {
+    let store = sparkles::store::Store::in_memory(StoreOptions::default());
+    let past = Some(std::time::Instant::now());
+    let r = crate::http::branches::gate_json_of("main", &store, &[], past, None);
+    assert!(matches!(r, Err(sparkles::Error::Timeout)), "{r:?}");
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let r = crate::http::branches::gate_json_of("main", &store, &[], None, Some(&cancel));
+    assert!(matches!(r, Err(sparkles::Error::Cancelled)), "{r:?}");
+    let r = crate::http::branches::gate_json_of("main", &store, &[], None, None);
+    assert!(r.is_ok(), "{r:?}");
+}
