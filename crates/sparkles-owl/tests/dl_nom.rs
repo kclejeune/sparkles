@@ -29,7 +29,7 @@ fn axioms(body: &str) -> Vec<Axiom> {
     .axioms
 }
 
-fn limits(threads: usize, expansion: Expansion, merge: bool) -> Limits {
+fn limits(threads: usize, expansion: Expansion, merge: bool, dl_steps: bool) -> Limits {
     Limits {
         threads,
         expansion,
@@ -37,25 +37,31 @@ fn limits(threads: usize, expansion: Expansion, merge: bool) -> Limits {
         rooted: true,
         rooted_merge: merge,
         rooted_eq_split: merge,
+        dl_steps,
         ..Limits::default()
     }
 }
 
-/// Classifies under every schedule, checks that the rooted run took every axiom within
-/// its bounds and that the runs agree, and returns the last answer.
+/// Classifies under every schedule (including concurrent multi-threaded saturation with
+/// `dl_steps: false`), checks that the rooted run took every axiom within its bounds and
+/// that the runs agree, and returns the last answer.
 fn rooted(body: &str, asked: &[(&str, &str)]) -> Classification {
     let ax = axioms(body);
     let mut outs: Vec<(Consistency, Vec<bool>)> = Vec::new();
     let mut last = None;
     for merge in [false, true] {
-        for (threads, expansion) in [
-            (1, Expansion::Cautious),
-            (4, Expansion::Cautious),
-            (1, Expansion::Eager),
-            (4, Expansion::Eager),
+        for (threads, expansion, dl_steps) in [
+            (1, Expansion::Cautious, true),
+            (4, Expansion::Cautious, true),
+            (4, Expansion::Cautious, false),
+            (1, Expansion::Eager, true),
+            (4, Expansion::Eager, true),
+            (4, Expansion::Eager, false),
         ] {
             let mut k = Classifier::of(&ax);
-            let out = k.classify(&limits(threads, expansion, merge)).unwrap();
+            let out = k
+                .classify(&limits(threads, expansion, merge, dl_steps))
+                .unwrap();
             assert!(k.excluded().is_empty(), "{:#?}", k.excluded());
             assert_eq!(out.stats.tier, Tier::Disjunctive);
             assert!(out.stats.clauses > 0, "Tier D took no clause");
@@ -183,8 +189,9 @@ fn two_steps_back_from_a_nominal_name_one_element() {
 }
 
 #[test]
-fn a_bound_above_the_predecessors_entails_nothing_more() {
-    // with at most two r-predecessors, two named ones leave an A free of both
+fn an_exact_bound_matching_distinct_named_predecessors_forces_membership() {
+    // with at most two r-predecessors and two distinct named ones both in P, every A must
+    // be a or b, so A ⊑ P
     check(
         "SubClassOf(ObjectOneOf(:o) ObjectMaxCardinality(2 ObjectInverseOf(:r) owl:Thing))
          ObjectPropertyAssertion(:r :a :o)
@@ -195,6 +202,22 @@ fn a_bound_above_the_predecessors_entails_nothing_more() {
          SubClassOf(:A ObjectSomeValuesFrom(:r ObjectOneOf(:o)))",
         &[("A", "P")],
         &[("P", "A")],
+    );
+}
+
+#[test]
+fn a_bound_above_the_predecessors_entails_nothing_more() {
+    // with at most three r-predecessors, two distinct named ones in P leave an A free of both
+    check(
+        "SubClassOf(ObjectOneOf(:o) ObjectMaxCardinality(3 ObjectInverseOf(:r) owl:Thing))
+         ObjectPropertyAssertion(:r :a :o)
+         ObjectPropertyAssertion(:r :b :o)
+         DifferentIndividuals(:a :b)
+         ClassAssertion(:P :a)
+         ClassAssertion(:P :b)
+         SubClassOf(:A ObjectSomeValuesFrom(:r ObjectOneOf(:o)))",
+        &[],
+        &[("A", "P"), ("P", "A")],
     );
 }
 
@@ -230,4 +253,82 @@ fn a_disjunctive_nom_constant_receives_disjunctive_top_axioms() {
     assert_eq!(out.consistency, Consistency::Consistent);
     assert!(out.taxonomy.is_unsatisfiable(&c("A")));
     assert!(!out.taxonomy.is_unsatisfiable(&c("B")));
+}
+
+#[test]
+fn a_root_pred_auxiliary_constant_receives_inverse_functional_guard() {
+    // o has at most two r-predecessors (u1 < u2), and a1, a2, a3 are pairwise distinct
+    // individuals each with an e-successor reaching o by r, where e ⊑ s and s is inverse
+    // functional.
+    let out = rooted(
+        "SubClassOf(ObjectOneOf(:o) ObjectMaxCardinality(2 ObjectInverseOf(:r) owl:Thing))
+         InverseFunctionalObjectProperty(:s)
+         SubObjectPropertyOf(:e :s)
+         ClassAssertion(ObjectSomeValuesFrom(:e ObjectSomeValuesFrom(:r ObjectOneOf(:o))) :a1)
+         ClassAssertion(ObjectSomeValuesFrom(:e ObjectSomeValuesFrom(:r ObjectOneOf(:o))) :a2)
+         ClassAssertion(ObjectSomeValuesFrom(:e ObjectSomeValuesFrom(:r ObjectOneOf(:o))) :a3)
+         DifferentIndividuals(:a1 :a2 :a3)",
+        &[],
+    );
+    assert_eq!(out.consistency, Consistency::Inconsistent);
+}
+
+#[test]
+fn a_root_pred_auxiliary_constant_receives_disjunctive_top_axioms() {
+    // Same root-PredC auxiliary-constant path, with a disjunctive owl:Thing axiom in place
+    // of InverseFunctionalObjectProperty(:s).
+    let out = rooted(
+        "SubClassOf(ObjectOneOf(:o) ObjectMaxCardinality(2 ObjectInverseOf(:r) owl:Thing))
+         SubClassOf(owl:Thing ObjectUnionOf(:P :Q))
+         SubClassOf(:P ObjectMaxCardinality(1 ObjectInverseOf(:s) owl:Thing))
+         SubClassOf(:Q ObjectMaxCardinality(1 ObjectInverseOf(:s) owl:Thing))
+         SubObjectPropertyOf(:e :s)
+         ClassAssertion(ObjectSomeValuesFrom(:e ObjectSomeValuesFrom(:r ObjectOneOf(:o))) :a1)
+         ClassAssertion(ObjectSomeValuesFrom(:e ObjectSomeValuesFrom(:r ObjectOneOf(:o))) :a2)
+         ClassAssertion(ObjectSomeValuesFrom(:e ObjectSomeValuesFrom(:r ObjectOneOf(:o))) :a3)
+         DifferentIndividuals(:a1 :a2 :a3)",
+        &[],
+    );
+    assert_eq!(out.consistency, Consistency::Inconsistent);
+}
+
+#[test]
+fn a_non_maximal_root_pred_auxiliary_constant_receives_inverse_functional_guard() {
+    // In successor context w = ∃r.{o}, Nom derives `⊤ → K(o) ∨ x ≈ u1`. Under the rooted
+    // order with shared ground ordering, `K(o) ≻ x ≈ u1`, so `max = [K(o)]` alone: Factor
+    // cannot fire and `w` never sends `REdge(w, u1)`. `PredC` forwards `K(o) ∨ x ≈ u1` to
+    // the root, where `f_e(a_i) ≈ u1` is incomparable with `K(o)` and therefore maximal.
+    // The root must seed `owl:Thing` consequences (the fresh guard class of
+    // `InverseFunctionalObjectProperty(:s)`) at `u1` in `dl_root::flush` so that
+    // `e(a1, u1)` and `e(a2, u1)` with `a1 ≠ a2` force `K(o)`, entailing `:Probe ⊑ :K`.
+    check(
+        "EquivalentClasses(:Probe ObjectOneOf(:o))
+         SubClassOf(ObjectOneOf(:o) ObjectUnionOf(:K ObjectMaxCardinality(1 ObjectInverseOf(:r) owl:Thing)))
+         InverseFunctionalObjectProperty(:s)
+         SubObjectPropertyOf(:e :s)
+         ClassAssertion(ObjectSomeValuesFrom(:e ObjectSomeValuesFrom(:r ObjectOneOf(:o))) :a1)
+         ClassAssertion(ObjectSomeValuesFrom(:e ObjectSomeValuesFrom(:r ObjectOneOf(:o))) :a2)
+         DifferentIndividuals(:a1 :a2)",
+        &[("Probe", "K")],
+        &[("K", "Probe")],
+    );
+}
+
+#[test]
+fn a_non_maximal_root_pred_auxiliary_constant_receives_disjunctive_top_axioms() {
+    // Same non-maximal root-PredC auxiliary-constant path with a disjunctive `owl:Thing`
+    // axiom in place of `InverseFunctionalObjectProperty(:s)`.
+    check(
+        "EquivalentClasses(:Probe ObjectOneOf(:o))
+         SubClassOf(ObjectOneOf(:o) ObjectUnionOf(:K ObjectMaxCardinality(1 ObjectInverseOf(:r) owl:Thing)))
+         SubClassOf(owl:Thing ObjectUnionOf(:P :Q))
+         SubClassOf(:P ObjectMaxCardinality(1 ObjectInverseOf(:s) owl:Thing))
+         SubClassOf(:Q ObjectMaxCardinality(1 ObjectInverseOf(:s) owl:Thing))
+         SubObjectPropertyOf(:e :s)
+         ClassAssertion(ObjectSomeValuesFrom(:e ObjectSomeValuesFrom(:r ObjectOneOf(:o))) :a1)
+         ClassAssertion(ObjectSomeValuesFrom(:e ObjectSomeValuesFrom(:r ObjectOneOf(:o))) :a2)
+         DifferentIndividuals(:a1 :a2)",
+        &[("Probe", "K")],
+        &[("K", "Probe")],
+    );
 }

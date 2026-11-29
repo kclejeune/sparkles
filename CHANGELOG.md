@@ -9,8 +9,8 @@ at-most restriction or a functional property meet. The journal's Nom rule names 
 elements that reach a bounded constant by auxiliary constants, numbered by depth so that
 every context and schedule names each with one id, and the root seeds the `owl:Thing`
 consequences at each auxiliary constant on its first arrival. A Nom inference past the
-depth bound of four passes the counting bound, and the run then starts again without
-counting. Across the 41 fixtures that the census found refused for this reason, 32 now
+default depth bound of four, or a lower bound when the constant ID space fills earlier,
+passes the counting bound, and the run then starts again without counting. Across the 41 fixtures that the census found refused for this reason, 32 now
 take the rooted run, and 17 of them are taken whole with HermiT's taxonomy.
 
 ### Universal restriction lookup on ordinary edges

@@ -123,57 +123,111 @@ fn run(case: &Path, limits: &Limits) -> Run {
     }
 }
 
-fn limits(threads: usize, expansion: Expansion, counting: bool) -> Limits {
+fn limits(threads: usize, expansion: Expansion, counting: bool, dl_steps: bool) -> Limits {
     Limits {
         threads,
         expansion,
         counting,
         rooted: true,
+        dl_steps,
         ..Limits::default()
     }
 }
 
-/// The fixtures whose rooted run with counting the Nom rule changes, by directory and
-/// stem: before it, the run left their disjunctive axioms out.
-const OPENED: &[&str] = &[
-    "dl603/hand-nominal-bounded-count",
-    "dl603/hand-nominal-predecessor-cases",
-    "dl603/sroiq-000",
+/// The 17 opened fixtures that the rooted run with counting takes whole within its bounds,
+/// pinned with their expected consistency so a regression to partial or bounded cannot pass.
+const WHOLE_OPENED: &[(&str, Consistency)] = &[
+    ("dl603/hand-nominal-bounded-count", Consistency::Consistent),
+    (
+        "dl603/hand-nominal-predecessor-cases",
+        Consistency::Consistent,
+    ),
+    ("dl603/sroiq-000", Consistency::Consistent),
+    ("dl603/sroiq-002", Consistency::Consistent),
+    ("dl603/sroiq-003", Consistency::Consistent),
+    ("dl603/sroiq-008", Consistency::Consistent),
+    ("dl603/sroiq-010", Consistency::Consistent),
+    ("dl603/sroiq-012", Consistency::Consistent),
+    ("dl603/sroiq-014", Consistency::Inconsistent),
+    ("dl603/sroiq-018", Consistency::Consistent),
+    ("dl603/sroiq-020", Consistency::Consistent),
+    ("dl603/sroiq-022", Consistency::Consistent),
+    ("dl603/sroiq-027", Consistency::Consistent),
+    ("dl603/sroiq-036", Consistency::Consistent),
+    ("dl603/sroiq-038", Consistency::Consistent),
+    ("dl603/sroiq-042", Consistency::Consistent),
+    ("dl603/sroiq-047", Consistency::Consistent),
+];
+
+/// The remaining 15 opened fixtures that currently leave out other axioms or pass a bound:
+/// verify they stay non-declined, sound against HermiT, and schedule-consistent when in bounds.
+const OTHER_OPENED: &[&str] = &[
     "dl603/sroiq-001",
-    "dl603/sroiq-002",
-    "dl603/sroiq-003",
     "dl603/sroiq-007",
-    "dl603/sroiq-008",
-    "dl603/sroiq-010",
     "dl603/sroiq-011",
-    "dl603/sroiq-012",
-    "dl603/sroiq-014",
     "dl603/sroiq-015",
     "dl603/sroiq-017",
-    "dl603/sroiq-018",
     "dl603/sroiq-019",
-    "dl603/sroiq-020",
     "dl603/sroiq-021",
-    "dl603/sroiq-022",
     "dl603/sroiq-026",
-    "dl603/sroiq-027",
     "dl603/sroiq-029",
     "dl603/sroiq-034",
-    "dl603/sroiq-036",
     "dl603/sroiq-037",
-    "dl603/sroiq-038",
     "dl603/sroiq-039",
     "dl603/sroiq-040",
-    "dl603/sroiq-042",
     "dl603/sroiq-046",
-    "dl603/sroiq-047",
     "dl603/sroiq-049",
+];
+
+/// Small whole fixtures also exercised under concurrent Nom saturation (`dl_steps: false`).
+const CONCURRENT_OPENED: &[(&str, Consistency)] = &[
+    ("dl603/hand-nominal-bounded-count", Consistency::Consistent),
+    (
+        "dl603/hand-nominal-predecessor-cases",
+        Consistency::Consistent,
+    ),
+    ("dl603/sroiq-014", Consistency::Inconsistent),
 ];
 
 #[test]
 fn the_fixtures_the_nom_rule_opens_run_rooted_and_agree_with_hermit() {
     let mut failures = Vec::new();
-    for name in OPENED {
+    for &(name, want_consistency) in WHOLE_OPENED {
+        let case = root().join(format!("{name}.ofn"));
+        for (threads, expansion) in [
+            (1, Expansion::Cautious),
+            (4, Expansion::Cautious),
+            (1, Expansion::Eager),
+            (4, Expansion::Eager),
+        ] {
+            let r = run(&case, &limits(threads, expansion, true, true));
+            if r.declined {
+                failures.push(format!("{name}: the rooted run declined"));
+            }
+            if r.over {
+                failures.push(format!("{name}: passed a bound (expected in-bound whole)"));
+            }
+            if !r.whole {
+                failures.push(format!("{name}: excluded axioms (expected whole)"));
+            }
+            if !r.complete {
+                failures.push(format!("{name}: incomplete (expected complete)"));
+            }
+            if r.extra != 0 {
+                failures.push(format!("{name}: {} answers HermiT does not give", r.extra));
+            }
+            if r.missing != 0 {
+                failures.push(format!("{name}: {} subsumptions missing", r.missing));
+            }
+            if r.consistency != want_consistency {
+                failures.push(format!(
+                    "{name}: expected {:?}, got {:?}",
+                    want_consistency, r.consistency
+                ));
+            }
+        }
+    }
+    for name in OTHER_OPENED {
         let case = root().join(format!("{name}.ofn"));
         let mut answers = Vec::new();
         for (threads, expansion) in [
@@ -182,7 +236,7 @@ fn the_fixtures_the_nom_rule_opens_run_rooted_and_agree_with_hermit() {
             (1, Expansion::Eager),
             (4, Expansion::Eager),
         ] {
-            let r = run(&case, &limits(threads, expansion, true));
+            let r = run(&case, &limits(threads, expansion, true, true));
             if r.declined {
                 failures.push(format!("{name}: the rooted run declined"));
             }
@@ -198,6 +252,25 @@ fn the_fixtures_the_nom_rule_opens_run_rooted_and_agree_with_hermit() {
         }
         if answers.windows(2).any(|w| w[0] != w[1]) {
             failures.push(format!("{name}: the answer depends on the schedule"));
+        }
+    }
+    for &(name, want_consistency) in CONCURRENT_OPENED {
+        let case = root().join(format!("{name}.ofn"));
+        for expansion in [Expansion::Cautious, Expansion::Eager] {
+            let r = run(&case, &limits(4, expansion, true, false));
+            if r.declined
+                || r.over
+                || !r.whole
+                || !r.complete
+                || r.extra != 0
+                || r.missing != 0
+                || r.consistency != want_consistency
+            {
+                failures.push(format!(
+                    "{name} (concurrent 4t {expansion:?} dl_steps=false): declined={} over={} whole={} complete={} extra={} missing={} consistency={:?}",
+                    r.declined, r.over, r.whole, r.complete, r.extra, r.missing, r.consistency
+                ));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -234,7 +307,7 @@ fn sweep() {
         cases.sort();
         for case in cases {
             let stem = case.file_stem().unwrap().to_str().unwrap().to_string();
-            let r = run(&case, &limits(1, Expansion::Cautious, counting));
+            let r = run(&case, &limits(1, Expansion::Cautious, counting, true));
             lines.push(format!(
                 "{d}/{stem}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}",
                 r.declined, r.over, r.whole, r.complete, r.extra, r.missing, r.consistency

@@ -173,19 +173,27 @@ fn reduced_value<S: Sink>(
 /// Prepay a block on its first read. All scans for this given share the unused
 /// reads, including partner lookups and successive subsets. The last partial
 /// block is therefore charged even if the rule exits early.
-fn scanning<S: Sink>(found: &mut Found, out: &mut S) -> bool {
+fn scanning_n<S: Sink>(reads_left: &mut u8, mut n: usize, out: &mut S) -> bool {
     if out.stopped() {
         return false;
     }
-    if found.count_reads_left == 0 {
-        out.worked(1);
-        found.count_reads_left = WORK_READS as u8;
-        if !out.go_on() {
-            return false;
+    while n > 0 {
+        if *reads_left == 0 {
+            out.worked(1);
+            *reads_left = WORK_READS as u8;
+            if !out.go_on() {
+                return false;
+            }
         }
+        let take = n.min(*reads_left as usize);
+        *reads_left -= take as u8;
+        n -= take;
     }
-    found.count_reads_left -= 1;
     true
+}
+
+fn scanning<S: Sink>(found: &mut Found, out: &mut S) -> bool {
+    scanning_n(&mut found.count_reads_left, 1, out)
 }
 
 #[derive(Clone, Copy)]
@@ -855,19 +863,29 @@ pub(in crate::classify) fn nom<S: Sink>(
                             .any(|(h, s, t)| h == RTerm::C(u) && t == RTerm::X && dx.sub(ix, s, q))
                         {
                             if edges.len() == edges.capacity() {
-                                let grow = edges.capacity().max(4);
-                                let Some(need) = grow
-                                    .checked_add(edges.capacity())
+                                let old_cap = edges.capacity();
+                                let grow = old_cap.max(4);
+                                let Some(new_cap) = old_cap.checked_add(grow) else {
+                                    out.speculative_overflow();
+                                    return false;
+                                };
+                                let Some(peak) = old_cap
+                                    .checked_add(new_cap)
                                     .and_then(|c| c.checked_mul(size_of::<Pivot>()))
                                     .and_then(|b| found.held_bytes().checked_add(b))
                                 else {
                                     out.speculative_overflow();
                                     return false;
                                 };
-                                if !out.ensure_admitted(need) {
+                                if !out.ensure_admitted(peak) {
                                     return false;
                                 }
                                 edges.reserve_exact(grow);
+                                let after = found
+                                    .held_bytes()
+                                    .checked_add(edges.capacity() * size_of::<Pivot>())
+                                    .expect("post-growth edges capacity admitted");
+                                out.release_to(after);
                             }
                             edges.push((i, l));
                         }
@@ -998,28 +1016,50 @@ fn nom_emit<S: Sink>(
         return false;
     };
     found.rule = "nom";
-    let make_base = || {
-        let mut head = Vec::with_capacity(h_len);
-        head.extend_from_slice(&prem.1);
-        head.extend(eqs[..n].iter().flatten().copied());
-        (prem.0.clone(), head)
-    };
     let Some(base_bytes) = side_exact_bytes(prem.0.len(), h_len) else {
         out.speculative_overflow();
         return false;
     };
     if partners.is_empty() {
-        return found.push_admitted(base_bytes, make_base, out);
+        if !found.reserve_one_admitted(1, base_bytes, out) {
+            return false;
+        }
+        let mut reads_left = found.count_reads_left;
+        let base = {
+            let mut read = |k: usize| scanning_n(&mut reads_left, k, out);
+            copy_nom_base(prem, &eqs[..n], h_len, &mut read)
+        };
+        found.count_reads_left = reads_left;
+        let Some(base) = base else {
+            out.release_to(found.held_bytes());
+            return false;
+        };
+        debug_assert_eq!(super::super::dl_rules::side_cap_bytes(&base), base_bytes);
+        found.push(base);
+        out.release_to(found.held_bytes());
+        return true;
     }
     let mut bytes = base_bytes
         .checked_add(size_of::<Vec<Side>>())
         .and_then(|b| b.checked_add(partners.len().checked_mul(size_of::<Side>())?));
+    let mut reads_left = found.count_reads_left;
     for &(i, l) in partners {
-        if !scanning(found, out) {
+        if !scanning_n(&mut reads_left, 1, out) {
+            found.count_reads_left = reads_left;
             return false;
         }
-        bytes = bytes.and_then(|b| b.checked_add(side_bytes(&d.store.clauses[i as usize].c, l)?));
+        let c = &d.store.clauses[i as usize].c;
+        let mut partner_h_len = 0usize;
+        for &m in c.head() {
+            if !scanning_n(&mut reads_left, 1, out) {
+                found.count_reads_left = reads_left;
+                return false;
+            }
+            partner_h_len += usize::from(m != l);
+        }
+        bytes = bytes.and_then(|b| b.checked_add(side_exact_bytes(c.body().len(), partner_h_len)?));
     }
+    found.count_reads_left = reads_left;
     let Some(bytes) = bytes else {
         out.speculative_overflow();
         return false;
@@ -1033,18 +1073,81 @@ fn nom_emit<S: Sink>(
     } else {
         0
     };
-    found.push_product_admitted(
-        bytes,
-        pruning,
-        scratch,
-        false,
-        || {
-            let mut sides = Vec::with_capacity(partners.len());
-            for &(i, l) in partners {
-                sides.push(side(&d.store.clauses[i as usize].c, l));
+    if !found.reserve_prod_admitted(bytes, pruning, scratch, out) {
+        return false;
+    }
+    let mut reads_left = found.count_reads_left;
+    let kept = {
+        let mut read = |k: usize| scanning_n(&mut reads_left, k, out);
+        let mut sides = Vec::with_capacity(partners.len());
+        let mut built = true;
+        for &(i, l) in partners {
+            if !read(1) {
+                built = false;
+                break;
             }
-            (vec![sides], make_base())
-        },
-        out,
-    )
+            let c = &d.store.clauses[i as usize].c;
+            let mut partner_h_len = 0usize;
+            for &m in c.head() {
+                if !read(1) {
+                    built = false;
+                    break;
+                }
+                partner_h_len += usize::from(m != l);
+            }
+            if !built {
+                break;
+            }
+            let Some(p) = side_read(c, l, partner_h_len, &mut read) else {
+                built = false;
+                break;
+            };
+            sides.push(p);
+        }
+        if built {
+            if let Some(base) = copy_nom_base(prem, &eqs[..n], h_len, &mut read) {
+                let lists = vec![sides];
+                debug_assert_eq!(
+                    super::super::dl_rules::prod_inner_bytes(lists.capacity(), &lists, &base),
+                    bytes
+                );
+                found.products_read(lists, base, &mut read)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    found.count_reads_left = reads_left;
+    let want = found
+        .held_bytes()
+        .checked_add(scratch)
+        .expect("scratch admitted");
+    out.release_to(want);
+    kept
+}
+
+fn copy_nom_base(
+    prem: &Side,
+    eqs: &[Option<Lit>],
+    h_len: usize,
+    read: &mut dyn FnMut(usize) -> bool,
+) -> Option<Side> {
+    let b = copy_read(&prem.0, read)?;
+    let mut h = Vec::with_capacity(h_len);
+    for &m in &prem.1 {
+        if !read(1) {
+            return None;
+        }
+        h.push(m);
+    }
+    for l in eqs.iter().flatten().copied() {
+        if !read(1) {
+            return None;
+        }
+        h.push(l);
+    }
+    debug_assert_eq!(h.len(), h_len);
+    Some((b, h))
 }

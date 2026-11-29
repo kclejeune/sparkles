@@ -91,7 +91,7 @@ them `nominal-bounded-count`, `nominal-predecessor-cases` and `sroiq-014`, whose
 inconsistency the run finds. Six leave out other axioms and give HermiT's subsumptions
 between the classes they answer, and nine pass the rooted or counting bound, which item
 1284 follows. The other nine give the same consistency as before and miss
-as many of HermiT's subsumptions. Seven have self restrictions, whose counting item 1285 follows, and `mixed-002` and
+as many of HermiT's subsumptions. Seven have self restrictions, whose counting item 1450 follows, and `mixed-002` and
 `mixed-007` have data properties beside counting. `sroiq-034` now leaves out an axiom and reports its consistency
 as unknown, where the run that declined found it consistent.
 
@@ -6744,7 +6744,8 @@ its head is greater.
 An at-most restriction `B ⊑ ≤n S.C` gives the clause `B(x) ∧ S_C(x, z_1) ∧ … ∧ S_C(x,
 z_{n+1}) → ⋁ z_i ≈ z_j` over its qualified role `S_C`, and the ground at-most rule counts
 the neighbours of a constant that one context sees. An element in another context that
-reaches the constant by `S⁻` is one of those neighbours, which no context counts. The
+reaches the constant by `S⁻` is one of those neighbours, which the ground at-most rule does
+not count across contexts. The
 journal's rule Nom handles it in the context of that element. A premise `Γ₁ → Δ₁ ∨ B(u)`
 with `B(u)` maximal and a premise `Γ₂ → Δ₂ ∨ S_C(u, x)` with the role atom maximal give
 `Γ₁ ∧ Γ₂ → Δ₁ ∨ Δ₂ ∨ x ≈ u_{S·1} ∨ … ∨ x ≈ u_{S·n}`. Each auxiliary constant `u_{S·i}`
@@ -6763,9 +6764,10 @@ a function of its parent, its role and i alone. Every context thus names one con
 one id, the run allocates nothing for the constants and every schedule derives the same
 clauses. An auxiliary constant has no singleton class, is no individual of the answer and
 never takes part in the merge of item 1061 or the split of item 1075. When an auxiliary
-constant first reaches the root through a registration or a promoted ground fact, the root
-seeds the ontology's `owl:Thing` consequences at that constant once so functional,
-inverse-functional and global axioms apply to it as they do to original constants.
+constant first reaches the root through a registration, a promoted ground fact or a root
+clause, the root seeds the ontology's `owl:Thing` consequences at that constant once so
+functional, inverse-functional and global axioms apply to it as they do to original
+constants.
 
 The journal bounds the depth of the auxiliary constants by a parameter Λ and proves
 completeness when Λ is at least `2^τ_Su · 2^τ_Pr · ω`, which is far too large to use. The
@@ -6775,8 +6777,9 @@ again without counting, as for any other bound of the counting rules, so that it
 never claims a completeness it may lack. The journal's system Sequoia skips a Nom inference
 when the context already holds a clause that equates x with a constant. The run does not
 skip it, since that test has no proof. A bound above 12 on one at-most restriction also
-passes the counting bound, as the ground at-most rule does. The variable
-`SPARKLES_ROOTED_NOM_DEPTH` sets Λ for tests.
+passes the counting bound, while the ground at-most rule passes the bound from 12 when
+n + 1 neighbours meet. The variable `SPARKLES_ROOTED_NOM_DEPTH` sets Λ for tests up to a
+maximum of 32.
 
 The journal's r-Pred sends a root clause without a body to every context. The rooted run
 sends it only to the contexts that hold one of its constants in a maximal literal or in a

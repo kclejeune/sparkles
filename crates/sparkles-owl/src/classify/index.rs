@@ -3758,6 +3758,11 @@ impl Index {
         if let Some(d) = &ax.dl {
             let dx = super::dl_rules::DlIx::new(d, &ax.disjoint, &ix, it.nodes.len());
             ix.dl = Some(Box::new(dx));
+            let mut dl_committed = 0usize;
+            let halt = |e| match e {
+                super::Error::Memory { used, .. } => Halt::Memory(used),
+                _ => Halt::Stopped,
+            };
             if !d.irreflexive.is_empty() {
                 let count = ix.roles.sup.len();
                 let mut reads = 0usize;
@@ -3775,10 +3780,6 @@ impl Index {
                     return Err(Halt::Stopped);
                 }
                 let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
-                let halt = |e| match e {
-                    super::Error::Memory { used, .. } => Halt::Memory(used),
-                    _ => Halt::Stopped,
-                };
                 if charge.is_some() || limit.is_some() {
                     let index_bytes = ix.bytes_poll(&mut tick)?.saturating_add(count);
                     if let Some(g) = &mut charge {
@@ -3812,8 +3813,70 @@ impl Index {
                 }
                 if let Some(g) = charge {
                     g.commit_retained(count).map_err(halt)?;
+                    dl_committed = dl_committed.saturating_add(count);
                 }
                 ix.dl.as_mut().expect("Tier D index").irreflexive = irreflexive;
+            }
+            let need_nom = ix
+                .dl
+                .as_deref()
+                .is_some_and(|dx| dx.root.is_some() && dx.counting && !dx.atmosts.is_empty());
+            if need_nom {
+                let reads = std::cell::Cell::new(0usize);
+                let tick = |n: usize| {
+                    let next = reads.get() + n;
+                    if next >= 128 {
+                        reads.set(0);
+                        if stop() {
+                            return Err(Halt::Stopped);
+                        }
+                    } else {
+                        reads.set(next);
+                    }
+                    Ok(())
+                };
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                let mut consts = 0u32;
+                for &(u, _) in &ix.dl.as_deref().expect("Tier D index").consts {
+                    tick(1)?;
+                    consts = consts.max(u.saturating_add(1));
+                }
+                let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+                let nom = {
+                    let dx = ix.dl.as_deref().expect("Tier D index");
+                    let mut admit = |peak_bytes: usize| -> Result<(), Halt> {
+                        if charge.is_some() || limit.is_some() {
+                            let mut tick_admit = |n: usize| tick(n);
+                            let index_bytes = ix
+                                .bytes_poll(&mut tick_admit)?
+                                .checked_add(peak_bytes)
+                                .ok_or(Halt::Memory(usize::MAX))?;
+                            if let Some(g) = &mut charge {
+                                g.grow(index_bytes.saturating_sub(dl_committed))
+                                    .map_err(halt)?;
+                            } else {
+                                super::horn::PairBudget::new(limit, ax).check(it, index_bytes)?;
+                            }
+                        }
+                        Ok(())
+                    };
+                    let mut tick_build = |n: usize| tick(n);
+                    super::dl_rules::NomIx::build(
+                        consts,
+                        dx.atmosts.iter().map(|&(_, n, q)| (q, n)),
+                        super::dl_rules::nom_depth(),
+                        &mut admit,
+                        &mut tick_build,
+                        || Halt::Memory(usize::MAX),
+                    )?
+                };
+                let retained = nom.bytes();
+                if let Some(g) = charge {
+                    g.commit_retained(retained).map_err(halt)?;
+                }
+                ix.dl.as_mut().expect("Tier D index").nom = Some(Box::new(nom));
             }
         }
         // the Horn rules pass over dominated successors when no context's conclusions
@@ -6583,5 +6646,71 @@ mod minimal_roles_tests {
         drop((refire2, guard2));
         it2.ranges.end();
         assert_eq!(cap2.retained_storage().1, 0);
+    }
+
+    #[test]
+    fn nom_ix_construction_admits_memory_and_polls_cancellation() {
+        use super::super::Limits;
+        use super::super::dl_norm::DlAx;
+        use super::super::numeric::Budget;
+        use super::{Axioms, Halt, Index, Interner, RoleName, TOP};
+        use crate::model::{Class, NamedIndividual, ObjectProperty};
+
+        let make = |limits: &Limits, stop: &dyn Fn() -> bool| -> Result<(usize, usize), Halt> {
+            let mut it = Interner::new();
+            let root = it.fresh_class();
+            let _o = it.nominal(&NamedIndividual::new("urn:t:o"));
+            let guard = it.class(&Class::new("urn:t:G"));
+            let mut dl = DlAx {
+                root: Some(root),
+                counting: true,
+                ..DlAx::default()
+            };
+            for i in 0..64 {
+                let r = it.role(RoleName::Object(ObjectProperty::new(format!("urn:t:r{i}"))));
+                dl.atmost.push((guard, 1, r, TOP));
+            }
+            let ax = Axioms {
+                dl: Some(Box::new(dl)),
+                ..Axioms::default()
+            };
+            let budget = Budget::new(limits, 0, None);
+            it.ranges.begin(budget.clone());
+            let res = Index::build(&ax, &mut it, limits.max_memory, stop);
+            it.ranges.end();
+            res.map(|ix| {
+                assert!(ix.dl.as_ref().and_then(|d| d.nom.as_ref()).is_some());
+                (budget.peak(), budget.retained_storage().0)
+            })
+        };
+
+        let (peak, retained) = make(&Limits::default(), &|| false).expect("uncapped NomIx");
+        assert!(peak > 0, "NomIx construction must charge peak memory");
+        assert!(retained > 0, "NomIx construction must retain its bytes");
+        assert!(
+            peak > retained,
+            "peak ({peak}) must exceed retained ({retained}) due to index + temporary buffer"
+        );
+
+        let tight = Limits {
+            max_memory: Some(peak - 1),
+            ..Limits::default()
+        };
+        assert!(
+            matches!(make(&tight, &|| false), Err(Halt::Memory(_))),
+            "NomIx construction must fail memory admission below peak"
+        );
+        let exact = Limits {
+            max_memory: Some(peak),
+            ..Limits::default()
+        };
+        assert!(
+            make(&exact, &|| false).is_ok(),
+            "NomIx construction must succeed at exact peak"
+        );
+        assert!(
+            matches!(make(&Limits::default(), &|| true), Err(Halt::Stopped)),
+            "NomIx construction must honor cancellation"
+        );
     }
 }

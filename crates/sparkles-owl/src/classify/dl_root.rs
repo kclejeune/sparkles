@@ -1067,6 +1067,41 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
         }
         n += 1;
         let c = x.store.clauses[id as usize].c.clone();
+        if aux != u32::MAX {
+            let meter = Meter::checks();
+            let mut ok = true;
+            for &l in c.body().iter().chain(max.iter()) {
+                if !meter.read(1, &max_guard) {
+                    mark_interrupted(st);
+                    ok = false;
+                    break;
+                }
+                let (ts, tn) = terms_of(max_guard.dl().lits.view(l, inv));
+                for &t in &ts[..tn] {
+                    if let RTerm::C(u) | RTerm::Fc(_, u) = t
+                        && u >= aux
+                        && !seed_aux(ix, st, u, &mut max_guard)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok
+                || st.bottom
+                || max_guard
+                    .dl()
+                    .root_empty
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                drop(c);
+                max_guard.release_to(max.capacity() * std::mem::size_of::<Lit>());
+                break;
+            }
+        }
         process(ix, st, &c, &max, &mut max_guard);
         if max_guard.stopped() {
             mark_interrupted(st);
@@ -18723,5 +18758,305 @@ Ontology(<http://example.org/g6>
                 assert_eq!(run.table.len(), iso.table.len() - usize::from(mode == 0));
             });
         }
+    }
+
+    #[test]
+    fn nom_edge_buffer_growth_admits_moving_reallocation_peak() {
+        // Five matching processed edges S(o, x) force `edges` in `count::nom` to grow from
+        // capacity 4 to 8. A moving reallocation briefly holds 4 + 8 = 12 pivots (96 bytes),
+        // so a memory cap between 8 pivots (64 bytes) and 11 pivots (88 bytes) must reject
+        // the growth, while a cap of 12 pivots (96 bytes) admits it and sees peak >= 96.
+        struct CapSink<'a> {
+            run: &'a DlRun,
+            cap: usize,
+            held: usize,
+            peak: usize,
+            refused: bool,
+        }
+        impl Sink for CapSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn reserve_data(&mut self, bytes: usize) -> bool {
+                if self.held.saturating_add(bytes) > self.cap {
+                    self.refused = true;
+                    return false;
+                }
+                self.held += bytes;
+                self.peak = self.peak.max(self.held);
+                true
+            }
+            fn release_data(&mut self, bytes: usize) {
+                self.held -= bytes;
+            }
+            fn stopped(&self) -> bool {
+                self.refused
+            }
+            fn go_on(&self) -> bool {
+                !self.refused
+            }
+        }
+
+        let mut s = Sig::new();
+        let no = s.ind("o");
+        let guard = s.class("G");
+        let r = s.role("r");
+        let ds_cls: Vec<Ex> = (0..5).map(|k| s.class(&format!("D{k}"))).collect();
+        s.dl.counting = true;
+        // n = 13 (> AT_MOST_WIDEST) exits `nom_emit` immediately without allocating a product,
+        // so the budget probe observes `edges`'s own growth peak in isolation.
+        s.dl.atmost.push((guard, 13, r, TOP));
+        let (ix, _) = probe_ix(s);
+        let inv = inv_of(&ix, dix(&ix));
+        let o = c(no, &ix);
+        let run = DlRun::new(false, Default::default());
+        let l_role = match run.lits.lit(XLit::Role(r, o, RTerm::X), inv) {
+            Made::Lit(l) => l,
+            _ => unreachable!(),
+        };
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        let mut probe = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        let ord = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: super::super::dl_clause::ground_total(),
+        };
+        for &d_cls in &ds_cls {
+            let ld = Lit::x(d_cls);
+            assert!(
+                ds(&mut st)
+                    .store
+                    .add(Clause::new(Vec::new(), vec![l_role, ld]))
+                    .is_some()
+            );
+        }
+        let mut maxima = Vec::new();
+        while let Some(id) = ds(&mut st).store.next(&ix, Some(&ord), &mut maxima) {
+            index_consts(&ix, ds(&mut st), &maxima, id, &mut probe);
+        }
+
+        let pivot = std::mem::size_of::<(u32, Lit)>();
+        let prem: Side = (Vec::new(), Vec::new());
+
+        // Cap at 11 pivots: enough for 8 pivots (64 B) but below 4 + 8 = 12 pivots (96 B).
+        let mut tight = CapSink {
+            run: &run,
+            cap: 11 * pivot,
+            held: 0,
+            peak: 0,
+            refused: false,
+        };
+        let mut found = Found::default();
+        let mut g = Guard::new(&mut tight);
+        let ok = count::nom(&ix, &st, XLit::Atom(guard, o), &prem, &mut found, &mut g);
+        drop(g);
+        assert!(!ok, "5th edge must not fit below 12-pivot overlap peak");
+        assert!(
+            tight.refused,
+            "edge-buffer growth must be refused by budget"
+        );
+        assert_eq!(tight.held, 0, "guard must release all scratch on refusal");
+
+        // Uncapped probe must observe at least the 12-pivot overlap peak.
+        let mut loose = CapSink {
+            run: &run,
+            cap: usize::MAX,
+            held: 0,
+            peak: 0,
+            refused: false,
+        };
+        let mut found = Found::default();
+        let mut g = Guard::new(&mut loose);
+        assert!(count::nom(
+            &ix,
+            &st,
+            XLit::Atom(guard, o),
+            &prem,
+            &mut found,
+            &mut g
+        ));
+        drop(g);
+        assert!(
+            loose.peak >= 12 * pivot,
+            "expected overlap peak >= {} bytes, saw {}",
+            12 * pivot,
+            loose.peak
+        );
+    }
+
+    #[test]
+    fn nom_partner_pruning_charges_work_and_stops_when_cancelled() {
+        // 256 pairwise-incomparable partner clauses S(o, x) ∨ D_k(x) force quadratic pruning
+        // (~32,640 comparisons). A work cap above edge collection + sizing (~120 units) must
+        // trip inside `nom_emit`'s metered copy/pruning work instead of completing unchecked.
+        struct WorkCapSink<'a> {
+            run: &'a DlRun,
+            work_cap: usize,
+            work: usize,
+            held: usize,
+            stopped: bool,
+        }
+        impl Sink for WorkCapSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+                if self.work >= self.work_cap {
+                    self.stopped = true;
+                }
+            }
+            fn go_on(&self) -> bool {
+                !self.stopped
+            }
+            fn stopped(&self) -> bool {
+                self.stopped
+            }
+            fn reserve_data(&mut self, bytes: usize) -> bool {
+                self.held += bytes;
+                true
+            }
+            fn release_data(&mut self, bytes: usize) {
+                self.held -= bytes;
+            }
+        }
+
+        let n_partners = 256usize;
+        let mut s = Sig::new();
+        let no = s.ind("o");
+        let guard = s.class("G");
+        let r = s.role("r");
+        let ds_cls: Vec<Ex> = (0..n_partners).map(|k| s.class(&format!("P{k}"))).collect();
+        s.dl.counting = true;
+        s.dl.atmost.push((guard, 1, r, TOP));
+        let (ix, _) = probe_ix(s);
+        let inv = inv_of(&ix, dix(&ix));
+        let o = c(no, &ix);
+        let run = DlRun::new(false, Default::default());
+        let l_role = match run.lits.lit(XLit::Role(r, o, RTerm::X), inv) {
+            Made::Lit(l) => l,
+            _ => unreachable!(),
+        };
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        let mut probe = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        let ord = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: super::super::dl_clause::ground_total(),
+        };
+        for &d_cls in &ds_cls {
+            let ld = Lit::x(d_cls);
+            assert!(
+                ds(&mut st)
+                    .store
+                    .add(Clause::new(Vec::new(), vec![l_role, ld]))
+                    .is_some()
+            );
+        }
+        let mut maxima = Vec::new();
+        while let Some(id) = ds(&mut st).store.next(&ix, Some(&ord), &mut maxima) {
+            index_consts(&ix, ds(&mut st), &maxima, id, &mut probe);
+        }
+
+        let prem: Side = (Vec::new(), Vec::new());
+        let mut sink = WorkCapSink {
+            run: &run,
+            work_cap: 150,
+            work: 0,
+            held: 0,
+            stopped: false,
+        };
+        let mut found = Found::default();
+        let mut g = Guard::new(&mut sink);
+        let ok = count::nom(&ix, &st, XLit::Atom(guard, o), &prem, &mut found, &mut g);
+        drop(g);
+        assert!(
+            !ok,
+            "high-fanout Nom partner pruning must stop when work cap trips (work={})",
+            sink.work
+        );
+        assert!(sink.stopped, "sink work cap must have tripped");
+        assert!(sink.work >= 150, "work must reach cap, saw {}", sink.work);
+        assert_eq!(sink.held, 0, "all scratch must be released on stop");
+    }
+
+    #[test]
+    fn root_flush_seeds_aux_constant_introduced_without_redge_or_rfact() {
+        // An auxiliary constant `u >= nom.first()` can enter the root's clause store via
+        // `PredC` / `root_pred` without any context ever sending `REdge(_, u)` or `RFact`.
+        // `dl_root::flush` must call `seed_aux` for `u` when the clause is processed so that
+        // `owl:Thing` consequences (such as `TOP ⊑ M`) are derived at `u` in the root.
+        let mut s = Sig::new();
+        let _no = s.ind("o");
+        let m = s.class("M");
+        let a = s.class("A");
+        let r = s.role("r");
+        s.sub(TOP, m);
+        s.dl.counting = true;
+        s.dl.atmost.push((TOP, 1, r, TOP));
+        let (ix, _) = probe_ix(s);
+        let aux = dix(&ix).nom.as_deref().expect("NomIx").first();
+        assert!(aux > 0);
+        let inv = inv_of(&ix, dix(&ix));
+        let run = DlRun::new(false, Default::default());
+        let la = match run.lits.lit(XLit::Atom(a, RTerm::C(aux)), inv) {
+            Made::Lit(l) => l,
+            _ => unreachable!(),
+        };
+        let lm = match run.lits.lit(XLit::Atom(m, RTerm::C(aux)), inv) {
+            Made::Lit(l) => l,
+            _ => unreachable!(),
+        };
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        assert!(
+            ds(&mut st)
+                .store
+                .add(Clause::new(Vec::new(), vec![la]))
+                .is_some()
+        );
+        let mut out = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        let popped = flush(&ix, &mut st, &mut out, 16);
+        assert!(popped >= 1);
+        let x = dl(&st).expect("root dl state");
+        assert!(
+            x.root
+                .as_deref()
+                .is_some_and(|r| r.seeded_aux.contains(&aux)),
+            "dl_root::flush must record auxiliary constant {aux} in seeded_aux"
+        );
+        assert!(
+            x.store
+                .clauses
+                .iter()
+                .any(|e| !e.dead && e.c.body().is_empty() && e.c.head() == [lm]),
+            "dl_root::flush must seed owl:Thing consequence M({aux}) into the root store"
+        );
     }
 }

@@ -144,17 +144,20 @@ pub struct DlIx {
 
 /// The default bound Λ on the depth of the auxiliary constants of the Nom rule.
 const NOM_DEPTH: u32 = 4;
+/// The maximum depth Λ accepted from `SPARKLES_ROOTED_NOM_DEPTH`.
+pub(super) const NOM_DEPTH_MAX: u32 = 32;
 /// The constants of a rooted run stay below this bound, so that every id fits a `u32`
 /// with room to spare.
 const NOM_IDS: u64 = 1 << 30;
 
-fn nom_depth() -> u32 {
+pub(super) fn nom_depth() -> u32 {
     static D: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *D.get_or_init(|| {
         std::env::var("SPARKLES_ROOTED_NOM_DEPTH")
             .ok()
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(NOM_DEPTH)
+            .min(NOM_DEPTH_MAX)
     })
 }
 
@@ -177,35 +180,113 @@ pub(super) struct NomIx {
 }
 
 impl NomIx {
-    fn new(consts: u32, bounds: &[(Role, u32)], cap: u32) -> NomIx {
-        let mut by_role: Vec<(Role, u32)> = bounds
-            .iter()
-            .copied()
-            .filter(|&(_, n)| n > 0 && n as usize <= AT_MOST_WIDEST)
-            .collect();
-        by_role.sort_unstable();
-        let mut letters: Vec<(Role, u32, u32)> = Vec::new();
-        let mut width = 0u64;
-        let mut most: Vec<(Role, u32)> = Vec::new();
-        for (q, n) in by_role {
-            match most.last_mut() {
-                Some((r, m)) if *r == q => *m = (*m).max(n),
-                _ => most.push((q, n)),
+    /// Constructs a `NomIx` from `(role, bound)` pairs, enforcing [`NOM_DEPTH_MAX`],
+    /// pre-admitting temporary and retained buffers through `admit` before allocating, and
+    /// polling cancellation through `tick`.
+    pub(super) fn build<E>(
+        consts: u32,
+        bounds: impl IntoIterator<Item = (Role, u32)> + Clone,
+        cap: u32,
+        admit: &mut impl FnMut(usize) -> Result<(), E>,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+        overflow: impl Fn() -> E,
+    ) -> Result<NomIx, E> {
+        let cap = cap.min(NOM_DEPTH_MAX);
+        let mut eligible = 0usize;
+        for (_, n) in bounds.clone() {
+            tick(1)?;
+            if n > 0 && n as usize <= AT_MOST_WIDEST {
+                eligible = eligible.checked_add(1).ok_or_else(&overflow)?;
             }
         }
-        for (q, n) in most {
+        let by_role_bytes = eligible
+            .checked_mul(std::mem::size_of::<(Role, u32)>())
+            .ok_or_else(&overflow)?;
+        let letters_max_bytes = eligible
+            .checked_mul(std::mem::size_of::<(Role, u32, u32)>())
+            .ok_or_else(&overflow)?;
+        let bases_max_bytes = (cap as usize)
+            .checked_add(2)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<u32>()))
+            .ok_or_else(&overflow)?;
+        let peak_bytes = std::mem::size_of::<NomIx>()
+            .checked_add(by_role_bytes)
+            .and_then(|b| b.checked_add(letters_max_bytes))
+            .and_then(|b| b.checked_add(bases_max_bytes))
+            .ok_or_else(&overflow)?;
+        admit(peak_bytes)?;
+
+        let mut by_role: Vec<(Role, u32)> = Vec::with_capacity(eligible);
+        for (q, n) in bounds {
+            tick(1)?;
+            if n > 0 && n as usize <= AT_MOST_WIDEST {
+                by_role.push((q, n));
+            }
+        }
+        by_role.sort_unstable();
+        // Deduplicate roles in place, retaining the largest bound per qualified role.
+        let mut distinct = 0usize;
+        for i in 0..by_role.len() {
+            tick(1)?;
+            let (q, n) = by_role[i];
+            if distinct > 0 && by_role[distinct - 1].0 == q {
+                by_role[distinct - 1].1 = by_role[distinct - 1].1.max(n);
+            } else {
+                by_role[distinct] = (q, n);
+                distinct += 1;
+            }
+        }
+        by_role.truncate(distinct);
+
+        let mut width = 0u64;
+        let mut valid = true;
+        for &(_, n) in &by_role {
+            tick(1)?;
             let Some(next) = width.checked_add(u64::from(n)).filter(|&w| w <= NOM_IDS) else {
                 width = 0;
-                letters.clear();
+                valid = false;
                 break;
             };
-            letters.push((q, width as u32, n));
             width = next;
         }
+        let mut letters: Vec<(Role, u32, u32)> = if valid {
+            Vec::with_capacity(by_role.len())
+        } else {
+            Vec::new()
+        };
+        if valid {
+            let mut off = 0u32;
+            for &(q, n) in &by_role {
+                tick(1)?;
+                letters.push((q, off, n));
+                off += n;
+            }
+        }
+        drop(by_role);
+
         let width = width as u32;
-        let mut bases = vec![0u32];
+        let mut bases_len = 1usize;
         let (mut at, mut count) = (0u64, u64::from(consts));
         for _ in 0..=cap {
+            tick(1)?;
+            let Some(end) = at.checked_add(count).filter(|&e| e <= NOM_IDS) else {
+                break;
+            };
+            bases_len += 1;
+            at = end;
+            let Some(next) = count.checked_mul(u64::from(width)) else {
+                break;
+            };
+            if next == 0 {
+                break;
+            }
+            count = next;
+        }
+        let mut bases = Vec::with_capacity(bases_len);
+        bases.push(0u32);
+        let (mut at, mut count) = (0u64, u64::from(consts));
+        for _ in 0..=cap {
+            tick(1)?;
             let Some(end) = at.checked_add(count).filter(|&e| e <= NOM_IDS) else {
                 break;
             };
@@ -219,11 +300,25 @@ impl NomIx {
             }
             count = next;
         }
-        NomIx {
+        debug_assert_eq!(bases.len(), bases_len);
+        Ok(NomIx {
             bases,
             letters,
             width,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    fn new(consts: u32, bounds: &[(Role, u32)], cap: u32) -> NomIx {
+        NomIx::build::<std::convert::Infallible>(
+            consts,
+            bounds.iter().copied(),
+            cap,
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            || unreachable!("test bounds overflow"),
+        )
+        .unwrap()
     }
 
     /// The depth Λ: constants of this depth are not parents.
@@ -265,7 +360,7 @@ impl NomIx {
         (id < u64::from(self.bases[d + 2])).then_some(id as u32)
     }
 
-    fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         std::mem::size_of::<NomIx>() + self.bases.capacity() * 4 + self.letters.capacity() * 12
     }
 }
@@ -420,11 +515,8 @@ impl DlIx {
             d.lazy
                 .push((*guard, *k, q, head.clone().into_boxed_slice()));
         }
-        if d.root.is_some() && d.counting && !d.atmosts.is_empty() {
-            let consts = d.consts.iter().map(|&(u, _)| u + 1).max().unwrap_or(0);
-            let bounds: Vec<(Role, u32)> = d.atmosts.iter().map(|&(_, n, q)| (q, n)).collect();
-            d.nom = Some(Box::new(NomIx::new(consts, &bounds, nom_depth())));
-        }
+        // `d.nom` is built in `Index::build` so its buffers are admitted and polled against
+        // the caller's memory and cancellation bounds.
         d.order = dl.order;
         d.blockers = dl
             .blockers
@@ -12543,5 +12635,9 @@ mod nom_ix_tests {
         // when even original constants pass NOM_IDS, no constant is treated as auxiliary
         let huge = NomIx::new((1 << 30) + 1, &[(10, 1)], 4);
         assert_eq!(huge.first(), u32::MAX);
+        // an extreme depth override with width 1 is clamped to NOM_DEPTH_MAX
+        let clamped = NomIx::new(1, &[(10, 1)], (1 << 30) - 1);
+        assert_eq!(clamped.limit(), super::NOM_DEPTH_MAX);
+        assert!(clamped.bytes() < 1024);
     }
 }
