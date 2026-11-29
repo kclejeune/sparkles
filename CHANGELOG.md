@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Subsumers in the Horn rules with individuals
+
+The Horn classifier adds levels 5 to 8 of `SPARKLES_HORN_RULES` (default 8) to eliminate
+avoidable subsumers and repeated sends on assertion-heavy ontologies (roadmap item 1620).
+Direct non-premise `owl:Thing` at-most restrictions are stored once on the index
+(`HornIx::top_atmost`) instead of copied into every context, range inverses reuse
+equivalent or covering negative `∃r.⊤` entries, non-automaton negative existentials drop
+their duplicate direct `b.exist` entry beside `∀r⁻.e`, and R3 skips sends to nominal
+successors already covered by R4 or an earlier real flush. On `ore_ont_4510` on one thread,
+conclusions drop from 1,690,752 to 1,431,073 (−15.4%) and per-classification instructions
+drop by 7.6 to 9.3% across the four assertion-heavy ORE 2015 DL files, with 0.885 to 0.924
+times the base classification time on one thread and 0.911 to 0.963 on four on a Boat
+worker, and 0.764 to 0.921 times on one thread across six further affected development
+files. Exact taxonomy parity holds across all 207 ORE 2015 DL development files, GO, ChEBI
+lite, 900 generated Horn ontologies and all test fixtures. See the
+[measurements](docs/benchmarks/el-classification/RESULTS.md#subsumers-in-the-horn-rules-with-individuals).
+
 ### Object-key encoding per key
 
 Rooted classification chooses the reduction of each object key. Keys keep the pair

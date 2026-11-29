@@ -3186,6 +3186,11 @@ impl Index {
         {
             return Some(false);
         }
+        if let (Some(oh), Some(sh)) = (&old.horn, &self.horn)
+            && !slice_eq_poll(&oh.top_atmost, &sh.top_atmost, &mut ticks, stop)?
+        {
+            return Some(false);
+        }
         if let (Some(a_dt), Some(b_dt)) = (&old.dt, &self.dt)
             && !b_dt.modes_compatible_with_stop(a_dt, n, stop)?
         {
@@ -3892,6 +3897,75 @@ impl Index {
         // told superexpressions, sorted and without duplicates
         told.sort_unstable();
         told.dedup();
+        // Lift at-most restrictions told directly of `owl:Thing` (and appearing as no
+        // premise in the index) into `HornIx::top_atmost`, so contexts read them from
+        // the index instead of copying each restriction into every context's subsumers,
+        // Horn state and pending merges (roadmap item 1620, level 5).
+        if super::horn_rules::spare() >= 5
+            && ax.dl.is_none()
+            && let Some(hi) = ix.horn.as_mut()
+        {
+            let mut cand: Vec<(Ex, Role, Ex)> = Vec::new();
+            for &(a, c) in &told {
+                if a != TOP {
+                    break;
+                }
+                if let Node::AtMost1(s, filler) = it.nodes[c as usize]
+                    && !hi.is(c, super::horn::HornIx::FILLER)
+                    && told.binary_search_by_key(&c, |&(lhs, _)| lhs).is_err()
+                {
+                    cand.push((c, s, filler));
+                }
+            }
+            if !cand.is_empty() {
+                let mut used = vec![false; cand.len()];
+                let mut work = 0usize;
+                let mut poll = || -> Result<(), Halt> {
+                    work += 1;
+                    if work.is_multiple_of(POLL_WORK) && stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    Ok(())
+                };
+                for &(lhs, _) in &b.conj {
+                    poll()?;
+                    if let Ok(pos) = cand.binary_search_by_key(&lhs, |&(d, _, _)| d) {
+                        used[pos] = true;
+                    }
+                }
+                for &(lhs, _) in &b.exist {
+                    poll()?;
+                    if let Ok(pos) = cand.binary_search_by_key(&lhs, |&(d, _, _)| d) {
+                        used[pos] = true;
+                    }
+                }
+                for &(lhs, _) in &disj {
+                    poll()?;
+                    if let Ok(pos) = cand.binary_search_by_key(&lhs, |&(d, _, _)| d) {
+                        used[pos] = true;
+                    }
+                }
+                for &(lhs, _) in &ix.universal {
+                    poll()?;
+                    if let Ok(pos) = cand.binary_search_by_key(&lhs, |&(d, _, _)| d) {
+                        used[pos] = true;
+                    }
+                }
+                let mut lifted: Vec<Ex> = Vec::new();
+                for ((d, s, filler), is_used) in cand.into_iter().zip(used) {
+                    if !is_used {
+                        hi.top_atmost.push((s, filler));
+                        lifted.push(d);
+                    }
+                }
+                if !lifted.is_empty() {
+                    hi.top_atmost.sort_unstable();
+                    hi.top_atmost.dedup();
+                    hi.top_atmost.shrink_to_fit();
+                    told.retain(|&(a, c)| !(a == TOP && lifted.binary_search(&c).is_ok()));
+                }
+            }
+        }
         ix.told = group(&told, |h| &mut h.told, &mut ix.heads);
         ix.conj = group_sorted(&b.conj, |h| &mut h.conj, &mut ix.heads);
         ix.exist = group_sorted(&b.exist, |h| &mut h.exist, &mut ix.heads);
@@ -4648,18 +4722,78 @@ fn horn_index(
         .map(|(&r, a)| (r, a.trans.iter().any(|t| t.1.is_some_and(linked))))
         .collect();
     // a range of s holds of the predecessors of the links that run against s
-    let mut news: Vec<(Ex, Ex)> = Vec::new();
+    let dedup_ranges = super::horn_rules::spare() >= 6;
+    let mut top_exist: Vec<(Role, Ex)> = Vec::new();
+    let mut top_told: FxHashSet<(Ex, Ex)> = FxHashSet::default();
+    if dedup_ranges {
+        for &(f, (r, e)) in &b.exist {
+            if f == TOP {
+                top_exist.push((r, e));
+            }
+        }
+        if !top_exist.is_empty() {
+            let exs: FxHashSet<Ex> = top_exist.iter().map(|&(_, e)| e).collect();
+            for &(a, c) in told.iter().chain(&b.told) {
+                if exs.contains(&a) {
+                    top_told.insert((a, c));
+                }
+            }
+        }
+    }
+    let add_range = |i: Role,
+                     c: Ex,
+                     roles: &Roles,
+                     it: &mut Interner,
+                     b: &mut Builder,
+                     told: &mut Vec<(Ex, Ex)>,
+                     top_exist: &mut Vec<(Role, Ex)>,
+                     top_told: &mut FxHashSet<(Ex, Ex)>| {
+        if dedup_ranges {
+            // If an existing negative `∃r.⊤` already covers `i` (`i ⊑ r`) and already
+            // implies `c`, every link under `i` already derives `c` through it.
+            if top_exist
+                .iter()
+                .any(|&(r, e_r)| roles.sub(i, r) && (e_r == c || top_told.contains(&(e_r, c))))
+            {
+                return;
+            }
+            // If an existing negative `∃r.⊤` has an equivalent role (`i ≡ r`), reuse
+            // `e_r` instead of creating a duplicate `Node::Exist(i, TOP)` and duplicate
+            // backward links into `TOP` (roadmap item 1620, level 6).
+            if let Some(&(_, e_r)) = top_exist.iter().find(|&&(r, e_r)| {
+                roles.sub(i, r)
+                    && roles.sub(r, i)
+                    && matches!(it.nodes[e_r as usize], Node::Exist(r2, TOP) if r2 == r)
+            }) {
+                told.push((e_r, c));
+                top_told.insert((e_r, c));
+                return;
+            }
+        }
+        let e = it.node(Node::Exist(i, TOP));
+        b.negative(e, it);
+        told.push((e, c));
+        if dedup_ranges {
+            top_exist.push((i, e));
+            top_told.insert((e, c));
+        }
+    };
+    let mut range_work = 0usize;
+    let mut range_tick = |w: usize| -> Result<(), Halt> {
+        let before = range_work;
+        range_work += w;
+        if before / POLL_WORK != range_work / POLL_WORK && stop() {
+            return Err(Halt::Stopped);
+        }
+        Ok(())
+    };
     for &(s, c) in &ax.ranges {
+        range_tick(1 + top_exist.len())?;
         if let Some(i) = roles.inv(s)
             && linked(i)
         {
-            let e = it.node(Node::Exist(i, TOP));
-            news.push((e, c));
+            add_range(i, c, roles, it, b, told, &mut top_exist, &mut top_told);
         }
-    }
-    for &(e, c) in &news {
-        b.negative(e, it);
-        told.push((e, c));
     }
     // ∃r.F ⊑ G is F ⊑ ∀r⁻.G, which the backward links propagate as for EL, and which the
     // successors of F's contexts by roles under r⁻ need too. A filler ⊤ is a domain, which
@@ -4707,6 +4841,8 @@ fn horn_index(
     });
     let mut unfold: Vec<(Ex, Role, Ex)> = Vec::new();
     let mut alls: Vec<(Ex, Ex)> = Vec::new();
+    let mut direct_gone: Vec<Ex> = Vec::new();
+    let drop_direct = super::horn_rules::spare() >= 7 && ax.dl.is_none();
     for &(f, (r, e)) in &b.exist {
         if f == TOP {
             continue;
@@ -4725,6 +4861,12 @@ fn horn_index(
             None if linked(i) => {
                 let fa = it.node(Node::Forall(i, e));
                 alls.push((f, fa));
+                // `fa = ∀i.e` is neither unfolded nor global and `inv(i) == r`, so R4
+                // on `fa` pushes the same `(r, e)` propagation that `b.exist` did
+                // (roadmap item 1620, level 7).
+                if drop_direct && !ix.is_universal(i) && roles.inv(i) == Some(r) {
+                    direct_gone.push(e);
+                }
             }
             None => {}
         }
@@ -4774,18 +4916,14 @@ fn horn_index(
     };
     if !later.is_empty() {
         let over_later = roles_over(&ix.roles, &later);
-        let mut news: Vec<(Ex, Ex)> = Vec::new();
         for &(s, c) in &ax.ranges {
+            range_tick(1 + top_exist.len())?;
             if let Some(i) = ix.roles.inv(s)
                 && !linked(i)
                 && over_later.get(i as usize).copied().unwrap_or(false)
             {
-                news.push((it.node(Node::Exist(i, TOP)), c));
+                add_range(i, c, &ix.roles, it, b, told, &mut top_exist, &mut top_told);
             }
-        }
-        for &(e, c) in &news {
-            b.negative(e, it);
-            told.push((e, c));
         }
     }
     // the universals on roles that chains reach, unfolded by the automata, each state a
@@ -4935,6 +5073,7 @@ fn horn_index(
             }
         }
     }
+    gone.extend(direct_gone);
     if !gone.is_empty() {
         gone.sort_unstable();
         gone.dedup();
@@ -4968,6 +5107,7 @@ fn horn_index(
         dominate: false,
         dead,
         uncounted,
+        top_atmost: Vec::new(),
     })
 }
 
@@ -6933,6 +7073,93 @@ mod uncounted_roles_tests {
                 .unwrap()
                 .len()
                 == 2
+        );
+    }
+}
+
+#[cfg(test)]
+mod horn_subsumers_index_tests {
+    use super::*;
+    use crate::ofn_read;
+
+    fn build_index(body: &str) -> Index {
+        let doc = ofn_read::parse(&format!(
+            "Prefix(:=<http://ex.org/>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(\n{body}\n)"
+        ))
+        .unwrap();
+        let ks: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
+        super::super::tests::horn_index_of_kinds(&ks).expect("a run with the Horn rules")
+    }
+
+    #[test]
+    fn top_atmost_lifts_functional_property_and_same_tables_detects_change() {
+        let ix1 = build_index(
+            "FunctionalObjectProperty(:f)
+             ObjectPropertyAssertion(:f :a :b)",
+        );
+        let h1 = ix1.horn.as_ref().expect("Horn index");
+        assert_eq!(h1.top_atmost.len(), 1, "functional :f lifted to top_atmost");
+        assert!(
+            !ix1.told_of(ix1.head(TOP))
+                .iter()
+                .any(|&e| matches!(ix1.head(e).node, Node::AtMost1(..))),
+            "lifted AtMost1 must leave told_of(TOP)"
+        );
+
+        let ix2 = build_index(
+            "FunctionalObjectProperty(:f)
+             FunctionalObjectProperty(:g)
+             ObjectPropertyAssertion(:f :a :b)
+             ObjectPropertyAssertion(:g :a :b)",
+        );
+        assert!(!ix2.same_tables(&ix1));
+    }
+
+    #[test]
+    fn range_inverse_dedup_reuses_equivalent_domain_existential() {
+        let ix = build_index(
+            "InverseObjectProperties(:p :q)
+             ObjectPropertyDomain(:q :D)
+             ObjectPropertyRange(:p :D)
+             ObjectPropertyRange(:p :E)
+             ObjectPropertyAssertion(:p :a :b)
+             ObjectPropertyAssertion(:q :b :a)
+             SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))",
+        );
+        let top_ex = ix.exist_of(ix.head(TOP));
+        assert_eq!(
+            top_ex.len(),
+            1,
+            "Range(:p, :D) and Range(:p, :E) reuse Domain(:q, :D)'s single Exist(:q, TOP), got {top_ex:?}"
+        );
+        let (_, e_q) = top_ex[0];
+        assert!(
+            ix.told_of(ix.head(e_q)).len() >= 2,
+            "reused Exist(:q, TOP) carries both :D and :E"
+        );
+    }
+
+    #[test]
+    fn direct_forall_drops_duplicate_exist_entry_when_unfolded_not_used() {
+        let ix = build_index(
+            "InverseObjectProperties(:r :ri)
+             SubClassOf(ObjectSomeValuesFrom(:r :F) :G)
+             ObjectPropertyAssertion(:r :a :b)
+             ClassAssertion(:F :b)
+             SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))",
+        );
+        let f_ex = (0..ix.heads.len() as Ex)
+            .find(|&e| {
+                matches!(ix.head(e).node, Node::Class(_))
+                    && ix
+                        .told_of(ix.head(e))
+                        .iter()
+                        .any(|&t| matches!(ix.head(t).node, Node::Forall(..)))
+            })
+            .expect("class :F with direct Forall");
+        assert!(
+            ix.exist_of(ix.head(f_ex)).is_empty(),
+            "direct Forall(r⁻, e) drops duplicate b.exist entry from exist_of(:F)"
         );
     }
 }

@@ -1,0 +1,128 @@
+{
+  "suite": "horn-subsumers",
+  "item": 1620,
+  "host": "Boat bx_8s6zyqwr (sparkles-dev-wc-1620), 8 vCPU AMD EPYC, 16 GiB RAM; approximate timings that await Intel atlas confirmation in item 1720",
+  "source": {
+    "base": "99691a712582bdca1448120c569a15043e8fcf05",
+    "levels": "SPARKLES_HORN_RULES levels 5 to 8 (default 8) on top of 99691a712582bdca1448120c569a15043e8fcf05"
+  },
+  "binaries_sha256": {
+    "base (99691a71)": "124c335491618320bc8c6b812492c3ce19f3b214a5e35190a52e80d3cdab1269",
+    "cand (levels 5 to 8, default 8)": "ceb7861e478249af43716e549a3d83b42e7cfcd4827c6279eaa8a4bcec2b4606",
+    "cand-da (CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true)": "697b988344cea6094b46538d2c05c4e836d2fcaa92d3c5e3d8b8556402fee806"
+  },
+  "method": "Rust 1.99.1 from rust-toolchain.toml, Mr. Boxington 1.29.1, mbx build --release -p sparkles-owl --example el_classify on bx_8s6zyqwr. Per-lever interleaved two-arm timing runs (ab_l4_l5, ab_l5_l6, ab_l6_l7, ab_l7_l8, ab_l4_l8) and base-against-candidate-and-EL runs (ab_base_cand) ran 10 alternating rounds with --repeat 11 in a 12 GiB systemd user scope without swap. Further changed and unchanged control development files ran 6 alternating rounds with --repeat 5. Instruction counts are perf stat -e instructions:u on one thread with --repeat 1 and --repeat 6, with per-classification instructions equal to (r6 - r1) / 5. Parity sweeps compared sorted taxonomy SHA-256, tier, completeness, consistency and one-thread conclusions in a 5 GiB scope (13 GiB for ore_ont_7192) across all 207 ORE 2015 DL development files (same digests as runs/2026-11-29-horn-realness-boat-1d82d008/dev-files.sha256.txt; held-out third untouched), GO, ChEBI lite, 900 generated Horn ontologies (gen692, gen1025, genchain) and all 3,875 test fixture files.",
+  "results": {
+    "ore_ont_4510_conclusions_one_thread": {
+      "base_level4": 1690752,
+      "level5": 1629762,
+      "level6": 1516341,
+      "level7": 1478725,
+      "level8": 1431073,
+      "el_only": 1146258
+    },
+    "instructions_per_classification_millions_by_level_cand": {
+      "ore_ont_4510": [
+        1855.13,
+        1787.5,
+        1759.68,
+        1749.91,
+        1701.37
+      ],
+      "ore_ont_12901": [
+        1442.19,
+        1388.22,
+        1364.36,
+        1357.2,
+        1321.4
+      ],
+      "ore_ont_14375": [
+        281.66,
+        271.17,
+        267.15,
+        265.98,
+        260.35
+      ],
+      "ore_ont_10951": [
+        133.77,
+        128.29,
+        125.79,
+        125.07,
+        121.39
+      ],
+      "levels": [
+        4,
+        5,
+        6,
+        7,
+        8
+      ]
+    },
+    "time_one_thread_cand_over_base": {
+      "ore_ont_4510": 0.888,
+      "ore_ont_12901": 0.885,
+      "ore_ont_14375": 0.917,
+      "ore_ont_10951": 0.924
+    },
+    "time_four_threads_cand_over_base": {
+      "ore_ont_4510": 0.911,
+      "ore_ont_12901": 0.963,
+      "ore_ont_14375": 0.955,
+      "ore_ont_10951": 0.924
+    },
+    "horn_over_el_saturation_one_thread": {
+      "ore_ont_4510": [
+        2.19,
+        1.99
+      ],
+      "ore_ont_12901": [
+        2.44,
+        2.02
+      ],
+      "ore_ont_14375": [
+        2.66,
+        2.23
+      ],
+      "ore_ont_10951": [
+        2.46,
+        2.15
+      ]
+    },
+    "parity": {
+      "dev_pairs_equal_5GiB": 410,
+      "dev_pairs_differ": 0,
+      "dev_failed_in_both": [
+        "ore_ont_9881 invalid IRI",
+        "ore_ont_7192 past 5 GiB"
+      ],
+      "ore_ont_7192_13GiB": "same hash 116564162182aa0f and 80,566,604 conclusions on 1 and 4 threads",
+      "dev_files_with_fewer_conclusions": 74,
+      "dev_files_with_more_conclusions": 0,
+      "el_benchmarks_pairs_equal": 4,
+      "gen692_pairs_equal": 600,
+      "gen1025_pairs_equal": 600,
+      "genchain_pairs_equal": 600,
+      "debug_assertion_pairs_equal": 1948,
+      "debug_assertion_failures": 0,
+      "fixture_input_pairs_equal": 2714,
+      "fixture_reference_pairs_rejected_by_both": 5036
+    }
+  },
+  "files_sha256": {
+    "ab_base_cand.sat.txt": "cfcfaa98ca700bbbe91b93bf8b424c5df05b7369dd37d232804043876a217cbf",
+    "ab_base_cand.summary.txt": "b3527c6e213e4d7ba8bb1ee440add9cc5eaf44dea725cc88e4b47c6d2fdf7429",
+    "ab_extra_changed.summary.txt": "c8fee61d39ace7fa9e961ae79ac88dcfdc0aa9a8a7bb6f72add674f3990b5d74",
+    "ab_extra_controls.summary.txt": "a2302a1e30da1c3bbb1ece149c398e39d4c42adfad1e0e7422dd2380f1844bc8",
+    "ab_l4_l5.summary.txt": "8d32afb12e63aeacaa761e320dce0e01334efc001737d072fb60538489be0abe",
+    "ab_l4_l8.summary.txt": "32a550c4f61d74e1c583b5b3d112fa7d2986a95b1b389219ec02b5016c62687f",
+    "ab_l5_l6.summary.txt": "26be9f2de8dcca487a04b9052251b9e916c502e20e566ddca94551ded886a138",
+    "ab_l6_l7.summary.txt": "2ba64e39dcb4ba55023bccd68cc9a5d35db07eb11bb369e03f3f6b81a6aaa7d0",
+    "ab_l7_l8.summary.txt": "e88b20f38e42ec1e8f78ba94df3859257cbc2a1a4c79683eb2b8e85d0897cdfa",
+    "binaries.sha256.txt": "1456b954facaca8bc48209a4aea42a22f7005610b80746093802eece36e5fc39",
+    "stage2/dev_changed.json": "0b1be98f0fca0cf65d388f6a1c7f85917ca50ee6202bbdfba9d20f97ee6c82b9",
+    "stage2/parity.log": "b5994e3ddecb6b2c2df9dc5fe22ba5b0ad510d2245688cee1b171462d3e7e038",
+    "stage2/parity_summary.json": "5a966188aff4ba9503b841ab7cc4463bf1f83cfcf4e47554bbda163fc8601069",
+    "stage3/insn.json": "4fa0a1ffd33575764f2eb4c97d8f1ac95e62c11d2299550e7d63c7f423a460cf",
+    "stage3/insn.log": "4164d74699dd5ae3d7868e9b3defea3b400f782fb574b05f088b239230645817"
+  }
+}
