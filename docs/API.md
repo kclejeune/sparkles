@@ -16025,16 +16025,67 @@ is off.
 
 ## Git sync
 
-A dataset can import a canonical Git tree onto a `git/<remote>/<ref>` tracking branch as
-a net-change commit and merge it into a target branch with F09 fast-forward or three-way
-merge policies. Configuration is stored per persistent dataset in `git-sync.json`
-(`formatVersion: 1`), and unknown format versions are refused. Webhook signing credentials
-use secret references (`{"secret": "NAME"}`) rather than inline values, and asynchronous
-imports run through the dataset's durable job ledger under the `git-import` job kind.
+A dataset imports a canonical Git tree onto a `git/<remote>/<ref>` tracking branch as a
+net-change commit and can merge it into a target branch with F09. The tracking branch
+starts at the target's genesis commit, so it holds only what the repository holds, and a
+first merge into a populated target adds the repository's data and deletes nothing.
+Later imports delete what the repository deleted. The `fast-forward` policy merges while
+the target has no change of its own since the last import, which suits a dataset that
+mirrors its repository. The `merge` policy runs a three-way merge, which suits a target
+that also takes other writes. Prefixes stay on the tracking branch, since F09 merges
+quads only.
+
+The server reads repositories only under the directory that the operator names with
+`serve --git-sync-root`, and without that flag it refuses remotes. A remote's `repoPath`
+is relative to that directory and must be a repository's top level, and `fetchRemote`
+names a remote that the operator configured in that repository. Every repository under
+the directory is visible to each dataset administrator who configures a remote, so an
+operator who serves several tenants gives each one its own server or keeps their
+repositories apart.
+
+Each persistent dataset keeps its configuration in `git-sync.json`. The file has
+`formatVersion` 1, and a server that finds another version refuses to read it and does
+not replace it. It holds a `remotes` object of at most 64 remotes, each with these members.
+
+| Member | Default | Meaning |
+|---|---|---|
+| `repoPath` | | The repository, relative to `--git-sync-root`. |
+| `fetchRemote` | none | A remote of that repository to fetch before each import. URLs are refused. |
+| `defaultRef` | `main` | The ref a trigger imports when it names none. A short name means `refs/heads/<name>`. |
+| `allowedRefs` | `defaultRef` only | The refs triggers may import. A trailing `*` makes a prefix. |
+| `targetBranch` | `main` | The branch merged into. It cannot be a `git/` branch. |
+| `mergePolicy` | `fast-forward` | `none`, `fast-forward` or `merge`. |
+| `conflictScope` | `cell` | The conflict granularity of `merge`. |
+| `onConflict` | none | `ours`, `theirs` or `union`. Without it, a conflicting merge fails. |
+| `webhook` | none | `signingSecret` as `{"secret": "NAME"}`, `signatureScheme`, `maxTimestampSkewSecs` and `jobDefinition`. |
+
+Runs are durable jobs of the `git-import` kind. Their definitions admit only the server's
+own submitter and worker, and the generic `/$/jobs` routes refuse to submit, claim or
+retry them. A dispatcher runs them in the background, including runs accepted before a
+restart and retries that come due. A failed run records the error code and the failing
+Git subcommand, never the command's arguments or output. Remote branches appear in
+branch URLs with `/` encoded as `%2F`, as in `/$/branches/{ds}/git%2Forigin%2Fmain`.
 
 | Method and path | Needs | Effect |
 |---|---|---|
-| `GET /$/git-sync/{ds}/config` | `admin` | Returns the dataset's versioned `git-sync.json` configuration (`formatVersion: 1`) with secret references only. |
-| `PUT /$/git-sync/{ds}/config` | `admin` | Validates and atomically persists `git-sync.json` (`formatVersion: 1`), refusing unknown versions and inline secrets, and registers the `git-import` durable job definition on the dataset. |
-| `POST /$/git-sync/{ds}/remotes/{remote}/sync` | `write` | Enqueues a durable `git-import` job for the remote without blocking the HTTP request. Answers `202` with `Location: /$/jobs/{ds}/{run}`, or `200` with `replayed: true` for a repeated `idempotencyKey`. |
-| `POST /$/git-sync/{ds}/webhook/{remote}` | HMAC signature | Authenticates an inbound GitHub (`X-Hub-Signature-256`) or Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`) delivery in constant time, enforces body size and timestamp replay bounds, deduplicates deliveries by durable job idempotency key, and enqueues an asynchronous `git-import` job. |
+| `GET /$/git-sync/{ds}/config` | `admin` | Returns `git-sync.json`, which holds secret references only. |
+| `PUT /$/git-sync/{ds}/config` | `admin` | Validates and saves `git-sync.json` and registers each remote's job definition. |
+| `POST /$/git-sync/{ds}/remotes/{remote}/sync` | `write`, see below | Enqueues a run for an allowed ref and answers `202` with `Location: /$/jobs/{ds}/{run}`, or `200` for a repeated `idempotencyKey`. |
+| `POST /$/git-sync/{ds}/webhook/{remote}` | HMAC signature | Verifies a GitHub or Standard Webhooks delivery and enqueues a run of the pushed ref. |
+
+The manual sync route needs write on the dataset and on the tracking branch from grants
+that no graph or triple restriction limits. When the remote's policy merges, it also needs
+F09's merge grants, which are read on the tracking branch and write on the target. The
+run checks these grants again before it imports, so a sync needs a credential whose grants
+the server can resolve later, such as a configured user, a configured token or the local
+principal.
+
+The webhook route answers every delivery it cannot authenticate with the same `401`,
+whether the dataset or remote is unknown, the webhook is disabled, the secret cannot be
+resolved or the signature is wrong. A GitHub signature covers the body alone, so a
+delivery's key comes from the body, and a replayed body makes no new run whatever its
+`X-GitHub-Delivery` header says. A Standard Webhooks delivery's key comes from its signed
+`webhook-id`, and its timestamp must fall within `maxTimestampSkewSecs`. A run imports the
+ref's tip when it runs, and its result names the commit the delivery announced when that
+differs. Pings, other events, deleted refs and refs outside `allowedRefs` answer `200`
+without a run.
