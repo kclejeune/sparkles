@@ -4155,8 +4155,17 @@ impl<'a> Run<'a> {
         if self.stopped() || root_st.bottom {
             return;
         }
-        if dl.split_mode() == super::dl_rules::SplitMode::TopOnProbe {
+        let mode = dl.split_mode();
+        if mode == super::dl_rules::SplitMode::TopOnProbe {
+            if !dl.top_probe_reached() {
+                return;
+            }
+            let slot = dl.split_slot.lock();
+            if slot.winner.is_some() {
+                return;
+            }
             let won = self.publish_split_stop();
+            drop(slot);
             drop(root_st);
             if won {
                 self.wake_split_stop();
@@ -4164,7 +4173,22 @@ impl<'a> Run<'a> {
             return;
         }
         let Some(x) = root_st.extra.as_ref().and_then(|e| e.dl.as_deref()) else {
+            if mode.allows_top() && dl.top_probe_reached() {
+                let slot = dl.split_slot.lock();
+                if slot.winner.is_none() {
+                    let won = self.publish_split_stop();
+                    drop(slot);
+                    drop(root_st);
+                    if won {
+                        self.wake_split_stop();
+                    }
+                }
+            }
             return;
+        };
+        let eq_due = |prio: u8| {
+            (mode.eq_at_probe() && dl.work() >= dl.split_probe())
+                || (mode.eager_pure() && prio >= 2)
         };
         let epoch = dl.split_epoch();
         {
@@ -4179,23 +4203,29 @@ impl<'a> Run<'a> {
                     .get(c.clause_id as usize)
                     .is_some_and(|s| !s.dead)
             {
-                if dl.work() < dl.split_probe()
-                    && !(dl.split_mode() == super::dl_rules::SplitMode::EagerPureThenProbe
-                        && c.prio >= 2)
-                {
+                if eq_due(c.prio) {
+                    #[cfg(test)]
+                    invoke_probe_publish_hook();
+                    slot.winner = Some(c);
+                    let won = self.publish_split_stop();
+                    if !won {
+                        slot.winner = None;
+                    }
+                    drop(slot);
+                    drop(root_st);
+                    if won {
+                        self.wake_split_stop();
+                    }
                     return;
                 }
-                #[cfg(test)]
-                invoke_probe_publish_hook();
-                slot.winner = Some(c);
-                let won = self.publish_split_stop();
-                if !won {
-                    slot.winner = None;
-                }
-                drop(slot);
-                drop(root_st);
-                if won {
-                    self.wake_split_stop();
+                if mode.allows_top() && dl.top_probe_reached() {
+                    let won = self.publish_split_stop();
+                    drop(slot);
+                    drop(root_st);
+                    if won {
+                        self.wake_split_stop();
+                    }
+                    return;
                 }
                 return;
             }
@@ -4205,22 +4235,27 @@ impl<'a> Run<'a> {
         let rescanned = super::dl_root::rescan_split_cand(self.ix, x, dl, &mut poll);
         let mut slot = dl.split_slot.lock();
         dl.refresh_split_best_locked(&mut slot, rescanned);
-        if slot.winner.is_none()
-            && !self.stopped()
-            && let Some(chosen) = rescanned
-            && (dl.work() >= dl.split_probe()
-                || (dl.split_mode() == super::dl_rules::SplitMode::EagerPureThenProbe
-                    && chosen.prio >= 2))
-        {
-            slot.winner = Some(chosen);
-            let won = self.publish_split_stop();
-            if !won {
-                slot.winner = None;
-            }
-            drop(slot);
-            drop(root_st);
-            if won {
-                self.wake_split_stop();
+        if slot.winner.is_none() && !self.stopped() {
+            if let Some(chosen) = rescanned
+                && eq_due(chosen.prio)
+            {
+                slot.winner = Some(chosen);
+                let won = self.publish_split_stop();
+                if !won {
+                    slot.winner = None;
+                }
+                drop(slot);
+                drop(root_st);
+                if won {
+                    self.wake_split_stop();
+                }
+            } else if mode.allows_top() && dl.top_probe_reached() {
+                let won = self.publish_split_stop();
+                drop(slot);
+                drop(root_st);
+                if won {
+                    self.wake_split_stop();
+                }
             }
         }
     }

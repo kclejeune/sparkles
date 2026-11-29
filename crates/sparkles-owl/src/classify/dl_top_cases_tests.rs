@@ -1,6 +1,6 @@
 use super::{
-    Classifier, Error, Limits, ROOTED_TOP_CASES_TEST, TOP_CASES_COUNTING_SCANS, dl_top_cases,
-    top_case_plan, with_split_knobs,
+    Classifier, Error, Limits, ROOTED_TOP_CASES_TEST, TOP_CASES_COUNTING_SCANS, dl_rules,
+    dl_top_cases, top_case_plan, with_split_knobs,
 };
 use crate::{model::*, ofn_read};
 
@@ -303,4 +303,412 @@ fn a_proved_role_range_anchors_its_membership_cases() {
             .iter()
             .any(|a| { matches!(a.as_ref(), AxiomKind::SubClassOf(lhs, _) if lhs == &without_s) })
     );
+}
+
+fn closed_subsumptions(tax: &super::Taxonomy, classes: &[Class]) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for a in classes {
+        for b in classes {
+            if a != b && tax.is_subclass(a, b) {
+                pairs.push((a.as_str().to_owned(), b.as_str().to_owned()));
+            }
+        }
+    }
+    pairs.sort();
+    pairs
+}
+
+fn unsat_classes(tax: &super::Taxonomy, classes: &[Class]) -> Vec<String> {
+    let mut unsat: Vec<_> = classes
+        .iter()
+        .filter(|c| tax.is_subclass(c, &Class::nothing()))
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    unsat.sort();
+    unsat
+}
+
+/// Tautological universal-property axioms (such as `∀top.C0 ⊑ ... ∨ ∃top.{a1}` in s2-g2-153)
+/// fold before goal collection so they never invent spurious case splits, while keeping
+/// cardinality rejection and repeated `DisjointClasses` operands intact (roadmap item 1500).
+#[test]
+fn tautological_top_axioms_fold_before_goal_collection() {
+    let axioms = parse(
+        "Declaration(NamedIndividual(:a0))
+         Declaration(NamedIndividual(:a1))
+         Declaration(NamedIndividual(:a3))
+         SubClassOf(ObjectAllValuesFrom(owl:topObjectProperty :C0)
+                    ObjectUnionOf(ObjectIntersectionOf(:C4 :C0)
+                                  ObjectHasValue(owl:topObjectProperty :a1)))
+         ClassAssertion(:C2 :a3)
+         ClassAssertion(ObjectSomeValuesFrom(owl:topObjectProperty :C2) :a0)",
+    );
+    let refs: Vec<&AxiomKind> = axioms.iter().collect();
+    let limits = Limits::default();
+    let plan = dl_top_cases::Plan::prepare(&refs, &limits)
+        .unwrap()
+        .expect("plan remains eligible to eliminate the universal-property hub");
+    assert_eq!(plan.depth(), 0);
+    assert_eq!(plan.leaves(), 1);
+    let branch = plan
+        .branch(
+            &refs,
+            &[
+                NamedIndividual::new("urn:test:a0"),
+                NamedIndividual::new("urn:test:a1"),
+                NamedIndividual::new("urn:test:a3"),
+            ],
+            &[
+                Class::new("urn:test:C0"),
+                Class::new("urn:test:C2"),
+                Class::new("urn:test:C4"),
+            ],
+            0,
+            &limits,
+        )
+        .unwrap();
+    assert!(
+        !branch
+            .iter()
+            .any(|a| matches!(a.as_ref(), AxiomKind::SubClassOf(..))),
+        "tautological top inclusion is dropped cleanly without scanning dead goals"
+    );
+
+    // Repeated constant-true operands in DisjointClasses keep their multiplicity (inconsistent).
+    let disj = parse(
+        "Declaration(NamedIndividual(:a0))
+         Declaration(NamedIndividual(:a1))
+         DisjointClasses(ObjectHasValue(owl:topObjectProperty :a0)
+                         ObjectHasValue(owl:topObjectProperty :a1))",
+    );
+    let disj_refs: Vec<&AxiomKind> = disj.iter().collect();
+    let disj_plan = dl_top_cases::Plan::prepare(&disj_refs, &limits)
+        .unwrap()
+        .unwrap();
+    let disj_branch = disj_plan
+        .branch(
+            &disj_refs,
+            &[
+                NamedIndividual::new("urn:test:a0"),
+                NamedIndividual::new("urn:test:a1"),
+            ],
+            &[],
+            0,
+            &limits,
+        )
+        .unwrap();
+    let top = ClassExpression::Class(Class::thing());
+    assert!(disj_branch.iter().any(|a| {
+        matches!(a.as_ref(), AxiomKind::DisjointClasses(cs)
+            if cs.len() == 2 && cs.iter().all(|c| c == &top))
+    }));
+
+    // Cardinality restrictions inside a tautological inclusion still decline the planner.
+    let card = parse(
+        "Declaration(NamedIndividual(:a0))
+         SubClassOf(ObjectMinCardinality(2 :r :C0)
+                    ObjectHasValue(owl:topObjectProperty :a0))",
+    );
+    let card_refs: Vec<&AxiomKind> = card.iter().collect();
+    assert!(
+        dl_top_cases::Plan::prepare(&card_refs, &limits)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// On s2-g2-156, the deeper universal-property probe lets the existing rooted path finish
+/// directly without branching into universal-property cases (roadmap item 1500).
+#[test]
+fn cheaper_probe_avoids_top_case_split_on_s2_g2_156() {
+    let doc = ofn_read::parse(
+        "Prefix(:=<http://example.org/d#>)
+        Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+        Ontology(<http://example.org/d#g>
+          Declaration(Class(:C0))
+          Declaration(Class(:C1))
+          Declaration(Class(:C2))
+          Declaration(Class(:C3))
+          Declaration(Class(:C4))
+          Declaration(ObjectProperty(:r0))
+          Declaration(ObjectProperty(:r1))
+          Declaration(NamedIndividual(:a0))
+          Declaration(NamedIndividual(:a1))
+          Declaration(NamedIndividual(:a2))
+          Declaration(NamedIndividual(:a3))
+          SubClassOf(ObjectAllValuesFrom(:r1 ObjectSomeValuesFrom(:r0 :C1)) ObjectSomeValuesFrom(:r0 :C3))
+          SubClassOf(ObjectSomeValuesFrom(:r1 :C0) ObjectIntersectionOf(ObjectOneOf(:a3) ObjectHasValue(:r1 :a2)))
+          SubClassOf(:C1 :C0)
+          SubClassOf(ObjectIntersectionOf(ObjectAllValuesFrom(owl:topObjectProperty :C4) ObjectUnionOf(:C4 :C2)) ObjectIntersectionOf(ObjectIntersectionOf(:C0 :C4) :C0))
+          SubClassOf(:C3 ObjectUnionOf(:C2 :C4))
+          HasKey(:C1 (:r1) ())
+          ClassAssertion(:C4 :a0)
+          ClassAssertion(ObjectComplementOf(:C2) :a0)
+          ClassAssertion(ObjectSomeValuesFrom(ObjectInverseOf(:r0) :C4) :a3)
+          ClassAssertion(ObjectAllValuesFrom(ObjectInverseOf(:r0) :C1) :a3)
+          ClassAssertion(ObjectHasValue(:r0 :a0) :a3)
+          ObjectPropertyAssertion(:r1 :a3 :a1)
+          ObjectPropertyAssertion(:r0 :a2 :a0)
+          ObjectPropertyAssertion(:r0 :a3 :a1)
+          ObjectPropertyAssertion(:r1 :a1 :a1)
+          EquivalentClasses(:C3 ObjectOneOf(:a1 :a0))
+        )",
+    )
+    .unwrap();
+    let limits = Limits {
+        threads: 1,
+        rooted: true,
+        rooted_merge: true,
+        rooted_eq_split: true,
+        dl_work: Some(524_288),
+        ..Limits::default()
+    };
+    let classes: Vec<_> = (0..5)
+        .map(|i| Class::new(format!("http://example.org/d#C{i}")))
+        .collect();
+    dl_rules::with_shared_facts_override(true, || {
+        let base = with_switch(false, || {
+            let mut k = Classifier::new();
+            k.add(doc.axioms.iter());
+            k.classify(&limits).unwrap()
+        });
+        let top = with_switch(true, || {
+            let mut k = Classifier::new();
+            k.add(doc.axioms.iter());
+            k.classify(&limits).unwrap()
+        });
+        assert!(base.complete && top.complete);
+        assert_eq!(base.consistent, top.consistent);
+        assert_eq!(
+            unsat_classes(&base.taxonomy, &classes),
+            unsat_classes(&top.taxonomy, &classes)
+        );
+        assert_eq!(
+            closed_subsumptions(&base.taxonomy, &classes),
+            closed_subsumptions(&top.taxonomy, &classes)
+        );
+        let top_work = top.stats.dl_work + top.stats.dl_rooted_spent;
+        let base_work = base.stats.dl_work + base.stats.dl_rooted_spent;
+        assert_eq!(top.stats.dl_rooted_splits, 0);
+        assert_eq!(top_work, base_work);
+        assert!(
+            top_work < 30_000,
+            "s2-g2-156 should finish cheaply without top-case explosion, got {top_work}"
+        );
+    });
+}
+
+/// On s2-g2-209 under a split-triggering probe, the classifier retains the cheap named
+/// equality split before trying universal-property cases (roadmap item 1500).
+#[test]
+fn cheap_named_equality_split_retained_before_top_cases_on_s2_g2_209() {
+    let doc = ofn_read::parse(
+        "Prefix(:=<http://example.org/d#>)
+        Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+        Ontology(<http://example.org/d#g>
+          Declaration(Class(:C0))
+          Declaration(Class(:C1))
+          Declaration(Class(:C2))
+          Declaration(Class(:C3))
+          Declaration(Class(:C4))
+          Declaration(ObjectProperty(:r0))
+          Declaration(ObjectProperty(:r1))
+          Declaration(NamedIndividual(:a0))
+          Declaration(NamedIndividual(:a1))
+          Declaration(NamedIndividual(:a2))
+          Declaration(NamedIndividual(:a3))
+          SubClassOf(ObjectSomeValuesFrom(:r0 ObjectSomeValuesFrom(owl:topObjectProperty :C0)) :C0)
+          SubClassOf(ObjectIntersectionOf(:C1 ObjectUnionOf(:C2 :C0)) ObjectIntersectionOf(ObjectSomeValuesFrom(owl:topObjectProperty :C1) ObjectIntersectionOf(:C2 :C3)))
+          SubClassOf(:C4 ObjectSomeValuesFrom(owl:topObjectProperty :C3))
+          SubClassOf(ObjectHasValue(ObjectInverseOf(:r0) :a3) :C2)
+          SubClassOf(ObjectComplementOf(:C2) :C3)
+          SubClassOf(:C1 ObjectUnionOf(:C4 :C3))
+          HasKey(:C3 (:r0) ())
+          ClassAssertion(ObjectComplementOf(:C0) :a3)
+          ClassAssertion(ObjectUnionOf(:C1 :C2) :a3)
+          ObjectPropertyAssertion(:r0 :a0 :a0)
+          ObjectPropertyAssertion(:r1 :a3 :a1)
+          ObjectPropertyAssertion(:r0 :a3 :a2)
+          ObjectPropertyAssertion(:r0 :a0 :a1)
+          SubObjectPropertyOf(:r0 :r1)
+          EquivalentClasses(:C2 ObjectOneOf(:a1 :a3))
+        )",
+    )
+    .unwrap();
+    let limits = Limits {
+        threads: 1,
+        rooted: true,
+        rooted_merge: true,
+        rooted_eq_split: true,
+        dl_work: Some(524_288),
+        ..Limits::default()
+    };
+    let classes: Vec<_> = (0..5)
+        .map(|i| Class::new(format!("http://example.org/d#C{i}")))
+        .collect();
+    dl_rules::with_shared_facts_override(true, || {
+        with_split_knobs(Some(8_192), None, None, None, || {
+            let base = with_switch(false, || {
+                let mut k = Classifier::new();
+                k.add(doc.axioms.iter());
+                k.classify(&limits).unwrap()
+            });
+            let top = with_switch(true, || {
+                let mut k = Classifier::new();
+                k.add(doc.axioms.iter());
+                k.classify(&limits).unwrap()
+            });
+            assert!(base.complete && top.complete);
+            assert_eq!(base.consistent, top.consistent);
+            assert_eq!(
+                unsat_classes(&base.taxonomy, &classes),
+                unsat_classes(&top.taxonomy, &classes)
+            );
+            assert_eq!(
+                closed_subsumptions(&base.taxonomy, &classes),
+                closed_subsumptions(&top.taxonomy, &classes)
+            );
+            let top_work = top.stats.dl_work + top.stats.dl_rooted_spent;
+            let base_work = base.stats.dl_work + base.stats.dl_rooted_spent;
+            assert_eq!(top.stats.dl_rooted_splits, 1);
+            assert_eq!(top.stats.dl_rooted_leaves, 2);
+            assert_eq!(top_work, base_work);
+            assert!(
+                top_work < 30_000,
+                "s2-g2-209 should keep the cheap named equality split, got {top_work}"
+            );
+        });
+    });
+}
+
+/// A named equality split on a single-case universal-property plan shares that split onto
+/// the hub-free single case, and a multi-case plan can fall back to universal-property
+/// cases on a child branch carrying its partition and disequalities, including completing a
+/// Horn/EL leaf after a sibling merge restart (roadmap item 1500).
+#[test]
+fn single_case_sharing_and_subbranch_top_fallback_preserve_exact_answers() {
+    let limits = Limits {
+        threads: 1,
+        rooted: true,
+        rooted_merge: true,
+        rooted_eq_split: true,
+        dl_work: Some(524_288),
+        ..Limits::default()
+    };
+
+    // Part A: single-case plan (plan.leaves() == 1) shares an equality split directly onto
+    // the hub-free single case without adding extra branches.
+    let single_doc = ofn_read::parse(
+        "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+        Ontology(
+          Declaration(Class(:A))
+          Declaration(Class(:B))
+          Declaration(Class(:C))
+          Declaration(Class(:G))
+          Declaration(NamedIndividual(:a))
+          Declaration(NamedIndividual(:b))
+          Declaration(NamedIndividual(:c))
+          ClassAssertion(:B :b)
+          ClassAssertion(ObjectOneOf(:b :c) :a)
+          ClassAssertion(ObjectSomeValuesFrom(owl:topObjectProperty :B) :a)
+          SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :B) :G)
+          SubClassOf(:A ObjectUnionOf(ObjectOneOf(:b) ObjectOneOf(:c)))
+          SubClassOf(ObjectIntersectionOf(:A :B) :C)
+        )",
+    )
+    .unwrap();
+    let single_classes = [
+        Class::new("urn:test:A"),
+        Class::new("urn:test:B"),
+        Class::new("urn:test:C"),
+        Class::new("urn:test:G"),
+    ];
+    dl_rules::with_shared_facts_override(true, || {
+        with_split_knobs(Some(0), None, None, None, || {
+            let mut kb = Classifier::new();
+            kb.add(single_doc.axioms.iter());
+            let base = with_switch(false, || kb.classify(&limits).unwrap());
+
+            let mut kt = Classifier::new();
+            kt.add(single_doc.axioms.iter());
+            let top = with_switch(true, || kt.classify(&limits).unwrap());
+
+            assert!(base.complete && top.complete);
+            assert_eq!(base.consistent, top.consistent);
+            assert_eq!(top.stats.dl_rooted_splits, 1);
+            assert_eq!(top.stats.dl_rooted_leaves, 2);
+            assert_eq!(
+                closed_subsumptions(&base.taxonomy, &single_classes),
+                closed_subsumptions(&top.taxonomy, &single_classes)
+            );
+            for c in &single_classes {
+                assert_eq!(
+                    kb.describe(c).unwrap().instances,
+                    kt.describe(c).unwrap().instances,
+                    "instances mismatch for {c:?}"
+                );
+            }
+        });
+    });
+
+    // Part B: multi-case plan takes an equality split at depth 0, triggers a merge restart
+    // in the first child, and falls back to universal-property cases (including a Horn/EL
+    // leaf) in a sibling child with non-empty `neq`.
+    let subbranch_doc = ofn_read::parse(
+        "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+        Ontology(
+          Declaration(Class(:A))
+          Declaration(Class(:B))
+          Declaration(Class(:G))
+          Declaration(Class(:M))
+          Declaration(NamedIndividual(:a))
+          Declaration(NamedIndividual(:b))
+          Declaration(NamedIndividual(:c))
+          Declaration(NamedIndividual(:d))
+          ClassAssertion(ObjectOneOf(:b :c) :a)
+          ClassAssertion(:M :a)
+          SubClassOf(ObjectIntersectionOf(:M ObjectOneOf(:b)) ObjectOneOf(:d))
+          SubClassOf(:A ObjectUnionOf(ObjectOneOf(:a) :B))
+          SubClassOf(:A ObjectSomeValuesFrom(owl:topObjectProperty :B))
+          SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :B) :G)
+          ClassAssertion(:A :a)
+        )",
+    )
+    .unwrap();
+    let sub_classes = [
+        Class::new("urn:test:A"),
+        Class::new("urn:test:B"),
+        Class::new("urn:test:G"),
+        Class::new("urn:test:M"),
+    ];
+    dl_rules::with_shared_facts_override(true, || {
+        with_split_knobs(Some(0), None, None, None, || {
+            let mut kb = Classifier::new();
+            kb.add(subbranch_doc.axioms.iter());
+            let base = with_switch(false, || kb.classify(&limits).unwrap());
+
+            let mut kt = Classifier::new();
+            kt.add(subbranch_doc.axioms.iter());
+            let top = with_switch(true, || kt.classify(&limits).unwrap());
+
+            assert!(base.complete && top.complete);
+            assert_eq!(base.consistent, top.consistent);
+            assert!(
+                top.stats.dl_rooted_splits >= 2,
+                "expected equality split plus sub-branch top-case fallback, got {}",
+                top.stats.dl_rooted_splits
+            );
+            assert_eq!(
+                closed_subsumptions(&base.taxonomy, &sub_classes),
+                closed_subsumptions(&top.taxonomy, &sub_classes)
+            );
+            for c in &sub_classes {
+                assert_eq!(
+                    kb.describe(c).unwrap().instances,
+                    kt.describe(c).unwrap().instances,
+                    "instances mismatch for {c:?}"
+                );
+            }
+        });
+    });
 }

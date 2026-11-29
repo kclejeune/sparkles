@@ -8989,8 +8989,63 @@ enabled, all 36 item 805 inputs from the original work-bound cohort complete wit
 consistency, unsatisfiable classes and named subsumption pairs. Without the
 universal-property cases, 13 of these files complete with the other switches set.
 With only shared facts and merging set, three complete. The aggregate work includes
-the original probe and every branch and restart. Item 1500 follows the work
-cost on inputs that already have a cheap named equality split.
+the original probe and every branch and restart.
+
+#### Item 1500: cheaper probes for universal-property cases
+
+The original item 1405 probe ignored named equality split candidates and unconditionally
+entered universal-property cases at 16,384 conclusions. Inputs that already finished
+cheaply on the existing rooted path, either without splitting or after one cheap named
+equality split, paid several times as many conclusions.
+
+Item 1500 changes four parts of the universal-property route while keeping the same model
+partition and one shared work, deadline and memory ledger.
+
+First, the planner folds constant universal-property subexpressions (`ObjectHasValue` and
+`ObjectHasSelf` over `owl:topObjectProperty` as `owl:Thing`, together with boolean and
+quantifier identities) without heap allocation before collecting case goals, and drops
+tautological inclusions, class assertions, domains and ranges while still rejecting
+cardinalities and excess nesting depth and preserving repeated operands of
+`DisjointClasses`. On `s2-g2-153`, the tautological inclusion whose union holds
+`ObjectHasValue(owl:topObjectProperty :a1)` no longer creates a spurious split goal, so the
+plan collapses to one hub-free case.
+
+Second, before any universal-property case split, the root probe continues to discover
+named equality split candidates (`SplitMode::ProbeOrTop`). When a live named equality
+candidate exists at the equality-split probe (16,384 by default), the classifier forks on
+that equality first. When no live equality candidate exists, the root probe waits until a
+deeper universal-property threshold of five times the equality probe (two times when the
+plan has a single case), capped at a quarter of the work bound, so inputs such as
+`s2-g2-156` and `s1-g1-049` finish without branching.
+
+Third, when a named equality split fires on an ontology whose universal-property plan
+collapses to one hub-free case with no range-membership split, both equality children
+inherit that single hub-free case immediately after projecting away the generated hub,
+avoiding a second probe. On `s2-g2-153`, `s2-g2-133`, `s2-g2-155` and `s1-g1-065`, this
+reuses the equality split directly over the hub-free ontology.
+
+Fourth, when a multi-case plan takes a named equality split first, each equality child runs
+in `SplitMode::EagerPureOrTop`, taking eager pure equality splits immediately and falling
+back to universal-property cases at twice the equality probe (capped at an eighth of the
+work bound) if the child does not finish cheaply. Sub-branch universal-property expansion
+projects the branch partition, remaps and clones the branch disequalities against the
+shared memory ledger, and permits completed Horn or OWL 2 EL leaves even after a merge
+restart in a sibling branch. This also resolves a restart guard panic that previously
+affected 11 generated inputs (including four of the 36 work-bound targets) when a Horn or
+OWL 2 EL universal-property leaf ran after a sibling merge restart.
+
+On Boat `bx_eedvgwb6` against `99691a71` with shared facts, constant merging, named
+equality splitting and known-atom pruning enabled, all 36 work-bound inputs complete with
+exact HermiT taxonomies on one thread and four eager threads (maximum 448,540 conclusions
+on one thread and 431,668 on four), all 447 in-fragment generated inputs complete (446
+matching HermiT plus the pre-existing `s2-g2-150` difference, which keeps identical
+taxonomy bytes to the existing path), and all 50 `shoi` and 76 `dl1061` fixtures match
+HermiT. On one thread, `s1-g1-049` falls from 311,066 to 72,401 conclusions, `s2-g2-153`
+from 434,215 to 271,362, `s2-g2-156` from 265,554 to 17,481 (278,562 to 18,153 on four
+threads), and `s2-g2-209` stays at 16,203 at the default probe and falls from 90,243 to
+18,459 at an 8,192 probe. Only `s2-g2-089` still uses more conclusions than the existing
+path (292,131 against 253,110), and inputs that still require universal-property cases pay
+the deeper initial probe; roadmap item 1715 follows those remaining probe costs.
 
 ### Anonymous individuals and top-property inclusions
 

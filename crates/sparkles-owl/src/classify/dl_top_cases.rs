@@ -66,6 +66,92 @@ pub(super) fn constant(c: &C) -> Option<bool> {
     Nonempty::new(c, false).constant()
 }
 
+/// Checks that a class expression stays within the planner's nesting bound and uses no
+/// cardinality restrictions, without allocating.
+fn supported_expr(c: &C, depth: usize) -> bool {
+    if depth == MAX_EXPRESSION_DEPTH {
+        return false;
+    }
+    let depth = depth + 1;
+    match c {
+        C::ObjectSomeValuesFrom(_, f) | C::ObjectAllValuesFrom(_, f) => supported_expr(f, depth),
+        C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+            cs.iter().all(|c| supported_expr(c, depth))
+        }
+        C::ObjectComplementOf(inner) => supported_expr(inner, depth),
+        C::ObjectMinCardinality(_, _, _)
+        | C::ObjectMaxCardinality(_, _, _)
+        | C::ObjectExactCardinality(_, _, _) => false,
+        _ => true,
+    }
+}
+
+/// Evaluates constant truth values (`owl:Thing` / `owl:Nothing`) of a class expression
+/// without allocating, folding universal-property has-value/has-self restrictions and
+/// boolean identities. Returns `Err(())` if the expression exceeds the planner's nesting
+/// bound or contains a cardinality restriction.
+fn const_truth(c: &C, depth: usize) -> Result<Option<bool>, ()> {
+    if depth == MAX_EXPRESSION_DEPTH {
+        return Err(());
+    }
+    let depth = depth + 1;
+    match c {
+        C::Class(cl) if cl.as_str() == vocab::OWL_THING => Ok(Some(true)),
+        C::Class(cl) if cl.as_str() == vocab::OWL_NOTHING => Ok(Some(false)),
+        C::ObjectOneOf(members) if members.is_empty() => Ok(Some(false)),
+        C::ObjectHasValue(r, _) | C::ObjectHasSelf(r) if top(r) => Ok(Some(true)),
+        C::ObjectComplementOf(inner) => Ok(const_truth(inner, depth)?.map(|v| !v)),
+        C::ObjectIntersectionOf(cs) => {
+            let mut all_true = true;
+            for item in cs {
+                match const_truth(item, depth)? {
+                    Some(false) => {
+                        if cs.iter().all(|x| supported_expr(x, depth)) {
+                            return Ok(Some(false));
+                        }
+                        return Err(());
+                    }
+                    Some(true) => {}
+                    None => all_true = false,
+                }
+            }
+            Ok(all_true.then_some(true))
+        }
+        C::ObjectUnionOf(cs) => {
+            let mut all_false = true;
+            for item in cs {
+                match const_truth(item, depth)? {
+                    Some(true) => {
+                        if cs.iter().all(|x| supported_expr(x, depth)) {
+                            return Ok(Some(true));
+                        }
+                        return Err(());
+                    }
+                    Some(false) => {}
+                    None => all_false = false,
+                }
+            }
+            Ok(all_false.then_some(false))
+        }
+        C::ObjectSomeValuesFrom(r, f) => match const_truth(f, depth)? {
+            Some(false) => Ok(Some(false)),
+            Some(true) if top(r) => Ok(Some(true)),
+            _ if top(r) => Ok(Nonempty::new(f, false).constant()),
+            _ => Ok(None),
+        },
+        C::ObjectAllValuesFrom(r, f) => match const_truth(f, depth)? {
+            Some(true) => Ok(Some(true)),
+            Some(false) if top(r) => Ok(Some(false)),
+            _ if top(r) => Ok(Nonempty::new(f, true).constant().map(|v| !v)),
+            _ => Ok(None),
+        },
+        C::ObjectMinCardinality(_, _, _)
+        | C::ObjectMaxCardinality(_, _, _)
+        | C::ObjectExactCardinality(_, _, _) => Err(()),
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn negate(c: C) -> C {
     match c {
         C::ObjectComplementOf(inner) => *inner,
@@ -169,14 +255,25 @@ impl<'a> Plan<'a> {
             poll(limits)?;
             needed |= !super::index::top_inclusion(k) && !no_top_uses(k);
             let supported = match k {
-                K::SubClassOf(a, b) => plan.scan(a, 0) && plan.scan(b, 0),
+                K::SubClassOf(a, b) => match (const_truth(a, 0), const_truth(b, 0)) {
+                    (Ok(Some(false)), Ok(_)) | (Ok(_), Ok(Some(true))) => {
+                        supported_expr(a, 0) && supported_expr(b, 0)
+                    }
+                    (Ok(_), Ok(_)) if a == b => supported_expr(a, 0) && supported_expr(b, 0),
+                    (Ok(_), Ok(_)) => plan.scan(a, 0) && plan.scan(b, 0),
+                    _ => false,
+                },
                 K::EquivalentClasses(cs) => cs.iter().all(|c| plan.scan(c, 0)),
                 K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
                     cs.iter().all(|c| plan.scan(c, 0))
                 }
                 K::ClassAssertion(c, _)
                 | K::ObjectPropertyDomain(_, c)
-                | K::ObjectPropertyRange(_, c) => plan.scan(c, 0),
+                | K::ObjectPropertyRange(_, c) => match const_truth(c, 0) {
+                    Ok(Some(true)) => supported_expr(c, 0),
+                    Ok(_) => plan.scan(c, 0),
+                    Err(()) => false,
+                },
                 K::HasKey(c, roles, data) => {
                     !roles.is_empty() && data.is_empty() && plan.scan(c, 0)
                 }
@@ -234,6 +331,11 @@ impl<'a> Plan<'a> {
     fn scan(&mut self, c: &'a C, depth: usize) -> bool {
         if depth == MAX_EXPRESSION_DEPTH {
             return false;
+        }
+        match const_truth(c, depth) {
+            Ok(Some(_)) => return supported_expr(c, depth),
+            Err(()) => return false,
+            Ok(None) => {}
         }
         let depth = depth + 1;
         match c {
@@ -294,6 +396,9 @@ impl<'a> Plan<'a> {
     }
 
     fn ce(&self, c: &C, assignment: usize) -> C {
+        if let Ok(Some(v)) = const_truth(c, 0) {
+            return truth(v);
+        }
         match c {
             C::ObjectSomeValuesFrom(r, f) | C::ObjectAllValuesFrom(r, f) => {
                 let universal = matches!(c, C::ObjectAllValuesFrom(..));
@@ -324,6 +429,12 @@ impl<'a> Plan<'a> {
         let ce = |c: &C| self.ce(c, mask);
         let rw = match k {
             K::SubClassOf(a, b) => {
+                if a == b
+                    || const_truth(a, 0) == Ok(Some(false))
+                    || const_truth(b, 0) == Ok(Some(true))
+                {
+                    return None;
+                }
                 let (a, b) = (ce(a), ce(b));
                 if a == b || a == truth(false) || b == truth(true) {
                     return None;
@@ -339,12 +450,30 @@ impl<'a> Plan<'a> {
             }
             K::DisjointClasses(cs) => K::DisjointClasses(cs.iter().map(ce).collect()),
             K::DisjointUnion(c, cs) => K::DisjointUnion(c.clone(), cs.iter().map(ce).collect()),
-            K::ClassAssertion(c, i) => K::ClassAssertion(ce(c), i.clone()),
+            K::ClassAssertion(c, i) => {
+                if const_truth(c, 0) == Ok(Some(true)) {
+                    return None;
+                }
+                K::ClassAssertion(ce(c), i.clone())
+            }
             K::ObjectPropertyDomain(r, c) | K::ObjectPropertyRange(r, c) if top(r) => {
+                if const_truth(c, 0) == Ok(Some(true)) {
+                    return None;
+                }
                 K::SubClassOf(truth(true), ce(c))
             }
-            K::ObjectPropertyDomain(r, c) => K::ObjectPropertyDomain(r.clone(), ce(c)),
-            K::ObjectPropertyRange(r, c) => K::ObjectPropertyRange(r.clone(), ce(c)),
+            K::ObjectPropertyDomain(r, c) => {
+                if const_truth(c, 0) == Ok(Some(true)) {
+                    return None;
+                }
+                K::ObjectPropertyDomain(r.clone(), ce(c))
+            }
+            K::ObjectPropertyRange(r, c) => {
+                if const_truth(c, 0) == Ok(Some(true)) {
+                    return None;
+                }
+                K::ObjectPropertyRange(r.clone(), ce(c))
+            }
             K::HasKey(c, roles, data) => {
                 let mut roles: BTreeSet<_> = roles.iter().filter(|r| !top(r)).cloned().collect();
                 if roles.is_empty() {

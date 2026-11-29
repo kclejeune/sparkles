@@ -360,8 +360,40 @@ splitting and known-atom equality pruning. The baseline was `dcdf4726`.
 | Universal-property cases | 36 of 36 | 36 of 36 |
 
 The case work includes the original probe, the terminal leaves and all merge and
-equality-split restarts. The [classification spec](../../specs/F24-owl-classification/SPEC.md#item-1405-cases-over-the-universal-property)
-describes the ontology transformations and the shared cap.
+equality-split restarts.
+
+Item 1500 re-measured the universal-property route on Boat `bx_eedvgwb6` (8 vCPU,
+15 GiB RAM, Rust 1.99.1, Boxington 1.29.1) against base `99691a71` with the same
+rooted switches and 524,288 conclusion cap. Boat timings are approximate working
+medians over five interleaved runs per arm and do not replace quiet Intel measurements.
+
+| Fixture | Schedule | Existing path (`tc=0`) | Base `99691a71` (`tc=1`) | Item 1500 (`tc=1`) | HermiT parity |
+|---|---|---:|---:|---:|---|
+| `s1-g1-049` | 1T | 72,401 (135.64 ms) | 311,066 (369.88 ms) | 72,401 (149.91 ms) | Exact |
+| `s1-g1-049` | 4T eager | 76,149 (152.54 ms) | 322,000 (380.85 ms) | 76,149 (164.88 ms) | Exact |
+| `s2-g2-153` | 1T | 276,809 (399.33 ms) | 434,215 (564.70 ms) | 271,362 (395.47 ms) | Exact |
+| `s2-g2-153` | 4T eager | 277,470 (404.67 ms) | 435,324 (590.39 ms) | 272,112 (406.71 ms) | Exact |
+| `s2-g2-156` | 1T | 17,481 (44.06 ms) | 265,554 (354.28 ms) | 17,481 (30.77 ms) | Exact |
+| `s2-g2-156` | 4T eager | 18,153 (33.03 ms) | 278,562 (386.14 ms) | 18,153 (32.40 ms) | Exact |
+| `s2-g2-209` | 1T | 16,203 (38.56 ms) | 16,203 (52.92 ms) | 16,203 (51.91 ms) | Exact |
+| `s2-g2-209` | 4T eager | 16,359 (51.33 ms) | 16,359 (48.65 ms) | 16,359 (39.14 ms) | Exact |
+| `s2-g2-209` (`probe=8192`) | 1T | 18,459 (52.03 ms) | 90,243 (111.66 ms) | 18,459 (52.03 ms) | Exact |
+| `s2-g2-299` | 1T | 33,507 (68.48 ms) | 79,456 (84.28 ms) | 33,507 (66.51 ms) | Exact |
+| `s2-g2-299` | 4T eager | 33,507 (67.79 ms) | 79,541 (106.90 ms) | 33,507 (67.27 ms) | Exact |
+
+Across the full public suites on both one thread and four eager threads, item 1500
+completes all 36 work-bound targets with exact HermiT taxonomies (peak 448,540 conclusions
+on one thread and 431,668 on four, while fixing four restart-guard panics present in
+`99691a71` with `tc=1`), all 447 in-fragment generated files (446 exact HermiT matches plus
+the pre-existing `s2-g2-150` difference, matching `tc=0` bytes, while fixing 11 panics in
+`99691a71`), all 50 `shoi` fixtures and all 76 `dl1061` fixtures. Inputs exceeding `tc=0`
+conclusions drop from 11 on one thread and 10 on four to one (`s2-g2-089` at 292,131
+against 253,110). Inputs that still require universal-property splitting pay the deeper
+probe (`s2-g2-142` moves from 366,659 to 448,540 on one thread, `s2-g2-127` from 351,005
+to 404,789 and `s2-g2-275` from 299,264 to 417,143); roadmap item 1715 follows those
+remaining probe costs. The
+[classification spec](../../specs/F24-owl-classification/SPEC.md#item-1405-cases-over-the-universal-property)
+describes the ontology transformations, probe thresholds and shared cap.
 
 ## Universal holder lookup on ORE 2015 DL development files
 

@@ -10176,6 +10176,8 @@ fn split_round4_declined_forked_plan_leaves_empty_interner() {
     sat.split_cfg = Some(SplitBranchCfg {
         mode: dl_rules::SplitMode::EagerPureThenProbe,
         probe: 0,
+        top_probe: 0,
+        top_probe_total: false,
         epoch: 1,
         forked: true,
         top_case: false,

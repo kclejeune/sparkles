@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Cheaper probes for universal-property cases
+
+The opt-in `SPARKLES_ROOTED_TOP_CASES=1` route now folds constant universal-property
+expressions and tautological axioms before collecting case goals, retains cheap named
+equality splits before expanding universal-property cases, shares single-case hub-free
+rewrites directly onto named equality splits, and allows equality-split child branches to
+fall back to universal-property cases while preserving their branch partition and
+disequalities (roadmap item 1500). Completed Horn and OWL 2 EL universal-property leaves
+now also run cleanly after a sibling branch's merge restart, fixing 11 panics on generated
+ontologies. On Boat `bx_eedvgwb6` against `99691a71`, `s1-g1-049` drops from 311,066 to
+72,401 conclusions on one thread (322,000 to 76,149 on four), `s2-g2-153` drops from
+434,215 to 271,362 (435,324 to 272,112 on four), `s2-g2-156` drops from 265,554 to 17,481
+(278,562 to 18,153 on four), and `s2-g2-209` drops from 90,243 to 18,459 under an 8,192
+probe while staying at 16,203 at the default probe. All 36 work-bound targets, 447
+in-fragment generated files, 50 `shoi` and 76 `dl1061` fixtures complete on one and four
+eager threads with exact HermiT parity across every previously exact input. See the
+[comparison](docs/benchmarks/el-classification/RESULTS.md#universal-property-cases-in-rooted-classification).
+
 ### Object-key encoding per key
 
 Rooted classification chooses the reduction of each object key. Keys keep the pair
