@@ -2212,6 +2212,7 @@ fn a_stop_inside_the_index_patch_drops_the_index() {
     );
     assert_eq!(index_patches(), start, "a stopped patch is not a patch");
     assert!(sat.patch_ix.is_none() && sat.index.is_none());
+    assert!(sat.patch_changed.is_none() && sat.patch_back.is_none());
     // the run after the stop starts again, and the edits after it patch
     edit(&mut sat, &warm, &now, 1);
     let next = with(&["SubClassOf(:H :A)", "SubClassOf(:I :H)"]);
@@ -2531,6 +2532,10 @@ fn class_edits_beside_individuals_read_the_changes_from_the_patch() {
             "SubClassOf(ObjectIntersectionOf(:K :M) :B)",
         ]),
         abox_with(&["SubClassOf(:L :M)", "DisjointClasses(:M :A)"]),
+        abox_with(&["SubClassOf(owl:Thing :L)"]),
+        abox_with(&["SubClassOf(owl:Thing :L)", "SubClassOf(:M owl:Nothing)"]),
+        abox_with(&["SubClassOf(ObjectSomeValuesFrom(:p owl:Thing) :M)"]),
+        abox_with(&["SubClassOf(ObjectSomeValuesFrom(:p owl:Thing) owl:Nothing)"]),
         ABOX.to_string(),
     ];
     let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
@@ -2629,11 +2634,30 @@ fn an_uncovered_edit_beside_individuals_compares_the_untouched_index() {
         "SubClassOf(:L ObjectSomeValuesFrom(:q :A))",
     ]));
     let (ix, read) = (index_patches(), patched_invalidations());
-    let out = edit_with(&mut sat, &warm, &now, &lim(1)).unwrap();
+    let handed = retained_norm::HANDBACKS.with(|c| c.get());
+    let compares = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let out = admission_test::with_hook(
+        {
+            let compares = compares.clone();
+            move |p| {
+                if matches!(p, admission_test::Point::CompareAdmit { .. }) {
+                    compares.set(compares.get() + 1);
+                }
+            }
+        },
+        || edit_with(&mut sat, &warm, &now, &lim(1)),
+    )
+    .unwrap();
     let refs: Vec<&AxiomKind> = now.iter().collect();
     let fresh = Saturation::new().classify(&refs, None, &lim(1)).unwrap();
     assert_eq!(out.taxonomy, fresh.taxonomy);
     assert_eq!(out.consistent, fresh.consistent);
+    assert_eq!(
+        retained_norm::HANDBACKS.with(|c| c.get()),
+        handed + 1,
+        "the build hands the last index back"
+    );
+    assert_eq!(compares.get(), 1, "the run compares the two indexes");
     assert!(
         out.stats.incremental,
         "the run compares and keeps its contexts"
@@ -2723,5 +2747,93 @@ fn a_stop_after_the_patch_beside_individuals_starts_again() {
         &mut sat,
         next,
         &[abox_with(&["SubClassOf(:I :N)", "SubClassOf(:J :I)"])],
+    );
+}
+
+/// A cancellation during the index build of an edit beside individuals that the patch
+/// does not cover, after the build has handed the last index back, stops the run with
+/// neither the handed index nor a list left behind, and the edits after it match a
+/// fresh run.
+#[test]
+fn a_stop_after_the_handback_leaves_no_index_behind() {
+    let (mut sat, warm) = kept(ABOX);
+    let now = kinds(&abox_with(&[
+        "SubClassOf(:H :A)",
+        "SubClassOf(:L ObjectSomeValuesFrom(:q :A))",
+    ]));
+    let handed = retained_norm::HANDBACKS.with(|c| c.get());
+    let taken = retained_norm::HANDBACKS_TAKEN.with(|c| c.get());
+    // the stop comes at the first poll after the handback and before the run takes
+    // what its build left
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(move || {
+            retained_norm::HANDBACKS.with(|c| c.get()) > handed
+                && retained_norm::HANDBACKS_TAKEN.with(|c| c.get()) == taken
+        })),
+        ..lim(1)
+    };
+    let out = edit_with(&mut sat, &warm, &now, &limits);
+    assert!(matches!(out, Err(Error::Cancelled)), "{:?}", out.err());
+    assert_eq!(retained_norm::HANDBACKS.with(|c| c.get()), handed + 1);
+    assert!(sat.patch_changed.is_none() && sat.patch_back.is_none());
+    assert!(sat.patch_ix.is_none());
+    edit(&mut sat, &warm, &now, 1);
+    let next = kinds(&abox_with(&[
+        "SubClassOf(:H :A)",
+        "SubClassOf(:L ObjectSomeValuesFrom(:q :A))",
+        "SubClassOf(:I :H)",
+    ]));
+    edit(&mut sat, &now, &next, 1);
+    let read = patched_invalidations();
+    edit(&mut sat, &next, &now, 1);
+    assert_eq!(
+        patched_invalidations(),
+        read + 1,
+        "the edits after it patch"
+    );
+}
+
+/// A cancellation at a poll inside the tracked invalidation of a run that read its
+/// changes from the index patch stops the run, and the edits after it match a fresh
+/// run.
+#[test]
+fn a_stop_inside_the_tracked_invalidation_starts_again() {
+    let mut body = String::from(ABOX);
+    for i in 0..240 {
+        body.push_str(&format!("\nSubClassOf(:Z{} :Z{i})", i + 1));
+    }
+    body.push_str("\nSubClassOf(:A :Z240)\nClassAssertion(:Z0 :g)");
+    let (mut sat, warm) = kept(&body);
+    // the edit changes a class that no chained context holds, so the invalidation
+    // reads every subsumer of every context
+    let now = kinds(&format!("{body}\nSubClassOf(:L :Q)"));
+    let polls = retained_norm::EL_INVALIDATE_POLLS.with(|c| c.get());
+    let read = patched_invalidations();
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(move || {
+            retained_norm::EL_INVALIDATE_POLLS.with(|c| c.get()) > polls
+        })),
+        ..lim(1)
+    };
+    let out = edit_with(&mut sat, &warm, &now, &limits);
+    assert_eq!(
+        patched_invalidations(),
+        read + 1,
+        "the run read its changes from the patch"
+    );
+    assert!(
+        retained_norm::EL_INVALIDATE_POLLS.with(|c| c.get()) > polls,
+        "the invalidation polled"
+    );
+    assert!(matches!(out, Err(Error::Cancelled)), "{:?}", out.err());
+    edit(&mut sat, &warm, &now, 1);
+    let next = kinds(&format!("{body}\nSubClassOf(:L :Q)\nSubClassOf(:Q :H)"));
+    edit(&mut sat, &now, &next, 1);
+    let read = patched_invalidations();
+    edit(&mut sat, &next, &now, 1);
+    assert_eq!(
+        patched_invalidations(),
+        read + 1,
+        "the edits after it patch"
     );
 }

@@ -36,6 +36,15 @@ thread_local! {
     /// patch in place of a comparison of two indexes (roadmap item 1365).
     pub(super) static PATCHED_INVALIDATIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// The builds on this thread that handed the last index back untouched to a run
+    /// that reads the changes from the patch, and the runs that took what their build
+    /// left, after it ended or stopped (roadmap item 1365).
+    pub(super) static HANDBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The polls of the tracked OWL 2 EL invalidation on this thread (roadmap item 1365).
+    pub(super) static EL_INVALIDATE_POLLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(super) static HANDBACKS_TAKEN: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// The kept runs on this thread that patched their index in place (roadmap item 1365).
     pub(super) static INDEX_PATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The memory stops of patched runs that went back to the fresh retry instead of a

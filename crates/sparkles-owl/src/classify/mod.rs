@@ -9799,6 +9799,13 @@ impl Saturation {
         let mut ix = match (&patched, old_ix) {
             (Some(p), Some(mut old)) if old.patch_covers(&self.interner) => {
                 let sets_changed = !p.gone.disjoint.is_empty() || !p.new.disjoint.is_empty();
+                // only a run that reads the changes from the patch has it give them, and
+                // tests that check the list against a comparison of the indexes
+                let read = delta.is_some_and(|d| d.index_diff);
+                #[cfg(test)]
+                let emit = read || index::CHECK_CHANGED.with(|c| c.get());
+                #[cfg(not(test))]
+                let emit = read;
                 let edit = index::Edit {
                     gone: &p.gone.subs,
                     new: &p.new.subs,
@@ -9806,6 +9813,7 @@ impl Saturation {
                     new_sets: &p.new.disjoint,
                     toggles: &p.toggles,
                     sets: sets_changed.then_some(ax.disjoint.as_slice()),
+                    emit,
                 };
                 let state = &p.state;
                 // what the patch allocates is admitted on the build's budget before it
@@ -9846,10 +9854,16 @@ impl Saturation {
                         #[cfg(test)]
                         retained_norm::INDEX_PATCHES.with(|c| c.set(c.get() + 1));
                         #[cfg(test)]
-                        if let Some(b) = &before {
+                        if let Some(b) = before.as_ref().filter(|_| emit) {
                             old.assert_changed_covers(b, changed.0, &changed.1, !sets_changed);
                         }
-                        self.patch_changed = Some(changed);
+                        #[cfg(test)]
+                        if !emit {
+                            assert!(changed.1.is_empty(), "a run that reads no list builds none");
+                        }
+                        if read {
+                            self.patch_changed = Some(changed);
+                        }
                         old
                     }
                     Err(index::Miss::Halt(e)) => return Err(e),
@@ -9871,6 +9885,10 @@ impl Saturation {
                 // untouched last index with the new one instead (roadmap item 1365),
                 // and the build counts it as held
                 if delta.is_some_and(|d| d.index_diff) {
+                    #[cfg(test)]
+                    if back.is_some() {
+                        retained_norm::HANDBACKS.with(|c| c.set(c.get() + 1));
+                    }
                     self.patch_back = back;
                 } else {
                     drop(back);
@@ -10835,8 +10853,8 @@ impl Saturation {
             premises: want_premises,
             index_diff: patch_diff,
         });
-        let (mut ax, mut ix, mut normalized_peak, outside_el, visible_named_classes, premises) =
-            self.build_with(
+        let built = self
+            .build_with(
                 axioms,
                 &outside,
                 reduction,
@@ -10859,11 +10877,17 @@ impl Saturation {
                 if partial && matches!(e, Error::Memory { .. }) {
                     self.partial_over = true;
                 }
-            })?;
+            });
         // what the build's index patch changed, or the last index it left untouched,
-        // for a run that reads the changes from the patch (roadmap item 1365)
+        // for a run that reads the changes from the patch (roadmap item 1365), taken
+        // before an error returns so that no uncounted index stays behind a stop or a
+        // memory refusal
         let patch_changed = self.patch_changed.take().filter(|_| patch_diff);
         let patch_back = self.patch_back.take().filter(|_| patch_diff);
+        #[cfg(test)]
+        retained_norm::HANDBACKS_TAKEN.with(|c| c.set(c.get() + 1));
+        let (mut ax, mut ix, mut normalized_peak, outside_el, visible_named_classes, premises) =
+            built?;
         // the build asks for a data attempt, or for the pass without it (roadmap item 768)
         if self.dl_data_next.is_some() {
             return Ok(ControlFlow::Break(LateRestart::Data { normalized_peak }));
@@ -16516,6 +16540,8 @@ impl Saturation {
         let mut tick = |work: usize| -> Result<(), Error> {
             since_poll = since_poll.saturating_add(work);
             if since_poll >= POLL_INVALIDATE {
+                #[cfg(test)]
+                retained_norm::EL_INVALIDATE_POLLS.with(|c| c.set(c.get() + 1));
                 poll(limits)?;
                 since_poll = 0;
             }

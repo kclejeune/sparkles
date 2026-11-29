@@ -162,6 +162,10 @@ pub struct Edit<'a> {
     /// the disjointness sets of the held axioms after the edit, in their order, when the
     /// edit changes them
     pub sets: Option<&'a [Vec<Ex>]>,
+    /// whether the patch gives the expressions whose rules it changed, which only a run
+    /// that reads them in place of a comparison of two indexes asks for, so that a run
+    /// that does not compares no lists (roadmap item 1365)
+    pub emit: bool,
 }
 
 /// A change to one entry of one head's list.
@@ -284,7 +288,8 @@ struct Patch<'a> {
     extra: FxHashMap<(Ex, Ex), i64>,
     stack: Vec<Ex>,
     ctl: Ctl<'a>,
-    /// the heads of the index before the patch
+    /// the heads of the index before the patch whose changes the patch gives, none
+    /// when the run does not read them
     old_len: usize,
     /// the expressions of the index before the patch whose rules the patch changed
     changed: Vec<Ex>,
@@ -766,6 +771,9 @@ impl Index {
             )?;
         }
         let old_len = self.heads.len();
+        // the heads below which the patch gives what it changed, none when the run
+        // does not read the list
+        let mark = if edit.emit { old_len } else { 0 };
         grow_heads(&mut self.heads, it, &mut ctl)?;
         let n = it.nodes.len();
         {
@@ -783,7 +791,7 @@ impl Index {
             extra: FxHashMap::default(),
             stack: Vec::new(),
             ctl,
-            old_len,
+            old_len: mark,
             changed: Vec::new(),
         };
         // the additions first, so that an expression that the edit moves from one axiom
@@ -873,7 +881,7 @@ impl Index {
             |h| &mut h.told,
             true,
             &mut ctl,
-            old_len,
+            mark,
             &mut changed,
         )?;
         apply_table(
@@ -884,7 +892,7 @@ impl Index {
             |h| &mut h.conj,
             false,
             &mut ctl,
-            old_len,
+            mark,
             &mut changed,
         )?;
         apply_table(
@@ -895,7 +903,7 @@ impl Index {
             |h| &mut h.exist,
             false,
             &mut ctl,
-            old_len,
+            mark,
             &mut changed,
         )?;
         if let Some(sets) = edit.sets {
@@ -904,7 +912,7 @@ impl Index {
             // comparison of the indexes finds by their members
             for &e in edit.gone_sets.iter().chain(edit.new_sets).flatten() {
                 ctl.tick(1)?;
-                if (e as usize) < old_len {
+                if (e as usize) < mark {
                     ctl.room(&mut changed, 1)?;
                     changed.push(e);
                 }
