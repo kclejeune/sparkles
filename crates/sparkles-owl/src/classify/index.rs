@@ -477,26 +477,35 @@ pub(super) fn slice_eq_poll<T: PartialEq>(
     ticks: &mut usize,
     stop: &dyn Fn() -> bool,
 ) -> Option<bool> {
+    slice_eq_with_poll(a, b, ticks, &|| if stop() { Err(()) } else { Ok(()) }).ok()
+}
+
+pub(super) fn slice_eq_with_poll<T: PartialEq, E>(
+    a: &[T],
+    b: &[T],
+    ticks: &mut usize,
+    poll: &impl Fn() -> Result<(), E>,
+) -> Result<bool, E> {
     if a.len() != b.len() {
-        return Some(false);
+        return Ok(false);
     }
     let mut i = 0;
     while i < a.len() {
         let step = POLL_CHANGED.saturating_sub(*ticks).max(1);
         let end = (i + step).min(a.len());
-        if a[i..end] != b[i..end] {
-            return Some(false);
-        }
+        // Charge the chunk even if it differs near the end.
+        let equal = a[i..end] == b[i..end];
         *ticks += end - i;
         i = end;
         if *ticks >= POLL_CHANGED {
             *ticks = 0;
-            if stop() {
-                return None;
-            }
+            poll()?;
+        }
+        if !equal {
+            return Ok(false);
         }
     }
-    Some(true)
+    Ok(true)
 }
 
 struct ValueInsertionPlan {

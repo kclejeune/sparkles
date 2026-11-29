@@ -42,10 +42,14 @@ use super::dl_clause::{
     next_hash_table_bytes, next_vec_cap, set_insert_bound, set_insert_delta, vec_grow_bound,
     vec_push_delta,
 };
-use super::index::{BOTTOM, Ex, Index, Node, POLL_CHANGED, Role, TOP, slice_eq_poll, tick_changed};
+use super::index::{
+    BOTTOM, Ex, Index, Node, POLL_CHANGED, Role, TOP, slice_eq_poll, slice_eq_with_poll,
+    tick_changed,
+};
 use super::saturate::{Concl, DlGuard, DynamicBudget, Guard, Sink, State, flatten, table_bytes};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
-use std::hash::BuildHasher;
+use hashbrown::HashTable;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -58,6 +62,142 @@ pub(super) use counting_rules::{ROOTED_DISPATCH_ROWS, scan_only};
 /// A clause of the axioms with two or more disjuncts: its body, where an empty one is
 /// `owl:Thing`, and its head.
 pub type AxClause = (Box<[Ex]>, Box<[Ex]>);
+
+struct ChangedPoll<'a, P> {
+    ticks: usize,
+    poll: &'a P,
+}
+
+impl<E, P: Fn() -> Result<(), E>> ChangedPoll<'_, P> {
+    #[inline]
+    fn tick(&mut self, work: usize) -> Result<(), E> {
+        self.ticks += work;
+        if self.ticks >= POLL_CHANGED {
+            self.ticks = 0;
+            (self.poll)()?;
+        }
+        Ok(())
+    }
+
+    fn eq(&mut self, a: &[Ex], b: &[Ex]) -> Result<bool, E> {
+        slice_eq_with_poll(a, b, &mut self.ticks, self.poll)
+    }
+}
+
+/// Sorts and deduplicates a head in place. For wide heads, heapsort bounds both
+/// the work between polls and the scratch allocation.
+fn canonicalize_head<E>(
+    head: &mut Vec<Ex>,
+    work: &mut ChangedPoll<'_, impl Fn() -> Result<(), E>>,
+) -> Result<(), E> {
+    if head.len() <= 64 {
+        head.sort_unstable();
+        let len = head.len();
+        head.dedup();
+        return work.tick(len);
+    }
+
+    fn sift_down<E>(
+        head: &mut [Ex],
+        mut root: usize,
+        work: &mut ChangedPoll<'_, impl Fn() -> Result<(), E>>,
+    ) -> Result<(), E> {
+        while root < head.len() / 2 {
+            work.tick(1)?;
+            let left = 2 * root + 1;
+            let right = left + 1;
+            let child = if right < head.len() && head[right] > head[left] {
+                right
+            } else {
+                left
+            };
+            if head[root] >= head[child] {
+                break;
+            }
+            head.swap(root, child);
+            root = child;
+        }
+        Ok(())
+    }
+
+    for root in (0..head.len() / 2).rev() {
+        sift_down(head, root, work)?;
+    }
+    for end in (1..head.len()).rev() {
+        work.tick(1)?;
+        head.swap(0, end);
+        sift_down(&mut head[..end], 0, work)?;
+    }
+    let mut unique = 1;
+    for i in 1..head.len() {
+        work.tick(1)?;
+        if head[i] != head[unique - 1] {
+            head[unique] = head[i];
+            unique += 1;
+        }
+    }
+    head.truncate(unique);
+    Ok(())
+}
+
+struct ClauseKey<'a> {
+    fingerprint: u64,
+    body: &'a [Ex],
+    head: Vec<Ex>,
+}
+
+impl<'a> ClauseKey<'a> {
+    fn new<E>(
+        body: &'a [Ex],
+        head: &[Ex],
+        work: &mut ChangedPoll<'_, impl Fn() -> Result<(), E>>,
+    ) -> Result<Self, E> {
+        let mut canonical = Vec::with_capacity(head.len());
+        for chunk in head.chunks(POLL_CHANGED) {
+            canonical.extend_from_slice(chunk);
+            work.tick(chunk.len())?;
+        }
+        canonicalize_head(&mut canonical, work)?;
+
+        let mut hasher = FxHasher::default();
+        for atoms in [body, &canonical] {
+            atoms.len().hash(&mut hasher);
+            for chunk in atoms.chunks(POLL_CHANGED) {
+                chunk.hash(&mut hasher);
+                work.tick(chunk.len())?;
+            }
+        }
+        Ok(Self {
+            fingerprint: hasher.finish(),
+            body,
+            head: canonical,
+        })
+    }
+
+    fn in_table<E>(
+        &self,
+        keys: &HashTable<ClauseKey<'_>>,
+        work: &mut ChangedPoll<'_, impl Fn() -> Result<(), E>>,
+    ) -> Result<bool, E> {
+        let mut stopped = None;
+        let found = keys.find(self.fingerprint, |candidate| {
+            let equal = (|| {
+                work.tick(1)?;
+                Ok(self.fingerprint == candidate.fingerprint
+                    && work.eq(self.body, candidate.body)?
+                    && work.eq(&self.head, &candidate.head)?)
+            })();
+            match equal {
+                Ok(equal) => equal,
+                Err(err) => {
+                    stopped = Some(err);
+                    true // End the lookup so the caller gets the exact stop error.
+                }
+            }
+        });
+        stopped.map_or_else(|| Ok(found.is_some()), Err)
+    }
+}
 
 /// Indexed item 728 / item 896 (R4) lazy cardinality clause:
 /// `(guard, bound, qualified_role, head)`.
@@ -530,10 +670,7 @@ impl DlIx {
         poll: &impl Fn() -> Result<(), E>,
     ) -> Result<usize, E> {
         let keys = |d: &DlIx| -> Result<usize, E> {
-            let mut bytes = super::dl_clause::hash_table_bytes(
-                d.clauses.len(),
-                std::mem::size_of::<(&[Ex], Vec<Ex>)>(),
-            );
+            let mut bytes = hash_table_bytes(d.clauses.len(), std::mem::size_of::<ClauseKey<'_>>());
             for clauses in d.clauses.chunks(POLL_CHANGED) {
                 poll()?;
                 for (_, head) in clauses {
@@ -555,49 +692,34 @@ impl DlIx {
         changed: &mut [bool],
         poll: &impl Fn() -> Result<(), E>,
     ) -> Result<(), E> {
-        type Key<'a> = (&'a [Ex], Vec<Ex>);
         fn keys<'a, E>(
             d: &'a DlIx,
-            tick: &mut impl FnMut(usize) -> Result<(), E>,
-        ) -> Result<FxHashSet<Key<'a>>, E> {
-            let mut set = FxHashSet::with_capacity_and_hasher(d.clauses.len(), Default::default());
+            work: &mut ChangedPoll<'_, impl Fn() -> Result<(), E>>,
+        ) -> Result<HashTable<ClauseKey<'a>>, E> {
+            let mut set = HashTable::with_capacity(d.clauses.len());
             for (body, head) in &d.clauses {
-                tick(1)?;
-                let mut canonical = Vec::with_capacity(head.len());
-                for chunk in head.chunks(POLL_CHANGED) {
-                    canonical.extend_from_slice(chunk);
-                    tick(chunk.len())?;
+                work.tick(1)?;
+                let key = ClauseKey::new(body, head, work)?;
+                if !key.in_table(&set, work)? {
+                    set.insert_unique(key.fingerprint, key, |key| key.fingerprint);
                 }
-                canonical.sort_unstable();
-                canonical.dedup();
-                set.insert((&**body, canonical));
-                tick(body.len())?;
             }
             Ok(set)
         }
-        let mut ticks = 0usize;
-        let mut tick = |work| {
-            ticks += work;
-            if ticks >= POLL_CHANGED {
-                ticks = 0;
-                poll()?;
-            }
-            Ok(())
-        };
-        let a = keys(old, &mut tick)?;
+        let mut work = ChangedPoll { ticks: 0, poll };
+        let a = keys(old, &mut work)?;
         #[cfg(test)]
         super::admission_test::hit(super::admission_test::Point::DlClauseKeysBuilt);
         poll()?;
-        let b = keys(self, &mut tick)?;
+        let b = keys(self, &mut work)?;
         for (from, other) in [(&a, &b), (&b, &a)] {
             // Check common keys too: symmetric_difference can skip arbitrarily many
             // equal clauses before yielding the next changed clause.
             for key in from {
-                let (body, head) = key;
-                tick(1 + body.len() + head.len())?;
-                if !other.contains(key) {
-                    for &e in body.iter() {
-                        tick(1)?;
+                work.tick(1)?;
+                if !key.in_table(other, &mut work)? {
+                    for &e in key.body {
+                        work.tick(1)?;
                         if let Some(c) = changed.get_mut(e as usize) {
                             *c = true;
                         }
@@ -610,11 +732,15 @@ impl DlIx {
         }
         for (e, c) in changed.iter_mut().enumerate() {
             let e = e as Ex;
-            tick(1)?;
+            work.tick(1)?;
             *c |= self.hyp.get(&e) != old.hyp.get(&e)
-                || self.cores.get(&e) != old.cores.get(&e)
                 || self.is_low(e) != old.is_low(e)
-                || self.is_least(e) != old.is_least(e);
+                || self.is_least(e) != old.is_least(e)
+                || match (self.cores.get(&e), old.cores.get(&e)) {
+                    (Some(a), Some(b)) => !work.eq(a, b)?,
+                    (None, None) => false,
+                    _ => true,
+                };
         }
         Ok(())
     }
@@ -10617,7 +10743,166 @@ fn target<S: Sink>(ix: &Index, me: Ex, st: &mut State, e: Ex, out: &mut S) -> Op
 
 #[cfg(test)]
 mod tests {
+    use super::super::Error;
+    use super::super::admission_test::{Point, with_point_hook};
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn stop_during_first_clause_key(old: &DlIx, new: &DlIx, stop_at: usize) {
+        let built = Rc::new(Cell::new(false));
+        let on_point = built.clone();
+        let polls = Cell::new(0);
+        let mut changed = [false];
+        let stopped = with_point_hook(
+            move |point| {
+                if point == Point::DlClauseKeysBuilt {
+                    on_point.set(true);
+                }
+            },
+            || {
+                new.changed(old, &mut changed, &|| {
+                    polls.set(polls.get() + 1);
+                    if !built.get() && polls.get() == stop_at {
+                        Err(Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                })
+            },
+        );
+        assert_eq!(stopped, Err(Error::Cancelled));
+        assert!(!built.get());
+
+        let mut fresh = [false];
+        new.changed(old, &mut fresh, &|| Ok::<_, Error>(()))
+            .unwrap();
+        assert_eq!(fresh, [false]);
+    }
+
+    #[test]
+    fn dl_changed_polls_while_sorting_one_wide_clause_head() {
+        let head: Vec<Ex> = (2..2 + (POLL_CHANGED * 3) as Ex).collect();
+        let mut reversed: Vec<Ex> = head.iter().copied().rev().collect();
+        reversed[0] = reversed[1];
+        let old = DlIx {
+            clauses: vec![(Box::new([TOP]), reversed.into_boxed_slice())],
+            ..DlIx::default()
+        };
+        let new = DlIx {
+            clauses: vec![(Box::new([TOP]), head[..head.len() - 1].into())],
+            ..DlIx::default()
+        };
+        // The first three polls copy the head. Stop during the next chunk of sorting.
+        stop_during_first_clause_key(&old, &new, 4);
+    }
+
+    #[test]
+    fn dl_changed_polls_while_hashing_one_wide_clause_body() {
+        let ix = DlIx {
+            clauses: vec![(
+                vec![TOP; POLL_CHANGED * 3].into_boxed_slice(),
+                Box::new([2, 3]),
+            )],
+            ..DlIx::default()
+        };
+        stop_during_first_clause_key(&ix, &ix, 2);
+    }
+
+    #[test]
+    fn dl_changed_polls_inside_one_equal_wide_clause_lookup() {
+        let ix = DlIx {
+            clauses: vec![(
+                vec![TOP; POLL_CHANGED * 4].into_boxed_slice(),
+                Box::new([2, 3]),
+            )],
+            ..DlIx::default()
+        };
+        let passes = Rc::new(Cell::new(0));
+        let on_point = passes.clone();
+        let polls = Cell::new(0);
+        let mut changed = [false];
+        let stopped = with_point_hook(
+            move |point| {
+                if point == Point::DlClauseDifferenceWalked {
+                    on_point.set(on_point.get() + 1);
+                }
+            },
+            || {
+                ix.changed(&ix, &mut changed, &|| {
+                    if passes.get() == 1 {
+                        polls.set(polls.get() + 1);
+                        // Skip the first pass's boundary poll and one more poll.
+                        if polls.get() == 3 {
+                            return Err(Error::Cancelled);
+                        }
+                    }
+                    Ok(())
+                })
+            },
+        );
+        assert_eq!(stopped, Err(Error::Cancelled));
+        assert_eq!(passes.get(), 1);
+
+        let mut fresh = [false];
+        ix.changed(&ix, &mut fresh, &|| Ok::<_, Error>(())).unwrap();
+        assert_eq!(fresh, [false]);
+    }
+
+    #[test]
+    fn dl_changed_polls_inside_one_equal_wide_successor_core() {
+        let core: Box<[Ex]> = (2..2 + (POLL_CHANGED * 3) as Ex).collect();
+        let old = DlIx {
+            cores: [(TOP, core.clone())].into_iter().collect(),
+            ..DlIx::default()
+        };
+        let new = DlIx {
+            cores: [(TOP, core), (BOTTOM, Box::from([]))].into_iter().collect(),
+            ..DlIx::default()
+        };
+        let polls = Cell::new(0);
+        let mut changed = [false; 2];
+        let stopped = new.changed(&old, &mut changed, &|| {
+            polls.set(polls.get() + 1);
+            // With no clauses and just two marks, only core equality can add a poll
+            // after the three clause pass boundaries.
+            if polls.get() == 4 {
+                Err(Error::Timeout)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(stopped, Err(Error::Timeout));
+
+        let mut fresh = [false; 2];
+        new.changed(&old, &mut fresh, &|| Ok::<_, Error>(()))
+            .unwrap();
+        assert_eq!(fresh, [false, true]);
+        fresh.fill(false);
+        old.changed(&new, &mut fresh, &|| Ok::<_, Error>(()))
+            .unwrap();
+        assert_eq!(fresh, [false, true]);
+    }
+
+    #[test]
+    fn dl_clause_key_lookup_compares_colliding_keys_exactly() {
+        let poll = || Ok::<_, Error>(());
+        let mut work = ChangedPoll {
+            ticks: 0,
+            poll: &poll,
+        };
+        let mut keys = HashTable::with_capacity(2);
+        let key = ClauseKey::new(&[TOP], &[2, 3], &mut work).unwrap();
+        let fingerprint = key.fingerprint;
+        keys.insert_unique(fingerprint, key, |key| key.fingerprint);
+        for (body, head) in [([BOTTOM], [2, 3]), ([TOP], [2, 4])] {
+            let mut other = ClauseKey::new(&body, &head, &mut work).unwrap();
+            other.fingerprint = fingerprint;
+            assert!(!other.in_table(&keys, &mut work).unwrap());
+        }
+        let equal = ClauseKey::new(&[TOP], &[3, 2, 3], &mut work).unwrap();
+        assert!(equal.in_table(&keys, &mut work).unwrap());
+    }
 
     /// A sink that counts the charges, releases and derived conclusions of [`fold`].
     #[derive(Default)]
