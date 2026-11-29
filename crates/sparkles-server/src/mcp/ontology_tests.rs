@@ -1367,7 +1367,10 @@ fn classify_write_precommit_refusal_and_postcommit_transport_fallback() {
         &committed,
         &prep,
         true,
-        Some(compact.clone()),
+        Some(super::super::retained::CommittedFallback {
+            receipt: compact.clone(),
+            reserve: None,
+        }),
     )
     .unwrap();
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1635,17 +1638,31 @@ async fn classify_write_task_poll_returns_compact_receipt_when_frame_budget_refu
     let compact = super::super::retained::bounded_committed_classify_receipt(&committed)
         .expect("committed write yields compact receipt");
 
-    // Admit the committed result into a bounded `Preparation`, then consume the remaining
-    // headroom (as a large retained payload or saturated shared pool does) so
-    // `fresh_frame_budget` refuses when `tasks/get` polls the completed task.
+    // Pre-reserve compact receipt credit on `prep`, admit the committed result with that
+    // reservation attached, then consume the remaining headroom so `fresh_frame_budget`
+    // refuses when `tasks/get` polls the completed task. The pre-commit reservation must
+    // stay alive through retention and `StagedResponse::TaskFallback` delivery.
     let prep = sparkles::access::Preparation::new(sparkles::task::Control::none(), 65_536).unwrap();
+    let pre_budget = sparkles::sparql::output::NativeBudget::from_preparation(&prep).unwrap();
+    let pre_reserve = Arc::new(
+        pre_budget
+            .reserve(super::super::retained::COMPACT_CLASSIFY_RECEIPT_RESERVE)
+            .unwrap(),
+    );
     let retained = super::super::retained::RetainedCallResult::from_structured_ref_with_fallback(
         &committed,
         &prep,
         true,
-        Some(compact.clone()),
+        Some(super::super::retained::CommittedFallback {
+            receipt: compact.clone(),
+            reserve: Some(pre_reserve.clone()),
+        }),
     )
     .unwrap();
+    assert!(
+        Arc::strong_count(&pre_reserve) >= 2,
+        "retained result must hold the pre-commit reservation"
+    );
     let blocker_budget = sparkles::sparql::output::NativeBudget::from_preparation(&prep).unwrap();
     let mut blockers = Vec::new();
     while let Ok(r) = blocker_budget.reserve(64) {
@@ -1862,4 +1879,81 @@ fn bounded_ambiguity_retains_fitting_candidates_at_1024_bytes() {
         2,
         "must retain the 2 candidates that fit at 1024 bytes (total={encoded_total}): {meta}"
     );
+}
+
+#[test]
+fn bounded_ambiguity_skips_oversized_candidate_and_caps_long_iri_kind() {
+    // 1) Mixed-size ambiguity: earlier IRI has a 2,000-byte label, later IRI has a 5-byte
+    //    label. At 1,024 bytes, the mapper must skip the oversized first entry without
+    //    stopping early and return the fitting second candidate.
+    let huge_label = "x".repeat(2000);
+    let ttl_mixed = format!(
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         <http://ex.org/a/Dup> a owl:Class ; rdfs:label \"{huge_label}\" .\n\
+         <http://ex.org/b/Dup> a owl:Class ; rdfs:label \"short\" .\n"
+    );
+    let server_mixed = writable_with(
+        McpConfig {
+            max_bytes: 1024,
+            ..McpConfig::default()
+        },
+        &ttl_mixed,
+    );
+    let err = call_as(
+        &server_mixed,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "Dup"}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code.as_ref(), "invalid-manchester");
+    let total = serde_json::to_vec(&err.text()).unwrap().len()
+        + serde_json::to_vec(&err.meta()).unwrap().len();
+    assert!(total <= 1024, "mixed-size ambiguity exceeded 1024: {total}");
+    let meta = err.meta();
+    assert_eq!(meta["data"]["reason"], "ambiguous");
+    assert_eq!(meta["data"]["candidateCount"], 2);
+    assert_eq!(meta["data"]["candidatesTruncated"], true);
+    let kept = meta["data"]["candidates"].as_array().unwrap();
+    assert_eq!(
+        kept.len(),
+        1,
+        "must skip oversized first candidate and keep the fitting second: {meta}"
+    );
+    assert_eq!(kept[0]["iri"], "http://ex.org/b/Dup");
+
+    // 2) Wrong-kind diagnostic with a 16 KiB resolved IRI stays bounded within 1,024 bytes
+    //    without cloning the oversized candidate into `f.json()`.
+    let long_iri = format!("http://ex.org/{}/p", "n".repeat(16_384));
+    let ttl_long = format!(
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         <{long_iri}> a owl:ObjectProperty .\n"
+    );
+    let server_long = writable_with(
+        McpConfig {
+            max_bytes: 1024,
+            ..McpConfig::default()
+        },
+        &ttl_long,
+    );
+    let kerr = call_as(
+        &server_long,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "p", "as": "classExpression"}),
+    )
+    .unwrap_err();
+    assert_eq!(kerr.code.as_ref(), "invalid-manchester");
+    let ktotal = serde_json::to_vec(&kerr.text()).unwrap().len()
+        + serde_json::to_vec(&kerr.meta()).unwrap().len();
+    assert!(
+        ktotal <= 1024,
+        "long-IRI wrong-kind diagnostic exceeded 1024: {ktotal}"
+    );
+    let kmeta = kerr.meta();
+    assert_eq!(kmeta["data"]["reason"], "kind");
+    assert_eq!(kmeta["data"]["candidateCount"], 1);
+    assert_eq!(kmeta["data"]["candidatesTruncated"], true);
+    assert!(kmeta["data"]["candidates"].as_array().unwrap().is_empty());
 }

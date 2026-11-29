@@ -16,8 +16,9 @@ use super::context::{ContextError, PROMPTS, templates};
 use super::errors::{ERROR_META, ErrorContext, ToolError};
 use super::notify::{Change, Watch};
 use super::retained::{
-    CancelHook, Framing, ResponseSlot, RetainedCallResult, RetainedResourceResult, StagedResponse,
-    bounded_committed_classify_receipt, bounded_why_empty_summary, placeholder_task_result,
+    COMPACT_CLASSIFY_RECEIPT_RESERVE, CancelHook, CommittedFallback, Framing, ResponseSlot,
+    RetainedCallResult, RetainedResourceResult, StagedResponse, bounded_committed_classify_receipt,
+    bounded_why_empty_summary, placeholder_task_result,
 };
 use super::tasks::{TaskOutcome, TaskSnapshot};
 use super::{Call, McpServer, Outcome, UnknownTool};
@@ -466,26 +467,16 @@ impl ServerHandler for Adapter {
                     let frame_budget = match result.fresh_frame_budget(control) {
                         Ok(fb) => fb,
                         Err(error) => {
-                            if let Some(compact) = result.committed_fallback() {
-                                let modern = result.modern();
-                                let mut fallback_call = CallToolResult::structured(compact.clone());
-                                if modern {
-                                    let meta =
-                                        fallback_call.meta.get_or_insert_with(MetaObject::default);
-                                    if let Ok(v) = serde_json::to_value(implementation()) {
-                                        meta.insert(SERVER_INFO.to_string(), v);
-                                    }
-                                } else {
-                                    fallback_call.result_type = None;
-                                }
-                                let obj = serde_json::to_value(&fallback_call)
-                                    .ok()
-                                    .and_then(|v| v.as_object().cloned())
-                                    .unwrap_or_default();
-                                return Ok(GetTaskResult::new(DetailedTask::new(
-                                    task,
-                                    TaskPayload::Completed { result: obj },
-                                )));
+                            if let Some(fb) = result.committed_fallback() {
+                                slot.park(StagedResponse::TaskFallback {
+                                    id: ctx.id.clone(),
+                                    task: Box::new(task.clone()),
+                                    receipt: fb.receipt.clone(),
+                                    modern: result.modern(),
+                                    reserve: fb.reserve.clone(),
+                                    trim_on_drop: result.preparation().clone(),
+                                });
+                                return Ok(placeholder_task_result(task));
                             }
                             return Err(context_error(ContextError::Tool(
                                 self.server.call_error_with_id(&ctx.id.to_string(), error),
@@ -820,6 +811,40 @@ impl ServerHandler for Adapter {
         // of the tasks extension. Until then, dropping this future stops it.
         let mut stop = StopOnDrop(Some(cancel.clone()));
         let mut work: tokio::task::JoinHandle<TaskOutcome> = tokio::spawn(async move {
+            let max_secs = server.cfg().max_timeout.as_secs_f64();
+            let err_ctx = ErrorContext {
+                timeout_secs: max_secs,
+                max_timeout_secs: max_secs,
+                prefix_names: &[],
+                request_id: &req_id_str,
+            };
+            // Pre-reserve compact write-receipt credit BEFORE `ontology_classify` can
+            // commit a taxonomy write so the reservation stays alive from pre-commit
+            // through retention and wire delivery without allocating outside the ledger.
+            let classify_write = name == "ontology_classify"
+                && args
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                && args.get("dryRun") != Some(&Value::Bool(true));
+            let mut compact_pre = None;
+            if classify_write && let Some(prep) = prep.as_ref() {
+                let pre =
+                    sparkles::sparql::output::NativeBudget::from_preparation(prep).and_then(|b| {
+                        let r = b.reserve(COMPACT_CLASSIFY_RECEIPT_RESERVE)?;
+                        b.check()?;
+                        Ok((b, Arc::new(r)))
+                    });
+                match pre {
+                    Ok(pair) => compact_pre = Some(pair),
+                    Err(err) => {
+                        return TaskOutcome::Fallback(fallback_result(
+                            Err(err_ctx.engine(err)),
+                            modern,
+                        ));
+                    }
+                }
+            }
             let outcome = if name == "assert_facts" {
                 let (o, ask) =
                     super::elicit::assert_facts(&server, args, call, responses, can_elicit).await;
@@ -838,13 +863,6 @@ impl ServerHandler for Adapter {
                         format!("Unknown tool: {name}"),
                     )),
                 }
-            };
-            let max_secs = server.cfg().max_timeout.as_secs_f64();
-            let err_ctx = ErrorContext {
-                timeout_secs: max_secs,
-                max_timeout_secs: max_secs,
-                prefix_names: &[],
-                request_id: &req_id_str,
             };
             match prep.as_ref() {
                 Some(prep) => {
@@ -881,22 +899,39 @@ impl ServerHandler for Adapter {
                     } else if name == "ontology_classify"
                         && let Ok(Outcome::Structured(v)) = outcome
                     {
-                        let fallback = bounded_committed_classify_receipt(&v);
+                        let fallback = bounded_committed_classify_receipt(&v).map(|receipt| {
+                            CommittedFallback {
+                                receipt,
+                                reserve: compact_pre.as_ref().map(|(_, r)| r.clone()),
+                            }
+                        });
                         match RetainedCallResult::from_structured_ref_with_fallback(
                             &v,
                             prep,
                             modern,
                             fallback.clone(),
                         ) {
-                            Ok(retained) => TaskOutcome::Retained(retained),
+                            Ok(retained) => {
+                                drop(compact_pre);
+                                TaskOutcome::Retained(retained)
+                            }
                             Err(err) => {
                                 drop(v);
-                                if let Some(compact) = fallback {
-                                    TaskOutcome::Fallback(fallback_result(
-                                        Ok(Outcome::Structured(compact)),
-                                        modern,
-                                    ))
+                                if let Some(fb) = fallback {
+                                    if let Some((budget, _)) = compact_pre.take() {
+                                        TaskOutcome::Retained(
+                                            RetainedCallResult::from_committed_fallback(
+                                                fb, budget, prep, modern,
+                                            ),
+                                        )
+                                    } else {
+                                        TaskOutcome::Fallback(fallback_result(
+                                            Ok(Outcome::Structured(fb.receipt)),
+                                            modern,
+                                        ))
+                                    }
                                 } else {
+                                    drop(compact_pre);
                                     TaskOutcome::Fallback(fallback_result(
                                         Err(err_ctx.engine(err)),
                                         modern,
@@ -905,6 +940,7 @@ impl ServerHandler for Adapter {
                             }
                         }
                     } else {
+                        drop(compact_pre);
                         match RetainedCallResult::from_outcome(outcome, prep, modern, &err_ctx) {
                             Ok(retained) => TaskOutcome::Retained(retained),
                             Err(err) => TaskOutcome::Fallback(fallback_result(Err(err), modern)),

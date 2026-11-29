@@ -1192,3 +1192,104 @@ fn parse_with_admits_prefixed_annotation_iri_and_stops_during_bucket_lookup() {
     .unwrap_err();
     assert_eq!(err, "stopped-in-bucket-check");
 }
+
+#[test]
+fn parse_with_counts_overlapping_iri_copies_and_polls_punned_lookahead() {
+    let long_ns = format!("http://ex.org/{}/", "n".repeat(16_384));
+    let long_iri = format!("{long_ns}T");
+    let mut v = Vocabulary::new([("ex", "http://ex.org/"), ("big", long_ns.as_str())]);
+    v.add_entity(Entity::Class(Class::new("http://ex.org/C")));
+    v.add_entity(Entity::AnnotationProperty(AnnotationProperty::new(
+        "http://ex.org/label",
+    )));
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(&long_iri)));
+    v.add_entity(Entity::DataProperty(DataProperty::new(&long_iri)));
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(
+        "http://ex.org/p",
+    )));
+    v.add_entity(Entity::DataProperty(DataProperty::new("http://ex.org/p")));
+    for i in 0..128 {
+        v.add_entity(Entity::Class(Class::new(format!(
+            "http://ex.org/ns{i}/Dup"
+        ))));
+    }
+
+    // 1) Overlapping copies on a punned prefixed property (`big:T` as ObjectProperty +
+    //    DataProperty): budget covers 1 copy (20 KiB) but not expanded + 2 owned entities
+    //    (~48 KiB) -> refuses before constructing the overlapping copies.
+    let mut admitted = 0usize;
+    let err = parse_with(
+        "big:T Range ex:C",
+        What::Axiom,
+        &v,
+        || Ok(()),
+        |bytes| {
+            admitted += bytes;
+            if admitted > 24_000 {
+                Err("overlap-punned-refused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "overlap-punned-refused");
+    assert!(
+        admitted >= 48_000,
+        "must charge expanded string + both owned entity copies: admitted={admitted}"
+    );
+
+    // 2) Overlapping copies in `Parser::iri` (`ex:label Range big:T`): budget covers 1 copy
+    //    (20 KiB) but not the expanded string + owned NamedNode (~32 KiB).
+    let mut iri_admitted = 0usize;
+    let err = parse_with(
+        "ex:label Range big:T",
+        What::Axiom,
+        &v,
+        || Ok(()),
+        |bytes| {
+            iri_admitted += bytes;
+            if iri_admitted > 24_000 {
+                Err("overlap-annotation-iri-refused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "overlap-annotation-iri-refused");
+    assert!(
+        iri_admitted >= 32_000,
+        "Parser::iri must charge both expanded string and owned Iri: {iri_admitted}"
+    );
+
+    // 3) Cancellation observed DURING punned-filler `data_ahead` / `lookup_kinds_with`
+    //    before `resolve` even runs on the `Dup` bucket.
+    let mut lookahead_checks = 0usize;
+    let mut lookahead_admits = 0usize;
+    let err = parse_with(
+        "ex:p some Dup",
+        What::ClassExpression,
+        &v,
+        || {
+            lookahead_checks += 1;
+            // After lex + whole + prop resolve of `ex:p`, `data_ahead` enters `lookup_kinds_with`
+            // on the 128-entry `Dup` bucket and polls every 32 entries without admitting `Dup`.
+            if lookahead_checks == 8 {
+                Err("stopped-in-punned-lookahead")
+            } else {
+                Ok(())
+            }
+        },
+        |bytes| {
+            lookahead_admits += bytes;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-punned-lookahead");
+    assert!(
+        lookahead_admits < 4096,
+        "must stop during lookahead before admitting the 128-entry Dup bucket: {lookahead_admits}"
+    );
+}

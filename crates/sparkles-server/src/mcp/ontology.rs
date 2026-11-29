@@ -176,25 +176,68 @@ fn truncate_for_json_bytes(s: &str, max_json_bytes: usize) -> String {
     out
 }
 
-/// Number of bytes `s` occupies inside a JSON string (excluding surrounding quotes).
-fn json_escaped_bytes(s: &str) -> usize {
-    s.chars()
-        .map(|ch| match ch {
-            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
-            c if (c as u32) < 0x20 => 6,
-            c => c.len_utf8(),
-        })
-        .sum()
+/// Number of bytes `s` occupies inside a JSON string (excluding surrounding quotes),
+/// and the number of bytes that JSON-encoded string occupies when escaped a second time
+/// inside `ToolError::text()`.
+fn json_escaped_pair(s: &str) -> (usize, usize) {
+    let mut once = 0usize;
+    let mut twice = 0usize;
+    for ch in s.chars() {
+        let (b1, b2) = match ch {
+            // `"` -> `\"` (2) -> `\\\"` (4); `\` -> `\\` (2) -> `\\\\` (4)
+            '"' | '\\' => (2, 4),
+            // `\n` etc. -> `\n` (2) -> `\\n` (3)
+            '\x08' | '\x0c' | '\n' | '\r' | '\t' => (2, 3),
+            // control char -> `\u00xx` (6) -> `\\u00xx` (7)
+            c if (c as u32) < 0x20 => (6, 7),
+            c => {
+                let n = c.len_utf8();
+                (n, n)
+            }
+        };
+        once = once.saturating_add(b1);
+        twice = twice.saturating_add(b2);
+    }
+    (once, twice)
+}
+
+/// Exact combined byte contribution of a single borrowed `Candidate` across BOTH its
+/// plain JSON appearance in `ToolError::meta()` and its JSON-escaped appearance inside
+/// `ToolError::text()`, without allocating any `Value` or `String`.
+fn candidate_encoded_bytes(cand: &sparkles::owl::manchester::Candidate) -> usize {
+    let (iri_1, iri_2) = json_escaped_pair(cand.entity.iri().as_str());
+    let (kind_1, kind_2) = json_escaped_pair(cand.entity.kind().name());
+    let (label_1, label_2) = match cand.label.as_deref() {
+        Some(l) => {
+            let (l1, l2) = json_escaped_pair(l);
+            // surrounding `"` in meta (2), `\"` in text (4)
+            (l1.saturating_add(2), l2.saturating_add(4))
+        }
+        None => (4, 4), // `null`
+    };
+    // Plain JSON: `{"iri":"` (8) + iri + `","kind":"` (10) + kind + `","label":` (10) + label + `}` (1) = 29
+    // Text JSON-escaped: 6 quotes in keys/delims become `\"` (+6) -> 35
+    let plain = 29usize
+        .saturating_add(iri_1)
+        .saturating_add(kind_1)
+        .saturating_add(label_1);
+    let in_text = 35usize
+        .saturating_add(iri_2)
+        .saturating_add(kind_2)
+        .saturating_add(label_2);
+    plain.saturating_add(in_text)
 }
 
 /// Cap a `ManchesterFailure` tool error (JSON-encoded text + structured metadata) to
 /// `max_bytes` while preserving `reason`, UTF-16 `start`/`end` offsets, and as many
-/// `candidates` as fit without materializing discarded candidates.
+/// fitting `candidates` as possible without cloning oversized or discarded candidates.
 fn bounded_manchester_error(
     f: &onto::dl_query::ManchesterFailure,
     raw_message: &str,
     max_bytes: usize,
 ) -> ToolError {
+    const MAX_CANDIDATE_SCAN: usize = 256;
+
     let encoded_size = |err: &ToolError| {
         let text_len = serde_json::to_vec(&err.text()).map_or(usize::MAX, |v| v.len());
         let meta_len = serde_json::to_vec(&err.meta()).map_or(usize::MAX, |v| v.len());
@@ -202,13 +245,20 @@ fn bounded_manchester_error(
     };
     let fits = |err: &ToolError| encoded_size(err) <= max_bytes;
     let total_candidates = f.error.candidates.len();
-    // Only materialize the full candidate payload when it has a chance of fitting.
-    if raw_message
-        .len()
-        .saturating_mul(2)
-        .saturating_add(total_candidates.saturating_mul(40))
-        <= max_bytes
-    {
+    // Measure borrowed message and candidate bytes BEFORE calling `f.json()`, stopping as
+    // soon as the lower bound exceeds `max_bytes` so oversized candidates are never cloned.
+    let (msg_1, msg_2) = json_escaped_pair(raw_message);
+    let mut full_est = msg_1.saturating_add(msg_2);
+    for (idx, cand) in f.error.candidates.iter().enumerate() {
+        let comma = usize::from(idx > 0) * 2;
+        full_est = full_est
+            .saturating_add(candidate_encoded_bytes(cand))
+            .saturating_add(comma);
+        if full_est > max_bytes {
+            break;
+        }
+    }
+    if full_est <= max_bytes {
         let full_err = ToolError::new("invalid-manchester", 400, raw_message).data(f.json());
         if fits(&full_err) {
             return full_err;
@@ -269,29 +319,23 @@ fn bounded_manchester_error(
         }
     };
     if total_candidates > 0 {
-        // Each candidate appears twice in `encoded_size`: once as plain JSON in `meta`
-        // and once as JSON-escaped text embedded in `ToolError::text()`. Build entries
-        // directly from `&f.error.candidates` so discarded candidates are never cloned.
+        // Measure borrowed candidate bytes before constructing any `Value`, and skip over
+        // oversized entries (within a bounded scan) so later fitting candidates survive.
         let base_truncated = encoded_size(&make_with_msg(&short_msg, Vec::new(), true));
         let mut used = base_truncated;
         let mut kept = Vec::new();
-        for cand in &f.error.candidates {
-            let c_val = json!({
+        for cand in f.error.candidates.iter().take(MAX_CANDIDATE_SCAN) {
+            let comma = usize::from(!kept.is_empty());
+            let extra = candidate_encoded_bytes(cand).saturating_add(comma.saturating_mul(2));
+            if used.saturating_add(extra) > max_bytes {
+                continue;
+            }
+            used = used.saturating_add(extra);
+            kept.push(json!({
                 "iri": cand.entity.iri().as_str(),
                 "kind": cand.entity.kind().name(),
                 "label": cand.label,
-            });
-            let c_str = c_val.to_string();
-            let comma = usize::from(!kept.is_empty());
-            let extra = c_str
-                .len()
-                .saturating_add(json_escaped_bytes(&c_str))
-                .saturating_add(comma.saturating_mul(2));
-            if used.saturating_add(extra) > max_bytes {
-                break;
-            }
-            used = used.saturating_add(extra);
-            kept.push(c_val);
+            }));
         }
         loop {
             let truncated = kept.len() < total_candidates;
@@ -1056,10 +1100,9 @@ impl Tools<'_> {
             Ok(body) => body,
             Err(_) if out.written.as_ref().is_some_and(|w| w.receipt.committed) => {
                 let w = out.written.as_ref().expect("checked");
+                let compact = compact_classify_write_receipt(&ds.name, &out, w, &req);
                 drop(receipt_reserve);
-                return Ok(Outcome::Structured(compact_classify_write_receipt(
-                    &ds.name, &out, w, &req,
-                )));
+                return Ok(Outcome::Structured(compact));
             }
             Err(e) => {
                 drop(receipt_reserve);

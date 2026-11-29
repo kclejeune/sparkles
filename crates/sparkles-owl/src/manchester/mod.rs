@@ -708,8 +708,14 @@ impl Vocabulary {
     /// Return the subset of `want` kinds that `n` matches under the same stage precedence
     /// as [`Self::lookup`] (exact match across all wanted kinds outranks built-ins, which
     /// outrank folded names, which outrank the empty-prefix fallback), without allocating
-    /// [`Entity`] values or expanded prefix strings.
-    pub(crate) fn lookup_kinds(&self, n: &lex::Name, want: &[EntityKind]) -> EntityKindMask {
+    /// [`Entity`] values or expanded prefix strings, polling `ctrl` periodically while
+    /// walking same-name buckets so cancellation or deadlines stop lookahead promptly.
+    pub(crate) fn lookup_kinds_with<'c>(
+        &self,
+        n: &lex::Name,
+        want: &[EntityKind],
+        mut ctrl: Option<&mut (dyn parse::Control + 'c)>,
+    ) -> Result<EntityKindMask, ()> {
         let mask_slice = |have: &[EntityKind]| {
             let mut mask = EntityKindMask::default();
             for &k in want {
@@ -720,9 +726,17 @@ impl Vocabulary {
             mask
         };
         let mask_iri = |iri: &str| mask_slice(self.kinds(iri));
-        let mask_iris = |iris: Option<&BTreeSet<String>>| {
+        let mask_iris = |iris: Option<&BTreeSet<String>>,
+                         ctrl: &mut Option<&mut (dyn parse::Control + 'c)>|
+         -> Result<EntityKindMask, ()> {
             let mut mask = EntityKindMask::default();
-            for iri in iris.into_iter().flatten() {
+            for (idx, iri) in iris.into_iter().flatten().enumerate() {
+                if idx & 31 == 0
+                    && let Some(c) = ctrl.as_deref_mut()
+                    && !c.check()
+                {
+                    return Err(());
+                }
                 let have = self.kinds(iri);
                 for &k in want {
                     if have.contains(&k) {
@@ -730,30 +744,30 @@ impl Vocabulary {
                     }
                 }
             }
-            mask
+            Ok(mask)
         };
         let simple = match n {
-            lex::Name::Iri(i) => return mask_iri(i),
+            lex::Name::Iri(i) => return Ok(mask_iri(i)),
             lex::Name::Word(w) => {
                 if let Some((ns, local)) = self.expand_parts(w) {
                     let have = self.kinds_concat(ns, local);
                     if !have.is_empty() {
-                        return mask_slice(have);
+                        return Ok(mask_slice(have));
                     }
-                    return mask_iris(self.names.get(w));
+                    return mask_iris(self.names.get(w), &mut ctrl);
                 }
                 w.as_str()
             }
             lex::Name::Quoted(q) => q.as_str(),
         };
-        let exact = mask_iris(self.names.get(simple));
+        let exact = mask_iris(self.names.get(simple), &mut ctrl)?;
         if !exact.is_empty() {
-            return exact;
+            return Ok(exact);
         }
         if let Some(iri) = self.builtin.get(simple) {
             let b = mask_iri(iri);
             if !b.is_empty() {
-                return b;
+                return Ok(b);
             }
         }
         let folded_key: std::borrow::Cow<'_, str> =
@@ -762,16 +776,16 @@ impl Vocabulary {
             } else {
                 std::borrow::Cow::Owned(simple.to_lowercase())
             };
-        let folded = mask_iris(self.folded.get(folded_key.as_ref()));
+        let folded = mask_iris(self.folded.get(folded_key.as_ref()), &mut ctrl)?;
         if !folded.is_empty() {
-            return folded;
+            return Ok(folded);
         }
         if matches!(n, lex::Name::Word(_))
             && let Some((_, ns)) = self.prefixes.iter().find(|(p, _)| p.is_empty())
         {
-            return mask_slice(self.kinds_concat(ns, simple));
+            return Ok(mask_slice(self.kinds_concat(ns, simple)));
         }
-        EntityKindMask::default()
+        Ok(EntityKindMask::default())
     }
 
     fn charge_names_budget<'a, 'c>(
@@ -822,7 +836,17 @@ impl Vocabulary {
         budget: &mut Option<ByteBudget>,
         mut ctrl: Option<&mut (dyn parse::Control + 'c)>,
     ) -> Result<Found, ()> {
-        let charge_one = |len: usize,
+        let copies_for = |have: &[EntityKind], expanded: bool| -> usize {
+            let match_count = want.iter().filter(|k| have.contains(k)).count();
+            let owned_entities = if match_count > 0 {
+                match_count
+            } else {
+                have.len().max(1)
+            };
+            owned_entities.saturating_add(usize::from(expanded))
+        };
+        let charge_iri = |len: usize,
+                          copies: usize,
                           budget: &mut Option<ByteBudget>,
                           ctrl: &mut Option<&mut (dyn parse::Control + 'c)>|
          -> Result<(), ()> {
@@ -830,7 +854,11 @@ impl Vocabulary {
                 b.charge(len)?;
             }
             if let Some(c) = ctrl.as_deref_mut()
-                && (!c.check() || !c.admit(len.saturating_add(64)))
+                && (!c.check()
+                    || !c.admit(
+                        len.saturating_mul(copies)
+                            .saturating_add(copies.saturating_mul(64)),
+                    ))
             {
                 return Err(());
             }
@@ -838,19 +866,23 @@ impl Vocabulary {
         };
         let simple = match n {
             lex::Name::Iri(i) => {
-                charge_one(i.len(), budget, &mut ctrl)?;
+                let copies = copies_for(self.kinds(i), false);
+                charge_iri(i.len(), copies, budget, &mut ctrl)?;
                 return Ok(self.by_iri(i, want));
             }
             lex::Name::Word(w) => {
-                if let Some(exp_len) = self.expanded_len(w) {
-                    charge_one(exp_len, budget, &mut ctrl)?;
+                if let Some((ns, local)) = self.expand_parts(w) {
+                    let exp_len = ns.len().saturating_add(local.len());
+                    let have = self.kinds_concat(ns, local);
+                    let copies = copies_for(have, true);
+                    charge_iri(exp_len, copies, budget, &mut ctrl)?;
                     if let Some(iri) = self.expand(w) {
                         if !self.kinds(&iri).is_empty() {
                             return Ok(self.by_iri(&iri, want));
                         }
                         if let Some(list) = self.names.get(w) {
                             self.charge_names_budget(list, want, budget, &mut ctrl)?;
-                            let (hits, _) = self.by_names(list, want);
+                            let (hits, _) = self.by_names_with(list, want, &mut ctrl)?;
                             if !hits.is_empty() {
                                 return Ok(Found::Entities(hits));
                             }
@@ -865,13 +897,17 @@ impl Vocabulary {
         if let Some(list) = self.names.get(simple) {
             self.charge_names_budget(list, want, budget, &mut ctrl)?;
         }
-        let (hits, mut others) = self.by_names(self.names.get(simple).into_iter().flatten(), want);
+        let (hits, mut others) = self.by_names_with(
+            self.names.get(simple).into_iter().flatten(),
+            want,
+            &mut ctrl,
+        )?;
         if !hits.is_empty() {
             return Ok(Found::Entities(hits));
         }
         if let Some(iri) = self.builtin.get(simple) {
             self.charge_names_budget([iri], want, budget, &mut ctrl)?;
-            let (hits, _) = self.by_names([iri], want);
+            let (hits, _) = self.by_names_with([iri], want, &mut ctrl)?;
             if !hits.is_empty() {
                 return Ok(Found::Entities(hits));
             }
@@ -880,7 +916,11 @@ impl Vocabulary {
         if let Some(list) = self.folded.get(&folded_key) {
             self.charge_names_budget(list, want, budget, &mut ctrl)?;
         }
-        let (hits, o) = self.by_names(self.folded.get(&folded_key).into_iter().flatten(), want);
+        let (hits, o) = self.by_names_with(
+            self.folded.get(&folded_key).into_iter().flatten(),
+            want,
+            &mut ctrl,
+        )?;
         if !hits.is_empty() {
             return Ok(Found::Entities(hits));
         }
@@ -892,7 +932,8 @@ impl Vocabulary {
             && !self.kinds_concat(ns, simple).is_empty()
         {
             let exp_len = ns.len().saturating_add(simple.len());
-            charge_one(exp_len, budget, &mut ctrl)?;
+            let copies = copies_for(self.kinds_concat(ns, simple), true);
+            charge_iri(exp_len, copies, budget, &mut ctrl)?;
             let mut iri = String::with_capacity(exp_len);
             iri.push_str(ns);
             iri.push_str(simple);
@@ -926,15 +967,31 @@ impl Vocabulary {
         iris: impl IntoIterator<Item = &'a String>,
         want: &[EntityKind],
     ) -> (Vec<Entity>, Vec<Entity>) {
+        self.by_names_with(iris, want, &mut None)
+            .expect("uncontrolled by_names cannot stop")
+    }
+
+    fn by_names_with<'a, 'c>(
+        &self,
+        iris: impl IntoIterator<Item = &'a String>,
+        want: &[EntityKind],
+        ctrl: &mut Option<&mut (dyn parse::Control + 'c)>,
+    ) -> Result<(Vec<Entity>, Vec<Entity>), ()> {
         let mut hits = Vec::new();
         let mut others = Vec::new();
-        for iri in iris {
+        for (idx, iri) in iris.into_iter().enumerate() {
+            if idx & 31 == 0
+                && let Some(c) = ctrl.as_deref_mut()
+                && !c.check()
+            {
+                return Err(());
+            }
             match self.by_iri(iri, want) {
                 Found::Entities(es) => hits.extend(es),
                 Found::Unknown { others: o, .. } => others.extend(o),
             }
         }
-        (hits, others)
+        Ok((hits, others))
     }
 
     /// The entities of the wanted kinds that a name stands for. A full IRI or a prefixed

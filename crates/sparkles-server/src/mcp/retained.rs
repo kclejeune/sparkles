@@ -195,6 +195,72 @@ fn encode_with_framing<T: Serialize>(
     bytes_from_owned(bytes, budget, trim_on_drop)
 }
 
+/// Wire frame backed by a pre-commit `NativeReservation` (e.g. a compact committed
+/// `ontology_classify` receipt), keeping the reservation alive until the frame bytes drop.
+struct ReservedFrame {
+    bytes: Vec<u8>,
+    _reserve: Option<Arc<NativeReservation>>,
+    trim_on_drop: Option<Preparation>,
+}
+
+impl AsRef<[u8]> for ReservedFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for ReservedFrame {
+    fn drop(&mut self) {
+        self._reserve.take();
+        if let Some(prep) = self.trim_on_drop.take() {
+            prep.trim_grant();
+        }
+    }
+}
+
+fn encode_reserved_framing<T: Serialize>(
+    value: &T,
+    framing: Framing<'_>,
+    reserve: Option<Arc<NativeReservation>>,
+    trim_on_drop: Option<Preparation>,
+) -> Bytes {
+    let mut out = Vec::new();
+    match framing {
+        Framing::Json => {
+            let _ = serde_json::to_writer(&mut out, value);
+        }
+        Framing::NdJson => {
+            let _ = serde_json::to_writer(&mut out, value);
+            out.push(b'\n');
+        }
+        Framing::Sse { event_id, retry } => {
+            out.extend_from_slice(b"data: ");
+            let _ = serde_json::to_writer(
+                SseData {
+                    writer: &mut out,
+                    prev_cr: false,
+                },
+                value,
+            );
+            out.push(b'\n');
+            if let Some(id) = event_id
+                && valid_event_id(id)
+            {
+                let _ = writeln!(&mut out, "id: {id}");
+            }
+            if let Some(retry) = retry {
+                let _ = writeln!(&mut out, "retry: {}", retry.as_millis() as u64);
+            }
+            out.push(b'\n');
+        }
+    }
+    Bytes::from_owner(ReservedFrame {
+        bytes: out,
+        _reserve: reserve,
+        trim_on_drop,
+    })
+}
+
 fn encode_uncredited_framing<T: Serialize>(value: &T, framing: Framing<'_>) -> Bytes {
     let mut out = Vec::new();
     match framing {
@@ -385,10 +451,19 @@ pub(super) fn bounded_why_empty_summary(value: &Value) -> Option<Value> {
 }
 
 /// Memory headroom reserved before committing an `ontology_classify` taxonomy write so a
-/// request whose memory ceiling cannot hold even a compact receipt refuses before commit.
-pub(super) const COMPACT_CLASSIFY_RECEIPT_RESERVE: u64 = 2048;
+/// request whose memory ceiling cannot hold even a compact receipt and its wire frame
+/// refuses before commit, and the reservation pays for the compact receipt through delivery.
+pub(super) const COMPACT_CLASSIFY_RECEIPT_RESERVE: u64 = 4096;
 
 const MAX_COMPACT_CLASSIFY_RECEIPT_BYTES: usize = 2048;
+
+/// A bounded committed-write receipt paired with the pre-commit reservation that pays for
+/// its storage and wire delivery.
+#[derive(Clone)]
+pub(super) struct CommittedFallback {
+    pub(super) receipt: Value,
+    pub(super) reserve: Option<Arc<NativeReservation>>,
+}
 
 /// Build a strictly bounded (<= 2 KiB serialized) committed-write receipt for
 /// `ontology_classify` when a taxonomy write has already committed (`written.committed == true`)
@@ -506,6 +581,7 @@ enum RetainedCallKind {
     Text(OwnedText),
     JsonText(OwnedJson),
     Structured(OwnedJson),
+    CommittedFallback(Box<Value>),
     Error {
         text: OwnedText,
         error_meta: OwnedJson,
@@ -517,8 +593,8 @@ struct RetainedCallInner {
     modern: bool,
     budget: NativeBudget,
     preparation: Preparation,
-    committed_fallback: Option<Box<Value>>,
-    _credit: NativeReservation,
+    committed_fallback: Option<Box<CommittedFallback>>,
+    _credit: Option<NativeReservation>,
 }
 
 /// An immutable, `Arc`-shared MCP `tools/call` result whose rendered payload stays
@@ -596,7 +672,7 @@ impl RetainedCallResult {
                 budget,
                 preparation: preparation.clone(),
                 committed_fallback: None,
-                _credit: credit,
+                _credit: Some(credit),
             }),
         })
     }
@@ -610,14 +686,14 @@ impl RetainedCallResult {
         Self::from_structured_ref_with_fallback(value, preparation, modern, None)
     }
 
-    /// Like [`Self::from_structured_ref`], attaching a tiny pre-built committed-write
-    /// receipt that transport framing falls back to if encoding the full result hits a
-    /// memory, timeout or cancellation limit after the commit has already succeeded.
+    /// Like [`Self::from_structured_ref`], attaching a pre-built committed-write receipt
+    /// and its pre-commit reservation so task-poll or wire-frame admission failures fall
+    /// back to the already-reserved compact receipt without allocating outside the ledger.
     pub(super) fn from_structured_ref_with_fallback(
         value: &Value,
         preparation: &Preparation,
         modern: bool,
-        committed_fallback: Option<Value>,
+        committed_fallback: Option<CommittedFallback>,
     ) -> Result<Self> {
         let budget = NativeBudget::from_preparation(preparation)?;
         let kind = RetainedCallKind::Structured(budget.json(value)?);
@@ -630,9 +706,30 @@ impl RetainedCallResult {
                 budget,
                 preparation: preparation.clone(),
                 committed_fallback: committed_fallback.map(Box::new),
-                _credit: credit,
+                _credit: Some(credit),
             }),
         })
+    }
+
+    /// Wrap an already-reserved compact committed-write receipt directly as a retained
+    /// result when admitting the full classification payload fails after commit.
+    pub(super) fn from_committed_fallback(
+        fallback: CommittedFallback,
+        budget: NativeBudget,
+        preparation: &Preparation,
+        modern: bool,
+    ) -> Self {
+        let receipt = fallback.receipt.clone();
+        Self {
+            inner: Arc::new(RetainedCallInner {
+                kind: RetainedCallKind::CommittedFallback(Box::new(receipt)),
+                modern,
+                budget,
+                preparation: preparation.clone(),
+                committed_fallback: Some(Box::new(fallback)),
+                _credit: None,
+            }),
+        }
     }
 
     pub(super) fn modern(&self) -> bool {
@@ -643,9 +740,14 @@ impl RetainedCallResult {
         &self.inner.budget
     }
 
-    /// Pre-built compact receipt for a committed `ontology_classify` write, used when
-    /// post-commit task-poll or wire-frame admission cannot deliver the full payload.
-    pub(super) fn committed_fallback(&self) -> Option<&Value> {
+    pub(super) fn preparation(&self) -> &Preparation {
+        &self.inner.preparation
+    }
+
+    /// Pre-built compact receipt and its pre-commit reservation for a committed
+    /// `ontology_classify` write, used when post-commit task-poll or wire-frame
+    /// admission cannot deliver the full payload.
+    pub(super) fn committed_fallback(&self) -> Option<&CommittedFallback> {
         self.inner.committed_fallback.as_deref()
     }
 
@@ -685,6 +787,7 @@ impl RetainedCallResult {
                 let v: Value = serde_json::from_str(j.as_str()).unwrap_or(Value::Null);
                 CallToolResult::structured(v)
             }
+            RetainedCallKind::CommittedFallback(v) => CallToolResult::structured((**v).clone()),
             RetainedCallKind::Error { text, error_meta } => {
                 let mut meta = MetaObject::default();
                 if let Ok(v) = serde_json::from_str(error_meta.as_str()) {
@@ -756,10 +859,14 @@ impl Serialize for RetainedCallResult {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
+        if let RetainedCallKind::CommittedFallback(_) = &self.inner.kind {
+            return self.to_call_tool_result().serialize(serializer);
+        }
         let (text, structured, is_error, error_meta) = match &self.inner.kind {
             RetainedCallKind::Text(t) => (t.as_str(), None, false, None),
             RetainedCallKind::JsonText(j) => (j.as_str(), None, false, None),
             RetainedCallKind::Structured(j) => (j.as_str(), Some(j.as_raw()), false, None),
+            RetainedCallKind::CommittedFallback(_) => unreachable!("handled above"),
             RetainedCallKind::Error { text, error_meta } => {
                 (text.as_str(), None, true, Some(error_meta.as_raw()))
             }
@@ -937,6 +1044,16 @@ pub(super) enum StagedResponse {
         frame_budget: TaskFrameBudget,
         cancel: Arc<AtomicBool>,
     },
+    /// Completed `ontology_classify` task whose compact committed receipt is already paid
+    /// for by its pre-commit reservation when fresh-frame admission refuses on `tasks/get`.
+    TaskFallback {
+        id: RequestId,
+        task: Box<Task>,
+        receipt: Value,
+        modern: bool,
+        reserve: Option<Arc<NativeReservation>>,
+        trim_on_drop: Preparation,
+    },
     Resource {
         id: RequestId,
         result: RetainedResourceResult,
@@ -946,15 +1063,17 @@ pub(super) enum StagedResponse {
 impl StagedResponse {
     pub(super) fn id(&self) -> &RequestId {
         match self {
-            Self::Tool { id, .. } | Self::TaskCompleted { id, .. } | Self::Resource { id, .. } => {
-                id
-            }
+            Self::Tool { id, .. }
+            | Self::TaskCompleted { id, .. }
+            | Self::TaskFallback { id, .. }
+            | Self::Resource { id, .. } => id,
         }
     }
 
     pub(super) fn modern(&self) -> bool {
         match self {
             Self::Tool { result, .. } | Self::TaskCompleted { result, .. } => result.modern(),
+            Self::TaskFallback { modern, .. } => *modern,
             Self::Resource { result, .. } => result.inner.modern,
         }
     }
@@ -970,6 +1089,7 @@ impl StagedResponse {
             Self::Tool { result, .. } | Self::TaskCompleted { result, .. } => {
                 result.inner.preparation.clone()
             }
+            Self::TaskFallback { trim_on_drop, .. } => trim_on_drop.clone(),
             Self::Resource { result, .. } => result.inner.preparation.clone(),
         }
     }
@@ -977,16 +1097,33 @@ impl StagedResponse {
     /// Encode this staged response into a credited `Bytes` frame under its `NativeBudget`.
     pub(super) fn encode_frame(&self, framing: Framing<'_>) -> Result<Bytes> {
         match self {
-            Self::Tool { id, result } => encode_with_framing(
-                &JsonRpcEnvelope {
-                    jsonrpc: "2.0",
-                    id,
-                    result,
-                },
-                result.budget(),
-                framing,
-                None,
-            ),
+            Self::Tool { id, result } => {
+                if matches!(result.inner.kind, RetainedCallKind::CommittedFallback(_))
+                    && let Some(fb) = result.committed_fallback()
+                {
+                    let call_res = result.to_call_tool_result();
+                    return Ok(encode_reserved_framing(
+                        &JsonRpcEnvelope {
+                            jsonrpc: "2.0",
+                            id,
+                            result: call_res,
+                        },
+                        framing,
+                        fb.reserve.clone(),
+                        Some(result.inner.preparation.clone()),
+                    ));
+                }
+                encode_with_framing(
+                    &JsonRpcEnvelope {
+                        jsonrpc: "2.0",
+                        id,
+                        result,
+                    },
+                    result.budget(),
+                    framing,
+                    None,
+                )
+            }
             Self::TaskCompleted {
                 id,
                 task,
@@ -1007,6 +1144,38 @@ impl StagedResponse {
                 framing,
                 Some(result.inner.preparation.clone()),
             ),
+            Self::TaskFallback {
+                id,
+                task,
+                receipt,
+                modern,
+                reserve,
+                trim_on_drop,
+            } => {
+                let mut result = CallToolResult::structured(receipt.clone());
+                if *modern {
+                    let meta = result.meta.get_or_insert_with(MetaObject::default);
+                    if let Ok(v) = serde_json::to_value(implementation()) {
+                        meta.insert(SERVER_INFO.to_string(), v);
+                    }
+                } else {
+                    result.result_type = None;
+                }
+                Ok(encode_reserved_framing(
+                    &JsonRpcEnvelope {
+                        jsonrpc: "2.0",
+                        id,
+                        result: CompletedTaskWire {
+                            result_type: ResultType::COMPLETE,
+                            task: task.as_ref(),
+                            result: &result,
+                        },
+                    },
+                    framing,
+                    reserve.clone(),
+                    Some(trim_on_drop.clone()),
+                ))
+            }
             Self::Resource { id, result } => encode_with_framing(
                 &JsonRpcEnvelope {
                     jsonrpc: "2.0",
@@ -1045,7 +1214,7 @@ impl StagedResponse {
                     Self::Tool { result, .. } | Self::TaskCompleted { result, .. } => {
                         result.inner.committed_fallback.as_deref().cloned()
                     }
-                    Self::Resource { .. } => None,
+                    Self::TaskFallback { .. } | Self::Resource { .. } => None,
                 };
                 let task_for_fallback = match &self {
                     Self::TaskCompleted { task, .. } if committed_fallback.is_some() => {
@@ -1053,15 +1222,19 @@ impl StagedResponse {
                     }
                     _ => None,
                 };
-                let trim_prep =
-                    matches!(self, Self::TaskCompleted { .. }).then(|| self.trim_preparation());
+                let trim_prep = match &self {
+                    Self::TaskCompleted { .. } | Self::Tool { .. }
+                        if committed_fallback.is_some() =>
+                    {
+                        Some(self.trim_preparation())
+                    }
+                    Self::TaskCompleted { .. } => Some(self.trim_preparation()),
+                    _ => None,
+                };
                 // Release all retained payload credit before building the tiny fallback or error frame.
                 drop(self);
-                if let Some(prep) = trim_prep {
-                    prep.trim_grant();
-                }
-                if let Some(compact) = committed_fallback {
-                    let mut result = CallToolResult::structured(compact);
+                if let Some(fb) = committed_fallback {
+                    let mut result = CallToolResult::structured(fb.receipt);
                     if modern {
                         let meta = result.meta.get_or_insert_with(MetaObject::default);
                         if let Ok(v) = serde_json::to_value(implementation()) {
@@ -1071,7 +1244,7 @@ impl StagedResponse {
                         result.result_type = None;
                     }
                     if let Some(task) = task_for_fallback {
-                        return encode_uncredited_framing(
+                        return encode_reserved_framing(
                             &JsonRpcEnvelope {
                                 jsonrpc: "2.0",
                                 id: &id,
@@ -1082,16 +1255,23 @@ impl StagedResponse {
                                 },
                             },
                             framing,
+                            fb.reserve,
+                            trim_prep,
                         );
                     }
-                    return encode_uncredited_framing(
+                    return encode_reserved_framing(
                         &JsonRpcEnvelope {
                             jsonrpc: "2.0",
                             id: &id,
                             result,
                         },
                         framing,
+                        fb.reserve,
+                        trim_prep,
                     );
+                }
+                if let Some(prep) = trim_prep {
+                    prep.trim_grant();
                 }
                 let req_id = id.to_string();
                 let tool_err = ErrorContext {

@@ -781,8 +781,13 @@ impl<'v, 'c> Parser<'v, 'c> {
     /// Whether a data range rather than a class expression starts at token `k`.
     /// It skips the `not` and `(` that open either kind in a loop, so a long run of them
     /// costs no stack.
-    fn data_ahead(&self, mut k: usize) -> bool {
+    fn data_ahead(&mut self, mut k: usize) -> Result<bool, Error> {
+        let mut steps = 0usize;
         loop {
+            if steps & 63 == 0 {
+                self.poll()?;
+            }
+            steps = steps.wrapping_add(1);
             match self.tok(k) {
                 Some(Tok::Name(Name::Word(w))) if w == "not" => k += 1,
                 Some(Tok::LParen) => k += 1,
@@ -790,18 +795,32 @@ impl<'v, 'c> Parser<'v, 'c> {
             }
         }
         if self.restriction_ahead_at(k) {
-            return false;
+            return Ok(false);
         }
-        match self.tok(k) {
-            Some(Tok::Str { .. } | Tok::Number(_)) => true,
-            Some(Tok::Name(Name::Word(w))) if w == "true" || w == "false" => true,
-            Some(Tok::LBrace) => self.literal_ahead(k + 1),
+        match self.tok(k).cloned() {
+            Some(Tok::Str { .. } | Tok::Number(_)) => Ok(true),
+            Some(Tok::Name(Name::Word(w))) if w == "true" || w == "false" => Ok(true),
+            Some(Tok::LBrace) => Ok(self.literal_ahead(k + 1)),
             Some(Tok::Name(n)) => {
-                self.tok(k + 1) == Some(&Tok::LBracket)
-                    || self.v.lookup_kinds(n, &[K::Datatype]).contains(K::Datatype)
-                        && !self.v.lookup_kinds(n, &[K::Class]).contains(K::Class)
+                if self.tok(k + 1) == Some(&Tok::LBracket) {
+                    return Ok(true);
+                }
+                let is_dt = self
+                    .v
+                    .lookup_kinds_with(&n, &[K::Datatype], self.ctrl.as_deref_mut())
+                    .map_err(|()| Error::syntax(self.here(), ""))?
+                    .contains(K::Datatype);
+                if !is_dt {
+                    return Ok(false);
+                }
+                let is_cls = self
+                    .v
+                    .lookup_kinds_with(&n, &[K::Class], self.ctrl.as_deref_mut())
+                    .map_err(|()| Error::syntax(self.here(), ""))?
+                    .contains(K::Class);
+                Ok(!is_cls)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -836,8 +855,8 @@ impl<'v, 'c> Parser<'v, 'c> {
             _ => match kw.as_str() {
                 "value" => self.literal_ahead(self.pos),
                 "Self" => false,
-                "min" | "max" | "exactly" => self.data_ahead(self.pos + 1),
-                _ => self.data_ahead(self.pos),
+                "min" | "max" | "exactly" => self.data_ahead(self.pos + 1)?,
+                _ => self.data_ahead(self.pos)?,
             },
         };
         let need_object = |p: &Prop| -> Result<Ope, Error> {
@@ -1199,7 +1218,7 @@ impl<'v, 'c> Parser<'v, 'c> {
             ));
         }
         let left = match left {
-            Left::Punned(es) => self.choose(&kw, es),
+            Left::Punned(es) => self.choose(&kw, es)?,
             left => left,
         };
         let kind = match (kw.as_str(), left) {
@@ -1350,29 +1369,33 @@ impl<'v, 'c> Parser<'v, 'c> {
     /// The kind of a punned left side, which the axiom's keyword and its right side
     /// decide: a class where it can be one, a data property for a range that is a data
     /// range, and otherwise the kind that a name on the right has.
-    fn choose(&self, kw: &str, es: Vec<Entity>) -> Left {
+    fn choose(&mut self, kw: &str, es: Vec<Entity>) -> Result<Left, Error> {
         if matches!(es[0], Entity::Class(_)) {
-            return Left::of(es[0].clone());
+            return Ok(Left::of(es[0].clone()));
         }
         if kw == "Range" {
-            let data = self.data_ahead(self.pos);
+            let data = self.data_ahead(self.pos)?;
             if let Some(e) = es
                 .iter()
                 .find(|e| matches!(e, Entity::DataProperty(_)) == data)
             {
-                return Left::of(e.clone());
+                return Ok(Left::of(e.clone()));
             }
         }
-        if let Some(Tok::Name(n)) = self.tok(self.pos) {
-            let right_kinds = self.v.lookup_kinds(
-                n,
-                &[K::ObjectProperty, K::DataProperty, K::AnnotationProperty],
-            );
+        if let Some(Tok::Name(n)) = self.tok(self.pos).cloned() {
+            let right_kinds = self
+                .v
+                .lookup_kinds_with(
+                    &n,
+                    &[K::ObjectProperty, K::DataProperty, K::AnnotationProperty],
+                    self.ctrl.as_deref_mut(),
+                )
+                .map_err(|()| Error::syntax(self.here(), ""))?;
             if let Some(e) = es.iter().find(|e| right_kinds.contains(e.kind())) {
-                return Left::of(e.clone());
+                return Ok(Left::of(e.clone()));
             }
         }
-        Left::of(es[0].clone())
+        Ok(Left::of(es[0].clone()))
     }
 
     pub(super) fn data_property(&mut self) -> Result<DataProperty, Error> {
@@ -1404,7 +1427,8 @@ impl<'v, 'c> Parser<'v, 'c> {
                         "resolved term bytes exceeded the expression budget",
                     ));
                 }
-                self.admit_bytes(len.saturating_add(64))?;
+                // Account for both the cloned string and the owned `Iri` constructed by `parse_iri_checked`.
+                self.admit_bytes(len.saturating_mul(2).saturating_add(128))?;
                 match self.peek() {
                     Some(Tok::Name(Name::Iri(i))) => i.clone(),
                     _ => unreachable!("peeked"),
@@ -1420,7 +1444,8 @@ impl<'v, 'c> Parser<'v, 'c> {
                         "resolved term bytes exceeded the expression budget",
                     ));
                 }
-                self.admit_bytes(exp_len.saturating_add(64))?;
+                // Account for both the expanded string and the owned `Iri` constructed by `parse_iri_checked`.
+                self.admit_bytes(exp_len.saturating_mul(2).saturating_add(128))?;
                 match self.peek() {
                     Some(Tok::Name(Name::Word(w))) => self.v.expand(w).expect("checked"),
                     _ => unreachable!("peeked"),
