@@ -1329,23 +1329,34 @@ fn parse_with_counts_overlapping_iri_copies_and_polls_punned_lookahead() {
     v.add_entity(Entity::Class(Class::new(&dest_iri)));
     v.add_label(&dest_iri, "Destination");
     let mut ann_admitted = 0usize;
-    let parsed = parse_with(
-        "ap Domain 'Destination'",
-        What::Axiom,
-        &v,
-        || Ok(()),
-        |bytes| {
-            ann_admitted += bytes;
-            // Tight enough to fail if a second 16 KiB IRI copy were allocated/admitted,
-            // while allowing the single admitted resolution of `Destination`.
-            if ann_admitted > 24_000 {
-                Err("ann-second-copy-exceeded")
-            } else {
-                Ok(())
-            }
-        },
-    )
-    .expect("annotation domain with moved IRI must fit within single-copy budget");
+    // The admission callback cannot see an unadmitted clone, so the test allocator
+    // counts every byte the parse requests. Inputs are built before measuring.
+    let (parsed, sample) = crate::classify::measure_allocations(|| {
+        parse_with(
+            "ap Domain 'Destination'",
+            What::Axiom,
+            &v,
+            || Ok(()),
+            |bytes| {
+                ann_admitted += bytes;
+                // Tight enough to fail if a second 16 KiB IRI copy were admitted,
+                // while allowing the single admitted resolution of `Destination`.
+                if ann_admitted > 24_000 {
+                    Err("ann-second-copy-exceeded")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    });
+    let requested = sample.requested_alloc_bytes + sample.requested_realloc_bytes;
+    assert!(
+        requested < 2 * dest_iri.len(),
+        "annotation domain must allocate one resolved IRI copy, not clone it: {requested} bytes requested for a {} byte IRI",
+        dest_iri.len()
+    );
+    let parsed =
+        parsed.expect("annotation domain with moved IRI must fit within single-copy budget");
     match parsed {
         Ok(Parsed::Axiom(ax)) => match ax.kind {
             AxiomKind::AnnotationPropertyDomain(p, dom) => {

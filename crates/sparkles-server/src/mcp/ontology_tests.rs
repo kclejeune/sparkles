@@ -1749,10 +1749,22 @@ async fn classify_write_task_poll_returns_compact_receipt_when_frame_budget_refu
     // 4) An undersized-slot request (huge request ID exceeding `res.bytes()`) fails closed
     //    without taking the reservation from the slot;
     // 5) A subsequent normal sequential poll reuses the returned reservation and succeeds.
+    //
+    // The client can read the completed line before the writer task drops its frame, so
+    // end the transport first. `serve` returns only after its writer task drains, and the
+    // writer drops each frame before it takes the next job or exits.
+    drop(cw);
+    drop(lines);
+    let _ = serve_handle.await.expect("serve task joins");
     assert!(
         pre_reserve_slot.lock().is_some(),
         "slot must be restored once the stdio response frame is written and dropped"
     );
+    // Ending the transport dropped the retained task and its payload credit, so block
+    // fresh admission again before exercising the slot directly.
+    while let Ok(r) = blocker_budget.reserve(64) {
+        blockers.push(r);
+    }
     let make_fallback =
         |req_id: rmcp::model::RequestId| super::super::retained::StagedResponse::TaskFallback {
             id: req_id,
@@ -1797,6 +1809,22 @@ async fn classify_write_task_poll_returns_compact_receipt_when_frame_budget_refu
         pre_reserve_slot.lock().is_some(),
         "rejected undersized poll must leave the reservation intact in the slot"
     );
+    // Through the transport entry point, the refused poll answers with a bounded error
+    // frame that does not echo the 8 KiB ID it could not admit.
+    let emergency = make_fallback(rmcp::model::RequestId::String("x".repeat(8192).into()))
+        .into_frame_or_error(super::super::retained::Framing::Json, 30.0);
+    assert!(
+        emergency.len() <= 1024,
+        "an unadmitted error frame must stay bounded: {} bytes",
+        emergency.len()
+    );
+    let emergency: Value = serde_json::from_slice(&emergency).unwrap();
+    assert!(emergency["id"].is_null(), "{emergency}");
+    assert!(emergency["error"].is_object(), "{emergency}");
+    assert!(
+        pre_reserve_slot.lock().is_some(),
+        "the refused transport poll must leave the reservation intact in the slot"
+    );
     let sequential_frame = make_fallback(rmcp::model::RequestId::Number(103))
         .encode_frame(super::super::retained::Framing::Json)
         .expect("sequential fallback poll must succeed once credit is returned");
@@ -1805,9 +1833,6 @@ async fn classify_write_task_poll_returns_compact_receipt_when_frame_budget_refu
     assert!(pre_reserve_slot.lock().is_some());
 
     drop(blockers);
-    drop(cw);
-    drop(lines);
-    let _ = serve_handle.await;
 }
 
 #[test]

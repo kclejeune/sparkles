@@ -18,7 +18,7 @@ use super::notify::{Change, Watch};
 use super::retained::{
     COMPACT_CLASSIFY_RECEIPT_RESERVE, CancelHook, CommittedFallback, Framing, ResponseSlot,
     RetainedCallResult, RetainedResourceResult, StagedResponse, bounded_committed_classify_receipt,
-    bounded_why_empty_summary, placeholder_task_result,
+    bounded_why_empty_summary, encoded_json_len, placeholder_task_result,
 };
 use super::tasks::{TaskOutcome, TaskSnapshot};
 use super::{Call, McpServer, Outcome, UnknownTool};
@@ -808,10 +808,22 @@ impl ServerHandler for Adapter {
                 .is_some_and(|c| c.elicitation.is_some());
         let asked: Arc<std::sync::Mutex<Option<rmcp::model::InputRequiredResult>>> = Arc::default();
         let ask_slot = asked.clone();
-        let encoded_id_bytes = serde_json::to_vec(&ctx.id).map_or_else(
-            |_| req_id_str.len().saturating_mul(6).saturating_add(2),
-            |v| v.len(),
-        );
+        // Pre-reserve compact write-receipt credit BEFORE `ontology_classify` can
+        // commit a taxonomy write so the reservation stays alive from pre-commit
+        // through retention and wire delivery without allocating outside the ledger.
+        // Only such a write sizes its echoed request ID, by counting its encoding
+        // without allocating a copy. A count that cannot be made refuses the write.
+        let classify_write = name == "ontology_classify"
+            && args
+                .get("target")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && args.get("dryRun") != Some(&Value::Bool(true));
+        let compact_reserve_bytes = (classify_write && prep.is_some()).then(|| {
+            encoded_json_len(&ctx.id)
+                .and_then(|len| u64::try_from(len).ok())
+                .and_then(|len| COMPACT_CLASSIFY_RECEIPT_RESERVE.checked_add(len))
+        });
         // The call runs on its own task, so that it can outlive this request as a task
         // of the tasks extension. Until then, dropping this future stops it.
         let mut stop = StopOnDrop(Some(cancel.clone()));
@@ -823,21 +835,13 @@ impl ServerHandler for Adapter {
                 prefix_names: &[],
                 request_id: &req_id_str,
             };
-            // Pre-reserve compact write-receipt credit BEFORE `ontology_classify` can
-            // commit a taxonomy write so the reservation stays alive from pre-commit
-            // through retention and wire delivery without allocating outside the ledger.
-            let classify_write = name == "ontology_classify"
-                && args
-                    .get("target")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-                && args.get("dryRun") != Some(&Value::Bool(true));
             let mut compact_pre = None;
-            if classify_write && let Some(prep) = prep.as_ref() {
-                let reserve_bytes =
-                    COMPACT_CLASSIFY_RECEIPT_RESERVE.saturating_add(encoded_id_bytes as u64);
+            if let Some(reserve_bytes) = compact_reserve_bytes
+                && let Some(prep) = prep.as_ref()
+            {
                 let pre =
                     sparkles::sparql::output::NativeBudget::from_preparation(prep).and_then(|b| {
+                        let reserve_bytes = reserve_bytes.ok_or_else(|| prep.exhausted())?;
                         let r = b.reserve(reserve_bytes)?;
                         b.check()?;
                         Ok((b, Arc::new(parking_lot::Mutex::new(Some(r)))))

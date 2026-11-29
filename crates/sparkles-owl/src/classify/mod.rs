@@ -98,6 +98,9 @@ mod horn_rules;
 mod horn_share;
 mod index;
 mod numeric;
+/// The test allocator's thread-local measurement, shared with the Manchester parser tests.
+#[cfg(test)]
+pub(crate) use numeric::tests::measure as measure_allocations;
 mod partial;
 mod polled;
 #[cfg(test)]
