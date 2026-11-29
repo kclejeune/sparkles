@@ -4046,6 +4046,11 @@ impl Index {
         if let Some(d) = &ax.dl {
             let dx = super::dl_rules::DlIx::new(d, &ax.disjoint, &ix, it.nodes.len());
             ix.dl = Some(Box::new(dx));
+            let mut dl_committed = 0usize;
+            let halt = |e| match e {
+                super::Error::Memory { used, .. } => Halt::Memory(used),
+                _ => Halt::Stopped,
+            };
             if !d.irreflexive.is_empty() {
                 let count = ix.roles.sup.len();
                 let mut reads = 0usize;
@@ -4063,10 +4068,6 @@ impl Index {
                     return Err(Halt::Stopped);
                 }
                 let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
-                let halt = |e| match e {
-                    super::Error::Memory { used, .. } => Halt::Memory(used),
-                    _ => Halt::Stopped,
-                };
                 if charge.is_some() || limit.is_some() {
                     let index_bytes = ix.bytes_poll(&mut tick)?.saturating_add(count);
                     if let Some(g) = &mut charge {
@@ -4100,8 +4101,70 @@ impl Index {
                 }
                 if let Some(g) = charge {
                     g.commit_retained(count).map_err(halt)?;
+                    dl_committed = dl_committed.saturating_add(count);
                 }
                 ix.dl.as_mut().expect("Tier D index").irreflexive = irreflexive;
+            }
+            let need_nom = ix
+                .dl
+                .as_deref()
+                .is_some_and(|dx| dx.root.is_some() && dx.counting && !dx.atmosts.is_empty());
+            if need_nom {
+                let reads = std::cell::Cell::new(0usize);
+                let tick = |n: usize| {
+                    let next = reads.get() + n;
+                    if next >= 128 {
+                        reads.set(0);
+                        if stop() {
+                            return Err(Halt::Stopped);
+                        }
+                    } else {
+                        reads.set(next);
+                    }
+                    Ok(())
+                };
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                let mut consts = 0u32;
+                for &(u, _) in &ix.dl.as_deref().expect("Tier D index").consts {
+                    tick(1)?;
+                    consts = consts.max(u.saturating_add(1));
+                }
+                let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+                let nom = {
+                    let dx = ix.dl.as_deref().expect("Tier D index");
+                    let mut admit = |peak_bytes: usize| -> Result<(), Halt> {
+                        if charge.is_some() || limit.is_some() {
+                            let mut tick_admit = |n: usize| tick(n);
+                            let index_bytes = ix
+                                .bytes_poll(&mut tick_admit)?
+                                .checked_add(peak_bytes)
+                                .ok_or(Halt::Memory(usize::MAX))?;
+                            if let Some(g) = &mut charge {
+                                g.grow(index_bytes.saturating_sub(dl_committed))
+                                    .map_err(halt)?;
+                            } else {
+                                super::horn::PairBudget::new(limit, ax).check(it, index_bytes)?;
+                            }
+                        }
+                        Ok(())
+                    };
+                    let mut tick_build = |n: usize| tick(n);
+                    super::dl_rules::NomIx::build(
+                        consts,
+                        dx.atmosts.iter().map(|&(_, n, q)| (q, n)),
+                        super::dl_rules::nom_depth(),
+                        &mut admit,
+                        &mut tick_build,
+                        || Halt::Memory(usize::MAX),
+                    )?
+                };
+                let retained = nom.bytes();
+                if let Some(g) = charge {
+                    g.commit_retained(retained).map_err(halt)?;
+                }
+                ix.dl.as_mut().expect("Tier D index").nom = Some(Box::new(nom));
             }
         }
         // the Horn rules pass over dominated successors when no context's conclusions
@@ -7027,6 +7090,125 @@ mod minimal_roles_tests {
         drop((refire2, guard2));
         it2.ranges.end();
         assert_eq!(cap2.retained_storage().1, 0);
+    }
+
+    #[test]
+    fn nom_ix_construction_admits_memory_and_polls_cancellation() {
+        use super::super::Limits;
+        use super::super::dl_norm::DlAx;
+        use super::super::numeric::Budget;
+        use super::{Axioms, Halt, Index, Interner, RoleName, TOP};
+        use crate::model::{Class, NamedIndividual, ObjectProperty};
+        use std::cell::Cell;
+
+        let make = |counting: bool,
+                    limits: &Limits,
+                    stop: &dyn Fn() -> bool|
+         -> Result<(usize, usize), Halt> {
+            let mut it = Interner::new();
+            let root = it.fresh_class();
+            let _o = it.nominal(&NamedIndividual::new("urn:t:o"));
+            let guard = it.class(&Class::new("urn:t:G"));
+            let mut dl = DlAx {
+                root: Some(root),
+                counting,
+                ..DlAx::default()
+            };
+            let roles: Vec<_> = (0..64)
+                .map(|i| it.role(RoleName::Object(ObjectProperty::new(format!("urn:t:r{i}")))))
+                .collect();
+            for rep in 1..=8u32 {
+                for &r in roles.iter().rev() {
+                    dl.atmost.push((guard, rep, r, TOP));
+                }
+            }
+            let ax = Axioms {
+                dl: Some(Box::new(dl)),
+                ..Axioms::default()
+            };
+            let budget = Budget::new(limits, 0, None);
+            it.ranges.begin(budget.clone());
+            let res = Index::build(&ax, &mut it, limits.max_memory, stop);
+            it.ranges.end();
+            res.map(|ix| {
+                assert_eq!(
+                    ix.dl.as_ref().and_then(|d| d.nom.as_ref()).is_some(),
+                    counting
+                );
+                (budget.peak(), budget.retained_storage().0)
+            })
+        };
+
+        let (peak, retained) = make(true, &Limits::default(), &|| false).expect("uncapped NomIx");
+        assert!(peak > 0, "NomIx construction must charge peak memory");
+        assert!(retained > 0, "NomIx construction must retain its bytes");
+        assert!(
+            peak > retained,
+            "peak ({peak}) must exceed retained ({retained}) due to index + temporary buffer"
+        );
+
+        let tight = Limits {
+            max_memory: Some(peak - 1),
+            ..Limits::default()
+        };
+        assert!(
+            matches!(make(true, &tight, &|| false), Err(Halt::Memory(_))),
+            "NomIx construction must fail memory admission below peak"
+        );
+        let exact = Limits {
+            max_memory: Some(peak),
+            ..Limits::default()
+        };
+        assert!(
+            make(true, &exact, &|| false).is_ok(),
+            "NomIx construction must succeed at exact peak"
+        );
+        assert!(
+            matches!(make(true, &Limits::default(), &|| true), Err(Halt::Stopped)),
+            "NomIx construction must honor immediate cancellation"
+        );
+
+        // Measure stop polls before NomIx (counting = false) versus with NomIx (counting = true).
+        let polls_before = Cell::new(0usize);
+        make(false, &Limits::default(), &|| {
+            polls_before.set(polls_before.get() + 1);
+            false
+        })
+        .expect("counting=false build");
+        let base_polls = polls_before.get();
+
+        let polls_with = Cell::new(0usize);
+        make(true, &Limits::default(), &|| {
+            polls_with.set(polls_with.get() + 1);
+            false
+        })
+        .expect("counting=true build");
+        let nom_polls = polls_with.get() - base_polls;
+        // Linear passes over 512 entries + 64 distinct roles take at most ~15 polls (at 128 ticks/poll);
+        // polling the O(N log N) role sort pushes total NomIx polls well past 30.
+        assert!(
+            nom_polls > 30,
+            "NomIx construction including role sorting must poll stop() repeatedly (nom_polls={nom_polls})"
+        );
+
+        // Trigger cancellation mid-way through NomIx construction (during the ordering step).
+        let stop_on_poll = base_polls + 25;
+        assert!(stop_on_poll < polls_with.get());
+        let seen = Cell::new(0usize);
+        let mid_stop = make(true, &Limits::default(), &|| {
+            let next = seen.get() + 1;
+            seen.set(next);
+            next >= stop_on_poll
+        });
+        assert!(
+            matches!(mid_stop, Err(Halt::Stopped)),
+            "NomIx construction must stop when cancelled mid-build (during sorting)"
+        );
+        assert_eq!(
+            seen.get(),
+            stop_on_poll,
+            "cancellation during NomIx build must stop on the triggering poll"
+        );
     }
 }
 

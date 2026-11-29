@@ -5968,7 +5968,7 @@ fn apply_rules_owned<S: Sink, R: Rules>(
         Concl::PredC(v, c) if R::DISJ => dl_rules::pred_c(ix, me, st, v, c, out),
         Concl::RPred(c) if R::DISJ => dl_root::rpred_c(ix, st, c, out),
         Concl::HypL(l) if R::DISJ => dl_root::hyp_l(st, l, out),
-        Concl::REdge(v, u) if R::DISJ => dl_root::redge(st, v, u, out),
+        Concl::REdge(v, u) if R::DISJ => dl_root::redge_at(ix, st, v, u, out),
         Concl::RFact(c) if R::DISJ => dl_root::rfact(ix, st, c, out),
         Concl::RMark(h, l) if R::DISJ => dl_root::rmark(ix, st, h, l, out),
         Concl::RRet(c) if R::DISJ => dl_root::rret(ix, st, c, out),

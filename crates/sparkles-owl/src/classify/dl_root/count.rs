@@ -174,19 +174,27 @@ fn reduced_value<S: Sink>(
 /// Prepay a block on its first read. All scans for this given share the unused
 /// reads, including partner lookups and successive subsets. The last partial
 /// block is therefore charged even if the rule exits early.
-fn scanning<S: Sink>(found: &mut Found, out: &mut S) -> bool {
+fn scanning_n<S: Sink>(reads_left: &mut u8, mut n: usize, out: &mut S) -> bool {
     if out.stopped() {
         return false;
     }
-    if found.count_reads_left == 0 {
-        out.worked(1);
-        found.count_reads_left = WORK_READS as u8;
-        if !out.go_on() {
-            return false;
+    while n > 0 {
+        if *reads_left == 0 {
+            out.worked(1);
+            *reads_left = WORK_READS as u8;
+            if !out.go_on() {
+                return false;
+            }
         }
+        let take = n.min(*reads_left as usize);
+        *reads_left -= take as u8;
+        n -= take;
     }
-    found.count_reads_left -= 1;
     true
+}
+
+fn scanning<S: Sink>(found: &mut Found, out: &mut S) -> bool {
+    scanning_n(&mut found.count_reads_left, 1, out)
 }
 
 /// Charges `n` reads as `n` calls of [`scanning`] would. The same conclusions are
@@ -1047,6 +1055,347 @@ impl Maximum {
         out.release_to(found.held_bytes() + scratch);
         true
     }
+}
+
+/// The journal's rule Nom (roadmap item 1283): an at-most restriction
+/// `B(x) ∧ ⋀ S(x, z_i) → ⋁ z_i ≈ z_j` with bound n, a premise with `B(u)` maximal and a
+/// premise with `S(u, x)` maximal give `Γ₁ ∧ Γ₂ → Δ₁ ∨ Δ₂ ∨ x ≈ u_{S·1} ∨ … ∨ x ≈ u_{S·n}`
+/// for a constant u whose depth is below Λ. Each auxiliary constant `u_{S·i}` stands for
+/// the i-th S-successor of u, so that the local element, an S-successor of u, is one of
+/// them. Only a context other than the root has an element x. A holder `owl:Thing`
+/// needs no premise `B(u)`. At the depth bound the inference is left out and the run
+/// passes its counting bound, since its answer may then be incomplete.
+pub(in crate::classify) fn nom<S: Sink>(
+    ix: &Index,
+    st: &State,
+    v: XLit,
+    prem: &Side,
+    found: &mut Found,
+    out: &mut Guard<'_, S>,
+) -> bool {
+    let Some(d) = dl(st) else { return true };
+    let dx = dix(ix);
+    let Some(nom) = dx.nom.as_deref() else {
+        return true;
+    };
+    let inv = inv_of(ix, dx);
+    if found.over {
+        return true;
+    }
+    match v {
+        // the holder premise: pair it with every processed edge S(u, x)
+        XLit::Atom(a, RTerm::C(u)) => {
+            for &(guard, n, q) in &dx.atmosts {
+                if !scanning(found, out) {
+                    return false;
+                }
+                if guard != a {
+                    continue;
+                }
+                let mut edges: Vec<Pivot> = Vec::new();
+                for &i in roles_at(d, RTerm::C(u)) {
+                    if !scanning(found, out) {
+                        return false;
+                    }
+                    if d.store.clauses[i as usize].dead {
+                        continue;
+                    }
+                    for &l in maxima(d, i) {
+                        if !scanning(found, out) {
+                            return false;
+                        }
+                        let w = out.dl().lits.view(l, inv);
+                        if directions(w, inv)
+                            .any(|(h, s, t)| h == RTerm::C(u) && t == RTerm::X && dx.sub(ix, s, q))
+                        {
+                            if edges.len() == edges.capacity() {
+                                let old_cap = edges.capacity();
+                                let grow = old_cap.max(4);
+                                let Some(new_cap) = old_cap.checked_add(grow) else {
+                                    out.speculative_overflow();
+                                    return false;
+                                };
+                                let Some(peak) = old_cap
+                                    .checked_add(new_cap)
+                                    .and_then(|c| c.checked_mul(size_of::<Pivot>()))
+                                    .and_then(|b| found.held_bytes().checked_add(b))
+                                else {
+                                    out.speculative_overflow();
+                                    return false;
+                                };
+                                if !out.ensure_admitted(peak) {
+                                    return false;
+                                }
+                                edges.reserve_exact(grow);
+                                let after = found
+                                    .held_bytes()
+                                    .checked_add(edges.capacity() * size_of::<Pivot>())
+                                    .expect("post-growth edges capacity admitted");
+                                out.release_to(after);
+                            }
+                            edges.push((i, l));
+                        }
+                    }
+                }
+                if edges.is_empty() {
+                    continue;
+                }
+                let scratch = edges.capacity() * size_of::<Pivot>();
+                if !nom_emit(ix, st, nom, u, n, q, prem, &edges, scratch, found, out) {
+                    return false;
+                }
+                drop(edges);
+                out.release_to(found.held_bytes());
+                if found.over {
+                    return true;
+                }
+            }
+            true
+        }
+        // the edge premise: pair it with every holder B(u)
+        XLit::Role(..) => {
+            for (h, s, t) in directions(v, inv) {
+                let (RTerm::C(u), RTerm::X) = (h, t) else {
+                    continue;
+                };
+                for &(guard, n, q) in &dx.atmosts {
+                    if !scanning(found, out) {
+                        return false;
+                    }
+                    if !dx.sub(ix, s, q) {
+                        continue;
+                    }
+                    let ok = if guard == TOP {
+                        nom_emit(ix, st, nom, u, n, q, prem, &[], 0, found, out)
+                    } else {
+                        let Some(l) = out.dl().lits.get(XLit::Atom(guard, RTerm::C(u)), inv) else {
+                            continue;
+                        };
+                        let mut holders: Vec<Pivot> = Vec::new();
+                        let ps = pivots(d, l);
+                        let mut count = 0usize;
+                        for &i in ps {
+                            if !scanning(found, out) {
+                                return false;
+                            }
+                            count += usize::from(!d.store.clauses[i as usize].dead);
+                        }
+                        if count == 0 {
+                            continue;
+                        }
+                        let Some(need) = count
+                            .checked_mul(size_of::<Pivot>())
+                            .and_then(|b| found.held_bytes().checked_add(b))
+                        else {
+                            out.speculative_overflow();
+                            return false;
+                        };
+                        if !out.ensure_admitted(need) {
+                            return false;
+                        }
+                        holders.reserve_exact(count);
+                        for &i in ps {
+                            if !scanning(found, out) {
+                                return false;
+                            }
+                            if !d.store.clauses[i as usize].dead {
+                                holders.push((i, l));
+                            }
+                        }
+                        let scratch = holders.capacity() * size_of::<Pivot>();
+                        nom_emit(ix, st, nom, u, n, q, prem, &holders, scratch, found, out)
+                    };
+                    if !ok {
+                        return false;
+                    }
+                    out.release_to(found.held_bytes());
+                    if found.over {
+                        return true;
+                    }
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// One conclusion of Nom: the given premise's side with the equalities to the
+/// auxiliary constants, merged with each partner's side if the rule has partners.
+#[allow(clippy::too_many_arguments)]
+fn nom_emit<S: Sink>(
+    ix: &Index,
+    st: &State,
+    nom: &super::super::dl_rules::NomIx,
+    u: u32,
+    n: u32,
+    q: Role,
+    prem: &Side,
+    partners: &[Pivot],
+    scratch: usize,
+    found: &mut Found,
+    out: &mut Guard<'_, S>,
+) -> bool {
+    let d = dl(st).expect("a Nom premise has a clause store");
+    let n = n as usize;
+    let mut eqs = [None; AT_MOST_WIDEST];
+    if n > AT_MOST_WIDEST {
+        found.over = true;
+        return true;
+    }
+    for (i, e) in eqs[..n].iter_mut().enumerate() {
+        if !scanning(found, out) {
+            return false;
+        }
+        let Some(c) = nom.child(u, q, i as u32 + 1) else {
+            // the depth bound Λ leaves the inference out
+            found.over = true;
+            return true;
+        };
+        let Some(Made::Lit(l)) = lit_admitted(ix, out, XLit::Eq(RTerm::X, RTerm::C(c))) else {
+            return false;
+        };
+        *e = Some(l);
+    }
+    let Some(h_len) = prem.1.len().checked_add(n) else {
+        out.speculative_overflow();
+        return false;
+    };
+    found.rule = "nom";
+    let Some(base_bytes) = side_exact_bytes(prem.0.len(), h_len) else {
+        out.speculative_overflow();
+        return false;
+    };
+    if partners.is_empty() {
+        if !found.reserve_one_admitted(1, base_bytes, out) {
+            return false;
+        }
+        let mut reads_left = found.count_reads_left;
+        let base = {
+            let mut read = |k: usize| scanning_n(&mut reads_left, k, out);
+            copy_nom_base(prem, &eqs[..n], h_len, &mut read)
+        };
+        found.count_reads_left = reads_left;
+        let Some(base) = base else {
+            out.release_to(found.held_bytes());
+            return false;
+        };
+        debug_assert_eq!(super::super::dl_rules::side_cap_bytes(&base), base_bytes);
+        found.push(base);
+        out.release_to(found.held_bytes());
+        return true;
+    }
+    let mut bytes = base_bytes
+        .checked_add(size_of::<Vec<Side>>())
+        .and_then(|b| b.checked_add(partners.len().checked_mul(size_of::<Side>())?));
+    let mut reads_left = found.count_reads_left;
+    for &(i, l) in partners {
+        if !scanning_n(&mut reads_left, 1, out) {
+            found.count_reads_left = reads_left;
+            return false;
+        }
+        let c = &d.store.clauses[i as usize].c;
+        let mut partner_h_len = 0usize;
+        for &m in c.head() {
+            if !scanning_n(&mut reads_left, 1, out) {
+                found.count_reads_left = reads_left;
+                return false;
+            }
+            partner_h_len += usize::from(m != l);
+        }
+        bytes = bytes.and_then(|b| b.checked_add(side_exact_bytes(c.body().len(), partner_h_len)?));
+    }
+    found.count_reads_left = reads_left;
+    let Some(bytes) = bytes else {
+        out.speculative_overflow();
+        return false;
+    };
+    let pruning = if partners.len() > 1 {
+        let Some(p) = partners.len().checked_mul(PRUNE_SCRATCH_ELEM) else {
+            out.speculative_overflow();
+            return false;
+        };
+        p
+    } else {
+        0
+    };
+    if !found.reserve_prod_admitted(bytes, pruning, scratch, out) {
+        return false;
+    }
+    let mut reads_left = found.count_reads_left;
+    let kept = {
+        let mut read = |k: usize| scanning_n(&mut reads_left, k, out);
+        let mut sides = Vec::with_capacity(partners.len());
+        let mut built = true;
+        for &(i, l) in partners {
+            if !read(1) {
+                built = false;
+                break;
+            }
+            let c = &d.store.clauses[i as usize].c;
+            let mut partner_h_len = 0usize;
+            for &m in c.head() {
+                if !read(1) {
+                    built = false;
+                    break;
+                }
+                partner_h_len += usize::from(m != l);
+            }
+            if !built {
+                break;
+            }
+            let Some(p) = side_read(c, l, partner_h_len, &mut read) else {
+                built = false;
+                break;
+            };
+            sides.push(p);
+        }
+        if built {
+            if let Some(base) = copy_nom_base(prem, &eqs[..n], h_len, &mut read) {
+                let lists = vec![sides];
+                debug_assert_eq!(
+                    super::super::dl_rules::prod_inner_bytes(lists.capacity(), &lists, &base),
+                    bytes
+                );
+                found.products_read(lists, base, &mut read)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    found.count_reads_left = reads_left;
+    let want = found
+        .held_bytes()
+        .checked_add(scratch)
+        .expect("scratch admitted");
+    out.release_to(want);
+    kept
+}
+
+fn copy_nom_base(
+    prem: &Side,
+    eqs: &[Option<Lit>],
+    h_len: usize,
+    read: &mut dyn FnMut(usize) -> bool,
+) -> Option<Side> {
+    let b = copy_read(&prem.0, read)?;
+    let mut h = Vec::with_capacity(h_len);
+    for &m in &prem.1 {
+        if !read(1) {
+            return None;
+        }
+        h.push(m);
+    }
+    for l in eqs.iter().flatten().copied() {
+        if !read(1) {
+            return None;
+        }
+        h.push(l);
+    }
+    debug_assert_eq!(h.len(), h_len);
+    Some((b, h))
 }
 
 #[cfg(test)]

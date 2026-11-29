@@ -208,8 +208,10 @@ fn schedules() -> [Limits; 4] {
     })
 }
 
-/// The four fixtures of item 1286 give the default run's answer in a rooted run, on every
-/// schedule, and so do the three that meet the Nom rule with counting. Before the item a
+/// The four fixtures of item 1286 give the default run's answer in a rooted run without
+/// counting, on every schedule. With counting the rooted rules take the counting axioms of
+/// `mixed-031`, and the Nom rule opens the rooted run of the three others, which find
+/// HermiT's inconsistency. Before the item a
 /// rooted run without counting left
 /// out 1 to 5 more axioms than the default run, such as the functional and
 /// inverse-functional properties of `sroiq-032`, and lost the inconsistency of `sroiq-030`
@@ -221,7 +223,7 @@ fn the_four_fixtures_keep_the_horn_share() {
         for base in schedules() {
             for counting in [false, true] {
                 // with counting the rooted rules take the counting axioms of mixed-031, so
-                // the rule does not apply, and the three others meet the Nom rule's refusal
+                // the rule does not apply
                 if counting && name == "mixed-031" {
                     continue;
                 }
@@ -231,6 +233,13 @@ fn the_four_fixtures_keep_the_horn_share() {
                 };
                 let mut k = Classifier::of(&c.axioms);
                 let out = k.classify(&rooted(&limits)).unwrap();
+                // with counting the Nom rule opens the rooted run of the three others (item
+                // 1283), which then find the inconsistency that HermiT finds
+                if counting {
+                    assert_eq!(out.consistency, Consistency::Inconsistent, "{name}");
+                    assert!(!out.stats.dl_rooted_declined, "{name}");
+                    continue;
+                }
                 let got = answer(&k, &out, &c.classes);
                 let want = classify(&c.axioms, &c.classes, &limits);
                 let at = format!(
