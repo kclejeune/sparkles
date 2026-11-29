@@ -223,21 +223,23 @@ pub fn may_accept(ax: &AxiomKind) -> bool {
 /// ranges and functionality of data properties. A universal or maximum data restriction
 /// in a negative position, which [`Norm::neg`] leaves out, is accepted here, since the
 /// answer only selects the axioms whose tier the run reports.
-pub fn may_accept_data(ax: &AxiomKind) -> bool {
+pub fn may_accept_data(ax: &AxiomKind, rooted: bool) -> bool {
     use AxiomKind as K;
     use ClassExpression as C;
-    fn expr_ok(c: &C) -> bool {
+    fn expr_ok(c: &C, rooted: bool) -> bool {
         match c {
             C::Class(_) | C::ObjectMinCardinality(0, ..) => true,
-            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => cs.iter().all(expr_ok),
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                cs.iter().all(|c| expr_ok(c, rooted))
+            }
             C::ObjectComplementOf(f)
             | C::ObjectSomeValuesFrom(_, f)
-            | C::ObjectAllValuesFrom(_, f) => expr_ok(f),
+            | C::ObjectAllValuesFrom(_, f) => expr_ok(f, rooted),
             C::ObjectMinCardinality(_, _, f)
             | C::ObjectMaxCardinality(_, _, f)
-            | C::ObjectExactCardinality(_, _, f) => f.as_deref().is_none_or(expr_ok),
+            | C::ObjectExactCardinality(_, _, f) => f.as_deref().is_none_or(|f| expr_ok(f, rooted)),
             C::ObjectOneOf(_) | C::ObjectHasValue(..) => true,
-            C::ObjectHasSelf(_) => false,
+            C::ObjectHasSelf(_) => rooted,
             C::DataSomeValuesFrom(ps, _) | C::DataAllValuesFrom(ps, _) => ps.len() == 1,
             C::DataHasValue(..)
             | C::DataMinCardinality(..)
@@ -245,6 +247,7 @@ pub fn may_accept_data(ax: &AxiomKind) -> bool {
             | C::DataExactCardinality(..) => true,
         }
     }
+    let expr_ok = |c| expr_ok(c, rooted);
     match ax {
         K::SubClassOf(a, b) => expr_ok(a) && expr_ok(b),
         K::EquivalentClasses(cs) => cs.len() <= 1 || cs.iter().all(expr_ok),
@@ -262,24 +265,26 @@ pub fn may_accept_data(ax: &AxiomKind) -> bool {
         | K::NegativeObjectPropertyAssertion(..)
         | K::DataPropertyRange(..)
         | K::FunctionalDataProperty(..) => true,
+        K::DataPropertyAssertion(..) | K::NegativeDataPropertyAssertion(..) => rooted,
         _ => false,
     }
 }
 
-/// [`eligible`] for an unrooted run without counting whose data properties are all the
+/// [`eligible`] for a run without counting whose data properties are all the
 /// datatype checker's (roadmap item 768). The data properties, their functionality and
 /// the checker atoms are allowed, and the top and bottom data properties are not. With
 /// `probe`, the run's data properties may still be the EL lattice's, as in the run that
 /// asks whether to start again with every component on the checker, so the lattice's
 /// data restrictions, ranges and values are allowed too.
-pub fn eligible_data(it: &Interner, ax: &Axioms, probe: bool) -> bool {
+pub fn eligible_data(it: &Interner, ax: &Axioms, rooted: bool, probe: bool) -> bool {
     let checker = |d: &DataProperty| probe || it.dt_checker(d);
-    it.individuals.is_empty()
+    (rooted || it.individuals.is_empty())
+        && (!rooted || ax.keys.is_empty())
         && ax
             .functional
             .iter()
             .all(|&r| matches!(&it.roles[r as usize], RoleName::Data(d) if checker(d)))
-        && ax.reflexive.is_empty()
+        && (rooted || ax.reflexive.is_empty())
         && (probe || (ax.data_ranges.is_empty() && it.vals.is_empty()))
         && !it.roles.iter().any(|r| match r {
             RoleName::Data(d) => {
@@ -295,7 +300,8 @@ pub fn eligible_data(it: &Interner, ax: &Axioms, probe: bool) -> bool {
             _ => false,
         })
         && !it.nodes.iter().any(|n| match n {
-            Node::Nominal(_) | Node::SelfLoop(_) | Node::DtFire(_) | Node::AtMost1(..) => true,
+            Node::Nominal(_) | Node::SelfLoop(_) => !rooted,
+            Node::DtFire(_) | Node::AtMost1(..) => true,
             Node::DataSome(..) => !probe,
             _ => false,
         })
@@ -1802,6 +1808,16 @@ impl Norm<'_, '_> {
             ),
             // the data axioms of a run whose data properties are all the checker's, as the
             // Horn normalization takes them (roadmap item 768)
+            K::DataPropertyAssertion(d, a, v) | K::NegativeDataPropertyAssertion(d, a, v)
+                if self.rooted && self.data && self.it.dt_checker(d) =>
+            {
+                let positive = matches!(ax, K::DataPropertyAssertion(..));
+                let value = self.it.dt_literal(v)?;
+                let atom = self.it.dt_node(d, positive, u64::from(positive), value);
+                let nominal = self.it.individual(a);
+                self.out.subs.push((nominal, atom));
+                Ok(())
+            }
             K::DataPropertyDomain(d, c) if self.data => self.sub(
                 vec![C::DataSomeValuesFrom(
                     vec![d.clone()],

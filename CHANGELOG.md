@@ -14,6 +14,14 @@ the local variable, heads whose atoms include a successor term, and function-fre
 ground atom heads under the shared ground order. Selection preserves all maximal
 literals in head order.
 
+### Data atoms in rooted classification
+
+Opt-in rooted runs without counting classify supported data restrictions and
+assertions through the datatype checker. Data and mixed keys with singleton
+witnesses compare datatype values and can derive equality between named
+individuals. ore_ont_9904 classifies completely and matches HermiT's taxonomy
+and consistency verdict.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body

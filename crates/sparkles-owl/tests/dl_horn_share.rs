@@ -28,7 +28,7 @@ const DEFAULT_TIER_D: [&str; 2] = ["sroiq-004", "sroiq-040"];
 
 /// The fixtures whose rooted run leaves out data axioms that the Horn rules take by
 /// default, which the disjunctive rules leave out in every run (items 768 and 1303).
-const DATA: [&str; 4] = ["data-015", "mixed-000", "mixed-001", "mixed-010"];
+const DATA: [&str; 3] = ["data-015", "mixed-000", "mixed-010"];
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl603")

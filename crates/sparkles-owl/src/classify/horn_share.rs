@@ -101,6 +101,26 @@ pub fn refuses_unrooted(
     Ok(refusing(candidates, it, Roles::El(ax), true, stop, false)?.is_some())
 }
 
+/// Whether normalization outside OWL 2 EL would make an otherwise unrooted run rooted.
+pub(super) fn has_individual(
+    candidates: &[&AxiomKind],
+    it: &Interner,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, Halt> {
+    if !it.individuals.is_empty() {
+        return Ok(true);
+    }
+    let mut scan = Scan::new(candidates, None, it, stop);
+    for k in candidates {
+        match scan.holds_individual(k) {
+            Some(true) => return Ok(true),
+            None if scan.halted => return Err(Halt::Stopped),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 /// The candidate that [`refuses`] refuses for, the first one. `unrooted` reads the
 /// candidates as [`refuses_unrooted`] does.
 fn refusing(

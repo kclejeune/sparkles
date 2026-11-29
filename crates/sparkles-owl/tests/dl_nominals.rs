@@ -2765,15 +2765,30 @@ fn a_key_beside_a_construct_without_a_reduction_keeps_the_run_from_being_rooted(
 }
 
 #[test]
-fn a_key_beside_data_outside_owl_2_el_keeps_the_run_from_being_rooted() {
-    let left = keys_left(
-        &format!(
-            "{KEYED}\nHasKey(:B (:r) ())
-             SubClassOf(:C ObjectUnionOf(:A DataSomeValuesFrom(:d <http://www.w3.org/2001/XMLSchema#integer>)))"
-        ),
-        true,
-    );
-    assert!(left_with_individual(&left), "{left:?}");
+fn an_object_key_can_share_a_rooted_run_with_checker_data() {
+    let ax = axioms(&format!(
+        "{KEYED}\nHasKey(:B (:r) ())
+         SubClassOf(:C ObjectUnionOf(:A DataSomeValuesFrom(:d <http://www.w3.org/2001/XMLSchema#integer>)))"
+    ));
+    for (threads, expansion) in [
+        (1, Expansion::Cautious),
+        (4, Expansion::Cautious),
+        (1, Expansion::Eager),
+        (4, Expansion::Eager),
+    ] {
+        let mut k = Classifier::of(&ax);
+        let out = k
+            .classify(&Limits {
+                rooted: true,
+                tierd_data: true,
+                threads,
+                expansion,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert!(out.complete, "{:?}", k.excluded());
+        assert!(out.stats.dl_contexts > 0 && out.stats.clauses > 0);
+    }
 }
 
 #[test]

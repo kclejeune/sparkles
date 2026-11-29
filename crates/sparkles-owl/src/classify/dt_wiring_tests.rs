@@ -1563,6 +1563,7 @@ fn rooted_tier_d_with_data_only_outside_el_keeps_original_exclusions() {
             &Limits {
                 threads: 1,
                 rooted: true,
+                tierd_data: false,
                 ..Limits::default()
             },
         )
@@ -1579,6 +1580,250 @@ fn rooted_tier_d_with_data_only_outside_el_keeps_original_exclusions() {
             .classes()
             .all(|c| !c.as_str().starts_with(dl_reduce::PREFIX))
     );
+}
+
+#[test]
+fn rooted_data_assertions_follow_nominal_equality_and_datatype_identity() {
+    let body = r#"
+        ClassAssertion(ObjectUnionOf(:Choice DataHasValue(:d "1"^^xsd:integer)) :a)
+        ClassAssertion(ObjectComplementOf(:Choice) :a)
+        NegativeDataPropertyAssertion(:d :b "1.0"^^xsd:decimal)
+    "#;
+    for (aliases, consistent) in [("", true), ("SameIndividual(:a :b)", false)] {
+        let ax = axioms(&format!("{body} {aliases}"));
+        let refs: Vec<_> = ax.iter().collect();
+        for threads in [1, 4] {
+            let mut sat = Saturation::new();
+            let out = sat
+                .classify(
+                    &refs,
+                    None,
+                    &Limits {
+                        threads,
+                        rooted: true,
+                        tierd_data: true,
+                        ..Limits::default()
+                    },
+                )
+                .unwrap();
+            assert!(sat.dl_rooted && sat.dl_data_last, "{:?}", sat.dl_data_why);
+            assert!(out.complete, "{:?}", sat.excluded());
+            assert_eq!(out.consistent, consistent);
+        }
+    }
+}
+
+#[test]
+fn rooted_data_assertions_use_superproperty_ranges_and_functionality() {
+    let ax = axioms(
+        r#"SubDataPropertyOf(:sub :d)
+           DataPropertyRange(:d xsd:int)
+           FunctionalDataProperty(:d)
+           DataPropertyAssertion(:sub :a "2"^^xsd:integer)
+           ClassAssertion(ObjectUnionOf(:Choice DataHasValue(:d "1"^^xsd:int)) :a)
+           ClassAssertion(ObjectComplementOf(:Choice) :a)"#,
+    );
+    let refs: Vec<_> = ax.iter().collect();
+    let mut sat = Saturation::new();
+    let out = sat
+        .classify(
+            &refs,
+            None,
+            &Limits {
+                threads: 1,
+                rooted: true,
+                tierd_data: true,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    assert!(sat.dl_rooted && sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(out.complete && !out.consistent, "{:?}", sat.excluded());
+}
+
+fn run_rooted_data(body: &str) -> (Saturation, Classification) {
+    let ax = axioms(body);
+    let refs: Vec<_> = ax.iter().collect();
+    let mut sat = Saturation::new();
+    let out = sat
+        .classify(
+            &refs,
+            None,
+            &Limits {
+                threads: 1,
+                rooted: true,
+                tierd_data: true,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    (sat, out)
+}
+
+#[test]
+fn rooted_data_probe_takes_a_disjunction_with_a_self_restriction() {
+    let (sat, out) = run_rooted_data(
+        r#"ClassAssertion(ObjectUnionOf(ObjectHasSelf(:r) DataHasValue(:d "true"^^xsd:boolean)) :a)"#,
+    );
+    assert!(sat.dl_rooted && sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(out.complete && out.consistent, "{:?}", sat.excluded());
+}
+
+#[test]
+fn rooted_data_keys_use_literal_identity_and_subproperties() {
+    let base = r#"
+        SubClassOf(:X ObjectUnionOf(:Y :Z))
+        HasKey(:K () (:d))
+        ClassAssertion(:K :a)
+        ClassAssertion(:K :b)
+        DifferentIndividuals(:a :b)
+        SubDataPropertyOf(:sub :d)
+        DataPropertyAssertion(:sub :a "1"^^xsd:int)
+    "#;
+    for (v, consistent) in [("1.0", false), ("2.0", true)] {
+        let (sat, out) = run_rooted_data(&format!(
+            "{base} DataPropertyAssertion(:d :b \"{v}\"^^xsd:decimal)"
+        ));
+        assert!(
+            sat.reduced && sat.dl_rooted && sat.dl_data_last,
+            "{:?}",
+            sat.dl_data_why
+        );
+        assert!(out.complete, "{:?}", sat.excluded());
+        assert_eq!(out.consistent, consistent);
+    }
+}
+
+#[test]
+fn rooted_data_keys_follow_inferred_aliases_across_columns() {
+    let base = r#"
+        SubClassOf(:X ObjectUnionOf(:Y :Z))
+        HasKey(:K () (:d :e))
+        ClassAssertion(:K :a)
+        ClassAssertion(:K :b)
+        DifferentIndividuals(:a :b)
+        DataPropertyAssertion(:d :a "1"^^xsd:int)
+        DataPropertyAssertion(:e :c "2"^^xsd:int)
+        DataPropertyAssertion(:d :b "1.0"^^xsd:decimal)
+        DataPropertyAssertion(:e :b "2.0"^^xsd:decimal)
+        ClassAssertion(:Alias :c)
+    "#;
+    for (nominate, consistent) in [("", true), ("SubClassOf(:Alias ObjectOneOf(:a))", false)] {
+        let (sat, out) = run_rooted_data(&format!("{base} {nominate}"));
+        assert!(
+            sat.reduced && sat.dl_rooted && sat.dl_data_last,
+            "{:?}",
+            sat.dl_data_why
+        );
+        assert!(out.complete, "{:?}", sat.excluded());
+        assert_eq!(out.consistent, consistent);
+    }
+}
+
+#[test]
+fn rooted_data_keys_can_follow_anonymous_assertions_to_named_subjects() {
+    let base = r#"
+        SubClassOf(:X ObjectUnionOf(:Y :Z))
+        HasKey(:K () (:d))
+        ClassAssertion(:K :a)
+        ClassAssertion(:K :b)
+        ClassAssertion(:K _:witness)
+        ClassAssertion(:Alias _:witness)
+        DifferentIndividuals(:a :b)
+        DifferentIndividuals(_:witness :b)
+        DataPropertyAssertion(:d _:witness "true"^^xsd:boolean)
+        DataPropertyAssertion(:d :b "1"^^xsd:boolean)
+    "#;
+    for (nominate, consistent) in [("", true), ("SubClassOf(:Alias ObjectOneOf(:a))", false)] {
+        let (sat, out) = run_rooted_data(&format!("{base} {nominate}"));
+        assert!(
+            sat.reduced && sat.dl_rooted && sat.dl_data_last,
+            "{:?}",
+            sat.dl_data_why
+        );
+        assert!(out.complete, "{:?}", sat.excluded());
+        assert_eq!(out.consistent, consistent);
+    }
+}
+
+#[test]
+fn rooted_mixed_keys_join_data_and_named_object_values() {
+    let base = r#"
+        HasKey(:K (:r) (:d))
+        ClassAssertion(:K :a)
+        ClassAssertion(:K :b)
+        DifferentIndividuals(:a :b)
+        ObjectPropertyAssertion(:r :a :target)
+        ClassAssertion(ObjectUnionOf(:Choice DataHasValue(:d "1"^^xsd:int)) :a)
+        ClassAssertion(ObjectComplementOf(:Choice) :a)
+        DataPropertyAssertion(:d :b "1.0"^^xsd:decimal)
+    "#;
+    for (target, consistent) in [(":target", false), (":other", true)] {
+        let (sat, out) = run_rooted_data(&format!(
+            "{base} ObjectPropertyAssertion(:r :b {target}) DifferentIndividuals(:target :other)"
+        ));
+        assert!(
+            sat.reduced && sat.dl_rooted && sat.dl_data_last,
+            "{:?}",
+            sat.dl_data_why
+        );
+        assert!(out.complete, "{:?}", sat.excluded());
+        assert_eq!(out.consistent, consistent);
+    }
+}
+
+#[test]
+fn rooted_data_keys_add_no_domain_elements_and_decline_general_witnesses() {
+    let base = r#"
+        SubClassOf(owl:Thing ObjectOneOf(:a))
+        SubClassOf(:X ObjectUnionOf(:Y :Z))
+        HasKey(owl:Thing () (:d))
+        DataPropertyAssertion(:d :a "1"^^xsd:int)
+        DataPropertyAssertion(:d :a "2"^^xsd:int)
+    "#;
+    let (sat, out) = run_rooted_data(base);
+    assert!(
+        sat.reduced && sat.dl_rooted && sat.dl_data_last,
+        "{:?}",
+        sat.dl_data_why
+    );
+    assert!(out.complete && out.consistent, "{:?}", sat.excluded());
+
+    let (sat, out) = run_rooted_data(&format!(
+        "{base} SubClassOf(:K DataSomeValuesFrom(:d xsd:boolean))"
+    ));
+    assert!(!sat.reduced && !sat.dl_data_last);
+    assert!(!out.complete);
+    assert!(
+        sat.excluded()
+            .iter()
+            .any(|e| matches!(e.axiom, AxiomKind::HasKey(..)))
+    );
+}
+
+#[test]
+fn rooted_ground_data_handles_more_than_sixteen_atoms() {
+    use std::fmt::Write as _;
+
+    let mut body = String::from(
+        r#"SubClassOf(:X ObjectUnionOf(:Y :Z))
+           FunctionalDataProperty(:d)
+           DataPropertyDomain(:d :D)
+           DataPropertyRange(:d xsd:int)"#,
+    );
+    for i in 0..32 {
+        writeln!(
+            body,
+            r#"DataPropertyAssertion(:d :a{i} "{i}"^^xsd:integer)"#
+        )
+        .unwrap();
+    }
+    for (aliases, consistent) in [("", true), ("SameIndividual(:a0 :a1)", false)] {
+        let (sat, out) = run_rooted_data(&format!("{body} {aliases}"));
+        assert!(sat.dl_rooted && sat.dl_data_last, "{:?}", sat.dl_data_why);
+        assert!(out.complete, "{:?}", sat.excluded());
+        assert_eq!(out.consistent, consistent);
+    }
 }
 
 #[test]

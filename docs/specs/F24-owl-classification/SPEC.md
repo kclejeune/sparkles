@@ -286,6 +286,26 @@ the Horn rules keep them. ore_ont_9904 and ore_ont_10321 have individuals, which
 rooted run takes. The thirteen Kepler16b OML probes are rooted
 and so stay with the Horn tier, as item 1385 follows.
 
+Item 1385 takes the datatype checker's clauses into uncounted rooted runs. Positive and
+negative data assertions restrict their named or anonymous subjects through singleton
+inclusions. The clauses apply on each subject after rooted equalities bring its facts
+together. A component whose positive lower bounds require single values uses a bounded
+clause generator. It propagates values through data subproperties, derives the existential
+tests those values satisfy, and checks the values against range, upper bound, disjointness
+and functionality constraints. Other components use the enumeration of item 768.
+The rooted attempt takes mixed object and data keys in the singleton fragment described
+under [the datatype checker](#the-datatype-checker). The key rewrite uses a fresh object
+property to connect named subjects and preserves the original object domain.
+
+On the ORE 2015 DL development files, ore_ont_9904 classifies completely and matches
+HermiT's consistency and taxonomy. ore_ont_10321 retains its object functionality in
+the Horn tier and also matches HermiT's answers. Counting with data is item 1386. On
+the thirteen Kepler16b probes, which also need object counting and irreflexivity, the
+fallback agrees with HermiT on the theory it takes for eleven probes. It proves nine
+inconsistent. For the two consistent probes and the enumeration and SWRL probes, the
+whole-ontology consistency result is unknown. Items 1551 and 971 follow the enumeration
+and SWRL probes, which HermiT finds inconsistent.
+
 Item 1256 changes the invalidation of a run kept by the EL rules. It recomputed what
 every kept context takes from the index and read every subsumer of every context with
 hash sets, which on `ore_ont_13482` on `wally` took about 105 ms of a 433 ms index stage
@@ -3806,8 +3826,8 @@ and bottom properties. Otherwise the Horn rules
 take what they can, and the axioms that need case analysis stay left out and reported, as
 do nominals and property hierarchies that are not regular. A run without individuals or
 counting whose only obstacle is its data properties takes them as the datatype checker's
-atoms, with the valid clauses of each checker component, as the
-[Outcome](#outcome) describes for item 768. `Stats::tier` is `Disjunctive` for such a run, and
+atoms, with the valid clauses of each checker component. An uncounted rooted run
+can also take these clauses, as the [Outcome](#outcome) describes for items 768 and 1385. `Stats::tier` is `Disjunctive` for such a run, and
 `Stats::clauses`, `dl_contexts`, `dl_stored`, `dl_tests` and `dl_testing` count its
 clauses, the contexts that held them, the clauses they stored, the candidate subsumers it
 tested and the time the tests took.
@@ -6039,10 +6059,9 @@ subsection is their design, and its outcome follows as the phases land. The chec
 decides, for one context, the data restrictions, data ranges, data cardinalities,
 functional data properties and data-property keys that apply there, over the whole OWL 2
 datatype map with its facets. The EL and Horn tiers call it for the meets and inclusions
-of their data lattice and for the covers that would need a case analysis, Tier D and the
-rooted run call it through a theory rule over the data atoms of each context, and the
-worlds of the Horn rules with individuals call it for the values of keys and
-functional properties. It is written from the OWL 2 Structural Specification §4, §5.7,
+of their data lattice and for the covers that would need a case analysis, and the worlds of the Horn rules with
+individuals call it for functional properties. Tier D and the rooted run compile
+checker clauses before saturation. It is written from the OWL 2 Structural Specification §4, §5.7,
 §9.3.6, §9.4 and §11.2, the Direct Semantics §2.2 and §2.3, and XML Schema 1.1 Part 2,
 and the Hyper rule of the clause calculus. No other reasoner's source is read.
 
@@ -6341,34 +6360,48 @@ it reads `Disjunctive` for a run whose only such axioms are data restrictions, w
 D, which refuses every data restriction, takes no axiom of the run and the Horn tier
 decides it.
 
-**Tier D.** Tier D's eligibility drops its refusal of data roles and keeps its refusal of
-the top data property. Data atoms are atoms of the index like named classes, ordered
-above them by id, and the theory rule runs beside Hyper in every context that holds a
-data atom.
+**Tier D.** Unrooted and rooted runs without counting can take checker atoms
+and their valid clauses. The clause builder has a separate path for rooted data components
+whose positive lower bounds require single values and whose upper bounds forbid values
+in a range. Each set of asserted points requires exactly those values on their properties
+and superproperties. A range or disjointness violation can exclude one point. An upper
+bound, disjoint pair or functional property can exclude two atoms from holding together.
+One required edge entails each existential body atom that its value satisfies.
+A general existential used only in a body is a query of these edges. The builder checks
+positions before applying this rule and uses the general clause enumeration for other
+components. Both paths use the component budget and poll for cancellation.
 
-**Keys.** A key constrains only named individuals (Direct Semantics Table 9), so it adds
-nothing to a run without individuals, and Tier D without individuals ignores keys. In a
-rooted run, a key `HasKey(K (p…) (d…))` relates two constants u and v of K with one
-clause for the pair, `K(u) ∧ K(v) → u ≈ v ∨ D`, where D holds, for each key property,
-the literal that u and v share no value of it. For an object property that literal is
-the difference of their named fillers. For a data property the first phases take only
-keys whose properties, and the subproperties of those, have no positive restriction
-other than a single value, so that a shared value is the same value on both sides, as
-the worlds take today. A hash of the constants by their key values finds the pairs.
-Every other key is reported as used in part, since a range such as `xsd:int[5, 6]` on
-one side could need the cover `∃d.{5} ⊔ ∃d.{6}` to decide the pair. The worlds of
-the Horn rules with individuals report every key over a property of a checker component
-as used in part, and the singleton case waits for the rooted run of item 1385.
+**Keys.** A key constrains only named individuals, as stated in Direct Semantics Table 9.
+For each key data property, the reduction follows its subproperties and equivalent
+properties. Positive existentials and minima on these properties must have singleton
+qualifiers. Negative universals and maxima and nonzero exact restrictions fall outside
+the fragment. The data literals of assertions and restrictions are compared by checker
+value identity. Positive singleton restrictions can supply a value to any eligible pair.
+For a data-only key with one property given by named assertions, the reduction can limit
+the pairs to asserted holders of the same value. Keys with multiple properties can receive
+different values from different aliases, so they use all eligible subject pairs.
 
-**The rooted run.** A data assertion `DataPropertyAssertion(d a v)` is the atom
-`∃d.{v}` on the constant a, and its negative form is the atom `∀d.¬{v}` on a, as the
-atoms paragraph gives it. Hyper binds x to a constant, and the theory rule does the same, so each context
-decides the ground data atoms of each constant as it decides those over x.
+For a pair a and b, a fresh object property E connects a to b. A restriction on a and the
+same restriction on b, reached as `∃E.({b} ⊓ K ⊓ ∃d.{v})`, mark the shared data value.
+The final inclusion derives equality when a also belongs to K and every object and data
+key property has a marker. This uses the original named individuals and preserves the
+original domain. Any model of the key extends to the connector and markers. Conversely,
+start with a model of the rewrite and retain the data edges needed by asserted values and
+positive singleton restrictions along the property hierarchy. This preserves the original
+class axioms. Every shared value in that model has a marker, so the model satisfies the
+key. Keys that require a value outside this fragment keep the fallback's coverage
+report. Item 1550 follows direct ground clauses for keys, and item 1552 follows general
+data key witnesses.
 
-**Representation and incremental checking.** A run builds the data tables only when its
-index has a data atom. A context then keeps its processed clauses with a maximal data
-atom by the component of the atom's property, with the cached answers of the checker for
-the sets it has asked about, and the run keeps the cells of each component's ranges. A
+**The rooted run.** A data assertion `DataPropertyAssertion(d a v)` adds the inclusion
+`{a} ⊑ ∃d.{v}`. Its negative form adds `{a} ⊑ ≤0 d.{v}`. The checker relates these atoms
+to the other atoms of the component. The rooted rules apply those clauses where a
+constant's asserted or derived facts meet, including after equality.
+
+**Representation and incremental checking.** An attempt builds data tables only when
+its index has a data atom. A runtime theory rule would keep processed clauses with a
+maximal data atom by the component of its property, with the cached answers of the checker
+for the sets it has asked about. The run would keep the cells of each component's ranges. A
 new maximal data atom is checked only with the atoms of its component, and the answers
 for the same sets of atoms are shared by every context through a run-level cache. The
 checks and the minimal pairs count toward the run's work bound and memory budget as the
@@ -6629,8 +6662,10 @@ property make every marker hold. The reduction has about m·n³/2 axioms for n n
 individuals. When the keys' reductions pass the smaller of 131,072 axioms and one axiom
 per 2 KiB of the memory budget, the ontology is not rewritten at all and takes its default
 answer, which is about 60 individuals for a key with one property. This is the default
-encoding. [Item 1522](#outcome) describes the diagnostic factored encoding. Keys over
-data properties wait on item 1385.
+encoding, and keys with data properties always take it. [Item 1522](#outcome) describes the
+diagnostic factored encoding of object keys, and
+[the datatype checker](#the-datatype-checker) describes the extension to keys with data
+properties.
 
 The first reduction gave each named individual b a fresh property `W_b` with `⊤ ⊑
 ∃W_b.{b}`, so that any element could see b, and marked shared values through
@@ -7939,15 +7974,14 @@ in the Horn tier, the classifier agrees with HermiT on eleven of the thirteen pr
 covering disjointness from the closure, keys, asymmetry, universal restrictions, the
 closure's differences, functional object properties, a functional string property, two
 values of a functional `xsd:double` property and a string in an `xsd:boolean` range, as
-well as the two closed-world probes that HermiT finds consistent. It misses a reflexive
-fact that a SWRL rule derives and an individual of an enumeration that differs from its
-members, and it has no closed-world cardinality check. The rooted run creates no contexts
-on the sample, because it refuses keys and functional data properties, and the sample's
-base vocabulary and the metrology library declare both. Item 1385 takes the keys and
-functional data properties into the rooted run, and items 970, 971 and 973 to 977 record the other gaps, the
-SWRL reader, the lenient read that drops an `AllDisjointClasses` axiom with an undeclared
-member, the `all-disjoint-classes` check that passes its row limit on the sample,
-owl-reason's entailment outputs and an OML importer.
+well as the two closed-world probes that HermiT finds consistent. Item 1385 reproduces these results over the axioms taken from the full closure.
+Its object functionality and irreflexivity still require items 1386 and 1326 before
+the rooted data attempt can take the full closure. The fallback misses a
+reflexive fact derived by a SWRL rule and an individual of an enumeration that differs
+from all of its members. Items 971 and 1551 track those two probes. The closed-world
+cardinality check, SWRL reader, undeclared disjointness members, large disjointness
+checks, entailment outputs and OML importer have their own entries in items 970 and
+973 to 977.
 
 A later run checked these stand-ins against openCAESAR's own pipeline. The sample's
 Gradle build ran with oml2owl 2.13.1, owl-reason 2.15.0 with Openllet 2.6.5 and
