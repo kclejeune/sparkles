@@ -5993,7 +5993,7 @@ subsumptions, without incomplete classes or fallback.
 Counting with steps disabled takes 30.3 ms and gives the same taxonomy. Both counted
 runs apply 30,056 conclusions. The run in steps spends 38,429 units of disjunctive work
 and stores 15,164 clauses, against 38,380 work and 15,184 clauses with steps disabled.
-The difference includes the work of the two schedules.
+The elapsed difference includes the different saturation work of the two schedules.
 
 A separate user-cycle profile of the counted run puts 28.5% in building premise unions
 and their admission and 4.8% in pruning products. Pred's reaching and partner scans
@@ -6016,12 +6016,27 @@ reuses premise counts from admission when it builds its first eight lists.
 These changes reduce the allocation and scanning work without changing the
 derived conclusions or their order.
 
-In twelve interleaved one-thread rounds on the same worker, the combined changes
-reduced the counted median from 33.0 to 30.6 ms. The paired time ratio was 0.925,
-with a 95% interval of 0.901 to 0.943. The uncounted medians were 8.04 and 8.01 ms.
-Counted work and the taxonomy agreed. The paired cost of counting fell from 4.04
-to 3.81 times the uncounted run. Item 1606 still has room to recover before it
-reaches twice the uncounted time.
+The approximate Boat screens below use the same baseline on `bx_her43qgt`. It
+combines the counting default of item 896 at `03ec90bc` and the self-counting rules
+of item 1450 at `95d9de31`. The second binary adds the buffered union and Pred
+changes. The SHA-256 digests are
+`b7448729615918e9c46e04c5263bc98a6e409e8ee0f4c607b8d8792ce7856c1d` for the baseline and
+`14a7d2e8c8b831179c0b5481980d9c170e8d786fd9362311eb5072a36fdeed27` with the changes.
+
+| Interleaved rounds | Threads | Counted median, before and after | Uncounted median, before and after | Paired counted ratio with 95% interval |
+|---:|---:|---|---|---|
+| 12 | 1 | 33.00 to 30.55 ms | 8.04 to 8.01 ms | 0.925, 0.901 to 0.943 |
+| 16 | 1 | 33.86 to 31.85 ms | 10.02 to 10.71 ms | 0.925, 0.885 to 1.018 |
+| 16 | 4 | 67.69 to 62.15 ms | 31.68 to 28.18 ms | 0.973, 0.821 to 1.039 |
+
+Both intervals from the 16-round screen include parity. At four threads the
+paired ratio of counted time with steps enabled to counted time with steps
+disabled was 1.055 on the baseline and 1.073 with the changes. The respective
+intervals were 0.905 to 1.199 and 1.017 to 1.184. Counted work and the taxonomy
+agreed between the two binaries with steps enabled. In the 12-round screen,
+the paired cost of counting fell from 4.04 to 3.81 times the uncounted run.
+Item 1606 stays open because the counted run still takes more than twice as
+long on one thread.
 
 ### The datatype checker
 
