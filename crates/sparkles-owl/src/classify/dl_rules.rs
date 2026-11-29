@@ -412,12 +412,71 @@ impl DlIx {
         ix: &Index,
         tick: &mut impl FnMut(usize) -> Result<(), super::index::Halt>,
         admit: &mut impl FnMut(usize, bool) -> Result<(), super::index::Halt>,
+        stop: &dyn Fn() -> bool,
     ) -> Result<usize, super::index::Halt> {
         use super::index::Halt;
         if self.root.is_none() {
             return Ok(0);
         }
         tick(1)?;
+
+        fn sift_down<T: Ord + Copy>(v: &mut [T], mut i: usize, n: usize) {
+            loop {
+                let l = 2 * i + 1;
+                if l >= n {
+                    return;
+                }
+                let c = if l + 1 < n && v[l + 1] > v[l] {
+                    l + 1
+                } else {
+                    l
+                };
+                if v[i] >= v[c] {
+                    return;
+                }
+                v.swap(i, c);
+                i = c;
+            }
+        }
+
+        // In-place, zero-allocation polled sort and optional dedup. Small slices sort
+        // directly; larger slices use heapsort polling `tick` at each sift and dedup step.
+        fn sort_polled<T: Ord + Copy>(
+            v: &mut Vec<T>,
+            dedup: bool,
+            tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+        ) -> Result<(), Halt> {
+            let n = v.len();
+            if n <= 128 {
+                v.sort_unstable();
+                if dedup {
+                    v.dedup();
+                }
+                tick(n.max(1))?;
+                return Ok(());
+            }
+            for i in (0..n / 2).rev() {
+                tick(1)?;
+                sift_down(v, i, n);
+            }
+            for end in (1..n).rev() {
+                tick(1)?;
+                v.swap(0, end);
+                sift_down(v, 0, end);
+            }
+            if dedup {
+                let mut w = 1usize;
+                for r in 1..n {
+                    tick(1)?;
+                    if v[r] != v[w - 1] {
+                        v[w] = v[r];
+                        w += 1;
+                    }
+                }
+                v.truncate(w);
+            }
+            Ok(())
+        }
 
         fn push_admitted<T>(
             v: &mut Vec<T>,
@@ -524,6 +583,7 @@ impl DlIx {
         // queue allocation.
         let mut qi = 0usize;
         while qi < pure_univ.len() {
+            tick(1)?;
             let e = pure_univ[qi];
             qi += 1;
             for &t in ix.told_of(ix.head(e)) {
@@ -540,8 +600,8 @@ impl DlIx {
         drop(visited);
         let _ = admit(visited_bytes, false);
 
-        pure_univ.sort_unstable();
-        emit.sort_unstable();
+        sort_polled(&mut pure_univ, false, tick)?;
+        sort_polled(&mut emit, false, tick)?;
 
         let mut direct_top = Vec::new();
         let mut direct_top_bytes = 0usize;
@@ -558,7 +618,7 @@ impl DlIx {
         if let Some(e) = err {
             return Err(e);
         }
-        direct_top.sort_unstable();
+        sort_polled(&mut direct_top, false, tick)?;
 
         let mut top_alls = Vec::new();
         let mut top_alls_bytes = 0usize;
@@ -586,8 +646,7 @@ impl DlIx {
         drop(direct_top);
         let _ = admit(direct_top_bytes, false);
 
-        top_alls.sort_unstable();
-        top_alls.dedup();
+        sort_polled(&mut top_alls, true, tick)?;
         if top_alls.len() < top_alls.capacity() {
             let shrunk = top_alls
                 .len()
@@ -605,6 +664,10 @@ impl DlIx {
                 );
                 top_alls_bytes = actual;
             }
+        }
+
+        if stop() {
+            return Err(Halt::Stopped);
         }
 
         let retained = pure_univ_bytes
@@ -3289,6 +3352,34 @@ fn for_each_partner_succ(
     true
 }
 
+/// Metered [`for_each_partner_succ`]: bills every raw posting in `by_succ`, any multi-maxima
+/// scan, and any synthetic unit match to `meter` before filtering dead or non-matching
+/// clauses. Returns `false` if `meter` stops or `cb` returns `false`.
+fn for_each_partner_succ_metered<S: Sink + ?Sized>(
+    ix: &Index,
+    dx: &DlIx,
+    st: &State,
+    l: Lit,
+    meter: &Meter,
+    out: &S,
+    mut cb: impl FnMut(&[Lit], &[Lit], Option<Lit>) -> bool,
+) -> bool {
+    if holds_succ(ix, dx, st, l) {
+        return meter.read(1, out) && cb(&[], &[], None);
+    }
+    let Some(d) = dl(st) else {
+        return true;
+    };
+    d.store.for_each_with_succ_metered(
+        l,
+        |n| meter.read(n, out),
+        |i| {
+            let cl = &d.store.clauses[i as usize].c;
+            cb(cl.body(), cl.head(), Some(l))
+        },
+    )
+}
+
 /// Visits each live premise of `t(x, f(x))` directly from the borrowed store without
 /// allocating an intermediate `Vec<Side>`, stopping early when `cb` returns `false`.
 /// Passes `(body, head, without)`.
@@ -3315,6 +3406,39 @@ fn for_each_partner_rl(
         }
     }
     true
+}
+
+/// Metered [`for_each_partner_rl`]: bills every raw posting in `by_f`, any multi-maxima scan,
+/// and any synthetic unit match to `meter` before filtering dead clauses, non-role literals,
+/// or unrelated roles. Returns `false` if `meter` stops or `cb` returns `false`.
+fn for_each_partner_rl_metered<S: Sink + ?Sized>(
+    ix: &Index,
+    st: &State,
+    f: Ex,
+    t: Role,
+    meter: &Meter,
+    out: &S,
+    mut cb: impl FnMut(&[Lit], &[Lit], Option<Lit>) -> bool,
+) -> bool {
+    let dx = dix(ix);
+    if st.subs.contains(&f) && role_of(ix, f).is_some_and(|r| dx.sub(ix, r, t)) {
+        return meter.read(1, out) && cb(&[], &[], None);
+    }
+    let Some(d) = dl(st) else {
+        return true;
+    };
+    d.store.for_each_over_metered(
+        f,
+        |n| meter.read(n, out),
+        |i, l| {
+            if l.kind() == RL && dx.sub(ix, l.atom(), t) {
+                let cl = &d.store.clauses[i as usize].c;
+                cb(cl.body(), cl.head(), Some(l))
+            } else {
+                true
+            }
+        },
+    )
 }
 
 /// The successor terms with a role below `t`, each with its premises: the unit existential
@@ -9975,10 +10099,6 @@ fn pred<S: Sink>(
                 } else {
                     let mut acc = |pb: &[Lit], ph: &[Lit], without: Option<Lit>| -> bool {
                         if dx.root.is_some() {
-                            if !meter.read(1, &*guard) {
-                                stopped = true;
-                                return false;
-                            }
                             match partner_taut(c, pb, &*guard) {
                                 Some(true) => return true,
                                 Some(false) => {}
@@ -10002,12 +10122,36 @@ fn pred<S: Sink>(
                         sides_bytes = sb;
                         true
                     };
-                    match n.kind() {
-                        RL if dx.counting => {
-                            for_each_partner_rl(ix, dx, st, f, n.atom(), &mut acc);
+                    if dx.root.is_some() {
+                        match n.kind() {
+                            RL if dx.counting => {
+                                for_each_partner_rl_metered(
+                                    ix,
+                                    st,
+                                    f,
+                                    n.atom(),
+                                    &meter,
+                                    &*guard,
+                                    &mut acc,
+                                );
+                            }
+                            _ => {
+                                for_each_partner_succ_metered(
+                                    ix, dx, st, n, &meter, &*guard, &mut acc,
+                                );
+                            }
                         }
-                        _ => {
-                            for_each_partner_succ(ix, dx, st, n, &mut acc);
+                        if meter.stopped() {
+                            stopped = true;
+                        }
+                    } else {
+                        match n.kind() {
+                            RL if dx.counting => {
+                                for_each_partner_rl(ix, dx, st, f, n.atom(), &mut acc);
+                            }
+                            _ => {
+                                for_each_partner_succ(ix, dx, st, n, &mut acc);
+                            }
                         }
                     }
                     if overflow || stopped {
@@ -10135,10 +10279,6 @@ fn pred<S: Sink>(
                         let mut count = 0usize;
                         let mut count_cb = |pb: &[Lit], _: &[Lit], _: Option<Lit>| {
                             if dx.root.is_some() {
-                                if !meter.read(1, &*guard) {
-                                    stopped = true;
-                                    return false;
-                                }
                                 match partner_taut(c, pb, &*guard) {
                                     Some(true) => return true,
                                     Some(false) => {}
@@ -10151,12 +10291,42 @@ fn pred<S: Sink>(
                             count += 1;
                             true
                         };
-                        match n.kind() {
-                            RL if dx.counting => {
-                                for_each_partner_rl(ix, dx, st, f, n.atom(), &mut count_cb);
+                        if dx.root.is_some() {
+                            match n.kind() {
+                                RL if dx.counting => {
+                                    for_each_partner_rl_metered(
+                                        ix,
+                                        st,
+                                        f,
+                                        n.atom(),
+                                        &meter,
+                                        &*guard,
+                                        &mut count_cb,
+                                    );
+                                }
+                                _ => {
+                                    for_each_partner_succ_metered(
+                                        ix,
+                                        dx,
+                                        st,
+                                        n,
+                                        &meter,
+                                        &*guard,
+                                        &mut count_cb,
+                                    );
+                                }
                             }
-                            _ => {
-                                for_each_partner_succ(ix, dx, st, n, &mut count_cb);
+                            if meter.stopped() {
+                                stopped = true;
+                            }
+                        } else {
+                            match n.kind() {
+                                RL if dx.counting => {
+                                    for_each_partner_rl(ix, dx, st, f, n.atom(), &mut count_cb);
+                                }
+                                _ => {
+                                    for_each_partner_succ(ix, dx, st, n, &mut count_cb);
+                                }
                             }
                         }
                         count
@@ -10167,10 +10337,6 @@ fn pred<S: Sink>(
                     let mut v = Vec::with_capacity(count);
                     let mut push_cb = |pb: &[Lit], ph: &[Lit], without: Option<Lit>| {
                         if dx.root.is_some() {
-                            if !meter.read(1, &*guard) {
-                                stopped = true;
-                                return false;
-                            }
                             match partner_taut(c, pb, &*guard) {
                                 Some(true) => return true,
                                 Some(false) => {}
@@ -10183,12 +10349,42 @@ fn pred<S: Sink>(
                         v.push(merge_parts(&empty_side, pb, ph, without, None));
                         true
                     };
-                    match n.kind() {
-                        RL if dx.counting => {
-                            for_each_partner_rl(ix, dx, st, f, n.atom(), &mut push_cb);
+                    if dx.root.is_some() {
+                        match n.kind() {
+                            RL if dx.counting => {
+                                for_each_partner_rl_metered(
+                                    ix,
+                                    st,
+                                    f,
+                                    n.atom(),
+                                    &meter,
+                                    &*guard,
+                                    &mut push_cb,
+                                );
+                            }
+                            _ => {
+                                for_each_partner_succ_metered(
+                                    ix,
+                                    dx,
+                                    st,
+                                    n,
+                                    &meter,
+                                    &*guard,
+                                    &mut push_cb,
+                                );
+                            }
                         }
-                        _ => {
-                            for_each_partner_succ(ix, dx, st, n, &mut push_cb);
+                        if meter.stopped() {
+                            stopped = true;
+                        }
+                    } else {
+                        match n.kind() {
+                            RL if dx.counting => {
+                                for_each_partner_rl(ix, dx, st, f, n.atom(), &mut push_cb);
+                            }
+                            _ => {
+                                for_each_partner_succ(ix, dx, st, n, &mut push_cb);
+                            }
                         }
                     }
                     if stopped {
@@ -14013,20 +14209,22 @@ mod tests {
         use crate::model::Class;
         use std::cell::Cell;
 
-        // Covering disjunction over 1,200 pairwise-disjoint classes where the covering clause
-        // is the only live partner in each member's posting list (each posting list has length
-        // 1 << 64). Keeping the polling cadence across posting lists must poll `go_on()` and
-        // stop cleanly instead of scanning all 1,200 members without a check.
+        // Short 2-literal current clause (`Aux ∨ D0`, max `D0`) paired against 1,199
+        // individually short 2-literal redundant partner clauses (`D0 ∨ Di`, max `Di`),
+        // each sitting alone in a length-1 posting list `by_x[Di]` across a 1,200-member
+        // disjointness set. Because the current clause has only 2 literals, pre-Disj checks
+        // (`premise_stable_metered`) consume only a handful of reads and never trip a poll;
+        // polling must therefore fire inside the Disj loop across the many short postings.
         let n = 1200usize;
-        let mut src = String::from("Prefix(:=<http://ex.org/>) Ontology(\nDisjointClasses(");
+        let mut src = String::from(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:Trigger ObjectUnionOf(:Aux :D0))
+                DisjointClasses(",
+        );
         for i in 0..n {
             src.push_str(&format!(" :D{i}"));
         }
-        src.push_str(")\nSubClassOf(:Cover ObjectUnionOf(");
-        for i in 0..n {
-            src.push_str(&format!(" :D{i}"));
-        }
-        src.push_str("))\n)");
+        src.push_str(")\n)");
         let doc = crate::ofn_read::parse(&src).unwrap();
 
         let mut it = Interner::new();
@@ -14049,55 +14247,114 @@ mod tests {
         ax.dl = Some(Box::new(dl_ax));
         let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
 
-        let head: Vec<Lit> = (0..n)
+        let aux = it.class_ex(&Class::new("http://ex.org/Aux")).unwrap();
+        let ds_ex: Vec<Ex> = (0..n)
             .map(|i| {
-                Lit::x(
-                    it.class_ex(&Class::new(format!("http://ex.org/D{i}")))
-                        .unwrap(),
-                )
+                it.class_ex(&Class::new(format!("http://ex.org/D{i}")))
+                    .unwrap()
             })
             .collect();
-        let run = DlRun::new(false, Default::default());
-        let mut st = State::default();
-        let clause = Clause::new(Vec::new(), head.clone());
-        assert!(ds(&mut st).store.add(clause.clone()).is_some());
-        let mut max = Vec::new();
-        let id = ds(&mut st).store.next(&ix, None, &mut max).unwrap();
+        let d0 = ds_ex[0];
+        // Ensure ordering `aux < d0 < d1..dn-1` so `Aux ∨ D0` has max `D0` and each `D0 ∨ Di`
+        // has max `Di` (each length-1 posting list `by_x[Di]`).
+        assert!(aux < d0);
+        for &di in &ds_ex[1..] {
+            assert!(d0 < di);
+        }
 
-        struct StopSink<'a> {
+        let build_state = || {
+            let mut st = State::default();
+            let store = &mut ds(&mut st).store;
+            let mut max = Vec::new();
+            for &di in &ds_ex[1..] {
+                assert!(
+                    store
+                        .add(Clause::new(Vec::new(), vec![Lit::x(d0), Lit::x(di)]))
+                        .is_some()
+                );
+                let _ = store.next(&ix, None, &mut max).unwrap();
+                assert_eq!(max, vec![Lit::x(di)]);
+            }
+            for &di in &ds_ex[1..] {
+                assert_eq!(store.by_x.get(&di).map(Vec::len), Some(1));
+            }
+            let clause = Clause::new(Vec::new(), vec![Lit::x(aux), Lit::x(d0)]);
+            assert!(store.add(clause.clone()).is_some());
+            let id = store.next(&ix, None, &mut max).unwrap();
+            assert_eq!(max, vec![Lit::x(d0)]);
+            (st, id, clause, max)
+        };
+
+        struct ProbeSink<'a> {
             run: &'a DlRun,
             polls: Cell<usize>,
+            stop_at: usize,
             cadence: Cell<usize>,
+            emitted: usize,
         }
-        impl Sink for StopSink<'_> {
-            fn send(&mut self, _: Ex, _: Concl) {}
-            fn me(&mut self, _: Concl) {}
+        impl Sink for ProbeSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {
+                self.emitted += 1;
+            }
+            fn me(&mut self, _: Concl) {
+                self.emitted += 1;
+            }
             fn dl(&self) -> &DlRun {
                 self.run
             }
             fn go_on(&self) -> bool {
-                self.polls.set(self.polls.get() + 1);
-                false
+                let p = self.polls.get() + 1;
+                self.polls.set(p);
+                p < self.stop_at
             }
             fn meter_reads(&self) -> Option<&Cell<usize>> {
                 Some(&self.cadence)
             }
         }
 
-        let mut out = StopSink {
-            run: &run,
-            polls: Cell::new(0),
-            cadence: Cell::new(0),
-        };
-        process(&ix, TOP, &mut st, id, &clause, &max, &mut out);
-        assert!(
-            out.polls.get() >= 1,
-            "expected cooperative poll across many short disjoint posting lists"
-        );
-        assert!(
-            st.interrupted || dl(&st).is_some_and(|x| x.store.interrupted),
-            "expected stopped sink to interrupt process"
-        );
+        let run = DlRun::new(false, Default::default());
+        // 1. Complete run: all 1,199 short redundant partners are elided, and multiple polls
+        // fire inside the Disj loop across the 1,199 length-1 posting lists.
+        {
+            let (mut st, id, clause, max) = build_state();
+            let mut out = ProbeSink {
+                run: &run,
+                polls: Cell::new(0),
+                stop_at: usize::MAX,
+                cadence: Cell::new(0),
+                emitted: 0,
+            };
+            process(&ix, TOP, &mut st, id, &clause, &max, &mut out);
+            assert!(
+                !st.interrupted && !dl(&st).is_some_and(|x| x.store.interrupted),
+                "expected uninterrupted complete Disj traversal"
+            );
+            assert_eq!(out.emitted, 0, "all redundant Disj partners must be elided");
+            assert!(
+                out.polls.get() >= 2,
+                "expected >= 2 polls across 1,199 short Disj postings, got {}",
+                out.polls.get()
+            );
+        }
+
+        // 2. Stopping on poll #1 (inside Disj, since pre-Disj reads on the 2-literal clause
+        // are << METER_CHECK) halts cleanly and marks the context interrupted.
+        {
+            let (mut st, id, clause, max) = build_state();
+            let mut out = ProbeSink {
+                run: &run,
+                polls: Cell::new(0),
+                stop_at: 1,
+                cadence: Cell::new(0),
+                emitted: 0,
+            };
+            process(&ix, TOP, &mut st, id, &clause, &max, &mut out);
+            assert_eq!(out.polls.get(), 1);
+            assert!(
+                st.interrupted || dl(&st).is_some_and(|x| x.store.interrupted),
+                "expected stopped sink inside Disj loop to interrupt process"
+            );
+        }
     }
 
     #[test]
@@ -14263,6 +14520,236 @@ mod tests {
             let mut found = Found::default();
             let ok = pred(&ix, &st, f, cid, None, &mut found, &mut guard);
             assert!(!ok, "expected replay pass to stop cooperatively");
+            assert!(found.prods.is_empty());
+        }
+    }
+
+    #[test]
+    fn pred_filtered_tail_unrelated_roles_and_dead_postings_polls_in_replay() {
+        use super::super::dl_norm::{Allowed, normalize};
+        use super::super::index::{Axioms, Interner};
+        use crate::model::{Class, ObjectProperty};
+        use std::cell::Cell;
+
+        // Exercise raw posting metering before dead/maxima/role filters in all three rooted
+        // Pred passes:
+        // (1) Counting rooted role need (`for_each_partner_rl`) with 1 matching partner
+        //     followed by 1,200 live postings over the same successor with an unrelated role.
+        // (2) Successor need at `j = 8` (beyond the 8 cached counts, forcing Pass 2 `count_cb`
+        //     recount and Pass 3 `push_cb` fill) with 1 live partner followed by 1,200 dead
+        //     postings in `by_succ`.
+        let tail = 1200usize;
+        let mut src = String::from(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:A ObjectUnionOf(:B0 :C))
+                SubClassOf(:A ObjectSomeValuesFrom(:r :B0))
+                FunctionalObjectProperty(:r)
+                SubClassOf(:C ObjectSomeValuesFrom(:u :B1))
+                Declaration(Class(:B1))
+                Declaration(Class(:B2))
+                Declaration(Class(:B3))
+                Declaration(Class(:B4))
+                Declaration(Class(:B5))
+                Declaration(Class(:B6))
+                Declaration(Class(:B7))
+                Declaration(Class(:B8))\n",
+        );
+        for i in 0..tail {
+            src.push_str(&format!("Declaration(Class(:E{i}))\n"));
+        }
+        src.push(')');
+        let doc = crate::ofn_read::parse(&src).unwrap();
+
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        for kind in &kinds {
+            super::super::index::normalize(kind, &mut it, &mut ax);
+        }
+        let (_, mut dl_ax) = normalize(
+            &kinds,
+            &mut it,
+            &mut ax,
+            None,
+            &|| false,
+            Allowed {
+                counting: true,
+                rooted: true,
+                ..Allowed::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let cls = |it: &Interner, name: &str| {
+            it.class_ex(&Class::new(format!("http://ex.org/{name}")))
+                .unwrap()
+        };
+        let a = cls(&it, "A");
+        let c = cls(&it, "C");
+        let bs: Vec<Ex> = (0..9).map(|k| cls(&it, &format!("B{k}"))).collect();
+        let es: Vec<Ex> = (0..tail).map(|i| cls(&it, &format!("E{i}"))).collect();
+        let r = it
+            .object_role_id(&ObjectProperty::new("http://ex.org/r"))
+            .unwrap();
+        let u = it
+            .object_role_id(&ObjectProperty::new("http://ex.org/u"))
+            .unwrap();
+        let f = it.get(&Node::Exist(r, bs[0])).unwrap();
+        dl_ax.root = Some(it.fresh_class());
+        ax.dl = Some(Box::new(dl_ax));
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        assert!(dix(&ix).counting && dix(&ix).root.is_some());
+
+        struct StopAtSink<'a> {
+            run: &'a DlRun,
+            polls: Cell<usize>,
+            stop_at: usize,
+            cadence: Cell<usize>,
+        }
+        impl Sink for StopAtSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn go_on(&self) -> bool {
+                let n = self.polls.get() + 1;
+                self.polls.set(n);
+                n < self.stop_at
+            }
+            fn meter_reads(&self) -> Option<&Cell<usize>> {
+                Some(&self.cadence)
+            }
+        }
+
+        // Part 1: counting role need with 1 matching role partner + 1,200 unrelated-role postings.
+        let run = DlRun::new(false, Default::default());
+        let cid_rl = run
+            .table
+            .push(Clause::new(vec![Lit::ry(r)], vec![Lit::y(a)]));
+        let mut st_rl = State::default();
+        {
+            let store = &mut ds(&mut st_rl).store;
+            assert!(
+                store
+                    .add(Clause::new(vec![Lit::x(c)], vec![Lit::rl(f, r)]))
+                    .is_some()
+            );
+            for &ei in &es {
+                assert!(
+                    store
+                        .add(Clause::new(vec![Lit::x(ei)], vec![Lit::rl(f, u)]))
+                        .is_some()
+                );
+            }
+            let mut max = Vec::new();
+            while store.next(&ix, None, &mut max).is_some() {}
+            assert_eq!(store.by_f.get(&f).map(Vec::len), Some(1 + tail));
+        }
+
+        let mut probe_rl = StopAtSink {
+            run: &run,
+            polls: Cell::new(0),
+            stop_at: usize::MAX,
+            cadence: Cell::new(0),
+        };
+        {
+            let mut guard = Guard::new(&mut probe_rl);
+            let mut found = Found::default();
+            assert!(pred(&ix, &st_rl, f, cid_rl, None, &mut found, &mut guard));
+            assert_eq!(found.prods.len(), 1);
+            assert_eq!(found.prods[0].0.len(), 1);
+            assert_eq!(found.prods[0].0[0].len(), 1);
+        }
+        assert!(
+            probe_rl.polls.get() >= 2,
+            "expected polls in both Pass 1 and replay over unrelated-role tail, got {}",
+            probe_rl.polls.get()
+        );
+        // Stop on the second poll (inside Pass 3 replay over the unrelated-role tail).
+        let mut stop_rl = StopAtSink {
+            run: &run,
+            polls: Cell::new(0),
+            stop_at: 2,
+            cadence: Cell::new(0),
+        };
+        {
+            let mut guard = Guard::new(&mut stop_rl);
+            let mut found = Found::default();
+            let ok = pred(&ix, &st_rl, f, cid_rl, None, &mut found, &mut guard);
+            assert!(!ok, "expected unrelated-role tail to stop in replay");
+            assert!(found.prods.is_empty());
+        }
+
+        // Part 2: 9 successor needs so need `j = 8` is not cached in `counts: [0; 8]`.
+        // Need `j = 8` has 1 live partner followed by 1,200 dead postings in `by_succ`.
+        let cid_9 = run.table.push(Clause::new(
+            bs.iter().map(|&b| Lit::x(b)).collect(),
+            vec![Lit::y(a)],
+        ));
+        let mut st_dead = State::default();
+        {
+            let store = &mut ds(&mut st_dead).store;
+            for &b in &bs {
+                assert!(
+                    store
+                        .add(Clause::new(vec![Lit::x(c)], vec![Lit::f(f, b)]))
+                        .is_some()
+                );
+            }
+            let dead_start = store.clauses.len();
+            for &ei in &es {
+                assert!(
+                    store
+                        .add(Clause::new(vec![Lit::x(ei)], vec![Lit::f(f, bs[8])]))
+                        .is_some()
+                );
+            }
+            let mut max = Vec::new();
+            while store.next(&ix, None, &mut max).is_some() {}
+            for s in &mut store.clauses[dead_start..] {
+                s.dead = true;
+            }
+        }
+
+        let mut probe_dead = StopAtSink {
+            run: &run,
+            polls: Cell::new(0),
+            stop_at: usize::MAX,
+            cadence: Cell::new(0),
+        };
+        {
+            let mut guard = Guard::new(&mut probe_dead);
+            let mut found = Found::default();
+            assert!(pred(&ix, &st_dead, f, cid_9, None, &mut found, &mut guard));
+            assert_eq!(found.prods.len(), 1);
+            assert_eq!(found.prods[0].0.len(), 9);
+            for list in &found.prods[0].0 {
+                assert_eq!(list.len(), 1);
+            }
+        }
+        // Pass 1 walks 1,201 postings on j=8, Pass 2 recount (`count_cb`) walks 1,201,
+        // and Pass 3 fill (`push_cb`) walks 1,201 -> at least 3 polls across all 3 passes.
+        assert!(
+            probe_dead.polls.get() >= 3,
+            "expected polls across Pass 1, Pass 2 recount (j=8), and Pass 3 fill over dead tail, got {}",
+            probe_dead.polls.get()
+        );
+        // Stop inside Pass 2 recount (poll 2) and inside Pass 3 fill (poll 3).
+        for stop_at in [2usize, 3usize] {
+            let mut stop_dead = StopAtSink {
+                run: &run,
+                polls: Cell::new(0),
+                stop_at,
+                cadence: Cell::new(0),
+            };
+            let mut guard = Guard::new(&mut stop_dead);
+            let mut found = Found::default();
+            let ok = pred(&ix, &st_dead, f, cid_9, None, &mut found, &mut guard);
+            assert!(
+                !ok,
+                "expected dead-posting tail on j=8 to stop at poll {stop_at}"
+            );
             assert!(found.prods.is_empty());
         }
     }

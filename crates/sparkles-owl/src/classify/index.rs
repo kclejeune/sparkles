@@ -3972,7 +3972,7 @@ impl Index {
                     }
                     Ok(())
                 };
-                let retained = dx.build_top_universals(&ix, &mut tick, &mut admit)?;
+                let retained = dx.build_top_universals(&ix, &mut tick, &mut admit, &stop)?;
                 if let Some(g) = charge {
                     g.commit_retained(retained).map_err(halt)?;
                     retained_top = retained;

@@ -486,14 +486,14 @@ status.
 This Boat census is approximate development evidence for item 1284 and not a
 benchmark-host timing result. Release builds of `el_classify` ran on Boat
 worker `bx_pf8y6tj5` with Rust 1.99.1 and Boxington 1.29.1. The base arm is
-commit `99691a71` with `crates` tree `f71487c9`. The full ordinary and
-diagnostic census change arm is commit `53a8692b` with `crates` tree
-`a2dea22e`. After selective role-hierarchy lookup in `on_role`, index-build
-budget admission and shared cooperative polling were added, the release build
-at `crates` tree `c6e0dea3` re-checked all ordinary-route rows in the table
-below together with the `ore_ont_10006` and `ore_ont_1673` Horn controls and
-reproduced identical DL work units, stored-clause counts, left-out axiom counts
-and byte-identical taxonomies. Unrooted runs stay unchanged.
+commit `99691a71` with `crates` tree `f71487c9`. The full ordinary census
+change arm is commit `53a8692b` with `crates` tree `a2dea22e`. After selective
+role-hierarchy lookup in `on_role`, index-build budget admission and shared
+cooperative polling were added, the release build at `crates` tree `c6e0dea3`
+re-checked all ordinary-route rows in the table below together with the
+`ore_ont_10006` and `ore_ont_1673` Horn controls and reproduced identical DL
+work units, stored-clause counts, left-out axiom counts and byte-identical
+taxonomies. Unrooted runs stay unchanged.
 
 The census covers 28 inputs across five cohorts. They are the 12 unsealed ORE
 2015 DL development cases from the `b47b582b` census, item 1282's six ablated
@@ -532,15 +532,21 @@ units are omitted. Sixteen of the 18 development and ablated files still
 decline counting rooted saturation at the Nom rule of item 1283 and keep their
 Horn answers on the ordinary route.
 
-A separate pair of diagnostic release binaries built from base `99691a71`
-(`crates` tree `f71487c9`) and change `53a8692b` (`crates` tree `a2dea22e`)
-patches `crates/sparkles-owl/src/classify/mod.rs` to bypass item 1286's two
+A separate pair of diagnostic release binaries built on `bx_pf8y6tj5` applies
+an identical unified patch (SHA-256 `769cd355`) to
+`crates/sparkles-owl/src/classify/mod.rs` that bypasses item 1286's two
 Horn-share routing checks (`horn_keeps_share` in `Saturation::build` and
-`share` in `Saturation::run`) when `LANE_PRE1286=1` is set. Both diagnostic
-arms run with `--rooted --no-counting`, a 120-second external timeout, either
-`--dl-work 524288` or the default per-class work bound, and `--threads 1` or
-`--threads 4 --eager`. Shared runs enable the same four environment switches as
-above.
+`share` in `Saturation::run`) when `LANE_PRE1286=1` is set. The base
+diagnostic binary builds from `99691a71` (`crates` tree `f71487c9`, patched
+`crates` tree `1c802eb6`, binary SHA-256 `2dc4f331`), and the change
+diagnostic binary builds from `crates` tree `6a1b4338` (patched `crates` tree
+`bfabf830`, binary SHA-256 `ec6d6fbc`). Both diagnostic arms run with
+`LANE_PRE1286=1` and `--rooted --no-counting`, a 120-second external timeout,
+either `--dl-work 524288` or the default per-class work bound, and
+`--threads 1` or `--threads 4 --eager` across 81 paired runs. Shared runs
+enable the same four environment switches as above. Every "Work bound" entry in
+the table below records a rooted work-bound fallback (`dlRootedOver = true` and
+`dlOverBudget = true`) in the archived diagnostic record.
 
 | File | Bound and configuration | Base DL work units | Change DL work units | Left-out axioms | HermiT missing / extra |
 |---|---|---:|---:|---:|---|

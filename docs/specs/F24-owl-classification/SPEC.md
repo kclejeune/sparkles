@@ -8680,8 +8680,11 @@ stored clause counts fall while keeping tested taxonomies identical.
 2. **Pure top-universal indexing for constants.** `Index::build` populates
    `top_pure_univ`, `top_emit` and `top_alls` through
    `DlIx::build_top_universals` under the index's cooperative stop predicate
-   and scratch-admission budget, covering temporary `visited` and `direct_top`
-   allocations until dropped and committing retained capacity once. It collects
+   and scratch-admission budget, polling every BFS dequeue, told edge, in-place
+   sort and deduplication step and re-checking the stop predicate before
+   transferring retained vectors to `Index`, while covering temporary `visited`
+   and `direct_top` allocations until dropped and committing retained capacity
+   once. It collects
    the `Node::Forall` and `Node::Fresh` expressions reachable from `owl:Thing`
    via `told_of` that appear in no `conj_of`, `disjoint_of`, `by_body`,
    `witnesses`, `atmost`, `lazy_by_guard`, `ne_of`, `quals_of`, `self_quals`,
@@ -8708,14 +8711,17 @@ stored clause counts fall while keeping tested taxonomies identical.
    or `holds_succ` (guarded against `x.neg` denials in test contexts) or also
    appears in the conclusion's body while surviving `derive`'s head filtering.
    All rooted skip paths across `process`, `sub`, `hyper_clause`, `univ_over`,
-   `pred` (including its Pass 2 and Pass 3 replay passes), `univ_to_const`,
-   `univ_from_x`, `hyper_at`, `hyper_roles` and `on_role` share a cooperative
-   `Meter::checks()` cadence across posting lists and count literal reads
-   inside the stability and tautology checks.
+   `pred` (metering raw posting lists and multi-maxima walks before dead,
+   maxima or role filters across Pass 1 and its Pass 2 and Pass 3 replay
+   passes), `univ_to_const`, `univ_from_x`, `hyper_at`, `hyper_roles` and
+   `on_role` share a cooperative `Meter::checks()` cadence across posting lists
+   and count literal reads inside the stability and tautology checks.
 
 On Boat worker `bx_pf8y6tj5` comparing base `99691a71` against change
-`53a8692b` (with ordinary-route counts and taxonomies re-confirmed at `crates`
-tree `c6e0dea3`), ordinary-route runs keep identical Horn coverage and
+`53a8692b` (ordinary-route counts and taxonomies re-confirmed at `crates` tree
+`c6e0dea3`, and all 81 paired diagnostic runs verified at `crates` tree
+`6a1b4338` with the identical `LANE_PRE1286=1` bypass patch), ordinary-route
+runs keep identical Horn coverage and
 byte-identical taxonomies on all Horn-covered files. `ore_ont_15803` falls from
 3,778,885 to 381,444 DL work units (−89.9%, HermiT 0/0 on one thread and four
 eager threads), `ore_ont_5857` falls from 510,055 to 328,683 (−35.6%, HermiT
