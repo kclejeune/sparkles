@@ -312,6 +312,11 @@ pub(super) struct KeptClassification {
     pub classification: Arc<Classification>,
     pub excluded: Arc<ClassifiedExclusions>,
     pub content_fingerprint: String,
+    /// Whether this terminology-only publication covers the assertions as well (every
+    /// assertion mapped to an axiom and none had logical content), so an
+    /// `assertions: true` request at the same input and commit can reuse it in O(1)
+    /// without rescanning the terminology or assertions.
+    pub assertions_add_nothing: bool,
     pub(super) auxiliary_bytes: usize,
     memory: Option<crate::reasoning::memory::Memory>,
     _lease: Option<Arc<sparkles_budget::MemoryLease>>,
@@ -355,6 +360,7 @@ impl KeptClassification {
             classification: Arc::new(classification),
             excluded: Arc::new(ClassifiedExclusions::new(excluded)),
             content_fingerprint,
+            assertions_add_nothing: false,
             auxiliary_bytes,
             memory: Some(memory),
             _lease: None,

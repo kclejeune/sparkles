@@ -588,7 +588,7 @@ impl Ontologies {
             && !c.skip_coverage
             && c.target.is_none()
             && (self.ds.pool().is_some() || (opts.pool.is_none() && opts.grant.is_none()))
-            && self.idle_kept_publication_exists(req, &snap, c.el_only);
+            && self.idle_kept_publication_exists(req, &snap, c.el_only, c.assertions);
         let o = if idle_kept_possible {
             self.open_at_allow_warm_after_stop(&snap, req, &opts)?
         } else {
@@ -763,7 +763,7 @@ impl Ontologies {
     /// two answer alike. The kept run of the terminology at this commit, when there is
     /// one, read every assertion up to the first that has logical content or maps to no
     /// axiom, and answers without a read of its own.
-    fn assertions_add_nothing(
+    pub(super) fn assertions_add_nothing(
         &self,
         req: &OntologyRequest,
         o: &Opened,
@@ -773,18 +773,7 @@ impl Ontologies {
         if let Some(p) = self.kept_publication_at(req, o, el_only)
             && !p.classification.stats.coverage_stopped
         {
-            let terminology = o
-                .ontology
-                .unmapped
-                .iter()
-                .filter(|i| !is_rdfs_property(&o.ontology.triples[**i]))
-                .count()
-                + o.ontology.rule_triples(opts)?.count;
-            let not_read = p.excluded.iter().any(|e| {
-                matches!(&e.gap, sparkles_owl::classify::Gap::Outside { rule, .. }
-                    if rule == sparkles_owl::classify::NOT_READ)
-            });
-            return Ok(!not_read && p.classification.unmapped.count == terminology);
+            return Ok(p.assertions_add_nothing);
         }
         // A read of the assertions maps no declaration, so every logical axiom it gives
         // is one the run with the assertions classifies. The read decodes each triple
@@ -806,14 +795,15 @@ impl Ontologies {
         self.pinned.is_none() || snap.commit == self.ds.store().snapshot().commit
     }
 
-    /// Whether an idle kept publication already matches `req`, `snap`, and `el_only`
-    /// without waiting on an active flight. Used only to scope the legacy warm-cache
-    /// reuse exception to the idle kept-classification path.
+    /// Whether an idle kept publication already matches `req`, `snap`, `el_only`, and
+    /// `assertions` without waiting on an active flight. Used only to scope the legacy
+    /// warm-cache reuse exception to the idle kept-classification path.
     fn idle_kept_publication_exists(
         &self,
         req: &OntologyRequest,
         snap: &Snapshot,
         el_only: bool,
+        assertions: bool,
     ) -> bool {
         let key = InputKey::of(self, req, snap);
         let state = self.ds.state();
@@ -830,6 +820,7 @@ impl Ontologies {
                 p.source.input == key
                     && p.source.commit == snap.commit
                     && p.source.el_only == el_only
+                    && (!assertions || p.assertions_add_nothing)
             })
     }
 
@@ -967,9 +958,24 @@ impl Ontologies {
                 (out.stats.memory + witness_bytes + unmapped_bytes(&out.unmapped)) as u64
                     - used_reuse,
             );
+            let has_not_read = witness.is_some();
             let mut excluded = copy_excluded(&e.saturation, &work)?;
             excluded.extend(witness);
+            debug_assert_eq!(
+                has_not_read,
+                excluded.iter().any(|e| matches!(
+                    &e.gap,
+                    sparkles_owl::classify::Gap::Outside { rule, .. }
+                        if rule == sparkles_owl::classify::NOT_READ
+                ))
+            );
+            let assertions_add_nothing = !c.assertions
+                && out.complete_for_taken
+                && !out.stats.coverage_stopped
+                && !has_not_read
+                && seen.borrow().is_none();
             let mut p = KeptClassification::capture(self, req, c, o, (out, excluded), opts, &work)?;
+            p.assertions_add_nothing = assertions_add_nothing;
             let retained_bytes = classification_retained_bytes(e, &p);
             let keep = p.classification.complete_for_taken && retained_bytes <= retention_cap();
             // A modules' pass that the deadline, a cancellation or the memory budget
@@ -1285,6 +1291,10 @@ thread_local! {
     /// takes the writer.
     #[allow(clippy::type_complexity)]
     pub(super) static BEFORE_TAXONOMY_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Counts how many unmapped terminology triples [`is_rdfs_property`] inspected on
+    /// this thread, so tests can assert that stopped classify requests visit zero
+    /// unmapped triples before rejecting reuse.
+    pub(super) static UNMAPPED_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The threads of a classification, from the algorithm pool. A caller takes them before
@@ -1441,6 +1451,8 @@ fn stage_unmapped(
 }
 
 fn is_rdfs_property(t: &Triple) -> bool {
+    #[cfg(test)]
+    UNMAPPED_SCANNED.with(|n| n.set(n.get() + 1));
     t.predicate.as_str() == vocab::RDF_TYPE
         && matches!(&t.object, Term::NamedNode(n) if n.as_str() == vocab::RDF_PROPERTY)
 }

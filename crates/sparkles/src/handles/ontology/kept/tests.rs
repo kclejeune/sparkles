@@ -383,6 +383,7 @@ fn retention_counts_auxiliary_bytes_once_and_taxonomy_eviction_releases_owners()
             classification: p.classification.clone(),
             excluded: p.excluded.clone(),
             content_fingerprint: p.content_fingerprint.clone(),
+            assertions_add_nothing: p.assertions_add_nothing,
             auxiliary_bytes: CACHE_MAX_BYTES - base,
             memory: None,
             _lease: None,
@@ -779,6 +780,167 @@ fn warm_cache_ordinary_ontology_reads_enforce_deadline_and_cancellation() {
         .unwrap();
     assert!(reused_term.reused);
     assert_eq!(reused_term.publication.id, kept_term.publication.id);
+}
+
+#[test]
+fn stopped_classify_does_not_scan_unmapped_triples_before_rejecting_reuse() {
+    use super::super::classify::UNMAPPED_SCANNED;
+
+    let late = QueryOptions {
+        deadline: Some(std::time::Instant::now() - Duration::from_secs(1)),
+        ..opts()
+    };
+    let cancelled = QueryOptions {
+        cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        ..opts()
+    };
+    let term_only = ClassifyRequest {
+        assertions: false,
+        ..Default::default()
+    };
+
+    // Case 1: logical assertion prevents reusing a warm terminology-only publication
+    // (NOT_READ witness). Both caches are warm and the terminology has unmapped triples.
+    let ds_logical = ds(":A a owl:Class . \
+         :p1 rdfs:domain :A . :p2 rdfs:domain :A . :p3 rdfs:domain :A . \
+         :a a :A .");
+    let kept_logical = ds_logical
+        .ontology()
+        .classify(&req(), &term_only, &opts())
+        .unwrap();
+    assert!(kept_logical.retained);
+    assert!(!kept_logical.publication.assertions_add_nothing);
+    let open_logical = ds_logical.ontology().open(&req(), &opts()).unwrap();
+    assert!(open_logical.cached);
+    assert!(open_logical.ontology.unmapped.len() >= 3);
+
+    UNMAPPED_SCANNED.with(|n| n.set(0));
+    assert!(matches!(
+        ds_logical
+            .ontology()
+            .classify(&req(), &ClassifyRequest::default(), &late),
+        Err(Error::Timeout)
+    ));
+    assert_eq!(UNMAPPED_SCANNED.with(|n| n.get()), 0);
+    assert!(matches!(
+        ds_logical
+            .ontology()
+            .classify(&req(), &ClassifyRequest::default(), &cancelled),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(UNMAPPED_SCANNED.with(|n| n.get()), 0);
+    assert!(
+        !ds_logical
+            .ontology()
+            .assertions_add_nothing(&req(), &open_logical, false, &late)
+            .unwrap()
+    );
+    assert_eq!(UNMAPPED_SCANNED.with(|n| n.get()), 0);
+    // Genuine idle terminology-only reuse still succeeds after deadline with zero scanning.
+    let reused_logical_term = ds_logical
+        .ontology()
+        .classify(&req(), &term_only, &late)
+        .unwrap();
+    assert!(reused_logical_term.reused);
+    assert_eq!(
+        reused_logical_term.publication.id,
+        kept_logical.publication.id
+    );
+    assert_eq!(UNMAPPED_SCANNED.with(|n| n.get()), 0);
+
+    // Case 2: an unmapped assertion (SWRL rule triple, no logical axiom, no NOT_READ
+    // witness) prevents reusing a warm terminology-only publication.
+    let ds_unmapped = ds(":A a owl:Class . \
+         :p1 rdfs:domain :A . :p2 rdfs:domain :A . \
+         :x a <http://www.w3.org/2003/11/swrl#Variable> .");
+    let kept_unmapped = ds_unmapped
+        .ontology()
+        .classify(&req(), &term_only, &opts())
+        .unwrap();
+    assert!(kept_unmapped.retained);
+    assert!(kept_unmapped.excluded.is_empty());
+    assert!(!kept_unmapped.publication.assertions_add_nothing);
+    let open_unmapped = ds_unmapped.ontology().open(&req(), &opts()).unwrap();
+    assert!(open_unmapped.cached);
+    assert!(open_unmapped.ontology.unmapped.len() >= 2);
+
+    UNMAPPED_SCANNED.with(|n| n.set(0));
+    assert!(matches!(
+        ds_unmapped
+            .ontology()
+            .classify(&req(), &ClassifyRequest::default(), &late),
+        Err(Error::Timeout)
+    ));
+    assert_eq!(UNMAPPED_SCANNED.with(|n| n.get()), 0);
+    assert!(matches!(
+        ds_unmapped
+            .ontology()
+            .classify(&req(), &ClassifyRequest::default(), &cancelled),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(UNMAPPED_SCANNED.with(|n| n.get()), 0);
+    let reused_unmapped_term = ds_unmapped
+        .ontology()
+        .classify(&req(), &term_only, &late)
+        .unwrap();
+    assert!(reused_unmapped_term.reused);
+    assert_eq!(
+        reused_unmapped_term.publication.id,
+        kept_unmapped.publication.id
+    );
+    assert_eq!(UNMAPPED_SCANNED.with(|n| n.get()), 0);
+    let fresh_unmapped = ds_unmapped
+        .ontology()
+        .classify(&req(), &ClassifyRequest::default(), &opts())
+        .unwrap();
+    assert!(!fresh_unmapped.reused && !fresh_unmapped.retained);
+
+    // Case 3: assertions add nothing, so default assertions=true reuses the idle kept
+    // publication even after deadline and visits zero unmapped triples.
+    let ds_clean = ds(":A a owl:Class . \
+         :p1 rdfs:domain :A . :p2 rdfs:domain :A . \
+         :A rdfs:label \"A\" .");
+    let kept_clean = ds_clean
+        .ontology()
+        .classify(&req(), &ClassifyRequest::default(), &opts())
+        .unwrap();
+    assert!(kept_clean.retained);
+    assert!(kept_clean.publication.assertions_add_nothing);
+    let open_clean = ds_clean.ontology().open(&req(), &opts()).unwrap();
+    assert!(open_clean.cached);
+    assert!(open_clean.ontology.unmapped.len() >= 2);
+
+    UNMAPPED_SCANNED.with(|n| n.set(0));
+    let reused_clean = ds_clean
+        .ontology()
+        .classify(&req(), &ClassifyRequest::default(), &late)
+        .unwrap();
+    assert!(reused_clean.reused);
+    assert_eq!(reused_clean.publication.id, kept_clean.publication.id);
+    assert_eq!(UNMAPPED_SCANNED.with(|n| n.get()), 0);
+
+    // Case 4: without a kept publication in the slot, the fallback path checks caller
+    // stop controls before scanning assertions or terminology.
+    ds_clean
+        .state()
+        .classify_cache
+        .lock()
+        .slot_mut(false)
+        .publication = None;
+    UNMAPPED_SCANNED.with(|n| n.set(0));
+    assert!(matches!(
+        ds_clean
+            .ontology()
+            .assertions_add_nothing(&req(), &open_clean, false, &late),
+        Err(Error::Timeout)
+    ));
+    assert!(matches!(
+        ds_clean
+            .ontology()
+            .assertions_add_nothing(&req(), &open_clean, false, &cancelled),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(UNMAPPED_SCANNED.with(|n| n.get()), 0);
 }
 
 #[test]
