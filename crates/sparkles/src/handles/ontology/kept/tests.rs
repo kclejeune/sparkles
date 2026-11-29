@@ -26,9 +26,15 @@ fn req() -> OntologyRequest {
 fn opts() -> QueryOptions {
     QueryOptions::default()
 }
+fn term() -> ClassifyRequest {
+    ClassifyRequest {
+        assertions: false,
+        ..ClassifyRequest::default()
+    }
+}
 fn classify(ds: &Dataset) -> Arc<KeptClassification> {
     ds.ontology()
-        .classify(&req(), &ClassifyRequest::default(), &opts())
+        .classify(&req(), &term(), &opts())
         .unwrap()
         .publication
 }
@@ -89,6 +95,7 @@ fn producer_identity_survives_compatible_reuse_and_later_dl_inputs() {
         ":A a owl:Class ; rdfs:label \"old\" . :B a owl:Class . :A owl:equivalentClass :B .",
     );
     let c = ClassifyRequest {
+        assertions: false,
         partial: true,
         expansion: Expansion::Eager,
         threads: 1,
@@ -97,10 +104,7 @@ fn producer_identity_survives_compatible_reuse_and_later_dl_inputs() {
     let first = ds.ontology().classify(&req(), &c, &opts()).unwrap();
     let id = first.publication.id;
     let commit = first.opened.snapshot.commit;
-    let again = ds
-        .ontology()
-        .classify(&req(), &ClassifyRequest::default(), &opts())
-        .unwrap();
+    let again = ds.ontology().classify(&req(), &term(), &opts()).unwrap();
     assert!(again.reused);
     assert_eq!(again.publication.id, id);
     assert!(again.publication.source.partial_requested);
@@ -315,8 +319,7 @@ fn refusal_before_mutation_preserves_and_later_admission_works() {
         .unwrap();
     REFUSE_ADMISSION.with(|f| f.set(true));
     assert!(matches!(
-        ds.ontology()
-            .classify(&req(), &ClassifyRequest::default(), &opts()),
+        ds.ontology().classify(&req(), &term(), &opts()),
         Err(Error::Timeout)
     ));
     assert!(Arc::ptr_eq(&p, &result(&ds).unwrap()));
@@ -510,10 +513,7 @@ fn bounded_display_records_exact_taxonomy_visits_and_returned_name_requests() {
         body.push_str(&format!(" :A owl:equivalentClass :C{i:03} ."));
     }
     let ds = ds(&body);
-    let c = ds
-        .ontology()
-        .classify(&req(), &ClassifyRequest::default(), &opts())
-        .unwrap();
+    let c = ds.ontology().classify(&req(), &term(), &opts()).unwrap();
     let r = OntologyRequest {
         at: Some(At::Commit(c.opened.snapshot.commit)),
         ..req()
@@ -677,10 +677,7 @@ fn idle_legacy_reuse_does_not_waive_new_read_or_projection_deadlines() {
         deadline: Some(std::time::Instant::now()),
         ..opts()
     };
-    let c = ds
-        .ontology()
-        .classify(&req(), &ClassifyRequest::default(), &late)
-        .unwrap();
+    let c = ds.ontology().classify(&req(), &term(), &late).unwrap();
     assert!(c.reused);
     assert_eq!(c.publication.id, first.id);
     assert!(matches!(
@@ -758,10 +755,7 @@ fn warm_cache_ordinary_ontology_reads_enforce_deadline_and_cancellation() {
         Err(Error::Cancelled)
     ));
 
-    let reused = ds
-        .ontology()
-        .classify(&req(), &ClassifyRequest::default(), &late)
-        .unwrap();
+    let reused = ds.ontology().classify(&req(), &term(), &late).unwrap();
     assert!(reused.reused);
     assert_eq!(reused.publication.id, first.id);
 
@@ -1214,10 +1208,7 @@ fn replacing_the_input_scope_evicts_the_old_pair_and_never_discloses_it() {
         mode: sparkles_owl::read::Mode::Strict,
         ..req()
     };
-    let second = ds
-        .ontology()
-        .classify(&strict, &ClassifyRequest::default(), &opts())
-        .unwrap();
+    let second = ds.ontology().classify(&strict, &term(), &opts()).unwrap();
     assert_ne!(second.publication.id, held.id);
     let unrelated = read(&ds, &req(), &KeptQuery::default());
     assert_eq!(unrelated.status, Status::Unavailable);
@@ -1604,7 +1595,7 @@ fn isolated_names_never_redecide_graph_guards_after_triple_masking() {
     };
     let shared = ds
         .ontology()
-        .classify(&request, &ClassifyRequest::default(), &opts())
+        .classify(&request, &term(), &opts())
         .unwrap()
         .publication;
     assert_eq!(
@@ -1718,10 +1709,7 @@ fn scoped_frame_keeps_authorized_clauses_and_names_without_borrowing_shared_stat
         )],
         ..req()
     };
-    let shared = ds
-        .ontology()
-        .classify(&req, &ClassifyRequest::default(), &opts())
-        .unwrap();
+    let shared = ds.ontology().classify(&req, &term(), &opts()).unwrap();
     let allowed = Graphs::Only(GraphRule::new(["http://ex.org/open"], &[]));
     for scoped in [
         crate::handles::ontology::tests::hiding("http://www.w3.org/2002/07/owl#imports"),
@@ -1926,10 +1914,7 @@ fn kept_entity_status_reports_per_class_incomplete_on_retained_finished_result()
 
     // A complete classification retains `incomplete: Some(false)` for present classes.
     let clean = ds(":A a owl:Class ; rdfs:subClassOf :B . :B a owl:Class .");
-    let done = clean
-        .ontology()
-        .classify(&req(), &ClassifyRequest::default(), &opts())
-        .unwrap();
+    let done = clean.ontology().classify(&req(), &term(), &opts()).unwrap();
     assert!(done.retained && done.complete());
     let read_clean = read(
         &clean,
@@ -1960,8 +1945,9 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
     let a = sparkles_owl::Class::new("http://ex.org/A");
     let d = sparkles_owl::Class::new("http://ex.org/D");
 
-    let full_req = ClassifyRequest::default();
+    let full_req = term();
     let el_req = ClassifyRequest {
+        assertions: false,
         el_only: true,
         ..Default::default()
     };
@@ -3368,17 +3354,13 @@ fn a_pinned_classification_of_an_older_commit_never_evicts_the_heads_kept_result
     .unwrap();
     let pinned = ds.ontology().at_snapshot(held.clone());
     // the older commit's kept result is reused while the slot holds it
-    let c = pinned
-        .classify(&req(), &ClassifyRequest::default(), &opts())
-        .unwrap();
+    let c = pinned.classify(&req(), &term(), &opts()).unwrap();
     assert!(c.reused && c.retained);
     assert_eq!(c.publication.id, old.id);
     let head = classify(&ds);
     assert_ne!(head.source.commit, held.commit);
     // once the head's result is kept, the older commit classifies beside it
-    let c = pinned
-        .classify(&req(), &ClassifyRequest::default(), &opts())
-        .unwrap();
+    let c = pinned.classify(&req(), &term(), &opts()).unwrap();
     assert!(!c.retained);
     assert_eq!(c.publication.source.commit, held.commit);
     assert_eq!(result(&ds).unwrap().id, head.id);
@@ -3398,9 +3380,7 @@ fn a_pinned_classification_of_an_older_commit_never_evicts_the_heads_kept_result
     assert_eq!(result(&ds).unwrap().id, head.id);
     // a pin at the head may keep its classification as an unpinned read does
     let at_head = ds.ontology().at_snapshot(ds.store().snapshot());
-    let c = at_head
-        .classify(&req(), &ClassifyRequest::default(), &opts())
-        .unwrap();
+    let c = at_head.classify(&req(), &term(), &opts()).unwrap();
     assert!(c.retained);
     assert_eq!(c.publication.id, head.id);
 }
@@ -3432,9 +3412,7 @@ fn a_pinned_classification_that_the_head_passes_while_it_waits_keeps_the_newer_r
     let pinned = ds.ontology().at_snapshot(held.clone());
     // the pin is the head when the run checks, and the head moves on before the flight
     let newer = advance_before_the_next_flight(&ds);
-    let c = pinned
-        .classify(&req(), &ClassifyRequest::default(), &opts())
-        .unwrap();
+    let c = pinned.classify(&req(), &term(), &opts()).unwrap();
     let newer = newer
         .borrow()
         .clone()
@@ -3514,7 +3492,7 @@ fn kept_selection_is_bound_to_the_import_targets_of_its_inputs() {
     );
     let p = ds
         .ontology()
-        .classify(&one, &ClassifyRequest::default(), &opts())
+        .classify(&one, &term(), &opts())
         .unwrap()
         .publication;
     let entity = |r: &OntologyRequest, id: Option<Uuid>| {
@@ -3555,10 +3533,7 @@ fn kept_selection_is_bound_to_the_import_targets_of_its_inputs() {
     }
     assert_eq!(ds.state().ontology_cache.lock().len(), cached);
     // a classification of the remapped inputs does not reuse the earlier producer
-    let c = ds
-        .ontology()
-        .classify(&two, &ClassifyRequest::default(), &opts())
-        .unwrap();
+    let c = ds.ontology().classify(&two, &term(), &opts()).unwrap();
     assert!(!c.reused);
     assert_ne!(c.publication.id, p.id);
     assert_eq!(iris(&entity(&two, None).parents), [iri("C")]);
@@ -4037,6 +4012,7 @@ fn edited_kept_ontology_charges_only_incremental_saturation_growth() {
         ds.update(&format!("{BASE} INSERT DATA {{ {data} }}"))
             .unwrap();
         let classifier = ClassifyRequest {
+            assertions: false,
             threads: 1,
             el_only: true,
             ..Default::default()

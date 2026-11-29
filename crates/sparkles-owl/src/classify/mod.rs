@@ -12400,9 +12400,8 @@ impl Saturation {
         // A run over a list without the class assertions that another one stands for
         // patches a state that a run over such a list kept, since an edit that patches
         // names no anonymous individual and leaves the same assertions out.
-        let patch_diff = el_index_diff
+        let patch_candidate = el_index_diff
             && reduction.is_none()
-            && outside.is_empty()
             && !self.hide_internal
             && self
                 .retained_norm
@@ -12418,6 +12417,20 @@ impl Saturation {
                     && n <= patch_bound(axioms.len())
                     && c.added.iter().chain(c.removed).all(|k| patchable(k))
             });
+        let patch_diff = patch_candidate
+            && match pre_outside {
+                PreOutside::None => true,
+                PreOutside::Some => false,
+                PreOutside::Unknown => {
+                    let any = any_outside_el_polled(axioms, limits)?;
+                    pre_outside = if any {
+                        PreOutside::Some
+                    } else {
+                        PreOutside::None
+                    };
+                    !any
+                }
+            };
         if !keep_el_state {
             self.worlds = PhysHashMap::default();
             self.el_deps.clear();
@@ -12570,14 +12583,7 @@ impl Saturation {
         });
         let built = self
             .build_with(
-                axioms,
-                &outside,
-                reduction,
-                threads,
-                build_held,
-                kept_bytes,
-                limits,
-                attempt,
+                axioms, &outside, reduction, threads, build_held, kept_bytes, limits, attempt,
                 delta,
             )
             .inspect_err(|e| {

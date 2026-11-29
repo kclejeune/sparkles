@@ -80,8 +80,8 @@ impl ClassifyPayload {
             )));
         }
         let request = wire::request_of(o)?;
-        let flag = |k: &str| match o.get(k) {
-            None | Some(J::Null) => Ok(false),
+        let flag = |k: &str, default: bool| match o.get(k) {
+            None | Some(J::Null) => Ok(default),
             Some(J::Bool(b)) => Ok(*b),
             Some(_) => Err(Error::invalid(format!("{k}: true or false"))),
         };
@@ -100,8 +100,8 @@ impl ClassifyPayload {
         };
         Ok(ClassifyPayload {
             request,
-            assertions: flag("assertions")?,
-            el_only: flag("elOnly")?,
+            assertions: flag("assertions", true)?,
+            el_only: flag("elOnly", false)?,
             expansion: wire::expansion_of(expansion)?,
             threads,
         })

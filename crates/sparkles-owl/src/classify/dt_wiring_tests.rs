@@ -35,7 +35,6 @@ fn run_consistent(body: &str, threads: usize) -> (Saturation, Vec<AxiomKind>, bo
             None,
             &Limits {
                 threads,
-                counting: false,
                 rooted: false,
                 ..Limits::default()
             },
