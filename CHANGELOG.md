@@ -33,11 +33,12 @@ execute as `git-import` durable jobs, which only the server submits and claims a
 schedule stages, through a dispatcher that also resumes work after a restart. Git
 commands run in their own process groups under a deadline that bounds the import, and on
 Unix their output is read without blocking and closed at return, so a helper that leaves
-the group cannot keep a reader alive. A fetch from a configured remote resolves the remote's effective URL (including
-`url.<base>.insteadOf` rewrites) and transport settings from one configuration snapshot,
-pins them through Git's `GIT_CONFIG_COUNT` environment rather than process arguments so
-later config changes cannot redirect the fetch and credentials stay out of argv, and a
-failed fetch withholds git's standard error. The worker renews its lease from a second
+the group cannot keep a reader alive. A fetch from a configured remote resolves the remote's effective URL, including
+`url.<base>.insteadOf` rewrites, and its transport settings from one configuration snapshot,
+pins them through Git's `GIT_CONFIG_COUNT` environment rather than the `git fetch` command
+line so later configuration changes cannot redirect the fetch and Sparkles omits the primary
+URL, proxy settings and secondary URLs from its `git fetch` process arguments, and a failed
+fetch withholds git's standard error. The worker renews its lease from a second
 thread while git commands run (starting with the initial repository probes) and the tree
 is read, and a failed renewal stops the running command. It checks the live attempt without
 writing right before each dataset change publishes, including each prefix operation.

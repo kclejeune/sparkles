@@ -1172,17 +1172,34 @@ fn bytes_to_os_string(bytes: &[u8], what: &str) -> GitResult<OsString> {
     }
 }
 
-/// Apply Git's `url.<base>.insteadOf` longest-prefix rewrite rule (first-wins on ties)
-/// to `url` in raw byte space.
+/// Apply Git's `url.<base>.insteadOf` longest-prefix rewrite rule to `url` in raw byte
+/// space.
+///
+/// Git groups `insteadOf` prefixes by `<base>` in order of first appearance (via
+/// `make_rewrite` in `remote.c`) and walks those groups in order, selecting the strictly
+/// longest matching prefix. Equal-length ties therefore go to the `<base>` that appeared
+/// first in any `url.<base>.insteadOf` entry, even when its matching prefix was declared
+/// later in the config stream.
 fn resolve_instead_of(url: &[u8], rewrites: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let mut best: Option<(&[u8], usize)> = None;
+    let mut base_rank: HashMap<&[u8], usize> = HashMap::new();
+    let mut next_rank = 0usize;
+    let mut best: Option<(&[u8], usize, usize)> = None;
     for (base, instead_of) in rewrites {
-        if url.starts_with(instead_of) && best.is_none_or(|(_, len)| instead_of.len() > len) {
-            best = Some((base.as_slice(), instead_of.len()));
+        let rank = *base_rank.entry(base.as_slice()).or_insert_with(|| {
+            let r = next_rank;
+            next_rank += 1;
+            r
+        });
+        if url.starts_with(instead_of)
+            && best.is_none_or(|(_, best_len, best_rank)| {
+                instead_of.len() > best_len || (instead_of.len() == best_len && rank < best_rank)
+            })
+        {
+            best = Some((base.as_slice(), instead_of.len(), rank));
         }
     }
     match best {
-        Some((base, len)) => {
+        Some((base, len, _)) => {
             let mut out = Vec::with_capacity(base.len() + (url.len() - len));
             out.extend_from_slice(base);
             out.extend_from_slice(&url[len..]);
@@ -1199,7 +1216,9 @@ fn resolve_instead_of(url: &[u8], rewrites: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
 /// longest matching prefix and `<token>` is never written to disk or argv, no live
 /// `url.<base>.insteadOf` rule in repository, global or system configuration can redirect
 /// the fetch after lookup. All transport settings travel in the child environment rather
-/// than process arguments, so proxy credentials and URLs stay out of `argv`.
+/// than `git fetch` command-line arguments, so Sparkles omits the primary URL, proxy
+/// settings and secondary URLs from the `git fetch` process's `argv` (Git itself may still
+/// pass the effective primary URL to a transport helper it spawns).
 fn build_configured_fetch(
     remote: &ConfiguredRemote,
     fetch_from: &str,
@@ -1284,10 +1303,11 @@ fn build_configured_fetch(
 /// resolution) and transport variables are read once from a single configuration snapshot,
 /// and the fetch goes to a private remote defined only via `GIT_CONFIG_COUNT` environment
 /// variables, with a per-fetch random `insteadOf` pin. Git therefore never looks the URL
-/// up again as a remote name, sensitive settings never appear in process arguments, and a
-/// later change of the repository or `insteadOf` configuration cannot send the fetch
-/// elsewhere. A failure keeps git's exit status and withholds its standard error, which
-/// can name the configured URL.
+/// up again as a remote name, Sparkles omits the primary URL, proxy settings and secondary
+/// URLs from the `git fetch` command's process arguments (Git itself may still pass the
+/// effective primary URL to a transport helper it launches), and a later change of the
+/// repository or `insteadOf` configuration cannot send the fetch elsewhere. A failure keeps
+/// git's exit status and withholds its standard error, which can name the configured URL.
 fn fetch_ref(
     repo: &GitRepo,
     fetch_from: &str,
@@ -1333,6 +1353,58 @@ fn fetch_ref(
     }
 }
 
+/// Return whether `raw` (a filtered `git config -z --list` snapshot) contains any empty
+/// `remote.<remote>.url` entry.
+fn snapshot_has_empty_remote_url(raw: &[u8], remote: &str) -> bool {
+    let mut url_key = format!("remote.{remote}.url").into_bytes();
+    url_key.push(b'\n');
+    raw.split(|&b| b == 0)
+        .any(|entry| entry == url_key.as_slice())
+}
+
+/// Probe whether the running `git` binary resets `remote.<name>.url` on an empty value
+/// (Git >= 2.47) or appends every value including the empty string (Git < 2.47, such as
+/// Git 2.43.0).
+///
+/// Uses a fresh private remote name and self-pinned `insteadOf` tokens via
+/// `GIT_CONFIG_COUNT` so repository, global and system configuration cannot rewrite the
+/// probe tokens and no network transport is opened.
+fn probe_empty_url_resets(repo: &GitRepo, remote: &str) -> GitResult<bool> {
+    let probe_remote = format!("sparkles-url-probe-{}", Uuid::new_v4().simple());
+    let first_token = format!("sparkles-first-{}:", Uuid::new_v4().simple());
+    let last_token = format!("sparkles-last-{}:", Uuid::new_v4().simple());
+    let remote_url_key = OsString::from(format!("remote.{probe_remote}.url"));
+    let config_env = vec![
+        (remote_url_key.clone(), OsString::from(&first_token)),
+        (remote_url_key.clone(), OsString::new()),
+        (remote_url_key, OsString::from(&last_token)),
+        (
+            OsString::from(format!("url.{first_token}.insteadOf")),
+            OsString::from(&first_token),
+        ),
+        (
+            OsString::from(format!("url.{last_token}.insteadOf")),
+            OsString::from(&last_token),
+        ),
+    ];
+    let raw = repo.run_shown_with_config(
+        &["ls-remote", "--get-url", "--", &probe_remote],
+        &["ls-remote", "--get-url"],
+        &config_env,
+        1024,
+    )?;
+    let selected = raw.trim_ascii_end();
+    if selected == first_token.as_bytes() {
+        Ok(false)
+    } else if selected == last_token.as_bytes() {
+        Ok(true)
+    } else {
+        Err(GitError::InvalidConfig(format!(
+            "cannot determine git empty-URL semantics for remote {remote:?}"
+        )))
+    }
+}
+
 /// The resolved fetch configuration of `remote`, read from one `git config -z --list`
 /// snapshot while streaming past unrelated settings. A name with no configured URL is
 /// refused, and so is a raw or rewritten URL that is not an allowed fetch destination.
@@ -1345,10 +1417,19 @@ fn configured_remote(repo: &GitRepo, remote: &str) -> GitResult<ConfiguredRemote
         MAX_CONFIG_BYTES,
         Some(&repo.stop),
     )?;
-    parse_configured_remote(&raw, remote)
+    let empty_url_resets = if snapshot_has_empty_remote_url(&raw, remote) {
+        probe_empty_url_resets(repo, remote)?
+    } else {
+        false
+    };
+    parse_configured_remote(&raw, remote, empty_url_resets)
 }
 
-fn parse_configured_remote(raw: &[u8], remote: &str) -> GitResult<ConfiguredRemote> {
+fn parse_configured_remote(
+    raw: &[u8],
+    remote: &str,
+    empty_url_resets: bool,
+) -> GitResult<ConfiguredRemote> {
     let not_configured = || {
         GitError::InvalidConfig(format!(
             "{remote:?} is not a remote configured in the repository"
@@ -1392,7 +1473,7 @@ fn parse_configured_remote(raw: &[u8], remote: &str) -> GitResult<ConfiguredRemo
             }
             match var {
                 b"url" => {
-                    if value.is_empty() {
+                    if value.is_empty() && empty_url_resets {
                         urls.clear();
                     } else {
                         urls.push(value.to_vec());
@@ -1400,7 +1481,13 @@ fn parse_configured_remote(raw: &[u8], remote: &str) -> GitResult<ConfiguredRemo
                 }
                 b"proxy" => proxy = Some(value.to_vec()),
                 b"proxyauthmethod" => proxy_auth_method = Some(value.to_vec()),
-                b"uploadpack" => uploadpack = Some(value.to_vec()),
+                b"uploadpack" => {
+                    // Git retains the first `remote.<name>.uploadpack` entry and diagnoses
+                    // subsequent duplicates rather than overwriting the first value.
+                    if uploadpack.is_none() {
+                        uploadpack = Some(value.to_vec());
+                    }
+                }
                 b"vcs" => vcs = Some(value.to_vec()),
                 b"serveroption" => {
                     if value.is_empty() {
@@ -1471,8 +1558,42 @@ impl OutputSink for ByteLimitSink {
     }
 }
 
+const URL_INSTEAD_OF_SUFFIX: &[u8] = b".insteadof";
+const URL_INSTEAD_OF_MIN_LEN: usize = b"url..insteadof".len();
+const MAX_REMOTE_FETCH_VAR_LEN: usize = 15; // "proxyauthmethod".len()
+
+const _: () = {
+    assert!(URL_INSTEAD_OF_SUFFIX.len() == 10);
+    let mut i = 0;
+    while i < REMOTE_FETCH_VARS.len() {
+        assert!(REMOTE_FETCH_VARS[i].len() <= MAX_REMOTE_FETCH_VAR_LEN);
+        i += 1;
+    }
+};
+
+fn push_tail<const N: usize>(tail: &mut [u8; N], tail_len: &mut usize, bytes: &[u8]) {
+    if bytes.len() >= N {
+        tail.copy_from_slice(&bytes[bytes.len() - N..]);
+        *tail_len = N;
+    } else if *tail_len + bytes.len() <= N {
+        tail[*tail_len..*tail_len + bytes.len()].copy_from_slice(bytes);
+        *tail_len += bytes.len();
+    } else {
+        let keep = N - bytes.len();
+        let drop_n = *tail_len - keep;
+        tail.copy_within(drop_n..*tail_len, 0);
+        tail[keep..N].copy_from_slice(bytes);
+        *tail_len = N;
+    }
+}
+
 enum ConfigRecordState {
     Key,
+    OverflowUrlKey {
+        tail: [u8; 10],
+        tail_len: usize,
+        total_len: usize,
+    },
     KeepValue,
     Skip,
 }
@@ -1519,7 +1640,9 @@ fn is_relevant_config_key(key: &[u8], remote_prefix: &[u8]) -> bool {
     if let Some(var) = key.strip_prefix(remote_prefix) {
         return REMOTE_FETCH_VARS.contains(&var);
     }
-    key.starts_with(b"url.") && key.ends_with(b".insteadof") && key.len() >= b"url..insteadof".len()
+    key.starts_with(b"url.")
+        && key.ends_with(URL_INSTEAD_OF_SUFFIX)
+        && key.len() >= URL_INSTEAD_OF_MIN_LEN
 }
 
 impl OutputSink for ConfigFilterSink {
@@ -1528,8 +1651,12 @@ impl OutputSink for ConfigFilterSink {
             return false;
         }
         let min_check = self.remote_prefix.len().max(4);
+        let max_remote_key = self
+            .remote_prefix
+            .len()
+            .saturating_add(MAX_REMOTE_FETCH_VAR_LEN);
         while !chunk.is_empty() {
-            match self.state {
+            match &mut self.state {
                 ConfigRecordState::Skip => {
                     if let Some(nul) = chunk.iter().position(|&b| b == 0) {
                         chunk = &chunk[nul + 1..];
@@ -1555,6 +1682,39 @@ impl OutputSink for ConfigFilterSink {
                         break;
                     }
                 }
+                ConfigRecordState::OverflowUrlKey {
+                    tail,
+                    tail_len,
+                    total_len,
+                } => {
+                    let term = chunk.iter().position(|&b| b == b'\n' || b == 0);
+                    let prefix = match term {
+                        Some(i) => &chunk[..i],
+                        None => chunk,
+                    };
+                    if !prefix.is_empty() {
+                        *total_len = total_len.saturating_add(prefix.len());
+                        push_tail(tail, tail_len, prefix);
+                        chunk = &chunk[prefix.len()..];
+                        if term.is_none() {
+                            break;
+                        }
+                    }
+                    let delim = chunk[0];
+                    chunk = &chunk[1..];
+                    let is_relevant = *total_len >= URL_INSTEAD_OF_MIN_LEN
+                        && *tail_len == URL_INSTEAD_OF_SUFFIX.len()
+                        && tail.as_slice() == URL_INSTEAD_OF_SUFFIX;
+                    if is_relevant {
+                        self.over = true;
+                        return false;
+                    }
+                    self.state = if delim == b'\n' {
+                        ConfigRecordState::Skip
+                    } else {
+                        ConfigRecordState::Key
+                    };
+                }
                 ConfigRecordState::Key => {
                     let term = chunk.iter().position(|&b| b == b'\n' || b == 0);
                     let prefix = match term {
@@ -1572,9 +1732,28 @@ impl OutputSink for ConfigFilterSink {
                         continue;
                     }
                     if !prefix.is_empty() {
-                        if self.key_buf.len().saturating_add(prefix.len()) > self.max {
-                            self.over = true;
-                            return false;
+                        let new_len = self.key_buf.len().saturating_add(prefix.len());
+                        if self.key_buf.starts_with(b"url.") {
+                            let url_cap = self.max.saturating_sub(self.out.len());
+                            if new_len >= url_cap {
+                                // Keep only the bounded suffix until the delimiter arrives so
+                                // an oversized unrelated `url.<base>.<other>` key is skipped.
+                                let mut tail = [0u8; 10];
+                                let mut tail_len = 0;
+                                push_tail(&mut tail, &mut tail_len, &self.key_buf);
+                                let total_len = self.key_buf.len();
+                                self.key_buf.clear();
+                                self.state = ConfigRecordState::OverflowUrlKey {
+                                    tail,
+                                    tail_len,
+                                    total_len,
+                                };
+                                continue;
+                            }
+                        } else if new_len > max_remote_key {
+                            self.key_buf.clear();
+                            self.state = ConfigRecordState::Skip;
+                            continue;
                         }
                         self.key_buf.extend_from_slice(prefix);
                         chunk = &chunk[prefix.len()..];
@@ -4194,6 +4373,7 @@ mod tests {
         fn drop(&mut self) {
             if let Some(mut child) = self.child.take() {
                 let _ = fs::write(&self.release, "");
+                let _ = child.kill();
                 let _ = child.wait();
             }
         }
@@ -5314,5 +5494,489 @@ mod tests {
         )
         .unwrap();
         assert_eq!(quad_set(&dst), HashSet::from([a]));
+    }
+
+    /// Astra r6 1: equal-length `url.<base>.insteadOf` rewrites break ties by the order of
+    /// first appearance of `<base>` in `insteadOf` entries, matching Git's `make_rewrite`
+    /// grouping rather than individual entry order.
+    #[test]
+    fn r6_instead_of_tie_breaking_follows_git_base_order() {
+        let rewrites = vec![
+            (b"/first/".to_vec(), b"other:".to_vec()),
+            (b"/second/".to_vec(), b"base:".to_vec()),
+            (b"/first/".to_vec(), b"base:".to_vec()),
+        ];
+        assert_eq!(resolve_instead_of(b"base:path", &rewrites), b"/first/path");
+
+        let q_first = ground("http://example.org/r6-first", "http://example.org/1");
+        let q_second = ground("http://example.org/r6-second", "http://example.org/1");
+        let fixtures = tempfile::tempdir().unwrap();
+        let first_root = fixtures.path().join("first");
+        let second_root = fixtures.path().join("second");
+        let first_repo = first_root.join("repo");
+        let second_repo = second_root.join("repo");
+        fs::create_dir_all(&first_repo).unwrap();
+        fs::create_dir_all(&second_repo).unwrap();
+        exported(std::slice::from_ref(&q_first), &first_repo);
+        exported(std::slice::from_ref(&q_second), &second_repo);
+
+        // Case A: interleaved `[url]` sections where `/first/` appears first via another
+        // `insteadOf` prefix, then `/second/` and `/first/` both define `insteadOf = base:`.
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        run_git(repo.path(), &["remote", "add", "up", "base:repo"]).unwrap();
+        let mut cfg = fs::OpenOptions::new()
+            .append(true)
+            .open(repo.path().join(".git").join("config"))
+            .unwrap();
+        writeln!(
+            cfg,
+            "\n[url \"{}/\"]\n\tinsteadOf = other:\n[url \"{}/\"]\n\tinsteadOf = base:\n[url \"{}/\"]\n\tinsteadOf = base:",
+            first_root.display(),
+            second_root.display(),
+            first_root.display(),
+        )
+        .unwrap();
+        drop(cfg);
+
+        let git_url = run_git(repo.path(), &["ls-remote", "--get-url", "up"]).unwrap();
+        assert_eq!(git_url.trim(), first_repo.to_str().unwrap());
+
+        let (_d, dst) = open_temp_dataset();
+        import_git_ref(
+            &dst,
+            repo.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(quad_set(&dst), HashSet::from([q_first]));
+
+        // Case B: `pushInsteadOf` under `/first/` does not seed `insteadOf` base order, so
+        // `/second/` appears first for `insteadOf` and wins the tie.
+        let (_s2, _src2, repo2) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        run_git(repo2.path(), &["remote", "add", "up", "base:repo"]).unwrap();
+        let mut cfg2 = fs::OpenOptions::new()
+            .append(true)
+            .open(repo2.path().join(".git").join("config"))
+            .unwrap();
+        writeln!(
+            cfg2,
+            "\n[url \"{}/\"]\n\tpushInsteadOf = other:\n[url \"{}/\"]\n\tinsteadOf = base:\n[url \"{}/\"]\n\tinsteadOf = base:",
+            first_root.display(),
+            second_root.display(),
+            first_root.display(),
+        )
+        .unwrap();
+        drop(cfg2);
+
+        let git_url2 = run_git(repo2.path(), &["ls-remote", "--get-url", "up"]).unwrap();
+        assert_eq!(git_url2.trim(), second_repo.to_str().unwrap());
+
+        let (_d2, dst2) = open_temp_dataset();
+        import_git_ref(
+            &dst2,
+            repo2.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(quad_set(&dst2), HashSet::from([q_second]));
+    }
+
+    /// Astra r6 2: empty `remote.<name>.url` entries follow the running Git's selection
+    /// semantics (append on Git < 2.47 such as 2.43.0; reset on Git >= 2.47).
+    #[test]
+    fn r6_empty_remote_url_matches_running_git_semantics() {
+        // Pure parser checks covering both append (Git 2.43.0) and reset (Git >= 2.47).
+        let seq_first_empty_last =
+            b"remote.up.url\n/first\0remote.up.url\n\0remote.up.url\n/last\0";
+        let seq_first_empty = b"remote.up.url\n/first\0remote.up.url\n\0";
+        let seq_empty_last = b"remote.up.url\n\0remote.up.url\n/last\0";
+
+        assert_eq!(
+            parse_configured_remote(seq_first_empty_last, "up", false)
+                .unwrap()
+                .effective_url,
+            b"/first"
+        );
+        assert_eq!(
+            parse_configured_remote(seq_first_empty, "up", false)
+                .unwrap()
+                .effective_url,
+            b"/first"
+        );
+        assert!(matches!(
+            parse_configured_remote(seq_empty_last, "up", false),
+            Err(GitError::InvalidConfig(_))
+        ));
+
+        assert_eq!(
+            parse_configured_remote(seq_first_empty_last, "up", true)
+                .unwrap()
+                .effective_url,
+            b"/last"
+        );
+        assert!(matches!(
+            parse_configured_remote(seq_first_empty, "up", true),
+            Err(GitError::InvalidConfig(_))
+        ));
+        assert_eq!(
+            parse_configured_remote(seq_empty_last, "up", true)
+                .unwrap()
+                .effective_url,
+            b"/last"
+        );
+
+        let q_first = ground("http://example.org/r6-url-first", "http://example.org/1");
+        let q_last = ground("http://example.org/r6-url-last", "http://example.org/1");
+        let fixtures = tempfile::tempdir().unwrap();
+        let first = fixtures.path().join("first");
+        let last = fixtures.path().join("last");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&last).unwrap();
+        exported(std::slice::from_ref(&q_first), &first);
+        exported(std::slice::from_ref(&q_last), &last);
+        let first_str = first.to_str().unwrap();
+        let last_str = last.to_str().unwrap();
+
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        // Sequence 1: [/first, "", /last]
+        run_git(
+            repo.path(),
+            &["config", "--add", "remote.up1.url", first_str],
+        )
+        .unwrap();
+        run_git(repo.path(), &["config", "--add", "remote.up1.url", ""]).unwrap();
+        run_git(
+            repo.path(),
+            &["config", "--add", "remote.up1.url", last_str],
+        )
+        .unwrap();
+        // Sequence 2: [/first, ""]
+        run_git(
+            repo.path(),
+            &["config", "--add", "remote.up2.url", first_str],
+        )
+        .unwrap();
+        run_git(repo.path(), &["config", "--add", "remote.up2.url", ""]).unwrap();
+        // Sequence 3: ["", /last]
+        run_git(repo.path(), &["config", "--add", "remote.up3.url", ""]).unwrap();
+        run_git(
+            repo.path(),
+            &["config", "--add", "remote.up3.url", last_str],
+        )
+        .unwrap();
+
+        let git_up1 = run_git(repo.path(), &["ls-remote", "--get-url", "up1"]).unwrap();
+        let git_up1 = git_up1.trim();
+        let git_resets = if git_up1 == first_str {
+            false
+        } else if git_up1 == last_str {
+            true
+        } else {
+            panic!("unexpected git ls-remote --get-url output: {git_up1:?}");
+        };
+
+        // Sequence 1 must fetch the exact repository Git selects.
+        let (_d1, dst1) = open_temp_dataset();
+        import_git_ref(
+            &dst1,
+            repo.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up1".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        )
+        .unwrap();
+        let expected1 = if git_resets {
+            q_last.clone()
+        } else {
+            q_first.clone()
+        };
+        assert_eq!(quad_set(&dst1), HashSet::from([expected1]));
+
+        // Sequence 2: [/first, ""] fetches first when Git appends, refuses when Git resets.
+        let (_d2, dst2) = open_temp_dataset();
+        let res2 = import_git_ref(
+            &dst2,
+            repo.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up2".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        );
+        if git_resets {
+            assert!(matches!(res2, Err(GitError::InvalidConfig(_))), "{res2:?}");
+        } else {
+            res2.unwrap();
+            assert_eq!(quad_set(&dst2), HashSet::from([q_first]));
+        }
+
+        // Sequence 3: ["", /last] refuses empty primary when Git appends, fetches last when Git resets.
+        let (_d3, dst3) = open_temp_dataset();
+        let res3 = import_git_ref(
+            &dst3,
+            repo.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up3".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        );
+        if git_resets {
+            res3.unwrap();
+            assert_eq!(quad_set(&dst3), HashSet::from([q_last]));
+        } else {
+            assert!(matches!(res3, Err(GitError::InvalidConfig(_))), "{res3:?}");
+        }
+
+        // Exercise both probe outcomes through `configured_remote` regardless of the host's
+        // Git version by simulating a reset-supporting and non-resetting `git` wrapper.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct ResetGitProgram;
+            impl Drop for ResetGitProgram {
+                fn drop(&mut self) {
+                    TEST_GIT_PROGRAM.with(|p| *p.borrow_mut() = None);
+                }
+            }
+
+            let git_repo = GitRepo::open(repo.path(), DEFAULT_GIT_TIMEOUT).unwrap();
+            for (name, var, expected) in [
+                ("git-reset-probe", "GIT_CONFIG_VALUE_2", last_str),
+                ("git-append-probe", "GIT_CONFIG_VALUE_0", first_str),
+            ] {
+                let wrapper = fixtures.path().join(name);
+                fs::write(
+                    &wrapper,
+                    format!(
+                        "#!/bin/sh\nif [ \"$1\" = \"ls-remote\" ] && [ \"$2\" = \"--get-url\" ]; then\n  printf '%s\\n' \"${var}\"\n  exit 0\nfi\nexec git \"$@\"\n"
+                    ),
+                )
+                .unwrap();
+                fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+                let _reset = ResetGitProgram;
+                TEST_GIT_PROGRAM.with(|p| *p.borrow_mut() = Some(wrapper));
+                let cfg = configured_remote(&git_repo, "up1").unwrap();
+                assert_eq!(cfg.effective_url, expected.as_bytes());
+            }
+        }
+    }
+
+    /// Astra r6 3: repeated `remote.<name>.uploadpack` entries keep the first value like Git
+    /// rather than letting a later entry overwrite it.
+    #[cfg(unix)]
+    #[test]
+    fn r6_repeated_uploadpack_keeps_first_like_git() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let raw_two = b"remote.up.url\n/repo\0remote.up.uploadpack\n/first-up\0remote.up.uploadpack\n/second-up\0";
+        assert_eq!(
+            parse_configured_remote(raw_two, "up", false)
+                .unwrap()
+                .uploadpack,
+            Some(b"/first-up".to_vec())
+        );
+        let raw_empty_first =
+            b"remote.up.url\n/repo\0remote.up.uploadpack\n\0remote.up.uploadpack\n/second-up\0";
+        assert_eq!(
+            parse_configured_remote(raw_empty_first, "up", false)
+                .unwrap()
+                .uploadpack,
+            Some(Vec::new())
+        );
+
+        let q = ground("http://example.org/r6-uploadpack", "http://example.org/1");
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        let fixtures = tempfile::tempdir().unwrap();
+        let upstream = fixtures.path().join("upstream");
+        fs::create_dir_all(&upstream).unwrap();
+        exported(std::slice::from_ref(&q), &upstream);
+
+        let marker1 = fixtures.path().join("first-ran");
+        let marker2 = fixtures.path().join("second-ran");
+        let up1 = fixtures.path().join("upload-pack-first");
+        let up2 = fixtures.path().join("upload-pack-second");
+        for (script, marker) in [(&up1, &marker1), (&up2, &marker2)] {
+            fs::write(
+                script,
+                format!(
+                    "#!/bin/sh\ntouch '{}'\nexec git upload-pack \"$@\"\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        run_git(
+            repo.path(),
+            &["remote", "add", "up", upstream.to_str().unwrap()],
+        )
+        .unwrap();
+        run_git(
+            repo.path(),
+            &[
+                "config",
+                "--add",
+                "remote.up.uploadpack",
+                up1.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        run_git(
+            repo.path(),
+            &[
+                "config",
+                "--add",
+                "remote.up.uploadpack",
+                up2.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let (_d, dst) = open_temp_dataset();
+        import_git_ref(
+            &dst,
+            repo.path(),
+            &GitImportOptions {
+                fetch_remote: Some("up".into()),
+                require_configured_remote: true,
+                ..ff_opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(quad_set(&dst), HashSet::from([q]));
+        assert!(marker1.exists(), "first uploadpack wrapper did not run");
+        assert!(
+            !marker2.exists(),
+            "second uploadpack wrapper must not override first"
+        );
+    }
+
+    /// Astra r6 5: oversized unrelated keys starting with `url.` (such as
+    /// `url.<long>.pushinsteadof`) or `remote.<name>.` do not trip `ConfigFilterSink`'s cap,
+    /// while an oversized relevant `url.<long>.insteadof` key still trips the cap.
+    #[test]
+    fn r6_config_filter_sink_skips_oversized_unrelated_url_keys() {
+        let long = "a".repeat(200);
+        let mut input = Vec::new();
+        input.extend_from_slice(format!("url.{long}.pushinsteadof\nignored\0").as_bytes());
+        input.extend_from_slice(format!("url.{long}.pushinsteadof\0").as_bytes());
+        input.extend_from_slice(format!("remote.up.{long}\nignored\0").as_bytes());
+        input.extend_from_slice(b"url.insteadof\nshort-not-relevant\0");
+        input.extend_from_slice(b"remote.up.url\n/ok\0");
+
+        // Whole-buffer push with small cap (64 < 200).
+        let mut sink = ConfigFilterSink::new("up", 64);
+        assert!(sink.push(&input));
+        assert_eq!(sink.into_bytes(), b"remote.up.url\n/ok\0");
+
+        // 1-byte chunk push with small cap (64 < 200).
+        let mut sink_1b = ConfigFilterSink::new("up", 64);
+        for b in &input {
+            assert!(sink_1b.push(std::slice::from_ref(b)));
+        }
+        assert_eq!(sink_1b.into_bytes(), b"remote.up.url\n/ok\0");
+
+        // An oversized *relevant* `url.<long>.insteadof` key MUST still trip the cap.
+        let relevant_over = format!("url.{long}.insteadof\nfoo\0");
+        let mut sink_over = ConfigFilterSink::new("up", 64);
+        assert!(!sink_over.push(relevant_over.as_bytes()));
+
+        let mut sink_over_1b = ConfigFilterSink::new("up", 64);
+        let mut tripped = false;
+        for b in relevant_over.as_bytes() {
+            if !sink_over_1b.push(std::slice::from_ref(b)) {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(
+            tripped,
+            "oversized relevant url.<long>.insteadof must trip cap"
+        );
+    }
+
+    /// Astra r6 6: dropping `OwnedHelper` terminates and reaps the owned helper promptly even
+    /// when the peer never connects and the helper is still blocked in `accept()`.
+    #[cfg(unix)]
+    #[test]
+    fn r6_owned_helper_drop_terminates_helper_blocked_in_accept() {
+        const ROLE: &str = "SPARKLES_TEST_ACCEPT_DROP_ROLE";
+        const DIR: &str = "SPARKLES_TEST_ACCEPT_DROP_DIR";
+        let name = concat!(
+            module_path!(),
+            "::r6_owned_helper_drop_terminates_helper_blocked_in_accept"
+        )
+        .split_once("::")
+        .unwrap()
+        .1;
+        if std::env::var(ROLE).as_deref() == Ok("helper") {
+            let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
+            // SAFETY: setsid takes no arguments and only changes this process.
+            unsafe {
+                libc::setsid();
+            }
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("sock")).unwrap();
+            fs::write(dir.join("helper.pid"), std::process::id().to_string()).unwrap();
+            // Block waiting for a peer that never connects.
+            let _ = listener.accept();
+            std::process::exit(0);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::env::current_exe().unwrap();
+        let helper_child = Command::new(&me)
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(ROLE, "helper")
+            .env(DIR, dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let helper_pid = helper_child.id() as libc::pid_t;
+        let guard = OwnedHelper {
+            child: Some(helper_child),
+            release: dir.path().join("release"),
+        };
+
+        let ready = dir.path().join("helper.pid");
+        let until = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(Instant::now() < until, "helper did not reach accept()");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Drop the guard without connecting to the socket or calling `wait_reaped`.
+        let started = Instant::now();
+        drop(guard);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "OwnedHelper drop hung: {:?}",
+            started.elapsed()
+        );
+        // SAFETY: signal 0 only probes whether the reaped helper PID still exists.
+        let alive = unsafe { libc::kill(helper_pid, 0) };
+        assert_eq!(alive, -1, "helper PID {helper_pid} survived guard drop");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 }

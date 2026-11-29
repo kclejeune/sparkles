@@ -16049,7 +16049,7 @@ is relative to that directory and must be a repository's top level, and `fetchRe
 must name a remote that the operator configured in that repository. A name that is not
 one of its remotes is refused, even when a directory or URL has that spelling. The fetch resolves the remote's effective URL and transport settings from the
 configuration snapshot it reads and pins them through Git's environment rather than
-process arguments, so a relative URL that matches another remote's name still names a
+`git fetch` process arguments, so a relative URL that matches another remote's name still names a
 directory and later configuration or URL rewrite changes cannot redirect the fetch. Every repository under
 the directory is visible to each dataset administrator who configures a remote, so an
 operator who serves several tenants gives each one its own server or keeps their
