@@ -1634,6 +1634,69 @@ pub(super) fn push_clause_admitted<S: Sink>(
 
 const _: () = assert!(std::mem::size_of::<Stored>() <= 64);
 
+/// An entry of a bucket that the search for a clause that subsumes a new one reads
+/// ([`Store::by_last`] and [`Store::empty`]): the clause's id with a copy of its signature
+/// and a hint that it is dead (item 712). The search skips an entry whose signature has a
+/// bit that the new clause's lacks, or whose hint says dead, without reading the clause.
+/// The hint is set only on a clause that is dead, and the search still reads
+/// [`Stored::dead`] when the hint says live, so a hint that was not set costs a read and
+/// never changes an answer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cand {
+    sig: u64,
+    id: u32,
+    dead: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Cand>() == 16);
+
+impl Cand {
+    /// Whether the entry's clause may subsume a clause whose signature is `sig`.
+    #[inline]
+    fn may_subsume(self, sig: u64) -> bool {
+        !self.dead && self.sig & !sig == 0
+    }
+}
+
+/// Sets the dead hint of clause `id`, whose body is `body` and head is `head`, in the
+/// bucket that holds it. A bucket holds its ids in increasing order, since each insertion
+/// appends the next id.
+fn hint_dead(
+    by_last: &mut FxHashMap<Lit, Vec<Cand>>,
+    by_anchor: &mut FxHashMap<Lit, Vec<Cand>>,
+    empty: &mut [Cand],
+    body: &[Lit],
+    head: &[Lit],
+    id: u32,
+) {
+    match head.last() {
+        Some(l) => {
+            if let Some(b) = by_last.get_mut(l)
+                && let Ok(k) = b.binary_search_by_key(&id, |e| e.id)
+            {
+                b[k].dead = true;
+            }
+        }
+        None => {
+            if let Ok(k) = empty.binary_search_by_key(&id, |e| e.id) {
+                empty[k].dead = true;
+                return;
+            }
+            if !by_anchor.is_empty() {
+                for l in body {
+                    if let Some(b) = by_anchor.get_mut(l)
+                        && let Ok(k) = b.binary_search_by_key(&id, |e| e.id)
+                    {
+                        b[k].dead = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A clause of a context's store.
 #[derive(Clone)]
 pub struct Stored {
@@ -1851,17 +1914,17 @@ pub struct Store {
     by_lit: FxHashMap<Lit, Vec<u32>>,
     /// every clause by the last literal of its head, which is the most specific, for
     /// whether a new one is subsumed
-    by_last: FxHashMap<Lit, Vec<u32>>,
+    by_last: FxHashMap<Lit, Vec<Cand>>,
     /// the clauses with an empty head that [`Store::by_anchor`] does not hold: those with
     /// an empty body too, and every clause with an empty head that a store inserted while
     /// [`anchor_contradictions`] was off
-    empty: Vec<u32>,
+    empty: Vec<Cand>,
     /// the clauses with an empty head and a nonempty body, each under one literal of its
     /// body, its anchor ([`Store::anchor`]), for whether a new clause is subsumed (item
     /// 1525). A clause `B → ⊥` subsumes a clause only when `B` is in that clause's body, so
     /// its anchor is there too, and the search reads only the buckets of the new clause's
     /// body literals
-    by_anchor: FxHashMap<Lit, Vec<u32>>,
+    by_anchor: FxHashMap<Lit, Vec<Cand>>,
     /// exact heap bytes owned by this store across `clauses`, `c.lits`, `queue`, `preds`,
     /// `empty`, all index maps and their inner vectors, `multi`, and `terms`
     owned_bytes: usize,
@@ -1920,7 +1983,7 @@ impl Store {
                 .sum::<usize>()
             + self.queue.capacity() * std::mem::size_of::<std::cmp::Reverse<(u32, u32)>>()
             + self.preds.capacity() * std::mem::size_of::<u32>()
-            + self.empty.capacity() * std::mem::size_of::<u32>()
+            + self.empty.capacity() * std::mem::size_of::<Cand>()
             + map_vec_bytes(&self.by_x)
             + map_vec_bytes(&self.by_f)
             + map_vec_bytes(&self.by_succ)
@@ -1962,6 +2025,42 @@ impl Store {
         self.queue.len()
     }
 
+    /// Asserts item 712's layout of the buckets that the search for a subsuming clause
+    /// reads: every clause has one entry, in [`Store::empty`] when its head is empty and in
+    /// the bucket of its last head literal otherwise, each bucket's ids increase, an entry
+    /// carries its clause's signature, and an entry whose hint says dead is a dead clause's.
+    #[cfg(test)]
+    pub(super) fn check_cands(&self) {
+        let mut seen = vec![0u8; self.clauses.len()];
+        let mut bucket = |key: Option<Lit>, b: &[Cand]| {
+            assert!(b.windows(2).all(|w| w[0].id < w[1].id), "{key:?} unsorted");
+            for e in b {
+                let s = &self.clauses[e.id as usize];
+                assert_eq!(s.c.head().last().copied(), key, "{} under {key:?}", e.id);
+                assert_eq!(e.sig, s.sig, "{} signature", e.id);
+                assert!(!e.dead || s.dead, "{} hinted dead but live", e.id);
+                seen[e.id as usize] += 1;
+            }
+        };
+        bucket(None, &self.empty);
+        for b in self.by_anchor.values() {
+            bucket(None, b);
+        }
+        for (l, b) in &self.by_last {
+            bucket(Some(*l), b);
+        }
+        assert!(seen.iter().all(|&n| n == 1), "a clause without one entry");
+    }
+
+    /// Whether a live clause of the store subsumes `(body, head)`, by a scan of every
+    /// clause, which [`Store::subsumed_parts`] must answer the same as.
+    #[cfg(test)]
+    fn subsumed_by_every(&self, body: &[Lit], head: &[Lit]) -> bool {
+        self.clauses
+            .iter()
+            .any(|s| !s.dead && subset(s.c.body(), body) && subset(s.c.head(), head))
+    }
+
     /// Whether a live clause of the store is the unit `→ l`, and one the root delivered when
     /// `fact` is set (item 1406).
     ///
@@ -1973,10 +2072,10 @@ impl Store {
     /// upgrades change `fact` in place. A live unit `→ l` is therefore always the last entry
     /// of `by_last[l]`.
     pub(super) fn holds_unit(&self, l: Lit, fact: bool) -> bool {
-        let Some(&last) = self.by_last.get(&l).and_then(|ids| ids.last()) else {
+        let Some(last) = self.by_last.get(&l).and_then(|ids| ids.last()) else {
             return false;
         };
-        let s = &self.clauses[last as usize];
+        let s = &self.clauses[last.id as usize];
         !s.dead && s.c.body().is_empty() && s.c.head() == [l] && (!fact || s.fact)
     }
 
@@ -2026,26 +2125,34 @@ impl Store {
     #[cfg(test)]
     pub(super) fn check_anchor_layout(&self) {
         let mut seen = vec![0u8; self.clauses.len()];
-        for &i in &self.empty {
+        for e in &self.empty {
             assert!(
-                self.clauses[i as usize].c.head().is_empty(),
-                "{i} in the list"
+                self.clauses[e.id as usize].c.head().is_empty(),
+                "{} in the list",
+                e.id
             );
-            seen[i as usize] += 1;
+            seen[e.id as usize] += 1;
         }
         for (l, ids) in &self.by_anchor {
-            for &i in ids {
-                let c = &self.clauses[i as usize].c;
-                assert!(c.head().is_empty(), "{i} under {l:?} has a head");
-                assert!(c.body().contains(l), "{i} is under {l:?} outside its body");
-                seen[i as usize] += 1;
+            for e in ids {
+                let c = &self.clauses[e.id as usize].c;
+                assert!(c.head().is_empty(), "{} under {l:?} has a head", e.id);
+                assert!(
+                    c.body().contains(l),
+                    "{} is under {l:?} outside its body",
+                    e.id
+                );
+                seen[e.id as usize] += 1;
             }
         }
         for (i, s) in self.clauses.iter().enumerate() {
             let want = u8::from(s.c.head().is_empty());
             assert_eq!(seen[i], want, "clause {i} is held {} times", seen[i]);
             if s.c.head().is_empty() && s.c.body().is_empty() {
-                assert!(self.empty.contains(&(i as u32)), "the empty clause {i}");
+                assert!(
+                    self.empty.iter().any(|e| e.id == i as u32),
+                    "the empty clause {i}"
+                );
             }
         }
         assert_eq!(self.bytes(), self.scan_bytes());
@@ -2059,10 +2166,12 @@ impl Store {
 
     /// [`Store::subsumed_parts`] by the indexes.
     fn subsumed_indexed(&self, body: &[Lit], head: &[Lit], sig: u64) -> bool {
-        let check = |ids: &[u32]| {
-            ids.iter().any(|&i| {
-                let s = &self.clauses[i as usize];
-                s.sig & !sig == 0 && !s.dead && subset(s.c.body(), body) && subset(s.c.head(), head)
+        let check = |ids: &[Cand]| {
+            ids.iter().any(|&e| {
+                e.may_subsume(sig) && {
+                    let s = &self.clauses[e.id as usize];
+                    !s.dead && subset(s.c.body(), body) && subset(s.c.head(), head)
+                }
             })
         };
         #[cfg(test)]
@@ -2102,7 +2211,7 @@ impl Store {
             || head.iter().any(|l| {
                 self.by_last
                     .get(l)
-                    .is_some_and(|ids| ids.iter().any(|&i| ok(&self.clauses[i as usize])))
+                    .is_some_and(|ids| ids.iter().any(|e| ok(&self.clauses[e.id as usize])))
             })
     }
 
@@ -2147,14 +2256,16 @@ impl Store {
         sig: u64,
         read: &mut dyn FnMut(usize) -> bool,
     ) -> Option<bool> {
-        let check = |ids: &[u32], read: &mut dyn FnMut(usize) -> bool| -> Option<bool> {
-            for &i in ids {
+        let check = |ids: &[Cand], read: &mut dyn FnMut(usize) -> bool| -> Option<bool> {
+            for &e in ids {
                 if !read(1) {
                     return None;
                 }
-                let s = &self.clauses[i as usize];
-                if s.sig & !sig == 0
-                    && !s.dead
+                if !e.may_subsume(sig) {
+                    continue;
+                }
+                let s = &self.clauses[e.id as usize];
+                if !s.dead
                     && subset_with(s.c.body(), body, read)?
                     && subset_with(s.c.head(), head, read)?
                 {
@@ -2280,6 +2391,14 @@ impl Store {
                         if sig & !s.sig == 0 && !s.dead && c.subsumes(&s.c) {
                             s.dead = true;
                             retire_x_succ(s, self.terms.as_deref_mut());
+                            hint_dead(
+                                &mut self.by_last,
+                                &mut self.by_anchor,
+                                &mut self.empty,
+                                s.c.body(),
+                                s.c.head(),
+                                i,
+                            );
                         }
                     }
                 }
@@ -2287,20 +2406,33 @@ impl Store {
             None => {
                 #[cfg(test)]
                 anchor_probe::inserted_empty_head(c.body().len(), self.clauses.len());
-                for s in &mut self.clauses {
+                for (i, s) in self.clauses.iter_mut().enumerate() {
                     if sig & !s.sig == 0 && !s.dead && c.subsumes(&s.c) {
                         s.dead = true;
                         retire_x_succ(s, self.terms.as_deref_mut());
+                        hint_dead(
+                            &mut self.by_last,
+                            &mut self.by_anchor,
+                            &mut self.empty,
+                            s.c.body(),
+                            s.c.head(),
+                            i as u32,
+                        );
                     }
                 }
             }
         }
         let id = self.clauses.len() as u32;
         let mut delta = c.lits.len() * std::mem::size_of::<Lit>();
+        let cand = Cand {
+            sig,
+            id,
+            dead: false,
+        };
         match c.head().last() {
             None => match self.anchor(c.body()) {
-                None => delta += vec_push_delta(&mut self.empty, id),
-                Some(a) => delta += map_vec_push(&mut self.by_anchor, a, id),
+                None => delta += vec_push_delta(&mut self.empty, cand),
+                Some(a) => delta += map_vec_push(&mut self.by_anchor, a, cand),
             },
             Some(&l) => {
                 // `holds_unit` reads only the last entry, so a live unit `→ l` never has a
@@ -2310,13 +2442,13 @@ impl Store {
                     self.by_last
                         .get(&l)
                         .and_then(|ids| ids.last())
-                        .is_none_or(|&i| {
-                            let s = &self.clauses[i as usize];
+                        .is_none_or(|e| {
+                            let s = &self.clauses[e.id as usize];
                             s.dead || !s.c.body().is_empty() || s.c.head() != [l]
                         }),
                     "a clause is appended after a live unit of its by_last bucket"
                 );
-                delta += map_vec_push(&mut self.by_last, l, id);
+                delta += map_vec_push(&mut self.by_last, l, cand);
             }
         }
         for &l in c.head() {
@@ -2430,8 +2562,8 @@ impl Store {
             .fold(0u64, |s, l| s | l.sig_bit());
         if self.subsumed_parts(&body, &head, sig) {
             if unit_fact && let Some(ids) = self.by_last.get(&head[0]) {
-                for &i in ids {
-                    let s = &mut self.clauses[i as usize];
+                for e in ids {
+                    let s = &mut self.clauses[e.id as usize];
                     if !s.dead && s.c.body().is_empty() && s.c.head() == head.as_slice() {
                         s.fact = true;
                         if root_id.is_some() {
@@ -2939,6 +3071,14 @@ impl Store {
                 if !s.dead {
                     s.dead = true;
                     retire_x_succ(s, self.terms.as_deref_mut());
+                    hint_dead(
+                        &mut self.by_last,
+                        &mut self.by_anchor,
+                        &mut self.empty,
+                        s.c.body(),
+                        s.c.head(),
+                        i,
+                    );
                 }
             }
         }
@@ -4271,6 +4411,58 @@ mod tests {
         assert!(s.holds_unit(l, false));
         assert!(!s.holds_unit(l, true));
         assert!(!s.holds_unit(Lit::x(101), false));
+        s.check_cands();
+    }
+
+    /// Item 712: the search for a subsuming clause, which skips entries by their copied
+    /// signature and dead hint, answers as a scan of every clause does, through backward
+    /// subsumption, retired heads, empty heads, and dead flags that a test sets on the
+    /// clause alone, which leave the hint live.
+    #[test]
+    fn the_subsumption_buckets_answer_as_a_scan_of_every_clause() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..40 {
+            let mut s = Store::default();
+            let mut subsumed = 0;
+            for _ in 0..200 {
+                let lits = |n: u64, next: &mut dyn FnMut(u64) -> u64| -> Vec<Lit> {
+                    (0..n).map(|_| Lit::x(next(12) as u32 + 1)).collect()
+                };
+                // the empty clause would subsume every later one, so a clause with an
+                // empty head has a body
+                let nh = next(4);
+                let nb = next(3) + u64::from(nh == 0);
+                let body = lits(nb, &mut next);
+                let head = lits(nh, &mut next);
+                let c = Clause::new(body, head);
+                let want = s.subsumed_by_every(c.body(), c.head());
+                assert_eq!(s.subsumed(&c, c.sig()), want, "round {round}");
+                let added = s.add(c).is_some();
+                assert_eq!(added, !want, "round {round}");
+                subsumed += usize::from(want);
+                match next(20) {
+                    0 => s.kill_head(Lit::x(next(12) as u32 + 1)),
+                    1 if !s.clauses.is_empty() => {
+                        let i = next(s.clauses.len() as u64) as usize;
+                        s.clauses[i].dead = true;
+                    }
+                    _ => {}
+                }
+                s.check_cands();
+                assert_eq!(s.bytes(), s.scan_bytes());
+            }
+            assert!(subsumed > 0, "round {round} subsumed nothing");
+            assert!(
+                s.clauses.iter().any(|c| c.dead),
+                "round {round} killed nothing"
+            );
+        }
     }
 
     #[test]

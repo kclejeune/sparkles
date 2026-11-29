@@ -2845,6 +2845,39 @@ releases of it among the final files, `ore_ont_16847` and `ore_ont_9024`, halve 
 and `ore_ont_3258` derives 12 fewer conclusions with the same work. No other file changes
 its work, stored clauses, conclusions or outcome.
 
+### Subsumption buckets and single-premise products
+
+Roadmap item 712 keeps each clause's signature and a dead hint in the buckets that the
+disjunctive rules search for a subsuming clause, and folds a product of single premises
+in place. The comparisons ran on Boat worker `bx_uz85wsny`, an 8-vCPU sandbox, with
+release builds of `el_classify` from one checkout. The base is `e45808db`, the bucket
+change alone is `30244447`, and the two changes together are `fdddefc2`. Each comparison
+ran six rounds in the order base, change, change, base. Each run is the median
+classification of 15 repetitions, three for ore_ont_5438 and one for the larger files.
+A ratio is the median of the rounds' paired ratios, and the range that of the rounds.
+Instructions are one process's count under `perf stat` over the same repetitions. Boat
+timings are approximate, and an Intel host decides the changes.
+
+| File, one thread | Bucket change against the base | Both changes against the bucket change | Both changes against the base |
+|---|---|---|---|
+| ore_ont_12141, BioTop | 1.012, 1.009 to 1.042, instructions +0.4% | 0.965, 0.938 to 0.990, −3.5% | 0.982, 0.956 to 1.005, −3.1% |
+| ore_ont_6485 | 1.015, 1.008 to 1.022 | 0.954, 0.889 to 1.013, −6.1% | 0.945, 0.939 to 0.957, −5.7% |
+| ore_ont_5438 | 0.992, 0.965 to 1.024, −2.1% | 0.985, 0.966 to 1.041, −0.7% | 0.993, 0.983 to 1.005, −2.9% |
+| ore_ont_15491 | 1.029, 1.002 to 1.071, +1.2% | 1.001, 0.966 to 1.047, −1.0% | not timed |
+
+Two runs of the base binary on BioTop give a ratio of 1.001, with rounds from 0.985 to
+1.061. On one thread the taxonomies, the Tier D work, the stored clauses and the
+conclusions of all three builds are equal on ore_ont_12141, 6485, 15491, 4897, 6423, 5438,
+14817, 16680 and 6952. ore_ont_14817 passes its bound in every build with the same
+20,275,376 conclusions. ore_ont_13103 was compared on one thread against a build of the
+same changes whose source differs from `fdddefc2` in formatting and in the place of two
+items, with equal taxonomies and work. On four threads `fdddefc2` and the base give equal
+taxonomies on ore_ont_15491, 4897, 6423, 13103 and 14817, whose work varies between
+parallel runs as the base's own does. The four-thread comparisons of BioTop, ore_ont_6485
+and ore_ont_5438 against the base used that other build, with equal taxonomies. On this
+worker four threads take BioTop longer than one, so those timings mostly show the
+admission lock that roadmap item 1650 follows and are not given here.
+
 ### Range universals that the links cover
 
 Roadmap item 693 leaves out the universal restriction on `owl:Thing` of a range of a

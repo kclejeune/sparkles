@@ -95,6 +95,15 @@ conclusions on one thread with the same taxonomy. Level 4 of `SPARKLES_HORN_RULE
 the new default, level 3 filters only the realness of a link's source, and level 2 keeps
 the earlier notifications for comparison.
 
+### Subsumption buckets and single-premise products in the disjunctive rules
+
+The buckets that the disjunctive rules read to find a clause that subsumes a new one
+keep each clause's signature and a hint that it is dead, so the search skips most
+entries without reading the clause. Each entry grows from 4 to 16 bytes. A product
+whose lists each hold one premise builds its single conclusion in place without the
+copies and records of the general steps. On BioTop, ore_ont_12141 of the ORE 2015 DL
+sample, the two changes remove 3.1% of the instructions of a one-thread run.
+
 ### Universal restriction lookup on ordinary edges
 
 The disjunctive OWL classifier skips processed clause holders that cannot

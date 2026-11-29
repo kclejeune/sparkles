@@ -4783,6 +4783,20 @@ fn fold<S: Sink, D: Deriver>(
     // LIFO drop always frees the buffers before releasing their reservation, including on
     // panic unwind from a caller callback.
     let mut guard = Guard::new(out);
+    if single_fits(lists) {
+        return fold_single(
+            ix,
+            st,
+            lists,
+            base,
+            rule,
+            root,
+            trace,
+            prune_tautologies,
+            &mut guard,
+            deriver,
+        );
+    }
     let mut acc_lits = lits_bytes(&base);
     let init_need = SIDE.saturating_add(acc_lits);
     if !guard.ensure_admitted(init_need) {
@@ -5078,6 +5092,153 @@ fn fold<S: Sink, D: Deriver>(
         }
     }
     // `acc` has been consumed and dropped; `guard` drops here and releases its reservation.
+    true
+}
+
+/// Whether [`fold`] derives the product of `lists` with [`fold_single`]: every list holds
+/// one premise, and the premises of the lists after the first hold at most
+/// `size_of::<Side>()` bytes of literals. [`fold_single`] grows the base by every
+/// premise before it removes repeats, so its peak is the base's buffers and the union's
+/// length before deduplication. [`fold`]'s first step admits the base, a slot of its list
+/// of sides and the union of the base with the first premise before it goes on, and the
+/// bound on the later premises keeps the peak of [`fold_single`] within that admission.
+/// A product whose later premises repeat many literals therefore takes [`fold`]'s steps,
+/// which remove repeats after every list (item 712).
+fn single_fits(lists: &[Vec<Side>]) -> bool {
+    const SIDE: usize = std::mem::size_of::<Side>();
+    if lists.len() > FOLD_PRUNE || !lists.iter().all(|l| l.len() == 1) {
+        return false;
+    }
+    let mut later = 0usize;
+    for l in lists.iter().skip(1) {
+        let n = (l[0].0.len() + l[0].1.len()) * std::mem::size_of::<Lit>();
+        later = match later.checked_add(n) {
+            Some(b) if b <= SIDE => b,
+            _ => return false,
+        };
+    }
+    true
+}
+
+/// [`fold`] of a product whose lists each hold one premise (item 712), when
+/// [`single_fits`] admits it. Such a product has one choice, the union of `base` with
+/// every premise, which this builds in `base`'s own vectors, without the copies, the
+/// record and the lists of [`fold`]'s steps. The conclusion is the one [`fold`] derives,
+/// and the run's bounds are checked at the same choices, one for each list and one for
+/// the conclusion. `guard` is charged with the vectors at their grown size, and with the
+/// old buffers too while they grow, and a union that repeats literals is moved to buffers
+/// of its length before the deriver takes it. The charge at entry is never below the slot that
+/// [`fold`]'s entry charges, so that a product without literals still meets the bounds
+/// that a nonzero charge checks, such as a stepped run's local bound on its work.
+#[allow(clippy::too_many_arguments)]
+fn fold_single<S: Sink, D: Deriver>(
+    ix: &Index,
+    st: &mut State,
+    lists: &[Vec<Side>],
+    mut base: Side,
+    rule: &'static str,
+    root: bool,
+    trace: bool,
+    prune_tautologies: bool,
+    guard: &mut Guard<'_, S>,
+    deriver: &D,
+) -> bool {
+    const LIT: usize = std::mem::size_of::<Lit>();
+    let held = |s: &Side| (s.0.capacity() + s.1.capacity()) * LIT;
+    let Some((nb, nh, peak)) = (|| {
+        let (nb, nh) = lists
+            .iter()
+            .try_fold((base.0.len(), base.1.len()), |(b, h), l| {
+                Some((b.checked_add(l[0].0.len())?, h.checked_add(l[0].1.len())?))
+            })?;
+        let peak = nb
+            .checked_add(nh)?
+            .checked_mul(LIT)?
+            .checked_add(held(&base))?
+            .max(std::mem::size_of::<Side>());
+        Some((nb, nh, peak))
+    })() else {
+        guard.speculative_overflow();
+        mark_interrupted(st);
+        return false;
+    };
+    if !guard.ensure_admitted(peak) {
+        mark_interrupted(st);
+        return false;
+    }
+    base.0.reserve_exact(nb - base.0.len());
+    base.1.reserve_exact(nh - base.1.len());
+    guard.release_to(held(&base));
+    for l in lists {
+        if guard.stopped() {
+            mark_interrupted(st);
+            return false;
+        }
+        base.0.extend_from_slice(&l[0].0);
+        base.1.extend_from_slice(&l[0].1);
+        st.dl_choices += 1;
+        if st.dl_choices as usize >= PRODUCT_POLL {
+            st.dl_choices = 0;
+            if !guard.go_on() {
+                mark_interrupted(st);
+                return false;
+            }
+        }
+    }
+    base.0.sort_unstable();
+    base.0.dedup();
+    base.1.sort_unstable();
+    base.1.dedup();
+    if prune_tautologies && tautological_rooted_union(ix, &base, &guard.dl().lits) {
+        if guard.stopped() {
+            mark_interrupted(st);
+            return false;
+        }
+        #[cfg(test)]
+        shadow_tautological_union(ix, st, &base, guard.dl(), deriver);
+        st.dl_choices += 1;
+        if st.dl_choices as usize >= PRODUCT_POLL {
+            st.dl_choices = 0;
+            if !guard.go_on() {
+                mark_interrupted(st);
+                return false;
+            }
+        }
+        return true;
+    }
+    // a union that repeats literals moves to buffers of its length before delivery, as
+    // fold's steps make each candidate from the union without repeats, so that the
+    // conclusion's charge while the deriver stores it is no larger than fold's
+    if base.0.len() < base.0.capacity() || base.1.len() < base.1.capacity() {
+        let Some(need) = (base.0.len() + base.1.len())
+            .checked_mul(LIT)
+            .and_then(|n| n.checked_add(held(&base)))
+        else {
+            guard.speculative_overflow();
+            mark_interrupted(st);
+            return false;
+        };
+        if !guard.ensure_admitted(need) {
+            mark_interrupted(st);
+            return false;
+        }
+        base.0.shrink_to_fit();
+        base.1.shrink_to_fit();
+        guard.release_to(held(&base));
+    }
+    emit(ix, st, base, rule, root, trace, guard, deriver);
+    if guard.stopped() {
+        mark_interrupted(st);
+        return false;
+    }
+    st.dl_choices += 1;
+    if st.dl_choices as usize >= PRODUCT_POLL {
+        st.dl_choices = 0;
+        if !guard.go_on() {
+            mark_interrupted(st);
+            return false;
+        }
+    }
     true
 }
 
@@ -11171,6 +11332,267 @@ mod tests {
         assert_eq!(out.work, 0);
     }
 
+    /// Item 712: a product whose lists each hold one premise derives once the union of its
+    /// base and premises, sorted and without repeats, as [`fold`]'s steps do. It counts one
+    /// choice for each list and one for its conclusion, and it releases what it charged,
+    /// also when a budget too small for the union stops it before it derives.
+    #[test]
+    fn a_product_of_single_premises_derives_their_union() {
+        let lit = |a: Ex| Lit::x(a);
+        let lists = vec![
+            vec![(vec![lit(9)], vec![lit(3), lit(1)])],
+            vec![side(&[2, 3])],
+            vec![(vec![lit(9), lit(8)], vec![lit(5)])],
+        ];
+        struct Collect(std::cell::RefCell<Vec<Side>>);
+        impl Deriver for Collect {
+            fn derive<S: Sink>(&self, _: &Index, _: &mut State, s: Side, _: &mut S) {
+                self.0.borrow_mut().push(s);
+            }
+        }
+        let ix = index();
+        let mut st = State::default();
+        let derive = Collect(std::cell::RefCell::new(Vec::new()));
+        let mut out = Charges::default();
+        let base = (vec![lit(7)], vec![lit(4)]);
+        assert!(fold(
+            &ix, &mut st, &lists, base, "test", false, false, &mut out, &derive
+        ));
+        let got = derive.0.into_inner();
+        let want = (
+            vec![lit(7), lit(8), lit(9)],
+            vec![lit(1), lit(2), lit(3), lit(4), lit(5)],
+        );
+        assert_eq!(got, vec![want]);
+        assert_eq!(st.dl_choices as usize, lists.len() + 1);
+        assert!(out.reserved > 0);
+        assert_eq!(out.reserved, out.released);
+        // the general steps give the same conclusion when one list holds the premise twice
+        let mut twice = lists.clone();
+        let again = twice[1][0].clone();
+        twice[1].push(again);
+        let mut out = Charges::default();
+        let derive = Collect(std::cell::RefCell::new(Vec::new()));
+        assert!(fold(
+            &ix,
+            &mut State::default(),
+            &twice,
+            (vec![lit(7)], vec![lit(4)]),
+            "test",
+            false,
+            false,
+            &mut out,
+            &derive
+        ));
+        assert_eq!(derive.0.into_inner(), got);
+        // a budget below the union's bytes stops the product with nothing derived
+        let mut st = State::default();
+        let mut out = Charges {
+            budget: Some(16),
+            ..Charges::default()
+        };
+        let derive = Collect(std::cell::RefCell::new(Vec::new()));
+        assert!(!fold(
+            &ix,
+            &mut st,
+            &lists,
+            (vec![lit(7)], vec![lit(4)]),
+            "test",
+            false,
+            false,
+            &mut out,
+            &derive
+        ));
+        assert!(derive.0.into_inner().is_empty());
+        assert_eq!(out.reserved, out.released);
+    }
+
+    /// Item 712: a product of single premises whose later premises repeat the literals of
+    /// the first takes [`fold`]'s steps, which remove the repeats after every list, so a
+    /// budget that those steps fit in derives its conclusion. Growing the base by all 64
+    /// premises of 64 literals before removing repeats would ask for 32 KiB.
+    #[test]
+    fn a_product_of_repeated_single_premises_fits_the_steps_budget() {
+        let lits: Vec<Ex> = (1..=64).collect();
+        let lists: Vec<Vec<Side>> = (0..64).map(|_| vec![side(&lits)]).collect();
+        assert!(!single_fits(&lists));
+        let mut out = Charges {
+            budget: Some(8 * 1024),
+            ..Charges::default()
+        };
+        let got = folded(&lists, &mut out);
+        assert_eq!(got, vec![side(&lits).1]);
+        assert_eq!(out.reserved, out.released);
+    }
+
+    /// Item 712: a product of single premises whose first premise repeats the base delivers
+    /// its conclusion in buffers of the union's length, as [`fold`]'s steps do, so that a
+    /// deriver that stores it within a budget that fits those steps also fits the fast
+    /// fold. The base and the first premise hold the same 256 literals and the second
+    /// premise none, and the deriver asks for 12 KiB under a 15 KiB budget, which the
+    /// buffers grown for 512 literals would pass.
+    #[test]
+    fn a_product_of_single_premises_delivers_its_union_without_repeats() {
+        struct Store12(std::cell::Cell<Option<bool>>);
+        impl Deriver for Store12 {
+            fn derive<S: Sink>(&self, _: &Index, _: &mut State, s: Side, out: &mut S) {
+                assert_eq!(s.1.len(), 256);
+                let ok = out.admit_data(12 * 1024);
+                if ok {
+                    out.release_data(12 * 1024);
+                }
+                self.0.set(Some(ok));
+            }
+        }
+        let ix = index();
+        let lits: Vec<Ex> = (1..=256).collect();
+        let fast = vec![vec![side(&lits)], vec![side(&[])]];
+        // a second copy of the empty premise keeps the same product on fold's steps
+        let general = vec![vec![side(&lits)], vec![side(&[]), side(&[])]];
+        assert!(single_fits(&fast));
+        assert!(!single_fits(&general));
+        for (case, lists) in [("fast", &fast), ("general", &general)] {
+            let mut out = Charges {
+                budget: Some(15 * 1024),
+                ..Charges::default()
+            };
+            let derive = Store12(std::cell::Cell::new(None));
+            assert!(
+                fold(
+                    &ix,
+                    &mut State::default(),
+                    lists,
+                    side(&lits),
+                    "test",
+                    false,
+                    false,
+                    &mut out,
+                    &derive
+                ),
+                "{case}"
+            );
+            assert_eq!(derive.0.get(), Some(true), "{case}: the deriver's charge");
+            assert_eq!(out.reserved, out.released, "{case}");
+        }
+    }
+
+    /// Item 712: a product of single premises without literals charges its entry as
+    /// [`fold`]'s entry does, so that a run past its bound before the product's next check
+    /// of the bounds stops at the product instead of deriving its empty conclusion.
+    #[test]
+    fn an_empty_single_product_meets_the_bound_at_entry() {
+        struct Count(std::cell::Cell<usize>);
+        impl Deriver for Count {
+            fn derive<S: Sink>(&self, _: &Index, _: &mut State, _: Side, _: &mut S) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let ix = index();
+        let lists = vec![vec![(Vec::new(), Vec::new())]];
+        assert!(single_fits(&lists));
+        let mut st = State::default();
+        let derive = Count(std::cell::Cell::new(0));
+        let mut out = Charges {
+            limit: Some(0),
+            work: 1,
+            ..Charges::default()
+        };
+        assert!(!fold(
+            &ix,
+            &mut st,
+            &lists,
+            (Vec::new(), Vec::new()),
+            "test",
+            false,
+            false,
+            &mut out,
+            &derive
+        ));
+        assert_eq!(derive.0.get(), 0, "the empty conclusion was derived");
+        assert!(st.interrupted);
+        assert_eq!(out.reserved, out.released);
+    }
+
+    /// A sink that admits every reservation, answers `go_on` with `go`, and answers
+    /// `stopped` true from its `stop_at`-th question on.
+    #[derive(Default)]
+    struct Gate {
+        reserved: usize,
+        released: usize,
+        go: bool,
+        stop_at: Option<usize>,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl Sink for Gate {
+        fn send(&mut self, _: Ex, _: Concl) {}
+        fn me(&mut self, _: Concl) {}
+        fn reserve_data(&mut self, bytes: usize) -> bool {
+            self.reserved += bytes;
+            true
+        }
+        fn release_data(&mut self, bytes: usize) {
+            self.released += bytes;
+        }
+        fn go_on(&self) -> bool {
+            self.go
+        }
+        fn stopped(&self) -> bool {
+            let n = self.asked.get() + 1;
+            self.asked.set(n);
+            self.stop_at.is_some_and(|k| n >= k)
+        }
+    }
+
+    /// Item 712: [`fold_single`] stops between its lists when a check of the bounds at
+    /// [`PRODUCT_POLL`] choices refuses, or when the run is stopped, without deriving, with
+    /// the context marked interrupted and its charge released.
+    #[test]
+    fn a_product_of_single_premises_stops_between_its_lists() {
+        struct Count(std::cell::Cell<usize>);
+        impl Deriver for Count {
+            fn derive<S: Sink>(&self, _: &Index, _: &mut State, _: Side, _: &mut S) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let ix = index();
+        let lists = vec![vec![side(&[1])], vec![side(&[2])]];
+        assert!(single_fits(&lists));
+        // the first list's choice reaches the poll, which refuses
+        let polled = Gate::default();
+        // the run stops before the second list, below the poll interval
+        let stopped = Gate {
+            go: true,
+            stop_at: Some(2),
+            ..Gate::default()
+        };
+        for (case, mut out, choices) in [("poll", polled, PRODUCT_POLL - 1), ("stop", stopped, 0)] {
+            let mut st = State {
+                dl_choices: choices as _,
+                ..State::default()
+            };
+            let derive = Count(std::cell::Cell::new(0));
+            assert!(
+                !fold(
+                    &ix,
+                    &mut st,
+                    &lists,
+                    side(&[]),
+                    "test",
+                    false,
+                    false,
+                    &mut out,
+                    &derive
+                ),
+                "{case}"
+            );
+            assert_eq!(derive.0.get(), 0, "{case}: derived");
+            assert!(st.interrupted, "{case}");
+            assert!(out.reserved > 0, "{case}");
+            assert_eq!(out.reserved, out.released, "{case}");
+        }
+    }
+
     /// The unions of a wide product's steps before the last count as derived conclusions
     /// for the run's bound once they pass [`FOLD_PRUNE`], so that a bounded run does not
     /// build them unbounded.
@@ -11566,7 +11988,13 @@ mod tests {
     #[test]
     fn a_product_charges_its_wide_steps_and_releases_what_they_drop() {
         let wide: Vec<Ex> = (10..10 + RECORD_SLACK as Ex).collect();
-        let lists = vec![vec![side(&wide)], vec![side(&[1])], vec![side(&[2])]];
+        // the second list holds its premise twice, which keeps the product on the steps
+        // that a product of single premises skips ([`fold_single`])
+        let lists = vec![
+            vec![side(&wide)],
+            vec![side(&[1]), side(&[1])],
+            vec![side(&[2])],
+        ];
         let mut out = Charges::default();
         let got = folded(&lists, &mut out);
         assert_eq!(got.len(), 1);
