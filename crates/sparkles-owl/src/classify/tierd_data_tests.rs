@@ -1806,3 +1806,56 @@ fn the_probe_holds_no_copy_of_the_definitions() {
         }
     }
 }
+
+/// The probe's view keeps nothing that grows with the number of definitions it matches,
+/// on a run that goes on past a probe that refuses the attempt for an individual, under
+/// the caller's limit and the pool's grant alone (roadmap item 1388).
+#[test]
+fn the_probe_keeps_nothing_per_matching_definition() {
+    use super::numeric::tests::measure;
+    let left = |n: usize, pool: bool| {
+        let mut body = String::from(
+            "SubClassOf(:K ObjectMinCardinality(0 :r DataSomeValuesFrom(:d xsd:integer)))\n\
+             ClassAssertion(:A :i)\n",
+        );
+        body.push_str(UNION);
+        for i in 0..n {
+            body.push_str(&format!(
+                "\nDatatypeDefinition(:t{i} DatatypeRestriction(xsd:integer xsd:maxInclusive \"{i}\"^^xsd:integer))"
+            ));
+        }
+        let ax = axioms(&body);
+        let all: Vec<&AxiomKind> = ax.iter().collect();
+        let cap = 1usize << 30;
+        let granted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g = granted.clone();
+        let mut l = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        if pool {
+            l.charge = Some(std::sync::Arc::new(move |n| {
+                g.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n <= cap
+            }));
+        } else {
+            l.max_memory = Some(cap);
+        }
+        super::DEFS_VIEW.with(|v| v.set(None));
+        let mut sat = fresh(Opts::default());
+        let (res, _) = measure(|| sat.saturate(&all, None, &l));
+        res.unwrap();
+        assert!(!sat.dl_data_last, "{n}: {:?}", sat.dl_data_why);
+        let (before, after) = super::DEFS_VIEW
+            .with(|v| v.take())
+            .expect("the probe builds the view");
+        after.saturating_sub(before)
+    };
+    for pool in [false, true] {
+        let one = left(1, pool);
+        let wide = left(2000, pool);
+        assert!(
+            wide <= one + 1024,
+            "pool {pool}: {wide} bytes stay after the view of 2,000 definitions, {one} after one"
+        );
+    }
+}

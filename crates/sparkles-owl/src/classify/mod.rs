@@ -8936,13 +8936,14 @@ impl Saturation {
         // every axiom and puts on the checker, are not empty and read that definition
         // (roadmap item 1388). A probe without a checker component of its own builds them
         // as the attempt would, only when a definition asks and the probe can ask for an
-        // attempt, and keeps only the definitions that match, so the components and their
-        // copies of the definitions are gone before their charge is released.
+        // attempt, and keeps only whether a definition matches, so the components and their
+        // copies of the definitions are gone before their charge is released and nothing
+        // that follows the number of definitions outlives it.
         #[cfg(test)]
         let probe_on = !self.dl_data_no_probe;
         #[cfg(not(test))]
         let probe_on = true;
-        let attempt_takes: Vec<&AxiomKind> = if self.dl_data == DataMode::Probe
+        let attempt_takes = if self.dl_data == DataMode::Probe
             && probe_on
             && limits.tierd_data
             && reduction.is_none()
@@ -8967,34 +8968,27 @@ impl Saturation {
             // have answered without them
             let takes = match dt_comps(axioms, axioms, &budget, limits) {
                 Ok((comps, defs, guard)) => {
-                    let takes = if comps.is_empty() {
-                        Vec::new()
-                    } else {
-                        candidates
-                            .iter()
-                            .copied()
-                            .filter(|k| match k {
-                                AxiomKind::DatatypeDefinition(d, r) => {
-                                    !crate::vocab::is_reserved(d.as_str())
-                                        && defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
-                                }
-                                _ => false,
-                            })
-                            .collect()
-                    };
+                    let takes = !comps.is_empty()
+                        && candidates.iter().any(|k| match k {
+                            AxiomKind::DatatypeDefinition(d, r) => {
+                                !crate::vocab::is_reserved(d.as_str())
+                                    && defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
+                            }
+                            _ => false,
+                        });
                     drop(defs);
                     drop(comps);
                     drop(guard);
                     takes
                 }
-                Err(Error::Memory { .. }) => Vec::new(),
+                Err(Error::Memory { .. }) => false,
                 Err(e) => return Err(e),
             };
             #[cfg(test)]
             DEFS_VIEW.with(|v| v.set(Some((live_before, numeric::tests::sample().live))));
             takes
         } else {
-            Vec::new()
+            false
         };
         let data_candidates = self.dl_data == DataMode::Probe
             && candidates.iter().any(|k| {
@@ -9012,7 +9006,9 @@ impl Saturation {
                                     && !crate::vocab::is_reserved(d.as_str())
                                     && run.defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
                             }
-                            None => attempt_takes.contains(k),
+                            // whether any definition matches, which answers for each
+                            // definition since the gate asks whether any candidate counts
+                            None => attempt_takes,
                         },
                         _ => true,
                     }
