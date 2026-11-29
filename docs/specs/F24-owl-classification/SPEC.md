@@ -2043,22 +2043,29 @@ one-thread costs on GO and EL-only `ore_ont_10951`. The
 gives the stages, controls and evidence.
 
 Item 1025 then measured where the Horn rules with individuals derive more than the EL
-rules on `ore_ont_4510`. Of 898 thousand extra conclusions on one thread, 463 thousand are
-realness notifications, 61 thousand are the at-most restriction that every context reads
-from `owl:Thing`, 14 thousand are singular contexts, and most of the rest are universal
-restrictions and repeated subsumers. The Horn rules now send realness only where R7 can
-read it, as the [Horn rules with individuals](#the-horn-rules-with-individuals) describe.
-On one thread `ore_ont_4510` applies 1.76 against 2.04 million conclusions and a
-classification takes 4.7% fewer instructions. On a Boat worker the four
+rules on `ore_ont_4510`. Of 898 thousand extra conclusions on one thread, 463 thousand
+are realness notifications, 61 thousand are the at-most restriction that every context
+reads from `owl:Thing`, 14 thousand are singular contexts, and most of the rest are
+universal restrictions and repeated subsumers. The Horn rules now send realness only
+where R7 can read it, as the [Horn rules with
+individuals](#the-horn-rules-with-individuals) describe. On one thread `ore_ont_4510`
+applies 1.76 against 2.04 million conclusions and a classification takes 4.5% fewer
+instructions than a base built in the same state. On a Boat worker the four
 assertion-heavy files classify in 0.95 to 0.97 times the base's time on one thread and
 near the same time on four. The 206 development files that both builds classify give the
 same taxonomies on one and four threads, and 600 generated Horn ontologies with nominals
 and the 1,350 input ontologies among the classifier's test fixtures give the same
-taxonomies on one and eight threads.
-A narrower propagation of singular contexts measured no faster and was reverted. Item
-1620 follows the at-most restriction from `owl:Thing` and the other extra subsumers, and
-item 1621 repeats the timings on `atlas`. The
-[benchmark report](../../benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules-with-individuals)
+taxonomies on one and eight threads. A review then found that a chain composes links
+without the realness of their source, which can reach the context only along another
+link, and the first version dropped that realness when the other link's role was
+uncounted. The index now sends realness along every role when a chain's result is a
+counted role. A generated family of 300 such ontologies, on which the first version and
+level 2 gave different taxonomies in 51 cases, gives the same taxonomies at every level
+with the fix, and the four files keep their conclusions. A narrower propagation of
+singular contexts measured no faster and was reverted. Item 1620 follows the at-most
+restriction from `owl:Thing` and the other extra subsumers, and item 1025 stays open
+until item 1621 repeats the timings on `atlas`. The [benchmark
+report](../../benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules-with-individuals)
 gives the attribution, the levels and the evidence.
 
 Item 693 reduces the automata by which a run with the Horn rules unfolds its universal
@@ -3598,20 +3605,27 @@ whose core was scheduled when that context was initialized.
 
 **Realness where R7 reads it.** R7 is the only rule that reads which predecessors of a
 context are real, and it reads only the predecessors that an at-most restriction `≤1 S.B`
-of the context counts, through a backward link by a role whose inverse is under `S`. Every
-at-most restriction that a context can hold is an expression of the index, so the index
-lists the roles that none of its restrictions counts in this way, and a link by such a
-role carries no `RealBack`. A link by any other role carries it as before, from the rule
-of an existential restriction and from the Horn rules when a real context makes the link,
-and from the context when it becomes real, in the saturation and in a world. A context
-that stands for the same element as the successor takes the backward link with its role,
-and the realness of the link's source with it, so R7 reads the same pairs there. A run of
-the Horn rules over an index with individuals makes `owl:Thing` and every individual real
-as it initializes their contexts, and a context is initialized before it applies a
-conclusion, so in that saturation the rule of an existential restriction sends them no
-`Real`. A world and a run of the EL rules over the index still send it, since a world can
-reach an individual that the global saturation never initialized and makes it real only
-then. Neither change removes a conclusion that a rule reads.
+of the context counts, through a backward link by a role whose inverse is under `S`. R7
+keeps that a predecessor is real by the predecessor alone, so the fact that one link
+brings serves every counted link from the same source. Every at-most restriction that a
+context can hold is an expression of the index, so the index lists the roles that none of
+its restrictions counts in this way, and a link by such a role carries no `RealBack`. A
+link by any other role carries it as before, from the rule of an existential restriction
+and from the Horn rules when a real context makes the link, and from the context when it
+becomes real, in the saturation and in a world. A context that stands for the same
+element as the successor takes the backward link with its role, and the realness of the
+link's source with it, and a loop's own member is counted through the context's loops.
+A link that a chain composes carries no realness of its source, which can then arrive
+only along another link from the same source, possibly by an uncounted role. When the
+result of a composition is a role that a restriction counts, the index therefore keeps
+no list, and every link carries `RealBack` as before. A chain can reach a counted role
+through an inclusion of the top property under the restriction's role, which the check
+that the restriction's role is simple does not see. A run of the Horn rules over an index
+with individuals makes `owl:Thing` and every individual real as it initializes their
+contexts, and a context is initialized before it applies a conclusion, so in that
+saturation the rule of an existential restriction sends them no `Real`. A world and a run
+of the EL rules over the index still send it, since a world can reach an individual that
+the global saturation never initialized and makes it real only then.
 
 `SPARKLES_HORN_RULES` selects the comparison level. Level 0 uses the earlier
 rule bodies. Level 1 adds guarded R7 and reads restrictions without copying

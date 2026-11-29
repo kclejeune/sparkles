@@ -95,7 +95,10 @@ pub struct HornIx {
     /// restriction of the index. R7 reads that a predecessor is real only for a
     /// predecessor that a restriction counts, so a context with an instance does not tell
     /// a successor linked by such a role (roadmap item 1025). A role past the end of the
-    /// table counts as one that a restriction may count.
+    /// table counts as one that a restriction may count. R7 keeps that a predecessor is
+    /// real by the predecessor alone, and a link that a chain composes carries no
+    /// realness, so the table is empty, and every role counts, when the result of a
+    /// composition is a role that a restriction counts.
     pub uncounted: Vec<bool>,
 }
 

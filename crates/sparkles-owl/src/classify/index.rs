@@ -3705,7 +3705,7 @@ impl Index {
         if let Some(h) = &ax.horn {
             // the run takes the Horn rules only when one can fire: without universals,
             // at-most restrictions, loops or role clashes the EL rules derive all
-            let hi = horn_index(ax, h, it, &mut ix, &mut b, &mut told);
+            let hi = horn_index(ax, h, it, &mut ix, &mut b, &mut told, stop)?;
             let fires = !ix.roles.clash.is_empty()
                 || !ix.roles.reflexive.is_empty()
                 || it
@@ -4374,7 +4374,8 @@ fn horn_index(
     ix: &mut Index,
     b: &mut Builder,
     told: &mut Vec<(Ex, Ex)>,
-) -> super::horn::HornIx {
+    stop: &dyn Fn() -> bool,
+) -> Result<super::horn::HornIx, Halt> {
     let roles = &ix.roles;
     // the roles of the links the saturation creates: those of the positive existential
     // restrictions, and the inverses of those that an at-most restriction on an inverse
@@ -4703,40 +4704,69 @@ fn horn_index(
     dead.sort_unstable();
     dead.dedup();
     dead.shrink_to_fit();
-    // the roles whose links no at-most restriction counts from the successor's side,
-    // which R7 alone would read the realness of the predecessor through (item 1025): a
-    // link by `r` is counted when the inverse of `r`, or a role above it, is the role of
-    // an at-most restriction, which a table of those roles answers as the links' table
-    // above does
-    let mut most_role: Vec<bool> = Vec::new();
-    for n in &it.nodes {
-        if let Node::AtMost1(s, _) = *n {
-            if most_role.len() <= s as usize {
-                most_role.resize(s as usize + 1, false);
-            }
-            most_role[s as usize] = true;
-        }
-    }
-    let is_most = |s: Role| most_role.get(s as usize).copied().unwrap_or(false);
-    let roles = &ix.roles;
-    let uncounted: Vec<bool> = (0..roles.sup.len().max(roles.inv.len()) as Role)
-        .map(|r| {
-            !roles.inv(r).is_some_and(|i| {
-                is_most(i)
-                    || roles
-                        .sup
-                        .get(i as usize)
-                        .is_some_and(|v| v.iter().any(|&s| is_most(s)))
-            })
-        })
-        .collect();
-    super::horn::HornIx {
+    let uncounted = uncounted_roles(&ix.roles, counts, !most.is_empty(), stop)?;
+    Ok(super::horn::HornIx {
         flags,
         base: it.nodes.len() as Ex,
         dominate: false,
         dead,
         uncounted,
+    })
+}
+
+/// For each role, whether no at-most restriction counts a predecessor linked by it
+/// (roadmap item 1025), which [`super::horn::HornIx::uncounted`] keeps. A link by `r` is
+/// counted when the inverse of `r`, or a role above it, is a role that `counts` answers
+/// for, the role of an at-most restriction. R7 keeps the realness of a predecessor by the
+/// predecessor alone, and a link that a chain composes carries none, so when the result
+/// of a composition is a counted role the realness of its source may come only along an
+/// uncounted link, and the table is empty, so that every role counts. Without at-most
+/// restrictions, which `any` says, no role counts. The scan reads the superrole lists and
+/// the composition table, which can grow with the square of the roles, and polls `stop`
+/// every [`POLL_WORK`] steps.
+fn uncounted_roles(
+    roles: &Roles,
+    counts: impl Fn(Role) -> bool,
+    any: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<bool>, Halt> {
+    let n = roles.sup.len().max(roles.inv.len());
+    if !any {
+        return Ok(vec![true; n]);
     }
+    let mut work = 0usize;
+    let mut tick = |w: usize| -> Result<(), Halt> {
+        let before = work;
+        work += w;
+        if before / POLL_WORK != work / POLL_WORK && stop() {
+            return Err(Halt::Stopped);
+        }
+        Ok(())
+    };
+    let mut v = Vec::with_capacity(n);
+    for r in 0..n as Role {
+        let counted = match roles.inv(r) {
+            Some(i) => {
+                let sup = roles.sup.get(i as usize).map_or(&[][..], |l| l.as_slice());
+                tick(1 + sup.len())?;
+                counts(i) || sup.iter().any(|&s| counts(s))
+            }
+            None => {
+                tick(1)?;
+                false
+            }
+        };
+        v.push(!counted);
+    }
+    // a role past the end of the table counts
+    let counts_back = |t: Role| !v.get(t as usize).copied().unwrap_or(false);
+    for results in roles.comp.values() {
+        tick(1 + results.len())?;
+        if results.iter().any(|&t| counts_back(t)) {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(v)
 }
 
 /// For each role, whether a role of `v` is under it, the roles of `v` included. The table
@@ -6554,5 +6584,98 @@ mod minimal_roles_tests {
         drop((refire2, guard2));
         it2.ranges.end();
         assert_eq!(cap2.retained_storage().1, 0);
+    }
+}
+
+#[cfg(test)]
+mod uncounted_roles_tests {
+    use super::{Halt, POLL_WORK, Role, Roles, uncounted_roles};
+    use std::cell::Cell;
+
+    /// Roles 0 and 1 are each other's inverses, as are 2 and 3, and 1 is under 4, the
+    /// role of the only at-most restriction.
+    fn roles() -> Roles {
+        Roles {
+            sup: vec![vec![0], vec![1, 4], vec![2], vec![3], vec![4]],
+            inv: vec![1, 0, 3, 2, super::NO_ROLE],
+            ..Roles::default()
+        }
+    }
+
+    #[test]
+    fn a_link_counts_when_its_inverse_is_under_an_at_most_role() {
+        let r = roles();
+        let t = uncounted_roles(&r, |s| s == 4, true, &|| false).unwrap();
+        assert_eq!(t, vec![false, true, true, true, true]);
+        let none = uncounted_roles(&r, |s| s == 4, false, &|| false).unwrap();
+        assert_eq!(
+            none,
+            vec![true; 5],
+            "without at-most restrictions no link counts"
+        );
+    }
+
+    #[test]
+    fn a_chain_whose_result_counts_makes_every_role_count() {
+        let mut r = roles();
+        // a chain composes into 2, whose inverse 3 is under no at-most role
+        r.comp.insert((2, 2), vec![2]);
+        let t = uncounted_roles(&r, |s| s == 4, true, &|| false).unwrap();
+        assert_eq!(
+            t,
+            vec![false, true, true, true, true],
+            "an uncounted result keeps the table"
+        );
+        // and one composes into 0, whose inverse 1 is under 4
+        r.comp.insert((2, 3), vec![0]);
+        let t = uncounted_roles(&r, |s| s == 4, true, &|| false).unwrap();
+        assert!(t.is_empty(), "a counted result empties the table");
+        // a result past the end of the table counts
+        r.comp.remove(&(2, 3));
+        r.comp.insert((3, 3), vec![Role::MAX - 2]);
+        assert!(
+            uncounted_roles(&r, |s| s == 4, true, &|| false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_scan_polls_the_stop_over_many_roles_and_chains() {
+        let n = POLL_WORK as Role;
+        let mut r = Roles {
+            sup: (0..n).map(|i| vec![i]).collect(),
+            inv: (0..n).map(|i| i ^ 1).collect(),
+            ..Roles::default()
+        };
+        let polls = Cell::new(0usize);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            true
+        };
+        assert_eq!(
+            uncounted_roles(&r, |s| s == 0, true, &stop),
+            Err(Halt::Stopped)
+        );
+        assert_eq!(polls.get(), 1, "the role scan polled");
+        // few roles and many chains: the composition table's scan polls too
+        r.sup.truncate(2);
+        r.inv.truncate(2);
+        for i in 0..n {
+            // results that no restriction counts, so that the scan reads every entry
+            r.comp.insert((i, i), vec![0]);
+        }
+        polls.set(0);
+        assert_eq!(
+            uncounted_roles(&r, |s| s == 0, true, &stop),
+            Err(Halt::Stopped)
+        );
+        assert_eq!(polls.get(), 1, "the composition scan polled");
+        assert!(
+            uncounted_roles(&r, |s| s == 0, true, &|| false)
+                .unwrap()
+                .len()
+                == 2
+        );
     }
 }

@@ -5,13 +5,14 @@
 ### Realness only where R7 reads it
 
 The Horn rules with individuals send the realness of a link's source only along a role
-that an at-most restriction of the index can count. In the global saturation the rule of
-an existential restriction no longer sends `owl:Thing` and the individuals the realness
-of a predecessor, since the saturation makes them real when it initializes them. On
-`ore_ont_4510` the rules apply 1.76 against 2.04 million conclusions on one thread with
-the same taxonomy. Level 4 of `SPARKLES_HORN_RULES` is the new default, level 3 filters
-only the realness of a link's source, and level 2 keeps the earlier notifications for
-comparison.
+that an at-most restriction of the index can count, and along every role when a property
+chain composes into such a role, since a composed link carries no realness. In the
+global saturation the rule of an existential restriction no longer sends `owl:Thing` and
+the individuals the realness of a predecessor, since the saturation makes them real when
+it initializes them. On `ore_ont_4510` the rules apply 1.76 against 2.04 million
+conclusions on one thread with the same taxonomy. Level 4 of `SPARKLES_HORN_RULES` is
+the new default, level 3 filters only the realness of a link's source, and level 2 keeps
+the earlier notifications for comparison.
 
 ### Universal restriction lookup on ordinary edges
 

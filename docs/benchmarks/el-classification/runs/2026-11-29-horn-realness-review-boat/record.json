@@ -1,0 +1,63 @@
+{
+  "suite": "horn-realness-review",
+  "item": 1025,
+  "host": "Boat bx_zx96ejd8, 8 vCPU AMD EPYC, 16 GB; no timings decide anything here",
+  "source": {
+    "reviewed": "86223126a04f5bd957dd7164093e047077400c2e",
+    "fix": "the follow-up commit of 86223126 that adds uncounted_roles, its tests and the regression test; builds.txt names each binary's tree as 86223126 plus its uncommitted diff"
+  },
+  "binaries_sha256": {
+    "base (e45808db)": "01c03411f94ba805cb6243116ac24eb3ea916f1fd2971f7fc6625ce800006cd2",
+    "fin (1d82d008, before the fix)": "e191350488f579c8cb3dd13b9acfce37c51df5daedb0af7234eb0fc374e83c34",
+    "fix (first build of the fix, counts passed by reference)": "de6cee5b1ac1dbf640d359f65c8b356a56601263efdfeabadbf8309ac5d1856e",
+    "fix-da (fix with CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true)": "b31eeb34e4db80b2da31141073115a68dc60a2483e077592bd377b14cd889a75",
+    "fix2 (the committed tree, counts passed by value as clippy asks)": "c933eb757f7a79523718892c96077e288bbe8bb4d7ebd0d3693ad770d60ae46d",
+    "base-r (e45808db rebuilt after the other builds)": "2164205889afc3acce7d331ccf88dc2d692d82ea6d1a714b1d762f3bea800941",
+    "head-r (the follow-up commit rebuilt after base-r)": "5acd53d3ade8f8bb31fc1ef08c382839b6cd9763b99a7302095be1dd76e4ba37"
+  },
+  "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -p sparkles-owl --example el_classify on the worker. failfirst.sh runs the regression test r7_reads_the_realness_of_the_source_of_a_composed_link_that_an_at_most_restriction_counts at SPARKLES_HORN_RULES 2, 3, 4 and unset. gen-chain.py.txt writes the composed-link family (300, seed 1025, genchain-files.sha256.txt). The sweeps use the scripts of the earlier record (gsweep.sh, sweep.sh, fsweep.sh, cmp.py) and compare sorted taxonomy hash, tier, completeness and one-thread conclusions.",
+  "results": {
+    "regression_at_86223126": "level 2 Inconsistent; levels 3, 4 and default Consistent; Horn tier, nothing excluded",
+    "regression_with_fix": "Inconsistent at every level",
+    "family_fin_level2_vs_default": "51 of 300 ontologies (102 of 600 pairs) give different taxonomies",
+    "family_fix2_level2_vs_default": "600 of 600 pairs equal",
+    "family_base_vs_fix2": "600 of 600 pairs equal",
+    "family_fix_vs_fix_da": "600 of 600 pairs equal, no assertion failed",
+    "dev_base_vs_fix2": "410 pairs equal; ore_ont_9881 and ore_ont_7192 (5 GiB) fail in both; 51 files with fewer conclusions, the same as fin",
+    "ore_ont_7192_13GiB": "same hash 116564162182aa0f and 80,566,604 conclusions on 1 and 4 threads",
+    "gen692_gen1025_base_vs_fix2": "600 and 600 pairs equal",
+    "fixtures_base_vs_fix2": "2,700 input pairs equal; 2,518 reference files rejected by both",
+    "conclusions_nine_files": "fix2 equals fin at the default and at levels 2 and 3",
+    "instructions_ore_ont_4510": "fix2 within 0.04% of fin per classification",
+    "level5_against_level4": "timeC.summary-against-level4.txt from the raw rounds timeC-raw.tar.gz: medians 0.957 to 1.019, rounds on both sides of 1 everywhere",
+    "build_state": "Release builds depend on the state of the build directory: the first release build of a state is about 59.2 MB (base 01c03411, and fix-head afe4baee built after the test suite) and later ones about 57.4 MB (base-r, fin, fix2, head-r). base-r counts within 0.03% of fin per classification on ore_ont_16444 and equal on ore_ont_10073, against +0.5% and -1.2% for base; head-r takes 0.955 times base-r's instructions on ore_ont_4510 (instructions-build-state.txt, rebuild.log.txt)."
+  },
+  "files_sha256": {
+    "builds.txt": "e7ff788c33a63442c297b1764fc84abe37dbce1253150d186e4767cfb90f7fea",
+    "chainB2.log.txt": "dbe912f2d05269721c5514e62185e0763ee6d3f245944c816bb9ea539494ec23",
+    "chainDA.log.txt": "43835f90a3b4b3bda22368c01746721fdbedbe9272f09935877d1499945a86ad",
+    "chainF.log.txt": "7c9712b165568e2375e7601c1c9036a5fb90a80adb9a9abd3af6ec7143871e70",
+    "chainX2.log.txt": "101d159ca32443402a7e9ebb3118d8aae6cdce8c03b6e36796956b73795c326f",
+    "conclusions-fix2.txt": "7d2280302ab89e9f84d9113c1abfbbfa0eedd5dbfdd74fc730fe2b61c31fec97",
+    "failfirst-86223126.log.txt": "ad0d97d4d897f3d096f5f10a60027606bc2d265474e748620bc0966c3b3a4192",
+    "failfirst-fix.log.txt": "a68fea5fd3513e1f64b2b87b5d1c24649d2d1e64e0a829dff6ecc56420fe6066",
+    "failfirst.sh.txt": "c2c1ab99fc0134739112a54be980ae46aacdf57c0d00f886975ba8c0581da3aa",
+    "fixbuild.sh.txt": "21c167c31628c501f5ef63f13af1a2ecbac217361a52ccc46ab2ac88c6d2ff4c",
+    "fixtures-fix2.log.txt.gz": "8018be9ff801691090654ecb1495e09027d72b86d0d7de4b74bb63a74a01366d",
+    "gen-chain.py.txt": "78abe2ff5adebe8b155423de42c8091cd9799ecf3b0bfb58119d8ab4ff0b5fc1",
+    "gen1025y.log.txt": "be257ec36a5704ac8e2302c9584119f970a978b9a3dcc3247c2e7fcbb8ff4b7c",
+    "gen692y.log.txt": "b1993208cd4ba5a6b2e86658886295bb16b829422e8dd2c2a185c18bc001adbd",
+    "genchain-files.sha256.txt": "020734b486de29809dff28724d151fcc730306ede32b9feddc134fb3e8d0c453",
+    "instructions-build-state.txt": "19f9b8130e24229c8d33270c727408e7d6819dc7d1acee5730549a34091380d0",
+    "instructions-fix2.txt": "9dc394b45dafed673a0f10f2081162e41deb44bc45448808767d35635bbabce6",
+    "ore_ont_7192-fix2.log.txt": "cffa17e448a9088be0e44c6914ac1c5d475bb6fc2c7827b1a4f760adb436075e",
+    "pipeline5.sh.txt": "fde9f269a60c32cf8f0c679ffae4dff26e3d58f9638f1b2e2b1691811e016e81",
+    "pipeline6.sh.txt": "7a4d0b8ad2888f787e8ea7ba531e81a66056dc7273ab1b07f5abe2402d694a2d",
+    "pipeline7.sh.txt": "34d0950e63ac96eb853e82bd14a61f9859f4d5ac4c76630a304e97ea2e63b910",
+    "rebuild.log.txt": "e12b4a2e725a205fbc9e66f1ea7884ddc8f11f0bee386aa3b684b5e4476879f5",
+    "rebuild.sh.txt": "c2b04b83b3a9e2aed5918cba6b7ac2d7ce1d6515c74aca47612a089d53004f60",
+    "sweep4.log.txt": "1c0ff9dadd9c2d5592f0b90aef93c0ec66390d16ccd693de85bdb37a07fbcb41",
+    "timeC-raw.tar.gz": "cf17c66a8b1a6fd09b98d77277255482a6561b9aa9a62fcf6d807e64ad745bb4",
+    "timeC.summary-against-level4.txt": "f52bb5f132ab0f38774d7f773e666d9366bcc9c430d5703403ab2c5d11efb3c8"
+  }
+}

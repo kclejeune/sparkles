@@ -2174,10 +2174,17 @@ reads the file, is given beside the classification.
 | `ore_ont_4755` | No | 1,900.1M | 1,902.2M | 1.001 | 1.001 | 1.006 |
 
 On the files whose conclusions do not change, levels 2, 3 and 4 of the final binary count
-within 0.003% of each other per classification and per process. Their differences from
-the base, from 1.2% fewer to 0.5% more instructions per classification and up to 0.8% more
-in the first process, therefore come from the layout of the code and not from the rules,
-as in item 1028. Level 2 of the final binary, which sends the notifications that the base
+within 0.003% of each other per classification and per process, so their differences
+from the base, from 1.2% fewer to 0.5% more instructions per classification and up to
+0.8% more in the first process, do not come from the work of the rules. They come from the
+build of the base binary. Release builds on this worker depend on the state of the build
+directory. The base binary was its first release build, 59.2 MB, and a rebuild of the same
+commit after the others is 57.4 MB with another digest, as are the later builds. The
+rebuilt base counts within 0.03% of the final build per classification on `ore_ont_16444`
+and the same on `ore_ont_10073`, and the final build takes 0.955 times its instructions on
+`ore_ont_4510`. The comparisons of the base with the final build below therefore include
+the difference of the two build states, while the comparisons of the levels of one binary
+do not. Level 2 of the final binary, which sends the notifications that the base
 sends, differs from the base by the same kind of amount on the changed files, from 1.1%
 fewer to 1.6% more instructions per classification.
 
@@ -2188,8 +2195,9 @@ took a median paired ratio of 0.906 on `ore_ont_4510`, 0.959 on `ore_ont_12901`,
 and last of these and in eight or nine on the others. On four threads the ratios were
 0.975 to 0.992 with rounds on both sides of 1.
 
-The final build at commit `1d82d008` ran eight such rounds against the base, with a run of
-the EL rules alone and a run at level 2 of the final binary beside them. Each time is the
+The final build at commit `1d82d008` ran eight such rounds against the base binary of the
+first build state, with a run of the EL rules alone and a run at level 2 of the final
+binary beside them. Each time is the
 median over all classifications of a side, the ratio is the median of the rounds' paired
 ratios, and the saturation ratio divides a build's median Horn saturation of the last
 classification of a process by the median EL-only saturation of the final binary, whose
@@ -2263,18 +2271,43 @@ same taxonomies. 153 of them derive fewer conclusions, with 0.825 to 0.998 times
 and none derives more. The other 2,518 files there are the HermiT and Konclude reference
 taxonomies of generated cases, which hold no ontology header, and both builds reject them.
 
-At the final commit each of four mutations fails the unit tests of the delivery or the
+At commit `86223126` each of four mutations fails the unit tests of the delivery or the
 integration tests of the Horn rules with individuals. Sending no `RealBack` along any role
 fails 2 unit and 10 integration tests, and sending no `Real` to any successor in the global
 saturation fails 3 integration tests. A table of counted roles that ignores the roles above
 a link's inverse fails 5 unit tests and 1 integration test, and one that reads the role in
 place of its inverse fails 5 unit and 10 integration tests. Before level 5 was reverted,
-making its propagation tell no predecessor that a context is singular failed 7 tests. Level 5 told only the new predecessor of a singular context that it is
-singular. On a build of the uncommitted levels 2 to 5, whose level 5 counts match those
-of commit `9d15a0b5` within 0.01%, it took 0.7 to 0.8% fewer instructions per
-classification than level 4 with the same conclusions, and its times against level 4 lay on both sides of 1 on every file and
-thread count, so it was reverted, as
+making its propagation tell no predecessor that a context is singular failed 7 tests.
+
+Level 5 told only the new predecessor of a singular context that it is singular. On a
+build of the uncommitted levels 2 to 5, whose level 5 counts match those of commit
+`9d15a0b5` within 0.01%, it took 0.7 to 0.8% fewer instructions per classification than
+level 4 with the same conclusions. In the ten rounds of commit `9d15a0b5` its paired
+ratios against level 4 had medians of 0.957 to 1.019, with rounds on both sides of 1 on
+every file and thread count, so it was reverted, as
 [the performance experiments](../../PERFORMANCE-EXPERIMENTS.md) record.
+
+A review of commit `86223126` found that a link a chain composes carries no realness of its
+source, while R7 keeps the realness of a predecessor by the predecessor alone. When a
+chain's result is a role that an at-most restriction counts, the realness of the source
+can reach the context only along another link, and level 3 dropped it when that link's
+role was uncounted. A chain reaches a counted role through an inclusion of the top
+property under the restriction's role. On the regression case of
+`crates/sparkles-owl/tests/horn_individuals.rs`, level 2 found the ontology inconsistent and
+levels 3 and 4 did not, all on the Horn tier. The index now keeps no table of uncounted
+roles when a result of the composition table is counted, so every link of such an
+ontology carries `RealBack` as at level 2. A generated family of 300 such ontologies varies
+the chain, the carrier of the source's realness, the second predecessor and the
+observation. At commit `86223126` level 2 and the default gave different taxonomies on 51
+of them, and with the fix level 2 and the default, and the base and the default, give the
+same taxonomies on all 600 pairs of one and eight threads. A build of the fix with debug
+assertions agrees with its release build on the family. The base and the fix give the same
+taxonomies on the 410 development pairs, `ore_ont_7192` in a 13 GiB scope, both earlier
+generated sets and the 2,700 fixture pairs, with the conclusions of commit `86223126` on
+the changed development files. A classification of `ore_ont_4510` takes the instructions of
+commit `86223126` within 0.05%. The
+[review record](runs/2026-11-29-horn-realness-review-boat/record.json) holds these runs,
+the raw rounds of the level comparison and the generator.
 
 ### The default Uberon attempt with unchanged automata
 
@@ -2506,6 +2539,9 @@ Its trace contains roughly 16,000 M-return products. Item 1425 tracks the excess
 The [record of the realness rules](runs/2026-11-29-horn-realness-boat-1d82d008/record.json)
 identifies the Boat worker, the binaries and their digests, and holds the timing summaries,
 instruction counts, parity logs, mutation log, input digests and scripts of item 1025.
+The [review record](runs/2026-11-29-horn-realness-review-boat/record.json) holds the
+regression of the composed link, its fix's parity runs and the raw rounds of the level
+comparison.
 
 The [record of the guarded Horn rules](runs/sha256-e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548/record.json) holds the Atlas process reports and taxonomy hashes, the HermiT comparison summary, the original count-only witness diagnostics and the separate four-round Atlas control of the default Uberon attempt. The [same-snapshot witness record](runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json) holds the later correctness comparison of the named-class sets.
 ### Left-linear chains of transitive roles

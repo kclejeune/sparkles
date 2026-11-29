@@ -1234,3 +1234,26 @@ fn a_predecessor_that_holds_the_filler_late_is_singular_and_counts_its_own_prede
         &[("B", "A"), ("C", "A"), ("D", "C")],
     );
 }
+
+#[test]
+fn r7_reads_the_realness_of_the_source_of_a_composed_link_that_an_at_most_restriction_counts() {
+    // b reaches a by the chain p ∘ q ⊑ t⁻, so a has b as a t-successor, and t is under s
+    // through the top property. The composed link carries no realness of b, which a
+    // reads only from b's direct link by u, a role that no at-most restriction counts.
+    // With c a k-successor of a by the same s, ≤1 s at a makes b and c the same, which
+    // their difference contradicts.
+    let (out, ex) = run("SubObjectPropertyOf(owl:topObjectProperty :s)
+         SubObjectPropertyOf(ObjectPropertyChain(:p :q) ObjectInverseOf(:t))
+         SubClassOf(ObjectOneOf(:a) ObjectMaxCardinality(1 :s))
+         ObjectPropertyAssertion(:p :b :x)
+         ObjectPropertyAssertion(:q :x :a)
+         ObjectPropertyAssertion(:u :b :a)
+         SubClassOf(ObjectOneOf(:c) ObjectSomeValuesFrom(ObjectInverseOf(:k) ObjectOneOf(:a)))
+         DifferentIndividuals(:b :c)
+         DisjointObjectProperties(:l :m)
+         SubObjectPropertyOf(:unused :l)
+         SubObjectPropertyOf(:unused :m)");
+    assert!(ex.is_empty(), "left out: {ex:#?}");
+    assert_eq!(out.stats.tier, Tier::Horn, "the Horn rules ran");
+    assert_eq!(out.consistency, Consistency::Inconsistent);
+}
