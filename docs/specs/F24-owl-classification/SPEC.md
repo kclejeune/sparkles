@@ -466,6 +466,22 @@ same other tables, counts and logical size, and the build interns nothing new. T
 sequences cover an inclusion that two axioms give, an expression in both polarities,
 ranged and empty roles, a disjointness set removed from the middle, an edit that adds a
 role, compaction, and a seeded randomized sequence of class edits at one and two threads.
+Further sequences run over bases with a data restriction, with self restrictions and with a
+reflexive role that has a range, and a randomized sequence runs over a base large enough to
+normalize in chunks at two and four threads. A cancellation at a poll inside the patch stops
+the run without counting it as a patch, and a memory budget that refuses the patch's first
+admission makes the kept run start again as a fresh run with the same answer. The edits
+after either are checked against the build.
+
+The patch admits what it allocates on the build's budget before it allocates it, and the
+admitted bytes are released when the patch ends, after which the run counts the index as it
+counts a built one. A list that grows admits its next buffer first, and an array laid out
+again is admitted at its new size while the old one is still live. The patch polls by its
+work, which counts each entry of a head's list that it reads, so a head with a long list
+polls while it is copied. A head's new list is a merge of its sorted list with its sorted
+changes, and the disjointness table is grouped again with polls over the heads and the
+members. The patch's interning of the conjunction of a filler and a role's range is still
+counted after it, as the interner's other growth during an edit is.
 A list that does not fit lays its array out again in the order of the heads with room for
 an eighth of the live entries, since the arrays of a build have no spare room and the first
 spilled list would otherwise double the whole array. On the 52,668-axiom synthetic

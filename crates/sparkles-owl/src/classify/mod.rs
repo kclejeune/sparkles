@@ -9790,12 +9790,28 @@ impl Saturation {
                     sets: sets_changed.then_some(ax.disjoint.as_slice()),
                 };
                 let state = &p.state;
-                match old.patch(
+                // what the patch allocates is admitted on the build's budget before it
+                // allocates, and released once the patch ends, after which the run
+                // counts the index it gives as it counts a built one
+                let mut scratch = self
+                    .interner
+                    .ranges
+                    .budget
+                    .as_ref()
+                    .map(|b| b.scratch_guard());
+                let mut admit = |bytes: usize| match scratch.as_mut() {
+                    Some(g) => g.grow(bytes),
+                    None => Ok(()),
+                };
+                let out = old.patch(
                     &edit,
                     &|pair| state.has_sub(pair),
                     &mut self.interner,
                     &|| poll(limits),
-                ) {
+                    &mut admit,
+                );
+                drop(scratch);
+                match out {
                     Ok(()) => {
                         #[cfg(test)]
                         retained_norm::INDEX_PATCHES.with(|c| c.set(c.get() + 1));

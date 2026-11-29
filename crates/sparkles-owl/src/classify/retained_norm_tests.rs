@@ -2129,3 +2129,254 @@ fn randomized_class_edits_match_a_built_index() {
         }
     }
 }
+
+/// The kept run of `now` after the run of `before`, with `limits`.
+fn edit_with(
+    sat: &mut Saturation,
+    before: &[AxiomKind],
+    now: &[AxiomKind],
+    limits: &Limits,
+) -> Result<Classification, Error> {
+    let then: FxHashSet<&AxiomKind> = before.iter().collect();
+    let next: FxHashSet<&AxiomKind> = now.iter().collect();
+    let added: Vec<&AxiomKind> = now.iter().filter(|k| !then.contains(k)).collect();
+    let removed: Vec<&AxiomKind> = before.iter().filter(|k| !next.contains(k)).collect();
+    let refs: Vec<&AxiomKind> = now.iter().collect();
+    sat.classify(
+        &refs,
+        Some(Changes {
+            added: &added,
+            removed: &removed,
+        }),
+        limits,
+    )
+}
+
+/// An edit of class axioms whose index patch does work over several poll intervals.
+fn wide_patch_edit() -> String {
+    let lines: Vec<String> = (0..24)
+        .map(|i| {
+            format!(
+                "SubClassOf(ObjectIntersectionOf(:N{i} :A) ObjectSomeValuesFrom(:r ObjectIntersectionOf(:M{i} :C)))"
+            )
+        })
+        .collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut s = with(&["SubClassOf(:H :A)"]);
+    for l in refs {
+        s.push('\n');
+        s.push_str(l);
+    }
+    s
+}
+
+/// After a run that patched its index, `steps` are kept runs that each patch the
+/// index, checked with the oracle.
+fn patched_steps(sat: &mut Saturation, mut held: Vec<AxiomKind>, steps: &[String]) {
+    for (i, step) in steps.iter().enumerate() {
+        let now = kinds(step);
+        let before = index_patches();
+        edit(sat, &held, &now, 1);
+        assert_eq!(index_patches(), before + 1, "step {i} patches the index");
+        let after = patches();
+        let ix_after = index_patches();
+        oracle(sat, &now);
+        retained_norm::PATCHES.with(|c| c.set(after));
+        retained_norm::INDEX_PATCHES.with(|c| c.set(ix_after));
+        held = now;
+    }
+}
+
+/// A cancellation at a poll inside the index patch stops the run, which does not count
+/// as a patch and keeps nothing it could patch again, and the edits after it match a
+/// fresh run and a counted build.
+#[test]
+fn a_stop_inside_the_index_patch_drops_the_index() {
+    let (mut sat, warm) = kept(BASE);
+    let now = kinds(&wide_patch_edit());
+    let _polls = retained_norm::Scoped::set(&index::PATCH_POLLS, 0);
+    let start = index_patches();
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(|| {
+            index::PATCH_POLLS.with(|c| c.get()) >= 2
+        })),
+        ..lim(1)
+    };
+    let out = edit_with(&mut sat, &warm, &now, &limits);
+    assert!(matches!(out, Err(Error::Cancelled)), "{:?}", out.err());
+    assert!(
+        index::PATCH_POLLS.with(|c| c.get()) >= 2,
+        "the stop came at a poll inside the patch"
+    );
+    assert_eq!(index_patches(), start, "a stopped patch is not a patch");
+    assert!(sat.patch_ix.is_none() && sat.index.is_none());
+    // the run after the stop starts again, and the edits after it patch
+    edit(&mut sat, &warm, &now, 1);
+    let next = with(&["SubClassOf(:H :A)", "SubClassOf(:I :H)"]);
+    if sat.retained_norm.is_some() {
+        oracle(&mut sat, &now);
+        patched_steps(&mut sat, now, &[next, BASE.to_string()]);
+    } else {
+        let then = kinds(&next);
+        edit(&mut sat, &now, &then, 1);
+        patched_steps(&mut sat, then, &[BASE.to_string(), next]);
+    }
+}
+
+/// A memory budget that refuses what the index patch admits stops the patch before it
+/// allocates, and the kept run starts again as a fresh run with the same answer.
+#[test]
+fn a_refused_index_patch_starts_again() {
+    let (mut sat, warm) = kept(BASE);
+    let now = kinds(&wide_patch_edit());
+    let start = index_patches();
+    let _refuse = retained_norm::Scoped::set(&index::PATCH_REFUSE, true);
+    edit(&mut sat, &warm, &now, 1);
+    assert!(
+        !index::PATCH_REFUSE.with(|c| c.get()),
+        "the patch reached an admission"
+    );
+    assert_eq!(index_patches(), start, "the refused patch is not a patch");
+    let next = with(&["SubClassOf(:H :A)", "SubClassOf(:I :H)"]);
+    let then = kinds(&next);
+    edit(&mut sat, &now, &then, 1);
+    let _admitted = retained_norm::Scoped::set(&index::PATCH_ADMITTED, 0);
+    patched_steps(&mut sat, then, &[wide_patch_edit(), BASE.to_string()]);
+    assert!(
+        index::PATCH_ADMITTED.with(|c| c.get()) > 0,
+        "a patch admits what it allocates"
+    );
+}
+
+/// Patched sequences over bases whose index has told sources other than inclusions or
+/// tables that the patch keeps as they are: a data restriction, self restrictions and a
+/// reflexive role with a range.
+#[test]
+fn bases_with_data_self_and_reflexive_ranged_roles_patch() {
+    // each base with the role its edits name, which the base holds
+    let extras = [
+        (
+            "SubClassOf(:K DataSomeValuesFrom(:d xsd:integer))\nSubClassOf(DataSomeValuesFrom(:d xsd:integer) :L)",
+            ":r",
+        ),
+        (
+            "SubClassOf(:K ObjectHasSelf(:r))\nSubClassOf(ObjectHasSelf(:s) :L)",
+            ":s",
+        ),
+        (
+            "ReflexiveObjectProperty(:q)\nObjectPropertyRange(:q :R)\nSubClassOf(:K ObjectSomeValuesFrom(:q :A))\nSubClassOf(ObjectSomeValuesFrom(:q :R) :L)",
+            ":q",
+        ),
+    ];
+    for (extra, role) in extras {
+        let some = format!("SubClassOf(:L ObjectSomeValuesFrom({role} :H))");
+        let neg = format!("SubClassOf(ObjectSomeValuesFrom({role} :H) :K)");
+        let base = format!("{BASE}\n{extra}");
+        let mk = |ls: &[&str]| {
+            let mut s = base.clone();
+            for l in ls {
+                s.push('\n');
+                s.push_str(l);
+            }
+            s
+        };
+        let steps = [
+            mk(&["SubClassOf(:H :K)"]),
+            mk(&["SubClassOf(:H :K)", &some]),
+            mk(&[&some, &neg]),
+            mk(&[&neg]),
+            mk(&[]),
+        ];
+        let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+        let (norm, ix) = index_sequence(&base, &steps, 1);
+        assert_eq!(norm, steps.len() - 1, "{extra}: the edits patch");
+        assert_eq!(ix, norm, "{extra}: every patched state patches the index");
+    }
+}
+
+/// The axioms of `body` without repeats, which two lines that parse to one axiom give.
+fn distinct(body: &str) -> Vec<AxiomKind> {
+    let mut seen = FxHashSet::default();
+    kinds(body)
+        .into_iter()
+        .filter(|k| seen.insert(k.clone()))
+        .collect()
+}
+
+/// Randomized edits over a base large enough to normalize in chunks on more than one
+/// thread, each compared with a counted build and a fresh run.
+#[test]
+fn randomized_parallel_class_edits_match_a_built_index() {
+    for seed in 0..4u64 {
+        let mut g = Gen(seed.wrapping_add(0x51ed));
+        // the chunks of a parallel normalization take at least `MIN_AXIOMS` axioms, so
+        // simple axioms over other names fill the base past two chunks
+        let mut head =
+            "ObjectPropertyRange(:p1 :C7)\nSubObjectPropertyOf(:p0 :p1)\nDeclaration(Class(:C0))"
+                .to_string();
+        for i in 0..2 * MIN_AXIOMS + 64 {
+            head.push_str(&format!(
+                "\nSubClassOf(:F{i} ObjectSomeValuesFrom(:p{} :C{}))",
+                i % 2,
+                i % 8
+            ));
+        }
+        let mut held: Vec<String> = (0..40).map(|_| g.axiom()).collect();
+        let body = |held: &[String]| {
+            let mut v: Vec<&String> = held.iter().collect();
+            v.sort();
+            v.dedup();
+            format!(
+                "{head}\n{}",
+                v.into_iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+        let base = body(&held);
+        let mut steps = Vec::new();
+        for _ in 0..6 {
+            for _ in 0..=g.next(4) {
+                if !held.is_empty() && g.next(2) == 0 {
+                    let i = g.next(held.len() as u64) as usize;
+                    held.remove(i);
+                } else {
+                    held.push(g.axiom());
+                }
+            }
+            steps.push(body(&held));
+        }
+        steps.dedup();
+        for threads in [2, 4] {
+            let mut sat = Saturation::new();
+            let mut last = distinct(&base);
+            let refs: Vec<&AxiomKind> = last.iter().collect();
+            sat.classify(&refs, None, &lim(threads)).unwrap();
+            let _chunks = retained_norm::Scoped::set(&retained_norm::CHUNKS, 0);
+            let first = distinct(&steps[0]);
+            edit(&mut sat, &last, &first, threads);
+            assert!(
+                retained_norm::CHUNKS.with(|c| c.get()) >= 2,
+                "seed {seed}: the kept state comes from a normalization in chunks"
+            );
+            last = first;
+            let (start, ix_start) = (patches(), index_patches());
+            for step in &steps[1..] {
+                let now = distinct(step);
+                edit(&mut sat, &last, &now, threads);
+                let (after, ix_after) = (patches(), index_patches());
+                oracle(&mut sat, &now);
+                retained_norm::PATCHES.with(|c| c.set(after));
+                retained_norm::INDEX_PATCHES.with(|c| c.set(ix_after));
+                last = now;
+            }
+            let (norm, ix) = (patches() - start, index_patches() - ix_start);
+            assert!(norm > 0, "seed {seed}: the edits patch");
+            assert_eq!(
+                ix, norm,
+                "seed {seed}: every patched state patches the index"
+            );
+        }
+    }
+}

@@ -21,6 +21,8 @@ use std::collections::BTreeSet;
 
 mod patch;
 pub(super) use patch::{Edit, Miss};
+#[cfg(test)]
+pub(super) use patch::{PATCH_ADMITTED, PATCH_POLLS, PATCH_REFUSE};
 
 /// An interned class expression.
 pub type Ex = u32;

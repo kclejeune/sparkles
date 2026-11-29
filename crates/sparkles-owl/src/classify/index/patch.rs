@@ -16,7 +16,9 @@
 //! since every set after a removed one takes a lower number. The patched index reads
 //! the same rules as a build over the same axioms and interner.
 
-use super::{BOTTOM, Ex, Head, Index, Interner, NO_HEAD, Node, Role, Span, TOP, group};
+use super::super::Error;
+use super::super::dl_clause::hash_table_grow_bound;
+use super::{BOTTOM, Ex, Head, Index, Interner, NO_HEAD, Node, Role, Span, TOP};
 use rustc_hash::FxHashMap;
 
 /// The occurrence counts of an index that a kept OWL 2 EL run patches.
@@ -174,7 +176,92 @@ pub enum Miss {
     /// a count would pass below zero, so the counts do not hold what the edit removes
     Underflow,
     /// the run's deadline or cancellation came, or its memory budget refused
-    Halt(super::super::Error),
+    Halt(Error),
+}
+
+/// The polls and the admission of what a patch allocates.
+struct Ctl<'a> {
+    work: usize,
+    poll: &'a dyn Fn() -> Result<(), Error>,
+    admit: &'a mut dyn FnMut(usize) -> Result<(), Error>,
+}
+
+/// The bytes a patch would need past what any count of bytes holds.
+fn overflow() -> Miss {
+    Miss::Halt(Error::Memory {
+        limit: usize::MAX,
+        used: usize::MAX,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The polls of index patches on this thread.
+    pub(in crate::classify) static PATCH_POLLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The bytes that index patches on this thread admitted.
+    pub(in crate::classify) static PATCH_ADMITTED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Set by a test to make the next admission of an index patch refuse, as a memory
+    /// budget does.
+    pub(in crate::classify) static PATCH_REFUSE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+impl Ctl<'_> {
+    /// Counts `n` units of work and polls once each [`POLL_STEP`] units.
+    fn tick(&mut self, n: usize) -> Result<(), Miss> {
+        let before = self.work / POLL_STEP;
+        self.work = self.work.saturating_add(n);
+        if self.work / POLL_STEP != before {
+            #[cfg(test)]
+            PATCH_POLLS.with(|c| c.set(c.get() + 1));
+            (self.poll)().map_err(Miss::Halt)?;
+        }
+        Ok(())
+    }
+
+    /// Admits `bytes` before the patch allocates them. The admitted bytes stay counted
+    /// to the end of the patch, so a buffer that grows counts each of its sizes.
+    fn admit(&mut self, bytes: Option<usize>) -> Result<(), Miss> {
+        let bytes = bytes.ok_or_else(overflow)?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            if PATCH_REFUSE.with(|c| c.replace(false)) {
+                return Err(Miss::Halt(Error::Memory {
+                    limit: 0,
+                    used: bytes,
+                }));
+            }
+            PATCH_ADMITTED.with(|c| c.set(c.get().saturating_add(bytes)));
+        }
+        (self.admit)(bytes).map_err(Miss::Halt)
+    }
+
+    /// Makes room in `v` for `add` more entries, admitting a larger buffer first.
+    fn room<T>(&mut self, v: &mut Vec<T>, add: usize) -> Result<(), Miss> {
+        let need = v.len().checked_add(add).ok_or_else(overflow)?;
+        if need <= v.capacity() {
+            return Ok(());
+        }
+        let want = need.max(v.capacity().saturating_mul(2)).max(4);
+        self.admit(want.checked_mul(std::mem::size_of::<T>()))?;
+        v.reserve_exact(want - v.len());
+        Ok(())
+    }
+
+    /// Makes room in `m` for one more key, admitting the larger table first.
+    fn room_map<K, V>(&mut self, m: &FxHashMap<K, V>) -> Result<(), Miss> {
+        self.admit(hash_table_grow_bound(
+            m.len(),
+            m.capacity(),
+            1,
+            std::mem::size_of::<(K, V)>(),
+        ))
+    }
 }
 
 struct Patch<'a> {
@@ -184,22 +271,13 @@ struct Patch<'a> {
     exist: Vec<Change<(Role, Ex)>>,
     extra: FxHashMap<(Ex, Ex), i64>,
     stack: Vec<Ex>,
-    work: usize,
-    poll: &'a dyn Fn() -> Result<(), super::super::Error>,
+    ctl: Ctl<'a>,
 }
 
 /// The work between two polls of a patch.
-const POLL_STEP: usize = 4096;
+const POLL_STEP: usize = if cfg!(test) { 16 } else { 4096 };
 
 impl Patch<'_> {
-    fn tick(&mut self) -> Result<(), Miss> {
-        self.work += 1;
-        if self.work.is_multiple_of(POLL_STEP) {
-            (self.poll)().map_err(Miss::Halt)?;
-        }
-        Ok(())
-    }
-
     fn counts(&mut self) -> &mut Counts {
         self.ix
             .counts
@@ -207,12 +285,18 @@ impl Patch<'_> {
             .expect("a patched index keeps counts")
     }
 
+    fn push<T>(ctl: &mut Ctl<'_>, v: &mut Vec<T>, x: T) -> Result<(), Miss> {
+        ctl.room(v, 1)?;
+        v.push(x);
+        Ok(())
+    }
+
     /// One more negative occurrence of `root`, which registers what a negative
     /// expression gives at each expression whose count leaves zero.
     fn neg_inc(&mut self, root: Ex, it: &Interner) -> Result<(), Miss> {
-        self.stack.push(root);
+        Self::push(&mut self.ctl, &mut self.stack, root)?;
         while let Some(e) = self.stack.pop() {
-            self.tick()?;
+            self.ctl.tick(1)?;
             let c = &mut self.counts().neg[e as usize];
             *c += 1;
             if *c > 1 {
@@ -220,14 +304,14 @@ impl Patch<'_> {
             }
             match it.nodes[e as usize] {
                 Node::Conj(a, b) => {
-                    self.conj.push((a, (b, e), true));
-                    self.conj.push((b, (a, e), true));
-                    self.stack.push(b);
-                    self.stack.push(a);
+                    Self::push(&mut self.ctl, &mut self.conj, (a, (b, e), true))?;
+                    Self::push(&mut self.ctl, &mut self.conj, (b, (a, e), true))?;
+                    Self::push(&mut self.ctl, &mut self.stack, b)?;
+                    Self::push(&mut self.ctl, &mut self.stack, a)?;
                 }
                 Node::Exist(r, f) => {
-                    self.exist.push((f, (r, e), true));
-                    self.stack.push(f);
+                    Self::push(&mut self.ctl, &mut self.exist, (f, (r, e), true))?;
+                    Self::push(&mut self.ctl, &mut self.stack, f)?;
                 }
                 Node::Class(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
@@ -238,9 +322,9 @@ impl Patch<'_> {
 
     /// One negative occurrence of `root` less.
     fn neg_dec(&mut self, root: Ex, it: &Interner) -> Result<(), Miss> {
-        self.stack.push(root);
+        Self::push(&mut self.ctl, &mut self.stack, root)?;
         while let Some(e) = self.stack.pop() {
-            self.tick()?;
+            self.ctl.tick(1)?;
             let c = &mut self.counts().neg[e as usize];
             if *c == 0 {
                 return Err(Miss::Underflow);
@@ -251,14 +335,14 @@ impl Patch<'_> {
             }
             match it.nodes[e as usize] {
                 Node::Conj(a, b) => {
-                    self.conj.push((a, (b, e), false));
-                    self.conj.push((b, (a, e), false));
-                    self.stack.push(b);
-                    self.stack.push(a);
+                    Self::push(&mut self.ctl, &mut self.conj, (a, (b, e), false))?;
+                    Self::push(&mut self.ctl, &mut self.conj, (b, (a, e), false))?;
+                    Self::push(&mut self.ctl, &mut self.stack, b)?;
+                    Self::push(&mut self.ctl, &mut self.stack, a)?;
                 }
                 Node::Exist(r, f) => {
-                    self.exist.push((f, (r, e), false));
-                    self.stack.push(f);
+                    Self::push(&mut self.ctl, &mut self.exist, (f, (r, e), false))?;
+                    Self::push(&mut self.ctl, &mut self.stack, f)?;
                 }
                 Node::Class(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
@@ -267,13 +351,22 @@ impl Patch<'_> {
         Ok(())
     }
 
+    /// Moves the empty-role bottom pair of `e` by `d`.
+    fn bottom(&mut self, e: Ex, d: i64) -> Result<(), Miss> {
+        if !self.extra.contains_key(&(e, BOTTOM)) {
+            self.ctl.room_map(&self.extra)?;
+        }
+        *self.extra.entry((e, BOTTOM)).or_insert(0) += d;
+        Ok(())
+    }
+
     /// One more positive occurrence of `root`, which gives each existential restriction
     /// whose count leaves zero its successor context and, over an empty role, the
     /// bottom class.
     fn pos_inc(&mut self, root: Ex, it: &mut Interner) -> Result<(), Miss> {
-        self.stack.push(root);
+        Self::push(&mut self.ctl, &mut self.stack, root)?;
         while let Some(e) = self.stack.pop() {
-            self.tick()?;
+            self.ctl.tick(1)?;
             let c = &mut self.counts().pos[e as usize];
             *c += 1;
             if *c > 1 {
@@ -281,22 +374,22 @@ impl Patch<'_> {
             }
             match it.nodes[e as usize] {
                 Node::Conj(a, b) => {
-                    self.stack.push(b);
-                    self.stack.push(a);
+                    Self::push(&mut self.ctl, &mut self.stack, b)?;
+                    Self::push(&mut self.ctl, &mut self.stack, a)?;
                 }
                 Node::Exist(r, f) => {
                     if matches!(it.nodes[f as usize], Node::Nominal(_)) {
                         return Err(Miss::Uncovered);
                     }
-                    self.stack.push(f);
+                    Self::push(&mut self.ctl, &mut self.stack, f)?;
                     if self.ix.roles.is_empty_role(r) {
-                        *self.extra.entry((e, BOTTOM)).or_insert(0) += 1;
+                        self.bottom(e, 1)?;
                     }
                     let succ = match self.ix.roles.range.get(r as usize).copied().flatten() {
                         Some(range) => it.conj(f, range),
                         None => f,
                     };
-                    self.set_succ(e, succ, it);
+                    self.set_succ(e, succ, it)?;
                 }
                 Node::Class(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
@@ -307,9 +400,9 @@ impl Patch<'_> {
 
     /// One positive occurrence of `root` less.
     fn pos_dec(&mut self, root: Ex, it: &Interner) -> Result<(), Miss> {
-        self.stack.push(root);
+        Self::push(&mut self.ctl, &mut self.stack, root)?;
         while let Some(e) = self.stack.pop() {
-            self.tick()?;
+            self.ctl.tick(1)?;
             let c = &mut self.counts().pos[e as usize];
             if *c == 0 {
                 return Err(Miss::Underflow);
@@ -320,18 +413,18 @@ impl Patch<'_> {
             }
             match it.nodes[e as usize] {
                 Node::Conj(a, b) => {
-                    self.stack.push(b);
-                    self.stack.push(a);
+                    Self::push(&mut self.ctl, &mut self.stack, b)?;
+                    Self::push(&mut self.ctl, &mut self.stack, a)?;
                 }
                 Node::Exist(r, f) => {
                     if matches!(it.nodes[f as usize], Node::Nominal(_)) {
                         return Err(Miss::Uncovered);
                     }
-                    self.stack.push(f);
+                    Self::push(&mut self.ctl, &mut self.stack, f)?;
                     if self.ix.roles.is_empty_role(r) {
-                        *self.extra.entry((e, BOTTOM)).or_insert(0) -= 1;
+                        self.bottom(e, -1)?;
                     }
-                    self.set_succ(e, f, it);
+                    self.set_succ(e, f, it)?;
                 }
                 Node::Class(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
@@ -341,9 +434,10 @@ impl Patch<'_> {
     }
 
     /// Sets the successor of `e`, growing the heads to an expression the patch interned.
-    fn set_succ(&mut self, e: Ex, succ: Ex, it: &Interner) {
-        grow_heads(&mut self.ix.heads, it);
+    fn set_succ(&mut self, e: Ex, succ: Ex, it: &Interner) -> Result<(), Miss> {
+        grow_heads(&mut self.ix.heads, it, &mut self.ctl)?;
         self.ix.heads[e as usize].succ = succ;
+        Ok(())
     }
 }
 
@@ -360,16 +454,21 @@ fn bare(node: Node) -> Head {
 }
 
 /// Grows `heads` to the interner's expressions with the heads a build gives them.
-fn grow_heads(heads: &mut Vec<Head>, it: &Interner) {
+fn grow_heads(heads: &mut Vec<Head>, it: &Interner, ctl: &mut Ctl<'_>) -> Result<(), Miss> {
     let from = heads.len();
     if from < it.nodes.len() {
+        ctl.room(heads, it.nodes.len() - from)?;
+        ctl.tick(it.nodes.len() - from)?;
         heads.extend(it.nodes[from..].iter().map(|&n| bare(n)));
     }
+    Ok(())
 }
 
 /// Applies the changes `ch`, sorted by head, to the lists of `table`. A head's new list
 /// keeps the order a build gives it: sorted, and for the told subsumers without
-/// repeats. It is written over the old one when it fits and at the end otherwise.
+/// repeats. It merges the head's sorted list with the head's sorted changes, so its work
+/// follows the list and the changes, and it is written over the old one when it fits and
+/// at the end otherwise.
 fn apply_table<T: Copy + Ord>(
     heads: &mut [Head],
     flat: &mut Vec<T>,
@@ -377,7 +476,7 @@ fn apply_table<T: Copy + Ord>(
     ch: &mut [Change<T>],
     span: impl Fn(&mut Head) -> &mut Span,
     set: bool,
-    tick: &mut dyn FnMut() -> Result<(), Miss>,
+    ctl: &mut Ctl<'_>,
 ) -> Result<(), Miss> {
     // for one entry, its additions before its removals, since an expression the edit
     // registers and drops again gives both
@@ -391,24 +490,48 @@ fn apply_table<T: Copy + Ord>(
             j += 1;
         }
         let s = *span(&mut heads[h as usize]);
-        list.clear();
-        list.extend_from_slice(s.of(flat));
-        for &(_, v, on) in &ch[i..j] {
-            tick()?;
-            if on {
-                if !(set && list.contains(&v)) {
+        {
+            let old = s.of(flat);
+            let adds = ch[i..j].iter().filter(|c| c.2).count();
+            ctl.tick(old.len().saturating_add(j - i))?;
+            list.clear();
+            ctl.room(&mut list, old.len().saturating_add(adds))?;
+            let mut k = 0;
+            let mut c = i;
+            while c < j {
+                let v = ch[c].1;
+                let (mut on, mut off) = (0usize, 0usize);
+                while c < j && ch[c].1 == v {
+                    if ch[c].2 {
+                        on += 1;
+                    } else {
+                        off += 1;
+                    }
+                    c += 1;
+                }
+                while k < old.len() && old[k] < v {
+                    list.push(old[k]);
+                    k += 1;
+                }
+                let mut present = 0usize;
+                while k < old.len() && old[k] == v {
+                    present += 1;
+                    k += 1;
+                }
+                let held = if set {
+                    usize::from(present > 0 || on > 0)
+                } else {
+                    present + on
+                };
+                let Some(now) = held.checked_sub(off) else {
+                    return Err(Miss::Underflow);
+                };
+                for _ in 0..now {
                     list.push(v);
                 }
-            } else {
-                match list.iter().position(|&x| x == v) {
-                    Some(p) => {
-                        list.swap_remove(p);
-                    }
-                    None => return Err(Miss::Underflow),
-                }
             }
+            list.extend_from_slice(&old[k..]);
         }
-        list.sort_unstable();
         let (old, new) = (s.len as usize, list.len());
         let start = if new <= old {
             let at = s.start as usize;
@@ -419,7 +542,7 @@ fn apply_table<T: Copy + Ord>(
             // a list that does not fit lays the array out again with some room to spare
             // rather than letting it double
             if flat.len() + new > flat.capacity() {
-                relayout(heads, flat, garbage, &span, new);
+                relayout(heads, flat, garbage, &span, new, ctl)?;
             }
             let at = u32::try_from(flat.len()).map_err(|_| Miss::Uncovered)?;
             flat.extend_from_slice(&list);
@@ -442,27 +565,36 @@ fn compact<T: Copy>(
     flat: &mut Vec<T>,
     garbage: &mut usize,
     span: impl Fn(&mut Head) -> &mut Span,
-) {
+    ctl: &mut Ctl<'_>,
+) -> Result<(), Miss> {
     if *garbage == 0 || *garbage * 2 <= flat.len() {
-        return;
+        return Ok(());
     }
-    relayout(heads, flat, garbage, &span, 0);
+    relayout(heads, flat, garbage, &span, 0, ctl)
 }
 
 /// Lays the lists of `table` out again in the order of the heads, with room for `more`
 /// entries and an eighth of the live ones beside them, so that a patch that spills a
-/// list neither doubles the array nor lays it out again at every edit.
+/// list neither doubles the array nor lays it out again at every edit. The new array is
+/// admitted before it is allocated, while the old one is still live.
 fn relayout<T: Copy>(
     heads: &mut [Head],
     flat: &mut Vec<T>,
     garbage: &mut usize,
     span: &impl Fn(&mut Head) -> &mut Span,
     more: usize,
-) {
+    ctl: &mut Ctl<'_>,
+) -> Result<(), Miss> {
     let live = flat.len() - *garbage;
-    let mut out = Vec::with_capacity(live + more + live / 8 + 64);
+    let cap = live
+        .checked_add(more)
+        .and_then(|n| n.checked_add(live / 8 + 64))
+        .ok_or_else(overflow)?;
+    ctl.admit(cap.checked_mul(std::mem::size_of::<T>()))?;
+    let mut out = Vec::with_capacity(cap);
     for h in heads.iter_mut() {
         let s = *span(h);
+        ctl.tick(1 + s.len as usize)?;
         let at = out.len() as u32;
         out.extend_from_slice(s.of(flat));
         *span(h) = Span {
@@ -472,6 +604,48 @@ fn relayout<T: Copy>(
     }
     *flat = out;
     *garbage = 0;
+    Ok(())
+}
+
+/// The disjointness table of the held sets `sets`, grouped by member as a build groups
+/// it, with each head's span set. It polls over the heads and the members and admits
+/// what it allocates first.
+fn regroup(heads: &mut [Head], sets: &[Vec<Ex>], ctl: &mut Ctl<'_>) -> Result<Vec<u32>, Miss> {
+    let mut total = 0usize;
+    for set in sets {
+        ctl.tick(1)?;
+        total = total.checked_add(set.len()).ok_or_else(overflow)?;
+    }
+    ctl.admit(
+        heads
+            .len()
+            .checked_add(total)
+            .and_then(|n| n.checked_mul(4)),
+    )?;
+    let mut next = vec![0u32; heads.len()];
+    for set in sets {
+        ctl.tick(set.len())?;
+        for &e in set {
+            next[e as usize] += 1;
+        }
+    }
+    let mut at = 0u32;
+    for (k, c) in next.iter_mut().enumerate() {
+        ctl.tick(1)?;
+        heads[k].disj = Span { start: at, len: *c };
+        let start = at;
+        at += *c;
+        *c = start;
+    }
+    let mut out = vec![0u32; total];
+    for (s, set) in sets.iter().enumerate() {
+        ctl.tick(set.len())?;
+        for &e in set {
+            out[next[e as usize] as usize] = s as u32;
+            next[e as usize] += 1;
+        }
+    }
+    Ok(out)
 }
 
 impl Index {
@@ -485,7 +659,8 @@ impl Index {
         edit: &Edit<'_>,
         has_sub: &dyn Fn((Ex, Ex)) -> bool,
         it: &mut Interner,
-        poll: &dyn Fn() -> Result<(), super::super::Error>,
+        poll: &dyn Fn() -> Result<(), Error>,
+        admit: &mut dyn FnMut(usize) -> Result<(), Error>,
     ) -> Result<(), Miss> {
         let Some(c) = self.counts.as_ref() else {
             return Err(Miss::Uncovered);
@@ -514,20 +689,45 @@ impl Index {
         {
             return Err(Miss::Uncovered);
         }
+        let mut ctl = Ctl {
+            work: 0,
+            poll,
+            admit,
+        };
         // the arrays that the last patches left half out of use are laid out again
         {
             let c = self.counts.as_mut().expect("counts");
             let [g_told, g_conj, g_exist] = &mut c.garbage;
-            compact(&mut self.heads, &mut self.told, g_told, |h| &mut h.told);
-            compact(&mut self.heads, &mut self.conj, g_conj, |h| &mut h.conj);
-            compact(&mut self.heads, &mut self.exist, g_exist, |h| &mut h.exist);
+            compact(
+                &mut self.heads,
+                &mut self.told,
+                g_told,
+                |h| &mut h.told,
+                &mut ctl,
+            )?;
+            compact(
+                &mut self.heads,
+                &mut self.conj,
+                g_conj,
+                |h| &mut h.conj,
+                &mut ctl,
+            )?;
+            compact(
+                &mut self.heads,
+                &mut self.exist,
+                g_exist,
+                |h| &mut h.exist,
+                &mut ctl,
+            )?;
         }
-        grow_heads(&mut self.heads, it);
+        grow_heads(&mut self.heads, it, &mut ctl)?;
         let n = it.nodes.len();
         {
             let c = self.counts.as_mut().expect("counts");
-            c.neg.resize(n, 0);
-            c.pos.resize(n, 0);
+            for v in [&mut c.neg, &mut c.pos] {
+                ctl.room(v, n.saturating_sub(v.len()))?;
+                v.resize(n, 0);
+            }
         }
         let mut p = Patch {
             ix: self,
@@ -536,8 +736,7 @@ impl Index {
             exist: Vec::new(),
             extra: FxHashMap::default(),
             stack: Vec::new(),
-            work: 0,
-            poll,
+            ctl,
         };
         // the additions first, so that an expression that the edit moves from one axiom
         // to another keeps its rules
@@ -556,13 +755,21 @@ impl Index {
             p.neg_dec(e, it)?;
         }
         // the told pairs whose sources passed between none and some
+        let toggled_bytes = super::super::dl_clause::checked_hash_table_bytes(
+            edit.toggles.len(),
+            std::mem::size_of::<((Ex, Ex), bool)>(),
+        );
+        p.ctl.admit(toggled_bytes)?;
         let toggled: FxHashMap<(Ex, Ex), bool> = edit.toggles.iter().copied().collect();
-        let mut pairs: Vec<(Ex, Ex)> = toggled.keys().copied().collect();
+        let mut pairs: Vec<(Ex, Ex)> = Vec::new();
+        p.ctl
+            .room(&mut pairs, toggled.len().saturating_add(p.extra.len()))?;
+        pairs.extend(toggled.keys().copied());
         pairs.extend(p.extra.iter().filter(|(_, d)| **d != 0).map(|(k, _)| *k));
         pairs.sort_unstable();
         pairs.dedup();
         for pair in pairs {
-            p.tick()?;
+            p.ctl.tick(1)?;
             let sub_after = pair.0 != pair.1 && has_sub(pair);
             let sub_before = pair.0 != pair.1
                 && match toggled.get(&pair) {
@@ -575,16 +782,19 @@ impl Index {
             if now < 0 {
                 return Err(Miss::Underflow);
             }
-            let now = now as u32;
-            let extra = &mut p.counts().extra;
+            let now = u32::try_from(now).map_err(|_| overflow())?;
             if now == 0 {
-                extra.remove(&pair);
+                p.counts().extra.remove(&pair);
             } else {
-                extra.insert(pair, now);
+                if was == 0 {
+                    let Patch { ix, ctl, .. } = &mut p;
+                    ctl.room_map(&ix.counts.as_ref().expect("counts").extra)?;
+                }
+                p.counts().extra.insert(pair, now);
             }
             let (before, after) = (sub_before || was > 0, sub_after || now > 0);
             if before != after {
-                p.told.push((pair.0, pair.1, after));
+                Patch::push(&mut p.ctl, &mut p.told, (pair.0, pair.1, after))?;
             }
         }
         let Patch {
@@ -592,22 +802,18 @@ impl Index {
             mut told,
             mut conj,
             mut exist,
-            mut work,
+            mut ctl,
             ..
         } = p;
-        grow_heads(&mut ix.heads, it);
+        grow_heads(&mut ix.heads, it, &mut ctl)?;
         {
+            let len = ix.heads.len();
             let c = ix.counts.as_mut().expect("counts");
-            c.neg.resize(ix.heads.len(), 0);
-            c.pos.resize(ix.heads.len(), 0);
-        }
-        let mut tick = || -> Result<(), Miss> {
-            work += 1;
-            if work.is_multiple_of(POLL_STEP) {
-                poll().map_err(Miss::Halt)?;
+            for v in [&mut c.neg, &mut c.pos] {
+                ctl.room(v, len.saturating_sub(v.len()))?;
+                v.resize(len, 0);
             }
-            Ok(())
-        };
+        }
         let c = ix.counts.as_mut().expect("counts");
         let [g_told, g_conj, g_exist] = &mut c.garbage;
         apply_table(
@@ -617,7 +823,7 @@ impl Index {
             &mut told,
             |h| &mut h.told,
             true,
-            &mut tick,
+            &mut ctl,
         )?;
         apply_table(
             &mut ix.heads,
@@ -626,7 +832,7 @@ impl Index {
             &mut conj,
             |h| &mut h.conj,
             false,
-            &mut tick,
+            &mut ctl,
         )?;
         apply_table(
             &mut ix.heads,
@@ -635,20 +841,10 @@ impl Index {
             &mut exist,
             |h| &mut h.exist,
             false,
-            &mut tick,
+            &mut ctl,
         )?;
         if let Some(sets) = edit.sets {
-            let mut disj: Vec<(Ex, u32)> = Vec::new();
-            for (s, set) in sets.iter().enumerate() {
-                for &e in set {
-                    tick()?;
-                    disj.push((e, s as u32));
-                }
-            }
-            for h in ix.heads.iter_mut() {
-                h.disj = Span::default();
-            }
-            ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads);
+            ix.disjoint = regroup(&mut ix.heads, sets, &mut ctl)?;
         }
         // the accounting root that a build takes from the interner
         ix.numeric_ledger = it.ranges.ledger.clone();
