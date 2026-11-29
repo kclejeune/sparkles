@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from './api';
 import {
+  canEditFrame,
   classifyRemoteEntityUpdate,
   coeditStreamErrorAction,
+  commitAnnotationSave,
   editorInitials,
+  frameMountKey,
   nextCoeditAction,
   otherEditors,
   parseCoeditConflict,
   retainDraftRows,
   stableRowKeys,
+  startCoeditRoom,
   writeCoeditOpts,
   type CoeditEditor,
 } from './coedit';
@@ -53,6 +57,120 @@ describe('classifyRemoteEntityUpdate', () => {
     expect(res.remoteAdded).toEqual([remoteLabel]);
     expect(res.remoteRemoved).toEqual([origLabel]);
     expect(res.conflictingOfns).toEqual([origLabel.ofn]);
+  });
+
+  it('reports a conflict when a remote commit deletes the entity while a new draft is open', () => {
+    const decl = item('Declaration(Class(:Professor))', 'Declaration');
+    const origLabel = item('AnnotationAssertion(rdfs:label :Professor "Professor"@en)');
+    const res = classifyRemoteEntityUpdate([decl, origLabel], [], new Set());
+    expect(res.status).toBe('conflict');
+    expect(res.entityRemoved).toBe(true);
+    expect(res.remoteRemoved).toEqual([decl, origLabel]);
+
+    const resMissing = classifyRemoteEntityUpdate([origLabel], [], new Set(), {
+      entityMissing: true,
+    });
+    expect(resMissing.status).toBe('conflict');
+    expect(resMissing.entityRemoved).toBe(true);
+  });
+
+  it('reports a conflict when the entity kind changes while a draft is open', () => {
+    const origLabel = item('AnnotationAssertion(rdfs:label :teaches "teaches"@en)');
+    const res = classifyRemoteEntityUpdate([origLabel], [origLabel], new Set(), {
+      kindChanged: true,
+    });
+    expect(res.status).toBe('conflict');
+    expect(res.kindChanged).toBe(true);
+  });
+});
+
+describe('canEditFrame and frameMountKey (deleted-entity and kind-change draft recovery)', () => {
+  const baseGuard = {
+    readonly: false,
+    origin: 'src-2',
+    frameSource: 'src-2',
+    frameCommit: 2,
+    summaryCommit: 2,
+    frameFor: 'http://ex.org/Professor',
+    selected: 'http://ex.org/Professor',
+    frameError: null as string | null,
+    frameMissing: false,
+  };
+
+  it('allows Preview for a kept draft after remote entity deletion (frameMissing: true)', () => {
+    expect(
+      canEditFrame({
+        ...baseGuard,
+        frameError: 'The ontology neither declares nor uses this IRI.',
+        frameMissing: true,
+      }),
+    ).toBe(true);
+  });
+
+  it('still rejects transport or server frame load errors and stale sources', () => {
+    expect(
+      canEditFrame({
+        ...baseGuard,
+        frameError: '503 Service Unavailable',
+        frameMissing: false,
+      }),
+    ).toBe(false);
+    expect(canEditFrame({ ...baseGuard, readonly: true })).toBe(false);
+    expect(canEditFrame({ ...baseGuard, origin: 'src-1' })).toBe(false);
+    expect(canEditFrame({ ...baseGuard, summaryCommit: 3 })).toBe(false);
+    expect(canEditFrame({ ...baseGuard, frameFor: 'http://ex.org/Other' })).toBe(false);
+  });
+
+  it('keeps the outer frame mount key independent of entity kind across deletion or kind change', () => {
+    const keyBefore = frameMountKey('uni', null, 'http://ex.org/teaches');
+    const keyAfter = frameMountKey('uni', null, 'http://ex.org/teaches');
+    expect(keyBefore).toBe(keyAfter);
+    expect(keyBefore).not.toContain('Class');
+    expect(keyBefore).not.toContain('ObjectProperty');
+  });
+
+  it('preserves open annotation form and draft registration on parent rejection, and clears only on acceptance', () => {
+    let editing: string | null = 'rdfs:label|Professor';
+    let drafting = true;
+    let retainedRows = [item('AnnotationAssertion(rdfs:label :Professor "Professor"@en)')];
+    const clear = () => {
+      editing = null;
+      drafting = false;
+      retainedRows = [];
+    };
+
+    // Parent rejects (e.g., transport frameError with frameMissing: false): form & retained draft stay intact.
+    const rejected = commitAnnotationSave(
+      () =>
+        canEditFrame({
+          ...baseGuard,
+          frameError: '503 Service Unavailable',
+          frameMissing: false,
+        }),
+      clear,
+    );
+    expect(rejected).toBe(false);
+    expect(editing).toBe('rdfs:label|Professor');
+    expect(drafting).toBe(true);
+    expect(retainedRows).toHaveLength(1);
+
+    // Parent accepts on remote entity deletion (frameMissing: true): opens OntoPreview with pre-deletion base, then clears inline form.
+    let previewBase: number | null = null;
+    const accepted = commitAnnotationSave(() => {
+      const ok = canEditFrame({
+        ...baseGuard,
+        frameError: 'The ontology neither declares nor uses this IRI.',
+        frameMissing: true,
+      });
+      if (!ok) return false;
+      previewBase =
+        writeCoeditOpts({ entity: 'http://ex.org/Professor', base: 1 }, 'axioms').head ?? null;
+      return true;
+    }, clear);
+    expect(accepted).toBe(true);
+    expect(previewBase).toBe(1);
+    expect(editing).toBeNull();
+    expect(drafting).toBe(false);
   });
 });
 
@@ -260,13 +378,178 @@ describe('presence helpers', () => {
     },
   ];
 
-  it('filters out the current session', () => {
+  it('filters out the current session and any retiring sessions', () => {
     expect(otherEditors(editors, 's1').map((e) => e.sessionId)).toEqual(['s2']);
+    expect(otherEditors(editors, new Set(['s1', 's2']))).toEqual([]);
   });
 
   it('computes clean initials', () => {
     expect(editorInitials('Alice Smith')).toBe('AS');
     expect(editorInitials('bob')).toBe('BO');
     expect(editorInitials('  ')).toBe('?');
+  });
+});
+
+describe('startCoeditRoom (presence ownership and delayed leave fencing)', () => {
+  it('mints distinct session IDs across same-room replacement so a delayed leave cannot remove the replacement', async () => {
+    const activeOnServer = new Map<string, { mode: string }>();
+    const leaveResolvers: Array<() => void> = [];
+    let seq = 0;
+
+    const transport = {
+      createSessionId: () => `wb-inst-${++seq}`,
+      join: async (
+        _target: string,
+        req: { entity: string; graph?: string | null; sessionId: string; mode?: string },
+      ) => {
+        activeOnServer.set(req.sessionId, { mode: req.mode ?? 'viewing' });
+        return {
+          dataset: 'uni',
+          branch: 'main',
+          graph: req.graph ?? null,
+          entity: req.entity,
+          sessionId: req.sessionId,
+          ttlSeconds: 45,
+          editors: [...activeOnServer.entries()].map(([sessionId, v]) => ({
+            sessionId,
+            user: 'alice',
+            displayName: 'Alice',
+            mode: (v.mode === 'editing' ? 'editing' : 'viewing') as 'editing' | 'viewing',
+            joinedAt: 1,
+            lastSeen: 1,
+          })),
+        };
+      },
+      leave: (_target: string, _entity: string, sessionId: string) =>
+        new Promise<void>((resolve) => {
+          leaveResolvers.push(() => {
+            activeOnServer.delete(sessionId);
+            resolve();
+          });
+        }),
+      stream: (
+        _target: string,
+        _opts: { entity: string; graph?: string | null; sessionId?: string },
+        _onEvent: unknown,
+        signal: AbortSignal,
+      ) =>
+        new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve();
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        }),
+    };
+
+    const baseOpts = {
+      target: 'uni',
+      entity: 'http://ex.org/Professor',
+      graph: null,
+      canEdit: true,
+      drafting: false,
+      getDisplayName: () => 'Alice',
+      getFrameCommit: () => 1,
+      ownCommits: new Set<number>(),
+      onEditors: () => {},
+      onStatus: () => {},
+      onReload: () => {},
+    };
+
+    const room1 = startCoeditRoom(baseOpts, transport);
+    expect(room1.sessionId).toBe('wb-inst-1');
+    expect(activeOnServer.has('wb-inst-1')).toBe(true);
+
+    // Stop room1 (leave is delayed in flight) and immediately mount replacement room2 on the same room.
+    const stop1 = room1.stop();
+    const room2 = startCoeditRoom(baseOpts, transport);
+    expect(room2.sessionId).toBe('wb-inst-2');
+    expect(room2.sessionId).not.toBe(room1.sessionId);
+    expect(activeOnServer.has('wb-inst-2')).toBe(true);
+
+    // Now room1's delayed DELETE arrives at the server AFTER room2's heartbeat.
+    expect(leaveResolvers).toHaveLength(1);
+    leaveResolvers[0]();
+    await stop1;
+
+    // Room1 is removed; replacement room2 remains active on the server.
+    expect(activeOnServer.has('wb-inst-1')).toBe(false);
+    expect(activeOnServer.has('wb-inst-2')).toBe(true);
+
+    const stop2 = room2.stop();
+    leaveResolvers[1]();
+    await stop2;
+    expect(activeOnServer.size).toBe(0);
+  });
+
+  it('updates presence mode on writability or draft change without restarting the SSE stream', async () => {
+    const joins: Array<{ sessionId: string; mode: string }> = [];
+    let streamStarts = 0;
+
+    const transport = {
+      createSessionId: () => 'wb-fixed-1',
+      join: async (
+        _target: string,
+        req: { entity: string; graph?: string | null; sessionId: string; mode?: string },
+      ) => {
+        joins.push({ sessionId: req.sessionId, mode: req.mode ?? 'viewing' });
+        return {
+          dataset: 'uni',
+          branch: 'main',
+          graph: null,
+          entity: req.entity,
+          sessionId: req.sessionId,
+          ttlSeconds: 45,
+          editors: [],
+        };
+      },
+      leave: async () => {},
+      stream: (
+        _target: string,
+        _opts: { entity: string; graph?: string | null; sessionId?: string },
+        _onEvent: unknown,
+        signal: AbortSignal,
+      ) => {
+        streamStarts++;
+        return new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve();
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    };
+
+    const room = startCoeditRoom(
+      {
+        target: 'uni',
+        entity: 'http://ex.org/Professor',
+        graph: null,
+        canEdit: false,
+        drafting: true,
+        getDisplayName: () => 'Alice',
+        getFrameCommit: () => 1,
+        ownCommits: new Set<number>(),
+        onEditors: () => {},
+        onStatus: () => {},
+        onReload: () => {},
+      },
+      transport,
+    );
+
+    expect(streamStarts).toBe(1);
+    expect(joins).toEqual([{ sessionId: 'wb-fixed-1', mode: 'viewing' }]);
+
+    room.setCanEdit(true);
+    expect(streamStarts).toBe(1);
+    expect(joins).toEqual([
+      { sessionId: 'wb-fixed-1', mode: 'viewing' },
+      { sessionId: 'wb-fixed-1', mode: 'editing' },
+    ]);
+
+    room.setDrafting(false);
+    expect(streamStarts).toBe(1);
+    expect(joins).toEqual([
+      { sessionId: 'wb-fixed-1', mode: 'viewing' },
+      { sessionId: 'wb-fixed-1', mode: 'editing' },
+      { sessionId: 'wb-fixed-1', mode: 'viewing' },
+    ]);
+
+    await room.stop();
   });
 });

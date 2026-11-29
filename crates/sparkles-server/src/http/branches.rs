@@ -1023,6 +1023,8 @@ pub(crate) async fn patch_branch(
         return Ok(Json(j).into_response());
     };
     st.renamed_branch(&ds, &branch, &new);
+    #[cfg(feature = "ontology")]
+    st.coedit.note_branch_renamed(info.id);
     // grants name branches in the configuration, which a rename leaves as written
     let changing = grants_changing(&st, &name, &branch, &new);
     if !changing.is_empty() {

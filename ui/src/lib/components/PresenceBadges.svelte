@@ -8,7 +8,7 @@
     selfSessionId,
   }: {
     editors: CoeditEditor[];
-    selfSessionId: string;
+    selfSessionId: string | ReadonlySet<string>;
   } = $props();
 
   const others = $derived(otherEditors(editors, selfSessionId));

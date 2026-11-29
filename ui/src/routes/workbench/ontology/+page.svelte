@@ -110,14 +110,12 @@
   import OntoImports from '$components/OntoImports.svelte';
   import PresenceBadges from '$components/PresenceBadges.svelte';
   import {
-    coeditStreamErrorAction,
-    createCoeditSessionId,
-    joinPresence,
-    leavePresence,
-    nextCoeditAction,
-    streamCoedit,
+    canEditFrame,
+    frameMountKey,
+    startCoeditRoom,
     type CoeditEditor,
     type CoeditMergeTarget,
+    type CoeditRoomHandle,
   } from '$lib/coedit';
   import { isDiscussionGraph } from '$lib/discussions';
   import TreeCrumbs from '$components/TreeCrumbs.svelte';
@@ -875,6 +873,7 @@
   let frameCommit = $state<number | null>(null);
   let frameKinds = $state<EntityKind[]>([]);
   let frameError = $state<string | null>(null);
+  let frameMissing = $state(false);
   let frameFor = $state<string | null>(null);
   let frameScope = '';
   let framePending: { key: string; promise: Promise<void> } | null = null;
@@ -893,6 +892,7 @@
       frameKinds = [];
       frameFor = null;
       frameCommit = null;
+      frameMissing = false;
       return;
     }
     const key = JSON.stringify([scope, iri, commit]);
@@ -905,6 +905,7 @@
     if (frameScope !== scope || frameFor !== iri) {
       frameFor = null;
       frameCommit = null;
+      frameMissing = false;
     }
     frameError = null;
     const pending = { key, promise: Promise.resolve() };
@@ -930,9 +931,13 @@
         frameCommit = commit;
         frameScope = scope;
         frameFor = iri;
+        frameMissing = !report;
         frameError = report ? null : 'The ontology neither declares nor uses this IRI.';
       } catch (e) {
-        if (my === frameSeq) frameError = api.errorMessage(e);
+        if (my === frameSeq) {
+          frameMissing = false;
+          frameError = api.errorMessage(e);
+        }
       } finally {
         if (framePending === pending) framePending = null;
         if (frameAbort === abort) frameAbort = null;
@@ -1152,10 +1157,19 @@
     coedit: CoeditMergeTarget | null;
   } | null>(null);
   const frameContext = $derived(
-    JSON.stringify([target, sel.graph, sel.imports, importsRev, selected, frameKind]),
+    JSON.stringify([target, sel.graph, sel.imports, importsRev, selected]),
   );
   const frameSource = $derived(
-    JSON.stringify([target, sel.graph, sel.imports, importsRev, selected, frameKind, frameCommit]),
+    JSON.stringify([
+      target,
+      sel.graph,
+      sel.imports,
+      importsRev,
+      selected,
+      frameKind,
+      frameCommit,
+      frameMissing,
+    ]),
   );
   const session = new EditSession({
     reload: async () => {
@@ -1204,27 +1218,38 @@
     fromFrame: string | null = null,
     selection: Selection = sel,
     coedit: CoeditMergeTarget | null = null,
-  ) => {
+  ): boolean => {
     // an edit names the commit the summary read, which a large ontology's summary may still be reading
-    if (readonly || !etag)
-      return void toasts.push('info', 'The ontology is still being read', 'Try again in a moment.');
+    if (readonly || !etag) {
+      toasts.push('info', 'The ontology is still being read', 'Try again in a moment.');
+      return false;
+    }
     const origin = { target, sel: { ...selection }, etag, head: summary?.commit ?? null };
     session.edit(op, label, after);
     previewPin = { ...origin, op: session.previewOp!, frameContext: fromFrame, coedit };
+    return true;
   };
-  const editFrame = (op: Op, label: string, origin: string, mergeBase?: number | null) => {
+  const editFrame = (op: Op, label: string, origin: string, mergeBase?: number | null): boolean => {
     if (
-      readonly ||
-      origin !== frameSource ||
-      frameCommit !== summary?.commit ||
-      frameFor !== selected ||
-      frameError
-    )
-      return void toasts.push(
+      !canEditFrame({
+        readonly,
+        origin,
+        frameSource,
+        frameCommit,
+        summaryCommit: summary?.commit ?? null,
+        frameFor,
+        selected,
+        frameError,
+        frameMissing,
+      })
+    ) {
+      toasts.push(
         'info',
         'The frame source changed',
         'The draft must be reviewed on the current frame.',
       );
+      return false;
+    }
     const base = mergeBase ?? frameCommit;
     const coedit: CoeditMergeTarget | null =
       selected && base != null ? { entity: selected, base } : null;
@@ -1378,143 +1403,74 @@
   }
 
   // --- real-time co-editing presence and live entity delta stream (item 629) ------------------
-  const coeditSessionId = createCoeditSessionId();
   let coeditEditors = $state<CoeditEditor[]>([]);
   let coeditStatus = $state<string | null>(null);
+  let coeditActiveSessionId = $state<string | null>(null);
+  let coeditRetiringSessions = $state<ReadonlySet<string>>(new Set());
+  const coeditSelfSessions = $derived.by(() => {
+    const ids = new Set(coeditRetiringSessions);
+    if (coeditActiveSessionId) ids.add(coeditActiveSessionId);
+    return ids;
+  });
   let coeditDrafting = false;
-  let triggerCoeditHeartbeat: (() => void) | null = null;
+  let coeditRoom: CoeditRoomHandle | null = null;
 
   function onFrameDraftChange(drafting: boolean) {
     if (coeditDrafting === drafting) return;
     coeditDrafting = drafting;
-    triggerCoeditHeartbeat?.();
+    coeditRoom?.setDrafting(drafting);
   }
 
-  function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) return Promise.resolve();
-    return new Promise((resolve) => {
-      const onAbort = () => {
-        clearTimeout(t);
-        resolve();
-      };
-      const t = setTimeout(() => {
-        signal.removeEventListener('abort', onAbort);
-        resolve();
-      }, ms);
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
-  }
+  $effect(() => {
+    const canEdit = !readonly;
+    untrack(() => coeditRoom?.setCanEdit(canEdit));
+  });
 
   $effect(() => {
     const t = target;
     const entity = selected;
     const g = graph;
-    const canEdit = !readonly;
     coeditStatus = null;
     if (!name || !entity) {
       coeditEditors = [];
-      triggerCoeditHeartbeat = null;
+      coeditActiveSessionId = null;
+      coeditRoom = null;
       return;
     }
-    const ctl = new AbortController();
-    let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
-    let deltaTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const scheduleReload = () => {
-      clearTimeout(deltaTimer);
-      deltaTimer = setTimeout(() => {
-        if (ctl.signal.aborted) return;
+    const handle = startCoeditRoom({
+      target: t,
+      entity,
+      graph: g,
+      canEdit: untrack(() => !readonly),
+      drafting: coeditDrafting,
+      getDisplayName: () => untrack(() => auth.who?.principal?.name ?? undefined),
+      getFrameCommit: () => untrack(() => frameCommit),
+      ownCommits: session.own,
+      onEditors: (editors) => {
+        coeditEditors = editors;
+      },
+      onStatus: (status) => {
+        coeditStatus = status;
+      },
+      onReload: () => {
         void loadAll();
         void loadFrame();
-      }, 150);
-    };
-
-    const sendHeartbeat = () => {
-      if (ctl.signal.aborted) return;
-      const mode = canEdit && coeditDrafting ? 'editing' : 'viewing';
-      const displayName = untrack(() => auth.who?.principal?.name ?? undefined);
-      void joinPresence(
-        t,
-        {
-          entity,
-          graph: g,
-          sessionId: coeditSessionId,
-          displayName,
-          mode,
-        },
-        ctl.signal,
-      )
-        .then((res) => {
-          if (!ctl.signal.aborted) coeditEditors = res.editors;
-        })
-        .catch(() => {
-          /* ignore transient or unsupported coedit endpoint errors */
-        });
-    };
-
-    triggerCoeditHeartbeat = sendHeartbeat;
-
-    const runStream = async () => {
-      let backoffMs = 1500;
-      let first = true;
-      while (!ctl.signal.aborted) {
-        if (!first) {
-          await abortableSleep(backoffMs, ctl.signal);
-          if (ctl.signal.aborted) return;
-          backoffMs = Math.min(backoffMs * 2, 15_000);
-          sendHeartbeat();
-        }
-        first = false;
-        let stopped = false;
-        try {
-          await streamCoedit(
-            t,
-            { entity, graph: g, sessionId: coeditSessionId },
-            (ev) => {
-              if (ctl.signal.aborted) return;
-              if (ev.type === 'presence' && ev.action === 'snapshot') {
-                backoffMs = 1500;
-                coeditStatus = null;
-              }
-              const act = nextCoeditAction(ev, {
-                frameCommit: untrack(() => frameCommit),
-                ownCommits: session.own,
-              });
-              if (act.kind === 'presence') {
-                coeditEditors = act.editors;
-                if (act.reload) scheduleReload();
-              } else if (act.kind === 'reload') {
-                if (act.editors) coeditEditors = act.editors;
-                scheduleReload();
-              } else if (act.kind === 'stop') {
-                coeditStatus = act.status;
-                stopped = true;
-              }
-            },
-            ctl.signal,
-          );
-          if (stopped) return;
-        } catch (e) {
-          if (ctl.signal.aborted) return;
-          const res = coeditStreamErrorAction(e);
-          if (res.stop) {
-            coeditStatus = res.status;
-            return;
-          }
-        }
-      }
-    };
-
-    sendHeartbeat();
-    heartbeatTimer = setInterval(sendHeartbeat, 20_000);
-    void runStream();
+      },
+    });
+    coeditRoom = handle;
+    coeditActiveSessionId = handle.sessionId;
 
     return () => {
-      if (triggerCoeditHeartbeat === sendHeartbeat) triggerCoeditHeartbeat = null;
-      ctl.abort();
-      clearInterval(heartbeatTimer);
-      clearTimeout(deltaTimer);
-      void leavePresence(t, entity, coeditSessionId, g).catch(() => {});
+      if (coeditRoom === handle) coeditRoom = null;
+      if (coeditActiveSessionId === handle.sessionId) coeditActiveSessionId = null;
+      const retiring = handle.sessionId;
+      coeditRetiringSessions = new Set([...coeditRetiringSessions, retiring]);
+      void handle.stop().finally(() => {
+        if (!pageMounted || !coeditRetiringSessions.has(retiring)) return;
+        const next = new Set(coeditRetiringSessions);
+        next.delete(retiring);
+        coeditRetiringSessions = next;
+      });
     };
   });
 
@@ -2234,7 +2190,7 @@
                 title="Open this entity's page in Browse"
                 ><Icon name="book" size={13} /> Open page</a
               >
-              <PresenceBadges editors={coeditEditors} selfSessionId={coeditSessionId} />
+              <PresenceBadges editors={coeditEditors} selfSessionId={coeditSelfSessions} />
               {#if coeditStatus}
                 <span class="faint small" role="status" data-coedit-status>{coeditStatus}</span>
               {/if}
@@ -2296,12 +2252,13 @@
                 {/if}
               {/if}
               {#if frameFor === selected && view === 'frame'}
-                {#key `${target}|${graph}|${selected}|${frameKind}`}
+                {#key frameMountKey(target, graph, selected)}
                   {#if frameCommit !== summary?.commit}<p class="faint">
                       Displaying frame commit {frameCommit}; reading commit {summary?.commit}.
                     </p>{/if}
                   <OntoFrame
                     kind={frameKind}
+                    entityMissing={frameMissing}
                     iri={selected}
                     items={frameItems}
                     source={frameSource}

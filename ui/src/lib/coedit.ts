@@ -94,6 +94,37 @@ export interface RemoteMergeResult {
   remoteAdded: AxiomItem[];
   remoteRemoved: AxiomItem[];
   conflictingOfns: string[];
+  entityRemoved: boolean;
+  kindChanged: boolean;
+}
+
+export interface FrameEditGuardInput {
+  readonly: boolean;
+  origin: string;
+  frameSource: string;
+  frameCommit: number | null;
+  summaryCommit: number | null;
+  frameFor: string | null;
+  selected: string | null;
+  frameError: string | null;
+  frameMissing: boolean;
+}
+
+export interface CoeditRoomHandle {
+  readonly sessionId: string;
+  setCanEdit(canEdit: boolean): void;
+  setDrafting(drafting: boolean): void;
+  stop(): Promise<void>;
+}
+
+export interface CoeditRoomTransport {
+  createSessionId?: () => string;
+  join?: typeof joinPresence;
+  leave?: typeof leavePresence;
+  stream?: typeof streamCoedit;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  heartbeatIntervalMs?: number;
+  reloadDebounceMs?: number;
 }
 
 export interface CoeditMergeTarget {
@@ -361,6 +392,47 @@ export function coeditStreamErrorAction(err: unknown): { stop: boolean; status: 
 }
 
 /**
+ * Outer mount key for `<OntoFrame>`: scoped to `(target, graph, selected)` without
+ * `frameKind`, so remote deletion of a non-Class entity (whose fallback kind is Class)
+ * or a same-entity kind change never destroys the mounted frame and its unsaved draft.
+ */
+export function frameMountKey(target: string, graph: string | null, selected: string): string {
+  return `${target}|${graph}|${selected}`;
+}
+
+/**
+ * Invoke an annotation `onchange` handler before clearing the open draft form.
+ * Returns `false` and skips `onAccept` when the parent rejects the edit so the user's
+ * unsaved draft and any retained frame row stay intact.
+ */
+export function commitAnnotationSave(
+  onchange: () => boolean | void,
+  onAccept: () => void,
+): boolean {
+  if (onchange() === false) return false;
+  onAccept();
+  return true;
+}
+
+/**
+ * Decide whether the Workbench frame dispatcher may open `OntoPreview` for a frame edit.
+ * A missing-entity 404 (`frameMissing: true`) is allowed through so a draft kept via
+ * "Keep my draft" after a remote entity deletion reaches `OntoPreview` and the server's
+ * structured `409 coedit-conflict` (`entity-removed-remotely`) flow; transport or server
+ * load failures (`frameError` with `!frameMissing`) still block dispatch.
+ */
+export function canEditFrame(state: FrameEditGuardInput): boolean {
+  const loadError = state.frameError !== null && !state.frameMissing;
+  return !(
+    state.readonly ||
+    state.origin !== state.frameSource ||
+    state.frameCommit !== state.summaryCommit ||
+    state.frameFor !== state.selected ||
+    loadError
+  );
+}
+
+/**
  * Classify an incoming remote entity update against the local editor's accepted axioms
  * and currently active draft targets (`activeDraftOfns`, the OFN strings of existing
  * axioms currently open for editing).
@@ -368,12 +440,14 @@ export function coeditStreamErrorAction(err: unknown): { stop: boolean; status: 
  * Non-conflicting remote changes (even when the user has unsaved add-form drafts or is
  * editing a different axiom) return `'merged'` so the UI can apply them live without
  * clobbering unsaved local edits. If a remote change removes or alters an axiom the user
- * is actively editing, returns `'conflict'` with the conflicting OFN strings.
+ * is actively editing, removes the entity's declaration / entity itself (`entityMissing`),
+ * or changes the entity's kind (`kindChanged`), returns `'conflict'`.
  */
 export function classifyRemoteEntityUpdate(
   baseItems: AxiomItem[],
   incomingItems: AxiomItem[],
   activeDraftOfns: ReadonlySet<string>,
+  opts?: { entityMissing?: boolean; kindChanged?: boolean },
 ): RemoteMergeResult {
   const baseByOfn = new Map<string, AxiomItem>();
   for (const it of baseItems) baseByOfn.set(it.ofn, it);
@@ -389,8 +463,19 @@ export function classifyRemoteEntityUpdate(
     if (!nextByOfn.has(ofn)) remoteRemoved.push(it);
   }
 
-  if (remoteAdded.length === 0 && remoteRemoved.length === 0) {
-    return { status: 'unchanged', remoteAdded, remoteRemoved, conflictingOfns: [] };
+  const declarationRemoved = remoteRemoved.some((it) => it.type === 'Declaration');
+  const entityRemoved = Boolean(opts?.entityMissing || declarationRemoved);
+  const kindChanged = Boolean(opts?.kindChanged);
+
+  if (remoteAdded.length === 0 && remoteRemoved.length === 0 && !entityRemoved && !kindChanged) {
+    return {
+      status: 'unchanged',
+      remoteAdded,
+      remoteRemoved,
+      conflictingOfns: [],
+      entityRemoved: false,
+      kindChanged: false,
+    };
   }
 
   const removedOfns = new Set(remoteRemoved.map((it) => it.ofn));
@@ -400,17 +485,191 @@ export function classifyRemoteEntityUpdate(
   }
   conflictingOfns.sort();
 
+  const isConflict = conflictingOfns.length > 0 || entityRemoved || kindChanged;
   return {
-    status: conflictingOfns.length > 0 ? 'conflict' : 'merged',
+    status: isConflict ? 'conflict' : 'merged',
     remoteAdded,
     remoteRemoved,
     conflictingOfns,
+    entityRemoved,
+    kindChanged,
   };
 }
 
-/** Filter a presence list to editors other than the current tab's `selfSessionId`. */
-export function otherEditors(editors: CoeditEditor[], selfSessionId: string): CoeditEditor[] {
-  return editors.filter((e) => e.sessionId !== selfSessionId);
+/**
+ * Filter a presence list to editors other than the current tab's active (and any in-flight
+ * retiring) session identifier(s).
+ */
+export function otherEditors(
+  editors: CoeditEditor[],
+  selfSessionId: string | ReadonlySet<string>,
+): CoeditEditor[] {
+  if (typeof selfSessionId === 'string') {
+    return editors.filter((e) => e.sessionId !== selfSessionId);
+  }
+  return editors.filter((e) => !selfSessionId.has(e.sessionId));
+}
+
+function defaultAbortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Start one co-editing room subscription (presence heartbeat + SSE stream + cleanup leave)
+ * with its own fresh `sessionId`.
+ *
+ * Because each room instance mints a distinct `sessionId`, an unawaited or delayed
+ * `DELETE /coedit/presence` from a previous effect cleanup can never remove a replacement
+ * instance's presence session on the same room. Changing `canEdit` (`!readonly`) or
+ * `drafting` updates the presence mode via heartbeat without tearing down the SSE stream.
+ */
+export function startCoeditRoom(
+  opts: {
+    target: string;
+    entity: string;
+    graph: string | null;
+    canEdit: boolean;
+    drafting: boolean;
+    getDisplayName: () => string | undefined;
+    getFrameCommit: () => number | null;
+    ownCommits: ReadonlySet<number>;
+    onEditors: (editors: CoeditEditor[]) => void;
+    onStatus: (status: string | null) => void;
+    onReload: () => void;
+  },
+  transport: CoeditRoomTransport = {},
+): CoeditRoomHandle {
+  const sessionId = (transport.createSessionId ?? createCoeditSessionId)();
+  const doJoin = transport.join ?? joinPresence;
+  const doLeave = transport.leave ?? leavePresence;
+  const doStream = transport.stream ?? streamCoedit;
+  const doSleep = transport.sleep ?? defaultAbortableSleep;
+  const heartbeatIntervalMs = transport.heartbeatIntervalMs ?? 20_000;
+  const reloadDebounceMs = transport.reloadDebounceMs ?? 150;
+
+  const ctl = new AbortController();
+  let canEdit = opts.canEdit;
+  let drafting = opts.drafting;
+  let deltaTimer: ReturnType<typeof setTimeout> | undefined;
+  let stopPromise: Promise<void> | null = null;
+
+  const scheduleReload = () => {
+    clearTimeout(deltaTimer);
+    deltaTimer = setTimeout(() => {
+      if (ctl.signal.aborted) return;
+      opts.onReload();
+    }, reloadDebounceMs);
+  };
+
+  const sendHeartbeat = () => {
+    if (ctl.signal.aborted) return;
+    const mode: PresenceMode = canEdit && drafting ? 'editing' : 'viewing';
+    void doJoin(
+      opts.target,
+      {
+        entity: opts.entity,
+        graph: opts.graph,
+        sessionId,
+        displayName: opts.getDisplayName(),
+        mode,
+      },
+      ctl.signal,
+    )
+      .then((res) => {
+        if (!ctl.signal.aborted) opts.onEditors(res.editors);
+      })
+      .catch(() => {
+        /* ignore transient or unsupported coedit endpoint errors */
+      });
+  };
+
+  const runStream = async () => {
+    let backoffMs = 1500;
+    let first = true;
+    while (!ctl.signal.aborted) {
+      if (!first) {
+        await doSleep(backoffMs, ctl.signal);
+        if (ctl.signal.aborted) return;
+        backoffMs = Math.min(backoffMs * 2, 15_000);
+        sendHeartbeat();
+      }
+      first = false;
+      let stopped = false;
+      try {
+        await doStream(
+          opts.target,
+          { entity: opts.entity, graph: opts.graph, sessionId },
+          (ev) => {
+            if (ctl.signal.aborted) return;
+            if (ev.type === 'presence' && ev.action === 'snapshot') {
+              backoffMs = 1500;
+              opts.onStatus(null);
+            }
+            const act = nextCoeditAction(ev, {
+              frameCommit: opts.getFrameCommit(),
+              ownCommits: opts.ownCommits,
+            });
+            if (act.kind === 'presence') {
+              opts.onEditors(act.editors);
+              if (act.reload) scheduleReload();
+            } else if (act.kind === 'reload') {
+              if (act.editors) opts.onEditors(act.editors);
+              scheduleReload();
+            } else if (act.kind === 'stop') {
+              opts.onStatus(act.status);
+              stopped = true;
+            }
+          },
+          ctl.signal,
+        );
+        if (stopped) return;
+      } catch (e) {
+        if (ctl.signal.aborted) return;
+        const res = coeditStreamErrorAction(e);
+        if (res.stop) {
+          opts.onStatus(res.status);
+          return;
+        }
+      }
+    }
+  };
+
+  sendHeartbeat();
+  const heartbeatTimer = setInterval(sendHeartbeat, heartbeatIntervalMs);
+  void runStream();
+
+  return {
+    sessionId,
+    setCanEdit(next: boolean) {
+      if (canEdit === next) return;
+      canEdit = next;
+      sendHeartbeat();
+    },
+    setDrafting(next: boolean) {
+      if (drafting === next) return;
+      drafting = next;
+      sendHeartbeat();
+    },
+    stop() {
+      if (stopPromise) return stopPromise;
+      ctl.abort();
+      clearInterval(heartbeatTimer);
+      clearTimeout(deltaTimer);
+      stopPromise = doLeave(opts.target, opts.entity, sessionId, opts.graph).catch(() => {});
+      return stopPromise;
+    },
+  };
 }
 
 /** Two-letter uppercase initials for a presence avatar badge. */

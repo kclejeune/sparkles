@@ -18,6 +18,7 @@
     type AnnValue,
   } from '$lib/ontology';
   import type { PrefixMap } from '$lib/rdf';
+  import { commitAnnotationSave } from '$lib/coedit';
   import Icon from './Icon.svelte';
   import { onDestroy } from 'svelte';
 
@@ -40,7 +41,8 @@
     readonly?: boolean;
     /** What the annotations describe, for the accessible names. */
     label: string;
-    onchange: (next: Annotation[], what: string) => void;
+    /** Return `false` to reject the edit and keep the open draft intact. */
+    onchange: (next: Annotation[], what: string) => boolean | void;
     /** Preserve the owning frame's source while an annotation draft is open. */
     ondraft?: (active: boolean, targetKey?: string | null) => void;
   } = $props();
@@ -137,10 +139,18 @@
       next = [...annotations, row];
       what = `Annotate ${label} with ${name(p)}`;
     }
-    editing = null;
-    original = null;
-    ondraft?.(false, null);
-    onchange(next, what);
+    const accepted = commitAnnotationSave(
+      () => onchange(next, what),
+      () => {
+        editing = null;
+        original = null;
+        ondraft?.(false, null);
+      },
+    );
+    if (!accepted) {
+      problem = 'The edit could not be previewed right now. Your draft was preserved.';
+      return;
+    }
   }
 
   function remove(i: number) {

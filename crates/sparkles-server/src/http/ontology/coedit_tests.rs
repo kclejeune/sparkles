@@ -1586,6 +1586,14 @@ datasets = {{ other = "read" }}
         .await;
         let _snap = next_sse_chunk(&mut sse).await.expect("snapshot");
 
+        // Drive CoeditStream::next into a genuinely pending rx.recv() state before revoking
+        // policy, so this test proves post-receive revocation rather than only loop-entry.
+        let mut pending_next = Box::pin(next_sse_chunk(&mut sse));
+        assert!(
+            futures_util::poll!(&mut pending_next).is_pending(),
+            "stream must be suspended inside rx.recv() before policy revocation"
+        );
+
         // Revoke reader's policy while the stream is waiting in recv, then commit.
         std::fs::write(&cfg_path, revoked).unwrap();
         s.state.auth.as_ref().unwrap().reload().unwrap();
@@ -1612,7 +1620,7 @@ datasets = {{ other = "read" }}
         .await;
         assert_eq!(st, StatusCode::OK, "{r}");
 
-        let ev = next_sse_chunk(&mut sse).await.expect("access-changed");
+        let ev = pending_next.await.expect("access-changed");
         assert!(ev.contains("event: error"), "{ev}");
         assert!(ev.contains("access-changed"), "{ev}");
         assert!(!ev.contains("post-revocation-secret"), "{ev}");
@@ -2209,5 +2217,418 @@ datasets = {{ ont = "read" }}
         .await;
         assert_eq!(s.state.coedit.stats(), (0, 0, 0));
         assert_eq!(s.state.coedit.retained_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn branch_rename_closes_stream_and_denies_reconnect() {
+        let pw = hash_password_with("p", 8, 1, 1).unwrap();
+        let toml = format!(
+            r#"
+version = 1
+
+[[users]]
+name = "admin"
+password = "{pw}"
+datasets = {{ ont = "admin" }}
+
+[[users]]
+name = "feat_reader"
+password = "{pw}"
+[[users.grants]]
+dataset = "ont"
+level = "read"
+branches = ["feat"]
+"#
+        );
+        let (s, _) = auth_server(&toml, DATA, oxrdfio::RdfFormat::Turtle);
+        s.state
+            .get("ont")
+            .unwrap()
+            .dataset
+            .create_branch("feat", &sparkles::branch::BranchOptions::default())
+            .unwrap();
+
+        let entity = "http://ex.org/Professor";
+        let enc_entity = "http%3A%2F%2Fex.org%2FProfessor";
+
+        let mut feat_sse = open_sse(
+            &s.app,
+            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&branch=feat"),
+            &basic("feat_reader"),
+        )
+        .await;
+        let snap = next_sse_chunk(&mut feat_sse).await.expect("feat snap");
+        assert!(snap.contains("\"branch\":\"feat\""), "{snap}");
+
+        // Put the stream into a pending rx.recv() before renaming the branch.
+        let mut pending_next = Box::pin(next_sse_chunk(&mut feat_sse));
+        assert!(
+            futures_util::poll!(&mut pending_next).is_pending(),
+            "stream must be suspended in rx.recv() before branch rename"
+        );
+
+        // Admin renames `feat` -> `secret`, which `feat_reader` has no grant to read.
+        let (st, jr) = send(
+            &s.app,
+            "PATCH",
+            "/$/branches/ont/feat",
+            &[
+                ("authorization", &basic("admin")),
+                ("content-type", "application/json"),
+            ],
+            &json!({ "name": "secret" }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{jr}");
+
+        // Post presence and a commit on the renamed branch.
+        let (st, jp) = send(
+            &s.app,
+            "POST",
+            "/$/ontology/ont/coedit/presence?branch=secret",
+            &[
+                ("authorization", &basic("admin")),
+                ("content-type", "application/json"),
+            ],
+            &json!({ "entity": entity, "sessionId": "adm1", "mode": "editing" }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{jp}");
+
+        let (st, ra) = send(
+            &s.app,
+            "POST",
+            "/$/ontology/ont/axioms?branch=secret",
+            &[
+                ("authorization", &basic("admin")),
+                ("content-type", "application/json"),
+            ],
+            &json!({
+                "add": [{
+                    "type": "AnnotationAssertion",
+                    "property": "http://www.w3.org/2000/01/rdf-schema#comment",
+                    "subject": entity,
+                    "value": { "@value": "post-rename-secret", "@language": "en" }
+                }],
+                "entity": entity,
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ra}");
+
+        // The old stream must emit access-changed and close before delivering any post-rename event.
+        let ev = pending_next.await.expect("access-changed");
+        assert!(ev.contains("event: error"), "{ev}");
+        assert!(ev.contains("access-changed"), "{ev}");
+        assert!(!ev.contains("adm1"), "{ev}");
+        assert!(!ev.contains("post-rename-secret"), "{ev}");
+        assert!(next_sse_chunk(&mut feat_sse).await.is_none());
+
+        // New subscription to the renamed branch is denied (hidden as 404 no-such-branch
+        // by auth middleware because `feat_reader` has no grant on `secret`).
+        let (st, denied) = send(
+            &s.app,
+            "GET",
+            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&branch=secret"),
+            &[
+                ("authorization", &basic("feat_reader")),
+                ("accept", "text/event-stream"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{denied}");
+        assert_eq!(denied["code"], "no-such-branch");
+    }
+
+    #[tokio::test]
+    async fn foreign_principal_cannot_hijack_stream_binding() {
+        let pw = hash_password_with("p", 8, 1, 1).unwrap();
+        let toml = format!(
+            r#"
+version = 1
+
+[[users]]
+name = "alice"
+password = "{pw}"
+datasets = {{ ont = "write" }}
+
+[[users]]
+name = "bob"
+password = "{pw}"
+datasets = {{ ont = "read" }}
+"#
+        );
+        let (s, _) = auth_server(&toml, DATA, oxrdfio::RdfFormat::Turtle);
+        let entity = "http://ex.org/Professor";
+        let enc_entity = "http%3A%2F%2Fex.org%2FProfessor";
+
+        // Case 1: Stream-first join before POST /presence.
+        // Alice opens a stream bound to `sf1`, then Bob opens a stream with the same `sessionId=sf1`,
+        // then Alice joins `sf1`. Dropping Alice's stream must eagerly remove `sf1` even though Bob
+        // opened a later stream with `sessionId=sf1`.
+        let alice_sf = open_sse(
+            &s.app,
+            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&sessionId=sf1"),
+            &basic("alice"),
+        )
+        .await;
+        let bob_sf = open_sse(
+            &s.app,
+            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&sessionId=sf1"),
+            &basic("bob"),
+        )
+        .await;
+        let (st, j1) = send(
+            &s.app,
+            "POST",
+            "/$/ontology/ont/coedit/presence",
+            &[
+                ("authorization", &basic("alice")),
+                ("content-type", "application/json"),
+            ],
+            &json!({ "entity": entity, "sessionId": "sf1", "mode": "editing" }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{j1}");
+
+        drop(alice_sf);
+        let (st, jg) = send(
+            &s.app,
+            "GET",
+            &format!("/$/ontology/ont/coedit/presence?entity={enc_entity}"),
+            &[("authorization", &basic("alice"))],
+            "",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{jg}");
+        assert_eq!(
+            jg["editors"].as_array().unwrap().len(),
+            0,
+            "foreign stream-first binding must not block Alice's eager cleanup: {jg}"
+        );
+        drop(bob_sf);
+
+        // Case 2: Post-join foreign binding.
+        // Alice joins `a1` and binds a stream; Bob tries to open a stream with `sessionId=a1`.
+        let (st, _) = send(
+            &s.app,
+            "POST",
+            "/$/ontology/ont/coedit/presence",
+            &[
+                ("authorization", &basic("alice")),
+                ("content-type", "application/json"),
+            ],
+            &json!({ "entity": entity, "sessionId": "a1", "mode": "editing" }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let alice_stream = open_sse(
+            &s.app,
+            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&sessionId=a1"),
+            &basic("alice"),
+        )
+        .await;
+        let (st, jforb) = send(
+            &s.app,
+            "GET",
+            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&sessionId=a1"),
+            &[
+                ("authorization", &basic("bob")),
+                ("accept", "text/event-stream"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{jforb}");
+        assert_eq!(jforb["code"], "session-owned-by-other");
+
+        drop(alice_stream);
+        let (st, jg2) = send(
+            &s.app,
+            "GET",
+            &format!("/$/ontology/ont/coedit/presence?entity={enc_entity}"),
+            &[("authorization", &basic("alice"))],
+            "",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{jg2}");
+        assert_eq!(jg2["editors"].as_array().unwrap().len(), 0, "{jg2}");
+    }
+
+    #[tokio::test]
+    async fn escaped_ofn_byte_cap_enforces_encoded_size() {
+        let s = server();
+        // Control chars `\x01` are 1 byte in raw OFN, 6 bytes (`\u0001`) in JSON.
+        // Choose a budget that raw `ofn.len() + axiom_json.len() + 32` (~1602 B) fits under,
+        // while the true JSON-encoded AxiomSummary (~2095 B) exceeds `max_delta_bytes`.
+        let cap = 1800;
+        s.state.coedit.set_limits(CoeditLimits {
+            max_delta_bytes: cap,
+            ..Default::default()
+        });
+        let entity = "http://ex.org/Professor";
+        let enc_entity = "http%3A%2F%2Fex.org%2FProfessor";
+
+        let res = s
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/$/ontology/t/coedit/stream?entity={enc_entity}"))
+                    .header("accept", "text/event-stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        let _ = next_sse_chunk(&mut body).await.expect("snapshot");
+
+        let ctrl = "\u{0001}".repeat(100);
+        let (st, r) = send(
+            &s.app,
+            "POST",
+            "/$/ontology/t/axioms",
+            &[("content-type", "application/json")],
+            &json!({
+                "add": [{
+                    "type": "AnnotationAssertion",
+                    "property": "http://www.w3.org/2000/01/rdf-schema#comment",
+                    "subject": entity,
+                    "value": { "@value": ctrl, "@language": "en" }
+                }],
+                "entity": entity,
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+
+        let ev = next_sse_chunk(&mut body).await.expect("delta");
+        let data_line = ev
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("SSE data line");
+        let payload: J = serde_json::from_str(data_line).expect("delta JSON");
+        let encoded_added = serde_json::to_vec(&payload["added"]).unwrap().len();
+        assert!(
+            payload["truncated"] == true && payload["added"].as_array().unwrap().is_empty(),
+            "escaped OFN summary ({encoded_added} wire bytes > cap {cap}) must truncate: {payload}"
+        );
+
+        // When the budget does allow the escaped summary, retained_bytes charges at least
+        // the exact encoded JSON wire size of the summary (quotes, backslashes, control chars).
+        s.state.coedit.set_limits(CoeditLimits {
+            max_delta_bytes: 8192,
+            max_retained_bytes: 8192,
+            ..Default::default()
+        });
+        let escaped = "\"\\\u{0001}".repeat(20);
+        let (st, r2) = send(
+            &s.app,
+            "POST",
+            "/$/ontology/t/axioms",
+            &[("content-type", "application/json")],
+            &json!({
+                "add": [{
+                    "type": "AnnotationAssertion",
+                    "property": "http://www.w3.org/2000/01/rdf-schema#comment",
+                    "subject": entity,
+                    "value": { "@value": escaped, "@language": "en" }
+                }],
+                "entity": entity,
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r2}");
+        let charged = s.state.coedit.retained_bytes();
+        let ev2 = next_sse_chunk(&mut body).await.expect("escaped delta");
+        let data2 = ev2
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("SSE data line");
+        let payload2: J = serde_json::from_str(data2).expect("delta2 JSON");
+        assert_eq!(payload2["truncated"], false, "{payload2}");
+        let encoded_item = serde_json::to_vec(&payload2["added"][0]).unwrap().len();
+        assert!(
+            charged >= encoded_item,
+            "retained_bytes ({charged}) must charge at least the encoded summary ({encoded_item})"
+        );
+        drop(body);
+        assert_eq!(s.state.coedit.retained_bytes(), 0);
+    }
+}
+
+#[test]
+fn post_diff_filtering_and_merge_index_respect_cancellation() {
+    use sparkles::owl::{Class, Entity};
+
+    let target = "http://ex.org/Target";
+    let mut axioms: Vec<Axiom> = (0..200)
+        .map(|i| {
+            Axiom::new(AxiomKind::Declaration(Entity::Class(Class::new(format!(
+                "http://ex.org/Other{i}"
+            )))))
+        })
+        .collect();
+    axioms.push(Axiom::new(AxiomKind::Declaration(Entity::Class(
+        Class::new(target),
+    ))));
+
+    let r = Renderer::default();
+    let limits = CoeditLimits::default();
+
+    // 1. Cancellation during unrelated-tail filtering stops without finishing the scan.
+    let mut polls = 0usize;
+    let res = build_delta_checked(
+        axioms.iter(),
+        std::iter::empty(),
+        Some(target),
+        &r,
+        &limits,
+        &mut || {
+            polls += 1;
+            polls >= 2
+        },
+    );
+    assert!(
+        res.is_none(),
+        "cancellation during post-diff entity filtering must stop immediately"
+    );
+
+    // 2. Cancellation during bounded OFN rendering stops inside axiom_controlled.
+    let target_ax = Axiom::new(AxiomKind::Declaration(Entity::Class(Class::new(target))));
+    let mut render_polls = 0usize;
+    let res2 = build_delta_checked(
+        std::iter::once(&target_ax),
+        std::iter::empty(),
+        Some(target),
+        &r,
+        &limits,
+        &mut || {
+            render_polls += 1;
+            render_polls >= 4
+        },
+    );
+    assert!(
+        res2.is_none(),
+        "cancellation during bounded axiom rendering must stop immediately"
+    );
+
+    // 3. Merge addition index (`index_remote_added`) checks cancellation while indexing.
+    let cancel = Arc::new(AtomicBool::new(true));
+    let opts = QueryOptions {
+        cancel: Some(cancel),
+        ..Default::default()
+    };
+    match index_remote_added(&axioms, &opts) {
+        Err(MergePlanError::Store(Error::Cancelled)) => {}
+        Ok(_) => panic!("cancelled index_remote_added must fail"),
+        Err(_) => panic!("expected Error::Cancelled from index_remote_added"),
     }
 }

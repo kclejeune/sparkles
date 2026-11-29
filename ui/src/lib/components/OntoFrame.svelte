@@ -43,6 +43,7 @@
 
   let {
     kind,
+    entityMissing = false,
     iri,
     items,
     name,
@@ -60,6 +61,8 @@
     ondraftchange,
   }: {
     kind: EntityKind;
+    /** Whether the current frame read found that the entity is gone (404). */
+    entityMissing?: boolean;
     iri: string;
     items: AxiomItem[];
     name: (iri: string) => string;
@@ -80,7 +83,8 @@
       text: string,
       as: ParseAs,
     ) => Promise<{ ok: true; parsed: Parsed } | { ok: false; problem: ManchesterProblem }>;
-    onedit: (op: Op, label: string, source: string, mergeBase?: number | null) => void;
+    /** Return `false` if the parent rejected the edit so the frame keeps its open draft. */
+    onedit: (op: Op, label: string, source: string, mergeBase?: number | null) => boolean | void;
     onopen: (iri: string) => void;
     /** Notify parent when local unsaved draft state changes (for co-editing presence). */
     ondraftchange?: (drafting: boolean) => void;
@@ -88,8 +92,9 @@
 
   let acceptedSource = $state(untrack(() => source));
   let acceptedCommit = $state(untrack(() => commit));
+  let acceptedKind = $state(untrack(() => kind));
   let acceptedItems = $state(untrack(() => items));
-  /** Whether acceptedItems currently retains replaced/removed rows for an open conflict draft. */
+  /** Whether acceptedItems/acceptedKind/acceptedCommit currently retain pre-conflict state for an open draft. */
   let retainedDraft = $state(false);
   /** Incremented only on explicit discard, so live merges never unmount unsaved inputs. */
   let draftResetTick = $state(0);
@@ -102,8 +107,10 @@
     conflictingOfns: string[];
     remoteAdded: AxiomItem[];
     remoteRemoved: AxiomItem[];
+    entityRemoved: boolean;
+    kindChanged: boolean;
   } | null>(null);
-  const frame = $derived(buildFrame(kind, iri, acceptedItems));
+  const frame = $derived(buildFrame(acceptedKind, iri, acceptedItems));
   const readonly = $derived(parentReadonly || remoteConflict !== null || source !== acceptedSource);
   const label = $derived(name(iri));
   const chars = $derived(characteristicsOf(iri, acceptedItems));
@@ -143,6 +150,7 @@
     if (!drafting && retainedDraft) {
       retainedDraft = false;
       acceptedItems = items;
+      acceptedKind = kind;
       acceptedSource = source;
       acceptedCommit = commit;
     }
@@ -150,17 +158,28 @@
   $effect(() => {
     if (source === acceptedSource) return;
     if (!drafting) {
+      const switchedKind = acceptedKind !== kind;
       retainedDraft = false;
       acceptedItems = items;
+      acceptedKind = kind;
       acceptedSource = source;
       acceptedCommit = commit;
       remoteConflict = null;
+      if (switchedKind) {
+        openAnn = new Set();
+        problems = {};
+        mergedNotice = null;
+      }
       return;
     }
-    const res = classifyRemoteEntityUpdate(acceptedItems, items, activeDraftOfns);
+    const res = classifyRemoteEntityUpdate(acceptedItems, items, activeDraftOfns, {
+      entityMissing,
+      kindChanged: acceptedKind !== kind,
+    });
     if (res.status !== 'conflict') {
       retainedDraft = false;
       acceptedItems = items;
+      acceptedKind = kind;
       acceptedSource = source;
       acceptedCommit = commit;
       remoteConflict = null;
@@ -177,6 +196,8 @@
         conflictingOfns: res.conflictingOfns,
         remoteAdded: res.remoteAdded,
         remoteRemoved: res.remoteRemoved,
+        entityRemoved: res.entityRemoved,
+        kindChanged: res.kindChanged,
       };
     }
   });
@@ -208,7 +229,11 @@
   }
   function rebaseDraftOnLatest() {
     const nextItems = retainDraftRows(acceptedItems, items, activeDraftOfns);
-    retainedDraft = nextItems.length > items.length;
+    retainedDraft =
+      nextItems.length > items.length ||
+      entityMissing ||
+      acceptedKind !== kind ||
+      acceptedCommit !== commit;
     acceptedItems = nextItems;
     acceptedSource = source;
     remoteConflict = null;
@@ -226,13 +251,14 @@
     mergedNotice = null;
     retainedDraft = false;
     acceptedItems = items;
+    acceptedKind = kind;
     acceptedSource = source;
     acceptedCommit = commit;
     draftResetTick++;
   }
-  function dispatch(op: Op, title: string, origin = acceptedSource) {
-    if (!alive || readonly || origin !== source || origin !== acceptedSource) return;
-    onedit(op, title, origin, acceptedCommit);
+  function dispatch(op: Op, title: string, origin = acceptedSource): boolean {
+    if (!alive || readonly || origin !== source || origin !== acceptedSource) return false;
+    return onedit(op, title, origin, acceptedCommit) !== false;
   }
 
   const show = (x: unknown) => manchester(x, name, prefixes);
@@ -244,7 +270,7 @@
     openAnn = s;
   }
 
-  function entityAnnotations(next: Annotation[], what: string) {
+  function entityAnnotations(next: Annotation[], what: string): boolean {
     const before = frame.annotations.map((a) => a.axiom);
     const after = next.map((n) => ({
       ...annotationAssertion(n.property, iri, n.value),
@@ -252,11 +278,12 @@
     }));
     const d = diffAxioms(before, after);
     if (d.add.length || d.remove.length)
-      dispatch({ kind: 'axioms', add: d.add, remove: d.remove }, what);
+      return dispatch({ kind: 'axioms', add: d.add, remove: d.remove }, what);
+    return true;
   }
 
-  function axiomAnnotations(a: AxiomJson, next: Annotation[], what: string) {
-    dispatch({ kind: 'axioms', remove: [a], add: [withAnnotations(a, next)] }, what);
+  function axiomAnnotations(a: AxiomJson, next: Annotation[], what: string): boolean {
+    return dispatch({ kind: 'axioms', remove: [a], add: [withAnnotations(a, next)] }, what);
   }
 
   function removeAxiom(it: AxiomItem, what: string) {
@@ -296,7 +323,7 @@
     // the server reads the text as it is in the field, so a problem's span fits it
     const raw = adding[section] ?? '';
     const text = raw.trim();
-    const target = sectionTarget(kind, section);
+    const target = sectionTarget(acceptedKind, section);
     if (!text) return;
     // a name or an IRI, then functional-style syntax, then Manchester syntax
     let value: unknown =
@@ -334,11 +361,11 @@
         section,
         'The frame source changed. The draft was preserved; discard it to load the current frame.',
       );
-    const ax = sectionAxiom(kind, section, iri, value as string);
+    const ax = sectionAxiom(acceptedKind, section, iri, value as string);
     if (!ax) return problem(section, 'This section takes a named entity, not an expression.');
     problem(section, null);
-    adding = { ...adding, [section]: '' };
-    dispatch({ kind: 'axioms', add: [ax], remove: [] }, `${title}: add ${text} to ${label}`);
+    if (dispatch({ kind: 'axioms', add: [ax], remove: [] }, `${title}: add ${text} to ${label}`))
+      adding = { ...adding, [section]: '' };
   }
 
   /** An axiom in Manchester or functional-style syntax, added as it is. */
@@ -381,8 +408,8 @@
         'The frame source changed. The draft was preserved; discard it to load the current frame.',
       );
     problem('axiom', null);
-    adding = { ...adding, axiom: '' };
-    dispatch({ kind: 'axioms', add: [ax as AxiomJson | string], remove: [] }, `Add ${text}`);
+    if (dispatch({ kind: 'axioms', add: [ax as AxiomJson | string], remove: [] }, `Add ${text}`))
+      adding = { ...adding, axiom: '' };
   }
 
   const objectProps = $derived(options('ObjectProperty'));
@@ -409,16 +436,16 @@
       );
     }
     problem('assert', null);
-    assertValue = '';
-    dispatch({ kind: 'axioms', add: [ax], remove: [] }, `Assert ${p} of ${label}`);
+    if (dispatch({ kind: 'axioms', add: [ax], remove: [] }, `Assert ${p} of ${label}`))
+      assertValue = '';
   }
 
   /** The kinds of the entity a frame row's single shown value is, for its link. */
   const linkable = (x: unknown) => typeof x === 'string' && !x.startsWith('_:');
   const characteristicList = $derived(
-    kind === 'ObjectProperty'
+    acceptedKind === 'ObjectProperty'
       ? OBJECT_CHARACTERISTICS
-      : kind === 'DataProperty'
+      : acceptedKind === 'DataProperty'
         ? ([['FunctionalDataProperty', 'Functional']] as [string, string][])
         : [],
   );
@@ -429,7 +456,13 @@
     <div class="conflict-box" role="alert" data-coedit-conflict>
       <p>
         <strong>Concurrent edit conflict</strong> (commit {remoteConflict.fromCommit} → commit {remoteConflict.toCommit}):
-        another editor modified or removed an axiom you are editing locally.
+        {#if remoteConflict.entityRemoved}
+          another editor removed this entity while you have an unsaved draft.
+        {:else if remoteConflict.kindChanged}
+          the entity kind changed while you have an unsaved draft.
+        {:else}
+          another editor modified or removed an axiom you are editing locally.
+        {/if}
       </p>
       {#if remoteConflict.conflictingOfns.length}
         <ul class="conflict-list">
@@ -501,7 +534,7 @@
     {/if}
 
     {#each frame.sections as s (s.id)}
-      {@const target = sectionTarget(kind, s.id)}
+      {@const target = sectionTarget(acceptedKind, s.id)}
       {@const addable =
         (!readonly || !!adding[s.id]?.trim()) &&
         ![
@@ -514,7 +547,7 @@
           'objectAssertions',
           'dataAssertions',
         ].includes(s.id)}
-      {#if s.rows.length || addable || (kind === 'NamedIndividual' && s.id === 'objectAssertions' && !readonly)}
+      {#if s.rows.length || addable || (acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && !readonly)}
         <section class="block" aria-labelledby="sec-{s.id}-{uid}" data-section={s.id}>
           <h3 id="sec-{s.id}-{uid}">
             {s.title} <span class="faint count">{s.rows.length || ''}</span>
@@ -628,7 +661,7 @@
               {#if p}{@render problemText(p)}{/if}
             </form>
           {/if}
-          {#if kind === 'NamedIndividual' && s.id === 'objectAssertions' && (!readonly || !!assertProp.trim() || !!assertValue.trim())}
+          {#if acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && (!readonly || !!assertProp.trim() || !!assertValue.trim())}
             <form
               class="add"
               aria-label="Add a property assertion"

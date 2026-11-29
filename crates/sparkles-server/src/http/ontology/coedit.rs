@@ -280,9 +280,17 @@ struct HubInner {
     total_streams: usize,
     sessions_by_principal: HashMap<String, usize>,
     streams_by_principal: HashMap<String, usize>,
-    /// the newest stream generation bound to each `(room, session)`
-    bindings: HashMap<(RoomKey, String), u64>,
+    /// the newest stream generation bound to each `(room, principal_id, session_id)`
+    bindings: HashMap<(RoomKey, String, String), u64>,
+    /// rename generation for branches that currently have active rooms
+    branch_rename_gen: HashMap<uuid::Uuid, u64>,
     next_gen: u64,
+}
+
+fn cleanup_branch_rename_gen(inner: &mut HubInner, branch_id: uuid::Uuid) {
+    if !inner.rooms.keys().any(|k| k.branch_id == branch_id) {
+        inner.branch_rename_gen.remove(&branch_id);
+    }
 }
 
 fn count_up(map: &mut HashMap<String, usize>, key: &str) {
@@ -331,6 +339,25 @@ impl CoeditHub {
         *self.limits.write() = limits;
     }
 
+    /// Record that branch `branch_id` was renamed so any stream open on that branch
+    /// observes the change even if the branch is renamed back to its old name.
+    pub(crate) fn note_branch_renamed(&self, branch_id: uuid::Uuid) {
+        let mut inner = self.inner.lock();
+        if inner.rooms.keys().any(|k| k.branch_id == branch_id) {
+            let entry = inner.branch_rename_gen.entry(branch_id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
+    }
+
+    fn branch_rename_gen(&self, branch_id: uuid::Uuid) -> u64 {
+        self.inner
+            .lock()
+            .branch_rename_gen
+            .get(&branch_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Prune expired sessions across all rooms and drop empty rooms with no active streams.
     fn prune_all(inner: &mut HubInner, ttl: Duration, now: Instant) {
         let keys: Vec<RoomKey> = inner.rooms.keys().cloned().collect();
@@ -359,6 +386,7 @@ impl CoeditHub {
         }
         if room.editors.is_empty() && room.active_streams == 0 {
             inner.rooms.remove(key);
+            cleanup_branch_rename_gen(inner, key.branch_id);
             false
         } else {
             true
@@ -543,6 +571,7 @@ impl CoeditHub {
         };
         if room.editors.is_empty() && room.active_streams == 0 {
             inner.rooms.remove(key);
+            cleanup_branch_rename_gen(inner, key.branch_id);
         }
         Ok((removed, editors))
     }
@@ -562,6 +591,17 @@ impl CoeditHub {
         let now = Instant::now();
         let inner = &mut *self.inner.lock();
         Self::prune_room(inner, &key, limits.presence_ttl, now);
+
+        if let Some(sid) = bound_session.as_deref()
+            && let Some(existing) = inner.rooms.get(&key).and_then(|r| r.editors.get(sid))
+            && existing.principal_id != principal_id
+        {
+            return Err(err_code(
+                StatusCode::FORBIDDEN,
+                "session-owned-by-other",
+                "that presence session belongs to another caller",
+            ));
+        }
 
         if !inner.rooms.contains_key(&key) && inner.rooms.len() >= limits.max_rooms {
             Self::prune_all(inner, limits.presence_ttl, now);
@@ -627,7 +667,7 @@ impl CoeditHub {
             inner.next_gen = inner.next_gen.wrapping_add(1);
             inner
                 .bindings
-                .insert((key.clone(), sid.clone()), generation);
+                .insert((key.clone(), principal_id.clone(), sid.clone()), generation);
             (sid, generation)
         });
         let guard = StreamGuard {
@@ -697,12 +737,15 @@ impl CoeditHub {
                 continue;
             }
             let (content, retained) = if trusted {
-                let (delta, bytes) = build_delta(
-                    outcome.added_axioms.iter().filter(touches),
-                    outcome.removed_axioms.iter().filter(touches),
+                let (delta, bytes) = build_delta_checked(
+                    outcome.added_axioms.iter(),
+                    outcome.removed_axioms.iter(),
+                    Some(entity),
                     &r,
                     &limits,
-                );
+                    &mut || false,
+                )
+                .unwrap_or_default();
                 if delta.is_empty() {
                     continue;
                 }
@@ -805,7 +848,7 @@ impl Drop for StreamGuard {
         // reconnect replaced does not remove the session its successor serves
         let mut remove = None;
         if let Some((sid, generation)) = &self.bound {
-            let binding = (self.key.clone(), sid.clone());
+            let binding = (self.key.clone(), self.principal_id.clone(), sid.clone());
             if inner.bindings.get(&binding) == Some(generation) {
                 inner.bindings.remove(&binding);
                 if !self.keep_bound {
@@ -830,6 +873,7 @@ impl Drop for StreamGuard {
         }
         if room.editors.is_empty() && room.active_streams == 0 {
             inner.rooms.remove(&self.key);
+            cleanup_branch_rename_gen(inner, self.key.branch_id);
         }
     }
 }
@@ -857,56 +901,160 @@ fn axiom_summary(ax: &Axiom, r: &Renderer) -> AxiomSummary {
     }
 }
 
-fn summary_bytes(s: &AxiomSummary) -> usize {
-    s.ofn.len() + serde_json::to_vec(&s.axiom).map_or(0, |v| v.len()) + 32
+/// Counts exact UTF-8 JSON bytes written by `serde_json::to_writer`, stopping immediately
+/// once `limit` is exceeded without allocating a wire buffer.
+struct BoundedCounter {
+    written: usize,
+    limit: usize,
 }
 
-/// The delta of `added` and `removed`, capped at the per-side axiom count and the
-/// per-event byte budget, with its size in bytes.
-fn build_delta<'a>(
+impl std::io::Write for BoundedCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len());
+        if next > self.limit {
+            return Err(std::io::Error::other("exceeded delta byte limit"));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum DeltaStop {
+    Truncated,
+    Cancelled,
+}
+
+/// Render one [`AxiomSummary`] only if its true JSON-encoded wire size (plus 1 byte for an
+/// array separator) fits within `max_bytes`, polling `check_stop` during rendering.
+fn render_summary_bounded(
+    ax: &Axiom,
+    r: &Renderer,
+    max_bytes: usize,
+    check_stop: &mut impl FnMut() -> bool,
+) -> std::result::Result<(AxiomSummary, usize), DeltaStop> {
+    if check_stop() {
+        return Err(DeltaStop::Cancelled);
+    }
+    if max_bytes < 2 || !sparkles::owl::json::axiom_fits_bytes(ax, max_bytes) {
+        return Err(DeltaStop::Truncated);
+    }
+    let mut ofn_bytes = 0usize;
+    let ofn = r.axiom_controlled(ax, &mut |piece| {
+        if check_stop() {
+            return Err(DeltaStop::Cancelled);
+        }
+        ofn_bytes = ofn_bytes.saturating_add(piece);
+        if ofn_bytes > max_bytes {
+            return Err(DeltaStop::Truncated);
+        }
+        Ok(())
+    })?;
+    if check_stop() {
+        return Err(DeltaStop::Cancelled);
+    }
+    let axiom = json!({
+        "type": ax.axiom_type().name(),
+        "ofn": ofn,
+        "axiom": sparkles::owl::json::axiom(ax),
+    });
+    let summary = AxiomSummary { axiom, ofn };
+    let mut counter = BoundedCounter {
+        written: 0,
+        limit: max_bytes.saturating_sub(1),
+    };
+    serde_json::to_writer(&mut counter, &summary).map_err(|_| DeltaStop::Truncated)?;
+    Ok((summary, counter.written.saturating_add(1)))
+}
+
+/// The delta of `added` and `removed` (optionally filtered to axioms mentioning `entity`),
+/// capped at the per-side axiom count and exact wire-encoded byte budget. Returns `None`
+/// if `check_stop` fires during filtering or rendering.
+fn build_delta_checked<'a>(
     added: impl Iterator<Item = &'a Axiom>,
     removed: impl Iterator<Item = &'a Axiom>,
+    entity: Option<&str>,
     r: &Renderer,
     limits: &CoeditLimits,
-) -> (Delta, usize) {
+    check_stop: &mut impl FnMut() -> bool,
+) -> Option<(Delta, usize)> {
     let mut d = Delta::default();
     let mut bytes = 0usize;
     let mut truncated = false;
-    push_capped(&mut d.added, added, r, limits, &mut bytes, &mut truncated);
-    push_capped(
-        &mut d.removed,
-        removed,
+    if !push_capped(
+        &mut d.added,
+        added,
+        entity,
         r,
         limits,
         &mut bytes,
         &mut truncated,
-    );
+        check_stop,
+    ) {
+        return None;
+    }
+    if !push_capped(
+        &mut d.removed,
+        removed,
+        entity,
+        r,
+        limits,
+        &mut bytes,
+        &mut truncated,
+        check_stop,
+    ) {
+        return None;
+    }
     d.truncated = truncated;
-    (d, bytes)
+    Some((d, bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_capped<'a>(
     out: &mut Vec<AxiomSummary>,
     axioms: impl Iterator<Item = &'a Axiom>,
+    entity: Option<&str>,
     r: &Renderer,
     limits: &CoeditLimits,
     bytes: &mut usize,
     truncated: &mut bool,
-) {
+    check_stop: &mut impl FnMut() -> bool,
+) -> bool {
+    let mut scanned = 0usize;
     for ax in axioms {
+        scanned = scanned.wrapping_add(1);
+        if (scanned & 63) == 1 && check_stop() {
+            return false;
+        }
+        if let Some(iri) = entity
+            && !ax.mentions(iri)
+        {
+            continue;
+        }
+        if check_stop() {
+            return false;
+        }
         if out.len() >= limits.max_delta_axioms {
             *truncated = true;
-            return;
+            return true;
         }
-        let s = axiom_summary(ax, r);
-        let n = summary_bytes(&s);
-        if bytes.saturating_add(n) > limits.max_delta_bytes {
-            *truncated = true;
-            return;
+        let remaining = limits.max_delta_bytes.saturating_sub(*bytes);
+        match render_summary_bounded(ax, r, remaining, check_stop) {
+            Ok((s, n)) => {
+                *bytes = bytes.saturating_add(n);
+                out.push(s);
+            }
+            Err(DeltaStop::Truncated) => {
+                *truncated = true;
+                return true;
+            }
+            Err(DeltaStop::Cancelled) => return false,
         }
-        *bytes += n;
-        out.push(s);
     }
+    true
 }
 
 fn validate_entity_iri(raw: &str) -> ApiResult<String> {
@@ -979,12 +1127,27 @@ fn graph_term(graph: &GraphRef) -> ApiResult<Option<oxrdf::Term>> {
     }
 }
 
-/// Verify that `p` can read `graph` on `ds` through `Endpoint::Query`.
+/// Verify that `p` can read `graph` on `ds` through `Endpoint::Query`, qualifying `p`
+/// against the store's current branch name so a racing branch rename cannot reuse stale
+/// branch grants.
 fn check_graph_read(
     p: &Principal,
     ds: &Dataset,
     graph: &GraphRef,
-) -> ApiResult<Option<Arc<sparkles::access::GraphAccess>>> {
+) -> ApiResult<(
+    Principal,
+    String,
+    Option<Arc<sparkles::access::GraphAccess>>,
+)> {
+    let branch_name = ds.store.branch_name();
+    let p = p.clone().on_branch(Some(&branch_name));
+    if p.kind != Kind::Local && !p.can_at(&ds.name, Endpoint::Query, Level::Read) {
+        return Err(err_code(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "caller does not have read access on this dataset or branch",
+        ));
+    }
     let view = p.view(&ds.name, Endpoint::Query);
     let term = graph_term(graph)?;
     if let Some(access) = &view
@@ -996,7 +1159,7 @@ fn check_graph_read(
             "caller does not have read access to the requested graph",
         ));
     }
-    Ok(view)
+    Ok((p, branch_name, view))
 }
 
 /// Verify that `p` can write to `graph` on `ds` through `Endpoint::Update`.
@@ -1067,12 +1230,12 @@ pub(in crate::http) async fn presence_get(
     let params = Params::from_query(&uri);
     let entity = query_entity(&params)?;
     let graph = query_graph(&params)?;
-    let _ = check_graph_read(&p, &ds, &graph)?;
+    let (_, branch_name, _) = check_graph_read(&p, &ds, &graph)?;
     let key = RoomKey::new(&ds, &graph, &entity);
     let (editors, ttl_seconds) = st.coedit.list(&key);
     Ok(Json(json!({
         "dataset": ds.name,
-        "branch": ds.branch_name(),
+        "branch": branch_name,
         "graph": key.graph_json(),
         "entity": key.entity,
         "ttlSeconds": ttl_seconds,
@@ -1126,7 +1289,7 @@ pub(in crate::http) async fn presence_post(
         Some(_) => return Err(bad("mode must be viewing or editing")),
     };
 
-    let _ = check_graph_read(&p, &ds, &graph)?;
+    let (p, branch_name, _) = check_graph_read(&p, &ds, &graph)?;
     if mode == PresenceMode::Editing {
         check_graph_write(&st, &p, &ds, &graph)?;
     }
@@ -1145,7 +1308,7 @@ pub(in crate::http) async fn presence_post(
 
     Ok(Json(json!({
         "dataset": ds.name,
-        "branch": ds.branch_name(),
+        "branch": branch_name,
         "graph": key.graph_json(),
         "entity": key.entity,
         "sessionId": session_id,
@@ -1172,7 +1335,7 @@ pub(in crate::http) async fn presence_delete(
             .ok_or_else(|| bad("sessionId names the session to remove"))?,
     )?;
     let graph = query_graph(&params)?;
-    let _ = check_graph_read(&p, &ds, &graph)?;
+    let (p, _, _) = check_graph_read(&p, &ds, &graph)?;
     let key = RoomKey::new(&ds, &graph, &entity);
     let principal_id = principal_identity(&p);
     let is_admin = p.kind == Kind::Local || p.level(&ds.name) == Some(Level::Admin);
@@ -1210,6 +1373,7 @@ struct CoeditStream {
     key: RoomKey,
     dataset_name: String,
     branch_name: String,
+    branch_rename_gen: u64,
     principal: Principal,
     /// whether the subscriber's view hides anything on this dataset, so it never takes
     /// the writer's axiom lists and a disclosure-registry change ends the stream
@@ -1229,7 +1393,7 @@ struct CoeditStream {
 fn access_changed_event() -> Event {
     Event::default().event("error").data(
         json!({
-            "error": "the access policy, a disclosure registry or the caller's credential changed or expired; reconnect to read under the new rules",
+            "error": "the access policy, branch identity, disclosure registry or caller credential changed or expired; reconnect to read under the new rules",
             "code": "access-changed",
         })
         .to_string(),
@@ -1239,6 +1403,21 @@ fn access_changed_event() -> Event {
 impl CoeditStream {
     fn access_current(&self) -> bool {
         if !self.st.access_current(&self.principal) {
+            return false;
+        }
+        // A branch rename changes which branch-scoped grants apply and invalidates the
+        // branch name carried by this stream; deletion or recreation changes the branch
+        // table entry. Fail closed with `access-changed` so callers reconnect and
+        // re-authorize under the current branch name.
+        if self.ds.store.branch_name() != self.branch_name
+            || self.ds.branch_name() != self.branch_name
+            || self.st.coedit.branch_rename_gen(self.key.branch_id) != self.branch_rename_gen
+        {
+            return false;
+        }
+        if let Some(main) = self.ds.main()
+            && main.store.branch_id_of(&self.branch_name).ok() != Some(self.key.branch_id)
+        {
             return false;
         }
         if !self.restricted {
@@ -1296,23 +1475,33 @@ impl CoeditStream {
                     continue;
                 }
                 Ok(Err(broadcast::error::RecvError::Closed)) => return None,
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => self.resync_event(),
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    if !self.access_current() {
+                        continue;
+                    }
+                    self.resync_event()
+                }
                 Ok(Ok(RoomEvent::Presence {
                     action,
                     session_id,
                     editors,
-                })) => Event::default().event("presence").data(
-                    json!({
-                        "action": action,
-                        "sessionId": session_id,
-                        "dataset": self.dataset_name,
-                        "branch": self.branch_name,
-                        "graph": self.key.graph_json(),
-                        "entity": self.key.entity,
-                        "editors": &*editors,
-                    })
-                    .to_string(),
-                ),
+                })) => {
+                    if !self.access_current() {
+                        continue;
+                    }
+                    Event::default().event("presence").data(
+                        json!({
+                            "action": action,
+                            "sessionId": session_id,
+                            "dataset": self.dataset_name,
+                            "branch": self.branch_name,
+                            "graph": self.key.graph_json(),
+                            "entity": self.key.entity,
+                            "editors": &*editors,
+                        })
+                        .to_string(),
+                    )
+                }
                 Ok(Ok(RoomEvent::Delta(d))) => {
                     if !self.access_current() {
                         continue;
@@ -1415,6 +1604,7 @@ impl CoeditStream {
             };
             let mut opts = CallerContext::for_caller(&st, &ds, &p)
                 .options(&Params(Vec::new()), Endpoint::Query);
+            let cancel_post = Arc::clone(&cancel);
             opts.cancel = Some(cancel);
             opts.deadline = Some(deadline);
             opts.timeout = None;
@@ -1425,18 +1615,16 @@ impl CoeditStream {
                 .diff(&req, &At::Commit(from), &At::Commit(to), true, &opts)
                 .ok()?;
             let r = Renderer::new(ds.store.prefixes());
-            let (delta, _) = build_delta(
-                d.added
-                    .iter()
-                    .map(|c| &c.axiom)
-                    .filter(|a| a.mentions(&entity)),
-                d.removed
-                    .iter()
-                    .map(|c| &c.axiom)
-                    .filter(|a| a.mentions(&entity)),
+            let mut check_stop =
+                || cancel_post.load(Ordering::Relaxed) || Instant::now() >= deadline;
+            let (delta, _) = build_delta_checked(
+                d.added.iter().map(|c| &c.axiom),
+                d.removed.iter().map(|c| &c.axiom),
+                Some(&entity),
                 &r,
                 &limits,
-            );
+                &mut check_stop,
+            )?;
             Some(delta)
         });
         loop {
@@ -1480,7 +1668,7 @@ pub(in crate::http) async fn stream(
         None | Some("") => None,
         Some(s) => Some(validate_session_id(s)?),
     };
-    let view = check_graph_read(&p, &ds, &graph)?;
+    let (p, branch_name, view) = check_graph_read(&p, &ds, &graph)?;
     let restricted = view.as_ref().is_some_and(|v| !v.reads_everything());
     let (managed_gen, evidence_key) = if restricted {
         ds.store.snapshot().evidence_visibility_stamp()
@@ -1492,9 +1680,9 @@ pub(in crate::http) async fn stream(
     let (guard, rx, editors, ttl_seconds) =
         st.coedit
             .subscribe(key.clone(), principal_identity(&p), bound_session)?;
+    let branch_rename_gen = st.coedit.branch_rename_gen(key.branch_id);
     let head = ds.store.snapshot().commit;
     let dataset_name = ds.name.clone();
-    let branch_name = ds.branch_name();
     let initial = Event::default().event("presence").data(
         json!({
             "action": "snapshot",
@@ -1516,6 +1704,7 @@ pub(in crate::http) async fn stream(
         key,
         dataset_name,
         branch_name,
+        branch_rename_gen,
         principal: p,
         restricted,
         managed_gen,
@@ -1677,6 +1866,18 @@ fn same_view(a: &QueryOptions, b: &QueryOptions) -> bool {
     }
 }
 
+fn index_remote_added<'a>(
+    remote_added: &'a [Axiom],
+    detect: &QueryOptions,
+) -> std::result::Result<HashMap<&'a AxiomKind, Vec<&'a Axiom>>, MergePlanError> {
+    let mut by_kind: HashMap<&'a AxiomKind, Vec<&'a Axiom>> = HashMap::new();
+    for rem in remote_added {
+        poll(detect)?;
+        by_kind.entry(&rem.kind).or_default().push(rem);
+    }
+    Ok(by_kind)
+}
+
 /// Plan a concurrent axiom-level merge before the writer lock is taken.
 ///
 /// Reads the published head (`checked_head`) and compares `base_commit` with it over the
@@ -1772,10 +1973,13 @@ pub(super) fn plan_concurrent_merge(
             ))
         }
     };
-    let visible: HashSet<&Axiom> = shown
-        .iter()
-        .flat_map(|(a, r)| a.iter().chain(r.iter()))
-        .collect();
+    let mut visible: HashSet<&Axiom> = HashSet::new();
+    if let Some((a, r)) = &shown {
+        for ax in a.iter().chain(r.iter()) {
+            poll(detect)?;
+            visible.insert(ax);
+        }
+    }
 
     let r = Renderer::new(ds.store.prefixes());
     let render = |ax: &Axiom| {
@@ -1807,10 +2011,7 @@ pub(super) fn plan_concurrent_merge(
     }
 
     // 2. Local addition whose axiom core a concurrent commit added with other annotations.
-    let mut by_kind: HashMap<&AxiomKind, Vec<&Axiom>> = HashMap::new();
-    for rem in &remote_added {
-        by_kind.entry(&rem.kind).or_default().push(rem);
-    }
+    let by_kind = index_remote_added(&remote_added, detect)?;
     for ax in &edit.add {
         poll(detect)?;
         if by_kind
@@ -1832,14 +2033,13 @@ pub(super) fn plan_concurrent_merge(
 
     // 3. Remote removal of an entity declaration while the local edit adds axioms about
     //    it, unless the local edit declares it again.
-    let local_redeclared: HashSet<&str> = edit
-        .add
-        .iter()
-        .filter_map(|ax| match &ax.kind {
-            AxiomKind::Declaration(e) => Some(e.iri().as_str()),
-            _ => None,
-        })
-        .collect();
+    let mut local_redeclared: HashSet<&str> = HashSet::new();
+    for ax in &edit.add {
+        poll(detect)?;
+        if let AxiomKind::Declaration(e) = &ax.kind {
+            local_redeclared.insert(e.iri().as_str());
+        }
+    }
     for rem in &remote_removed {
         poll(detect)?;
         if let AxiomKind::Declaration(e) = &rem.kind {
@@ -1865,20 +2065,23 @@ pub(super) fn plan_concurrent_merge(
     conflicts.sort_by(|a, b| a.kind.cmp(b.kind).then_with(|| a.ofn.cmp(&b.ofn)));
 
     let mut truncated = false;
-    let mut pick = |axioms: Vec<Axiom>| -> Vec<Axiom> {
-        let mut out: Vec<Axiom> = axioms
-            .into_iter()
-            .filter(|a| entity_hint.is_none_or(|iri| a.mentions(iri)))
-            .collect();
-        if out.len() > max_axioms {
-            out.truncate(max_axioms);
-            truncated = true;
+    let mut pick = |axioms: Vec<Axiom>| -> std::result::Result<Vec<Axiom>, MergePlanError> {
+        let mut out: Vec<Axiom> = Vec::new();
+        for a in axioms {
+            poll(detect)?;
+            if entity_hint.is_none_or(|iri| a.mentions(iri)) {
+                if out.len() >= max_axioms {
+                    truncated = true;
+                    break;
+                }
+                out.push(a);
+            }
         }
-        out
+        Ok(out)
     };
     let (shown_added, shown_removed) = shown.unwrap_or_default();
-    let remote_added = pick(shown_added);
-    let remote_removed = pick(shown_removed);
+    let remote_added = pick(shown_added)?;
+    let remote_removed = pick(shown_removed)?;
 
     if !conflicts.is_empty() {
         return Err(MergePlanError::Conflict {
