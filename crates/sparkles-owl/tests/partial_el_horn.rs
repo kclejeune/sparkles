@@ -1089,6 +1089,8 @@ fn el_only_and_tier_d_fallback_to_horn_and_non_partial_saturate() {
         .classify(&Limits {
             threads: 1,
             dl_attempt_work: Some(1),
+            // the attempt bound is a run without counting
+            counting: false,
             ..Limits::default()
         })
         .unwrap();
@@ -1099,6 +1101,8 @@ fn el_only_and_tier_d_fallback_to_horn_and_non_partial_saturate() {
         .classify(&Limits {
             threads: 1,
             dl_attempt_work: Some(1),
+            // the attempt bound is a run without counting
+            counting: false,
             cancelled: Some(Arc::new(move || {
                 p.fetch_add(1, Ordering::Relaxed);
                 false
@@ -1114,6 +1118,8 @@ fn el_only_and_tier_d_fallback_to_horn_and_non_partial_saturate() {
             threads: 1,
             partial: true,
             dl_attempt_work: Some(1),
+            // the attempt bound is a run without counting
+            counting: false,
             cancelled: Some(Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) >= k)),
             ..Limits::default()
         });

@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Counting by default in OWL 2 DL classification
+
+OWL 2 DL classification counts by default (roadmap item 896). `Limits::default()` sets
+`counting`, and the CLI, the server and the bindings take that default. A run with
+number restrictions, functional, inverse functional, disjoint or asymmetric object
+properties takes them into its case analysis and answers in full when it finishes within
+its bound. An attempt that passes the bound classifies again without counting and
+reports those axioms as before. `counting: false` or `SPARKLES_COUNTING=0` gives the
+classification without counting. The probe of item 768's data attempt now refuses only a
+run with an axiom that needs counting, so ontologies with data properties and no such
+axiom keep the data attempt. On a Boat worker the default gives the answer of the
+classification without counting on 203 of the 206 ORE 2015 DL development files that the
+reader takes, and Konclude's complete taxonomies on ore_ont_6485, ore_ont_6952 and
+ore_ont_10140. On one thread ore_ont_6485 takes about four times its time without
+counting, and every other development file stays within twice that time. Items 1605 and
+1606 follow the confirmation on `atlas` and the cost of ore_ont_6485. Two generated
+fixtures with self restrictions beside counting answer less than before (item 1607), and
+an ontology with axioms that need counting no longer keeps its contexts across edits
+(item 953). `el_classify` and
+`incremental_classify` take `--no-counting`.
+
 ### Universal restriction lookup on ordinary edges
 
 The disjunctive OWL classifier skips processed clause holders that cannot

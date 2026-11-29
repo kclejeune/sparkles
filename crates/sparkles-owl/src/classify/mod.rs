@@ -751,8 +751,8 @@ const HORN_MEMORY_FACTOR: usize = 64;
 
 /// What bounds a run: the worker threads, a deadline, a memory budget and a cancellation
 /// check, and the rules it may use. The default has every option off except
-/// [`coverage`](Limits::coverage), [`number_order`](Limits::number_order),
-/// [`dl_steps`](Limits::dl_steps) and
+/// [`coverage`](Limits::coverage), [`counting`](Limits::counting),
+/// [`number_order`](Limits::number_order), [`dl_steps`](Limits::dl_steps) and
 /// [`rooted_marker_repair`](Limits::rooted_marker_repair).
 #[derive(Clone)]
 pub struct Limits {
@@ -843,12 +843,16 @@ pub struct Limits {
     /// starts again in full, as past the bound, and a kept run whose products stay within
     /// it can answer in full where a run that starts again passes it.
     pub dl_attempt_width: Option<usize>,
-    /// whether Tier D counts, which is off by default. A run that counts takes number
-    /// restrictions, functional and inverse functional properties, disjoint properties and
-    /// asymmetric properties into the case analysis, and it is complete for them when it
-    /// finishes within [`dl_work`](Limits::dl_work). On real ontologies it rarely does, so
-    /// a run that does not count leaves those axioms out and reports them, as the
-    /// classifier did before it counted, and costs what that run costs.
+    /// whether Tier D counts, which is on by default (roadmap item 896). A run that counts
+    /// takes number restrictions, functional and inverse functional properties, disjoint
+    /// properties and asymmetric properties into the case analysis, and it is complete for
+    /// them when it finishes within [`dl_work`](Limits::dl_work). An attempt that passes
+    /// that bound or the memory budget starts again without counting, with the attempt
+    /// policy of a run without counting, which leaves those axioms out and reports them,
+    /// so such a classification costs the failed attempt beside what the run without
+    /// counting costs. An ontology without such axioms has no counting attempt, and its
+    /// run is the run without counting. False turns counting off, and
+    /// `SPARKLES_COUNTING=0` turns the default off for diagnostics.
     pub counting: bool,
     /// whether Tier D takes an ontology with individuals or nominals through the root of a
     /// rooted run (F24, "Nominals in the disjunctive rules"), which is off by default. A
@@ -903,7 +907,7 @@ pub struct Limits {
     /// `SPARKLES_ROOTED_EQ_SPLIT=1` turns it on).
     #[doc(hidden)]
     pub rooted_eq_split: bool,
-    /// whether an unrooted run without counting that Tier D refuses only for its data
+    /// whether an unrooted run that counts no axiom, which Tier D refuses only for its data
     /// properties, or whose Tier D would leave out axioms for their data restrictions,
     /// starts again with every data component on the datatype checker (roadmap item 768,
     /// default on; `SPARKLES_TIERD_DATA=0` turns it off).
@@ -980,7 +984,7 @@ impl Default for Limits {
             dl_work: None,
             dl_attempt_work: None,
             dl_attempt_width: None,
-            counting: false,
+            counting: counting_on(),
             rooted: false,
             rooted_decline: false,
             rooted_marker_repair: true,
@@ -4460,6 +4464,13 @@ enum DataMode {
     Attempt,
     /// the pass after a declined attempt, which builds as a run without the attempt does
     Off,
+}
+
+/// Whether [`Limits::default`] counts (roadmap item 896), `SPARKLES_COUNTING=0` turning
+/// the default off for diagnostics.
+fn counting_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_COUNTING").is_none_or(|v| v != "0"))
 }
 
 /// Whether runs may try Tier D with their data on the checker, `SPARKLES_TIERD_DATA=0`
@@ -9495,8 +9506,8 @@ impl Saturation {
         }
         // A run whose tier decision fails only for its data properties, or whose Tier D
         // would leave out axioms outside OWL 2 EL for their data restrictions, starts again
-        // with every data component on the checker, when it is unrooted, does not count,
-        // and Tier D would take every axiom outside OWL 2 EL that the Horn rules take
+        // with every data component on the checker, when it is unrooted, has no axiom that
+        // it counts, and Tier D would take every axiom outside OWL 2 EL that the Horn rules take
         // (roadmap item 768). The pass builds on as before, and [`Saturation::run_once`]
         // starts the attempt once the build ends.
         let data_candidates = self.dl_data == DataMode::Probe
@@ -9529,7 +9540,12 @@ impl Saturation {
                     .iter()
                     .any(|r| matches!(r, index::RoleName::Data(_))))
         {
-            let refused = if rooted || limits.counting {
+            // A run that may count but has no axiom that needs counting is a run without
+            // counting, so it keeps the attempt (roadmap item 896).
+            let counts = limits.counting
+                && !self.no_counting
+                && candidates.iter().any(|k| dl_norm::axiom_counts(k, false));
+            let refused = if rooted || counts {
                 Some("rooted or counting")
             } else if !self.disj_allowed_data(&ax) {
                 Some("individuals, functional object properties or top properties")
@@ -21169,6 +21185,7 @@ mod tests {
         for dl_steps in [true, false] {
             let (steps, without, answer) = run(Limits {
                 dl_steps,
+                counting: false,
                 ..Limits::default()
             });
             assert!(!steps && without, "steps {dl_steps}");
@@ -27765,6 +27782,7 @@ mod tests {
                 threads: 1,
                 dl_attempt_work: attempt_work,
                 dl_attempt_width: width,
+                counting: false,
                 ..Limits::default()
             };
             let with = Limits {
@@ -29464,6 +29482,7 @@ mod tests {
         let limits = |cap: Option<usize>, rooted: bool| Limits {
             threads: 1,
             rooted,
+            counting: false,
             partial: false,
             // Measure each tier through taxonomy construction. Coverage scratch
             // can put the EL peak above the caps that refuse the Horn build.

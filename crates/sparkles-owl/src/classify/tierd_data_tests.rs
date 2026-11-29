@@ -27,6 +27,8 @@ struct Opts {
     all_body: bool,
     cap: Option<usize>,
     threads: usize,
+    /// `counting: false`, where the default counts (roadmap item 896)
+    without_counting: bool,
 }
 
 fn fresh(o: Opts) -> Saturation {
@@ -38,9 +40,11 @@ fn fresh(o: Opts) -> Saturation {
 }
 
 fn limits(o: Opts) -> Limits {
+    let l = Limits::default();
     Limits {
         threads: o.threads.max(1),
-        ..Limits::default()
+        counting: l.counting && !o.without_counting,
+        ..l
     }
 }
 
@@ -150,6 +154,34 @@ fn functional_data_properties_no_longer_keep_tier_d_from_object_unions() {
     let b = baseline(body);
     assert!(!holds(&b, "A", "D"));
     assert!(!b.excluded.is_empty());
+}
+
+/// The default counts (roadmap item 896), and a run with no axiom that needs counting is
+/// a run without counting, so it keeps the data attempt as `counting: false` does.
+#[test]
+fn the_default_of_counting_keeps_the_attempt_without_an_axiom_that_counts() {
+    let body = "FunctionalDataProperty(:d)\n\
+         SubClassOf(:A ObjectUnionOf(:B :C))\n\
+         SubClassOf(:B :D)\n\
+         SubClassOf(:C :D)";
+    let ax = axioms(body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    let mut answers = Vec::new();
+    for counting in [true, false] {
+        let mut sat = fresh(Opts::default());
+        let l = Limits {
+            counting,
+            ..limits(Opts::default())
+        };
+        let out = sat.saturate(&all, None, &l).unwrap();
+        assert!(
+            sat.dl_data_last,
+            "counting {counting}: the data attempt answers"
+        );
+        answers.push(answer(&sat, out.consistent, &classes(body)));
+    }
+    assert!(holds(&answers[0], "A", "D"));
+    assert_eq!(answers[0], answers[1]);
 }
 
 #[test]
@@ -738,9 +770,20 @@ fn removing_an_object_maximum_after_a_decline_lets_the_attempt_take_the_run() {
         ),
     ] {
         let body = format!("{body}\n{max}");
-        let seen = edits(&body, Opts::default(), &[(&[], &[max])]);
+        let without = Opts {
+            without_counting: true,
+            ..Opts::default()
+        };
+        let seen = edits(&body, without, &[(&[], &[max])]);
         assert!(!seen[0].0 && seen[0].1.is_some(), "{seen:?}");
         assert!(seen[1].0, "{seen:?}");
+        // a run that counts the maximum asks for no attempt, and so declines none, until
+        // the edit removes it (roadmap item 896)
+        if Limits::default().counting {
+            let seen = edits(&body, Opts::default(), &[(&[], &[max])]);
+            assert!(!seen[0].0 && seen[0].1.is_none(), "{seen:?}");
+            assert!(seen[1].0, "{seen:?}");
+        }
     }
 }
 

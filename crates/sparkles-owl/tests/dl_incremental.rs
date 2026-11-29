@@ -31,10 +31,14 @@ thread_local! {
     static NO_TIERD_DATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The limits of the run without counting, which keeps its contexts across edits. A run
+/// that counts starts again after every edit, so these tests set `counting: false`, which
+/// was the default before roadmap item 896.
 fn limits(threads: usize) -> Limits {
     Limits {
         threads,
         tierd_data: !NO_TIERD_DATA.with(|c| c.get()),
+        counting: false,
         ..Limits::default()
     }
 }
@@ -1488,10 +1492,12 @@ fn a_property_that_gains_its_first_link_gets_its_transitions_back() {
     }
 }
 
+/// The eager strategy without counting, as in [`limits`].
 fn eager_limits(threads: usize) -> Limits {
     Limits {
         threads,
         expansion: Expansion::Eager,
+        counting: false,
         ..Limits::default()
     }
 }

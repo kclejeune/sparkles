@@ -2,7 +2,7 @@
 //! that starts again, for roadmap item 753.
 //!
 //! ```text
-//! incremental_classify [--threads N] [--edits N] [--seed N] [--counting] [--check] [--abox] INPUT
+//! incremental_classify [--threads N] [--edits N] [--seed N] [--counting|--no-counting] [--check] [--abox] INPUT
 //! ```
 //!
 //! INPUT is functional-style syntax. The classifier runs once over the file, the cold
@@ -69,7 +69,7 @@ fn main() {
     let mut threads = 4usize;
     let mut edits = 20usize;
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-    let mut counting = false;
+    let mut counting = sparkles_owl::classify::Limits::default().counting;
     let mut check = false;
     let mut abox = false;
     let mut input = None;
@@ -81,13 +81,14 @@ fn main() {
             "--edits" => edits = number().expect("--edits N") as usize,
             "--seed" => seed = number().expect("--seed N") | 1,
             "--counting" => counting = true,
+            "--no-counting" => counting = false,
             "--check" => check = true,
             "--abox" => abox = true,
             _ => input = Some(a),
         }
     }
     let input = input.expect(
-        "usage: incremental_classify [--threads N] [--edits N] [--seed N] [--counting] [--check] [--abox] INPUT",
+        "usage: incremental_classify [--threads N] [--edits N] [--seed N] [--counting|--no-counting] [--check] [--abox] INPUT",
     );
     let text = std::fs::read_to_string(&input).expect("the input file");
     let doc = ofn_read::parse(&text).expect("functional-style syntax");

@@ -1600,6 +1600,7 @@ fn counted_tier_d_fallback_keeps_checker_data_outside_the_index() {
     let refs: Vec<_> = ax.iter().collect();
     let default = Limits {
         threads: 1,
+        counting: false,
         ..Limits::default()
     };
     let paid = Arc::new(AtomicUsize::new(0));

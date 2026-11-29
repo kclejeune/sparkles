@@ -4919,3 +4919,32 @@ async fn kept_route_refusals_are_never_cached_and_take_strict_selectors() {
             .is_none_or(|v| v.as_bytes() != b"no-store")
     );
 }
+
+/// The default of counting (roadmap item 896): `/$/ontology/{ds}/classify` takes a minimum
+/// of three and a maximum of two into its case analysis and answers in full.
+#[tokio::test]
+async fn classify_counts_by_default() {
+    if std::env::var_os("SPARKLES_COUNTING").is_some_and(|v| v == "0") {
+        return;
+    }
+    let s = server_with_memory(
+        "@prefix : <http://ex.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+:o a owl:Ontology .
+:A a owl:Class . :B a owl:Class . :r a owl:ObjectProperty .
+:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ;
+    owl:minQualifiedCardinality \"3\"^^xsd:nonNegativeInteger ; owl:onClass :B ] ,
+  [ a owl:Restriction ; owl:onProperty :r ;
+    owl:maxQualifiedCardinality \"2\"^^xsd:nonNegativeInteger ; owl:onClass :B ] .
+",
+        None,
+    );
+    let r = post(&s.app, "/$/ontology/t/classify", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["complete"], true, "{j}");
+    assert_eq!(j["unsatisfiableCount"], 1, "{j}");
+    assert_eq!(j["excluded"], json!([]), "{j}");
+}

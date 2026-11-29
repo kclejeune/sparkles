@@ -1066,9 +1066,12 @@ fn a_disjoint_union_left_out_for_two_rules_is_reported_once() {
 
 const INTERNAL: &str = "urn:sparkles:internal:";
 
+/// A rooted run without counting, which the tests that count ask for with
+/// `counting: true` (counting is on by default since roadmap item 896).
 fn rooted_limits() -> Limits {
     Limits {
         rooted: true,
+        counting: false,
         ..Limits::default()
     }
 }
@@ -1189,7 +1192,12 @@ fn declined(body: &str, plain: bool) -> Vec<String> {
     no_internal_names(&k, &out, &[Class::thing()]);
     if plain {
         let mut p = Classifier::of(&ax);
-        let default = p.classify(&Limits::default()).unwrap();
+        let default = p
+            .classify(&Limits {
+                counting: false,
+                ..Limits::default()
+            })
+            .unwrap();
         assert_eq!(out.taxonomy, default.taxonomy);
         assert_eq!(out.consistency, default.consistency);
         assert_eq!(k.excluded(), p.excluded());

@@ -232,7 +232,12 @@ fn an_uncounted_diagonal_keeps_the_horn_share_without_individuals() {
              SubClassOf(:A ObjectHasSelf(:r))"
         ));
         let mut classifier = Classifier::of(&input);
-        let out = classifier.classify(&Limits::default()).unwrap();
+        let out = classifier
+            .classify(&Limits {
+                counting: false,
+                ..Limits::default()
+            })
+            .unwrap();
         assert_eq!(out.stats.outside_el.taken, 1);
         let excluded = classifier.excluded();
         assert_eq!(excluded.len(), 1);

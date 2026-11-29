@@ -1710,7 +1710,7 @@ times as long, 576 ms against 184 ms, before a context gave way to the contexts 
 The default accepts that cost, and item 896 follows that file and the default of
 counting. With item 896's refinements the file finishes with counting, as
 [their subsection](#item-896s-refinements-of-counting) records, and the default of
-counting waits on items 1395 and 1396.
+counting, which waited on items 1395 and 1396, is on since item 896.
 
 Item 897 gives each compound qualifier of a number restriction
 [a name of its own](#compound-qualifiers-of-number-restrictions) in a counting run. Before
@@ -1726,7 +1726,7 @@ default bound of 262,144 and falls back there, and it finishes with HermiT's ans
 raised bound. A context of the disjunctive rules now
 [gives way](#the-disjunctive-rules) to the contexts it woke after 256 clauses, which
 keeps a generated ontology of this item within the bound on one thread. Counting stays
-off by default until item 896.
+off by default until item 896 turned it on.
 
 Items 1395 and 1396 make a counting attempt that fails cost little more than the run
 without counting. ore_ont_541's attempt gave up in 0.16 s, but the run that started again
@@ -1765,6 +1765,49 @@ and its classification with counting takes 29.7 to 32.5 ms against 26.9 to 30.0 
 these items, which item 1415 also follows. Only the run with counting answers that file
 in full, and the default of counting waits on that file as item
 896 states.
+
+Item 896 turns counting on by default. `Limits::default()` sets `counting`, the
+command-line tools and the server take that default, and `counting: false` or
+`SPARKLES_COUNTING=0` gives the run without counting for diagnostics until item 1430
+consolidates the switches. An ontology without an axiom that needs counting makes no
+counting attempt, and its run is the run without counting. The probe of item 768's data
+attempt refused every run with counting requested, so the default alone would have left
+out the data restrictions of ore_ont_11401 and ore_ont_7525, whose runs without counting
+answer in full. The probe now refuses only a run with an axiom that needs counting. Such a
+run loses nothing that the run without counting had, because a data attempt declines when
+Tier D leaves an axiom out, and a run without counting leaves out every axiom that needs
+counting. On a Boat worker the 207 development files
+of the ORE 2015 DL sample were classified on four threads with the default, without
+counting and with counting requested in the earlier build. The reader refuses ore_ont_9881
+in every run. On 203 of the others the default gives the taxonomy, the completeness, the
+consistency and the incomplete classes of the run without counting, and on ore_ont_6485,
+ore_ont_6952 and ore_ont_10140 it gives the complete taxonomies of the run with counting,
+whose bytes equal Konclude 0.7.0's. Of the 3,868 fixture files, 3,708 give the answer of the
+run without counting, 150 answer in full where that run does not, and none loses its
+complete answer. The other ten have self restrictions or reflexive properties beside
+axioms that need counting, which a run that counts normalizes again without the self
+restrictions where a counted role reaches them. Eight of them gain entailments, and
+`sriq-019` and `sriq-033` lose some, the unsatisfiability of two classes and the known
+consistency and completeness of the classes, while every answer stays sound against
+HermiT, which item 1607 follows. On one thread, in two interleaved rounds of five
+classifications of the 39 files that the screen or the earlier measurements flagged, no
+file other than ore_ont_6485 takes more than 1.66 times its run without counting in either
+round, and every file whose run counts stays below 1.3 in both rounds. ore_ont_541 takes
+1.10 and 1.04 times its run without counting and ore_ont_14817 1.01 and 1.29 times, which
+is the cost of their failed attempts that item 1415 follows. ore_ont_6952 and ore_ont_10140
+take 0.39 to 0.44 and 0.27 times. ore_ont_6485 takes 49 to 50 ms against 12 ms, 4.0 to 4.2
+times, the cost of the only run that gives its complete taxonomy. That file stays above
+item 896's bound of twice the run without counting, and the default takes its cost under
+the exception for its complete taxonomy that item 896 leaves to the maintainer, which item
+1606 records with the work on that cost. Item 1605 confirms these figures on `atlas`
+against Konclude. A run that counts starts again after every edit, so an ontology with an
+axiom that needs counting no longer keeps its contexts across edits by default. The edits
+of the `dl897` fixtures keep contexts in none of 486 steps, where the run without counting
+keeps them in 286, and item 953 follows that cost. On ore_ont_6952 an edit with the
+default still takes 957 ms on one thread against 1,904 ms for the kept run without
+counting, since its run with counting is the faster one. A run that counts without the root rests on the replay of late
+restrictions of item 1229, whose lemma is checked and not proved, so the answers of the
+default rest on it too.
 
 Item 727 makes the disjunctive rules
 [proceed in steps](#steps-for-a-bound-that-every-schedule-shares) in a run that has a
@@ -5660,10 +5703,10 @@ include the fallback, so the attempt's flags show that its stopping condition ch
 and the time of the attempt itself needs the phase timings. ore_ont_541 takes 6.0 to
 6.5 s in both builds, and ore_ont_6952 finishes in both.
 
-Counting stays off by default. The condition of item 896 that no development file costs
-more than twice its run without counting fails on ore_ont_541 and ore_ont_14817 at 3.4
-to 3.5 times, and on ore_ont_6485 at 3.8 to 3.9 times, where only the run with counting
-gives the complete taxonomy. The default waits until every development file other than
+After these four changes counting stayed off by default. The condition of item 896 that
+no development file costs more than twice its run without counting failed on ore_ont_541
+and ore_ont_14817 at 3.4 to 3.5 times, and on ore_ont_6485 at 3.8 to 3.9 times, where
+only the run with counting gives the complete taxonomy. The default waited until every development file other than
 ore_ont_6485 meets that condition. ore_ont_6485 then has to meet it as well, or the maintainer has to accept
 its cost for its complete taxonomy as an exception for that file alone. Its run with
 counting also has to be within the speed target, or its attempt cost no more with the
@@ -5671,7 +5714,9 @@ order than without it, which the comparison on `atlas` decides. A run that count
 rests on item 1229's repair, which is not proved, as the section on the disjunctive rules
 states. ore_ont_541's cost, which the four changes do not change, is item 1395, and the
 cost that they add to ore_ont_14817's classification with counting requested is item
-1396.
+1396. Items 1395 and 1396 then removed both costs, and item 896 turned counting on by
+default with ore_ont_6485's cost left to the maintainer's exception, as
+[Outcome](#outcome) records.
 
 #### Compound qualifiers of number restrictions
 

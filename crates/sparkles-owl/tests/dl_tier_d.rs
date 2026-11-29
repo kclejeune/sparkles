@@ -1600,14 +1600,20 @@ SubClassOf(:X ObjectUnionOf(:Y :Z))",
     );
 }
 
+/// Counting is on by default since roadmap item 896, and `counting: false` gives the run
+/// without counting, which leaves the axioms that count out.
 #[test]
-fn counting_is_off_by_default_and_the_axioms_that_count_are_left_out() {
+fn counting_false_leaves_the_axioms_that_count_out() {
+    if std::env::var_os("SPARKLES_COUNTING").is_none_or(|v| v != "0") {
+        assert!(Limits::default().counting);
+    }
     let ax = axioms(COUNTING);
     for threads in [1, 4] {
         let mut k = Classifier::of(&ax);
         let out = k
             .classify(&Limits {
                 threads,
+                counting: false,
                 ..Limits::default()
             })
             .unwrap();
@@ -1623,6 +1629,7 @@ fn counting_is_off_by_default_and_the_axioms_that_count_are_left_out() {
             .classify(&Limits {
                 threads,
                 dl_work: Some(1),
+                counting: false,
                 ..Limits::default()
             })
             .unwrap();

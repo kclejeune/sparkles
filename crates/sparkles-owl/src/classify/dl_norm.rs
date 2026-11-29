@@ -541,7 +541,7 @@ fn needs_counting(c: &ClassExpression, pos: bool, rooted: bool) -> bool {
 }
 
 /// Whether an axiom needs counting, in a `rooted` run or not.
-fn axiom_counts(ax: &AxiomKind, rooted: bool) -> bool {
+pub(super) fn axiom_counts(ax: &AxiomKind, rooted: bool) -> bool {
     use AxiomKind as K;
     let either =
         |c: &ClassExpression| needs_counting(c, false, rooted) || needs_counting(c, true, rooted);

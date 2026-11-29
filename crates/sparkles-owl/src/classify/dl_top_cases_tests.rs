@@ -71,9 +71,11 @@ fn a_completed_horn_leaf_contributes_to_the_original_answer() {
         )",
     )
     .unwrap();
+    // the top cases split a rooted run without counting
     let limits = Limits {
         rooted: true,
         rooted_merge: true,
+        counting: false,
         ..Limits::default()
     };
     with_top_cases(|| {
