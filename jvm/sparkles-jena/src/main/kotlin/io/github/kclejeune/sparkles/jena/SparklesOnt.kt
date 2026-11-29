@@ -814,7 +814,8 @@ public data class ClassifyQuery @JvmOverloads public constructor(
         mask: Int,
         @Suppress("UNUSED_PARAMETER") marker: kotlin.jvm.internal.DefaultConstructorMarker?,
     ) : this(
-        assertions = if (mask and 0x0001 != 0) false else assertions,
+        // an omitted selector reads the assertions, as the primary constructor does
+        assertions = if (mask and 0x0001 != 0) true else assertions,
         about = if (mask and 0x0002 != 0) null else about,
         nodes = if (mask and 0x0004 != 0) false else nodes,
         limit = if (mask and 0x0008 != 0) 100 else limit,

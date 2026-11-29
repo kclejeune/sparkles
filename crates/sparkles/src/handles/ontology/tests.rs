@@ -2320,13 +2320,19 @@ mod classification {
         let ds = dataset(ONTO);
         let h = ds.ontology();
         let req = OntologyRequest::default();
-        for assertions in [true, false] {
+        for (assertions, individual) in [(true, "x"), (false, "y")] {
             let racing = ds.clone();
+            // each case inserts its own individual, so that each race makes a commit
+            let raced = std::rc::Rc::new(std::cell::Cell::new(false));
+            let made = raced.clone();
             super::super::classify::BEFORE_TAXONOMY_WRITE.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
-                    racing
-                        .update(&format!("{PREFIXES} INSERT DATA {{ :x a :Nucleus }}"))
+                    let stats = racing
+                        .update(&format!(
+                            "{PREFIXES} INSERT DATA {{ :{individual} a :Nucleus }}"
+                        ))
                         .unwrap();
+                    made.set(stats.inserted == 1 && stats.commit.is_some_and(|r| r.committed));
                 }));
             });
             let write = ClassifyRequest {
@@ -2344,7 +2350,175 @@ mod classification {
             } else {
                 assert!(out.unwrap().written.unwrap().receipt.committed);
             }
+            assert!(
+                raced.get(),
+                "assertions {assertions}: the race made no commit"
+            );
         }
+    }
+
+    /// A SWRL rule in RDF, `A(?x) -> B(?x)`, with `A(i)` and `A` disjoint from `B`, which
+    /// make the ontology inconsistent. Its atom lists carry the `swrl:AtomList` type, as
+    /// OML's adapter and Protégé write them. A lenient read maps the rule and its atoms to
+    /// assertions about anonymous individuals.
+    const SWRL_RULE: &str = "
+        :A a owl:Class . :B a owl:Class . :A owl:disjointWith :B . :i a :A .
+        :x a swrl:Variable .
+        [] a swrl:Imp ;
+           swrl:body [ a swrl:AtomList ; rdf:rest rdf:nil ;
+                       rdf:first [ a swrl:ClassAtom ; swrl:classPredicate :A ; swrl:argument1 :x ] ] ;
+           swrl:head [ a swrl:AtomList ; rdf:rest rdf:nil ;
+                       rdf:first [ a swrl:ClassAtom ; swrl:classPredicate :B ; swrl:argument1 :x ] ] .";
+
+    /// The classification cannot run a SWRL rule, so a rule's triples map to no axiom
+    /// instead of reading as assertions (item 1302). Every classification of the store
+    /// and of the file then answers incomplete with the rule's own triples unmapped, a run
+    /// with the assertions as much as one of the terminology alone and one that the kept
+    /// run of the terminology answers, and a strict run refuses. The atom lists of a rule
+    /// already mapped to no axiom, so a rule without them, here a `swrl:Imp` and a
+    /// `swrl:Variable` typing alone, is the one that answered complete when its triples
+    /// read as assertions.
+    #[test]
+    fn a_swrl_rule_leaves_every_classification_incomplete() {
+        use sparkles_owl::classify::Consistency;
+        let incomplete = |k: &sparkles_owl::classify::Classification, what: &str| {
+            assert!(!k.complete, "{what}");
+            assert!(k.stats.unmapped > 0, "{what}: {:?}", k.unmapped);
+            assert!(
+                k.unmapped
+                    .triples
+                    .iter()
+                    .any(super::super::classify::rule_triple),
+                "{what}: {:?}",
+                k.unmapped
+            );
+            assert_ne!(k.consistency, Consistency::Consistent, "{what}");
+        };
+        let strict = ClassifyRequest {
+            strict: true,
+            ..Default::default()
+        };
+        let ds = Dataset::memory();
+        ds.update(&format!(
+            "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{ {SWRL_RULE} }}"
+        ))
+        .unwrap();
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        for (what, c) in [
+            ("default", ClassifyRequest::default()),
+            ("terminology", terminology()),
+            ("default after the kept run", ClassifyRequest::default()),
+        ] {
+            let out = h.classify(&req, &c, &opts()).unwrap();
+            incomplete(&out.classification, what);
+        }
+        let Err(err) = h.classify(&req, &strict, &opts()) else {
+            panic!("a strict classification of the store answered");
+        };
+        assert!(err.to_string().contains("map to no axiom"), "{err}");
+        // a rule without atom lists, whose every triple is in the SWRL namespace
+        let bare = Dataset::memory();
+        bare.update(&format!(
+            "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{
+                :A a owl:Class . :i a :A . :x a swrl:Variable . [] a swrl:Imp . }}"
+        ))
+        .unwrap();
+        let out = bare
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        incomplete(&out.classification, "a rule without atom lists");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rule.ttl");
+        std::fs::write(
+            &path,
+            format!(
+                "@prefix : <http://ex.org/> .
+                 @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                 @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+                 {SWRL_RULE}\n"
+            ),
+        )
+        .unwrap();
+        let file = super::file::OntologyFile::read(&path, &req, 1)
+            .unwrap()
+            .expect("turtle file reads directly");
+        for (what, c) in [
+            ("file default", ClassifyRequest::default()),
+            ("file terminology", terminology()),
+        ] {
+            let out = file.classify(&c, &opts()).unwrap();
+            incomplete(&out.classification, what);
+        }
+        let Err(err) = file.classify(&strict, &opts()) else {
+            panic!("a strict classification of the file answered");
+        };
+        assert!(err.to_string().contains("map to no axiom"), "{err}");
+        // the document a chained command transforms keeps the rule's triples as
+        // assertions, and the atom lists that map to no axiom leave it counted unmapped
+        let (_, unmapped) = file.into_counted_document(&opts()).unwrap();
+        assert!(unmapped.count > 0, "{unmapped:?}");
+    }
+
+    /// An assertion triple that maps to no axiom, here a class assertion of a blank node
+    /// that no triple describes, makes a default run read the assertions, both when it
+    /// scans them for want of a kept run and when the kept run of the terminology at its
+    /// commit decides, and the answer is incomplete and not kept.
+    #[test]
+    fn an_unmapped_assertion_makes_the_default_run_read_the_assertions() {
+        let ds = dataset(&format!("{ONTO} :x a [] ."));
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        let cold = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(!cold.retained && !cold.reused);
+        assert!(cold.publication.metadata().assertions);
+        assert!(!cold.classification.complete && cold.classification.stats.unmapped > 0);
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
+        assert!(tbox.retained && !tbox.classification.complete);
+        let kept = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        assert!(!kept.retained && !kept.reused);
+        assert!(kept.publication.metadata().assertions);
+        assert_ne!(kept.publication.id, tbox.publication.id);
+        assert!(!kept.classification.complete && kept.classification.stats.unmapped > 0);
+    }
+
+    /// A default run decodes the assertions it reads to decide whether they add nothing to
+    /// the terminology under the request's memory budget, as its own read of them does,
+    /// so an oversized assertion is refused before it is decoded, not after a decode
+    /// outside the budget. The same budget classifies the terminology without it.
+    #[test]
+    fn the_scan_of_the_assertions_decodes_under_the_memory_budget() {
+        let capped = QueryOptions {
+            max_memory_bytes: Some(2 << 20),
+            ..opts()
+        };
+        let req = OntologyRequest::default();
+        let small = dataset(ONTO);
+        let fits = small
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &capped)
+            .unwrap();
+        assert!(fits.classification.complete);
+        let big = "x".repeat(8 << 20);
+        let ds = dataset(&format!("{ONTO} :x :note \"{big}\" ."));
+        super::super::UNADMITTED_DECODES.with(|n| n.set(0));
+        let out = ds
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &capped);
+        assert!(
+            matches!(&out, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory),
+            "{:?}",
+            out.err()
+        );
+        assert_eq!(super::super::UNADMITTED_DECODES.with(|n| n.get()), 0);
     }
 
     #[test]

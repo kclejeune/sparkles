@@ -411,6 +411,7 @@ impl OntologyFile {
         let mut unread = Unmapped::default();
         if c.assertions {
             self.assertions(&opts, |ax, t| {
+                let ax = t.and_then(|t| super::classify::classified(ax, t));
                 match (ax, t) {
                     // only the logical axioms are classified, so an annotation is not kept
                     (Some(ax), _) if logical(&ax.kind) => owned.push(ax.into_owned()),
@@ -428,7 +429,7 @@ impl OntologyFile {
         let seen = std::cell::RefCell::new(None);
         let mut dropped = |f: &mut dyn FnMut(&AxiomKind) -> bool| {
             self.assertions(&opts, |ax, t| {
-                Ok(match ax {
+                Ok(match t.and_then(|t| super::classify::classified(ax, t)) {
                     Some(ax) => f(&ax.kind),
                     None => {
                         *seen.borrow_mut() = t.cloned();

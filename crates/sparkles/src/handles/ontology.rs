@@ -898,6 +898,12 @@ struct Stream<'a> {
     memory: Option<&'a classify::Working>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The assertion triples this thread decoded outside any memory budget.
+    pub(crate) static UNADMITTED_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Stream<'_> {
     /// The triple of a stored quad when it is an assertion the read left in the store:
     /// not terminological, not the main triple of an annotated axiom the read holds, and
@@ -919,6 +925,8 @@ impl Stream<'_> {
             let mut held = memory.lock();
             triple_of_admitted(&o.snapshot, q, opts, &mut held)?
         } else {
+            #[cfg(test)]
+            UNADMITTED_DECODES.with(|n| n.set(n.get() + 1));
             triple_of(&o.snapshot, q)
         };
         let Some(t) = triple else {

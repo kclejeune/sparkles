@@ -7646,10 +7646,13 @@ unmapped triples still runs the modules' pass for its left-out axioms, whose ans
 unmapped triples then override, and roadmap item 1309 records skipping it. A typing as `rdf:Property` alone, as RDFS
 vocabularies type their properties, carries no logical content, so a classification does
 not count it, while the read and the profile checks still report it as unmapped. The GO and ChEBI lite releases in RDF/XML, and stores of
-OWL2Bench and of LUBM with their assertions, count no unmapped triple. The triples of a SWRL rule are not unmapped, since
-the RDF reader maps a rule and its atoms to assertions about anonymous individuals, so a
-classification with `assertions` reads them as assertions and can answer complete while
-it ignores the rule. Roadmap item 1302 records this.
+OWL2Bench and of LUBM with their assertions, count no unmapped triple. A classification
+counts the triples of a SWRL rule as unmapped, as
+[the default with the assertions](#classification-with-the-assertions-by-default)
+describes. The atom lists of a rule already map to no axiom, and the rule's own SWRL
+triples, which the RDF reader maps to assertions about anonymous individuals, now count
+too. The transformations of a chained command still read those as assertions, which
+roadmap item 1302 records.
 
 The pass costs nothing when nothing is left out and nothing is dropped. A classification of
 the terminology alone reads the assertions only up to the first with logical content, and
@@ -7719,11 +7722,30 @@ incrementally at a later one, and names that run as its `classificationSource`, 
 `producer.assertions` is false. A kept run of the terminology at the same commit already
 read the assertions up to the first that has logical content or maps to no axiom, so its
 `assertion-not-read` entry and its count of unmapped triples decide without a read, and
-otherwise the run streams the assertions and stops at the first such one. A store with an
+otherwise the run streams the assertions and stops at the first such one. That read
+decodes each triple under the request's memory budget and its share of the query memory
+pool, as the run's own read of the assertions does, so an oversized assertion is refused
+before it is decoded. A store with an
 assertion that has logical content classifies with its assertions, and the dataset keeps
 nothing, as before for `assertions` true. A default run that writes its taxonomy refuses
 any commit between the classification and the write, as a run with the assertions always
 did, since that commit can add an assertion with logical content.
+
+A classification cannot run a SWRL rule, and a lenient read maps a rule in RDF and its
+atoms to assertions about anonymous individuals. The `rdf:first` and `rdf:rest` triples of
+a rule's atom lists, typed `swrl:AtomList` or not, map to no axiom, so a rule with a body
+or a head already left a classification incomplete. SWRL triples without a list, such as a
+`swrl:Imp` or `swrl:Variable` typing alone, read as ordinary assertions, and a default run
+over them answered complete while it ignored them. Every classification therefore counts
+the triples of a rule as triples that map to no axiom, whatever its lists hold. A triple
+belongs to a rule when its predicate is in the SWRL namespace or it types its subject
+with a SWRL class, such as `swrl:Imp`, `swrl:ClassAtom` or `swrl:Variable`. A
+classification of an ontology with a rule answers incomplete, with every class
+incomplete and a consistent verdict `unknown`, and a strict run refuses it, while an
+inconsistency it finds stays `inconsistent`. The transformations of a chained command,
+such as `reason` and `materialize`, keep the rule's triples in the document they write
+and read its SWRL triples as assertions, and they count the atom lists as unmapped, which
+roadmap item 1302 records.
 
 The Ontology Workbench reads the kept classification for its tree, its frames and its
 pages of a full taxonomy, so its explicit classification actions ask for `assertions`

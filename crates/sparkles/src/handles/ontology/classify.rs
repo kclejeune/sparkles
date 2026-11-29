@@ -623,7 +623,7 @@ impl Ontologies {
             let mut unread = Unmapped::default();
             if c.assertions {
                 o.assertions_with_memory(&opts, Some(&work), |ax, t, _| {
-                    match ax {
+                    match classified(ax, t) {
                         // only the logical axioms are classified, so an annotation is
                         // neither kept nor charged
                         Some(ax) if !logical(&ax.kind) => {}
@@ -763,10 +763,12 @@ impl Ontologies {
             return Ok(!not_read && p.classification.unmapped.count == terminology);
         }
         // A read of the assertions maps no declaration, so every logical axiom it gives
-        // is one the run with the assertions classifies.
+        // is one the run with the assertions classifies. The read decodes each triple
+        // under the request's memory budget, as the run's own read does.
+        let work = working(opts, o);
         let mut clean = true;
-        o.assertions(opts, |ax, _, _| {
-            clean = ax.is_some_and(|ax| !logical(&ax.kind));
+        o.assertions_with_memory(opts, Some(&work), |ax, t, _| {
+            clean = classified(ax, t).is_some_and(|ax| !logical(&ax.kind));
             Ok(clean)
         })?;
         Ok(clean)
@@ -1303,7 +1305,7 @@ pub(super) fn dropped_assertions<'o>(
 ) -> impl FnMut(&mut dyn FnMut(&AxiomKind) -> bool) -> bool + 'o {
     move |f| {
         let result = o.assertions_with_memory(opts, Some(work), |ax, t, _| {
-            Ok(match ax {
+            Ok(match classified(ax, t) {
                 Some(ax) => {
                     if logical(&ax.kind) && !matches!(&ax.kind, AxiomKind::Declaration(_)) {
                         // Coverage may keep one cloned logical axiom as its witness.
@@ -1327,6 +1329,29 @@ pub(super) fn dropped_assertions<'o>(
             }
         }
     }
+}
+
+/// The SWRL namespace, whose rules the RDF reader does not read as rules.
+const SWRL: &str = "http://www.w3.org/2003/11/swrl#";
+
+/// Whether a triple belongs to a SWRL rule in RDF: its predicate is in the SWRL namespace,
+/// or it types its subject with a SWRL class, such as `swrl:Imp`, `swrl:ClassAtom` or
+/// `swrl:Variable`.
+pub(crate) fn rule_triple(t: &Triple) -> bool {
+    t.predicate.as_str().starts_with(SWRL)
+        || t.predicate.as_str() == vocab::RDF_TYPE
+            && matches!(&t.object, Term::NamedNode(c) if c.as_str().starts_with(SWRL))
+}
+
+/// The axiom that a classification reads from an assertion triple, which is the axiom the
+/// triple maps to, except that a triple of a SWRL rule maps to none. A lenient read maps a
+/// rule and its atoms to assertions about anonymous individuals. The rule's atom lists
+/// already map to no axiom, but SWRL triples without a list, such as a `swrl:Imp` or
+/// `swrl:Variable` typing alone, would read as assertions in an answer that ignores the
+/// rule. As triples that map to no axiom, a rule's triples leave the answer incomplete
+/// whatever its lists hold, and a strict run refuses it.
+pub(crate) fn classified<T>(ax: Option<T>, t: &Triple) -> Option<T> {
+    if rule_triple(t) { None } else { ax }
 }
 
 fn triple_copy_bytes(triple: &Triple) -> u64 {

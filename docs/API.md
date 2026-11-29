@@ -2406,10 +2406,11 @@ commit is refused. They throw `JenaTransactionException` in a write transaction 
 anything is flushed, since kept and materialized state describe commits and not pending
 writes. The other ontology methods keep their existing behavior.
 
-`POST /$/ontology/{ds}/classify` classifies the ontology's terminology, choosing the OWL 2 EL,
-Horn or disjunctive rules that the axioms need. It takes `graph`, `imports` and `mode` in the
-body and `at` as a query parameter, and answers the inferred class hierarchy and the
-unsatisfiable classes.
+`POST /$/ontology/{ds}/classify` classifies the ontology's terminology and, by default, the
+assertions the store holds, choosing the OWL 2 EL, Horn or disjunctive rules that the axioms
+need. It takes `graph`, `imports` and `mode` in the body, `at` as a query parameter and
+`assertions` in the body or the query string, and answers the inferred class hierarchy and
+the unsatisfiable classes.
 An optional `projection: "frame"` requires a valid `about` and returns bounded direct
 parents, equivalents, source/warning samples and exclusion samples with totals and
 truncation flags, exact immutable result/source identity, outcome and `frame.incomplete`

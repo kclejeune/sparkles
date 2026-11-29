@@ -1172,6 +1172,7 @@ fn ontology(p: &mut Paths) {
             .see("ontology")
             .query("format", json!({ "type": "string", "enum": ["json", "ofn"] }), "`json` (the default) or `ofn`.")
             .query("elOnly", boolean(), "Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL. Refused if repeated, malformed, or also set in the JSON body.")
+            .query("assertions", json!({ "type": "boolean", "default": true }), "Classify with the assertions the store holds, true by default. `false` classifies the terminology alone, which counts an assertion with logical content as left out. An `assertions` value in the JSON body takes precedence.")
             .body(
                 false,
                 "The ontology and what to answer.",

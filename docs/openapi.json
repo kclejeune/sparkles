@@ -47711,6 +47711,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "description": "Classify with the assertions the store holds, true by default. `false` classifies the terminology alone, which counts an assertion with logical content as left out. An `assertions` value in the JSON body takes precedence.",
+            "in": "query",
+            "name": "assertions",
+            "schema": {
+              "default": true,
+              "type": "boolean"
+            }
           }
         ],
         "requestBody": {

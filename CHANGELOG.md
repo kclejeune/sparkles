@@ -13,8 +13,15 @@ assertions have no logical content and all map to axioms answers as the run of t
 terminology alone, which the dataset keeps and reuses, and its `classificationSource`
 reports `producer.assertions` false. A default run over assertions with logical content
 is not kept, and roadmap item 590 records keeping it. A default run that writes its
-taxonomy refuses any commit between the classification and the write. The Ontology
-Workbench asks for the terminology alone, since it reads the kept classification.
+taxonomy refuses any commit between the classification and the write. The read that
+decides whether the assertions add nothing decodes them under the request's memory
+budget. Every classification counts the triples of a SWRL rule as unmapped, since it
+cannot run the rule. A rule's atom lists already mapped to no axiom, and its own SWRL
+triples now count too, so a rule without a list, such as a `swrl:Imp` typing alone, no
+longer answers complete. Roadmap item 1302 records the chained transformations, which
+still read those triples as assertions. The OpenAPI document lists `assertions` as a query parameter of the
+operation. The Ontology Workbench asks for the terminology alone, since it reads the
+kept classification.
 On GO, whose assertions have no logical content, the default costs nothing measurable.
 On GO with 400,000 individuals, each with one class assertion, the default answers
 complete and consistent where the terminology alone answered `unknown`, in a median of
@@ -1945,6 +1952,20 @@ existing response fields.
   Clients that exhaustively handle the former kinds can regenerate their types
   from the updated OpenAPI document. Dataset administrators can declare and lock
   evidence settings and reconcile drift through the layered routes (item 508).
+- A classification that omits `assertions` reads the assertions the store or the file
+  holds with the terminology (item 1279). This holds for `ClassifyRequest::default()`,
+  `POST /$/ontology/{ds}/classify`, the Python, Node.js, JVM and FFI bindings,
+  `sparkles ontology classify` and a chained `classify`. Such a run can now answer
+  `inconsistent`, be refused under `strict` or end the CLI with a failure status where it
+  answered before, and a run over assertions with logical content is not kept or reused.
+  A run with `target` that omits `assertions` refuses with `409` any commit between the
+  classification and the write. Every classification counts the triples of a SWRL rule
+  as unmapped, so an ontology with a rule answers incomplete even when the rule has no
+  atom list, whose triples already counted. Pass `assertions: false`,
+  `?assertions=false` or `--no-assertions` to classify the terminology alone as before.
+  Kotlin code compiled against the `ClassifyQuery` constructor from before `elOnly` that
+  omitted `assertions` reads the assertions too, as source compiled against the current
+  constructor does.
 
 The unreleased Rust snapshot, mask and access-control surface changed under roadmap item
 1307; HTTP and CLI wire contracts are unchanged:

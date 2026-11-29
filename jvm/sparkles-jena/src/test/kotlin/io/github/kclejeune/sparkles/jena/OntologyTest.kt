@@ -882,6 +882,36 @@ class OntologyTest {
         )
 
         // ClassifyQuery: 13-arg synthetic default constructor, copy, and copy$default
+        val legacyClassify =
+            ClassifyQuery::class.java.getDeclaredConstructor(
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                List::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                marker,
+            )
+        // a pre-elOnly caller that omitted every argument reads the assertions, as the
+        // primary constructor's default does, and one that passed false keeps it
+        val omitted =
+            legacyClassify.newInstance(false, null, false, 0, 0L, 0, null, null, false, null, null, null, false, 0x1FFF, null)
+        assertEquals(ClassifyQuery(), omitted)
+        assertTrue(omitted.assertions)
+        val terminology =
+            legacyClassify.newInstance(false, null, false, 100, 0L, 0, null, null, false, null, null, emptyList<String>(), false, 0, null)
+        assertEquals(ClassifyQuery(assertions = false), terminology)
+        val provided =
+            legacyClassify.newInstance(true, null, false, 0, 0L, 0, null, null, false, null, null, null, false, 0x1FFE, null)
+        assertTrue(provided.assertions)
         assertNotNull(
             ClassifyQuery::class.java.getDeclaredConstructor(
                 Boolean::class.javaPrimitiveType,
