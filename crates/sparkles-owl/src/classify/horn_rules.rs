@@ -141,9 +141,11 @@ enum Member {
 /// passes over a link that the Horn rules give a context beside a
 /// link to the same context by a subrole, in a run with individuals, and R6's core for a
 /// predecessor that is the successor itself, 3 also sends a successor no `RealBack`
-/// along a link that no at-most restriction counts ([`real_back_along`]), and 4 also sends
+/// along a link that no at-most restriction counts ([`real_back_along`]), 4 also sends
 /// `owl:Thing` and the individuals no `Real` from the rule of an existential restriction
-/// ([`Sink::real_from_start`]), the default.
+/// ([`Sink::real_from_start`]), and 5, the default, also tells only the new predecessor
+/// of a backward link at a singular context that it is singular
+/// ([`propagate_singular_to`]).
 /// `SPARKLES_HORN_RULES` sets it, for the comparison of the forms.
 #[inline]
 pub fn spare() -> u8 {
@@ -152,7 +154,7 @@ pub fn spare() -> u8 {
         std::env::var("SPARKLES_HORN_RULES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4)
+            .unwrap_or(5)
     })
 }
 
@@ -1348,6 +1350,25 @@ fn propagate_singular<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     }
 }
 
+/// [`propagate_singular`] for a new backward link from `m` by `r` (roadmap item 1025).
+/// The other predecessors were told when their own links came, when the context became
+/// singular, when an at-most restriction came and when a predecessor's filler came, each
+/// of which tells every predecessor it counts, so only `m` by `r` can be new.
+fn propagate_singular_to<S: Sink>(ix: &Index, st: &mut State, m: Ex, r: Role, out: &mut S) {
+    let roles = &ix.roles;
+    let Some(i) = roles.inv(r) else { return };
+    let mut j = 0;
+    while let Some((s, b)) = atmost_at(st, j) {
+        j += 1;
+        if roles.sub(i, s) && held_pred(st, m, b) {
+            if hs(st).told_singular.insert(m) {
+                out.send(m, Concl::Singular);
+            }
+            return;
+        }
+    }
+}
+
 /// R7 at a singular context: two real predecessors that one at-most restriction counts
 /// are one element, and so are a real predecessor and the context itself when a loop
 /// counts the context. With `only`, the pairs considered are those with that
@@ -1633,7 +1654,11 @@ pub fn same<S: Sink>(_ix: &Index, me: Ex, st: &mut State, k: Ex, out: &mut S) ->
 pub fn back_full<S: Sink>(ix: &Index, me: Ex, st: &mut State, e: Ex, r: Role, out: &mut S) {
     spread(st, Concl::Back(e, r), true, false, out);
     if is_singular(st) {
-        propagate_singular(ix, st, out);
+        if spare() >= 5 {
+            propagate_singular_to(ix, st, e, r, out);
+        } else {
+            propagate_singular(ix, st, out);
+        }
         r7(ix, me, st, Some(e), out);
         let _ = r8_back(ix, me, st, e, r, out);
     }
