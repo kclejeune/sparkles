@@ -456,16 +456,8 @@ pub(super) fn recorded_root_bytes(
     }
     // Reuse the existing controlled metadata reader. This is a registry
     // envelope, not a format1 generation and not a canonical subset of it.
-    let (allowance, _held) = preparation.reserve_available()?;
-    let options = HistoryOptions {
-        cancel: Some(preparation.control().cancel.flag()),
-        deadline: preparation.control().deadline,
-    };
-    let mut budget = cold::ColdBudget::new(ReadLimit {
-        options: &options,
-        memory: Some(allowance),
-        held: 0,
-    })?;
+    let control = crate::access::preparation::PreparationReadControl::new(preparation)?;
+    let mut budget = cold::ColdBudget::new(control.limit())?;
     let envelope = budget.json::<Envelope>(bytes)?;
     let format = envelope.value.format.unwrap_or(1);
     if !(1..=u64::from(crate::managed::FORMAT)).contains(&format) {

@@ -829,17 +829,8 @@ fn read_disk_original_base(
         &format!("{prefix}{generation}/meta.json"),
         preparation,
     )?;
-    let allowance = preparation.room();
-    let mut held = preparation.reserve(allowance)?;
-    let options = HistoryOptions {
-        cancel: Some(preparation.control().cancel.flag()),
-        deadline: preparation.control().deadline,
-    };
-    let mut budget = ColdBudget::new(ReadLimit {
-        options: &options,
-        memory: Some(allowance),
-        held: 0,
-    })?;
+    let control = crate::access::preparation::PreparationReadControl::new(preparation)?;
+    let mut budget = ColdBudget::new(control.limit())?;
     let physical = crate::commit::decode_gen_commit_bytes_with(
         Path::new("original-primary/commit.json"),
         &commit.value,
@@ -860,7 +851,9 @@ fn read_disk_original_base(
     }
     drop(commit);
     drop(meta_bytes);
-    held.release_to(budget.used());
+    let used = budget.used();
+    let mut held = control.into_reservation();
+    held.release_to(used);
     preparation.check()?;
     Ok(DiskOriginalBase {
         physical: physical.value,
@@ -874,24 +867,17 @@ pub(super) fn read_meta_controlled(
     preparation: &Preparation,
 ) -> Result<managed_history::Owned<crate::builder::IndexMeta>> {
     let bytes = managed_history::read_bytes(path, preparation)?;
-    let allowance = preparation.room();
-    let mut held = preparation.reserve(allowance)?;
-    let options = HistoryOptions {
-        cancel: Some(preparation.control().cancel.flag()),
-        deadline: preparation.control().deadline,
-    };
-    let mut budget = ColdBudget::new(ReadLimit {
-        options: &options,
-        memory: Some(allowance),
-        held: 0,
-    })?;
+    let control = crate::access::preparation::PreparationReadControl::new(preparation)?;
+    let mut budget = ColdBudget::new(control.limit())?;
     let meta: crate::store::cold::Loaded<crate::builder::IndexMeta> =
         budget.json(&bytes.value).map_err(|e| match e {
             Error::BudgetExceeded(_) | Error::Cancelled | Error::Timeout => e,
             _ => managed_history::unavailable("invalid copied meta.json"),
         })?;
     drop(bytes);
-    held.release_to(budget.used());
+    let used = budget.used();
+    let mut held = control.into_reservation();
+    held.release_to(used);
     preparation.check()?;
     Ok(managed_history::Owned::new(meta.value, held))
 }

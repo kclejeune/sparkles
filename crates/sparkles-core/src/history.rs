@@ -373,6 +373,12 @@ pub(crate) trait ReadControl {
     /// Optional release hook paired with [`Self::admit_read_bytes`] to lower live
     /// externally admitted bytes when temporary buffers are freed or dropped.
     fn sync_read_bytes(&self, _bytes: u64) {}
+    /// Transfer `bytes` currently accounted under a live temporary `Preparation`
+    /// into this control's parent `ReadLimit` charge (`new_total`), without
+    /// double-admitting or briefly releasing external credit.
+    fn adopt_temporary_bytes(&self, new_total: u64, _bytes: u64) -> Result<()> {
+        self.admit_read_bytes(new_total)
+    }
     /// A synchronous temporary preparation with this read's complete controls
     /// and its own allowance, for a cold check that needs a Preparation.
     fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation>;

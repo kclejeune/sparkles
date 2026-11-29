@@ -101,6 +101,37 @@ impl<'a> ColdBudget<'a> {
         Ok(())
     }
 
+    /// Transfer surviving storage from a temporary [`Preparation`] into this
+    /// parent [`ColdBudget`] before dropping the temporary handle. External
+    /// admission credit moves without double-charging or releasing early.
+    pub(crate) fn adopt_temporary(&mut self, temporary: crate::access::Preparation) -> Result<u64> {
+        let bytes = temporary.used();
+        let next = self
+            .used
+            .checked_add(bytes)
+            .ok_or_else(|| self.exhausted())?;
+        self.limit.options.check_read()?;
+        let total = next.saturating_add(self.limit.held);
+        if let Some(limit) = self.limit.memory
+            && total > limit
+        {
+            return Err(Error::BudgetExceeded(Budget {
+                kind: BudgetKind::Memory,
+                limit,
+                requested: limit.saturating_add(1),
+            }));
+        }
+        if temporary.detach_external() {
+            self.limit.options.adopt_temporary_bytes(total, bytes)?;
+        } else {
+            self.limit.options.admit_read_bytes(total)?;
+        }
+        self.used = next;
+        self.peak = self.peak.max(next);
+        drop(temporary);
+        Ok(bytes)
+    }
+
     pub(crate) fn release(&mut self, bytes: u64) {
         assert!(bytes <= self.used, "cold decoder released unowned storage");
         self.used -= bytes;

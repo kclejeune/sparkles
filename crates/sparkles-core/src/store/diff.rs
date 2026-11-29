@@ -561,6 +561,8 @@ struct DiffCursorControl<'a> {
     admission: Option<DiffAdmission<'a>>,
     release: &'a dyn Fn(u64),
     charged: std::cell::Cell<u64>,
+    temp_charged: std::cell::Cell<u64>,
+    external_token: std::cell::Cell<Option<crate::access::preparation::ExternalBudgetToken>>,
 }
 
 impl<'a> DiffCursorControl<'a> {
@@ -574,14 +576,39 @@ impl<'a> DiffCursorControl<'a> {
             admission,
             release,
             charged: std::cell::Cell::new(0),
+            temp_charged: std::cell::Cell::new(0),
+            external_token: std::cell::Cell::new(None),
         }
     }
 
     fn release_all(&self) {
-        let held = self.charged.replace(0);
+        let held = self
+            .charged
+            .replace(0)
+            .saturating_add(self.temp_charged.replace(0));
         if held > 0 && self.admission.is_some() {
             (self.release)(held);
         }
+    }
+
+    fn with_external_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        if self.admission.is_none() {
+            return f();
+        }
+        crate::access::preparation::with_external_budget(self, |token| {
+            struct ClearToken<'a, 'b>(
+                &'b DiffCursorControl<'a>,
+                Option<crate::access::preparation::ExternalBudgetToken>,
+            );
+            impl Drop for ClearToken<'_, '_> {
+                fn drop(&mut self) {
+                    self.0.external_token.set(self.1);
+                }
+            }
+            let prev = self.external_token.replace(Some(token));
+            let _clear = ClearToken(self, prev);
+            f()
+        })
     }
 
     fn choose_io_capacity(&self) -> Result<usize> {
@@ -700,6 +727,39 @@ impl crate::budgeted::Control for DiffCursorControl<'_> {
     }
 }
 
+impl crate::access::preparation::ExternalBudget for DiffCursorControl<'_> {
+    fn admit_external(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if let Some(admit) = self.admission {
+            let next = self.temp_charged.get().checked_add(bytes).ok_or_else(|| {
+                Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: u64::MAX,
+                    requested: u64::MAX,
+                })
+            })?;
+            admit(bytes)?;
+            self.temp_charged.set(next);
+        }
+        Ok(())
+    }
+
+    fn release_external(&self, bytes: u64) {
+        if bytes == 0 || self.admission.is_none() {
+            return;
+        }
+        let cur = self.temp_charged.get();
+        debug_assert!(bytes <= cur);
+        let released = bytes.min(cur);
+        if released > 0 {
+            self.temp_charged.set(cur - released);
+            (self.release)(released);
+        }
+    }
+}
+
 impl crate::history::ReadControl for DiffCursorControl<'_> {
     fn check_read(&self) -> Result<()> {
         self.opts.check()
@@ -726,64 +786,57 @@ impl crate::history::ReadControl for DiffCursorControl<'_> {
         }
     }
 
+    fn adopt_temporary_bytes(&self, new_total: u64, bytes: u64) -> Result<()> {
+        if self.admission.is_none() {
+            return Ok(());
+        }
+        let cur_temp = self.temp_charged.get();
+        debug_assert!(bytes <= cur_temp);
+        let moved = bytes.min(cur_temp);
+        let cur_charged = self.charged.get();
+        let combined = cur_charged.saturating_add(moved);
+        if new_total > combined {
+            if let Some(admit) = self.admission {
+                admit(new_total - combined)?;
+            }
+            self.temp_charged.set(cur_temp - moved);
+            self.charged.set(new_total);
+        } else {
+            self.temp_charged.set(cur_temp - moved);
+            if new_total < combined {
+                (self.release)(combined - new_total);
+            }
+            self.charged.set(new_total);
+        }
+        Ok(())
+    }
+
     fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation> {
         self.opts.check()?;
-        let cur = self.charged.get();
-        let cap = if let Some(admit) = self.admission {
-            let probe = memory_bytes.min(1 << 20);
-            match admit(probe) {
-                Ok(()) => {
-                    self.charged.set(cur.saturating_add(probe));
-                    probe
-                }
-                Err(Error::BudgetExceeded(b))
-                    if matches!(
-                        b.kind,
-                        crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
-                    ) =>
-                {
-                    let used = b.requested.saturating_sub(probe);
-                    let remaining = b.limit.saturating_sub(used);
-                    if remaining == 0 {
-                        return Err(Error::BudgetExceeded(b));
-                    }
-                    admit(remaining)?;
-                    self.charged.set(cur.saturating_add(remaining));
-                    remaining
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
-            memory_bytes
+        let control = crate::task::Control {
+            cancel: self
+                .opts
+                .cancel
+                .clone()
+                .map(crate::task::Cancel::from_flag)
+                .unwrap_or_default(),
+            deadline: self.opts.deadline,
+            ..Default::default()
         };
-        let built = (|| {
-            let prep = crate::access::Preparation::new(
-                crate::task::Control {
-                    cancel: self
-                        .opts
-                        .cancel
-                        .clone()
-                        .map(crate::task::Cancel::from_flag)
-                        .unwrap_or_default(),
-                    deadline: self.opts.deadline,
-                    ..Default::default()
-                },
-                cap,
-            )?;
-            if let Some(cancellation) = &self.opts.cancellation {
-                prep.with_query_controls(
-                    self.opts.cancel.clone(),
-                    Some(cancellation.clone()),
-                    self.opts.deadline,
-                )
-            } else {
-                Ok(prep)
-            }
-        })();
-        if built.is_err() {
-            self.sync_read_bytes(cur);
+        let prep = if let Some(token) = self.external_token.get() {
+            crate::access::Preparation::new_with_external(control, memory_bytes, token)?
+        } else {
+            crate::access::Preparation::new(control, memory_bytes)?
+        };
+        if let Some(cancellation) = &self.opts.cancellation {
+            prep.with_query_controls(
+                self.opts.cancel.clone(),
+                Some(cancellation.clone()),
+                self.opts.deadline,
+            )
+        } else {
+            Ok(prep)
         }
-        built
     }
 }
 
@@ -1338,12 +1391,14 @@ impl Store {
                 else {
                     return Ok(None);
                 };
-                branching::readonly::authenticate_retained_generation(
-                    self,
-                    &entry,
-                    &crate::budgeted::Control::read_limit(&control),
-                    to.commit,
-                )?;
+                control.with_external_scope(|| {
+                    branching::readonly::authenticate_retained_generation(
+                        self,
+                        &entry,
+                        &crate::budgeted::Control::read_limit(&control),
+                        to.commit,
+                    )
+                })?;
                 // Authentication buffers have dropped; return any remaining auth credit.
                 control.release_all();
                 let e = h.open.remove(pos);
@@ -2059,5 +2114,487 @@ mod tests {
             "expected Cancelled after final short transaction CRC, got {res:?}"
         );
         assert_eq!(live.get(), 0);
+    }
+
+    #[test]
+    fn changed_ids_metered_releases_temporary_credit_between_retained_config_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let opts = StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        };
+        drop(Store::open(&root, opts.clone()).unwrap());
+        let prep = crate::access::Preparation::new(crate::task::Control::none(), 64 << 20).unwrap();
+        crate::migrate::activate_configuration_history(&root, false, &prep).unwrap();
+
+        let store = Store::open(&root, opts).unwrap();
+        store
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(100),
+                keep_age_ms: None,
+                max_bytes: None,
+            })
+            .unwrap();
+        let publish = |label: &str| {
+            let settings = crate::evidence::Settings {
+                enabled: true,
+                source_records: vec![format!("urn:cfg:src:{label}")],
+                proposals: vec![format!("urn:cfg:prop:{label}")],
+                ..Default::default()
+            };
+            let canonical = settings.canonical(&crate::task::Control::none()).unwrap();
+            store
+                .enable_managed(
+                    crate::managed::OwnerKind::Evidence,
+                    crate::managed::OwnerEntry::for_settings(
+                        1,
+                        settings.managed_graphs(),
+                        canonical.bytes(),
+                    ),
+                    canonical.bytes(),
+                )
+                .unwrap();
+        };
+
+        publish("v1");
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let after = store.snapshot().commit;
+
+        publish("v2");
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:b> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let target_commit = store.snapshot().commit;
+
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:c> <urn:p> 3 }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:d> <urn:p> 4 }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let (retained_snap, _) = store
+            .snapshot_at(&At::Commit(target_commit), &Default::default())
+            .unwrap();
+        assert_ne!(
+            commit::generation_number(&retained_snap.generation.name),
+            commit::generation_number(&store.snapshot().generation.name),
+            "retained_snap must belong to a retained non-current generation"
+        );
+
+        // A 1 MiB cap fits proof buffers plus one publication check at a time;
+        // successive cache misses must not accumulate dropped temporary credit.
+        let cap = 1u64 << 20;
+        let live = std::cell::Cell::new(0u64);
+        let peak = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            let next = live.get().saturating_add(bytes);
+            if next > cap {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: cap,
+                    requested: next,
+                }));
+            }
+            live.set(next);
+            peak.set(peak.get().max(next));
+            Ok(())
+        };
+        let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+        let changes = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&admit),
+                &release,
+            )
+            .expect("1 MiB cap should fit successive retained configuration checks")
+            .expect("retained open generation should serve changed_ids_metered");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            live.get(),
+            (changes.capacity() * size_of::<IdChange>()) as u64
+        );
+        assert!(
+            peak.get() < cap,
+            "expected live peak below 1 MiB, got {}",
+            peak.get()
+        );
+
+        // A cap strictly below the single-check live peak must still refuse cleanly.
+        let tight_cap = peak.get().saturating_sub(1);
+        let tight_live = std::cell::Cell::new(0u64);
+        let tight_admit = |bytes: u64| {
+            let next = tight_live.get().saturating_add(bytes);
+            if next > tight_cap {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: tight_cap,
+                    requested: next,
+                }));
+            }
+            tight_live.set(next);
+            Ok(())
+        };
+        let tight_release = |bytes: u64| tight_live.set(tight_live.get().saturating_sub(bytes));
+        let err = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&tight_admit),
+                &tight_release,
+            )
+            .expect_err("cap below single-check live peak must refuse");
+        assert!(
+            matches!(err, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded under tight cap, got {err:?}"
+        );
+        assert_eq!(tight_live.get(), 0);
+    }
+
+    #[test]
+    fn changed_ids_metered_allows_retained_config_publication_over_one_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let opts = StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        };
+        drop(Store::open(&root, opts.clone()).unwrap());
+        let prep = crate::access::Preparation::new(crate::task::Control::none(), 64 << 20).unwrap();
+        crate::migrate::activate_configuration_history(&root, false, &prep).unwrap();
+
+        let store = Store::open(&root, opts).unwrap();
+        store
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(100),
+                keep_age_ms: None,
+                max_bytes: None,
+            })
+            .unwrap();
+
+        // Build a valid canonical configuration document larger than 32 KiB so
+        // managed_history::decode reserves 32 * len + 4 KiB > 1 MiB.
+        let settings = crate::evidence::Settings {
+            enabled: true,
+            source_records: (0..900)
+                .map(|k| format!("urn:sparkles:test:large-publication:source:{k:05}"))
+                .collect(),
+            proposals: vec!["urn:sparkles:test:large-publication:prop:0".into()],
+            ..Default::default()
+        };
+        let canonical = settings.canonical(&crate::task::Control::none()).unwrap();
+        assert!(
+            canonical.bytes().len() > 32 * 1024,
+            "expected canonical settings > 32 KiB, got {}",
+            canonical.bytes().len()
+        );
+        store
+            .enable_managed(
+                crate::managed::OwnerKind::Evidence,
+                crate::managed::OwnerEntry::for_settings(
+                    1,
+                    settings.managed_graphs(),
+                    canonical.bytes(),
+                ),
+                canonical.bytes(),
+            )
+            .unwrap();
+
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let after = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:b> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let target_commit = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:c> <urn:p> 3 }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:d> <urn:p> 4 }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let (retained_snap, _) = store
+            .snapshot_at(&At::Commit(target_commit), &Default::default())
+            .unwrap();
+        assert_ne!(
+            commit::generation_number(&retained_snap.generation.name),
+            commit::generation_number(&store.snapshot().generation.name),
+            "retained_snap must belong to a retained non-current generation"
+        );
+
+        // Caller can admit 8 MiB: the >1 MiB publication decode must succeed
+        // instead of hitting an artificial 1 MiB per-check cap.
+        let cap = 8u64 << 20;
+        let live = std::cell::Cell::new(0u64);
+        let peak = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            let next = live.get().saturating_add(bytes);
+            if next > cap {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: cap,
+                    requested: next,
+                }));
+            }
+            live.set(next);
+            peak.set(peak.get().max(next));
+            Ok(())
+        };
+        let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+        let changes = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&admit),
+                &release,
+            )
+            .expect("8 MiB caller budget must admit >1 MiB publication decode")
+            .expect("retained open generation should serve changed_ids_metered");
+        assert_eq!(changes.len(), 1);
+        assert!(
+            peak.get() > (1u64 << 20),
+            "expected publication decode peak > 1 MiB, got {}",
+            peak.get()
+        );
+        assert_eq!(
+            live.get(),
+            (changes.capacity() * size_of::<IdChange>()) as u64
+        );
+
+        // A 1 MiB cap genuinely cannot fit this publication and must fail cleanly.
+        let small_cap = 1u64 << 20;
+        let small_live = std::cell::Cell::new(0u64);
+        let small_admit = |bytes: u64| {
+            let next = small_live.get().saturating_add(bytes);
+            if next > small_cap {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: small_cap,
+                    requested: next,
+                }));
+            }
+            small_live.set(next);
+            Ok(())
+        };
+        let small_release = |bytes: u64| small_live.set(small_live.get().saturating_sub(bytes));
+        let err = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&small_admit),
+                &small_release,
+            )
+            .expect_err("1 MiB cap must refuse >1 MiB publication decode");
+        assert!(
+            matches!(err, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded under 1 MiB cap, got {err:?}"
+        );
+        assert_eq!(small_live.get(), 0);
+    }
+
+    #[test]
+    fn changed_ids_metered_transfers_imported_closure_without_double_charging() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("src");
+        let opts = StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        };
+        drop(Store::open(&src_root, opts.clone()).unwrap());
+        let prep = crate::access::Preparation::new(crate::task::Control::none(), 64 << 20).unwrap();
+        crate::migrate::activate_configuration_history(&src_root, false, &prep).unwrap();
+
+        let src = Store::open(&src_root, opts.clone()).unwrap();
+        for i in 0..3 {
+            let settings = crate::evidence::Settings {
+                enabled: true,
+                source_records: vec![format!("urn:imp:src:{i}")],
+                proposals: vec![format!("urn:imp:prop:{i}")],
+                ..Default::default()
+            };
+            let canonical = settings.canonical(&crate::task::Control::none()).unwrap();
+            src.enable_managed(
+                crate::managed::OwnerKind::Evidence,
+                crate::managed::OwnerEntry::for_settings(
+                    1,
+                    settings.managed_graphs(),
+                    canonical.bytes(),
+                ),
+                canonical.bytes(),
+            )
+            .unwrap();
+            crate::sparql::update::update(
+                &src,
+                &format!("INSERT DATA {{ <urn:imp:{i}> <urn:p> {i} }}"),
+                &Default::default(),
+            )
+            .unwrap();
+        }
+        let imported_seq = src.head_commit().seq;
+        let src_id = src.dataset_id();
+        let cap = src.backup_capture("b-diff-import").unwrap();
+        drop(src);
+
+        let dst_root = dir.path().join("dst");
+        cap.write_to(&dst_root).unwrap();
+        crate::store::configuration_history::reidentify_activated_dir(
+            &dst_root,
+            uuid::Uuid::new_v4(),
+            commit::ForkedFrom {
+                id: src_id,
+                seq: imported_seq,
+            },
+            &crate::task::Control::none(),
+        )
+        .unwrap();
+
+        let dst = Store::open(&dst_root, opts).unwrap();
+        dst.set_retention(crate::history::Retention {
+            keep_commits: Some(100),
+            keep_age_ms: None,
+            max_bytes: None,
+        })
+        .unwrap();
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:1> <urn:p> 10 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let target_commit = dst.snapshot().commit;
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:2> <urn:p> 11 }",
+            &Default::default(),
+        )
+        .unwrap();
+        dst.compact().unwrap();
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:3> <urn:p> 12 }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let (retained_snap, _) = dst
+            .snapshot_at(&At::Commit(target_commit), &Default::default())
+            .unwrap();
+        assert_ne!(
+            commit::generation_number(&retained_snap.generation.name),
+            commit::generation_number(&dst.snapshot().generation.name),
+            "retained_snap must belong to a retained imported generation"
+        );
+
+        // A 1 MiB cap fits closure + proof + one imported publication check at a time.
+        let limit = 1u64 << 20;
+        let live = std::cell::Cell::new(0u64);
+        let peak = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            let next = live.get().saturating_add(bytes);
+            if next > limit {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit,
+                    requested: next,
+                }));
+            }
+            live.set(next);
+            peak.set(peak.get().max(next));
+            Ok(())
+        };
+        let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+        let changes = dst
+            .changed_ids_metered(
+                imported_seq - 1,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&admit),
+                &release,
+            )
+            .expect("1 MiB cap should fit imported retained generation auth with closure transfer")
+            .expect("retained open imported generation should serve changed_ids_metered");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            live.get(),
+            (changes.capacity() * size_of::<IdChange>()) as u64
+        );
+        assert!(
+            peak.get() < limit,
+            "expected imported auth live peak below 1 MiB, got {}",
+            peak.get()
+        );
+
+        // Tighter cap strictly below peak refuses cleanly and returns all credit.
+        let tight_limit = peak.get().saturating_sub(1);
+        let tight_live = std::cell::Cell::new(0u64);
+        let tight_admit = |bytes: u64| {
+            let next = tight_live.get().saturating_add(bytes);
+            if next > tight_limit {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: tight_limit,
+                    requested: next,
+                }));
+            }
+            tight_live.set(next);
+            Ok(())
+        };
+        let tight_release = |bytes: u64| tight_live.set(tight_live.get().saturating_sub(bytes));
+        let err = dst
+            .changed_ids_metered(
+                imported_seq - 1,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&tight_admit),
+                &tight_release,
+            )
+            .expect_err("cap below imported retained auth peak must refuse");
+        assert!(
+            matches!(err, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded on tight imported cap, got {err:?}"
+        );
+        assert_eq!(tight_live.get(), 0);
     }
 }

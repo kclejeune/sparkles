@@ -67,6 +67,118 @@ struct SelectionBudget {
     used: AtomicU64,
 }
 
+/// Synchronous, stack-scoped external memory admission hook for temporary
+/// [`Preparation`]s whose caller enforces memory through borrowed callbacks
+/// (such as [`crate::store::Store::changed_ids_metered`]).
+pub(crate) trait ExternalBudget {
+    fn admit_external(&self, bytes: u64) -> Result<()>;
+    fn release_external(&self, bytes: u64);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ExternalBudgetToken {
+    id: u64,
+    thread_id: std::thread::ThreadId,
+}
+
+struct ActiveExternal {
+    id: u64,
+    // Erased lifetime of the `&dyn ExternalBudget` live on the stack of the
+    // enclosing `with_external_budget` frame on this thread. Removed by
+    // `ExternalPopGuard::drop` before `with_external_budget` returns or unwinds.
+    budget: *const (dyn ExternalBudget + 'static),
+}
+
+std::thread_local! {
+    static ACTIVE_EXTERNAL: std::cell::RefCell<Vec<ActiveExternal>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+static NEXT_EXTERNAL_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn with_external_budget<R>(
+    budget: &dyn ExternalBudget,
+    f: impl FnOnce(ExternalBudgetToken) -> R,
+) -> R {
+    let id = NEXT_EXTERNAL_ID.fetch_add(1, Ordering::Relaxed);
+    let thread_id = std::thread::current().id();
+    // SAFETY: `ptr` erases only the lifetime of `&dyn ExternalBudget`. Every
+    // lookup occurs strictly on `thread_id` while `ActiveExternal { id, .. }`
+    // remains in `ACTIVE_EXTERNAL`, and `ExternalPopGuard::drop` removes this
+    // entry before `with_external_budget` returns or unwinds, so `budget` is
+    // guaranteed live and immutably borrowed for every dereference.
+    #[allow(clippy::transmute_ptr_to_ptr)]
+    let ptr: *const (dyn ExternalBudget + 'static) = unsafe {
+        std::mem::transmute::<*const dyn ExternalBudget, *const (dyn ExternalBudget + 'static)>(
+            budget as *const dyn ExternalBudget,
+        )
+    };
+    ACTIVE_EXTERNAL.with(|stack| stack.borrow_mut().push(ActiveExternal { id, budget: ptr }));
+    struct ExternalPopGuard {
+        id: u64,
+    }
+    impl Drop for ExternalPopGuard {
+        fn drop(&mut self) {
+            ACTIVE_EXTERNAL.with(|stack| {
+                let mut stack = stack.borrow_mut();
+                if let Some(pos) = stack.iter().rposition(|entry| entry.id == self.id) {
+                    stack.remove(pos);
+                }
+            });
+        }
+    }
+    let _guard = ExternalPopGuard { id };
+    f(ExternalBudgetToken { id, thread_id })
+}
+
+impl ExternalBudgetToken {
+    fn lookup(self) -> Option<*const (dyn ExternalBudget + 'static)> {
+        if std::thread::current().id() != self.thread_id {
+            return None;
+        }
+        ACTIVE_EXTERNAL.with(|stack| {
+            stack
+                .borrow()
+                .iter()
+                .rev()
+                .find(|entry| entry.id == self.id)
+                .map(|entry| entry.budget)
+        })
+    }
+
+    fn admit(self, bytes: u64) -> Result<()> {
+        let Some(ptr) = self.lookup() else {
+            return Err(Error::invalid(
+                "external temporary preparation escaped its synchronous scope",
+            ));
+        };
+        // SAFETY: `lookup` only returns `ptr` on `self.thread_id` while the
+        // enclosing `with_external_budget` frame is still active on this
+        // thread's stack, and `ACTIVE_EXTERNAL`'s `RefCell` borrow has already
+        // been dropped before calling into `budget`.
+        unsafe { (*ptr).admit_external(bytes) }
+    }
+
+    fn release(self, bytes: u64) {
+        let Some(ptr) = self.lookup() else {
+            return;
+        };
+        // SAFETY: same as `admit`; `budget` is guaranteed live on this thread's
+        // stack for the entire duration of the call.
+        unsafe { (*ptr).release_external(bytes) }
+    }
+}
+
+struct ExternalSlot {
+    token: ExternalBudgetToken,
+    detached: std::sync::atomic::AtomicBool,
+}
+
+enum ReserveFailure {
+    Parent(sparkles_budget::ParentRefused),
+    External(Error),
+}
+
 struct Inner {
     control: Control,
     limit: u64,
@@ -79,6 +191,7 @@ struct Inner {
     original_controls: Option<QueryControl>,
     inherited_controls: Option<Box<Preparation>>,
     upstream: Option<Box<Upstream>>,
+    external: Option<Box<ExternalSlot>>,
 }
 
 struct Upstream {
@@ -95,6 +208,11 @@ impl Drop for Inner {
             && let Some(grant) = &self.grant
         {
             grant.release(self.context_bytes);
+        }
+        if let Some(external) = &self.external
+            && !external.detached.load(Ordering::Acquire)
+        {
+            external.token.release(self.context_bytes);
         }
     }
 }
@@ -160,6 +278,63 @@ impl Preparation {
         Self::new_with_grant(control, memory_bytes, None)
     }
 
+    /// Start a synchronous temporary preparation whose reservations dynamically
+    /// admit and release through a stack-scoped [`ExternalBudget`].
+    pub(crate) fn new_with_external(
+        control: Control,
+        memory_bytes: u64,
+        token: ExternalBudgetToken,
+    ) -> Result<Self> {
+        control.check()?;
+        if memory_bytes < CONTEXT_BYTES {
+            return Err(memory(memory_bytes));
+        }
+        token.admit(CONTEXT_BYTES)?;
+        Ok(Self {
+            inner: Shared::new(Inner {
+                control,
+                limit: memory_bytes,
+                used: AtomicU64::new(CONTEXT_BYTES),
+                peak: AtomicU64::new(CONTEXT_BYTES),
+                selection: None,
+                grant: None,
+                context_bytes: CONTEXT_BYTES,
+                cancellation: None,
+                original_controls: None,
+                inherited_controls: None,
+                upstream: None,
+                external: Some(Box::new(ExternalSlot {
+                    token,
+                    detached: std::sync::atomic::AtomicBool::new(false),
+                })),
+            }),
+            no_wait: false,
+            query: None,
+            in_selection: false,
+        })
+    }
+
+    pub(crate) fn has_external(&self) -> bool {
+        self.inner.external.is_some()
+    }
+
+    fn active_external(&self) -> Option<ExternalBudgetToken> {
+        self.inner
+            .external
+            .as_deref()
+            .filter(|slot| !slot.detached.load(Ordering::Acquire))
+            .map(|slot| slot.token)
+    }
+
+    /// Detach this preparation from its external budget so subsequent drops of
+    /// surviving reservations do not double-release credit transferred to a parent.
+    pub(crate) fn detach_external(&self) -> bool {
+        self.inner
+            .external
+            .as_deref()
+            .is_some_and(|slot| !slot.detached.swap(true, Ordering::AcqRel))
+    }
+
     /// Prepare source ownership and descendant queries in one local allowance,
     /// backed by this genuine original pool grant. Later metadata cannot replace
     /// the grant that paid existing source payloads.
@@ -196,6 +371,7 @@ impl Preparation {
                 original_controls: None,
                 inherited_controls: None,
                 upstream: None,
+                external: None,
             }),
             no_wait: false,
             query: None,
@@ -322,6 +498,7 @@ impl Preparation {
                 }),
                 inherited_controls: None,
                 upstream: None,
+                external: None,
             }),
             no_wait: false,
             query: None,
@@ -393,6 +570,7 @@ impl Preparation {
                     held: Mutex::new(held),
                     pause: pause_deadline.then(|| Arc::new(AtomicU64::new(0))),
                 })),
+                external: None,
             }),
             no_wait: inherited.is_some_and(|original| original.no_wait),
             query: None,
@@ -434,6 +612,7 @@ impl Preparation {
                     held: Mutex::new(held),
                     pause: None,
                 })),
+                external: None,
             }),
             no_wait: false,
             query: None,
@@ -563,6 +742,15 @@ impl Preparation {
         if memory_bytes < CONTEXT_BYTES {
             return Err(memory(memory_bytes));
         }
+        let external = if let Some(token) = self.active_external() {
+            token.admit(CONTEXT_BYTES)?;
+            Some(Box::new(ExternalSlot {
+                token,
+                detached: std::sync::atomic::AtomicBool::new(false),
+            }))
+        } else {
+            None
+        };
         // Copy every root and descendant control. Only the allowance is new.
         let temporary = Self {
             inner: Shared::new(Inner {
@@ -577,6 +765,7 @@ impl Preparation {
                 original_controls: self.inner.original_controls.clone(),
                 inherited_controls: self.inner.inherited_controls.clone(),
                 upstream: None,
+                external,
             }),
             no_wait: self.no_wait,
             query: self.query.clone(),
@@ -673,6 +862,7 @@ impl Preparation {
                     held: Mutex::new(held),
                     pause: Some(Arc::new(AtomicU64::new(0))),
                 })),
+                external: None,
             }),
             no_wait: false,
             query: None,
@@ -711,16 +901,36 @@ impl Preparation {
 
     fn reserve_bytes(&self, bytes: u64) -> std::result::Result<(), sparkles_budget::ParentRefused> {
         use sparkles_budget::{ParentRefused, Scope};
+        self.reserve_bytes_raw(bytes)
+            .map_err(|failure| match failure {
+                ReserveFailure::Parent(error) => error,
+                ReserveFailure::External(Error::BudgetExceeded(budget)) => ParentRefused::Limit {
+                    limit: budget.limit,
+                    requested: budget.requested,
+                    scope: if budget.kind == BudgetKind::Memory {
+                        Scope::Local
+                    } else {
+                        Scope::Work
+                    },
+                },
+                ReserveFailure::External(_) => ParentRefused::Overflow,
+            })
+    }
+
+    fn reserve_bytes_raw(&self, bytes: u64) -> std::result::Result<(), ReserveFailure> {
+        use sparkles_budget::{ParentRefused, Scope};
         let (counter, limit) = self.active_budget();
         let mut used = counter.load(Ordering::Relaxed);
         let next = loop {
-            let next = used.checked_add(bytes).ok_or(ParentRefused::Overflow)?;
+            let next = used
+                .checked_add(bytes)
+                .ok_or(ReserveFailure::Parent(ParentRefused::Overflow))?;
             if next > limit {
-                return Err(ParentRefused::Limit {
+                return Err(ReserveFailure::Parent(ParentRefused::Limit {
                     limit,
                     requested: next,
                     scope: Scope::Local,
-                });
+                }));
             }
             match counter.compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => break next,
@@ -728,23 +938,38 @@ impl Preparation {
             }
         };
         let backing = if let Some(upstream) = &self.inner.upstream {
-            upstream.parent.reserve(bytes).map(|mut lease| {
-                upstream
-                    .held
-                    .lock()
-                    .try_merge(&mut lease)
-                    .expect("same admitted parent");
-            })
+            upstream
+                .parent
+                .reserve(bytes)
+                .map(|mut lease| {
+                    upstream
+                        .held
+                        .lock()
+                        .try_merge(&mut lease)
+                        .expect("same admitted parent");
+                })
+                .map_err(ReserveFailure::Parent)
+        } else if let Some(external) = &self.inner.external {
+            if external.detached.load(Ordering::Acquire) {
+                Err(ReserveFailure::External(Error::invalid(
+                    "detached external temporary preparation cannot admit new reservations",
+                )))
+            } else {
+                external
+                    .token
+                    .admit(bytes)
+                    .map_err(ReserveFailure::External)
+            }
         } else if let Some(grant) = &self.inner.grant {
             grant.charge(bytes).map_err(|error| {
                 let Error::BudgetExceeded(budget) = error else {
                     unreachable!("grant charge only refuses memory")
                 };
-                ParentRefused::Limit {
+                ReserveFailure::Parent(ParentRefused::Limit {
                     limit: budget.limit,
                     requested: budget.requested,
                     scope: Scope::Work,
-                }
+                })
             })
         } else {
             Ok(())
@@ -770,6 +995,10 @@ impl Preparation {
             let lease = upstream.held.lock().split(bytes).expect("admitted credit");
             // Returning parent credit can wake memory waiters synchronously.
             drop(lease);
+        } else if let Some(external) = &self.inner.external {
+            if !external.detached.load(Ordering::Acquire) {
+                external.token.release(bytes);
+            }
         } else if let Some(grant) = &self.inner.grant {
             // No preparation lock is held when a grant invokes synchronous wakeups.
             grant.release(bytes);
@@ -1601,15 +1830,19 @@ impl Preparation {
     /// releases its allowance, after its owner has dropped the storage.
     pub fn reserve(&self, bytes: u64) -> Result<Reservation> {
         self.check()?;
-        self.reserve_bytes(bytes).map_err(|error| match error {
-            sparkles_budget::ParentRefused::Limit {
-                scope: sparkles_budget::Scope::Local,
-                limit,
-                ..
-            } if self.inner.upstream.is_none() => memory(limit),
-            sparkles_budget::ParentRefused::Overflow => memory(self.active_budget().1),
-            error => parent_error(error),
-        })?;
+        self.reserve_bytes_raw(bytes)
+            .map_err(|failure| match failure {
+                ReserveFailure::Parent(sparkles_budget::ParentRefused::Limit {
+                    scope: sparkles_budget::Scope::Local,
+                    limit,
+                    ..
+                }) if self.inner.upstream.is_none() => memory(limit),
+                ReserveFailure::Parent(sparkles_budget::ParentRefused::Overflow) => {
+                    memory(self.active_budget().1)
+                }
+                ReserveFailure::Parent(error) => parent_error(error),
+                ReserveFailure::External(error) => error,
+            })?;
         let held = Reservation {
             preparation: self.clone(),
             bytes,
@@ -2052,6 +2285,57 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.preparation.release_bytes(self.bytes);
+    }
+}
+
+/// Bridges a synchronous [`crate::store::cold::ColdBudget`] directly to a
+/// [`Preparation`] so cold decoders reserve only the bytes they actually charge
+/// rather than eagerly borrowing `preparation.room()` upfront.
+pub(crate) struct PreparationReadControl<'a> {
+    preparation: &'a Preparation,
+    held: std::cell::RefCell<Reservation>,
+}
+
+impl<'a> PreparationReadControl<'a> {
+    pub(crate) fn new(preparation: &'a Preparation) -> Result<Self> {
+        Ok(Self {
+            preparation,
+            held: std::cell::RefCell::new(preparation.reserve(0)?),
+        })
+    }
+
+    pub(crate) fn limit(&self) -> crate::history::ReadLimit<'_> {
+        crate::history::ReadLimit {
+            options: self,
+            memory: (!self.preparation.has_external()).then(|| self.preparation.room()),
+            held: 0,
+        }
+    }
+
+    pub(crate) fn into_reservation(self) -> Reservation {
+        self.held.into_inner()
+    }
+}
+
+impl crate::history::ReadControl for PreparationReadControl<'_> {
+    fn check_read(&self) -> Result<()> {
+        self.preparation.check()
+    }
+
+    fn no_wait(&self) -> bool {
+        self.preparation.refuses_wait()
+    }
+
+    fn admit_read_bytes(&self, bytes: u64) -> Result<()> {
+        self.held.borrow_mut().grow_to(bytes)
+    }
+
+    fn sync_read_bytes(&self, bytes: u64) {
+        self.held.borrow_mut().release_to(bytes);
+    }
+
+    fn temporary(&self, memory_bytes: u64) -> Result<Preparation> {
+        self.preparation.temporary_with_controls(memory_bytes)
     }
 }
 
