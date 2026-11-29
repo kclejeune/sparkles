@@ -316,7 +316,7 @@ struct Given<'a> {
     dom: bool,
 }
 
-pub(super) fn on_max<S: Sink>(
+pub(in crate::classify) fn on_max<S: Sink>(
     ix: &Index,
     st: &State,
     v: XLit,
@@ -341,8 +341,11 @@ pub(super) fn on_max<S: Sink>(
     } else if !matches!(v, XLit::Role(..)) {
         return true;
     }
-    let prem_dom =
-        super::super::dl_rules::has_dominated_local_head(ix, dx, &out.dl().lits, v, &prem.1, None);
+    let Some(prem_dom) = super::super::dl_rules::has_dominated_local_head_scanning(
+        ix, dx, v, &prem.1, None, found, out, scanning,
+    ) else {
+        return false;
+    };
     for (u, s, t) in qualification_directions(v, inv) {
         let pure = ground(u) && ground(t);
         let rows = dx.rooted_qualifiers_for_role(ix, s);
@@ -376,20 +379,25 @@ pub(super) fn on_max<S: Sink>(
                         return Break(false);
                     }
                     let s = &d.store.clauses[i as usize];
-                    if s.dead
-                        || pure
-                            && (gbody || s.gbody)
-                            && !(prem_dom
-                                || super::super::dl_rules::has_dominated_local_head(
-                                    ix,
-                                    dx,
-                                    &out.dl().lits,
-                                    XLit::Atom(b, t),
-                                    s.c.head(),
-                                    Some(a),
-                                ))
-                    {
+                    if s.dead {
                         continue;
+                    }
+                    if pure && (gbody || s.gbody) && !prem_dom {
+                        let Some(dom) = super::super::dl_rules::has_dominated_local_head_scanning(
+                            ix,
+                            dx,
+                            XLit::Atom(b, t),
+                            s.c.head(),
+                            Some(a),
+                            found,
+                            out,
+                            scanning,
+                        ) else {
+                            return Break(false);
+                        };
+                        if !dom {
+                            continue;
+                        }
                     }
                     let p = (i, a);
                     if !edge.qualify(ix, st, prem, Some(p), found, out) {
@@ -512,14 +520,18 @@ pub(in crate::classify) fn on_filler<S: Sink>(
     };
     let Some(d) = dl(st) else { return true };
     let inv = inv_of(ix, dx);
-    let prem_dom = super::super::dl_rules::has_dominated_local_head(
+    let Some(prem_dom) = super::super::dl_rules::has_dominated_local_head_scanning(
         ix,
         dx,
-        &out.dl().lits,
         XLit::Atom(a, t),
         &prem.1,
         None,
-    );
+        found,
+        out,
+        scanning,
+    ) else {
+        return false;
+    };
     for &q in qs {
         if !scanning(found, out) {
             return false;
@@ -538,23 +550,36 @@ pub(in crate::classify) fn on_filler<S: Sink>(
                 }
                 let lv = out.dl().lits.view(l, inv);
                 let s_clause = &d.store.clauses[i as usize];
+                let mut s_dom = None;
                 for (u, s, z) in qualification_directions(lv, inv) {
-                    if z != t
-                        || !dx.sub(ix, s, r)
-                        || ground(u)
-                            && ground(t)
-                            && (gbody || s_clause.gbody)
-                            && !(prem_dom
-                                || super::super::dl_rules::has_dominated_local_head(
-                                    ix,
-                                    dx,
-                                    &out.dl().lits,
-                                    lv,
-                                    s_clause.c.head(),
-                                    Some(l),
-                                ))
-                    {
+                    if z != t || !dx.sub(ix, s, r) {
                         continue;
+                    }
+                    if ground(u) && ground(t) && (gbody || s_clause.gbody) && !prem_dom {
+                        let dom = match s_dom {
+                            Some(b) => b,
+                            None => {
+                                let Some(b) =
+                                    super::super::dl_rules::has_dominated_local_head_scanning(
+                                        ix,
+                                        dx,
+                                        lv,
+                                        s_clause.c.head(),
+                                        Some(l),
+                                        found,
+                                        out,
+                                        scanning,
+                                    )
+                                else {
+                                    return false;
+                                };
+                                s_dom = Some(b);
+                                b
+                            }
+                        };
+                        if !dom {
+                            continue;
+                        }
                     }
                     let v = XLit::Role(q, u, t);
                     let edge = match &mut previous {
@@ -598,14 +623,18 @@ fn on_self_filler<S: Sink>(
     }
     let Some(d) = dl(st) else { return true };
     let inv = inv_of(ix, dx);
-    let prem_dom = super::super::dl_rules::has_dominated_local_head(
+    let Some(prem_dom) = super::super::dl_rules::has_dominated_local_head_scanning(
         ix,
         dx,
-        &out.dl().lits,
         XLit::Atom(a, t),
         &prem.1,
         None,
-    );
+        found,
+        out,
+        scanning,
+    ) else {
+        return false;
+    };
     for &(s, b, atom) in &dx.self_quals {
         if !scanning(found, out) {
             return false;
@@ -636,19 +665,25 @@ fn on_self_filler<S: Sink>(
                 return false;
             }
             let s = &d.store.clauses[i as usize];
-            if s.dead
-                || (gbody || s.gbody)
-                    && !(prem_dom
-                        || super::super::dl_rules::has_dominated_local_head(
-                            ix,
-                            dx,
-                            &out.dl().lits,
-                            XLit::Atom(other, t),
-                            s.c.head(),
-                            Some(p),
-                        ))
-            {
+            if s.dead {
                 continue;
+            }
+            if (gbody || s.gbody) && !prem_dom {
+                let Some(dom) = super::super::dl_rules::has_dominated_local_head_scanning(
+                    ix,
+                    dx,
+                    XLit::Atom(other, t),
+                    s.c.head(),
+                    Some(p),
+                    found,
+                    out,
+                    scanning,
+                ) else {
+                    return false;
+                };
+                if !dom {
+                    continue;
+                }
             }
             if !edge.qualify(ix, st, prem, Some((i, p)), found, out) {
                 return false;
@@ -724,6 +759,44 @@ impl QualifiedEdge {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct EdgeRef {
+    term: RTerm,
+    pivot: Pivot,
+    dom: bool,
+}
+
+fn for_combos(pool: &[usize], choose_k: usize, cb: &mut dyn FnMut(&[usize]) -> bool) -> bool {
+    if choose_k > pool.len() {
+        return true;
+    }
+    let mut idx = [0usize; AT_MOST_WIDEST];
+    let idx = &mut idx[..choose_k];
+    for (i, p) in idx.iter_mut().enumerate() {
+        *p = i;
+    }
+    let mut chosen = [0usize; AT_MOST_WIDEST];
+    loop {
+        for (i, &p) in idx.iter().enumerate() {
+            chosen[i] = pool[p];
+        }
+        if !cb(&chosen[..choose_k]) {
+            return false;
+        }
+        let Some(j) = (0..choose_k)
+            .rev()
+            .find(|&j| idx[j] < pool.len() - choose_k + j)
+        else {
+            break;
+        };
+        idx[j] += 1;
+        for i in j + 1..choose_k {
+            idx[i] = idx[i - 1] + 1;
+        }
+    }
+    true
+}
+
 struct Maximum {
     guard: Ex,
     n: u32,
@@ -734,7 +807,7 @@ impl Maximum {
     /// With a new holder the product chooses n+1 edges. With a new edge its
     /// neighbour and premise are fixed, so choose only n others and one holder.
     #[allow(clippy::too_many_arguments)]
-    fn apply<S: Sink>(
+    fn apply<'g, S: Sink>(
         &self,
         ix: &Index,
         st: &State,
@@ -742,7 +815,7 @@ impl Maximum {
         fixed: Option<RTerm>,
         given: Given,
         found: &mut Found,
-        out: &mut Guard<'_, S>,
+        out: &mut Guard<'g, S>,
     ) -> bool {
         let dx = dix(ix);
         let inv = inv_of(ix, dx);
@@ -769,60 +842,71 @@ impl Maximum {
                 .and_then(|&a| out.dl().lits.get(XLit::Atom(a, u), inv))
         };
         let k = (self.n as usize).saturating_add(usize::from(fixed.is_none()));
+        let fixed_local = fixed.is_some_and(|t| !ground(t));
         let mut refs_count = 0usize;
         let mut gbody_count = 0;
-        let mut local = fixed.is_some_and(|t| !ground(t));
+        let mut local = fixed_local;
         // Count the exact number of borrowed edge references before allocating.
-        let scan =
-            |found: &mut Found,
-             out: &mut Guard<'_, S>,
-             visit: &mut dyn FnMut(&super::super::dl_clause::Lits, RTerm, Pivot)| {
-                for &i in ids {
+        type EdgeVisitor<'a, 'g, S> =
+            &'a mut dyn FnMut(&mut Found, &mut Guard<'g, S>, RTerm, Pivot) -> bool;
+        let scan = |found: &mut Found, out: &mut Guard<'g, S>, visit: EdgeVisitor<'_, 'g, S>| {
+            for &i in ids {
+                if !scanning(found, out) {
+                    return false;
+                }
+                for &l in maxima(d, i) {
                     if !scanning(found, out) {
                         return false;
                     }
-                    for &l in maxima(d, i) {
-                        if !scanning(found, out) {
+                    let lv = out.dl().lits.view(l, inv);
+                    for (w, s, t) in directions(lv, inv) {
+                        if w == u
+                            && Some(t) != fixed
+                            && dx.sub(ix, s, self.q)
+                            && !visit(found, out, t, (i, l))
+                        {
                             return false;
-                        }
-                        let lits = &out.dl().lits;
-                        for (w, s, t) in directions(lits.view(l, inv), inv) {
-                            if w == u && Some(t) != fixed && dx.sub(ix, s, self.q) {
-                                visit(lits, t, (i, l));
-                            }
                         }
                     }
                 }
-                if let Some(l) = self_lit {
-                    for &i in pivots(d, l) {
-                        if !scanning(found, out) {
-                            return false;
-                        }
-                        if !d.store.clauses[i as usize].dead {
-                            visit(&out.dl().lits, u, (i, l));
-                        }
+            }
+            if let Some(l) = self_lit {
+                for &i in pivots(d, l) {
+                    if !scanning(found, out) {
+                        return false;
+                    }
+                    if !d.store.clauses[i as usize].dead && !visit(found, out, u, (i, l)) {
+                        return false;
                     }
                 }
-                true
-            };
+            }
+            true
+        };
         let mut has_dom = given.dom;
-        if !scan(found, out, &mut |lits, t, (i, l)| {
+        if !scan(found, out, &mut |found, out, t, (i, l)| {
             refs_count += 1;
             let s = &d.store.clauses[i as usize];
             gbody_count += usize::from(s.gbody);
-            if !has_dom
-                && super::super::dl_rules::has_dominated_local_head(
+            local |= k != 0 && !ground(t);
+            if !local && !has_dom {
+                let lv = out.dl().lits.view(l, inv);
+                let Some(dom) = super::super::dl_rules::has_dominated_local_head_scanning(
                     ix,
                     dx,
-                    lits,
-                    lits.view(l, inv),
+                    lv,
                     s.c.head(),
                     Some(l),
-                )
-            {
-                has_dom = true;
+                    found,
+                    out,
+                    scanning,
+                ) else {
+                    return false;
+                };
+                if dom {
+                    has_dom = true;
+                }
             }
-            local |= k != 0 && !ground(t);
+            true
         }) {
             return false;
         }
@@ -836,24 +920,29 @@ impl Maximum {
                     return false;
                 }
                 let s = &d.store.clauses[i as usize];
-                if !s.dead
-                    && super::super::dl_rules::has_dominated_local_head(
+                if !s.dead {
+                    let Some(dom) = super::super::dl_rules::has_dominated_local_head_scanning(
                         ix,
                         dx,
-                        &out.dl().lits,
                         hv,
                         s.c.head(),
                         Some(l),
-                    )
-                {
-                    has_dom = true;
-                    break;
+                        found,
+                        out,
+                        scanning,
+                    ) else {
+                        return false;
+                    };
+                    if dom {
+                        has_dom = true;
+                        break;
+                    }
                 }
             }
         }
         // When every possible subset is ground and no participating premise has a
         // dominated local head, discard cut premises before applying any memory or
-        // subset bound. Mixed or dominated pools apply the per-subset cut in `product`.
+        // subset bound. Mixed or dominated pools classify eligible subsets below.
         let allow_gbody = local || has_dom;
         if !allow_gbody {
             if given.gbody {
@@ -868,7 +957,8 @@ impl Maximum {
         if refs_count < k {
             return true;
         }
-        // Sorted references and the start of each group live through the products.
+        // Sorted references, group starts, bucket tags, and eligible group order live
+        // through the products.
         let mut holder_count = 0;
         if let Some(l) = holder {
             for &i in pivots(d, l) {
@@ -883,10 +973,12 @@ impl Maximum {
         }
         let total = refs_count.checked_add(holder_count);
         let Some(scratch) = total
-            .and_then(|n| n.checked_mul(size_of::<(RTerm, Pivot)>()))
+            .and_then(|n| n.checked_mul(size_of::<EdgeRef>()))
             .and_then(|b| {
                 b.checked_add(refs_count.checked_add(1)?.checked_mul(size_of::<usize>())?)
             })
+            .and_then(|b| b.checked_add(refs_count.checked_mul(size_of::<u8>())?))
+            .and_then(|b| b.checked_add(refs_count.checked_mul(size_of::<usize>())?))
         else {
             out.speculative_overflow();
             return false;
@@ -898,22 +990,47 @@ impl Maximum {
         if !out.ensure_admitted(need) {
             return false;
         }
+        let need_dom_tags = allow_gbody && !fixed_local && !given.dom;
         let mut refs = Vec::with_capacity(refs_count + holder_count);
-        if !scan(found, out, &mut |_, t, p| {
+        if !scan(found, out, &mut |found, out, t, p| {
             if eligible(p.0) {
-                refs.push((t, p));
+                let dom = if need_dom_tags && ground(t) {
+                    let s = &d.store.clauses[p.0 as usize];
+                    let lv = out.dl().lits.view(p.1, inv);
+                    let Some(dom) = super::super::dl_rules::has_dominated_local_head_scanning(
+                        ix,
+                        dx,
+                        lv,
+                        s.c.head(),
+                        Some(p.1),
+                        found,
+                        out,
+                        scanning,
+                    ) else {
+                        return false;
+                    };
+                    dom
+                } else {
+                    false
+                };
+                refs.push(EdgeRef {
+                    term: t,
+                    pivot: p,
+                    dom,
+                });
             }
+            true
         }) {
             return false;
         }
         refs.sort_unstable();
         refs.dedup();
         let mut starts = Vec::with_capacity(refs_count + 1);
-        for (i, (t, _)) in refs.iter().enumerate() {
+        for (i, e) in refs.iter().enumerate() {
             if !scanning(found, out) {
                 return false;
             }
-            if i == 0 || refs[i - 1].0 != *t {
+            if i == 0 || refs[i - 1].term != e.term {
                 starts.push(i);
             }
         }
@@ -921,12 +1038,35 @@ impl Maximum {
         starts.push(refs.len());
         let edge_count = refs.len();
         if let Some(l) = holder {
+            let hv = XLit::Atom(self.guard, u);
             for &i in pivots(d, l) {
                 if !scanning(found, out) {
                     return false;
                 }
                 if eligible(i) {
-                    refs.push((u, (i, l)));
+                    let dom = if need_dom_tags {
+                        let s = &d.store.clauses[i as usize];
+                        let Some(dom) = super::super::dl_rules::has_dominated_local_head_scanning(
+                            ix,
+                            dx,
+                            hv,
+                            s.c.head(),
+                            Some(l),
+                            found,
+                            out,
+                            scanning,
+                        ) else {
+                            return false;
+                        };
+                        dom
+                    } else {
+                        false
+                    };
+                    refs.push(EdgeRef {
+                        term: u,
+                        pivot: (i, l),
+                        dom,
+                    });
                 }
             }
         }
@@ -935,29 +1075,95 @@ impl Maximum {
             return true;
         }
         let width = (self.n as usize).saturating_add(1);
-        let subsets = choose(groups, k);
-        if width > AT_MOST_WIDEST
-            || subsets > AT_MOST_SUBSETS
+        if width > AT_MOST_WIDEST {
+            found.over = true;
+            return true;
+        }
+        let mut holders_has_clean = false;
+        let mut holders_has_dom = false;
+        for e in holders {
+            if !scanning(found, out) {
+                return false;
+            }
+            holders_has_clean |= !d.store.clauses[e.pivot.0 as usize].gbody;
+            holders_has_dom |= e.dom;
+        }
+        let base_open = fixed_local || given.dom || holders_has_dom;
+        let can_uncut = !given.gbody && (fixed.is_none() || holders_has_clean);
+        let mut bucket = Vec::with_capacity(refs_count);
+        let mut group_order = Vec::with_capacity(refs_count);
+        let (mut n_u, mut n_c, mut n_g) = (0usize, 0usize, 0usize);
+        let subsets = if base_open {
+            for g in 0..groups {
+                group_order.push(g);
+            }
+            choose(groups, k)
+        } else {
+            for g in 0..groups {
+                let slice = &refs[starts[g]..starts[g + 1]];
+                let is_local = !ground(slice[0].term);
+                let mut g_dom = false;
+                let mut g_clean = false;
+                if !is_local {
+                    for e in slice {
+                        if !scanning(found, out) {
+                            return false;
+                        }
+                        g_dom |= e.dom;
+                        g_clean |= !d.store.clauses[e.pivot.0 as usize].gbody;
+                    }
+                }
+                if is_local || g_dom {
+                    bucket.push(0u8);
+                    n_u += 1;
+                } else if g_clean {
+                    bucket.push(1u8);
+                    n_c += 1;
+                } else {
+                    bucket.push(2u8);
+                    n_g += 1;
+                }
+            }
+            for tag in [0u8, 1u8, 2u8] {
+                for (g, &b) in bucket.iter().enumerate() {
+                    if b == tag {
+                        group_order.push(g);
+                    }
+                }
+            }
+            let mut eligible_subsets = 0usize;
+            if can_uncut && n_c >= k {
+                eligible_subsets = eligible_subsets.saturating_add(choose(n_c, k));
+            }
+            let non_u = n_c + n_g;
+            for j_u in 1..=k.min(n_u) {
+                let rest = k - j_u;
+                if rest <= non_u {
+                    eligible_subsets = eligible_subsets
+                        .saturating_add(choose(n_u, j_u).saturating_mul(choose(non_u, rest)));
+                }
+            }
+            eligible_subsets
+        };
+        if subsets == 0 {
+            return true;
+        }
+        if subsets > AT_MOST_SUBSETS
             || subsets.saturating_mul(width * (width - 1) / 2 + width + 1) > AT_MOST_PAYLOAD
         {
             found.over = true;
             return true;
         }
-        let mut picks = [0usize; AT_MOST_WIDEST];
-        let picks = &mut picks[..k];
-        for (i, p) in picks.iter_mut().enumerate() {
-            *p = i
-        }
         found.rule = "atmost-at";
-        loop {
+        let run_subset = |chosen: &[usize], found: &mut Found, out: &mut Guard<'_, S>| -> bool {
             if !scanning(found, out) {
                 return false;
             }
             let mut terms = [RTerm::X; AT_MOST_WIDEST];
             let mut lists = [&[][..]; AT_MOST_WIDEST];
-            for (i, &p) in picks.iter().enumerate() {
+            for (i, &p) in chosen.iter().enumerate() {
                 lists[i] = &refs[starts[p]..starts[p + 1]];
-                terms[i] = lists[i][0].0;
+                terms[i] = lists[i][0].term;
             }
             if let Some(t) = fixed {
                 terms[k] = t;
@@ -965,7 +1171,7 @@ impl Maximum {
             if !holders.is_empty() {
                 lists[k] = holders;
             }
-            if !self.product(
+            self.product(
                 ix,
                 st,
                 &terms[..width],
@@ -974,15 +1180,39 @@ impl Maximum {
                 scratch,
                 found,
                 out,
-            ) {
+            )
+        };
+        if base_open {
+            if !for_combos(&group_order[..groups], k, &mut |chosen| {
+                run_subset(chosen, found, out)
+            }) {
                 return false;
             }
-            let Some(j) = (0..k).rev().find(|&j| picks[j] < groups - k + j) else {
-                break;
-            };
-            picks[j] += 1;
-            for i in j + 1..k {
-                picks[i] = picks[i - 1] + 1;
+        } else {
+            let u_slice = &group_order[..n_u];
+            let c_slice = &group_order[n_u..n_u + n_c];
+            let non_u_slice = &group_order[n_u..groups];
+            if can_uncut
+                && n_c >= k
+                && !for_combos(c_slice, k, &mut |chosen| run_subset(chosen, found, out))
+            {
+                return false;
+            }
+            for j_u in 1..=k.min(n_u) {
+                let rest = k - j_u;
+                if rest > non_u_slice.len() {
+                    continue;
+                }
+                if !for_combos(u_slice, j_u, &mut |u_pick| {
+                    for_combos(non_u_slice, rest, &mut |r_pick| {
+                        let mut chosen = [0usize; AT_MOST_WIDEST];
+                        chosen[..j_u].copy_from_slice(u_pick);
+                        chosen[j_u..k].copy_from_slice(r_pick);
+                        run_subset(&chosen[..k], found, out)
+                    })
+                }) {
+                    return false;
+                }
             }
         }
         true
@@ -996,7 +1226,7 @@ impl Maximum {
         ix: &Index,
         st: &State,
         terms: &[RTerm],
-        lists: &[&[(RTerm, Pivot)]],
+        lists: &[&[EdgeRef]],
         given: Given,
         scratch: usize,
         found: &mut Found,
@@ -1006,35 +1236,7 @@ impl Maximum {
         let inv = inv_of(ix, dx);
         let d = dl(st).expect("a counting premise has a clause store");
         let pure = terms.iter().copied().all(ground);
-        let mut subset_dom = given.dom;
-        if pure && !subset_dom {
-            'dom_scan: for list in lists {
-                for &(_, (i, l)) in *list {
-                    if !scanning(found, out) {
-                        return false;
-                    }
-                    let s = &d.store.clauses[i as usize];
-                    if !s.dead
-                        && super::super::dl_rules::has_dominated_local_head(
-                            ix,
-                            dx,
-                            &out.dl().lits,
-                            out.dl().lits.view(l, inv),
-                            s.c.head(),
-                            Some(l),
-                        )
-                    {
-                        subset_dom = true;
-                        break 'dom_scan;
-                    }
-                }
-            }
-        }
-        if pure && given.gbody && !subset_dom {
-            return true;
-        }
         let prem = given.side;
-        let eligible = |i: u32| !pure || subset_dom || !d.store.clauses[i as usize].gbody;
         let mut reduced = [RTerm::X; AT_MOST_WIDEST];
         let terms = if terms.len() > 2 {
             for (j, &term) in terms.iter().enumerate() {
@@ -1070,106 +1272,151 @@ impl Maximum {
             }
         }
         let head_len = terms.len() * (terms.len() - 1) / 2;
-        let mut bytes = lists
-            .len()
-            .checked_mul(size_of::<Vec<Side>>())
-            .and_then(|b| {
-                b.checked_add(side_exact_bytes(
-                    prem.0.len(),
-                    prem.1.len().checked_add(head_len)?,
-                )?)
-            });
-        let mut longest = 0usize;
-        let mut root_facts = pure && terms.len() == 2 && d.given_fact;
-        for list in lists {
-            bytes = bytes.and_then(|b| b.checked_add(list.len().checked_mul(size_of::<Side>())?));
-            let mut count = 0;
-            let mut fact = false;
-            for &(_, (i, l)) in *list {
-                if !scanning(found, out) {
-                    return false;
+        let emit = |found: &mut Found,
+                    out: &mut Guard<'_, S>,
+                    allow: &dyn Fn(usize, EdgeRef) -> bool|
+         -> ControlFlow<bool> {
+            let mut bytes = lists
+                .len()
+                .checked_mul(size_of::<Vec<Side>>())
+                .and_then(|b| {
+                    b.checked_add(side_exact_bytes(
+                        prem.0.len(),
+                        prem.1.len().checked_add(head_len)?,
+                    )?)
+                });
+            let mut counts = [0usize; AT_MOST_WIDEST];
+            let mut longest = 0usize;
+            let mut root_facts = pure && terms.len() == 2 && d.given_fact;
+            for (idx, list) in lists.iter().enumerate() {
+                let mut count = 0usize;
+                let mut fact = false;
+                for &entry in *list {
+                    if !scanning(found, out) {
+                        return Break(false);
+                    }
+                    if !allow(idx, entry) {
+                        continue;
+                    }
+                    let (i, l) = entry.pivot;
+                    count += 1;
+                    fact |= d.store.clauses[i as usize].fact;
+                    bytes = bytes.and_then(|b| {
+                        b.checked_add(side_bytes(&d.store.clauses[i as usize].c, l)?)
+                    });
                 }
-                if !eligible(i) {
-                    continue;
+                if count == 0 {
+                    return Continue(());
                 }
-                count += 1;
-                fact |= d.store.clauses[i as usize].fact;
-                bytes = bytes
-                    .and_then(|b| b.checked_add(side_bytes(&d.store.clauses[i as usize].c, l)?));
+                counts[idx] = count;
+                bytes = bytes.and_then(|b| b.checked_add(count.checked_mul(size_of::<Side>())?));
+                longest = longest.max(count);
+                root_facts &= fact;
             }
-            if count == 0 {
-                return true;
-            }
-            longest = longest.max(count);
-            root_facts &= fact;
-        }
-        if root_facts {
-            let Some(Made::Lit(l)) = lit_admitted(ix, out, XLit::Eq(terms[0], terms[1])) else {
-                return false;
-            };
-            let lits = &out.dl().lits;
-            if routable_unit_parts(ix, st, lits, &prem.0, &[], &prem.1, &[], None, Some(l)) {
-                if super::super::dl_rules::tracing() {
-                    trace_shared_parts(
-                        ix,
-                        st,
-                        lits,
-                        found.rule,
-                        &prem.0,
-                        &[],
-                        &prem.1,
-                        &[],
-                        None,
-                        Some(l),
-                    );
+            if root_facts {
+                let Some(Made::Lit(l)) = lit_admitted(ix, out, XLit::Eq(terms[0], terms[1])) else {
+                    return Break(false);
+                };
+                let lits = &out.dl().lits;
+                if routable_unit_parts(ix, st, lits, &prem.0, &[], &prem.1, &[], None, Some(l)) {
+                    if super::super::dl_rules::tracing() {
+                        trace_shared_parts(
+                            ix,
+                            st,
+                            lits,
+                            found.rule,
+                            &prem.0,
+                            &[],
+                            &prem.1,
+                            &[],
+                            None,
+                            Some(l),
+                        );
+                    }
+                    return Break(true);
                 }
-                return true;
             }
-        }
-        let Some(bytes) = bytes else {
-            out.speculative_overflow();
-            return false;
-        };
-        let pruning = if longest > 1 {
-            let Some(pruning) = longest.checked_mul(PRUNE_SCRATCH_ELEM) else {
+            let Some(bytes) = bytes else {
                 out.speculative_overflow();
-                return false;
+                return Break(false);
             };
-            pruning
-        } else {
-            0
-        };
-        if !found.reserve_prod_admitted(bytes, pruning, scratch, out) {
-            return false;
-        }
-        let mut head = Vec::with_capacity(prem.1.len() + head_len);
-        head.extend_from_slice(&prem.1);
-        for v in pairs() {
-            let Some(Made::Lit(l)) = lit_admitted(ix, out, v) else {
-                return false;
+            let pruning = if longest > 1 {
+                let Some(pruning) = longest.checked_mul(PRUNE_SCRATCH_ELEM) else {
+                    out.speculative_overflow();
+                    return Break(false);
+                };
+                pruning
+            } else {
+                0
             };
-            head.push(l);
-        }
-        let mut product = Vec::with_capacity(lists.len());
-        for list in lists {
-            let mut sides = Vec::with_capacity(list.len());
-            for &(_, (i, l)) in *list {
-                if !scanning(found, out) {
-                    return false;
-                }
-                if eligible(i) {
-                    sides.push(side(&d.store.clauses[i as usize].c, l));
-                }
+            if !found.reserve_prod_admitted(bytes, pruning, scratch, out) {
+                return Break(false);
             }
-            product.push(sides);
+            let mut head = Vec::with_capacity(prem.1.len() + head_len);
+            head.extend_from_slice(&prem.1);
+            for v in pairs() {
+                let Some(Made::Lit(l)) = lit_admitted(ix, out, v) else {
+                    return Break(false);
+                };
+                head.push(l);
+            }
+            let mut product = Vec::with_capacity(lists.len());
+            for (idx, list) in lists.iter().enumerate() {
+                let mut sides = Vec::with_capacity(counts[idx]);
+                for &entry in *list {
+                    if !scanning(found, out) {
+                        return Break(false);
+                    }
+                    if allow(idx, entry) {
+                        let (i, l) = entry.pivot;
+                        sides.push(side(&d.store.clauses[i as usize].c, l));
+                    }
+                }
+                product.push(sides);
+            }
+            let base = (prem.0.clone(), head);
+            if pure {
+                found.ground_products_in(product, base, &out.dl().lits, inv);
+            } else {
+                found.products(product, base);
+            }
+            out.release_to(found.held_bytes() + scratch);
+            Continue(())
+        };
+        if !pure || given.dom {
+            return match emit(found, out, &|_, _| true) {
+                Continue(()) | Break(true) => true,
+                Break(false) => false,
+            };
         }
-        let base = (prem.0.clone(), head);
-        if pure {
-            found.ground_products(product, base);
-        } else {
-            found.products(product, base);
+        // Pure-ground subset without a dominated given premise: admit uncut tuples when
+        // `!given.gbody`, plus disjoint per-position dominated products enforcing that at
+        // least one participating alternative carries a dominated local head.
+        if !given.gbody {
+            match emit(found, out, &|_, e| {
+                !d.store.clauses[e.pivot.0 as usize].gbody
+            }) {
+                Continue(()) => {}
+                Break(answer) => return answer,
+            }
         }
-        out.release_to(found.held_bytes() + scratch);
+        for (dom_pos, list) in lists.iter().enumerate() {
+            if !list.iter().any(|e| e.dom) {
+                continue;
+            }
+            match emit(found, out, &|idx, e| {
+                if idx == dom_pos {
+                    e.dom
+                } else if idx < dom_pos {
+                    !e.dom
+                } else {
+                    true
+                }
+            }) {
+                Continue(()) => {}
+                Break(answer) => return answer,
+            }
+        }
         true
     }
 }
@@ -1313,5 +1560,136 @@ mod tests {
             }
         }
         assert!(cases > 0);
+    }
+
+    /// A wide gbody-cut edge whose head carries no dominated local literal must still charge
+    /// counting work and propagate refusal inside `Maximum::apply`'s domination scan.
+    #[test]
+    fn domination_scan_in_maximum_apply_charges_work_and_stops_on_refusal() {
+        use super::super::tests::{Sig, c, probe_ix};
+        use crate::classify::dl_rules::DlRun;
+        let n = 64 * WORK_READS;
+        let mut sig = Sig::new();
+        let [g, m] = ["G", "M"].map(|name| sig.class(name));
+        let ks: Vec<Ex> = (0..n).map(|i| sig.class(&format!("K{i}"))).collect();
+        let [u, v, w] = ["u", "v", "w"].map(|name| sig.ind(name));
+        let (r, _) = sig.role_with_inv("r");
+        sig.at_most(m, 1, r, TOP);
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let run = DlRun::new(false, Default::default());
+        let [u_t, v_t, w_t] = [c(u, &ix), c(v, &ix), c(w, &ix)];
+        let RTerm::C(cu) = u_t else { panic!() };
+        let Made::Lit(gv) = run.lits.lit(XLit::Atom(g, v_t), inv) else {
+            panic!()
+        };
+        let Made::Lit(r_uw) = run.lits.lit(XLit::Role(r, u_t, w_t), inv) else {
+            panic!()
+        };
+        let mut head = Vec::with_capacity(n + 1);
+        head.push(r_uw);
+        head.extend(ks.iter().map(|&k| {
+            let Made::Lit(l) = run.lits.lit(XLit::Atom(k, u_t), inv) else {
+                panic!()
+            };
+            l
+        }));
+        let mut st = State::default();
+        let d = ds(&mut st);
+        let id = d.store.clauses.len() as u32;
+        assert!(d.store.add(Clause::new(vec![gv], head)).is_some());
+        d.store.clauses[id as usize].gbody = true;
+        d.store.clauses[id as usize].max = Some(r_uw);
+        d.root
+            .get_or_insert_with(Default::default)
+            .roles_of
+            .entry(cu)
+            .or_default()
+            .push(id);
+
+        struct CountSink<'a> {
+            run: &'a DlRun,
+            work: usize,
+            checks: Cell<usize>,
+            stop: Option<usize>,
+            stopped: Cell<bool>,
+        }
+        impl Sink for CountSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+            }
+            fn go_on(&self) -> bool {
+                let c = self.checks.get() + 1;
+                self.checks.set(c);
+                if Some(c) == self.stop {
+                    self.stopped.set(true);
+                }
+                !self.stopped.get()
+            }
+            fn stopped(&self) -> bool {
+                self.stopped.get()
+            }
+        }
+
+        let prem = unit();
+        let mut sink = CountSink {
+            run: &run,
+            work: 0,
+            checks: Cell::new(0),
+            stop: None,
+            stopped: Cell::new(false),
+        };
+        let mut found = Found::default();
+        let ok = {
+            let mut g = Guard::new(&mut sink);
+            on_max(
+                &ix,
+                &st,
+                XLit::Atom(m, u_t),
+                &prem,
+                false,
+                &mut found,
+                &mut g,
+            )
+        };
+        assert!(ok);
+        assert!(
+            sink.work >= n / WORK_READS,
+            "domination scan must bill head literal reads to counting work (got {}, want >= {})",
+            sink.work,
+            n / WORK_READS
+        );
+        let mut stopped_sink = CountSink {
+            run: &run,
+            work: 0,
+            checks: Cell::new(0),
+            stop: Some(2),
+            stopped: Cell::new(false),
+        };
+        let mut found2 = Found::default();
+        let ok2 = {
+            let mut g = Guard::new(&mut stopped_sink);
+            on_max(
+                &ix,
+                &st,
+                XLit::Atom(m, u_t),
+                &prem,
+                false,
+                &mut found2,
+                &mut g,
+            )
+        };
+        assert!(!ok2, "refusal mid-domination-scan must abort on_max");
+        assert!(
+            stopped_sink.work <= 3,
+            "stopped scan must not read the rest of the wide head (work={})",
+            stopped_sink.work
+        );
     }
 }

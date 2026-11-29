@@ -169,14 +169,24 @@ impl Eqs<'_> {
     }
 
     #[inline]
-    fn has_dominated_local(
+    fn has_dominated_local<S: Sink + ?Sized>(
         &self,
-        lits: &Lits,
+        meter: &Meter,
+        out: &S,
         v_max: XLit,
         head: &[Lit],
         without: Option<Lit>,
-    ) -> bool {
-        has_dominated_local_head(self.ix, self.dx, lits, v_max, head, without)
+    ) -> Option<bool> {
+        has_dominated_local_head(
+            meter,
+            out,
+            self.ix,
+            self.dx,
+            &out.dl().lits,
+            v_max,
+            head,
+            without,
+        )
     }
 
     /// Whether `s₁ ≈ t₁` may rewrite `s₁`: `t₁` is not above it, and it is not `x ≈ y` or
@@ -712,17 +722,30 @@ impl Eqs<'_> {
                             }
                             let pure = no_xy(v) && no_xy(v2);
                             if (sel || s.sel || (pure && (gbody || s.gbody)))
-                                && !(self.is_local(v)
-                                    || self.is_local(v2)
-                                    || self.has_dominated_local(&guard.dl().lits, v, &prem.1, None)
-                                    || self.has_dominated_local(
-                                        &guard.dl().lits,
+                                && !(self.is_local(v) || self.is_local(v2))
+                            {
+                                let Some(d1) =
+                                    self.has_dominated_local(&scan, &*guard, v, &prem.1, None)
+                                else {
+                                    return false;
+                                };
+                                let dom = if d1 {
+                                    true
+                                } else {
+                                    let Some(d2) = self.has_dominated_local(
+                                        &scan,
+                                        &*guard,
                                         v2,
                                         s.c.head(),
                                         Some(l2),
-                                    ))
-                            {
-                                continue;
+                                    ) else {
+                                        return false;
+                                    };
+                                    d2
+                                };
+                                if !dom {
+                                    continue;
+                                }
                             }
                             let result = if clash {
                                 found.rule = "irreflexive";
@@ -872,17 +895,30 @@ impl Eqs<'_> {
                         }
                         let pure = no_xy(ve) && no_xy(v);
                         if (sel || s.sel || (pure && (gbody || s.gbody)))
-                            && !(self.is_local(v)
-                                || self.is_local(ve)
-                                || self.has_dominated_local(&guard.dl().lits, v, &prem.1, None)
-                                || self.has_dominated_local(
-                                    &guard.dl().lits,
+                            && !(self.is_local(v) || self.is_local(ve))
+                        {
+                            let Some(d1) =
+                                self.has_dominated_local(&scan, &*guard, v, &prem.1, None)
+                            else {
+                                return false;
+                            };
+                            let dom = if d1 {
+                                true
+                            } else {
+                                let Some(d2) = self.has_dominated_local(
+                                    &scan,
+                                    &*guard,
                                     ve,
                                     s.c.head(),
                                     Some(e),
-                                ))
-                        {
-                            continue;
+                                ) else {
+                                    return false;
+                                };
+                                d2
+                            };
+                            if !dom {
+                                continue;
+                            }
                         }
                         if ve == v && side_eq(prem, s.c.body(), s.c.head(), Some(e)) {
                             continue;

@@ -1680,9 +1680,15 @@ argument or a decreasing replacement derivation is required for those cases.
 **Extending item 1220's proof of the repaired selection and cut.** Seven further lemmas,
 numbered L7 through L13 after the six earlier lemmas above (flags, non-root bodies,
 holder-local Join, mode `129` return filtering, single-edge Pred, and repaired partner
-lookups), discharge the locality, productive-trigger, counting-lifting, and query Eq and
-Factor obligations of item 1220 and narrow item 1250's first three obligations to the
-multi-context model-fragment lifting boundary. The argument fixes a completed saturation of
+lookups), establish the repaired locality and symmetric domination properties,
+productive-trigger Join discharge and root delivery for bodies already in `M(I_0)`,
+constants-only multi-hop Pred and single-hop local handoff, restricted outside `f_e(u)`
+replacement, counting lifting, and `S_0` discharge for query and rooted-edge Eq and
+Factor, while narrowing item 1220 and item 1250's first three obligations to the four
+open proof obligations recorded in the boundary below (multi-context model-fragment
+lifting, body-side lifting for excluded triggers, outside-origin residual and producer
+induction, and ordered Eq and Factor pivot recovery). The argument fixes a completed
+saturation of
 an admitted rooted run and works relative to a stage-of-facts model `I_0` (with convergent
 ground rewrite system `R_{I_0}`) of the set `S_0` of uncut empty-body clauses of the query
 context `Q` and the root `v_r`. In `I_0`, every clause `→ Δ ∈ S_0` is satisfied, every
@@ -1729,13 +1735,17 @@ local-successor atom or role (`B(f_s(x))`, `r(x, f_s(x))`, `r(u', f_s(x))`, `r(y
 ordered below it by `Rooted::succ_key` (`e > s`, or `e == s` with `u > 0`, or predicate and
 term tie-breaking). Leaving such a clause cut on its maximal `no_xy` literal deadlocked it
 under `gbody` and `sel` because `pred_ready` refused the clause while `maximal_rooted` hid
-the dominated literal. `dl_rules::has_dominated_local_head` evaluates `Rooted::gt` directly
-for both shapes and bypasses `gbody` and `sel` symmetrically across arrival orders in
-`hyper_at` (including `for_each_partner_at_mode`, `push_partners_admitted_mode`, and
+the dominated literal. `dl_rules::has_dominated_local_head` (metered via `Meter::scan`, with its counting-metered
+counterpart `has_dominated_local_head_scanning`) evaluates
+`Rooted::gt` directly for both shapes and bypasses `gbody` and `sel` symmetrically across
+arrival orders on participating alternatives in `hyper_at` (including
+`for_each_partner_at_mode`, `push_partners_admitted_mode`, and 2- and 3+-body
 `dx.by_body`), `hyper_roles`, `on_role`, `dl_eq`, and pure-ground counting in
-`dl_root/count.rs` (`on_max`, `on_filler`, `on_self_filler`, `Maximum::apply`, and
-`Maximum::product`), while `restricted_parts` and `Found::ground_products` continue to forbid
-purely `no_xy` conditional conclusions. Likewise, `Clause::maximal_rooted` prevents an
+`dl_root/count.rs` (`on_max`, `on_filler`, `on_self_filler`, `Maximum::apply` counting
+only eligible subsets before the hard cap, and `Maximum::product`), while
+`restricted_parts` and `Found::ground_products_in` continue to forbid purely `no_xy`
+conditional conclusions without pruning a surviving `!no_xy` residual against a smaller
+`no_xy` residual. Likewise, `Clause::maximal_rooted` prevents an
 `over_y` atom such as `B(y)` from hiding a non-`pred_ready` inequality `x ≉ y` (which
 otherwise yielded an empty maximal set on a non-`pred_ready` clause), while keeping `max`
 empty on `pred_ready` clauses such as `B(y) ∨ (x ≈ y)`.
@@ -1797,9 +1807,13 @@ four origins:
    `!no_xy` disjunct via `has_dominated_local_head` (such as `G(v) → (∃e.A)(u) ∨ (x ≉ w)`).
    In the restricted proved case where the ancestor is empty-body `→ R ∨ (∃e.A)(u)` with `R`
    constants-only and false in `I_0` (`I_0 ⊭ R`), and every edge along `H → … → Q` resolves
-   against unit or constants-only-residual partners in `M(I_0)` whose head residues are false
-   in `I_0`, Lemma L8 transports `→ R ∨ (∃e.A)(u)` to `Q`, yielding `→ R' ∨ (∃e.A)(u) ∈ S_0`
-   with `I_0 ⊭ R'`. Hence `(∃e.A)(u) ∈ I_0`, so `Q ∪ v_r` holds an exact empty-body producer
+   against unit or constants-only-residual partners whose bodies lie in `M(I_0)` and whose
+   head residues are false in `I_0`, Lemma L8 transports `→ R ∨ (∃e.A)(u)` to `Q` as
+   `Γ'_g → R' ∨ (∃e.A)(u)` with `Γ'_g ⊆ M(I_0)` and `I_0 ⊭ R'`. Applying the
+   productive-trigger Join and `register_body`/`rpred_c` root-delivery argument above in
+   `Q` discharges `Γ'_g` and adds only false producer residues `R_*` (`I_0 ⊭ R_*`),
+   yielding empty-body `→ R_* ∨ R' ∨ (∃e.A)(u) ∈ S_0` with `I_0 ⊭ R_* ∨ R'`. Hence
+   `(∃e.A)(u) ∈ I_0`, so `Q ∪ v_r` holds an exact empty-body producer
    `→ R_0 ∨ (∃e.A)(u↓)` with `(∃e.A)(u↓)` strictly maximal, which unfolds `f_e(u↓)` directly
    in `Q` or `v_r`, opens `W = hyp[e]` by `DEdge`, and receives `W`'s `pred_ready` clause
    directly. Establishing `I_0 ⊭ R` on general constants-only ancestors and edge partners,
@@ -1817,11 +1831,14 @@ four origins:
 3. **Origin C (empty-body Eq rebase `f_e(v) ↦ f_e(u)` in `H`).** Because `Eq(v ↦ u)` on
    `f_e(v)` is pure `no_xy`, a purely `no_xy` rebase inside `H` requires empty-body
    `→ R ∨ (v ≈ u)`, which is constants-only and `pred_ready`. In the restricted proved case
-   where `I_0 ⊭ R` and edges along `H → … → Q` are unit or constants-only-residual with
-   residues false in `I_0`, transporting `→ R ∨ (v ≈ u)` to `Q` puts `v ↦* u↓` in `R_{I_0}`;
-   discharging the outside rebase further requires a co-located `f_e(v)` counterpart in `Q`
-   or `v_r` and false ancestor and edge residues, carried by the open outside-origin
-   induction below.
+   where `I_0 ⊭ R` and edges along `H → … → Q` are unit or constants-only-residual partners
+   whose bodies lie in `M(I_0)` and whose head residues are false in `I_0`, Lemma L8
+   transports `→ R ∨ (v ≈ u)` to `Q` as `Γ'_g → R' ∨ (v ≈ u)` with `Γ'_g ⊆ M(I_0)` and
+   `I_0 ⊭ R'`, and productive-trigger Join and `register_body`/`rpred_c` root delivery in
+   `Q` discharge `Γ'_g` to empty-body `→ R_* ∨ R' ∨ (v ≈ u) ∈ S_0` with `I_0 ⊭ R_* ∨ R'`,
+   putting `v ↦* u↓` in `R_{I_0}`. Discharging the outside rebase further requires a
+   co-located `f_e(v)` counterpart in `Q` or `v_r` and false ancestor and edge residues,
+   carried by the open outside-origin induction below.
 4. **Origin D (local Eq `f_s(x) ↦ f_e(u)` or `x ↦ f_e(u)` in `H`).** For `f_s(x) ↦ f_e(u)`,
    rewriting the `local` equality `f_s(x) ≈ f_e(u)` to `f_s(x) ≈ w` simulates
    `Eq(f_e(u) ↦ w)` locally inside `H`, provided the source equality remains available as a
@@ -1855,7 +1872,7 @@ when every participating literal is purely ground. In addition, `dl_root/count.r
 (`on_max`, `on_filler`, `on_self_filler`, `Maximum::apply`, and `Maximum::product`) bypasses
 the pure-ground `gbody` cut symmetrically across arrival orders whenever any participating
 premise satisfies `has_dominated_local_head`, while `restricted_parts` and
-`Found::ground_products` continue to filter purely `no_xy` conditional conclusions. Only
+`Found::ground_products_in` continue to filter purely `no_xy` conditional conclusions. Only
 pure-ground counting inferences over constants and `f_e(u)` without a dominated local head
 are cut while a premise carries a ground body. In `Q`, Join discharges `Γ_g ⊆ M(I_0)` on a
 conditional guard `Γ_g → M(u)` (or counting edge `r(u, w_i)` or qualification atom `B(w_i)`)
@@ -1998,15 +2015,25 @@ repaired rule paths and proved lemma mechanisms:
   diagonal partition (`local_and_pred_ready_cover_every_xy_xlit_form`); and fail-first
   domination-deadlock tests across arrival orders and uncut controls for unary `hyper_at`
   (`G(v) → A(u) ∨ (x ≉ hi)`), `dl_eq` on `B(x)` and `f_s(x)` atoms and roles (`F`, `RL`, and
-  `XL` under `Rooted::succ_key`), multi-body `hyper_at` (`ix.disjoint_of` and `dx.by_body`
-  with empty-body and marker partners), `on_role` and `hyper_roles` (disjoint roles and
-  `∀s.⊥`), pure-ground counting in `dl_root/count.rs` (`Maximum::apply`, `on_max`, and
-  `on_filler`), and `over_y` vs `x ≉ y` (`dominated_ne_under_ground_atom_is_not_deadlocked_by_gbody`,
+  `XL` under `Rooted::succ_key`), binary and 3-body `hyper_at` (`ix.disjoint_of` and
+  `dx.by_body` with empty-body and marker partners and per-alternative domination),
+  `on_role` and `hyper_roles` (disjoint roles and `∀s.⊥`), pure-ground counting in
+  `dl_root/count.rs` (`Maximum::apply` including eligible-subset hard-bound symmetry,
+  `Maximum::product` including competing subroles under `ground_products_in`, `on_max`,
+  `on_filler`, and `on_self_filler`), metered domination scans on wide rejected partners in
+  `dl_root` and `dl_root/count`, and `over_y` vs `x ≉ y`
+  (`dominated_ne_under_ground_atom_is_not_deadlocked_by_gbody`,
   `dominated_x_atom_under_fc_atom_is_not_deadlocked_by_gbody_eq`,
   `dominated_fx_atom_and_roles_under_fc_atom_are_not_deadlocked_by_gbody_eq`,
   `dominated_local_head_in_multi_body_hyper_at_works_in_both_arrival_orders`,
+  `dominated_local_head_in_three_body_hyper_at_enforces_per_alternative_domination`,
   `dominated_local_head_in_on_role_and_hyper_roles_works_in_both_arrival_orders`,
   `dominated_local_head_in_pure_ground_counting_works_in_all_arrival_orders`,
+  `dominated_local_head_in_competing_subrole_counting_is_not_pruned`,
+  `counting_hard_bound_counts_only_eligible_subsets_across_arrival_orders`,
+  `dominated_local_head_in_on_self_filler_works_in_both_arrival_orders`,
+  `domination_scan_in_maximum_apply_charges_work_and_stops_on_refusal`,
+  `a_wide_step_makes_no_more_than_a_check_s_reads_between_two_checks`,
   `over_y_atom_does_not_hide_ne_xy_from_maximal_rooted`).
 - **L8:** two-hop marker relay and constants-only Pred transport, head-changing two-hop
   `G(v) → x ≈ u` mapping to non-`pred_ready` `G(v) → f_{e2}(x) ≈ u` followed by local Eq

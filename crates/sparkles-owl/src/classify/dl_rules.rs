@@ -4049,20 +4049,71 @@ pub(super) fn local_in(ix: &Index, dx: &DlIx, v: super::dl_clause::XLit) -> bool
 ///
 /// Leaving such a clause cut on `v_max` deadlocks it because `pred_ready` refuses the clause
 /// while the dominated literal is absent from `maximal_rooted`.
-pub(super) fn has_dominated_local_head(
+#[inline]
+fn lit_is_dominated(
+    ord: &super::dl_clause::Rooted<'_>,
+    v_max: super::dl_clause::XLit,
+    has_fc: bool,
+    m: Lit,
+    without: Option<Lit>,
+) -> bool {
+    use super::dl_clause::XLit;
+    if Some(m) == without {
+        return false;
+    }
+    if !has_fc {
+        if m.kind() != XL {
+            return false;
+        }
+        let mv = ord.lits.view(m, ord.inv);
+        !no_xy(mv) && matches!(mv, XLit::Ne(..)) && ord.gt(v_max, mv)
+    } else {
+        match m.kind() {
+            X => true,
+            F | RL => ord.gt(v_max, ord.lits.view(m, ord.inv)),
+            XL => {
+                let mv = ord.lits.view(m, ord.inv);
+                if no_xy(mv) {
+                    return false;
+                }
+                let pred_ok = matches!(
+                    mv,
+                    XLit::Atom(_, RTerm::Y)
+                        | XLit::Role(_, RTerm::X, RTerm::Y)
+                        | XLit::Role(_, RTerm::Y, RTerm::X)
+                ) || matches!(
+                    mv,
+                    XLit::Eq(a, b)
+                        if [a, b]
+                            .iter()
+                            .all(|t| matches!(t, RTerm::X | RTerm::Y | RTerm::C(_)))
+                );
+                !pred_ok && ord.gt(v_max, mv)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Metered domination predicate (via [`lit_is_dominated`]): scans `head` in spans through
+/// `meter`, returning `None` once a bounds check stops the meter, or `Some(found)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn has_dominated_local_head<S: Sink + ?Sized>(
+    meter: &Meter,
+    out: &S,
     ix: &Index,
     dx: &DlIx,
     lits: &Lits,
     v_max: super::dl_clause::XLit,
     head: &[Lit],
     without: Option<Lit>,
-) -> bool {
+) -> Option<bool> {
     use super::dl_clause::{Rooted, XLit, ground_total, terms_of};
     if head.len() <= usize::from(without.is_some())
         || !matches!(v_max, XLit::Atom(..) | XLit::Role(..))
         || !no_xy(v_max)
     {
-        return false;
+        return Some(false);
     }
     let (ts, n) = terms_of(v_max);
     let has_fc = ts[..n].iter().any(|t| matches!(t, RTerm::Fc(..)));
@@ -4073,43 +4124,54 @@ pub(super) fn has_dominated_local_head(
         inv: &inv,
         ground_total: ground_total(),
     };
-    head.iter().copied().any(|m| {
-        if Some(m) == without {
-            return false;
+    meter
+        .scan(head, out, |&m| {
+            !lit_is_dominated(&ord, v_max, has_fc, m, without)
+        })
+        .map(|all_not_dom| !all_not_dom)
+}
+
+/// Counting-metered domination predicate (via [`lit_is_dominated`]): invokes
+/// `step(found, out)` before each head literal read (charging counting work and checking
+/// bounds), returning `None` on refusal or `Some(found)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn has_dominated_local_head_scanning<S: Sink>(
+    ix: &Index,
+    dx: &DlIx,
+    v_max: super::dl_clause::XLit,
+    head: &[Lit],
+    without: Option<Lit>,
+    found: &mut Found,
+    out: &mut S,
+    mut step: impl FnMut(&mut Found, &mut S) -> bool,
+) -> Option<bool> {
+    use super::dl_clause::{Rooted, XLit, ground_total, terms_of};
+    if head.len() <= usize::from(without.is_some())
+        || !matches!(v_max, XLit::Atom(..) | XLit::Role(..))
+        || !no_xy(v_max)
+    {
+        return Some(false);
+    }
+    let (ts, n) = terms_of(v_max);
+    let has_fc = ts[..n].iter().any(|t| matches!(t, RTerm::Fc(..)));
+    let inv = |r: Role| dx.inv(ix, r);
+    let gt = ground_total();
+    for &m in head {
+        if !step(found, out) {
+            return None;
         }
-        if !has_fc {
-            if m.kind() != XL {
-                return false;
-            }
-            let mv = lits.view(m, inv);
-            !no_xy(mv) && matches!(mv, XLit::Ne(..)) && ord.gt(v_max, mv)
-        } else {
-            match m.kind() {
-                X => true,
-                F | RL => ord.gt(v_max, lits.view(m, inv)),
-                XL => {
-                    let mv = lits.view(m, inv);
-                    if no_xy(mv) {
-                        return false;
-                    }
-                    let pred_ok = matches!(
-                        mv,
-                        XLit::Atom(_, RTerm::Y)
-                            | XLit::Role(_, RTerm::X, RTerm::Y)
-                            | XLit::Role(_, RTerm::Y, RTerm::X)
-                    ) || matches!(
-                        mv,
-                        XLit::Eq(a, b)
-                            if [a, b]
-                                .iter()
-                                .all(|t| matches!(t, RTerm::X | RTerm::Y | RTerm::C(_)))
-                    );
-                    !pred_ok && ord.gt(v_max, mv)
-                }
-                _ => false,
-            }
+        let lits = &out.dl().lits;
+        let ord = Rooted {
+            ix,
+            lits,
+            inv: &inv,
+            ground_total: gt,
+        };
+        if lit_is_dominated(&ord, v_max, has_fc, m, without) {
+            return Some(true);
         }
-    })
+    }
+    Some(false)
 }
 
 /// Scratch bytes per element needed by [`prune`] on a product premise list with length >= 2:
@@ -4481,8 +4543,35 @@ impl Found {
         true
     }
     /// [`Found::products`] for a ground inference, whose choices the restriction filters.
+    #[cfg(test)]
     pub(super) fn ground_products(&mut self, lists: Vec<Vec<Side>>, base: Side) {
         self.products_of(lists, base, true);
+    }
+    /// [`Found::ground_products`] with ground-restriction-aware list pruning: when
+    /// [`ground_restrict`] is active and `base` contains no `!no_xy` literal, a pure
+    /// `no_xy` side must not prune a side carrying a `!no_xy` literal because the smaller
+    /// choice can be discarded by [`restricted`] while the larger survives.
+    pub(super) fn ground_products_in(
+        &mut self,
+        mut lists: Vec<Vec<Side>>,
+        base: Side,
+        lits: &Lits,
+        inv: impl Fn(Role) -> Option<Role> + Copy,
+    ) {
+        if lists.iter().any(|l| l.is_empty()) {
+            return;
+        }
+        if !ground_restrict() || side_has_xy(lits, inv, &base) {
+            for l in &mut lists {
+                prune(l);
+            }
+        } else {
+            for l in &mut lists {
+                prune_ground(l, lits, inv);
+            }
+        }
+        self.prods_bytes += prod_inner_bytes(lists.capacity(), &lists, &base);
+        self.prods.push((lists, base, true, self.rule));
     }
     /// Sets the caller-owned working buffer bytes currently live alongside `one` and
     /// `prods` under the same `Found` guard.
@@ -4598,11 +4687,34 @@ fn prune(l: &mut Vec<Side>) {
     debug_assert!(done);
 }
 
+fn side_has_xy(lits: &Lits, inv: impl Fn(Role) -> Option<Role> + Copy, s: &Side) -> bool {
+    s.0.iter()
+        .chain(&s.1)
+        .any(|&l| l.kind() != XL || !no_xy(lits.view(l, inv)))
+}
+
+fn prune_ground(l: &mut Vec<Side>, lits: &Lits, inv: impl Fn(Role) -> Option<Role> + Copy) {
+    #[cfg(test)]
+    let _quiet = meter_probe::quiet();
+    let done = prune_with_xy(l, &mut |_| true, |s| side_has_xy(lits, inv, s));
+    debug_assert!(done);
+}
+
 /// [`prune`], telling `read` of each comparison of two sides, of each literal that a
 /// comparison steps over, and of the literals of each side that its signature and its
 /// test of order read, false once read answers false, which leaves `l` with some of its
 /// sides dropped and others not, for a caller that drops the inference.
 pub(super) fn prune_with<F: FnMut(usize) -> bool>(l: &mut Vec<Side>, read: &mut F) -> bool {
+    prune_with_xy(l, read, |_| false)
+}
+
+const _: () = assert!(std::mem::size_of::<(Side, u64, u64, u8)>() <= PRUNE_SCRATCH_ELEM);
+
+fn prune_with_xy<F: FnMut(usize) -> bool, G: Fn(&Side) -> bool>(
+    l: &mut Vec<Side>,
+    read: &mut F,
+    has_xy: G,
+) -> bool {
     if l.len() < 2 {
         return true;
     }
@@ -4627,17 +4739,17 @@ pub(super) fn prune_with<F: FnMut(usize) -> bool>(l: &mut Vec<Side>, read: &mut 
         }
         Some((sig, strict))
     };
-    // whether `a` is within `b`, `None` once read answers false
+    // whether `a` is within `b` (and may prune `b`), `None` once read answers false
     let within =
-        |a: &(Side, u64, u64, bool), b: &(Side, u64, u64, bool), read: &mut F| -> Option<bool> {
+        |a: &(Side, u64, u64, u8), b: &(Side, u64, u64, u8), read: &mut F| -> Option<bool> {
             if !read(1) {
                 return None;
             }
-            if a.1 & !b.1 != 0 || a.2 & !b.2 != 0 {
+            if (b.3 & 2 != 0 && a.3 & 2 == 0) || a.1 & !b.1 != 0 || a.2 & !b.2 != 0 {
                 return Some(false);
             }
             let ((a0, a1), (b0, b1)) = (&a.0, &b.0);
-            if a.3 && b.3 {
+            if a.3 & 1 != 0 && b.3 & 1 != 0 {
                 Some(
                     super::dl_clause::subset_with(a0, b0, read)?
                         && super::dl_clause::subset_with(a1, b1, read)?,
@@ -4647,7 +4759,7 @@ pub(super) fn prune_with<F: FnMut(usize) -> bool>(l: &mut Vec<Side>, read: &mut 
             }
         };
     l.sort_by_key(|s| s.0.len() + s.1.len());
-    let mut keep: Vec<(Side, u64, u64, bool)> = Vec::with_capacity(l.len());
+    let mut keep: Vec<(Side, u64, u64, u8)> = Vec::with_capacity(l.len());
     for s in l.drain(..) {
         let Some((s0, sorted0)) = look(&s.0, read) else {
             return false;
@@ -4655,8 +4767,8 @@ pub(super) fn prune_with<F: FnMut(usize) -> bool>(l: &mut Vec<Side>, read: &mut 
         let Some((s1, sorted1)) = look(&s.1, read) else {
             return false;
         };
-        let sorted = sorted0 && sorted1;
-        let s = (s, s0, s1, sorted);
+        let flags = u8::from(sorted0 && sorted1) | (u8::from(has_xy(&s)) << 1);
+        let s = (s, s0, s1, flags);
         let mut inside = false;
         for k in &keep {
             match within(k, &s, read) {

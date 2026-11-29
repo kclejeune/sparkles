@@ -28,12 +28,17 @@ mixing `x` or `y` with `f_e(u)`, inequalities over `x` or `y`, reflexive role at
 `Factor` acts on pairs of equalities); `dl_rules::has_dominated_local_head` prevents `gbody`
 and `sel` from deadlocking clauses whose maximal `no_xy` atom or role dominates a
 non-`pred_ready` literal over `x`, `y`, or `f_s(x)` under `Rooted::gt` symmetrically across
-arrival orders in `dl_eq`, `hyper_at` (including multi-body partners), `hyper_roles`,
-`on_role`, and pure-ground counting in `dl_root/count.rs`; and `Clause::maximal_rooted`
-prevents an `over_y` atom from hiding a non-`pred_ready` inequality `x ≉ y`. Direct
-rule-level falsification tests (covering every repaired path across arrival orders and uncut
-controls, plus injected-pivot and told-denial checks) and eight HermiT-verified targeted
-fixtures exercise the repaired paths and proved lemma mechanisms.
+arrival orders on participating alternatives in `dl_eq`, `hyper_at` (including 2- and
+3+-body `dx.by_body` partners), `hyper_roles`, `on_role`, and pure-ground counting in
+`dl_root/count.rs` (`on_max`, `on_filler`, `on_self_filler`, `Maximum::apply` with
+eligible-subset hard-bound accounting, and `Maximum::product` with ground-restriction-aware
+pruning in `Found::ground_products_in`), with metered head scans; and
+`Clause::maximal_rooted` prevents an `over_y` atom from hiding a non-`pred_ready`
+inequality `x ≉ y`. Direct rule-level falsification tests (covering `dl_eq`, unary, binary,
+and 3-body `hyper_at`, `on_role` and `hyper_roles`, `on_max`, `on_filler`, `on_self_filler`,
+competing-subrole pruning, eligible-subset hard bounds, and metered domination scans across
+arrival orders and uncut controls, plus injected-pivot and told-denial checks) and eight
+HermiT-verified targeted fixtures exercise the repaired paths and proved lemma mechanisms.
 
 ### Object-key encoding per key
 

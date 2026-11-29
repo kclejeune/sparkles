@@ -2982,6 +2982,331 @@ mod rule_cases {
             }
         });
     }
+
+    /// Lemma L7 / L10 (fail-first for Sol P1 and Sol P2-1 counting per-alternative):
+    /// with competing subroles `r, s ⊑ q` at the same neighbor `w` under `M = ≤1 q.⊤`
+    /// and the default ground restriction, non-dominated `B = G(v) → s(u, w)` must not
+    /// prune dominated `A = G(v) → r(u, w) ∨ (x ≉ y)` in `[B, A, D, C]` or `[B, C, D, A]`,
+    /// and `A` must not open `AnyLive` for an unrelated non-dominated conditional edge
+    /// `B2 = H(v) → s(u, w) ∨ (x ≈ z)` under the cut arm.
+    #[test]
+    fn dominated_local_head_in_competing_subrole_counting_is_not_pruned() {
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [c_cls, g, h_cls, m, p] = ["C", "G", "H", "M", "P"].map(|n| sig.class(n));
+            let [u, v, w, z] = ["u", "v", "w", "z"].map(|n| sig.ind(n));
+            let (q, _q_inv) = sig.role_with_inv("q");
+            let (r, _r_inv) = sig.role_with_inv("r");
+            let (s, _s_inv) = sig.role_with_inv("s");
+            sig.role_sub(r, q);
+            sig.role_sub(s, q);
+            let e = sig.some_h(q, c_cls);
+            sig.at_most(m, 1, q, crate::classify::index::TOP);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [u_t, v_t, w_t, z_t] = [c(u, &ix), c(v, &ix), c(w, &ix), c(z, &ix)];
+            let g_v = l(XLit::Atom(g, v_t));
+            let h_v = l(XLit::Atom(h_cls, v_t));
+            let r_uw = l(XLit::Role(r, u_t, w_t));
+            let s_uw = l(XLit::Role(s, u_t, w_t));
+            let q_uz = l(XLit::Role(q, u_t, z_t));
+            let m_u = l(XLit::Atom(m, u_t));
+            let ne_xy = l(XLit::Ne(RTerm::X, RTerm::Y));
+            let eq_wz = l(XLit::Eq(w_t, z_t));
+            let eq_xz = l(XLit::Eq(RTerm::X, z_t));
+
+            // 1. Sol P1: B = G(v) -> s(u, w) must not prune A = G(v) -> r(u, w) v (x != y).
+            //    Index map: 0 = A, 1 = B, 2 = C, 3 = D.
+            let prems: [(&[Lit], &[Lit]); 4] = [
+                (&[g_v][..], &[r_uw, ne_xy][..]),
+                (&[g_v][..], &[s_uw][..]),
+                (&[][..], &[q_uz][..]),
+                (&[][..], &[m_u][..]),
+            ];
+            for arm_idx in [0usize, 2usize] {
+                let _observe = Observe::start(ARMS[arm_idx].1);
+                for order in [[1, 0, 3, 2], [1, 2, 3, 0]] {
+                    let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                    let parent = Context::new(&ix, &run, p);
+                    ctx.link(&parent, e);
+                    for idx in order {
+                        ctx.seed(prems[idx].0, prems[idx].1);
+                        ctx.flush();
+                    }
+                    assert!(
+                        ctx.live(&[g_v], &[eq_wz, ne_xy]).is_some(),
+                        "competing subrole B must not prune dominated A under ground_restrict \
+                         (arm={}, order={order:?})",
+                        ARMS[arm_idx].0
+                    );
+                }
+            }
+
+            // 2. Per-alternative domination in Maximum::product under the default cut arm:
+            //    A = G(v) -> r(u, w) v (x != y) must not unlock B2 = H(v) -> s(u, w) v (x = z).
+            for arm_idx in [0usize, 1usize] {
+                let _observe = Observe::start(ARMS[arm_idx].1);
+                let prems2: [(&[Lit], &[Lit]); 4] = [
+                    (&[g_v][..], &[r_uw, ne_xy][..]),
+                    (&[h_v][..], &[s_uw, eq_xz][..]),
+                    (&[][..], &[q_uz][..]),
+                    (&[][..], &[m_u][..]),
+                ];
+                for order in [[1, 0, 3, 2], [0, 2, 3, 1]] {
+                    let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                    let parent = Context::new(&ix, &run, p);
+                    ctx.link(&parent, e);
+                    for idx in order {
+                        ctx.seed(prems2[idx].0, prems2[idx].1);
+                        ctx.flush();
+                    }
+                    assert!(
+                        ctx.live(&[g_v], &[eq_wz, ne_xy]).is_some(),
+                        "dominated A must fire in competing subrole group (arm={}, order={order:?})",
+                        ARMS[arm_idx].0
+                    );
+                    assert!(
+                        ctx.live(&[h_v], &[eq_wz, eq_xz]).is_none(),
+                        "non-dominated B2 must not leak via dominated A in same group \
+                         (arm={}, order={order:?})",
+                        ARMS[arm_idx].0
+                    );
+                }
+            }
+        });
+    }
+
+    /// Lemma L10 (fail-first for Sol P2-1 counting hard bound): under `≤4 q.⊤` with one
+    /// dominated conditional edge at `w0` and 16 ground-marker neighbors `w1..=w16`,
+    /// `Maximum::apply` must count only the 1,820 eligible subsets (not all C(17, 5) = 6,188)
+    /// before checking the 65,536 payload cap, so holder-last and dominated-edge-last match.
+    #[test]
+    fn counting_hard_bound_counts_only_eligible_subsets_across_arrival_orders() {
+        with_ground_total(true, || {
+            let _observe = Observe::start(ARMS[0].1);
+            let mut sig = Sig::new();
+            let [c_cls, g, m, p] = ["C", "G", "M", "P"].map(|n| sig.class(n));
+            let [u, v] = ["u", "v"].map(|n| sig.ind(n));
+            let ws: Vec<Ex> = (0..17).map(|i| sig.ind(&format!("w{i}"))).collect();
+            let (q, _q_inv) = sig.role_with_inv("q");
+            let e = sig.some_h(q, c_cls);
+            sig.at_most(m, 4, q, crate::classify::index::TOP);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [u_t, v_t] = [c(u, &ix), c(v, &ix)];
+            let w_ts: Vec<RTerm> = ws.iter().map(|&w| c(w, &ix)).collect();
+            let g_v = l(XLit::Atom(g, v_t));
+            let m_u = l(XLit::Atom(m, u_t));
+            let ne_xy = l(XLit::Ne(RTerm::X, RTerm::Y));
+            let q_u_w0 = l(XLit::Role(q, u_t, w_ts[0]));
+            let marker_edges: Vec<Lit> = w_ts[1..]
+                .iter()
+                .map(|&wt| l(XLit::Role(q, u_t, wt)))
+                .collect();
+
+            // Order 1: holder arrives last (all 17 edges already in store).
+            let holder_last = {
+                let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                let parent = Context::new(&ix, &run, p);
+                ctx.link(&parent, e);
+                ctx.seed(&[g_v], &[q_u_w0, ne_xy]);
+                for &edge in &marker_edges {
+                    ctx.seed(&[edge], &[edge]);
+                }
+                ctx.flush();
+                let mut found = crate::classify::dl_rules::Found::default();
+                let prem = (Vec::new(), Vec::new());
+                let ok = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx.out);
+                    super::dl_root::count::on_max(
+                        &ix,
+                        &ctx.state,
+                        XLit::Atom(m, u_t),
+                        &prem,
+                        false,
+                        &mut found,
+                        &mut guard,
+                    )
+                };
+                assert!(ok, "holder-last on_max must complete");
+                (found.over, found.products_len())
+            };
+
+            // Order 2: dominated edge arrives last (holder + 16 marker edges already in store).
+            let dom_edge_last = {
+                let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                let parent = Context::new(&ix, &run, p);
+                ctx.link(&parent, e);
+                ctx.seed(&[], &[m_u]);
+                for &edge in &marker_edges {
+                    ctx.seed(&[edge], &[edge]);
+                }
+                ctx.flush();
+                let mut found = crate::classify::dl_rules::Found::default();
+                let prem = (vec![g_v], vec![ne_xy]);
+                let ok = {
+                    let mut guard = crate::classify::saturate::Guard::new(&mut ctx.out);
+                    super::dl_root::count::on_max(
+                        &ix,
+                        &ctx.state,
+                        XLit::Role(q, u_t, w_ts[0]),
+                        &prem,
+                        true,
+                        &mut found,
+                        &mut guard,
+                    )
+                };
+                assert!(ok, "dominated-edge-last on_max must complete");
+                (found.over, found.products_len())
+            };
+
+            assert_eq!(
+                holder_last,
+                (false, 1820),
+                "holder-last must count only the 1,820 eligible subsets without exhausting"
+            );
+            assert_eq!(
+                dom_edge_last,
+                (false, 1820),
+                "dominated-edge-last must produce the same 1,820 eligible subsets"
+            );
+        });
+    }
+
+    /// Lemma L7 (fail-first for Sol P2-1 3+-body Hyper): for `A(u) ∧ B(u) ∧ C(u) → ⊥`,
+    /// a dominated alternative `G(v) → B(u) ∨ (x ≉ y)` must fire across all arrival orders
+    /// without opening `AnyLive` for an unrelated non-dominated conditional alternative
+    /// `H(v) → B(u) ∨ (x ≈ z)` in the same `B(u)` posting list.
+    #[test]
+    fn dominated_local_head_in_three_body_hyper_at_enforces_per_alternative_domination() {
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [a, b, c_cls, d_cls, g, h_cls, p] =
+                ["A", "B", "C", "D", "G", "H", "P"].map(|n| sig.class(n));
+            let [u, v, z] = ["u", "v", "z"].map(|n| sig.ind(n));
+            let r = sig.role("r");
+            let e = sig.some_h(r, d_cls);
+            sig.clause(vec![a, b, c_cls], vec![]);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [u_t, v_t, z_t] = [c(u, &ix), c(v, &ix), c(z, &ix)];
+            let a_u = l(XLit::Atom(a, u_t));
+            let b_u = l(XLit::Atom(b, u_t));
+            let c_u = l(XLit::Atom(c_cls, u_t));
+            let g_v = l(XLit::Atom(g, v_t));
+            let h_v = l(XLit::Atom(h_cls, v_t));
+            let ne_xy = l(XLit::Ne(RTerm::X, RTerm::Y));
+            let eq_xz = l(XLit::Eq(RTerm::X, z_t));
+
+            // 0 = A marker, 1 = B dominated, 2 = B non-dominated conditional, 3 = C unit.
+            let prems: [(&[Lit], &[Lit]); 4] = [
+                (&[a_u][..], &[a_u][..]),
+                (&[g_v][..], &[b_u, ne_xy][..]),
+                (&[h_v][..], &[b_u, eq_xz][..]),
+                (&[][..], &[c_u][..]),
+            ];
+            for arm_idx in [0usize, 1usize, 2usize] {
+                let _observe = Observe::start(ARMS[arm_idx].1);
+                let is_cut = arm_idx != 2;
+                for order in [
+                    [1, 2, 3, 0], // A marker last (Sol's exact trace)
+                    [0, 2, 3, 1], // B dominated last
+                    [0, 1, 3, 2], // B non-dominated last
+                    [0, 1, 2, 3], // C unit last
+                ] {
+                    let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                    let parent = Context::new(&ix, &run, p);
+                    ctx.link(&parent, e);
+                    for idx in order {
+                        ctx.seed(prems[idx].0, prems[idx].1);
+                        ctx.flush();
+                    }
+                    assert!(
+                        ctx.live(&[a_u, g_v], &[ne_xy]).is_some(),
+                        "3-body hyper_at must resolve dominated B(u) v (x != y) \
+                         (arm={}, order={order:?})",
+                        ARMS[arm_idx].0
+                    );
+                    assert_eq!(
+                        ctx.live(&[a_u, h_v], &[eq_xz]).is_some(),
+                        !is_cut,
+                        "3-body hyper_at non-dominated H(v) -> B(u) v (x = z) must fire iff uncut \
+                         (arm={}, order={order:?})",
+                        ARMS[arm_idx].0
+                    );
+                }
+            }
+        });
+    }
+
+    /// Lemma L7 / L10 (Sol P3 coverage): `on_self_filler` in `dl_root/count.rs` must bypass
+    /// the pure-ground `gbody` cut symmetrically across arrival orders and both premise roles
+    /// (`D_s(f_e(u))` and `B(f_e(u))`) when either carries a dominated local head, matching
+    /// the uncut control.
+    #[test]
+    fn dominated_local_head_in_on_self_filler_works_in_both_arrival_orders() {
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [b, c_cls, c2_cls, g, h_cls, m, p] =
+                ["B", "C", "C2", "G", "H", "M", "P"].map(|n| sig.class(n));
+            let [u, v] = ["u", "v"].map(|n| sig.ind(n));
+            let (s, _s_inv) = sig.role_with_inv("s");
+            let e = sig.some_h(s, c_cls);
+            let e2 = sig.some_h(s, c2_cls);
+            let d_sb = sig.self_count(s, b);
+            sig.at_most(m, 1, s, b);
+            let (ix, _) = probe_ix(sig);
+            let d_s = super::dl_rules::diagonal(&ix, s).expect("diagonal atom for s");
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [u_t, v_t] = [c(u, &ix), c(v, &ix)];
+            let RTerm::C(cu) = u_t else { panic!() };
+            let fc = RTerm::Fc(e2, cu);
+            let g_v = l(XLit::Atom(g, v_t));
+            let h_v = l(XLit::Atom(h_cls, v_t));
+            let d_s_fc = l(XLit::Atom(d_s, fc));
+            let b_fc = l(XLit::Atom(b, fc));
+            let d_sb_fc = l(XLit::Atom(d_sb, fc));
+            let b_x = Lit::x(b);
+
+            for arm_idx in [0usize, 2usize] {
+                let _observe = Observe::start(ARMS[arm_idx].1);
+                for dom_on_diag in [true, false] {
+                    for diag_first in [true, false] {
+                        let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                        let parent = Context::new(&ix, &run, p);
+                        ctx.link(&parent, e);
+                        let (diag_b, diag_h, filler_b, filler_h): (&[Lit], &[Lit], &[Lit], &[Lit]) =
+                            if dom_on_diag {
+                                (&[g_v], &[d_s_fc, b_x], &[h_v], &[b_fc])
+                            } else {
+                                (&[h_v], &[d_s_fc], &[g_v], &[b_fc, b_x])
+                            };
+                        if diag_first {
+                            ctx.seed(diag_b, diag_h);
+                            ctx.flush();
+                            ctx.seed(filler_b, filler_h);
+                            ctx.flush();
+                        } else {
+                            ctx.seed(filler_b, filler_h);
+                            ctx.flush();
+                            ctx.seed(diag_b, diag_h);
+                            ctx.flush();
+                        }
+                        assert!(
+                            ctx.live(&[g_v, h_v], &[d_sb_fc, b_x]).is_some(),
+                            "on_self_filler must derive dominated D_{{s,B}}(f_e(u)) \
+                             (arm={}, dom_on_diag={dom_on_diag}, diag_first={diag_first})",
+                            ARMS[arm_idx].0
+                        );
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// The census over a directory of generated ontologies named by `WC1220_CENSUS_DIR`, for
