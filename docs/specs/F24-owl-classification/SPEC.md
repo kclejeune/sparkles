@@ -1997,14 +1997,18 @@ memory cap or a deadline can stop a run at a different point.
 The rooted rules read a table through its index only when the table has at least 128
 rows. A rooted run whose qualifier, maximum and lazy tables are all shorter builds
 no dispatch tables, so it allocates nothing and keeps every scan, including the
-ordinary lookups of item 1520. When one table reaches 128 rows, the run also builds
-the ordinary postings of item 1520 that their size and density checks accept, for
-the shorter tables too. A shorter rooted table is then still scanned by its rooted
-lookup, while its ordinary lookup can use those postings. The postings of a longer table take space linear in
-its rows, are admitted against the memory budget before they are built, and leave
-the scan in place when the budget refuses them. Because skipped rows are still
-charged, an index saves only the row tests that it skips, and short tables cannot
-repay the lookup.
+ordinary lookups of item 1520. When one table reaches 128 rows, the run reserves
+memory for all of its postings and, once the reservation succeeds, builds the
+ordinary postings of item 1520 for the maximum, lazy and qualifier tables, the
+shorter tables included, skipping tables of four rows or fewer. A refused
+reservation or a table with too many keys leaves every table on the scan. The
+density check runs later, at each lookup, so a lookup whose superroles meet too many
+buckets or rows scans the table although its postings were built. A shorter rooted
+table is still scanned by its rooted lookup, while its ordinary lookup can use those
+postings. The postings of a longer table take space linear in its rows, are admitted
+against the memory budget before they are built, and leave the scan in place when
+the budget refuses them. Because skipped rows are still charged, an index saves only
+the row tests that it skips, and short tables cannot repay the lookup.
 
 A probe of the counting index found no rooted table of more than one row in the
 measured unpadded inputs. These were the 1,352 fixture inputs of the classifier's
@@ -2043,12 +2047,19 @@ the threshold, the dispatch took 0.83 to 1.11 of the base time at 49 rows, with 
 consistent difference, and less time in every round from 129 to 513 rows, at 0.80 to
 0.99 of the base time. At 1,025 rows the rounds were mixed, at 0.90, 1.04 and 0.94.
 The harness times whole classifications, so it does not show what made those rounds
-mixed. With the threshold, one row and 49 rows
-took 0.96 to 1.10 of the base time with no consistent difference, and 129 and 257
-rows took 0.80 to 0.86 in every round. These timings are approximate. The unit test
-checks that padded inputs below the threshold never leave the scan and that inputs at
-the threshold do. Its count includes the empty candidate list of a premise with no
-ground direction, and the timing harness does not record which lookups read a
+mixed. With the threshold, the release build of `edc18e65` ran two passes of three
+rounds on the same inputs. At 129 rows it took 0.83 to 1.00 of the base time, below
+1 in all six rounds, and at 257 rows 0.81 to 1.02, below 1 in five of the six. At
+one row and 49 rows it took 0.89 to 1.05 with no consistent difference. Against the
+release build of `dd48ee5f`, which charged a candidate together with the gap before
+it, the same passes gave 0.84 to 1.21, and no size fell on one side of 1 in all six
+rounds. In the first pass the one-row runs, which take the same scan path in both
+builds, were above 1 in all three rounds, so these timings cannot size the cost of
+the extra stop poll. Every round's answers matched on all 50 inputs. These timings
+are approximate, and their spread between rounds reached about 20%. The unit test
+checks that padded inputs below the threshold never leave the scan and that inputs
+at the threshold do. Its count includes the empty candidate list of a premise with
+no ground direction, and the timing harness does not record which lookups read a
 posting.
 
 ### The OWL 2 EL classifier

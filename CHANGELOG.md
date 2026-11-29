@@ -114,9 +114,9 @@ count toward the shared quota.
 Rooted counting looks up qualifier and maximum rules by role and holder when a table
 has at least 128 rows. Skipped rows are still charged to the work bound, so work counts
 and the reads where a work bound stops a run match the scan. Rooted runs whose counting
-tables are all shorter build no lookup tables and keep the scan. On padded generated inputs with 129 and 257
-rows the lookup took 0.80 to 0.86 of the scan's time, in approximate development
-timings.
+tables are all shorter build no lookup tables and keep the scan. On padded generated
+inputs with 129 and 257 rows the lookup took 0.81 to 1.02 of the scan's time, below 1
+in 11 of 12 rounds, in approximate development timings.
 
 ### Ordinary counting rule dispatch
 
