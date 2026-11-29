@@ -667,6 +667,7 @@ fn send_named<S: Sink>(a: Ex, core: &[Ex], sends: &mut Sends, out: &mut S) {
 /// create no context for each conjunction on the way. The answer is whether it sent a
 /// conclusion to the context.
 pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
+    super::saturate::pin_layout();
     let Some(x) = st.extra.as_mut() else {
         return false;
     };

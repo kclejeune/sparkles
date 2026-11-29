@@ -360,6 +360,28 @@ impl Subs {
     }
 }
 
+/// Aligns the function that calls it to 64 bytes, the size of a cache line and of a
+/// window of the decoded-instruction cache, so that the layout of its loops depends only
+/// on its own code and not on where the linker places it. Without it, the saturation's
+/// hot functions start wherever the code before them ends, at 16-byte steps, and one
+/// thread's classification times moved by up to 2% between builds that differed only in
+/// code that one thread never runs (roadmap item 722).
+///
+/// The directive raises the alignment of the caller's section, which is its own since
+/// each function has a section, and emits no instruction unless one byte of padding is
+/// due at that point. Its callers are functions that are not inlined, the saturation
+/// workers and the large functions they call, so that it does not reach a small function
+/// inlined in a loop.
+#[inline(always)]
+pub(super) fn pin_layout() {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    // SAFETY: the template holds only an assembler directive, which reads and writes no
+    // register or memory, and the padding it may emit on x86-64 is a one-byte no-op.
+    unsafe {
+        std::arch::asm!(".p2align 6, , 1", options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Whether a list holds `x`, comparing eight members at a time without a branch, which
 /// the compiler can do in vector registers.
 #[inline]
@@ -2942,6 +2964,7 @@ impl Out<'_, '_> {
     /// points at them, a run without one takes each to-do list's lock once, and a run in
     /// steps keeps a message for each destination in its own list (roadmap item 889).
     fn send_all(&mut self, dests: &[Ex], msgs: &[Concl]) {
+        pin_layout();
         if msgs.is_empty() {
             return;
         }
@@ -3400,6 +3423,7 @@ impl<'a> Run<'a> {
     /// destination's to-do list taken once, and the contexts they activate added to the
     /// worker's queue.
     fn deliver(&self, outbox: &mut Outbox, mine: &mut VecDeque<Ex>) {
+        pin_layout();
         if outbox.is_empty() {
             return;
         }
@@ -3484,6 +3508,7 @@ impl<'a> Run<'a> {
     /// 818). Says whether the run goes on, after the checks of the bounds a long flush
     /// makes, and leaves the marks at the lists' ends.
     fn flush_links(&self, st: &State, out: &mut Out<'_, '_>, tally: &mut Tally) -> bool {
+        pin_layout();
         if !out.pending {
             return true;
         }
@@ -3890,6 +3915,7 @@ impl<'a> Run<'a> {
     /// that fills many existential restrictions, then takes the conclusions of a round
     /// in one activation rather than one at a time.
     fn worker<R: Rules>(&self, mut others: Option<&dyn Fn()>) {
+        pin_layout();
         // dropped last, after what the worker holds
         let _halt = HaltOnPanic::new(self);
         #[cfg(test)]
