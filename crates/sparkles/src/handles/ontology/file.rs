@@ -440,8 +440,11 @@ impl OntologyFile {
             .is_ok()
         };
         let dropped = (!c.assertions).then_some(&mut dropped as &mut Dropped<'_>);
-        let unmapped =
-            || super::classify::unmapped_of(&self.ontology, &unread, &seen).merge(&self.carried);
+        let rules = super::classify::rule_triples_of(&self.ontology);
+        let unmapped = || {
+            super::classify::classified_unmapped(&self.ontology, &rules, &unread, &seen)
+                .merge(&self.carried)
+        };
         let (classification, excluded) = classify_once(&axioms, c, &opts, dropped, &unmapped)?;
         if c.strict && !classification.complete {
             return Err(super::classify::refuse_strict(

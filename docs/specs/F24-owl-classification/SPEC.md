@@ -7737,7 +7737,11 @@ a rule's atom lists, typed `swrl:AtomList` or not, map to no axiom, so a rule wi
 or a head already left a classification incomplete. SWRL triples without a list, such as a
 `swrl:Imp` or `swrl:Variable` typing alone, read as ordinary assertions, and a default run
 over them answered complete while it ignored them. Every classification therefore counts
-the triples of a rule as triples that map to no axiom, whatever its lists hold. A triple
+the triples of a rule as triples that map to no axiom, whatever its lists hold. That
+includes a triple the read takes with the terminology, as it does when the ontology
+declares a predicate in the SWRL namespace an annotation property, whose triples then map
+to annotation assertions that a classification would drop as having no logical content.
+The store finds those triples once for each kept ontology. A triple
 belongs to a rule when its predicate is in the SWRL namespace or it types its subject
 with a SWRL class, such as `swrl:Imp`, `swrl:ClassAtom` or `swrl:Variable`. A
 classification of an ontology with a rule answers incomplete, with every class

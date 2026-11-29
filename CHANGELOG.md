@@ -18,7 +18,8 @@ decides whether the assertions add nothing decodes them under the request's memo
 budget. Every classification counts the triples of a SWRL rule as unmapped, since it
 cannot run the rule. A rule's atom lists already mapped to no axiom, and its own SWRL
 triples now count too, so a rule without a list, such as a `swrl:Imp` typing alone, no
-longer answers complete. Roadmap item 1302 records the chained transformations, which
+longer answers complete. That includes the triples of a SWRL predicate that the ontology
+declares an annotation property, which the terminology reads as annotation assertions. Roadmap item 1302 records the chained transformations, which
 still read those triples as assertions. The OpenAPI document lists `assertions` as a query parameter of the
 operation. The Ontology Workbench asks for the terminology alone, since it reads the
 kept classification.

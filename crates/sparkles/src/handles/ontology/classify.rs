@@ -659,7 +659,8 @@ impl Ontologies {
                 stage_unmapped(&o, &unread, &work)?;
                 let mut dropped = dropped_assertions(&o, &opts, &seen, &work, &refused);
                 let dropped = (!c.assertions).then_some(&mut dropped as &mut Dropped<'_>);
-                let unmapped = || unmapped_of(&o.ontology, &unread, &seen);
+                let rules = o.ontology.rule_triples();
+                let unmapped = || classified_unmapped(&o.ontology, rules, &unread, &seen);
                 let answer = classify_once_working(&axioms, c, &opts, dropped, &unmapped, &work);
                 if let Some(error) = refused.borrow_mut().take() {
                     return Err(error);
@@ -755,7 +756,8 @@ impl Ontologies {
                 .unmapped
                 .iter()
                 .filter(|i| !is_rdfs_property(&o.ontology.triples[**i]))
-                .count();
+                .count()
+                + o.ontology.rule_triples().len();
             let not_read = p.excluded.iter().any(|e| {
                 matches!(&e.gap, sparkles_owl::classify::Gap::Outside { rule, .. }
                     if rule == sparkles_owl::classify::NOT_READ)
@@ -852,7 +854,8 @@ impl Ontologies {
             let none = Unmapped::default();
             stage_unmapped(o, &none, &work)?;
             let mut dropped = dropped_assertions(o, opts, &seen, &work, &refused);
-            let unmapped = || unmapped_of(&o.ontology, &none, &seen);
+            let rules = o.ontology.rule_triples();
+            let unmapped = || classified_unmapped(&o.ontology, rules, &none, &seen);
             e.stage_input(o, 0, &work)?;
             let answer = e.run_over(o, Vec::new(), |s, axioms, changes| {
                 run(
@@ -1373,6 +1376,12 @@ fn stage_unmapped(o: &Opened, unread: &Unmapped, work: &Working) -> Result<()> {
         .iter()
         .map(|i| &o.ontology.triples[*i])
         .filter(|t| !is_rdfs_property(t))
+        .chain(
+            o.ontology
+                .rule_triples()
+                .iter()
+                .map(|i| &o.ontology.triples[*i]),
+        )
         .chain(&unread.triples)
         .take(sparkles_owl::classify::UNMAPPED_LISTED)
         .map(triple_copy_bytes)
@@ -1403,6 +1412,48 @@ pub(super) fn unmapped_of(
                 .map(|i| &o.triples[*i])
                 .filter(|t| !is_rdfs_property(t)),
         )
+        .merge(unread)
+        .extend(seen.borrow().as_ref())
+}
+
+/// The indices of the triples of SWRL rules ([`rule_triple`]) that the read of `o` took
+/// with the terminology and mapped to axioms. A predicate in the SWRL namespace that the
+/// ontology declares an annotation property is read with the terminology, and its triples
+/// map to annotation assertions, which a classification drops as having no logical
+/// content, so the assertion stream never sees them.
+pub(crate) fn rule_triples_of(o: &sparkles_owl::read::Ontology) -> Vec<usize> {
+    let rules: Vec<usize> = (0..o.triples.len())
+        .filter(|i| rule_triple(&o.triples[*i]))
+        .collect();
+    if rules.is_empty() {
+        return rules;
+    }
+    let unmapped: FxHashSet<usize> = o.unmapped.iter().copied().collect();
+    rules
+        .into_iter()
+        .filter(|i| !unmapped.contains(i))
+        .collect()
+}
+
+/// [`unmapped_of`] for a classification, which also counts the triples of SWRL rules that
+/// the terminology mapped to axioms (`rules`, from [`rule_triples_of`]), after the
+/// terminology's own unmapped triples and in the order [`stage_unmapped`] charges them, as
+/// it counts the rules' triples among the assertions ([`classified`]). The transformations
+/// of a chained command count [`unmapped_of`] alone.
+pub(super) fn classified_unmapped(
+    o: &sparkles_owl::read::Ontology,
+    rules: &[usize],
+    unread: &Unmapped,
+    seen: &RefCell<Option<Triple>>,
+) -> Unmapped {
+    Unmapped::default()
+        .extend(
+            o.unmapped
+                .iter()
+                .map(|i| &o.triples[*i])
+                .filter(|t| !is_rdfs_property(t)),
+        )
+        .extend(rules.iter().map(|i| &o.triples[*i]))
         .merge(unread)
         .extend(seen.borrow().as_ref())
 }

@@ -177,6 +177,19 @@ impl OntologyRequest {
 pub struct SharedOntology {
     value: read::Ontology,
     _memory: Option<Arc<sparkles_budget::MemoryLease>>,
+    /// the triples of SWRL rules that the read took with the terminology, found once
+    rules: std::sync::OnceLock<Vec<usize>>,
+}
+
+impl SharedOntology {
+    /// The indices of the triples of SWRL rules that the read took with the terminology
+    /// and mapped to axioms, which a classification counts as unmapped
+    /// ([`classify::rule_triples_of`]). They are found at the first call and kept with
+    /// the ontology, so a kept classification's repeat does not look for them again.
+    pub(crate) fn rule_triples(&self) -> &[usize] {
+        self.rules
+            .get_or_init(|| classify::rule_triples_of(&self.value))
+    }
 }
 
 impl std::ops::Deref for SharedOntology {
@@ -1634,6 +1647,7 @@ impl Ontologies {
         let ontology = Arc::new(SharedOntology {
             value: ontology,
             _memory: lease,
+            rules: std::sync::OnceLock::new(),
         });
         let inner = Arc::new(inner);
         if keep {

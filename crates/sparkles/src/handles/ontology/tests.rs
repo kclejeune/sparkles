@@ -2464,6 +2464,92 @@ mod classification {
         assert!(unmapped.count > 0, "{unmapped:?}");
     }
 
+    /// A predicate in the SWRL namespace that the ontology declares an annotation property
+    /// is read with the terminology, and its triple maps to an annotation assertion, which
+    /// a classification drops as having no logical content and the assertion stream never
+    /// sees. Every classification of the store and of the file still counts that triple as
+    /// unmapped and answers incomplete, the default as much as the terminology alone and
+    /// the kept run's repeat, and a strict run refuses it, while the document of a chained
+    /// transformation keeps the statement.
+    #[test]
+    fn a_swrl_predicate_declared_an_annotation_property_leaves_a_classification_incomplete() {
+        const BODY: &str = ":A a owl:Class .
+            swrl:body a owl:AnnotationProperty .
+            :rule swrl:body rdf:nil .";
+        let statement = format!(
+            "<{}> <http://www.w3.org/2003/11/swrl#body> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>",
+            ex("rule")
+        );
+        let incomplete = |k: &sparkles_owl::classify::Classification, what: &str| {
+            assert!(!k.complete, "{what}");
+            assert_eq!(k.stats.unmapped, 1, "{what}: {:?}", k.unmapped);
+            assert_eq!(k.unmapped.triples.len(), 1, "{what}: {:?}", k.unmapped);
+            assert_eq!(k.unmapped.triples[0].to_string(), statement, "{what}");
+        };
+        let strict = ClassifyRequest {
+            strict: true,
+            ..Default::default()
+        };
+        let ds = Dataset::memory();
+        ds.update(&format!(
+            "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{ {BODY} }}"
+        ))
+        .unwrap();
+        let h = ds.ontology();
+        let req = OntologyRequest::default();
+        for (what, c) in [
+            ("default", ClassifyRequest::default()),
+            ("terminology", terminology()),
+            ("default after the kept run", ClassifyRequest::default()),
+        ] {
+            let out = h.classify(&req, &c, &opts()).unwrap();
+            incomplete(&out.classification, what);
+        }
+        let Err(err) = h.classify(&req, &strict, &opts()) else {
+            panic!("a strict classification of the store answered");
+        };
+        assert!(err.to_string().contains("map to no axiom"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("declared.ttl");
+        std::fs::write(
+            &path,
+            format!(
+                "@prefix : <http://ex.org/> .
+                 @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+                 @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+                 {BODY}\n"
+            ),
+        )
+        .unwrap();
+        let file = super::file::OntologyFile::read(&path, &req, 1)
+            .unwrap()
+            .expect("turtle file reads directly");
+        for (what, c) in [
+            ("file default", ClassifyRequest::default()),
+            ("file terminology", terminology()),
+        ] {
+            let out = file.classify(&c, &opts()).unwrap();
+            incomplete(&out.classification, what);
+        }
+        let Err(err) = file.classify(&strict, &opts()) else {
+            panic!("a strict classification of the file answered");
+        };
+        assert!(err.to_string().contains("map to no axiom"), "{err}");
+        // the document of a chained transformation keeps the statement
+        let (doc, _) = file.into_counted_document(&opts()).unwrap();
+        assert!(
+            doc.axioms.iter().any(|a| matches!(
+                &a.kind,
+                AxiomKind::AnnotationAssertion(p, _, _)
+                    if p.as_str() == "http://www.w3.org/2003/11/swrl#body"
+            )),
+            "{:?}",
+            doc.axioms
+        );
+    }
+
     /// An assertion triple that maps to no axiom, here a class assertion of a blank node
     /// that no triple describes, makes a default run read the assertions, both when it
     /// scans them for want of a kept run and when the kept run of the terminology at its
