@@ -3763,7 +3763,11 @@ empty, the search skips it without a read, and the metered search of the rooted 
 reads one per body literal that it looks up and one per clause of a bucket. In a default
 run those reads only set when the meter checks the bounds, since the meter charges no
 conclusions for them. Only the marker diagnostic of item 1231 charges such reads to the
-work bound, so its counts fall with the shorter search.
+work bound, so its charges change with the search. The index spares the reads of
+clauses outside the buckets that a search reaches, but each body literal that it looks up
+is one more read. A store with one clause `A → ⊥`, searched for a clause `C, D → E`,
+charges two reads for two lookups that miss, where the list charged one read for the
+clause that its signature rules out.
 
 Each store also holds the map when it is empty, which adds 32 bytes to every context's
 store under both settings. On ore_ont_6952 with counting, whose run has 5,728 contexts,
@@ -3784,24 +3788,34 @@ same fallback flags. In the run with the index, an oracle checks every search ag
 the scan of all clauses with an empty head.
 
 A census on the ORE 2015 DL development files ran in two passes, under both settings,
-with one thread, the bound of 524,288 conclusions and a 20-second deadline. The first
+with one thread, the bound of 524,288 conclusions and a 20-second deadline. A run counts
+as finished below when both settings returned an answer within 18 seconds. The first
 pass ran each file ordinarily and stopped there for the 188 files whose run took and
 stored no Tier D clause, and one file did not parse. It ran the other 18 files also with
 counting and with the rooted option, 54 runs, and 43 of them finished. The second pass ran
-every file with the rooted option alone, and 201 of its 206 runs finished. Every run that
-finished gave the same answer and counts under both settings, and every run that the
-deadline stopped was stopped under both. Few stores hold many clauses with an empty head.
-In the 43 runs of the first pass that finished, the searches read 46,926 entries of the
-list and the buckets, where the scan read 134,858, and the backward pass read 37,996
-clauses. In the 201 runs of the second pass that finished, the searches read 450,002
-entries, where the scan read 2,061,190, and the backward pass read 135,870. Most of those
-reads come from ore_ont_541, whose Tier D attempt passes its work bound, after which the
-run classifies with the Horn rules. The searches therefore read 2.9 to 4.6 times fewer
-entries in the runs that finished, and there the backward pass read fewer clauses than
-the searches. The runs that the deadline stopped hold most of the reads. In the stopped
-run of ore_ont_9663 with the rooted option, the searches read 979,422 entries where the
-scan read 5,427,694, while the backward pass read 10,003,593 clauses. Item 1565 follows the
-backward pass.
+every file with the rooted option alone, and 201 of its 206 runs finished. The rooted run
+of ore_ont_16744 gave a complete answer under both settings after more than 18 seconds,
+so it is left out of the finished runs, and it reached no Tier D store. Every run gave the
+same answer and counts under both settings, or was stopped by the deadline under both.
+Few stores hold many clauses with an empty head.
+
+The census counts the entries of the list and the buckets that the searches reach,
+taking each list or bucket at its whole length when the search reaches it. A search that
+stops at an early hit inspects fewer clauses, so these totals bound the clauses that the
+searches inspect from above and are not counts of them, nor of the reads that the meter
+charges. In the 43 runs of the first pass that finished, the searches reached 46,926
+entries, where the list's searches reached 134,858. In the 201 runs of the second pass
+that finished, they reached 450,002, where the list's reached 2,061,190. Most of those
+entries come from ore_ont_541, whose Tier D attempt passes its work bound, after which the
+run classifies with the Horn rules. In the runs that finished, the lists and buckets that
+the searches reach are therefore 2.9 to 4.6 times shorter in total. The backward pass,
+which reads every stored clause, read 37,996 and 135,870 clauses in those runs, fewer than
+the entries that the anchored searches reached. The runs that the deadline stopped hold
+most of the entries. In the stopped run of ore_ont_9663 with the rooted option, the
+anchored searches reached 979,422 entries and the list's 5,427,694, while the backward pass
+read 10,003,593 clauses. Item 1565 follows the backward pass. The
+[development results](../../benchmarks/el-classification/RESULTS.md#anchored-conditional-contradictions-on-ore-2015-dl-development-files)
+record the census and the timings.
 
 Release timings on one Boat worker found no difference that the rotation's own rule
 separates from noise. Each arm carried the switch with a one-byte value, so that the size
@@ -3812,8 +3826,9 @@ list was 0.99, 0.97, 1.02 and 0.97, and each file had rounds on both sides of 1.
 alternating rounds of ore_ont_9663 with the rooted option, whose Tier D attempt passes
 its work bound before the Horn rules classify it, took 11.4 and 11.5 seconds with the
 index and 12.5 and 10.7 seconds with the list, with the same taxonomy, conclusions and
-peak estimate. On these files the index reads fewer entries, but the reads it saves take too
-little of the run for a speedup to show.
+peak estimate. The comparison leaves the difference unresolved, and the timings of whole
+runs cannot separate the cost of the clauses that the index spares from the rest of the
+run.
 
 #### Item 728's clauses for counting over definitions
 

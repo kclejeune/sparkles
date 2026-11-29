@@ -1675,13 +1675,26 @@ pub(crate) mod anchor_probe {
     }
 
     /// Runs `f` with the census at zero and the oracle as `oracle`, and answers its value
-    /// with the census.
+    /// with the census. The thread's oracle and census are restored when `f` returns or
+    /// unwinds.
     pub(crate) fn observe<R>(oracle: bool, f: impl FnOnce() -> R) -> (R, Census) {
-        let prev = ORACLE.with(|c| c.replace(oracle));
-        let before = CENSUS.with(|c| c.replace(Census::default()));
+        struct Reset {
+            oracle: bool,
+            census: Census,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ORACLE.with(|c| c.set(self.oracle));
+                CENSUS.with(|c| c.set(self.census));
+            }
+        }
+        let reset = Reset {
+            oracle: ORACLE.with(|c| c.replace(oracle)),
+            census: CENSUS.with(|c| c.replace(Census::default())),
+        };
         let r = f();
-        ORACLE.with(|c| c.set(prev));
-        let seen = CENSUS.with(|c| c.replace(before));
+        let seen = CENSUS.with(Cell::get);
+        drop(reset);
         (r, seen)
     }
 }
@@ -1982,7 +1995,9 @@ impl Store {
     }
 
     /// Whether a clause of the store that is not dead subsumes `c`, whose signature is
-    /// `sig`: a clause that does has its last head literal in `c`'s head.
+    /// `sig`, as [`Store::subsumed_parts`] searches for one: a clause that does has an
+    /// empty head and an empty body, or an empty head and its anchor in `c`'s body, or its
+    /// last head literal in `c`'s head.
     pub(super) fn subsumed(&self, c: &Clause, sig: u64) -> bool {
         self.subsumed_parts(c.body(), c.head(), sig)
     }

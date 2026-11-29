@@ -112,7 +112,8 @@ struct Outcome {
     consistent: bool,
     complete: bool,
     complete_for_taken: bool,
-    incomplete: usize,
+    /// the IRIs of the classes the answer leaves incomplete, sorted
+    incomplete: Vec<String>,
     taxonomy: Vec<String>,
     counts: [usize; 12],
     flags: [bool; 5],
@@ -140,7 +141,15 @@ fn outcome(out: &Classification) -> Outcome {
         consistent: out.consistent,
         complete: out.complete,
         complete_for_taken: out.complete_for_taken,
-        incomplete: out.incomplete.len(),
+        incomplete: {
+            let mut v: Vec<String> = out
+                .incomplete
+                .iter()
+                .map(|c| c.as_str().to_string())
+                .collect();
+            v.sort();
+            v
+        },
         taxonomy,
         counts: [
             st.clauses,
