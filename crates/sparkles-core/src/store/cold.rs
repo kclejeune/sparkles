@@ -104,6 +104,9 @@ impl<'a> ColdBudget<'a> {
     pub(crate) fn release(&mut self, bytes: u64) {
         assert!(bytes <= self.used, "cold decoder released unowned storage");
         self.used -= bytes;
+        self.limit
+            .options
+            .sync_read_bytes(self.limit.held.saturating_add(self.used));
     }
 
     pub(crate) fn exhausted(&self) -> Error {
@@ -195,8 +198,26 @@ impl<'a> ColdBudget<'a> {
     pub(crate) fn buffered(&mut self, path: &Path) -> Result<Loaded<std::io::BufReader<File>>> {
         self.check()?;
         let file = File::open(path)?;
-        let charge = (self.available() / 8).clamp(64, CHUNK as u64);
-        self.charge(charge)?;
+        let mut charge = (self.available() / 8).clamp(64, CHUNK as u64);
+        if let Err(error) = self.charge(charge) {
+            if self.limit.memory.is_none()
+                && charge > 64
+                && let Error::BudgetExceeded(b) = &error
+                && matches!(b.kind, BudgetKind::Memory | BudgetKind::ServerMemory)
+            {
+                let used = b.requested.saturating_sub(charge);
+                let remaining = b.limit.saturating_sub(used);
+                let scaled = (remaining / 8).clamp(64, CHUNK as u64);
+                if scaled < charge {
+                    charge = scaled;
+                    self.charge(charge)?;
+                } else {
+                    return Err(error);
+                }
+            } else {
+                return Err(error);
+            }
+        }
         Ok(Loaded {
             value: std::io::BufReader::with_capacity(charge as usize, file),
             charge,

@@ -158,10 +158,22 @@ impl ConfigurationRecords {
     }
 }
 
+const WAL_CONTROL_POLL_STRIDE: usize = 2048;
+
 pub(crate) fn configuration_records(
     data: &[u8],
     version: u32,
     flags: u8,
+) -> Result<Option<crate::evidence::Sha256Digest>> {
+    configuration_records_with(data, version, flags, &Unlimited, 0)
+}
+
+pub(crate) fn configuration_records_with<C: Control>(
+    data: &[u8],
+    version: u32,
+    flags: u8,
+    limit: &C,
+    held: u64,
 ) -> Result<Option<crate::evidence::Sha256Digest>> {
     if !data.len().is_multiple_of(WAL_REC) {
         return Err(Error::Corrupt(
@@ -169,8 +181,14 @@ pub(crate) fn configuration_records(
         ));
     }
     let mut records = ConfigurationRecords::default();
-    for record in data.as_chunks::<WAL_REC>().0 {
+    for (i, record) in data.as_chunks::<WAL_REC>().0.iter().enumerate() {
+        if C::ACCOUNTS && i & (WAL_CONTROL_POLL_STRIDE - 1) == 0 {
+            limit.check(held)?;
+        }
         records.data(record);
+    }
+    if C::ACCOUNTS {
+        limit.check(held)?;
     }
     records.finish(version, flags)
 }
@@ -1133,22 +1151,19 @@ impl WalCursor {
             }
         }
         let prev = self.at.seq;
+        let held_total = held.saturating_add(self.buffer_bytes());
         let metadata = if C::ACCOUNTS {
             commit::open_wal_commit_with_crc(
                 &rec,
-                replay_crc_limited(
-                    &rec,
-                    &self.txn,
-                    limit,
-                    held.saturating_add(self.buffer_bytes()),
-                )?,
+                replay_crc_limited(&rec, &self.txn, limit, held_total)?,
             )
         } else {
             commit::open_wal_commit(&rec, &self.txn)
         };
         let seq = match metadata {
             Some(Ok((seq, _, _, flags))) => {
-                self.configuration = configuration_records(&self.txn, self.version, flags)?;
+                self.configuration =
+                    configuration_records_with(&self.txn, self.version, flags, limit, held_total)?;
                 if flags & commit::WAL_FLAG_CONTROL != 0 {
                     // The control frame was sealed with the quads and checked above. The
                     // cursor's readers decode quads, so it hands them the transaction
@@ -1156,11 +1171,19 @@ impl WalCursor {
                     let n = self.txn.len() / WAL_REC;
                     let mut kept = 0;
                     for r in 0..n {
+                        if C::ACCOUNTS && r & (WAL_CONTROL_POLL_STRIDE - 1) == 0 {
+                            limit.check(held_total)?;
+                        }
                         if self.txn[r * WAL_REC] != WAL_CONTROL {
-                            self.txn
-                                .copy_within(r * WAL_REC..(r + 1) * WAL_REC, kept * WAL_REC);
+                            if kept != r {
+                                self.txn
+                                    .copy_within(r * WAL_REC..(r + 1) * WAL_REC, kept * WAL_REC);
+                            }
                             kept += 1;
                         }
+                    }
+                    if C::ACCOUNTS {
+                        limit.check(held_total)?;
                     }
                     self.txn.truncate(kept * WAL_REC);
                 }
@@ -1169,6 +1192,9 @@ impl WalCursor {
                         "{}: commit {seq} follows commit {prev}",
                         self.path.display()
                     )));
+                }
+                if C::ACCOUNTS {
+                    limit.check(held_total)?;
                 }
                 seq
             }
@@ -1412,7 +1438,15 @@ pub(crate) fn apply_backward<C: Control>(
         };
         match opened {
             Some(Ok((s, _, _, flags))) if s == *seq => {
-                configuration_records(&fwd, version, flags)?;
+                configuration_records_with(
+                    &fwd,
+                    version,
+                    flags,
+                    limit,
+                    delta_bytes(delta)
+                        .saturating_add(held_buffers)
+                        .saturating_add(fwd.capacity() as u64),
+                )?;
             }
             Some(Ok((s, _, _, _))) => {
                 return Err(corrupt(format!("found commit {s} where {seq} ends")));
@@ -2284,5 +2318,129 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n, total);
+    }
+
+    #[test]
+    fn wal_cursor_next_with_polls_post_crc_configuration_and_control_compaction() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct PostCrcControl {
+            options: crate::history::HistoryOptions,
+            after_crc: Arc<AtomicBool>,
+            post_crc_checks: AtomicUsize,
+            cancel_on_post_crc_check: Option<usize>,
+        }
+
+        impl Control for PostCrcControl {
+            const CHECKS: bool = true;
+            const ACCOUNTS: bool = true;
+
+            fn check(&self, _bytes: u64) -> Result<()> {
+                if self.after_crc.load(Ordering::Relaxed) {
+                    let n = self.post_crc_checks.fetch_add(1, Ordering::Relaxed) + 1;
+                    if self.cancel_on_post_crc_check.is_some_and(|at| n >= at) {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                Ok(())
+            }
+
+            fn remaining(&self) -> u64 {
+                u64::MAX
+            }
+
+            fn read_limit(&self) -> crate::history::ReadLimit<'_> {
+                crate::history::ReadLimit {
+                    options: &self.options,
+                    memory: None,
+                    held: 0,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let log = open_for_append(&path, crate::formats::WAL_CONTROL_VERSION).unwrap();
+        let ops: Vec<(u8, [Id; 4])> = (0..5_000u64)
+            .map(|i| (WAL_INSERT, [Id(i + 1), Id(2), Id(3), Id::DEFAULT_GRAPH]))
+            .collect();
+        let frame = crate::control::Frame {
+            seq: 1,
+            follows: 1,
+            time_ms: 0,
+            ops: vec![crate::control::Op::Put(
+                b"jobs/a".to_vec().into(),
+                b"1".to_vec().into(),
+            )],
+        }
+        .encode()
+        .unwrap();
+        let seal = Seal {
+            seq: 1,
+            timestamp_ms: 100,
+            kind: CommitKind::Update,
+            flags: 0,
+            unfenced: 0,
+        };
+        let encoded = encode_txn_with_control(
+            &ops,
+            &frame,
+            crate::history::ConfigurationBinding::LegacyUnbound,
+            0,
+            seal,
+        )
+        .unwrap();
+        let mut alloc = WAL_REC as u64;
+        write_commit(&log, WAL_REC as u64, &mut alloc, &encoded, 64 << 10).unwrap();
+        log.sync_data().unwrap();
+
+        let run = |cancel_on: Option<usize>| {
+            let after_crc = Arc::new(AtomicBool::new(false));
+            let observer = {
+                let after_crc = after_crc.clone();
+                Arc::new(move |_seq: u64, processed: usize, total: usize| {
+                    if processed == total {
+                        after_crc.store(true, Ordering::Relaxed);
+                    }
+                })
+            };
+            let ctl = PostCrcControl {
+                options: Default::default(),
+                after_crc,
+                post_crc_checks: AtomicUsize::new(0),
+                cancel_on_post_crc_check: cancel_on,
+            };
+            let mut cursor = WalCursor::open_with(&path, p(0, 0), &ctl, 0).unwrap();
+            let res = commit::with_wal_crc_observer(observer, || {
+                cursor
+                    .next_with(&ctl, 0)
+                    .map(|opt| opt.map(|(s, d, _)| (s, d.len())))
+            });
+            (res, ctl.post_crc_checks.load(Ordering::Relaxed))
+        };
+
+        // `replay_crc_limited` performs 2 checks after the final `observe_wal_crc` chunk.
+        // With 5,000 quad records + control records, the post-CRC configuration scan and
+        // control compaction passes must add multiple bounded-stride polls beyond those 2.
+        let (ok_res, total_post_crc_checks) = run(None);
+        assert_eq!(ok_res.unwrap(), Some((1, ops.len() * WAL_REC)));
+        assert!(
+            total_post_crc_checks >= 8,
+            "expected bounded-stride polls across both post-CRC passes, saw {total_post_crc_checks}"
+        );
+
+        // Cancelling on the 3rd check after final CRC chunk hits `configuration_records_with`.
+        let (cfg_cancel, _) = run(Some(3));
+        assert!(
+            matches!(cfg_cancel, Err(Error::Cancelled)),
+            "expected Cancelled during post-CRC configuration scan, got {cfg_cancel:?}"
+        );
+
+        // Cancelling on the last post-CRC check hits the control-compaction pass / completion.
+        let (compact_cancel, _) = run(Some(total_post_crc_checks));
+        assert!(
+            matches!(compact_cancel, Err(Error::Cancelled)),
+            "expected Cancelled during post-CRC control compaction, got {compact_cancel:?}"
+        );
     }
 }

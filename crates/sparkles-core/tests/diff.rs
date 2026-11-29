@@ -1399,3 +1399,81 @@ fn changed_ids_metered_stops_mid_transaction_on_cancellation() {
         peak.get()
     );
 }
+
+#[test]
+fn changed_ids_with_admission_charges_live_peak_across_filtered_out_wide_wal_txn() {
+    use sparkles_core::error::BudgetKind;
+    use sparkles_core::id::Id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = store.snapshot().commit;
+    let mut body = String::from("INSERT DATA { GRAPH <urn:other> { ");
+    for i in 0..4_000 {
+        body.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> . "));
+    }
+    body.push_str("} }");
+    update(&store, &body, &Default::default()).unwrap();
+    let head = store.snapshot();
+
+    // 4,000 records grow the txn backing by doubling up to 135,168 bytes; with the
+    // 4,096-byte I/O buffer, simultaneous live allocations peak at 206,848 bytes
+    // (4096 + 67584 + 135168), whereas naive cumulative requests total 274,399 bytes.
+    let run_with_limit = |limit: u64| {
+        let held = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            let next = held.get().saturating_add(bytes);
+            if next > limit {
+                return Err(Error::BudgetExceeded(sparkles_core::error::Budget {
+                    kind: BudgetKind::Memory,
+                    limit,
+                    requested: next,
+                }));
+            }
+            held.set(next);
+            Ok(())
+        };
+        let res = store.changed_ids_with_admission(
+            before,
+            &head,
+            &[Id::DEFAULT_GRAPH],
+            &DiffOptions::default(),
+            Some(&admit),
+        );
+        (res, held.get())
+    };
+
+    let between_peak_and_cumulative = 230 * 1024u64;
+    let (ok_res, ok_held) = run_with_limit(between_peak_and_cumulative);
+    let changes = ok_res
+        .expect("cap above live peak (206,848 B) must succeed without double-charging freed WAL buffers")
+        .expect("the WAL is retained");
+    assert!(changes.is_empty());
+    assert!(
+        ok_held <= between_peak_and_cumulative,
+        "charged {ok_held} exceeded {between_peak_and_cumulative}"
+    );
+    assert!(
+        ok_held >= 206_848,
+        "wrapper must still admit the live cursor peak (charged {ok_held})"
+    );
+
+    let below_peak = 200 * 1024u64;
+    let (err_res, err_held) = run_with_limit(below_peak);
+    let err = err_res.expect_err("cap below live cursor peak must still refuse");
+    assert!(
+        matches!(err, Error::BudgetExceeded(ref b) if b.kind == BudgetKind::Memory),
+        "expected Memory BudgetExceeded below live peak, got {err:?}"
+    );
+    assert!(
+        err_held <= below_peak,
+        "charged {err_held} exceeded {below_peak}"
+    );
+}

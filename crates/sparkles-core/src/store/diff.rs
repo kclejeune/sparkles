@@ -515,12 +515,13 @@ fn walk_wal_with<C: crate::budgeted::Control>(
     f: &mut dyn FnMut(u8, [Id; 4]) -> Result<()>,
 ) -> Result<u64> {
     if after >= through {
+        o.check()?;
         return Ok(0);
     }
     let mut changes = 0u64;
     let mut txns = 0u64;
     loop {
-        if txns & 0x3FF == 0 {
+        if C::ACCOUNTS || txns & 0x3FF == 0 {
             o.check()?;
         }
         txns += 1;
@@ -531,7 +532,10 @@ fn walk_wal_with<C: crate::budgeted::Control>(
             )));
         };
         if seq > after && seq <= through {
-            for d in txn.as_chunks::<WAL_REC>().0 {
+            for (i, d) in txn.as_chunks::<WAL_REC>().0.iter().enumerate() {
+                if C::ACCOUNTS && i & 0xFFF == 0 {
+                    o.check()?;
+                }
                 if !wal_is_quad(d[0]) {
                     continue;
                 }
@@ -543,6 +547,7 @@ fn walk_wal_with<C: crate::budgeted::Control>(
             }
         }
         if seq >= through {
+            o.check()?;
             return Ok(changes);
         }
     }
@@ -687,7 +692,98 @@ impl crate::budgeted::Control for DiffCursorControl<'_> {
 
     #[inline]
     fn read_limit(&self) -> crate::history::ReadLimit<'_> {
-        crate::budgeted::Unlimited.read_limit()
+        crate::history::ReadLimit {
+            options: self,
+            memory: None,
+            held: self.charged.get(),
+        }
+    }
+}
+
+impl crate::history::ReadControl for DiffCursorControl<'_> {
+    fn check_read(&self) -> Result<()> {
+        self.opts.check()
+    }
+
+    fn admit_read_bytes(&self, bytes: u64) -> Result<()> {
+        let cur = self.charged.get();
+        if bytes > cur {
+            if let Some(admit) = self.admission {
+                admit(bytes - cur)?;
+            }
+            self.charged.set(bytes);
+        }
+        Ok(())
+    }
+
+    fn sync_read_bytes(&self, bytes: u64) {
+        let cur = self.charged.get();
+        if bytes < cur {
+            if self.admission.is_some() {
+                (self.release)(cur - bytes);
+            }
+            self.charged.set(bytes);
+        }
+    }
+
+    fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation> {
+        self.opts.check()?;
+        let cur = self.charged.get();
+        let cap = if let Some(admit) = self.admission {
+            let probe = memory_bytes.min(1 << 20);
+            match admit(probe) {
+                Ok(()) => {
+                    self.charged.set(cur.saturating_add(probe));
+                    probe
+                }
+                Err(Error::BudgetExceeded(b))
+                    if matches!(
+                        b.kind,
+                        crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                    ) =>
+                {
+                    let used = b.requested.saturating_sub(probe);
+                    let remaining = b.limit.saturating_sub(used);
+                    if remaining == 0 {
+                        return Err(Error::BudgetExceeded(b));
+                    }
+                    admit(remaining)?;
+                    self.charged.set(cur.saturating_add(remaining));
+                    remaining
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            memory_bytes
+        };
+        let built = (|| {
+            let prep = crate::access::Preparation::new(
+                crate::task::Control {
+                    cancel: self
+                        .opts
+                        .cancel
+                        .clone()
+                        .map(crate::task::Cancel::from_flag)
+                        .unwrap_or_default(),
+                    deadline: self.opts.deadline,
+                    ..Default::default()
+                },
+                cap,
+            )?;
+            if let Some(cancellation) = &self.opts.cancellation {
+                prep.with_query_controls(
+                    self.opts.cancel.clone(),
+                    Some(cancellation.clone()),
+                    self.opts.deadline,
+                )
+            } else {
+                Ok(prep)
+            }
+        })();
+        if built.is_err() {
+            self.sync_read_bytes(cur);
+        }
+        built
     }
 }
 
@@ -1147,7 +1243,7 @@ impl Store {
         self.changed_ids_with_admission(after, to, graphs, o, None)
     }
 
-    /// Read changed IDs while the caller admits the log staging.
+    /// Read changed IDs while the caller admits the high-water mark of live staging.
     pub fn changed_ids_with_admission(
         &self,
         after: u64,
@@ -1156,7 +1252,31 @@ impl Store {
         o: &DiffOptions,
         admission: Option<DiffAdmission<'_>>,
     ) -> Result<Option<Vec<IdChange>>> {
-        self.changed_ids_metered(after, to, graphs, o, admission, &|_| {})
+        let Some(admit) = admission else {
+            return self.changed_ids_metered(after, to, graphs, o, None, &|_| {});
+        };
+        let live = std::cell::Cell::new(0u64);
+        let peak = std::cell::Cell::new(0u64);
+        let admit_peak = |bytes: u64| -> Result<()> {
+            let next = live.get().checked_add(bytes).ok_or_else(|| {
+                Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: u64::MAX,
+                    requested: u64::MAX,
+                })
+            })?;
+            let high = peak.get();
+            if next > high {
+                admit(next - high)?;
+                peak.set(next);
+            }
+            live.set(next);
+            Ok(())
+        };
+        let release_live = |bytes: u64| {
+            live.set(live.get().saturating_sub(bytes));
+        };
+        self.changed_ids_metered(after, to, graphs, o, Some(&admit_peak), &release_live)
     }
 
     /// Read changed IDs with admission for simultaneous allocations and return
@@ -1190,7 +1310,7 @@ impl Store {
         // cannot remove the generation between them. Read `live.commit` directly from
         // the lock-free published snapshot so immutable snapshot readers never block
         // or deadlock on the writer mutex.
-        let opened = {
+        let (generation, entry, file) = {
             let hist = self.history.as_ref().expect("checked above");
             let live = self.snapshot();
             let current = commit::generation_number(&live.generation.name);
@@ -1199,14 +1319,42 @@ impl Store {
             if plan(&retained_logs(&h, current, head), after, to.commit) != [whole] {
                 return Ok(None);
             }
-            self.retained_log(&mut h, no, current, &live)?
+            let Some(entry) = h.gens.get(&no).cloned() else {
+                return Ok(None);
+            };
+            let generation = if no == current {
+                if !Arc::ptr_eq(&live.generation, &to.generation) {
+                    return Ok(None);
+                }
+                live.generation.clone()
+            } else {
+                // Only an already-open retained generation can match `to.generation` by
+                // pointer; return `None` before authenticating or opening from disk when
+                // the range cannot be reused.
+                let Some(pos) = h
+                    .open
+                    .iter()
+                    .position(|(n, g)| *n == no && Arc::ptr_eq(g, &to.generation))
+                else {
+                    return Ok(None);
+                };
+                branching::readonly::authenticate_retained_generation(
+                    self,
+                    &entry,
+                    &crate::budgeted::Control::read_limit(&control),
+                    to.commit,
+                )?;
+                // Authentication buffers have dropped; return any remaining auth credit.
+                control.release_all();
+                let e = h.open.remove(pos);
+                let g = e.1.clone();
+                h.open.insert(0, e);
+                crate::budgeted::Control::check(&control, 0)?;
+                g
+            };
+            let file = File::open(entry.dir.join("wal.log"))?;
+            (generation, entry, file)
         };
-        let Some((generation, entry, file)) = opened else {
-            return Ok(None);
-        };
-        if !Arc::ptr_eq(&generation, &to.generation) {
-            return Ok(None);
-        }
         let path = entry.dir.join("wal.log");
         // Look up the starting WAL position under the caller's controls; never trigger
         // an unlimited `WalIndex::scan` on a missing index.
@@ -1225,12 +1373,12 @@ impl Store {
 
         struct TableCreditGuard<'a> {
             release: &'a dyn Fn(u64),
-            bytes: usize,
+            bytes: u64,
         }
         impl Drop for TableCreditGuard<'_> {
             fn drop(&mut self) {
                 if self.bytes > 0 {
-                    (self.release)(self.bytes as u64);
+                    (self.release)(self.bytes);
                 }
             }
         }
@@ -1256,13 +1404,13 @@ impl Store {
                     net.reserve(1);
                 } else {
                     let capacity = table_grown(table_capacity, table_capacity, 1);
-                    let needed = table_bytes_for::<IdChange>(capacity);
-                    admit(needed as u64)?;
+                    let needed = table_bytes_for::<IdChange>(capacity) as u64;
+                    admit(needed)?;
                     net.reserve(1);
                     debug_assert_eq!(net.capacity(), capacity);
                     let old_bytes = std::mem::replace(&mut table_credit.bytes, needed);
                     if old_bytes > 0 {
-                        release(old_bytes as u64);
+                        release(old_bytes);
                     }
                     table_capacity = capacity;
                 }
@@ -1275,14 +1423,23 @@ impl Store {
         })?;
         drop(cursor);
         control.release_all();
+        o.check()?;
         o.over(net.len() as u64)?;
+        let vec_bytes = (net.len() as u64).saturating_mul(size_of::<IdChange>() as u64);
         if let Some(admit) = admission {
-            admit((net.len() as u64).saturating_mul(size_of::<IdChange>() as u64))?;
+            admit(vec_bytes)?;
         }
+        let mut vec_credit = TableCreditGuard {
+            release,
+            bytes: if admission.is_some() { vec_bytes } else { 0 },
+        };
         let mut changes = Vec::with_capacity(net.len());
         changes.extend(net);
         drop(table_credit);
+        o.check()?;
         changes.sort_unstable_by_key(|(q, added)| (*added, [q[3].0, q[0].0, q[1].0, q[2].0]));
+        o.check()?;
+        vec_credit.bytes = 0;
         Ok(Some(changes))
     }
 
@@ -1664,5 +1821,243 @@ mod tests {
             matches!(res, Err(Error::Timeout)),
             "expected Timeout while waiting for wal_index, got {res:?}"
         );
+    }
+
+    #[test]
+    fn changed_ids_metered_honors_cancel_and_admission_in_retained_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                bulk_threshold: 100_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(100),
+                keep_age_ms: None,
+                max_bytes: None,
+            })
+            .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let after = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:b> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let pre_compact_snap = store.snapshot();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:c> <urn:p> 3 }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:d> <urn:p> 4 }",
+            &Default::default(),
+        )
+        .unwrap();
+        // Materialize commit 2 (strictly before gen 2's base at commit 3) so the
+        // retained non-current generation sits in `h.open`.
+        let (retained_snap, _) = store
+            .snapshot_at(&At::Commit(pre_compact_snap.commit), &Default::default())
+            .unwrap();
+        assert_ne!(
+            commit::generation_number(&retained_snap.generation.name),
+            commit::generation_number(&store.snapshot().generation.name),
+            "retained_snap must belong to a retained non-current generation"
+        );
+        let gen_no = commit::generation_number(&retained_snap.generation.name);
+        let gen_dir = store
+            .history
+            .as_ref()
+            .unwrap()
+            .lock()
+            .gens
+            .get(&gen_no)
+            .unwrap()
+            .dir
+            .clone();
+
+        // 1. Healthy retained snapshot succeeds and returns exact live credit.
+        let live = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            live.set(live.get().saturating_add(bytes));
+            Ok(())
+        };
+        let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+        let ok_changes = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&admit),
+                &release,
+            )
+            .unwrap()
+            .expect("retained open generation should serve changed_ids_metered");
+        assert_eq!(ok_changes.len(), 1);
+        assert_eq!(
+            live.get(),
+            (ok_changes.capacity() * size_of::<IdChange>()) as u64
+        );
+
+        // Tamper commit.json so any uncontrolled entry into authenticate_retained_generation
+        // fails with Error::Corrupt instead of honoring memory/cancellation controls.
+        let commit_path = gen_dir.join("commit.json");
+        let saved_commit = std::fs::read(&commit_path).unwrap();
+        std::fs::write(&commit_path, b"{corrupt").unwrap();
+
+        // 2. Tight memory admission must reject inside retained auth before reading commit.json.
+        let tight_live = std::cell::Cell::new(0u64);
+        let tight_limit = 512u64;
+        let tight_admit = |bytes: u64| {
+            let next = tight_live.get().saturating_add(bytes);
+            if next > tight_limit {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: tight_limit,
+                    requested: next,
+                }));
+            }
+            tight_live.set(next);
+            Ok(())
+        };
+        let tight_release = |bytes: u64| tight_live.set(tight_live.get().saturating_sub(bytes));
+        let budget_err = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&tight_admit),
+                &tight_release,
+            )
+            .expect_err("tight memory cap must reject inside retained generation auth");
+        assert!(
+            matches!(budget_err, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded in retained auth, got {budget_err:?}"
+        );
+        assert_eq!(tight_live.get(), 0);
+
+        // 3. Cancellation triggered during retained auth's first admission must stop before commit.json.
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel_live = std::cell::Cell::new(0u64);
+        let cancel_admit = |bytes: u64| {
+            cancel_live.set(cancel_live.get().saturating_add(bytes));
+            flag.store(true, Ordering::Relaxed);
+            Ok(())
+        };
+        let cancel_release = |bytes: u64| cancel_live.set(cancel_live.get().saturating_sub(bytes));
+        let cancel_opts = DiffOptions {
+            cancellation: Some(crate::task::Cancellation::from_flags([flag.clone()])),
+            ..Default::default()
+        };
+        let cancel_err = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &cancel_opts,
+                Some(&cancel_admit),
+                &cancel_release,
+            )
+            .expect_err("cancellation inside retained auth must fail with Cancelled");
+        assert!(
+            matches!(cancel_err, Error::Cancelled),
+            "expected Cancelled inside retained auth, got {cancel_err:?}"
+        );
+        assert_eq!(cancel_live.get(), 0);
+
+        // 4. A pre-compaction snapshot whose Arc is not in `h.open` returns Ok(None) without
+        //    entering retained authentication.
+        let pre_res = store
+            .changed_ids_metered(
+                after,
+                &pre_compact_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&tight_admit),
+                &tight_release,
+            )
+            .expect("unreusable pre-compaction snapshot must return Ok(None), not authenticate");
+        assert!(pre_res.is_none());
+        assert_eq!(tight_live.get(), 0);
+
+        std::fs::write(&commit_path, saved_commit).unwrap();
+    }
+
+    #[test]
+    fn changed_ids_metered_cancels_after_crc_of_final_short_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                bulk_threshold: 100_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let before = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:s1> <urn:p> 1 . <urn:s2> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let head = store.snapshot();
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let live = std::cell::Cell::new(0u64);
+        let saw_crc = Arc::new(AtomicBool::new(false));
+        let observer = {
+            let saw_crc = saw_crc.clone();
+            Arc::new(move |_seq: u64, processed: usize, total: usize| {
+                if processed == total {
+                    saw_crc.store(true, Ordering::Relaxed);
+                }
+            })
+        };
+        let admit = |bytes: u64| {
+            live.set(live.get().saturating_add(bytes));
+            // Trigger cancellation only after the final transaction's CRC has completed
+            // (when `net` admits its first hash table backing for the 2 remaining quads).
+            if saw_crc.load(Ordering::Relaxed) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+        let opts = DiffOptions {
+            cancellation: Some(crate::task::Cancellation::from_flags([flag.clone()])),
+            ..Default::default()
+        };
+        let res = commit::with_wal_crc_observer(observer, || {
+            store.changed_ids_metered(
+                before,
+                &head,
+                &[Id::DEFAULT_GRAPH],
+                &opts,
+                Some(&admit),
+                &release,
+            )
+        });
+        assert!(
+            matches!(res, Err(Error::Cancelled)),
+            "expected Cancelled after final short transaction CRC, got {res:?}"
+        );
+        assert_eq!(live.get(), 0);
     }
 }

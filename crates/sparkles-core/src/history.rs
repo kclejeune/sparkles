@@ -359,11 +359,20 @@ pub struct HistoryOptions {
 // A prepared scan must poll the complete same-root control view, including
 // composed query cancellation, inside decoders and their lock waits. Ordinary
 // historical readers keep the existing HistoryOptions behavior unchanged.
-pub(crate) trait ReadControl: Send + Sync {
+pub(crate) trait ReadControl {
     fn check_read(&self) -> Result<()>;
     fn no_wait(&self) -> bool {
         false
     }
+    /// Optional external memory admission hook for callers whose memory budget is
+    /// enforced outside [`ReadLimit::memory`] (such as [`Store::changed_ids_metered`]).
+    /// `bytes` is the total live bytes required under this `ReadLimit` tree.
+    fn admit_read_bytes(&self, _bytes: u64) -> Result<()> {
+        Ok(())
+    }
+    /// Optional release hook paired with [`Self::admit_read_bytes`] to lower live
+    /// externally admitted bytes when temporary buffers are freed or dropped.
+    fn sync_read_bytes(&self, _bytes: u64) {}
     /// A synchronous temporary preparation with this read's complete controls
     /// and its own allowance, for a cold check that needs a Preparation.
     fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation>;
@@ -512,8 +521,9 @@ pub(crate) struct ReadLimit<'a> {
 impl ReadLimit<'_> {
     pub(crate) fn check(&self, bytes: u64) -> Result<()> {
         self.options.check_read()?;
+        let total = bytes.saturating_add(self.held);
         if let Some(limit) = self.memory
-            && bytes.saturating_add(self.held) > limit
+            && total > limit
         {
             return Err(Error::BudgetExceeded(crate::Budget {
                 kind: crate::BudgetKind::Memory,
@@ -522,7 +532,7 @@ impl ReadLimit<'_> {
                 requested: limit.saturating_add(1),
             }));
         }
-        Ok(())
+        self.options.admit_read_bytes(total)
     }
 
     pub(crate) fn remaining(&self) -> u64 {
