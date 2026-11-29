@@ -45,6 +45,17 @@ fn auth_config() -> String {
             ));
         }
     }
+    // grants limited to some branches: `relw` writes `rel` and `feat` but not `main`,
+    // `mainr` reads `main` only
+    for (name, level, branches) in [
+        ("relw", "write", "[\"rel\", \"feat\"]"),
+        ("mainr", "read", "[\"main\"]"),
+    ] {
+        s.push_str(&format!(
+            "\n[[users]]\nname = \"{name}\"\npassword = \"{}\"\n\n[[users.grants]]\ndataset = \"ds\"\nlevel = \"{level}\"\nbranches = {branches}\n",
+            h(&format!("{name}-pw"))
+        ));
+    }
     s.push_str("\n[roles.stewards]\ndatasets = { ds = \"write\" }\n");
     s
 }
@@ -607,6 +618,8 @@ async fn a_merge_intent_left_by_a_crash_is_reconciled() {
                 head,
                 by: "user:app1".into(),
                 at: now(),
+                target: None,
+                baseline: false,
             });
             Ok(())
         })
@@ -621,13 +634,16 @@ async fn a_merge_intent_left_by_a_crash_is_reconciled() {
     // an intent whose merge did not land is cleared
     s.edit("ed", "dev", "urn:d").await;
     let id2 = s.open("ed").await;
+    let head2 = s.head("dev");
     s.st.governance
         .update(|b| -> Result<(), Refusal> {
             let r = b.requests.iter_mut().find(|r| r.id == id2).unwrap();
             r.merging = Some(Merging {
-                head: 1,
+                head: head2,
                 by: "user:app1".into(),
                 at: now(),
+                target: None,
+                baseline: false,
             });
             Ok(())
         })
@@ -1108,3 +1124,6 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
     assert_eq!(code, StatusCode::OK, "{j}");
     assert_eq!(s.state(&id, "app1").await, "merged");
 }
+
+#[path = "tests_r2.rs"]
+mod tests_r2;

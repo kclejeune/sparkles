@@ -14,6 +14,7 @@
     createRequest,
     eventText,
     getRequest,
+    hasMore,
     identityOf,
     listRequests,
     listVocabularies,
@@ -34,46 +35,92 @@
   let vocabularies = $state<Vocabulary[]>([]);
   let requests = $state<ChangeRequest[]>([]);
   let next = $state<string | null>(null);
+  let partial = $state(false);
   let filter = $state<StateFilter>('open');
   let loadError = $state<string | null>(null);
   let open = $state<ChangeRequest | null>(null);
   let busy = $state(false);
+  let loadingMore = $state(false);
   let reviewBody = $state('');
   let draft = $state({ vocabulary: '', source: '', title: '', description: '', review: true });
   let creating = $state(false);
+  let listGen = 0;
+  let detailGen = 0;
+  let prevDs: string | null = null;
 
   const can = $derived(open ? actions(open, me) : null);
   const editable = $derived(vocabularies.filter((v) => v.yourRoles.includes('editor')));
 
   async function refresh(more = false) {
     if (!ds) return;
+    if (more) {
+      if (loadingMore || !hasMore(next)) return;
+      loadingMore = true;
+    }
+    const currentDs = ds;
+    const currentFilter = filter;
+    const after = more ? (next ?? undefined) : undefined;
+    const gen = more ? listGen : ++listGen;
     try {
       const [v, l] = await Promise.all([
-        more ? Promise.resolve({ vocabularies }) : listVocabularies(ds),
-        listRequests(ds, { state: filter, after: more ? (next ?? undefined) : undefined }),
+        more ? Promise.resolve({ vocabularies }) : listVocabularies(currentDs),
+        listRequests(currentDs, { state: currentFilter, after }),
       ]);
+      if (gen !== listGen || ds !== currentDs || filter !== currentFilter) return;
       vocabularies = v.vocabularies;
       requests = more ? [...requests, ...l.changeRequests] : l.changeRequests;
       next = l.next;
+      partial = l.partial ?? false;
       loadError = null;
     } catch (e) {
+      if (gen !== listGen || ds !== currentDs || filter !== currentFilter) return;
+      if (!more) {
+        vocabularies = [];
+        requests = [];
+        next = null;
+        partial = false;
+      }
       loadError = errorMessage(e);
+    } finally {
+      if (more && gen === listGen) {
+        loadingMore = false;
+      }
     }
   }
 
   $effect(() => {
-    void ds;
+    const currentDs = ds;
     void filter;
+    listGen++;
+    detailGen++;
     open = null;
-    void refresh();
+    reviewBody = '';
+    requests = [];
+    next = null;
+    partial = false;
+    loadError = null;
+    loadingMore = false;
+    if (currentDs !== prevDs) {
+      vocabularies = [];
+      draft = { vocabulary: '', source: '', title: '', description: '', review: true };
+      prevDs = currentDs;
+    }
+    if (currentDs) {
+      void refresh();
+    }
   });
 
   async function show(r: ChangeRequest) {
     if (!ds) return;
+    const currentDs = ds;
+    const gen = ++detailGen;
     try {
-      open = await getRequest(ds, r.id);
+      const loaded = await getRequest(currentDs, r.id);
+      if (gen !== detailGen || ds !== currentDs) return;
+      open = loaded;
       reviewBody = '';
     } catch (e) {
+      if (gen !== detailGen || ds !== currentDs) return;
       toasts.error('Could not open the change request', e);
     }
   }
@@ -81,11 +128,16 @@
   /** Run `f` on the open request, then show it and the list as they are now. */
   async function act(f: (ds: string, r: ChangeRequest) => Promise<unknown>, done: string) {
     if (!ds || !open) return;
+    const currentDs = ds;
+    const target = open;
+    const gen = ++detailGen;
     busy = true;
     try {
-      await f(ds, open);
+      await f(currentDs, target);
       toasts.push('success', done);
-      open = await getRequest(ds, open.id);
+      const reloaded = await getRequest(currentDs, target.id);
+      if (gen !== detailGen || ds !== currentDs) return;
+      open = reloaded;
       reviewBody = '';
       await refresh();
     } catch (e) {
@@ -112,18 +164,21 @@
   async function submit(e: SubmitEvent) {
     e.preventDefault();
     if (!ds) return;
+    const currentDs = ds;
     creating = true;
     try {
-      const r = await createRequest(ds, {
+      const r = await createRequest(currentDs, {
         vocabulary: draft.vocabulary || editable[0]?.id || '',
         source: draft.source.trim(),
         title: draft.title.trim(),
         description: draft.description,
         review: draft.review,
       });
+      if (ds !== currentDs) return;
       toasts.push('success', 'Change request opened');
       draft = { vocabulary: '', source: '', title: '', description: '', review: true };
       await refresh();
+      if (ds !== currentDs) return;
       await show(r);
     } catch (err) {
       toasts.error('Could not open the change request', err);
@@ -200,7 +255,13 @@
         </select></label
       >
       {#if requests.length === 0}
-        <p class="muted">No change requests in this state.</p>
+        <p class="muted">
+          {#if hasMore(next)}
+            No matching change requests in this partial scan yet. Load more to keep scanning.
+          {:else}
+            No change requests in this state.
+          {/if}
+        </p>
       {:else}
         <table>
           <thead
@@ -219,7 +280,12 @@
             {/each}
           </tbody>
         </table>
-        {#if next}<button onclick={() => refresh(true)}>More</button>{/if}
+        {#if partial && hasMore(next)}
+          <p class="muted">Partial scan — more requests remain.</p>
+        {/if}
+      {/if}
+      {#if hasMore(next)}
+        <button disabled={loadingMore} onclick={() => refresh(true)}>More</button>
       {/if}
     </section>
 

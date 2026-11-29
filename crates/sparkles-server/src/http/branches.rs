@@ -1527,7 +1527,13 @@ pub(crate) fn merge_options(st: &AppState, v: &J, preview: bool) -> ApiResult<Me
     if let Some(g) = v.get("gateOverride") {
         o.gate_override = Some(gate_override(g)?);
     }
-    let dry_run = v.get("dryRun").and_then(J::as_bool).unwrap_or(false) && !preview;
+    let dry_run = match v.get("dryRun") {
+        None | Some(J::Null) => false,
+        Some(J::Bool(b)) => *b,
+        Some(_) => {
+            return Err(invalid("invalid-merge", "dryRun must be a boolean"));
+        }
+    } && !preview;
     Ok(MergeAsk {
         source,
         target,

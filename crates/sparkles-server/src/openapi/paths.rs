@@ -5173,10 +5173,20 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(POST, "/$/change-requests/{ds}/{id}/merge", "mergeChangeRequest", "Branches", "Merge an approved change request")
-            .doc("Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. The answer is the merge's.")
+            .doc("Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. A non-boolean `dryRun` answers `400 invalid-merge`. The answer is the merge's, or a `MergePreview` when `dryRun` is `true`.")
             .see("change-requests")
             .json_body(false, "ChangeRequestMerge")
-            .json("200", "The merge.", "MergeResult")
+            .resp(
+                "200",
+                "The merge, or its write preview when `dryRun` is `true`.",
+                Some(json!({
+                    "application/json": {
+                        "schema": {
+                            "oneOf": [sref("MergeResult"), sref("MergePreview")]
+                        }
+                    }
+                })),
+            )
             .errors(&[400, 403, 404, 409, 412, 422, 503]),
     );
     p.add(

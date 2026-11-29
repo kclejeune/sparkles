@@ -2372,6 +2372,28 @@ impl Store {
         Ok(set.table.lock().by_id(id).map(|e| e.name.clone()))
     }
 
+    /// Whether commit `(branch_id, at_seq)` descends from `ancestor`, covering listed,
+    /// retired and deleted branches through the branch set's frontier.
+    pub fn descends_from(
+        &self,
+        branch_id: uuid::Uuid,
+        at_seq: u64,
+        ancestor: CommitRef,
+    ) -> Result<bool> {
+        let set = self.owned_set()?;
+        let head = CommitRef {
+            branch_id,
+            seq: at_seq,
+        };
+        let frontier = set
+            .frontiers(&[head])?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let anc = set.normalize(ancestor);
+        Ok(frontier.get(&anc.branch_id).is_some_and(|v| *v >= anc.seq))
+    }
+
     /// Whether merges into branch `name` need an approved change request (spec U12,
     /// roadmap item 627).
     pub fn change_requests(&self, name: &str) -> Result<bool> {

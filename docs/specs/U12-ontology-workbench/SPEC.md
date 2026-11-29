@@ -442,35 +442,47 @@ These points settle what the candidate phase left open.
   `403 change-request-required`, so the CLI, MCP, the bindings and plain HTTP merges are
   refused with no code of their own, and older builds refuse the dataset. Governing sets
   the flag before the vocabulary is written, and removing a vocabulary writes the file
-  before the flag is cleared, so a failure leaves the branch refusing merges.
+  before the flag is cleared, serialized across overlapping registrations and deletions.
+  In-place restores that keep dataset identity and server startup reapply protection and
+  the requirement to every governed branch before requests see the dataset.
 - The vocabularies and requests live in `<dataDir>/governance.json` as format 1, outside
   every dataset, so they are neither committed nor exported. A file that does not parse
-  or has a newer format is refused and never rewritten. Records carry the dataset's id,
-  so they follow a rename, and a dataset made again under a deleted one's name starts
-  without them.
+  or has a newer format is refused and never rewritten. Concurrent reads share one cached
+  parsed body while the file is unchanged. Records carry the dataset's id, so they follow
+  a rename, and a dataset made again under a deleted one's name or replaced in place with
+  a new identity starts without them. In-memory datasets are refused on a persistent
+  server. Non-terminal events stop at 499 of 500 and non-terminal writes keep 1 KiB per
+  open request free below the 16 MiB file ceiling, so terminal merges and rejections
+  never wedge.
 - Roles narrow grants and never widen them. Every change needs write access, so a
-  read-only grant or token only reads. The author's actions need write on the whole
-  source branch through the branch routes, and approvals, requests for changes, an
-  approver's rejection and merges need write on the whole release branch through the
-  merge route. Without authentication every caller is the server's operator, who cannot
-  approve its own request, so such a server governs no branch.
+  read-only grant or token only reads. Callers with grants limited to non-main branches
+  use the governance routes for those branches, and deleted branches keep their
+  historical read boundary through their stored branch names. The author's actions need
+  write on the whole source branch through the branch routes, and approvals, requests for
+  changes, an approver's rejection and merges need write on the whole release branch
+  through the merge route. Without authentication every caller is the server's operator,
+  who cannot approve its own request, so such a server governs no branch.
 - An approval counts when it is the approver's latest verdict, at the source's current
   head and the vocabulary's current revision, from an approver other than the author.
   Each approval records the entry it rested on. An approval through a `group:` or
-  `role:` entry counts only while the membership can be read again, for the caller from
-  its live credentials and for a configured user from the auth configuration. The groups
-  of other OIDC and proxy accounts are known only from their own sign-in, so their group
-  approvals do not count, which fails closed. Item 1658 re-checks them where the provider
-  can be asked again.
+  `role:` entry counts only while the approver still holds that recorded entry and that
+  membership can be read again, for the caller from its live credentials and for a
+  configured user from the auth configuration. The groups of other OIDC and proxy
+  accounts are known only from their own sign-in, so their group approvals do not count,
+  which fails closed. Item 1658 re-checks them where the provider can be asked again.
 - The merge checks the approvals and the caller's role again while it records its
   intent, under the file's lock, which reviews and role changes also take, so none of
   them comes between the decision and the merge. The merge is bound to the approved
   head and both branch incarnations and meets the branch's gate suites. It runs in a
   task of its own that the request awaits, so a client that goes away stops waiting but
-  not the merge, and the task records the outcome. A refused merge settles its intent
-  from the store, and after a crash the next read does the same.
-- A page of requests stops after 2 seconds or 2000 scanned requests and says so, and a
-  request whose branch cannot be read is listed by its stored status and never as
+  not the merge, and the task records the outcome. Reconciliation checks whether the
+  release branch now descends from the admitted source head and did not already descend
+  from it at admission, recovering successful merges even if the source later advanced
+  or was deleted while leaving refused up-to-date merges in review and retaining the
+  intent across transient lookup failures.
+- A page of requests bounds branch reads to its 2-second deadline, stops after 2 seconds
+  or 2000 scanned requests and says so, and marks a request whose source or release
+  branch cannot be read by its stored status with a null `sourceHead` and never as
   approved.
 
 Graph-precise governance of several vocabularies on one branch (1655), a link to C30's

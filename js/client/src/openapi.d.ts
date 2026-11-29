@@ -809,7 +809,7 @@ export interface paths {
         put?: never;
         /**
          * Merge an approved change request
-         * @description Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. The answer is the merge's.
+         * @description Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. A non-boolean `dryRun` answers `400 invalid-merge`. The answer is the merge's, or a `MergePreview` when `dryRun` is `true`.
          */
         post: operations["mergeChangeRequest"];
         delete?: never;
@@ -10640,6 +10640,46 @@ export interface components {
             deleted?: number;
             inserted?: number;
         };
+        /** @description The write preview of a dry-run merge, with the merge report under `merge`. */
+        MergePreview: {
+            /** @description Sampled candidate quad changes when `changes` is positive. */
+            changes?: {
+                [key: string]: unknown;
+            };
+            code?: string;
+            commit?: {
+                [key: string]: unknown;
+            } | null;
+            committed: boolean;
+            dataset: string;
+            datasetId: string;
+            dryRun: boolean;
+            entailments?: components["schemas"]["EntailmentDiff"] | null;
+            entailmentsUnavailable?: string;
+            error?: string;
+            graphs: {
+                deleted: number;
+                graph: string | null;
+                inserted: number;
+            }[];
+            head: number;
+            merge: components["schemas"]["MergeResult"];
+            /** @enum {string} */
+            outcome: "commit" | "no-change" | "precondition-failed" | "rejected" | "storage-refused";
+            /** @description Precondition outcome, when checked. */
+            precondition?: {
+                [key: string]: unknown;
+            };
+            /** @description Storage quota assessment for the candidate commit. */
+            storage: {
+                [key: string]: unknown;
+            };
+            /** @description Write-guard validation report, when present and visible. */
+            validation?: {
+                [key: string]: unknown;
+            };
+            wouldCommit: boolean;
+        };
         MergeRequest: {
             /** @description The merge base to use among several. */
             base?: Record<string, never>;
@@ -17294,13 +17334,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The merge. */
+            /** @description The merge, or its write preview when `dryRun` is `true`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MergeResult"];
+                    "application/json": components["schemas"]["MergeResult"] | components["schemas"]["MergePreview"];
                 };
             };
             400: components["responses"]["BadRequest"];

@@ -29,6 +29,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 /// The file in the data directory.
 pub const FILE: &str = "governance.json";
@@ -37,8 +39,12 @@ pub const MAX_VOCABULARIES: usize = 1000;
 /// The most change requests a server keeps. Once full, the oldest merged or rejected
 /// request makes room, and a server whose requests are all open refuses new ones.
 pub const MAX_REQUESTS: usize = 10_000;
-/// The most events (reviews, edits and state changes) of one request.
+/// The most events (reviews, edits and state changes) of one request. Non-terminal
+/// events stop one short of this limit so a merge or rejection can always be recorded.
 pub const MAX_EVENTS: usize = 500;
+/// Bytes kept free below [`MAX_FILE_BYTES`] per open request for non-terminal writes, so
+/// an open request can always admit and record its terminal merge or rejection.
+pub const TERMINAL_RESERVE_PER_OPEN: usize = 1024;
 /// The most members of one role, and the most graphs of one vocabulary.
 pub const MAX_MEMBERS: usize = 64;
 pub const MAX_GRAPHS: usize = 64;
@@ -219,6 +225,12 @@ pub struct Merging {
     pub head: u64,
     pub by: String,
     pub at: String,
+    /// the release branch's head when the merge was admitted
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<u64>,
+    /// whether the release branch already descended from `head` when the merge was admitted
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baseline: bool,
 }
 
 /// A change request.
@@ -233,6 +245,9 @@ pub struct ChangeRequest {
     /// the source branch's name when it was last read
     pub source: String,
     pub source_id: uuid::Uuid,
+    /// the release branch's name when the request was opened or last read
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
     pub target_id: uuid::Uuid,
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -284,23 +299,26 @@ impl Verify for Verifier<'_> {
         if via == by {
             return true;
         }
-        if identity(self.caller).as_deref() == Some(by) {
-            return holds(self.caller, v, Role::Approver);
+        if let Some(name) = by.strip_prefix("user:")
+            && self.auth.is_some()
+        {
+            return configured_user(self.auth, name).is_some_and(|p| member_of(&p, via));
         }
-        by.strip_prefix("user:")
-            .and_then(|name| configured_user(self.auth, name))
-            .is_some_and(|p| holds(&p, v, Role::Approver))
+        if identity(self.caller).as_deref() == Some(by) {
+            return member_of(self.caller, via);
+        }
+        false
     }
 }
 
 /// The configured user `name` as the auth configuration gives it now.
 #[cfg(feature = "auth")]
-fn configured_user(auth: Option<&crate::auth::Auth>, name: &str) -> Option<Principal> {
+pub(crate) fn configured_user(auth: Option<&crate::auth::Auth>, name: &str) -> Option<Principal> {
     auth?.user_principal(name)
 }
 
 #[cfg(not(feature = "auth"))]
-fn configured_user(_: Option<&crate::auth::Auth>, _: &str) -> Option<Principal> {
+pub(crate) fn configured_user(_: Option<&crate::auth::Auth>, _: &str) -> Option<Principal> {
     None
 }
 
@@ -366,11 +384,53 @@ pub enum Refusal {
     Save(String),
 }
 
+/// File metadata stamp used to share a parsed [`Body`] across concurrent reads when the
+/// underlying `governance.json` has not changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    FileStamp {
+        len: meta.len(),
+        mtime: meta.modified().ok(),
+        #[cfg(unix)]
+        ctime: meta.ctime(),
+        #[cfg(unix)]
+        ctime_nsec: meta.ctime_nsec(),
+        #[cfg(unix)]
+        dev: meta.dev(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    }
+}
+
+struct CachedBody {
+    /// `None` when the file did not exist (or for an in-memory store).
+    stamp: Option<FileStamp>,
+    body: Arc<Body>,
+}
+
 /// The governance store of a server (`AppState::governance`).
 pub struct Governance {
     path: Option<PathBuf>,
-    /// the content without a file; with one, the lock of read-modify-write
-    mem: Mutex<Body>,
+    /// the cached content (and for a file-backed store, the lock of read-modify-write)
+    mem: Mutex<Option<CachedBody>>,
+    /// serializes vocabulary PUT/DELETE and restore enforcement with the core branch
+    /// requirement flag; always taken before `main_dataset` so waiters hold no dataset
+    requirement: Mutex<()>,
     /// the requests whose merge runs in this process
     live: Mutex<HashSet<String>>,
 }
@@ -384,76 +444,206 @@ impl Default for Governance {
 impl Governance {
     /// The store of a data directory, or one in memory when `dir` is empty.
     pub fn in_dir(dir: &Path) -> Governance {
+        let path = (!dir.as_os_str().is_empty()).then(|| dir.join(FILE));
+        let initial = path.is_none().then(|| CachedBody {
+            stamp: None,
+            body: Arc::new(Body::default()),
+        });
         Governance {
-            path: (!dir.as_os_str().is_empty()).then(|| dir.join(FILE)),
-            mem: Mutex::new(Body::default()),
+            path,
+            mem: Mutex::new(initial),
+            requirement: Mutex::new(()),
             live: Mutex::new(HashSet::new()),
         }
     }
 
-    fn load(&self, mem: &Body) -> Result<Body, Refusal> {
+    /// Whether governance state is persisted to `<dataDir>/governance.json`.
+    pub(crate) fn is_persistent(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// Serialize changes to the core branch change-request requirement flag across
+    /// vocabulary registration, deletion and restore enforcement. Callers must take this
+    /// lock before acquiring an `Arc<Dataset>` so waiting callers never stall a restore
+    /// drain.
+    pub(crate) fn lock_requirement(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.requirement.lock()
+    }
+
+    fn load_cached(&self, slot: &mut Option<CachedBody>) -> Result<Arc<Body>, Refusal> {
         let Some(path) = &self.path else {
-            return Ok(mem.clone());
+            let entry = slot.get_or_insert_with(|| CachedBody {
+                stamp: None,
+                body: Arc::new(Body::default()),
+            });
+            return Ok(Arc::clone(&entry.body));
         };
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                *slot = None;
+                return Err(Refusal::Unavailable(format!("{}: {e}", path.display())));
+            }
+        };
+        let Some(meta) = meta else {
+            if let Some(c) = slot.as_ref()
+                && c.stamp.is_none()
+            {
+                return Ok(Arc::clone(&c.body));
+            }
+            let body = Arc::new(Body::default());
+            *slot = Some(CachedBody {
+                stamp: None,
+                body: Arc::clone(&body),
+            });
+            return Ok(body);
+        };
+        let stamp = file_stamp(&meta);
+        if let Some(c) = slot.as_ref()
+            && c.stamp == Some(stamp)
+        {
+            return Ok(Arc::clone(&c.body));
+        }
         let file = match std::fs::File::open(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Body::default()),
-            Err(e) => return Err(Refusal::Unavailable(format!("{}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let body = Arc::new(Body::default());
+                *slot = Some(CachedBody {
+                    stamp: None,
+                    body: Arc::clone(&body),
+                });
+                return Ok(body);
+            }
+            Err(e) => {
+                *slot = None;
+                return Err(Refusal::Unavailable(format!("{}: {e}", path.display())));
+            }
         };
+        let fd_stamp = file.metadata().ok().map(|m| file_stamp(&m));
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(
+        if let Err(e) = std::io::Read::read_to_end(
             &mut std::io::Read::take(file, MAX_FILE_BYTES as u64 + 1),
             &mut bytes,
-        )
-        .map_err(|e| Refusal::Unavailable(format!("{}: {e}", path.display())))?;
+        ) {
+            *slot = None;
+            return Err(Refusal::Unavailable(format!("{}: {e}", path.display())));
+        }
         if bytes.len() > MAX_FILE_BYTES {
+            *slot = None;
             return Err(Refusal::Unavailable(format!(
                 "{} is larger than {MAX_FILE_BYTES} bytes",
                 path.display()
             )));
         }
-        let mut raw: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| Refusal::Unavailable(format!("{}: {e}", path.display())))?;
-        sparkles::formats::check_settings(FILE, &raw)
-            .map_err(|e| Refusal::Unavailable(format!("{}: {e}", path.display())))?;
+        let mut raw: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                *slot = None;
+                return Err(Refusal::Unavailable(format!("{}: {e}", path.display())));
+            }
+        };
+        if let Err(e) = sparkles::formats::check_settings(FILE, &raw) {
+            *slot = None;
+            return Err(Refusal::Unavailable(format!("{}: {e}", path.display())));
+        }
         if let Some(o) = raw.as_object_mut() {
             o.remove("format");
             o.remove("writtenBy");
         }
-        serde_json::from_value(raw)
-            .map_err(|e| Refusal::Unavailable(format!("{}: {e}", path.display())))
+        let body: Body = match serde_json::from_value(raw) {
+            Ok(b) => b,
+            Err(e) => {
+                *slot = None;
+                return Err(Refusal::Unavailable(format!("{}: {e}", path.display())));
+            }
+        };
+        let body = Arc::new(body);
+        *slot = fd_stamp.map(|s| CachedBody {
+            stamp: Some(s),
+            body: Arc::clone(&body),
+        });
+        Ok(body)
     }
 
-    /// Read everything.
-    pub fn read(&self) -> Result<Body, Refusal> {
-        let mem = self.mem.lock();
-        self.load(&mem)
+    /// Read everything, sharing one parsed copy while the file is unchanged.
+    pub fn read(&self) -> Result<Arc<Body>, Refusal> {
+        let mut mem = self.mem.lock();
+        self.load_cached(&mut mem)
     }
 
     /// Change the content: `f` changes a copy, which is written whole when `f` succeeds.
+    /// Non-terminal updates keep [`TERMINAL_RESERVE_PER_OPEN`] bytes free per open
+    /// request below [`MAX_FILE_BYTES`].
     pub fn update<T, E: From<Refusal>>(
         &self,
         f: impl FnOnce(&mut Body) -> Result<T, E>,
     ) -> Result<T, E> {
+        self.update_maybe(false, |b| f(b).map(|out| (out, true)))
+    }
+
+    /// Like [`update`](Self::update), for terminal updates (merge admission/settlement,
+    /// rejection, vocabulary deletion, dataset cleanup) that may use the full
+    /// [`MAX_FILE_BYTES`] ceiling.
+    pub fn update_terminal<T, E: From<Refusal>>(
+        &self,
+        f: impl FnOnce(&mut Body) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.update_maybe(true, |b| f(b).map(|out| (out, true)))
+    }
+
+    /// Like [`update`](Self::update), writing only when `f` reports `changed == true`.
+    pub fn update_maybe<T, E: From<Refusal>>(
+        &self,
+        terminal: bool,
+        f: impl FnOnce(&mut Body) -> Result<(T, bool), E>,
+    ) -> Result<T, E> {
         let mut mem = self.mem.lock();
-        let mut b = self.load(&mem)?;
-        let out = f(&mut b)?;
+        let cur = self.load_cached(&mut mem)?;
+        let mut b = (*cur).clone();
+        let (out, changed) = f(&mut b)?;
+        if !changed {
+            return Ok(out);
+        }
         if b.vocabularies.len() > MAX_VOCABULARIES {
             return Err(Refusal::Limit(format!("at most {MAX_VOCABULARIES} vocabularies")).into());
         }
         prune(&mut b).map_err(E::from)?;
         let bytes = sparkles::formats::settings_to_vec(FILE, &b)
             .map_err(|e| Refusal::Save(e.to_string()))?;
-        if bytes.len() > MAX_FILE_BYTES {
+        let open = b
+            .requests
+            .iter()
+            .filter(|r| r.status.open() || r.merging.is_some())
+            .count();
+        let reserve = if terminal {
+            0
+        } else {
+            open.saturating_mul(TERMINAL_RESERVE_PER_OPEN)
+        };
+        let limit = MAX_FILE_BYTES.saturating_sub(reserve);
+        if bytes.len() > limit {
             return Err(Refusal::Limit(format!(
-                "the governance file would take {} bytes, more than {MAX_FILE_BYTES}",
+                "the governance file would take {} bytes, more than {limit} bytes",
                 bytes.len()
             ))
             .into());
         }
         match &self.path {
-            Some(path) => write_private(path, &bytes).map_err(|e| Refusal::Save(e.to_string()))?,
-            None => *mem = b,
+            Some(path) => {
+                write_private(path, &bytes).map_err(|e| Refusal::Save(e.to_string()))?;
+                let stamp = std::fs::metadata(path).ok().map(|m| file_stamp(&m));
+                *mem = stamp.map(|s| CachedBody {
+                    stamp: Some(s),
+                    body: Arc::new(b),
+                });
+            }
+            None => {
+                *mem = Some(CachedBody {
+                    stamp: None,
+                    body: Arc::new(b),
+                });
+            }
         }
         Ok(out)
     }
@@ -467,17 +657,20 @@ impl Governance {
         self.live.lock().remove(id);
     }
 
-    /// Drop the records of a deleted dataset. Its branches went with it, so nothing is
-    /// left to refuse merges; this keeps the file from holding records no route reaches.
+    /// Drop the records of a deleted or replaced dataset. Its branches went with it, so
+    /// nothing is left to refuse merges; this keeps the file from holding records no
+    /// route reaches.
     pub(crate) fn forget(&self, dataset: uuid::Uuid) -> Result<(), Refusal> {
         let held = |b: &Body| {
             b.vocabularies.iter().any(|v| v.dataset_id == dataset)
                 || b.requests.iter().any(|r| r.dataset_id == dataset)
         };
-        if !held(&self.read()?) {
+        let cur = self.read()?;
+        if !held(&cur) {
             return Ok(());
         }
-        self.update(|b| -> Result<(), Refusal> {
+        drop(cur);
+        self.update_terminal(|b| -> Result<(), Refusal> {
             b.vocabularies.retain(|v| v.dataset_id != dataset);
             b.requests.retain(|r| r.dataset_id != dataset);
             Ok(())
@@ -487,6 +680,97 @@ impl Governance {
     /// Whether request `id`'s merge runs in this process now.
     pub(crate) fn merging_here(&self, id: &str) -> bool {
         self.live.lock().contains(id)
+    }
+}
+
+/// Reapply branch protection and the change-request requirement to every listed branch of
+/// `store` that a vocabulary record of `st.governance` names. Callers must hold
+/// `st.governance.lock_requirement()`.
+pub(crate) fn enforce_store_locked(
+    st: &crate::state::AppState,
+    store: &sparkles::store::Store,
+) -> anyhow::Result<()> {
+    if st.read_only {
+        return Ok(());
+    }
+    let body = st
+        .governance
+        .read()
+        .map_err(|e| anyhow::anyhow!("reading governance file for enforcement: {e:?}"))?;
+    let did = store.dataset_id();
+    let mut branches: Vec<uuid::Uuid> = body
+        .vocabularies
+        .iter()
+        .filter(|v| v.dataset_id == did)
+        .map(|v| v.branch_id)
+        .collect();
+    branches.sort();
+    branches.dedup();
+    if branches.is_empty() {
+        return Ok(());
+    }
+    let opts = sparkles::guard::WriteOptions {
+        deadline: Some(Instant::now() + Duration::from_secs(30)),
+        ..Default::default()
+    };
+    for branch_id in branches {
+        let Some(name) = store.branch_name_of(branch_id)? else {
+            continue;
+        };
+        let info = store.branch_info(&name)?;
+        if !info.protected {
+            store.set_branch_protected(&name, true)?;
+        }
+        if !info.change_requests {
+            store.set_change_requests(&name, true, Some(branch_id), &opts)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reapply branch protection and the change-request requirement to a staged restored
+/// store directory before it is published in the catalog. Callers must hold
+/// `st.governance.lock_requirement()`.
+#[cfg(feature = "backup")]
+pub(crate) fn enforce_staged_locked(st: &crate::state::AppState, dir: &Path) -> anyhow::Result<()> {
+    if st.read_only {
+        return Ok(());
+    }
+    let body = st
+        .governance
+        .read()
+        .map_err(|e| anyhow::anyhow!("reading governance file for enforcement: {e:?}"))?;
+    if body.vocabularies.is_empty() {
+        return Ok(());
+    }
+    let store = sparkles::store::Store::open(dir, st.store_opts.clone())?;
+    enforce_store_locked(st, &store)
+}
+
+/// Protect and require change requests on every listed branch of `ds` that a vocabulary
+/// record names, serialized with vocabulary PUT/DELETE.
+pub(crate) fn enforce(
+    st: &crate::state::AppState,
+    ds: &crate::state::Dataset,
+) -> anyhow::Result<()> {
+    let _req = st.governance.lock_requirement();
+    enforce_store_locked(st, &ds.store)
+}
+
+/// Enforce vocabulary governance across every currently open dataset of `st` (used on
+/// startup to reconcile offline CLI restores that kept dataset identity).
+pub(crate) fn enforce_all(st: &crate::state::AppState) {
+    if st.read_only {
+        return;
+    }
+    for (name, ds) in st.open_datasets() {
+        if let Err(e) = enforce(st, &ds) {
+            tracing::error!(
+                dataset = %name,
+                error = %e,
+                "could not enforce vocabulary governance on dataset at startup"
+            );
+        }
     }
 }
 
@@ -556,6 +840,23 @@ pub fn holds(p: &Principal, v: &Vocabulary, r: Role) -> bool {
     }
 }
 
+/// Whether `p` is a member of the single role entry `m`: its own identity, a `group:`
+/// from its provider or proxy, or a `role:` from its auth configuration.
+pub fn member_of(p: &Principal, m: &str) -> bool {
+    let Some(me) = identity(p) else {
+        return false;
+    };
+    if m == me {
+        return true;
+    }
+    let caller = p.caller();
+    m.strip_prefix("group:")
+        .is_some_and(|g| caller.groups.iter().any(|x| x == g))
+        || (p.kind != Kind::Anonymous
+            && m.strip_prefix("role:")
+                .is_some_and(|r| caller.roles.iter().any(|x| x == r)))
+}
+
 /// The entry of `list` that `p` is a member through: its identity when listed, else the
 /// first `group:` or `role:` entry it holds.
 pub fn entry(p: &Principal, list: &[String]) -> Option<String> {
@@ -563,16 +864,7 @@ pub fn entry(p: &Principal, list: &[String]) -> Option<String> {
     if list.contains(&me) {
         return Some(me);
     }
-    let caller = p.caller();
-    list.iter()
-        .find(|m| {
-            m.strip_prefix("group:")
-                .is_some_and(|g| caller.groups.iter().any(|x| x == g))
-                || (p.kind != Kind::Anonymous
-                    && m.strip_prefix("role:")
-                        .is_some_and(|g| caller.roles.iter().any(|x| x == g)))
-        })
-        .cloned()
+    list.iter().find(|m| member_of(p, m)).cloned()
 }
 
 /// The strongest reviewing role `p` holds on `v`.
@@ -597,16 +889,122 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Append `e` to `r`'s history within [`MAX_EVENTS`]. A full history refuses, so no
-/// review or state change is ever dropped.
+/// Whether `e` is a terminal event (`Merged` or `Status` to `Rejected`) that may use the
+/// reserved final slot of [`MAX_EVENTS`].
+fn is_terminal_event(e: &Event) -> bool {
+    e.kind == EventKind::Merged
+        || (e.kind == EventKind::Status && e.status == Some(Status::Rejected))
+}
+
+/// Append `e` to `r`'s history within [`MAX_EVENTS`]. Non-terminal events stop at
+/// `MAX_EVENTS - 1`, leaving the last slot for the request's terminal merge or rejection.
 pub(crate) fn push_event(r: &mut ChangeRequest, e: Event) -> Result<(), Refusal> {
-    if r.events.len() >= MAX_EVENTS {
+    let cap = if is_terminal_event(&e) {
+        MAX_EVENTS
+    } else {
+        MAX_EVENTS - 1
+    };
+    if r.events.len() >= cap {
         return Err(Refusal::Limit(format!(
-            "change request {} holds {MAX_EVENTS} events, the most it may",
+            "change request {} holds {cap} events, the most it may",
             r.id
         )));
     }
     r.updated = e.at.clone();
     r.events.push(e);
     Ok(())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn sample_request() -> ChangeRequest {
+        ChangeRequest {
+            id: "r1".into(),
+            vocabulary: "onto".into(),
+            dataset: "ds".into(),
+            dataset_id: uuid::Uuid::new_v4(),
+            source: "dev".into(),
+            source_id: uuid::Uuid::new_v4(),
+            target: "main".into(),
+            target_id: uuid::Uuid::new_v4(),
+            title: "T".into(),
+            description: String::new(),
+            author: "user:ed".into(),
+            created: now(),
+            updated: now(),
+            status: Status::Review,
+            events: Vec::new(),
+            merging: None,
+        }
+    }
+
+    #[test]
+    fn push_event_reserves_the_last_slot_for_terminal_events() {
+        let mut r = sample_request();
+        for _ in 0..(MAX_EVENTS - 1) {
+            let mut e = Event::new(EventKind::Review, "user:rev");
+            e.verdict = Some(Verdict::Comment);
+            push_event(&mut r, e).unwrap();
+        }
+        assert_eq!(r.events.len(), MAX_EVENTS - 1);
+        let mut extra = Event::new(EventKind::Review, "user:rev");
+        extra.verdict = Some(Verdict::Comment);
+        assert!(matches!(push_event(&mut r, extra), Err(Refusal::Limit(_))));
+        let mut draft = Event::new(EventKind::Status, "user:ed");
+        draft.status = Some(Status::Draft);
+        assert!(matches!(push_event(&mut r, draft), Err(Refusal::Limit(_))));
+        let mut r2 = r.clone();
+        let mut rej = Event::new(EventKind::Status, "user:app1");
+        rej.status = Some(Status::Rejected);
+        push_event(&mut r, rej).unwrap();
+        assert_eq!(r.events.len(), MAX_EVENTS);
+        let merged = Event::new(EventKind::Merged, "user:app1");
+        push_event(&mut r2, merged).unwrap();
+        assert_eq!(r2.events.len(), MAX_EVENTS);
+    }
+
+    #[test]
+    fn member_of_checks_the_exact_entry() {
+        let mut p = Principal::local();
+        p.kind = Kind::Oidc;
+        p.name = Arc::from("alice@example");
+        p.info = Arc::new(crate::auth::PrincipalInfo {
+            owner: Some(crate::auth::Identity {
+                kind: Kind::Oidc,
+                name: "alice@example".into(),
+                groups: vec!["editors".into()],
+                display_name: None,
+            }),
+            ..Default::default()
+        });
+        assert!(member_of(&p, "oidc:alice@example"));
+        assert!(member_of(&p, "group:editors"));
+        assert!(!member_of(&p, "group:ops"));
+        assert!(!member_of(&p, "role:admins"));
+        assert!(!member_of(&p, "user:alice@example"));
+    }
+
+    #[test]
+    fn read_shares_one_parsed_body_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = Governance::in_dir(dir.path());
+        g.update(|b| -> Result<(), Refusal> {
+            b.requests.push(sample_request());
+            Ok(())
+        })
+        .unwrap();
+        let a = g.read().unwrap();
+        let b = g.read().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        g.update(|body| -> Result<(), Refusal> {
+            body.requests[0].title = "T2".into();
+            Ok(())
+        })
+        .unwrap();
+        let c = g.read().unwrap();
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_eq!(c.requests[0].title, "T2");
+    }
 }

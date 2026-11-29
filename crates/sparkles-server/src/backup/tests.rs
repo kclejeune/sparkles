@@ -2724,3 +2724,78 @@ async fn verification_conditions_follow_scope_and_deletion() {
         );
     }
 }
+
+/// An equal-head `identity: "keep"` in-place restore with a branch table keeps a governed
+/// release branch protected and requiring change requests, and a new-identity in-place
+/// restore drops the replaced dataset identity's governance records (item 627, Astra 2, 18).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_place_restore_enforces_kept_governance_and_forgets_replaced_identity() {
+    let (s, _repo) = with_local(false).await;
+    let ds = s.st.get("ds").unwrap();
+    let ds_id = ds.store.dataset_id();
+    ds.store
+        .create_branch("dev", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    ds.store.set_branch_protected("main", true).unwrap();
+    ds.store
+        .set_change_requests("main", true, Some(ds_id), &Default::default())
+        .unwrap();
+    let stamp = crate::governance::Stamp::now("user:alice");
+    s.st.governance
+        .update(|b| -> Result<(), crate::governance::Refusal> {
+            b.vocabularies.push(crate::governance::Vocabulary {
+                id: "onto".into(),
+                title: "Onto".into(),
+                dataset: "ds".into(),
+                dataset_id: ds_id,
+                branch: "main".into(),
+                branch_id: ds_id,
+                graphs: Vec::new(),
+                editors: vec!["user:ed".into()],
+                reviewers: Vec::new(),
+                approvers: vec!["user:app1".into()],
+                required_approvals: 1,
+                revision: 1,
+                created: stamp.clone(),
+                modified: stamp,
+            });
+            Ok(())
+        })
+        .unwrap();
+    drop(ds);
+    let t = run(
+        &s,
+        "/$/backups/ds",
+        json!({"repository": "local", "name": "b1"}),
+    )
+    .await;
+    assert_eq!(t.state, "done", "{:?}", t.message);
+
+    // Equal-head keep-identity restore rebuilds the branch table, then server restore
+    // enforces protection and the change-request requirement before publication.
+    let t = run(
+        &s,
+        "/$/backups/ds/local/b1/restore",
+        json!({"replace": true, "identity": "keep"}),
+    )
+    .await;
+    assert_eq!(t.state, "done", "{:?}", t.message);
+    let ds = s.st.get("ds").unwrap();
+    assert_eq!(ds.store.dataset_id(), ds_id);
+    assert!(ds.store.branch_info("main").unwrap().protected);
+    assert!(ds.store.change_requests("main").unwrap());
+    assert_eq!(s.st.governance.read().unwrap().vocabularies.len(), 1);
+    drop(ds);
+
+    // New-identity in-place restore retires the old dataset identity and drops its records.
+    let t = run(
+        &s,
+        "/$/backups/ds/local/b1/restore",
+        json!({"replace": true, "identity": "new"}),
+    )
+    .await;
+    assert_eq!(t.state, "done", "{:?}", t.message);
+    let ds = s.st.get("ds").unwrap();
+    assert_ne!(ds.store.dataset_id(), ds_id);
+    assert!(s.st.governance.read().unwrap().vocabularies.is_empty());
+}

@@ -3,6 +3,7 @@ import {
   actions,
   approvalText,
   eventText,
+  hasMore,
   identityOf,
   stateLabel,
   type ChangeRequest,
@@ -85,5 +86,24 @@ describe('change requests', () => {
     expect(identityOf(who({ kind: 'token', name: 't', owner: 'oidc:a@x' }))).toBe('oidc:a@x');
     expect(identityOf(who({ kind: 'anonymous', name: 'anonymous' }))).toBe(null);
     expect(identityOf(who({ kind: 'local' }))).toBe('local');
+  });
+
+  it('lets a former-editor author comment and disables approve when unreadable or headless', () => {
+    const own = request({ yourRoles: [] });
+    expect(actions(own, 'user:ed').comment).toBe(true);
+    expect(actions(own, 'user:ed').author).toBe(false);
+    const unreadable = request({
+      yourRoles: ['approver'],
+      unreadable: true,
+      sourceHead: null,
+    });
+    expect(actions(unreadable, 'user:app').approve).toBe(false);
+    const headless = request({ yourRoles: ['approver'], sourceHead: null });
+    expect(actions(headless, 'user:app').approve).toBe(false);
+  });
+
+  it('recognises pagination cursors even on empty partial pages', () => {
+    expect(hasMore('r1')).toBe(true);
+    expect(hasMore(null)).toBe(false);
   });
 });

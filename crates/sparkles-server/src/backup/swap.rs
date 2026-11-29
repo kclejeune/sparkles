@@ -11,10 +11,15 @@ pub fn publish_new(
     restored: &Path,
 ) -> Result<Arc<Dataset>, BackupError> {
     let name = reservation.name().to_string();
+    let _req = st.governance.lock_requirement();
+    crate::governance::enforce_staged_locked(st, restored)
+        .map_err(|e| BackupError::new(Code::Internal, e.to_string()))?;
     let dataset = st
         .catalog
         .publish_restored(reservation, restored)
         .map_err(super::ops::library_error)?;
+    crate::governance::enforce_store_locked(st, dataset.store())
+        .map_err(|e| BackupError::new(Code::Internal, e.to_string()))?;
     Ok(st.cache_published(&name, DbType::Persistent, dataset))
 }
 
@@ -48,6 +53,12 @@ pub fn replace_in_place(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Serialize with vocabulary PUT/DELETE across the swap and governance enforcement.
+    // PUT/DELETE take this lock before `main_dataset`, so waiters hold no `Arc<Dataset>`
+    // and never stall the drain above.
+    let _req = st.governance.lock_requirement();
+    crate::governance::enforce_staged_locked(st, restored)
+        .map_err(|e| BackupError::new(Code::Internal, e.to_string()))?;
     // Keep the predecessor's `$other` counters pending until the catalog closes the
     // opening or the swap refuses it.
     let mut swapping = st.begin_swap(name);
@@ -56,14 +67,29 @@ pub fn replace_in_place(
     #[cfg(all(test, feature = "otel"))]
     st.lifecycle_hooks
         .run(crate::state::tests::HookPoint::SwapPending, name);
+    let mut old_dataset_id = None;
     let result =
         st.catalog
             .replace_restored_reserved_observed(r, restored, task, keep, |id, store| {
+                old_dataset_id = Some(store.dataset_id());
                 swapping.observe_close(name, id, store)
             });
     drop(swapping);
     // Recreate the HTTP observers on success and on rollback.
     let ds = st.get(name);
-    result.map_err(super::ops::library_error)?;
+    let replaced = result.map_err(super::ops::library_error)?;
+    let new_dataset_id = replaced.dataset_id();
+    crate::governance::enforce_store_locked(st, replaced.store())
+        .map_err(|e| BackupError::new(Code::Internal, e.to_string()))?;
+    if let Some(old_id) = old_dataset_id
+        && old_id != new_dataset_id
+        && let Err(e) = st.governance.forget(old_id)
+    {
+        tracing::warn!(
+            dataset = %name,
+            error = ?e,
+            "the governance records of a replaced dataset identity were kept"
+        );
+    }
     Ok(ds.expect("replaced"))
 }

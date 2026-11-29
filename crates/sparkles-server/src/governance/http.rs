@@ -153,23 +153,54 @@ fn head_of(ds: &Dataset, name: &str) -> ApiResult<(u64, uuid::Uuid)> {
     Ok((b.head_commit().seq, b.branch_id()))
 }
 
-/// Whether `p` may see vocabulary `v`: read access to its release branch. A vocabulary
-/// whose branch is gone is visible to whoever reads the dataset's `main`.
+/// [`head_of`], waiting for the branch's writer lock only until `o`'s deadline.
+fn head_of_until(
+    ds: &Dataset,
+    name: &str,
+    o: &sparkles::guard::WriteOptions,
+) -> ApiResult<(u64, uuid::Uuid)> {
+    let b = ds.store.branch(name)?;
+    Ok((b.head_commit_until(o)?.seq, b.branch_id()))
+}
+
+/// Whether `p` may see vocabulary `v`: read access to its release branch (or its stored
+/// release branch name once deleted; never falling back to `main`).
 fn sees_vocabulary(p: &Principal, name: &str, ds: &Dataset, v: &Vocabulary) -> ApiResult<bool> {
-    let branch = name_of(ds, v.branch_id)?.unwrap_or_else(|| MAIN.to_string());
+    let branch = match name_of(ds, v.branch_id)? {
+        Some(b) => b,
+        None if !v.branch.is_empty() => v.branch.clone(),
+        None => return Ok(false),
+    };
     Ok(check(p, name, &branch, Level::Read, None).is_ok())
 }
 
-/// Whether `p` may see request `r`: read access to its target and its source.
-fn sees_request(p: &Principal, name: &str, ds: &Dataset, r: &ChangeRequest) -> ApiResult<bool> {
-    let target = name_of(ds, r.target_id)?.unwrap_or_else(|| MAIN.to_string());
+/// Whether `p` may see request `r`: read access to both its target and its source. When a
+/// branch has been deleted, the grant check uses the stored branch name (and `v.branch`
+/// for legacy requests without `r.target`); when no name is known, the request is hidden.
+fn sees_request(
+    p: &Principal,
+    name: &str,
+    ds: &Dataset,
+    r: &ChangeRequest,
+    v: Option<&Vocabulary>,
+) -> ApiResult<bool> {
+    let target = match name_of(ds, r.target_id)? {
+        Some(t) => t,
+        None if !r.target.is_empty() => r.target.clone(),
+        None => match v.filter(|v| !v.branch.is_empty()) {
+            Some(v) => v.branch.clone(),
+            None => return Ok(false),
+        },
+    };
     if check(p, name, &target, Level::Read, None).is_err() {
         return Ok(false);
     }
-    Ok(match name_of(ds, r.source_id)? {
-        Some(s) => check(p, name, &s, Level::Read, None).is_ok(),
-        None => true,
-    })
+    let source = match name_of(ds, r.source_id)? {
+        Some(s) => s,
+        None if !r.source.is_empty() => r.source.clone(),
+        None => return Ok(false),
+    };
+    Ok(check(p, name, &source, Level::Read, None).is_ok())
 }
 
 fn roles_of(p: &Principal, v: &Vocabulary) -> Vec<Role> {
@@ -217,6 +248,7 @@ fn now_of(
     ds: &Dataset,
     r: &ChangeRequest,
     v: Option<&Vocabulary>,
+    deadline: Option<Instant>,
 ) -> Now {
     let mut unreadable = false;
     let mut read = |id| {
@@ -228,7 +260,11 @@ fn now_of(
     };
     let source = read(r.source_id);
     let target = read(r.target_id);
-    let head = source.as_ref().and_then(|s| match head_of(ds, s) {
+    let head_opts = sparkles::guard::WriteOptions {
+        deadline,
+        ..Default::default()
+    };
+    let head = source.as_ref().and_then(|s| match head_of_until(ds, s, &head_opts) {
         Ok((h, _)) => Some(h),
         Err(e) => {
             tracing::warn!(request = %r.id, branch = %s, error = ?e.into_response().status(), "the source of a change request could not be read");
@@ -236,6 +272,13 @@ fn now_of(
             None
         }
     });
+    if let Some(t) = target.as_ref()
+        && let Err(e) = head_of_until(ds, t, &head_opts)
+    {
+        tracing::warn!(request = %r.id, branch = %t, error = ?e.into_response().status(), "the release branch of a change request could not be read");
+        unreadable = true;
+    }
+    let head = if unreadable { None } else { head };
     let approvals = match (v, head) {
         (Some(v), Some(h)) if target.is_some() && !unreadable => {
             r.approvals(v, h, &verifier(st, p))
@@ -259,6 +302,7 @@ fn now_of(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_json(
     st: &AppState,
     p: &Principal,
@@ -267,8 +311,9 @@ fn request_json(
     r: &ChangeRequest,
     v: Option<&Vocabulary>,
     events: bool,
+    deadline: Option<Instant>,
 ) -> J {
-    let n = now_of(st, p, ds, r, v);
+    let n = now_of(st, p, ds, r, v, deadline);
     let mut j = json!({
         "id": r.id,
         "vocabulary": r.vocabulary,
@@ -316,24 +361,25 @@ fn find(
         .find(|r| r.id == id && r.dataset_id == of_dataset(ds))
         .cloned()
         .ok_or_else(|| no_request(id))?;
-    if !sees_request(p, name, ds, &r)? {
+    let v = vocabulary_of(&b, &r).cloned();
+    if !sees_request(p, name, ds, &r, v.as_ref())? {
         return Err(no_request(id));
     }
-    let v = vocabulary_of(&b, &r).cloned();
     Ok((r, v))
 }
 
-/// The vocabulary of request `r`.
+/// The vocabulary of request `r`, bound to the same release branch incarnation.
 fn vocabulary_of<'a>(b: &'a Body, r: &ChangeRequest) -> Option<&'a Vocabulary> {
-    b.vocabularies
-        .iter()
-        .find(|v| v.id == r.vocabulary && v.dataset_id == r.dataset_id)
+    b.vocabularies.iter().find(|v| {
+        v.id == r.vocabulary && v.dataset_id == r.dataset_id && v.branch_id == r.target_id
+    })
 }
 
 /// Settle a merge intent that no merge of this process holds: a crash between a merge
-/// commit and the request's update. The request is merged when the source still stands
-/// at the merged head and the target already holds it; otherwise the intent goes.
-fn reconcile(st: &AppState, ds: &Dataset, id: &str) -> ApiResult<()> {
+/// commit and the request's update, or an inline refusal. The request is merged iff the
+/// release branch now descends from `(source_id, m.head)` and the admission baseline did
+/// not. A transient lookup failure keeps the intent and returns `503`.
+fn reconcile(st: &AppState, ds: &Dataset, id: &str, inline: bool) -> ApiResult<()> {
     let b = st.governance.read()?;
     let Some(r) = b.requests.iter().find(|r| r.id == id) else {
         return Ok(());
@@ -344,21 +390,36 @@ fn reconcile(st: &AppState, ds: &Dataset, id: &str) -> ApiResult<()> {
     if st.governance.merging_here(id) {
         return Ok(());
     }
-    let merged = match (name_of(ds, r.source_id)?, name_of(ds, r.target_id)?) {
-        (Some(s), Some(t)) if head_of(ds, &s)?.0 == m.head => {
-            let o = sparkles::branch::MergeOptions {
-                expect_source: Some(m.head),
-                deadline: Some(Instant::now() + REQUIREMENT_WAIT),
-                ..Default::default()
-            };
-            ds.store
-                .preview_merge(&s, &t, &o)
-                .map(|rep| rep.up_to_date)
-                .unwrap_or(false)
-        }
-        _ => false,
+    let unreadable = |what: &str| {
+        err_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "branch-unreadable",
+            format!(
+                "could not verify the release branch's history for change request {id}: {what}"
+            ),
+        )
     };
-    st.governance.update(|b| -> ApiResult<()> {
+    let merged =
+        match name_of(ds, r.target_id).map_err(|_| unreadable("branch table unavailable"))? {
+            None => false,
+            Some(t) => {
+                let (target_head, _) =
+                    head_of_until(ds, &t, &write_options()).map_err(|_| unreadable(&t))?;
+                let descends = ds
+                    .store
+                    .descends_from(
+                        r.target_id,
+                        target_head,
+                        sparkles::branch::CommitRef {
+                            branch_id: r.source_id,
+                            seq: m.head,
+                        },
+                    )
+                    .map_err(|e| unreadable(&e.to_string()))?;
+                !m.baseline && descends
+            }
+        };
+    st.governance.update_terminal(|b| -> ApiResult<()> {
         let Some(r) = b.requests.iter_mut().find(|r| r.id == id) else {
             return Ok(());
         };
@@ -370,7 +431,11 @@ fn reconcile(st: &AppState, ds: &Dataset, id: &str) -> ApiResult<()> {
             r.status = Status::Merged;
             let mut e = Event::new(EventKind::Merged, &m.by);
             e.head = Some(m.head);
-            e.body = Some("recorded after a restart: the merge commit is not known".into());
+            e.body = Some(if inline {
+                "recorded from the release branch's history".into()
+            } else {
+                "recorded after a restart: the merge commit is not known".into()
+            });
             push_event(r, e)?;
         }
         Ok(())
@@ -382,7 +447,7 @@ fn settle(st: &AppState, ds: &Dataset, r: &ChangeRequest) -> ApiResult<ChangeReq
     if r.merging.is_none() {
         return Ok(r.clone());
     }
-    reconcile(st, ds, &r.id)?;
+    reconcile(st, ds, &r.id, false)?;
     let b = st.governance.read()?;
     let r = b
         .requests
@@ -408,7 +473,7 @@ async fn list_vocabularies(
 ) -> ApiResult<Json<J>> {
     blocking(move || {
         let ds = main_dataset(&st, &name)?;
-        if p.level(&name).is_none() {
+        if p.level_any_branch(&name).is_none() {
             return Err(err_code(
                 StatusCode::NOT_FOUND,
                 "no-such-dataset",
@@ -510,11 +575,20 @@ async fn put_vocabulary(
     let body: VocabularyBody =
         serde_json::from_slice(&body).map_err(|e| bad(format!("invalid request body: {e}")))?;
     blocking(move || {
+        // Take the requirement lock before acquiring `Arc<Dataset>` so waiters never
+        // stall a restore drain.
+        let _req = st.governance.lock_requirement();
         let ds = main_dataset(&st, &name)?;
         if st.auth.is_none() {
             return Err(conflict(
                 "governance-needs-auth",
                 "vocabulary roles need authentication: without it every caller is the server's operator, who cannot approve its own change requests",
+            ));
+        }
+        if st.governance.is_persistent() && ds.kind != crate::state::DbType::Persistent {
+            return Err(conflict(
+                "governance-needs-persistence",
+                "in-memory datasets do not keep their identity across restarts and cannot be governed on a persistent server",
             ));
         }
         if !valid_id(&id) {
@@ -528,8 +602,9 @@ async fn put_vocabulary(
             .governance
             .read()?
             .vocabularies
-            .into_iter()
-            .find(|v| v.id == id && v.dataset_id == did);
+            .iter()
+            .find(|v| v.id == id && v.dataset_id == did)
+            .cloned();
         let branch = match (&existing, &body.branch) {
             (Some(v), b) => {
                 let live = name_of(&ds, v.branch_id)?.ok_or_else(|| {
@@ -584,6 +659,32 @@ async fn put_vocabulary(
                 format!("branch {branch} is not protected; protect it before governing it"),
             ));
         }
+        // Check conflicts before setting the core flag so a refused PUT does not leave
+        // the requirement set on an ungoverned branch.
+        {
+            let cur = st.governance.read()?;
+            if cur
+                .vocabularies
+                .iter()
+                .any(|v| v.id != id && v.dataset_id == did && v.branch_id == info.id)
+            {
+                return Err(conflict(
+                    "vocabulary-exists",
+                    format!("branch {branch} of /{name} is governed by another vocabulary"),
+                ));
+            }
+            if cur.requests.iter().any(|r| {
+                r.vocabulary == id
+                    && r.dataset_id == did
+                    && r.target_id == info.id
+                    && r.merging.is_some()
+            }) {
+                return Err(conflict(
+                    "merge-in-progress",
+                    format!("a change request of vocabulary {id} is being merged"),
+                ));
+            }
+        }
         // The requirement first: a vocabulary is never recorded on a branch that still
         // takes merges without change requests.
         ds.store
@@ -599,10 +700,12 @@ async fn put_vocabulary(
                     format!("branch {branch} of /{name} is governed by another vocabulary"),
                 ));
             }
-            if b.requests
-                .iter()
-                .any(|r| r.vocabulary == id && r.dataset_id == did && r.merging.is_some())
-            {
+            if b.requests.iter().any(|r| {
+                r.vocabulary == id
+                    && r.dataset_id == did
+                    && r.target_id == info.id
+                    && r.merging.is_some()
+            }) {
                 return Err(conflict(
                     "merge-in-progress",
                     format!("a change request of vocabulary {id} is being merged"),
@@ -691,26 +794,47 @@ async fn delete_vocabulary(
 ) -> ApiResult<StatusCode> {
     writable(&st)?;
     blocking(move || {
+        // Take the requirement lock before acquiring `Arc<Dataset>` so waiters never
+        // stall a restore drain.
+        let _req = st.governance.lock_requirement();
         let ds = main_dataset(&st, &name)?;
         let did = of_dataset(&ds);
         let v = st
             .governance
             .read()?
             .vocabularies
-            .into_iter()
+            .iter()
             .find(|v| v.id == id && v.dataset_id == did)
+            .cloned()
             .ok_or_else(|| no_vocabulary(&id))?;
         if !sees_vocabulary(&p, &name, &ds, &v)? {
             return Err(no_vocabulary(&id));
         }
         let branch = name_of(&ds, v.branch_id)?;
-        let at = branch.clone().unwrap_or_else(|| MAIN.to_string());
+        let at = branch
+            .clone()
+            .unwrap_or_else(|| {
+                if v.branch.is_empty() {
+                    MAIN.to_string()
+                } else {
+                    v.branch.clone()
+                }
+            });
         check(&p, &name, &at, Level::Admin, None)?;
         whole(&p, &name, &at)?;
-        st.governance.update(|b| -> ApiResult<()> {
+        let still_governed = st.governance.update_terminal(|b| -> ApiResult<bool> {
+            let Some(cur) = b
+                .vocabularies
+                .iter()
+                .find(|x| x.id == id && x.dataset_id == did)
+            else {
+                return Err(no_vocabulary(&id));
+            };
+            let branch_id = cur.branch_id;
             if b.requests.iter().any(|r| {
                 r.vocabulary == id
                     && r.dataset_id == did
+                    && r.target_id == branch_id
                     && (r.status.open() || r.merging.is_some())
             }) {
                 return Err(conflict(
@@ -720,9 +844,13 @@ async fn delete_vocabulary(
             }
             b.vocabularies
                 .retain(|v| !(v.id == id && v.dataset_id == did));
-            Ok(())
+            Ok(b.vocabularies
+                .iter()
+                .any(|x| x.dataset_id == did && x.branch_id == branch_id))
         })?;
-        if let Some(branch) = &branch {
+        if !still_governed
+            && let Some(branch) = &branch
+        {
             ds.store
                 .set_change_requests(branch, false, Some(v.branch_id), &write_options())
                 .map_err(|e| {
@@ -770,8 +898,9 @@ async fn list_requests(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<J>> {
     blocking(move || {
+        let deadline = Instant::now() + LIST_BUDGET;
         let ds = main_dataset(&st, &name)?;
-        if p.level(&name).is_none() {
+        if p.level_any_branch(&name).is_none() {
             return Err(err_code(
                 StatusCode::NOT_FOUND,
                 "no-such-dataset",
@@ -802,7 +931,6 @@ async fn list_requests(
                 .map_or(rs.len(), |i| i + 1),
             None => 0,
         };
-        let deadline = Instant::now() + LIST_BUDGET;
         let mut out = Vec::new();
         let mut next = None;
         let mut partial = false;
@@ -813,12 +941,12 @@ async fn list_requests(
                 partial = true;
                 break;
             }
+            let v = vocabulary_of(&b, r);
             // a request whose visibility cannot be decided is left out
-            if !sees_request(&p, &name, &ds, r).unwrap_or(false) {
+            if !sees_request(&p, &name, &ds, r, v).unwrap_or(false) {
                 continue;
             }
-            let v = vocabulary_of(&b, r);
-            let j = request_json(&st, &p, &name, &ds, r, v, false);
+            let j = request_json(&st, &p, &name, &ds, r, v, false, Some(deadline));
             let state = j["state"].as_str().unwrap_or("");
             let keep = match q.state.as_deref() {
                 None => true,
@@ -851,8 +979,16 @@ async fn get_request(
     blocking(move || {
         let ds = main_dataset(&st, &name)?;
         let (r, _) = find(&st, &p, &ds, &name, &id)?;
-        if r.merging.is_some() && !st.read_only {
-            reconcile(&st, &ds, &id)?;
+        if r.merging.is_some()
+            && !st.read_only
+            && let Err(e) = reconcile(&st, &ds, &id, false)
+        {
+            tracing::warn!(
+                dataset = %name,
+                request = %id,
+                status = %e.into_response().status(),
+                "could not reconcile a change request's merge intent during read"
+            );
         }
         let (r, v) = find(&st, &p, &ds, &name, &id)?;
         Ok(Json(request_json(
@@ -863,6 +999,7 @@ async fn get_request(
             &r,
             v.as_ref(),
             true,
+            None,
         )))
     })
     .await
@@ -915,8 +1052,9 @@ async fn create_request(
             .governance
             .read()?
             .vocabularies
-            .into_iter()
+            .iter()
             .find(|v| v.id == body.vocabulary && v.dataset_id == did)
+            .cloned()
             .ok_or_else(|| no_vocabulary(&body.vocabulary))?;
         if !sees_vocabulary(&p, &name, &ds, &v)? {
             return Err(no_vocabulary(&body.vocabulary));
@@ -949,6 +1087,7 @@ async fn create_request(
             dataset_id: did,
             source: body.source.clone(),
             source_id,
+            target: target.clone(),
             target_id: v.branch_id,
             title: body.title.trim().to_string(),
             description: body.description,
@@ -964,27 +1103,54 @@ async fn create_request(
             merging: None,
         };
         push_event(&mut r, Event::new(EventKind::Created, &me))?;
-        let r = st.governance.update(|b| -> ApiResult<ChangeRequest> {
-            if b.requests.iter().any(|x| {
-                x.dataset_id == r.dataset_id
-                    && x.vocabulary == r.vocabulary
-                    && x.source_id == r.source_id
-                    && x.status.open()
-            }) {
-                return Err(conflict(
-                    "change-request-exists",
-                    format!(
-                        "branch {} already has an open change request on {}",
-                        r.source, r.vocabulary
-                    ),
-                ));
-            }
-            b.requests.push(r.clone());
-            Ok(r)
-        })?;
+        let (r, v) = st
+            .governance
+            .update(|b| -> ApiResult<(ChangeRequest, Vocabulary)> {
+                let v_cur = b
+                    .vocabularies
+                    .iter()
+                    .find(|x| x.id == r.vocabulary && x.dataset_id == did)
+                    .ok_or_else(|| no_vocabulary(&r.vocabulary))?;
+                if v_cur.branch_id != r.target_id {
+                    return Err(conflict(
+                        "vocabulary-changed",
+                        format!(
+                            "vocabulary {} was rebound to another branch; read it again",
+                            r.vocabulary
+                        ),
+                    ));
+                }
+                if !holds(&p, v_cur, Role::Editor) {
+                    return Err(forbidden(
+                        "vocabulary-role-required",
+                        format!(
+                            "opening a change request on {} needs the editor role",
+                            v_cur.id
+                        ),
+                    ));
+                }
+                if b.requests.iter().any(|x| {
+                    x.dataset_id == r.dataset_id
+                        && x.vocabulary == r.vocabulary
+                        && x.target_id == r.target_id
+                        && x.source_id == r.source_id
+                        && x.status.open()
+                }) {
+                    return Err(conflict(
+                        "change-request-exists",
+                        format!(
+                            "branch {} already has an open change request on {}",
+                            r.source, r.vocabulary
+                        ),
+                    ));
+                }
+                let v_out = v_cur.clone();
+                b.requests.push(r.clone());
+                Ok((r, v_out))
+            })?;
         Ok((
             StatusCode::CREATED,
-            Json(request_json(&st, &p, &name, &ds, &r, Some(&v), true)),
+            Json(request_json(&st, &p, &name, &ds, &r, Some(&v), true, None)),
         )
             .into_response())
     })
@@ -1011,97 +1177,192 @@ async fn patch_request(
     writable(&st)?;
     let body: PatchBody =
         serde_json::from_slice(&body).map_err(|e| bad(format!("invalid request body: {e}")))?;
+    if let Some(t) = &body.title {
+        check_text(t, "")?;
+    }
+    if let Some(d) = &body.description {
+        check_text("x", d)?;
+    }
     blocking(move || {
         let ds = main_dataset(&st, &name)?;
         let me = who(&p)?;
-        let (r, v) = find(&st, &p, &ds, &name, &id)?;
+        let (r, _) = find(&st, &p, &ds, &name, &id)?;
         let r = settle(&st, &ds, &r)?;
-        let v = v.ok_or_else(|| no_vocabulary(&r.vocabulary))?;
-        // the author acts through write on the source (the release branch once the
-        // source is gone), an approver through write on the release branch
-        let source = name_of(&ds, r.source_id)?;
-        let target = name_of(&ds, r.target_id)?.unwrap_or_else(|| MAIN.to_string());
-        let author_access = match &source {
-            Some(s) => writes_source(&p, &name, s),
-            None => writes_release(&p, &name, &target),
-        };
-        let approver_access = writes_release(&p, &name, &target);
-        let author = r.author == me && holds(&p, &v, Role::Editor);
-        let approver = holds(&p, &v, Role::Approver);
-        let rejecting = body.status == Some(Status::Rejected) && body.status != Some(r.status);
-        match (author, approver && rejecting) {
-            (true, true) => {
-                if author_access.is_err() {
-                    approver_access?;
-                }
-            }
-            (true, false) => author_access?,
-            (false, true) => approver_access?,
-            // refused below with the role it needs
-            (false, false) => {}
-        }
-        if (body.title.is_some() || body.description.is_some()) && !author {
-            return Err(forbidden(
-                "vocabulary-role-required",
-                "only the request's author, while an editor, changes its title and description",
-            ));
-        }
-        if let Some(s) = body.status {
-            let allowed = match (r.status, s) {
-                (Status::Draft, Status::Review) | (Status::Review, Status::Draft) => author,
-                (Status::Draft | Status::Review, Status::Rejected) => author || approver,
-                (a, b) if a == b => true,
-                _ => {
+        let did = of_dataset(&ds);
+        let source_branch =
+            name_of(&ds, r.source_id)?.or_else(|| (!r.source.is_empty()).then(|| r.source.clone()));
+        let target_branch =
+            name_of(&ds, r.target_id)?.or_else(|| (!r.target.is_empty()).then(|| r.target.clone()));
+        let terminal = body.status == Some(Status::Rejected);
+        let (r, v) = st.governance.update_maybe(
+            terminal,
+            |b| -> ApiResult<((ChangeRequest, Vocabulary), bool)> {
+                let x = b
+                    .requests
+                    .iter()
+                    .find(|x| x.id == id && x.dataset_id == did)
+                    .ok_or_else(|| no_request(&id))?;
+                if x.merging.is_some() {
                     return Err(conflict(
-                        "invalid-transition",
-                        format!("a change request moves from {:?} to {s:?} only through a merge or not at all", r.status),
+                        "merge-in-progress",
+                        format!("change request {id} is being merged"),
                     ));
                 }
-            };
-            if !allowed {
-                return Err(forbidden(
-                    "vocabulary-role-required",
-                    "the author moves its request between draft and review; the author or an approver rejects it",
-                ));
-            }
-        }
-        let title = body.title.clone().unwrap_or_else(|| r.title.clone());
-        let description = body.description.clone().unwrap_or_else(|| r.description.clone());
-        check_text(&title, &description)?;
-        let r = st.governance.update(|b| -> ApiResult<ChangeRequest> {
-            let x = b
-                .requests
-                .iter_mut()
-                .find(|x| x.id == id)
-                .ok_or_else(|| no_request(&id))?;
-            if x.merging.is_some() {
-                return Err(conflict("merge-in-progress", format!("change request {id} is being merged")));
-            }
-            if x.status != r.status {
-                return Err(conflict("request-changed", "the request changed meanwhile; read it again"));
-            }
-            if !x.status.open() {
-                return Err(conflict(
-                    "change-request-closed",
-                    format!("change request {id} is closed"),
-                ));
-            }
-            if body.title.is_some() || body.description.is_some() {
-                x.title = title.trim().to_string();
-                x.description = description;
-                push_event(x, Event::new(EventKind::Edited, &me))?;
-            }
-            if let Some(s) = body.status
-                && s != x.status
-            {
-                x.status = s;
-                let mut e = Event::new(EventKind::Status, &me);
-                e.status = Some(s);
-                push_event(x, e)?;
-            }
-            Ok(x.clone())
-        })?;
-        Ok(Json(request_json(&st, &p, &name, &ds, &r, Some(&v), true)))
+                let v = vocabulary_of(b, x)
+                    .cloned()
+                    .ok_or_else(|| no_vocabulary(&x.vocabulary))?;
+                let tgt = target_branch
+                    .as_deref()
+                    .or_else(|| (!v.branch.is_empty()).then_some(v.branch.as_str()));
+                let source_access = || match source_branch.as_deref() {
+                    Some(s) => writes_source(&p, &name, s),
+                    None => Err(forbidden(
+                        "vocabulary-role-required",
+                        "the source branch name is unknown",
+                    )),
+                };
+                let release_access = || match tgt {
+                    Some(t) => writes_release(&p, &name, t),
+                    None => Err(forbidden(
+                        "vocabulary-role-required",
+                        "the release branch name is unknown",
+                    )),
+                };
+                let is_author = x.author == me && holds(&p, &v, Role::Editor);
+                let is_approver = holds(&p, &v, Role::Approver);
+                let editing = body.title.is_some() || body.description.is_some();
+
+                // Authorize each supplied field independently against the locked record.
+                if editing {
+                    if !is_author {
+                        return Err(forbidden(
+                            "vocabulary-role-required",
+                            "only the request's author, while an editor, changes its title and description",
+                        ));
+                    }
+                    source_access()?;
+                }
+                if let Some(s) = body.status {
+                    match (x.status, s) {
+                        (Status::Draft, Status::Review) | (Status::Review, Status::Draft) => {
+                            if !is_author {
+                                return Err(forbidden(
+                                    "vocabulary-role-required",
+                                    "the author moves its request between draft and review; the author or an approver rejects it",
+                                ));
+                            }
+                            source_access()?;
+                        }
+                        (Status::Draft | Status::Review, Status::Rejected) => {
+                            let ok_author = is_author && source_access().is_ok();
+                            let ok_approver = is_approver && release_access().is_ok();
+                            if !ok_author && !ok_approver {
+                                if !is_author && !is_approver {
+                                    return Err(forbidden(
+                                        "vocabulary-role-required",
+                                        "the author moves its request between draft and review; the author or an approver rejects it",
+                                    ));
+                                }
+                                if is_author {
+                                    source_access()?;
+                                } else {
+                                    release_access()?;
+                                }
+                            }
+                        }
+                        (a, b) if a == b => {
+                            let ok_author = is_author && source_access().is_ok();
+                            let ok_approver = is_approver && release_access().is_ok();
+                            if !ok_author && !ok_approver {
+                                if !is_author && !is_approver {
+                                    return Err(forbidden(
+                                        "vocabulary-role-required",
+                                        "only the author or an approver may update a change request",
+                                    ));
+                                }
+                                if is_author {
+                                    source_access()?;
+                                } else {
+                                    release_access()?;
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(conflict(
+                                "invalid-transition",
+                                format!(
+                                    "a change request moves from {:?} to {s:?} only through a merge or not at all",
+                                    x.status
+                                ),
+                            ));
+                        }
+                    }
+                } else if !editing {
+                    let ok_author = is_author && source_access().is_ok();
+                    let ok_approver = is_approver && release_access().is_ok();
+                    if !ok_author && !ok_approver {
+                        if !is_author && !is_approver {
+                            return Err(forbidden(
+                                "vocabulary-role-required",
+                                "only the author or an approver may update a change request",
+                            ));
+                        }
+                        if is_author {
+                            source_access()?;
+                        } else {
+                            release_access()?;
+                        }
+                    }
+                }
+                if !x.status.open() {
+                    return Err(conflict(
+                        "change-request-closed",
+                        format!("change request {id} is closed"),
+                    ));
+                }
+                let x = b
+                    .requests
+                    .iter_mut()
+                    .find(|x| x.id == id && x.dataset_id == did)
+                    .expect("found above");
+                let mut changed = false;
+                if editing {
+                    let next_title = body.title.as_deref().map(|t| t.trim().to_string());
+                    let title_diff = next_title.as_deref().is_some_and(|t| t != x.title);
+                    let desc_diff = body.description.as_deref().is_some_and(|d| d != x.description);
+                    if title_diff || desc_diff {
+                        if let Some(t) = next_title {
+                            x.title = t;
+                        }
+                        if let Some(d) = body.description.clone() {
+                            x.description = d;
+                        }
+                        push_event(x, Event::new(EventKind::Edited, &me))?;
+                        changed = true;
+                    }
+                }
+                if let Some(s) = body.status
+                    && s != x.status
+                {
+                    x.status = s;
+                    let mut e = Event::new(EventKind::Status, &me);
+                    e.status = Some(s);
+                    push_event(x, e)?;
+                    changed = true;
+                }
+                Ok(((x.clone(), v), changed))
+            },
+        )?;
+        Ok(Json(request_json(
+            &st,
+            &p,
+            &name,
+            &ds,
+            &r,
+            Some(&v),
+            true,
+            None,
+        )))
     })
     .await
 }
@@ -1224,11 +1485,11 @@ async fn review(
                 }
             }
         }
-        let r = st.governance.update(|b| -> ApiResult<ChangeRequest> {
+        let (r, v) = st.governance.update(|b| -> ApiResult<(ChangeRequest, Vocabulary)> {
             let x = b
                 .requests
-                .iter_mut()
-                .find(|x| x.id == id)
+                .iter()
+                .find(|x| x.id == id && x.dataset_id == of_dataset(&ds))
                 .ok_or_else(|| no_request(&id))?;
             if x.merging.is_some() {
                 return Err(conflict(
@@ -1242,17 +1503,50 @@ async fn review(
                     "the request changed meanwhile; read it again",
                 ));
             }
+            let v_cur = vocabulary_of(b, x)
+                .cloned()
+                .ok_or_else(|| no_vocabulary(&x.vocabulary))?;
+            let role_cur = reviewing_role(&p, &v_cur);
+            match body.verdict {
+                Verdict::Comment => {
+                    if role_cur.is_none() && !holds(&p, &v_cur, Role::Editor) && x.author != me {
+                        return Err(forbidden(
+                            "vocabulary-role-required",
+                            format!(
+                                "commenting on change requests of {} needs a role of the vocabulary",
+                                v_cur.id
+                            ),
+                        ));
+                    }
+                }
+                _ => {
+                    if role_cur.is_none() {
+                        return Err(forbidden(
+                            "vocabulary-role-required",
+                            format!(
+                                "reviewing change requests of {} needs the reviewer or approver role",
+                                v_cur.id
+                            ),
+                        ));
+                    }
+                }
+            }
+            let x = b
+                .requests
+                .iter_mut()
+                .find(|x| x.id == id && x.dataset_id == of_dataset(&ds))
+                .expect("found above");
             let mut e = Event::new(EventKind::Review, &me);
             e.verdict = Some(body.verdict);
-            e.role = role;
+            e.role = role_cur;
             e.head = Some(head);
-            e.revision = Some(v.revision);
-            if role == Some(Role::Approver) {
-                e.via = entry(&p, &v.approvers);
+            e.revision = Some(v_cur.revision);
+            if role_cur == Some(Role::Approver) {
+                e.via = entry(&p, &v_cur.approvers);
             }
             e.body = body.body.clone().filter(|b| !b.trim().is_empty());
             push_event(x, e)?;
-            Ok(x.clone())
+            Ok((x.clone(), v_cur))
         })?;
         if body.verdict != Verdict::Comment {
             tracing::info!(
@@ -1266,7 +1560,16 @@ async fn review(
                 "a change request was reviewed"
             );
         }
-        Ok(Json(request_json(&st, &p, &name, &ds, &r, Some(&v), true)))
+        Ok(Json(request_json(
+            &st,
+            &p,
+            &name,
+            &ds,
+            &r,
+            Some(&v),
+            true,
+            None,
+        )))
     })
     .await
 }
@@ -1303,6 +1606,17 @@ async fn merge(
             ));
         }
     }
+    let dry_run = match body.get("dryRun") {
+        None | Some(J::Null) => false,
+        Some(J::Bool(b)) => *b,
+        Some(_) => {
+            return Err(err_code(
+                StatusCode::BAD_REQUEST,
+                "invalid-merge",
+                "dryRun must be a boolean",
+            ));
+        }
+    };
     let expect_target = match body.get("expect") {
         None | Some(J::Null) => None,
         Some(J::Object(e)) => {
@@ -1332,7 +1646,7 @@ async fn merge(
                 format!("merging change requests of {} needs the approver role", v.id),
             ));
         }
-        let n = now_of(&st2, &p2, &ds2, &r, Some(&v));
+        let n = now_of(&st2, &p2, &ds2, &r, Some(&v), None);
         if n.unreadable {
             return Err(err_code(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1358,7 +1672,6 @@ async fn merge(
         Ok((r, v, source, target, head))
     })
     .await?;
-    let dry_run = body.get("dryRun").and_then(J::as_bool).unwrap_or(false);
     let mut v_json = json!({
         "source": source,
         "target": target,
@@ -1408,6 +1721,9 @@ async fn merge(
         id,
         me,
         vocabulary: v.id,
+        source_id: r.source_id,
+        target_id: r.target_id,
+        target,
         head,
         headers,
         v_json,
@@ -1444,6 +1760,7 @@ impl Drop for Live {
 /// state change or other merge comes between the decision and the intent: the request
 /// must still be in review with no intent, `p` must still hold the approver role, and
 /// the approvals must hold at `head` under the vocabulary's current revision.
+#[cfg(all(test, feature = "auth"))]
 pub(super) fn admit(
     b: &mut Body,
     st: &AppState,
@@ -1451,6 +1768,21 @@ pub(super) fn admit(
     did: uuid::Uuid,
     id: &str,
     head: u64,
+    by: &str,
+) -> ApiResult<Merging> {
+    admit_with(b, st, p, did, id, head, None, false, by)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_with(
+    b: &mut Body,
+    st: &AppState,
+    p: &Principal,
+    did: uuid::Uuid,
+    id: &str,
+    head: u64,
+    target_head: Option<u64>,
+    baseline: bool,
     by: &str,
 ) -> ApiResult<Merging> {
     let x = b
@@ -1465,7 +1797,19 @@ pub(super) fn admit(
         ));
     }
     let v = vocabulary_of(b, x).ok_or_else(|| no_vocabulary(&x.vocabulary))?;
-    if !holds(p, v, Role::Approver) {
+    // Re-read configured user roles from live auth configuration so role changes made
+    // before admission take effect immediately for the submitting caller too.
+    let caller_is_approver = if let Some(name) = identity(p)
+        .as_deref()
+        .and_then(|me| me.strip_prefix("user:"))
+        && st.auth.is_some()
+    {
+        super::configured_user(st.auth.as_deref(), name)
+            .is_some_and(|live_p| holds(&live_p, v, Role::Approver))
+    } else {
+        holds(p, v, Role::Approver)
+    };
+    if !caller_is_approver {
         return Err(forbidden(
             "vocabulary-role-required",
             format!(
@@ -1488,6 +1832,8 @@ pub(super) fn admit(
         head,
         by: by.to_string(),
         at: super::now(),
+        target: target_head,
+        baseline,
     };
     let x = b
         .requests
@@ -1507,6 +1853,9 @@ struct Merge {
     id: String,
     me: String,
     vocabulary: String,
+    source_id: uuid::Uuid,
+    target_id: uuid::Uuid,
+    target: String,
     head: u64,
     headers: HeaderMap,
     v_json: J,
@@ -1524,22 +1873,47 @@ impl Merge {
             id,
             me,
             vocabulary,
+            source_id,
+            target_id,
+            target,
             head,
             headers,
             v_json,
             op,
             o,
         } = self;
-        let (st2, p2, id2, me2, did) = (
+        let (st2, p2, ds2, id2, me2, target2, did) = (
             st.clone(),
             p.clone(),
+            ds.clone(),
             id.clone(),
             me.clone(),
+            target.clone(),
             of_dataset(&ds),
         );
         let intent = blocking(move || {
-            st2.governance
-                .update(|b| admit(b, &st2, &p2, did, &id2, head, &me2))
+            let (target_head, _) = head_of_until(&ds2, &target2, &write_options())?;
+            let baseline = ds2.store.descends_from(
+                target_id,
+                target_head,
+                sparkles::branch::CommitRef {
+                    branch_id: source_id,
+                    seq: head,
+                },
+            )?;
+            st2.governance.update_terminal(|b| {
+                admit_with(
+                    b,
+                    &st2,
+                    &p2,
+                    did,
+                    &id2,
+                    head,
+                    Some(target_head),
+                    baseline,
+                    &me2,
+                )
+            })
         })
         .await?;
         let res =
@@ -1551,7 +1925,7 @@ impl Merge {
                 // to say, so the intent is settled from it once the live mark is gone.
                 drop(live);
                 let (st3, ds3, id3) = (st.clone(), ds.clone(), id.clone());
-                if let Err(e) = blocking(move || reconcile(&st3, &ds3, &id3)).await {
+                if let Err(e) = blocking(move || reconcile(&st3, &ds3, &id3, true)).await {
                     let status = e.into_response().status();
                     tracing::error!(dataset = %name, request = %id, %status, "the intent of a refused change-request merge was not settled; it is settled when read");
                 }
@@ -1567,7 +1941,7 @@ impl Merge {
         let commit = answer["commit"]["seq"].as_u64();
         let (st4, id4, me4) = (st.clone(), id.clone(), me.clone());
         let saved = blocking(move || {
-            st4.governance.update(|b| -> ApiResult<()> {
+            st4.governance.update_terminal(|b| -> ApiResult<()> {
                 let Some(x) = b.requests.iter_mut().find(|x| x.id == id4) else {
                     return Ok(());
                 };

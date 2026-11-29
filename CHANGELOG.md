@@ -18,8 +18,16 @@ and the caller's role again as it records its intent and runs to its end when th
 goes away. Every change needs write access, approvals through `group:` and `role:`
 entries count only while the membership can be read again, and records are kept by
 dataset identity in `governance.json` format 1 in the data directory. A server without
-authentication governs no branch. The workbench's Change requests page lists and reviews
-them. This completes roadmap item 627.
+authentication governs no branch, and a persistent server refuses to govern an in-memory
+dataset. Branch requirement changes serialize across vocabulary writes, deletions,
+keep-identity restores and server startup, while new-identity in-place restores reclaim
+the retired identity's records. Non-terminal events reserve the final event slot and
+1 KiB per open request below the 16 MiB file ceiling for terminal merges and rejections,
+merge reconciliation checks release-branch ancestry against the admission baseline,
+deleted branches preserve historical read grants, and both `POST /$/merge/{ds}` and
+`POST /$/change-requests/{ds}/{id}/merge` reject non-boolean `dryRun` values with
+`400 invalid-merge`. The workbench's Change requests page lists and reviews them. This
+completes roadmap item 627.
 
 ### Required gate suites on protected branches
 

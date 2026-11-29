@@ -5382,7 +5382,7 @@ impl Store {
     /// [`head_commit`](Self::head_commit), waiting for the writer lock only until `o`
     /// is cancelled or past its deadline (see
     /// [`WriteOptions::check`](crate::guard::WriteOptions::check)).
-    pub(crate) fn head_commit_until(&self, o: &crate::guard::WriteOptions) -> Result<CommitInfo> {
+    pub fn head_commit_until(&self, o: &crate::guard::WriteOptions) -> Result<CommitInfo> {
         if o.cancel.is_none() && o.cancellation.is_none() && o.deadline.is_none() {
             return Ok(self.head_commit());
         }

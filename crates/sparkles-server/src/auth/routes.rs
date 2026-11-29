@@ -1697,6 +1697,8 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
             // check each branch a request names
             let branch_routes = route.starts_with("/$/branches/")
                 || route.starts_with("/$/gate/")
+                || route.starts_with("/$/vocabularies/")
+                || route.starts_with("/$/change-requests/")
                 || route.starts_with("/$/merge/")
                 || route.starts_with("/$/revert/")
                 || route.starts_with("/$/cherry-pick/")

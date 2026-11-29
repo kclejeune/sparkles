@@ -308,3 +308,88 @@ fn a_branch_table_of_a_newer_format_than_5_is_refused() {
     std::fs::write(&file, serde_json::to_vec(&j).unwrap()).unwrap();
     assert!(Store::open(&dir.path().join("ds"), StoreOptions::default()).is_err());
 }
+
+#[test]
+fn descends_from_tracks_merged_commits_after_source_moves_or_goes() {
+    let (_dir, s) = governed();
+    let dev = s.branch("dev").unwrap();
+    let dev_id = dev.branch_id();
+    let fork = dev.head_commit().seq;
+    // at fork point, main already descends from (dev_id, fork) via normalization
+    assert!(
+        s.descends_from(
+            s.branch_id(),
+            s.head_commit().seq,
+            crate::branch::CommitRef {
+                branch_id: dev_id,
+                seq: fork,
+            },
+        )
+        .unwrap()
+    );
+    apply(&dev, "+<urn:c> <urn:p> <urn:x> .");
+    let merged_head = dev.head_commit().seq;
+    assert!(
+        !s.descends_from(
+            s.branch_id(),
+            s.head_commit().seq,
+            crate::branch::CommitRef {
+                branch_id: dev_id,
+                seq: merged_head,
+            },
+        )
+        .unwrap()
+    );
+    s.merge("dev", MAIN, &approved(&s)).unwrap();
+    let main_after = s.head_commit().seq;
+    // advance source past the merged head
+    apply(&dev, "+<urn:d> <urn:p> <urn:y> .");
+    let later_head = dev.head_commit().seq;
+    assert!(
+        s.descends_from(
+            s.branch_id(),
+            main_after,
+            crate::branch::CommitRef {
+                branch_id: dev_id,
+                seq: merged_head,
+            },
+        )
+        .unwrap()
+    );
+    assert!(
+        !s.descends_from(
+            s.branch_id(),
+            main_after,
+            crate::branch::CommitRef {
+                branch_id: dev_id,
+                seq: later_head,
+            },
+        )
+        .unwrap()
+    );
+    // delete source and verify ancestry still holds
+    drop(dev);
+    s.delete_branch("dev", true).unwrap();
+    assert!(
+        s.descends_from(
+            s.branch_id(),
+            s.head_commit().seq,
+            crate::branch::CommitRef {
+                branch_id: dev_id,
+                seq: merged_head,
+            },
+        )
+        .unwrap()
+    );
+    assert!(
+        !s.descends_from(
+            s.branch_id(),
+            s.head_commit().seq,
+            crate::branch::CommitRef {
+                branch_id: dev_id,
+                seq: later_head,
+            },
+        )
+        .unwrap()
+    );
+}

@@ -163,6 +163,9 @@ export type Actions = {
   author: boolean;
 };
 
+/** Whether another page of change requests can be loaded from `next`. */
+export const hasMore = (next: string | null): boolean => next != null;
+
 /**
  * What the caller may try on request `r` as user `me`, from its roles. The server still
  * decides, and its grants may refuse an action these allow.
@@ -171,12 +174,13 @@ export function actions(r: ChangeRequest, me: string | null): Actions {
   const roles = new Set(r.yourRoles);
   const open = (r.status === 'draft' || r.status === 'review') && !r.merging;
   const reviewing = roles.has('reviewer') || roles.has('approver');
-  const author = !!me && r.author === me && roles.has('editor');
+  const isAuthor = !!me && r.author === me;
+  const author = isAuthor && roles.has('editor');
   const inReview = open && r.status === 'review' && !r.sourceGone;
   return {
-    comment: open && (reviewing || roles.has('editor') || author),
+    comment: open && (reviewing || roles.has('editor') || isAuthor),
     review: inReview && reviewing,
-    approve: inReview && reviewing && r.author !== me,
+    approve: inReview && reviewing && r.author !== me && r.sourceHead != null && !r.unreadable,
     merge: r.state === 'approved' && roles.has('approver') && !r.merging,
     reject: open && roles.has('approver'),
     author: open && author,

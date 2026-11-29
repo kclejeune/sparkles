@@ -3480,6 +3480,8 @@ fn run() -> Result<()> {
                 let rt = rt.handle().clone();
                 move |st: &Arc<state::AppState>, stop: &startup::StopFlag| -> Result<()> {
                     after_open(st, stop)?;
+                    stop.check()?;
+                    governance::enforce_all(st);
                     if !no_warm_up {
                         stop.check()?;
                         // the outcome is in the debug log: the server serves either way

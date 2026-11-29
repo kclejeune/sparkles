@@ -146,6 +146,54 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
         ),
     );
     put(
+        "MergePreview",
+        doc(
+            obj(
+                &[
+                    "dryRun",
+                    "dataset",
+                    "datasetId",
+                    "committed",
+                    "wouldCommit",
+                    "outcome",
+                    "head",
+                    "graphs",
+                    "storage",
+                    "merge",
+                ],
+                json!({
+                    "dryRun": boolean(),
+                    "dataset": string(),
+                    "datasetId": string(),
+                    "committed": boolean(),
+                    "wouldCommit": boolean(),
+                    "outcome": string_enum(&["commit", "no-change", "precondition-failed", "rejected", "storage-refused"]),
+                    "head": int(),
+                    "commit": { "oneOf": [any_object("The candidate commit."), { "type": "null" }] },
+                    "graphs": array(obj(
+                        &["graph", "inserted", "deleted"],
+                        json!({
+                            "graph": or_null(string()),
+                            "inserted": int(),
+                            "deleted": int(),
+                        }),
+                    )),
+                    "changes": any_object("Sampled candidate quad changes when `changes` is positive."),
+                    "validation": any_object("Write-guard validation report, when present and visible."),
+                    "precondition": any_object("Precondition outcome, when checked."),
+                    "storage": any_object("Storage quota assessment for the candidate commit."),
+                    "entailments": { "anyOf": [sref("EntailmentDiff"), { "type": "null" }] },
+                    "entailmentsUnavailable": string(),
+                    "code": string(),
+                    "error": string(),
+                    "merge": sref("MergeResult"),
+                }),
+            ),
+            "The write preview of a dry-run merge, with the merge report under `merge`.",
+            a,
+        ),
+    );
+    put(
         "ChangeRequestEvent",
         doc(
             obj(
