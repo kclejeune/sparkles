@@ -2404,7 +2404,12 @@ fn entities_entity_and_inferences_over_remote_server() {
     let dir = d.path();
     std::fs::write(
         dir.join("onto.ttl"),
-        format!("@prefix ex: <http://ex.org/> .\n{INFER_DATA}"),
+        format!(
+            "@prefix ex: <http://ex.org/> .\n\
+             @prefix urn: <https://example.org/ns/> .\n\
+             {INFER_DATA}\n\
+             <urn:item:Professor> a <http://www.w3.org/2002/07/owl#Class> .\n"
+        ),
     )
     .unwrap();
 
@@ -2495,8 +2500,41 @@ fn entities_entity_and_inferences_over_remote_server() {
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(j["total"], 4, "{j}");
+    assert_eq!(j["total"], 5, "{j}");
     assert_eq!(j["next"], 2, "{j}");
+
+    // Existing HTTP clients passing a bare absolute IRI whose scheme matches a configured prefix
+    // (`@prefix urn: <https://example.org/ns/>`) still resolve the exact absolute IRI.
+    {
+        use std::io::{Read as _, Write as _};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = s.write_all(
+            b"GET /$/ontology/onto/entity?iri=urn%3Aitem%3AProfessor HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let mut r = String::new();
+        let _ = s.read_to_string(&mut r);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains("\"iri\":\"urn:item:Professor\""), "{r}");
+    }
+
+    // Remote CLI preserves explicitly angle-bracketed absolute IRI even when `urn:` is a prefix
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "<urn:item:Professor>",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["iri"], "urn:item:Professor", "{j}");
 
     // Remote entity lookup by full IRI, explicitly bracketed IRI, and configured prefixed name
     for target_iri in [
@@ -2631,6 +2669,75 @@ fn entities_entity_and_inferences_over_remote_server() {
         "{j}"
     );
 
+    // Remote summary --inferences, entities --inferences, and check --inferences
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "summary",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entities",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "check",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+            "--profile",
+            "el",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{} {}", out(&o), err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["inferences"]["included"], true, "{j}");
+    assert_eq!(j["inferences"]["stale"], false, "{j}");
+    assert_eq!(j["conforms"], false, "{j}");
+    assert!(
+        j["reports"][0]["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["graph"] == "urn:x-sparkles:inferred"),
+        "{j}"
+    );
+
     // Load an extra triple to make inferences stale, then check remote OFN & entity
     std::fs::write(
         dir.join("extra.ttl"),
@@ -2680,4 +2787,52 @@ fn entities_entity_and_inferences_over_remote_server() {
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(out(&o).contains("inferences: rdfs (stale,"), "{}", out(&o));
+}
+
+#[test]
+fn entities_entity_and_inferences_headerless_remote_ofn() {
+    use std::io::{Read as _, Write as _};
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = "Prefix(:=<http://ex.org/>)\nOntology(<http://ex.org/o>\n  SubClassOf(:Professor :Agent)\n)\n";
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/owl-functional; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "axioms",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--inferences",
+        ],
+    );
+    handle.join().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        err(&o).contains("freshness unavailable"),
+        "expected freshness unavailable on stderr, got: {}",
+        err(&o)
+    );
+    assert!(
+        !err(&o).contains("none included"),
+        "must not claim none included when header is absent: {}",
+        err(&o)
+    );
+    sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable OFN stdout");
 }

@@ -558,11 +558,20 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     )?
                 }
                 None => {
+                    let resolved_iri = if !(iri.starts_with('<') && iri.ends_with('>'))
+                        && !iri.contains("://")
+                        && iri.contains(':')
+                    {
+                        let prefixes = remote_prefixes(&at).unwrap_or_default();
+                        crate::http::ontology::expand_iri_arg(&iri, &prefixes)
+                    } else {
+                        trimmed.to_string()
+                    };
                     let mut q = read.query();
                     if inferences {
                         q.push(("inferences".into(), "true".into()));
                     }
-                    q.push(("iri".into(), iri));
+                    q.push(("iri".into(), resolved_iri));
                     if let Some(k) = kind {
                         q.push(("kind".into(), k));
                     }
@@ -1243,6 +1252,20 @@ fn remote_text(at: &Target, path: &str, query: &[(String, String)]) -> Result<St
 }
 
 #[cfg(feature = "auth")]
+fn remote_prefixes(at: &Target) -> Result<std::collections::BTreeMap<String, String>> {
+    use crate::remote::JsonBody;
+    let (r, ds) = remote(at)?;
+    let req = r.req(reqwest::Method::GET, &format!("/$/prefixes/{ds}"));
+    let j = r.check(req.send(), Some(&ds))?.json_value()?;
+    Ok(j["prefixes"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+        .collect())
+}
+
+#[cfg(feature = "auth")]
 fn remote_get(at: &Target, path: &str, query: &[(String, String)]) -> Result<J> {
     Ok(serde_json::from_str(&remote_text(at, path, query)?)?)
 }
@@ -1288,6 +1311,11 @@ fn remote_text(_: &Target, _: &str, _: &[(String, String)]) -> Result<String> {
 }
 
 #[cfg(not(feature = "auth"))]
+fn remote_prefixes(_: &Target) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(std::collections::BTreeMap::new())
+}
+
+#[cfg(not(feature = "auth"))]
 fn remote_get(_: &Target, _: &str, _: &[(String, String)]) -> Result<J> {
     bail!("--server: built without the remote client (cargo feature \"auth\")")
 }
@@ -1298,9 +1326,10 @@ fn remote_post(_: &Target, _: &str, _: &J) -> Result<J> {
 }
 
 fn format_inferences_header(hdr: Option<&str>) -> String {
-    match hdr {
-        None | Some("none") => "none included".to_string(),
-        Some(h) => h.to_string(),
+    match hdr.map(str::trim) {
+        Some("none") => "none included".to_string(),
+        Some(h) if !h.is_empty() => h.to_string(),
+        _ => "freshness unavailable (server did not send Sparkles-Inferences header)".to_string(),
     }
 }
 

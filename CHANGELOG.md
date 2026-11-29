@@ -8,7 +8,9 @@
 remote servers in text and JSON forms, matching `/$/ontology/{ds}/entities` and
 `/$/ontology/{ds}/entity`. The CLI read commands `summary`, `axioms`, `entities`,
 `entity` and `check` take `--inferences` to include materialized inferences and report
-their freshness, while offline file checks refuse the flag.
+their freshness (on stderr for non-JSON `axioms` output, using the `Sparkles-Inferences`
+header that `GET /$/ontology/{ds}/axioms?format=ofn&inferences=true` now emits), while
+offline file checks refuse the flag.
 
 MCP adds the read-only tools `ontology_entities` and `ontology_entity` in the `explore`
 and `admin` profiles, and `ontology_axioms` (listing mode), `ontology_entities` and

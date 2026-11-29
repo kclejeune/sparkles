@@ -699,6 +699,67 @@ async fn ontology_mcp_budget_empty_page_and_branch_boundary() {
         "branch response exceeded max_bytes: {}",
         serde_json::to_vec(&out).unwrap().len()
     );
+
+    // 3. Exact-fit terminal 1-row page on a non-main branch must succeed at max_bytes == exact_len
+    // and fail with budget-result-bytes at max_bytes == exact_len - 1.
+    let probe_server = writable(McpConfig::default());
+    let probe_ds = probe_server.state.get("t").unwrap();
+    probe_ds
+        .dataset
+        .create_branch("feature-branch", &Default::default())
+        .unwrap();
+    let mut probe_client = Client::start(probe_server);
+    let exact_ents = probe_client
+        .structured(
+            "ontology_entities",
+            json!({"kind": "ObjectProperty", "branch": "feature-branch"}),
+        )
+        .await;
+    assert_eq!(exact_ents["total"], 1, "{exact_ents}");
+    assert_eq!(exact_ents["next"], Value::Null, "{exact_ents}");
+    let exact_len = serde_json::to_vec(&exact_ents).unwrap().len();
+
+    let fit_server = writable(McpConfig {
+        max_bytes: exact_len,
+        ..McpConfig::default()
+    });
+    fit_server
+        .state
+        .get("t")
+        .unwrap()
+        .dataset
+        .create_branch("feature-branch", &Default::default())
+        .unwrap();
+    let mut fit_client = Client::start(fit_server);
+    let ok = fit_client
+        .structured(
+            "ontology_entities",
+            json!({"kind": "ObjectProperty", "branch": "feature-branch"}),
+        )
+        .await;
+    assert_eq!(ok["entities"].as_array().unwrap().len(), 1, "{ok}");
+    assert_eq!(ok["next"], Value::Null, "{ok}");
+    assert_eq!(serde_json::to_vec(&ok).unwrap().len(), exact_len);
+
+    let tight_server = writable(McpConfig {
+        max_bytes: exact_len - 1,
+        ..McpConfig::default()
+    });
+    tight_server
+        .state
+        .get("t")
+        .unwrap()
+        .dataset
+        .create_branch("feature-branch", &Default::default())
+        .unwrap();
+    let mut tight_client = Client::start(tight_server);
+    let (_, err) = tight_client
+        .error(
+            "ontology_entities",
+            json!({"kind": "ObjectProperty", "branch": "feature-branch"}),
+        )
+        .await;
+    assert_eq!(err["code"], "budget-result-bytes", "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -762,6 +823,55 @@ async fn ontology_mcp_respects_enclosing_deadline_and_cancellation() {
         ),
         Ok(_) => panic!("expected cancelled"),
     }
+
+    // Post-open polling: open with clean options, then stop during entities_sorted,
+    // entity_body, and json_bytes_controlled.
+    let ds = server.state.get("t").unwrap();
+    let req = sparkles::handles::ontology::OntologyRequest::default();
+    let opened = ds
+        .dataset
+        .ontology()
+        .open(&req, &Default::default())
+        .unwrap();
+    let renderer = sparkles::owl::ofn::Renderer::new(ds.store.prefixes());
+    let q = sparkles::handles::ontology::wire::EntityQuery {
+        iri: "http://ex.org/Professor".into(),
+        kind: None,
+        assertions: false,
+        limit: 100,
+    };
+    let cancelled_opts = sparkles::sparql::QueryOptions {
+        cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        ..Default::default()
+    };
+    assert!(matches!(
+        sparkles::handles::ontology::wire::entities_sorted(&opened, None, &cancelled_opts),
+        Err(sparkles::Error::Cancelled)
+    ));
+    assert!(matches!(
+        sparkles::handles::ontology::wire::entity_body(
+            "t",
+            &opened,
+            &req,
+            &renderer,
+            &q,
+            &cancelled_opts,
+        ),
+        Err(sparkles::Error::Cancelled)
+    ));
+    let body = sparkles::handles::ontology::wire::entity_body(
+        "t",
+        &opened,
+        &req,
+        &renderer,
+        &q,
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        sparkles::handles::ontology::wire::json_bytes_controlled(&body, &cancelled_opts),
+        Err(sparkles::Error::Cancelled)
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -810,7 +920,13 @@ async fn ontology_mcp_resolves_server_import_targets_with_grants() {
     )
     .unwrap();
 
-    let server = McpServer::new(st, McpConfig::default());
+    let server = McpServer::new(
+        st,
+        McpConfig {
+            allow_update: true,
+            ..McpConfig::default()
+        },
+    );
     let mut c = Client::start(server.clone());
     let ents = c
         .structured("ontology_entities", json!({"kind": "Class"}))
@@ -865,5 +981,35 @@ async fn ontology_mcp_resolves_server_import_targets_with_grants() {
             .iter()
             .any(|e| e["iri"] == "http://ex.org/ImportedClass"),
         "{hidden_ents}"
+    );
+
+    // MCP edits must preserve existing behavior and not load server import_targets:
+    // adding an axiom present only in the mapped import graph still adds it to the asserted graph
+    // (along with auto-declaring ImportedClass locally since the edit did not see the import).
+    let edit_out = c
+        .structured(
+            "ontology_axioms",
+            json!({
+                "add": ["SubClassOf(ex:Professor ex:ImportedClass)"],
+                "provenance": false
+            }),
+        )
+        .await;
+    assert_eq!(edit_out["present"], 0, "{edit_out}");
+    assert!(
+        edit_out["addedAxioms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["ofn"] == "SubClassOf(ex:Professor ex:ImportedClass)"),
+        "{edit_out}"
+    );
+    assert!(
+        edit_out["declared"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d == "Class(ex:ImportedClass)"),
+        "{edit_out}"
     );
 }

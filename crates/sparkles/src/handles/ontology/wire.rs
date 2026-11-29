@@ -513,26 +513,39 @@ pub fn diff_lines(d: &OntologyDiff, limit: usize, r: &Renderer) -> String {
 // ------------------------------------------------------------- entities ------
 
 /// Collect and sort the entities of `kinds` (every kind when `None`), polling `opts`
-/// for cancellation and deadline expiration.
+/// for cancellation and deadline expiration throughout scanning and ordering.
 pub fn entities_sorted(
     o: &Opened,
     kinds: Option<&BTreeSet<EntityKind>>,
     opts: &QueryOptions,
 ) -> Result<Vec<Entity>> {
-    let mut all: Vec<Entity> = Vec::new();
-    for k in EntityKind::ALL {
-        super::check(opts)?;
-        if kinds.is_none_or(|ks| ks.contains(&k)) {
-            for (i, e) in o.ontology.entities(k).into_iter().enumerate() {
-                if i & 1023 == 0 {
-                    super::check(opts)?;
-                }
-                all.push(e);
+    super::check(opts)?;
+    let mut ordered: BTreeSet<(sparkles_owl::Iri, EntityKind)> = BTreeSet::new();
+    let lenient = o.ontology.mode == sparkles_owl::Mode::Lenient;
+    let sources = o
+        .ontology
+        .typing
+        .declared
+        .iter()
+        .chain(o.ontology.typing.inferred.iter().filter(|_| lenient));
+    for (idx, (iri, mask)) in sources.enumerate() {
+        if idx & 255 == 0 {
+            super::check(opts)?;
+        }
+        for k in EntityKind::ALL {
+            if mask.has(k) && kinds.is_none_or(|ks| ks.contains(&k)) {
+                ordered.insert((sparkles_owl::iri(iri.as_str()), k));
             }
         }
     }
     super::check(opts)?;
-    all.sort_by(|a, b| (a.iri(), a.kind()).cmp(&(b.iri(), b.kind())));
+    let mut all = Vec::with_capacity(ordered.len());
+    for (idx, (iri, k)) in ordered.into_iter().enumerate() {
+        if idx & 255 == 0 {
+            super::check(opts)?;
+        }
+        all.push(Entity::of_kind(k, iri));
+    }
     super::check(opts)?;
     Ok(all)
 }
@@ -646,17 +659,65 @@ pub fn entity_body(
             "the ontology neither declares nor uses <{iri}> as an entity"
         )));
     }
-    let ces = |v: Vec<ClassExpression>| -> J { v.iter().map(|c| ce_json(c, r)).collect() };
-    let opes =
-        |v: Vec<ObjectPropertyExpression>| -> J { v.iter().map(|p| ope_json(p, r)).collect() };
-    let iris = |v: Vec<sparkles_owl::Iri>| -> J { v.iter().map(|i| J::from(i.as_str())).collect() };
+    let ces = |v: Vec<ClassExpression>| -> Result<J> {
+        let mut out = Vec::with_capacity(v.len());
+        for (i, c) in v.iter().enumerate() {
+            if i & 255 == 0 {
+                super::check(opts)?;
+            }
+            out.push(ce_json(c, r));
+        }
+        Ok(J::Array(out))
+    };
+    let opes = |v: Vec<ObjectPropertyExpression>| -> Result<J> {
+        let mut out = Vec::with_capacity(v.len());
+        for (i, p) in v.iter().enumerate() {
+            if i & 255 == 0 {
+                super::check(opts)?;
+            }
+            out.push(ope_json(p, r));
+        }
+        Ok(J::Array(out))
+    };
+    let iris = |v: Vec<sparkles_owl::Iri>| -> Result<J> {
+        let mut out = Vec::with_capacity(v.len());
+        for (i, x) in v.iter().enumerate() {
+            if i & 255 == 0 {
+                super::check(opts)?;
+            }
+            out.push(J::from(x.as_str()));
+        }
+        Ok(J::Array(out))
+    };
     let mut truncated = false;
     let mut j = opened_json(name, o, req);
     j["iri"] = json!(iri);
     j["kinds"] = json!(kinds.iter().map(|k| k.name()).collect::<Vec<_>>());
     super::check(opts)?;
-    let mut labels = Vec::new();
-    for (i, l) in onto.labels(iri).iter().enumerate() {
+    let mut raw_labels: BTreeSet<sparkles_owl::Literal> = BTreeSet::new();
+    let mut raw_annotations: BTreeSet<sparkles_owl::Annotation> = BTreeSet::new();
+    for (i, ax) in onto.axiom_set().enumerate() {
+        if i & 255 == 0 {
+            super::check(opts)?;
+        }
+        if let AxiomKind::AnnotationAssertion(p, sparkles_owl::AnnotationSubject::Iri(s), v) =
+            &ax.kind
+            && s.as_str() == iri
+        {
+            if p.as_str() == "http://www.w3.org/2000/01/rdf-schema#label"
+                && let sparkles_owl::AnnotationValue::Literal(l) = v
+            {
+                raw_labels.insert(l.clone());
+            }
+            raw_annotations.insert(sparkles_owl::Annotation {
+                property: p.clone(),
+                value: v.clone(),
+                annotations: ax.annotations.clone(),
+            });
+        }
+    }
+    let mut labels = Vec::with_capacity(raw_labels.len());
+    for (i, l) in raw_labels.iter().enumerate() {
         if i & 255 == 0 {
             super::check(opts)?;
         }
@@ -664,8 +725,8 @@ pub fn entity_body(
     }
     j["labels"] = J::Array(labels);
     super::check(opts)?;
-    let mut annotations = Vec::new();
-    for (i, a) in onto.annotations(iri).iter().enumerate() {
+    let mut annotations = Vec::with_capacity(raw_annotations.len());
+    for (i, a) in raw_annotations.iter().enumerate() {
         if i & 255 == 0 {
             super::check(opts)?;
         }
@@ -694,36 +755,82 @@ pub fn entity_body(
                 if q.assertions {
                     o.instances(&c, opts, |i, _| Ok(each(i)))?;
                 } else {
-                    for i in onto.instances(&c) {
+                    for (idx, i) in onto.instances(&c).into_iter().enumerate() {
+                        if idx & 255 == 0 {
+                            super::check(opts)?;
+                        }
                         if !each(i) {
                             break;
                         }
                     }
                 }
-                j["class"] = json!({
-                    "superClasses": ces(onto.super_classes(&c)),
-                    "subClasses": ces(onto.sub_classes(&c)),
-                    "equivalentClasses": ces(onto.equivalent_classes(&c)),
-                    "disjointClasses": ces(onto.disjoint_classes(&c)),
-                    "disjointUnions": onto.disjoint_unions(&c).into_iter().map(|cs| ces(cs.into_iter().collect())).collect::<Vec<_>>(),
-                    "keys": onto.keys(&c).into_iter().map(|(ps, ds)| json!({
-                        "objectProperties": opes(ps.into_iter().collect()),
+                super::check(opts)?;
+                let super_classes = ces(onto.super_classes(&c))?;
+                super::check(opts)?;
+                let sub_classes = ces(onto.sub_classes(&c))?;
+                super::check(opts)?;
+                let equivalent_classes = ces(onto.equivalent_classes(&c))?;
+                super::check(opts)?;
+                let disjoint_classes = ces(onto.disjoint_classes(&c))?;
+                super::check(opts)?;
+                let mut disjoint_unions = Vec::new();
+                for cs in onto.disjoint_unions(&c) {
+                    super::check(opts)?;
+                    disjoint_unions.push(ces(cs.into_iter().collect())?);
+                }
+                super::check(opts)?;
+                let mut keys = Vec::new();
+                for (ps, ds) in onto.keys(&c) {
+                    super::check(opts)?;
+                    keys.push(json!({
+                        "objectProperties": opes(ps.into_iter().collect())?,
                         "dataProperties": ds.iter().map(|d| d.as_str()).collect::<Vec<_>>(),
-                    })).collect::<Vec<_>>(),
+                    }));
+                }
+                j["class"] = json!({
+                    "superClasses": super_classes,
+                    "subClasses": sub_classes,
+                    "equivalentClasses": equivalent_classes,
+                    "disjointClasses": disjoint_classes,
+                    "disjointUnions": disjoint_unions,
+                    "keys": keys,
                     "instances": instances,
                 });
             }
             EntityKind::ObjectProperty => {
                 let p = sparkles_owl::ObjectProperty::new(iri);
+                let domains = ces(onto.object_property_domains(&p))?;
+                super::check(opts)?;
+                let ranges = ces(onto.object_property_ranges(&p))?;
+                super::check(opts)?;
+                let super_props = opes(onto.super_object_properties(&p))?;
+                super::check(opts)?;
+                let sub_props: Vec<J> = onto
+                    .sub_object_properties(&p)
+                    .iter()
+                    .map(|x| sub_ope_json(x, r))
+                    .collect();
+                super::check(opts)?;
+                let eq_props = opes(onto.equivalent_object_properties(&p))?;
+                super::check(opts)?;
+                let disj_props = opes(onto.disjoint_object_properties(&p))?;
+                super::check(opts)?;
+                let inv_props = opes(onto.inverse_object_properties(&p))?;
+                super::check(opts)?;
+                let chars: Vec<&str> = onto
+                    .object_property_characteristics(&p)
+                    .iter()
+                    .map(|t| t.name())
+                    .collect();
                 j["objectProperty"] = json!({
-                    "domains": ces(onto.object_property_domains(&p)),
-                    "ranges": ces(onto.object_property_ranges(&p)),
-                    "superProperties": opes(onto.super_object_properties(&p)),
-                    "subProperties": onto.sub_object_properties(&p).iter().map(|x| sub_ope_json(x, r)).collect::<Vec<_>>(),
-                    "equivalentProperties": opes(onto.equivalent_object_properties(&p)),
-                    "disjointProperties": opes(onto.disjoint_object_properties(&p)),
-                    "inverseProperties": opes(onto.inverse_object_properties(&p)),
-                    "characteristics": onto.object_property_characteristics(&p).iter().map(|t| t.name()).collect::<Vec<_>>(),
+                    "domains": domains,
+                    "ranges": ranges,
+                    "superProperties": super_props,
+                    "subProperties": sub_props,
+                    "equivalentProperties": eq_props,
+                    "disjointProperties": disj_props,
+                    "inverseProperties": inv_props,
+                    "characteristics": chars,
                 });
             }
             EntityKind::DataProperty => {
@@ -731,14 +838,31 @@ pub fn entity_body(
                 let dps = |v: Vec<sparkles_owl::DataProperty>| -> J {
                     v.iter().map(|d| J::from(d.as_str())).collect()
                 };
+                let domains = ces(onto.data_property_domains(&p))?;
+                super::check(opts)?;
+                let ranges: Vec<J> = onto
+                    .data_property_ranges(&p)
+                    .iter()
+                    .map(|d| dr_json(d, r))
+                    .collect();
+                super::check(opts)?;
+                let super_props = dps(onto.super_data_properties(&p));
+                super::check(opts)?;
+                let sub_props = dps(onto.sub_data_properties(&p));
+                super::check(opts)?;
+                let eq_props = dps(onto.equivalent_data_properties(&p));
+                super::check(opts)?;
+                let disj_props = dps(onto.disjoint_data_properties(&p));
+                super::check(opts)?;
+                let functional = onto.is_functional_data_property(&p);
                 j["dataProperty"] = json!({
-                    "domains": ces(onto.data_property_domains(&p)),
-                    "ranges": onto.data_property_ranges(&p).iter().map(|d| dr_json(d, r)).collect::<Vec<_>>(),
-                    "superProperties": dps(onto.super_data_properties(&p)),
-                    "subProperties": dps(onto.sub_data_properties(&p)),
-                    "equivalentProperties": dps(onto.equivalent_data_properties(&p)),
-                    "disjointProperties": dps(onto.disjoint_data_properties(&p)),
-                    "functional": onto.is_functional_data_property(&p),
+                    "domains": domains,
+                    "ranges": ranges,
+                    "superProperties": super_props,
+                    "subProperties": sub_props,
+                    "equivalentProperties": eq_props,
+                    "disjointProperties": disj_props,
+                    "functional": functional,
                 });
             }
             EntityKind::AnnotationProperty => {
@@ -746,11 +870,18 @@ pub fn entity_body(
                 let aps = |v: Vec<sparkles_owl::AnnotationProperty>| -> J {
                     v.iter().map(|d| J::from(d.as_str())).collect()
                 };
+                let super_props = aps(onto.super_annotation_properties(&p));
+                super::check(opts)?;
+                let sub_props = aps(onto.sub_annotation_properties(&p));
+                super::check(opts)?;
+                let domains = iris(onto.annotation_property_domains(&p))?;
+                super::check(opts)?;
+                let ranges = iris(onto.annotation_property_ranges(&p))?;
                 j["annotationProperty"] = json!({
-                    "superProperties": aps(onto.super_annotation_properties(&p)),
-                    "subProperties": aps(onto.sub_annotation_properties(&p)),
-                    "domains": iris(onto.annotation_property_domains(&p)),
-                    "ranges": iris(onto.annotation_property_ranges(&p)),
+                    "superProperties": super_props,
+                    "subProperties": sub_props,
+                    "domains": domains,
+                    "ranges": ranges,
                 });
             }
             EntityKind::Datatype => {

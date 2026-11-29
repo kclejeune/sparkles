@@ -1969,7 +1969,11 @@ listing, an `about` IRI that the ontology neither declares nor uses is `404`. `a
 assertions the store holds, which the listing streams from the graphs. Each axiom comes
 in functional-style syntax (`ofn`), with the dataset's prefixes, and in its JSON form
 (`axiom`), with the graph it was read from. `format=ofn` answers one functional-style
-document of the page, as `text/owl-functional`.
+document of the page, as `text/owl-functional`. When `inferences=true` is also given on
+`format=ofn`, the response carries a `Sparkles-Inferences` header (`none`,
+`fresh; profile=P`, `stale; profile=P; commits-since=N`, or `unknown; profile=P`, with
+`; reason=…` when present) so document-format clients can report materialization
+freshness without a second request.
 
 With `classification=kept` the listing reads the axioms that the dataset's kept
 classification infers instead of the asserted axioms, without classifying, mapping or

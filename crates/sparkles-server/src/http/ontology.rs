@@ -529,10 +529,12 @@ async fn entity_read(
     let params = Params::from_query(&uri);
     let req = request_of(&st, &ds, &params)?;
     let kept_args = kept_args(&params, &headers, &[])?;
-    let raw_iri = params
+    let iri = params
         .get("iri")
-        .ok_or_else(|| bad("iri names the entity"))?;
-    let iri = expand_iri_arg(raw_iri, &ds.store.prefixes());
+        .ok_or_else(|| bad("iri names the entity"))?
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_string();
     let kind = match params.get("kind") {
         None => None,
         Some(k) => Some(owl::EntityKind::parse(k).ok_or_else(|| {

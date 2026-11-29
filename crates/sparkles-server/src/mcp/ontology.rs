@@ -260,7 +260,6 @@ impl Tools<'_> {
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
         let mut req = request(&a)?;
-        req.import_targets = crate::http::ontology::import_targets(&self.server.state, &ds);
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
@@ -284,6 +283,7 @@ impl Tools<'_> {
                     "the edit arguments need axioms to add or remove",
                 ));
             }
+            req.import_targets = crate::http::ontology::import_targets(&self.server.state, &ds);
             return self.list_axioms(&a, &ds, &req, &renderer, deadline, &prefix_map, &ctx);
         }
         // an edit
@@ -594,23 +594,22 @@ impl Tools<'_> {
             }
             out
         };
-        // the response without its axioms, with the longest `next` and any branch key
+        // Exact candidate-page byte accounting (including non-main `branch` and the
+        // candidate's actual `next` value: `null` on a terminal page, integer otherwise).
         let branch_extra = branch_overhead(self.call);
-        let mut used = serde_json::to_vec(&response(Vec::new(), json!(u64::MAX)))
-            .map_or(0, |v| v.len())
+        let base_null = serde_json::to_vec(&response(Vec::new(), Value::Null))
+            .map_or(usize::MAX, |v| v.len())
             .saturating_add(branch_extra);
-        let empty_size = serde_json::to_vec(&response(Vec::new(), Value::Null))
-            .map_or(0, |v| v.len())
-            .saturating_add(branch_extra);
-        if empty_size > budget {
+        if base_null > budget {
             return Err(
                 ctx.engine(sparkles::Error::BudgetExceeded(sparkles::error::Budget {
                     kind: sparkles::error::BudgetKind::ResultBytes,
                     limit: budget as u64,
-                    requested: empty_size as u64,
+                    requested: base_null as u64,
                 })),
             );
         }
+        let mut rows_bytes = 0usize;
         let mut axioms: Vec<Value> = Vec::with_capacity(page.items.len());
         for (ax, g) in &page.items {
             check_deadline_cancel(self.call, deadline, ctx)?;
@@ -618,22 +617,32 @@ impl Tools<'_> {
             if let Some(g) = g {
                 j["graph"] = json!(o.graph_name(*g));
             }
-            // the axiom and the comma before it
             let size =
                 serde_json::to_vec(&j).map_or(0, |v| v.len()) + usize::from(!axioms.is_empty());
-            if used + size > budget {
+            let next_pos = page.offset + axioms.len() + 1;
+            let next_len = if next_pos < page.total {
+                next_pos.to_string().len()
+            } else {
+                4 // "null"
+            };
+            let candidate_total = base_null
+                .saturating_add(rows_bytes)
+                .saturating_add(size)
+                .saturating_add(next_len)
+                .saturating_sub(4);
+            if candidate_total > budget {
                 if axioms.is_empty() {
                     return Err(ctx.engine(sparkles::Error::BudgetExceeded(
                         sparkles::error::Budget {
                             kind: sparkles::error::BudgetKind::ResultBytes,
                             limit: budget as u64,
-                            requested: (used + size) as u64,
+                            requested: candidate_total as u64,
                         },
                     )));
                 }
                 break;
             }
-            used += size;
+            rows_bytes = rows_bytes.saturating_add(size);
             axioms.push(j);
         }
         let next = page.offset + axioms.len();
@@ -643,9 +652,11 @@ impl Tools<'_> {
             Value::Null
         };
         let out = response(axioms, next);
-        let final_size = serde_json::to_vec(&out)
-            .map_or(usize::MAX, |v| v.len())
+        let final_size = sparkles::handles::ontology::wire::json_bytes_controlled(&out, &opts)
+            .map_err(|e| ctx.engine(e))?
+            .len()
             .saturating_add(branch_extra);
+        check_deadline_cancel(self.call, deadline, ctx)?;
         if final_size > budget {
             return Err(
                 ctx.engine(sparkles::Error::BudgetExceeded(sparkles::error::Budget {
@@ -727,40 +738,49 @@ impl Tools<'_> {
             }
             out
         };
-        let mut used = serde_json::to_vec(&response(Vec::new(), json!(u64::MAX)))
-            .map_or(0, |v| v.len())
+        let base_null = serde_json::to_vec(&response(Vec::new(), Value::Null))
+            .map_or(usize::MAX, |v| v.len())
             .saturating_add(branch_extra);
-        let empty_size = serde_json::to_vec(&response(Vec::new(), Value::Null))
-            .map_or(0, |v| v.len())
-            .saturating_add(branch_extra);
-        if empty_size > budget {
+        if base_null > budget {
             return Err(
                 ctx.engine(sparkles::Error::BudgetExceeded(sparkles::error::Budget {
                     kind: sparkles::error::BudgetKind::ResultBytes,
                     limit: budget as u64,
-                    requested: empty_size as u64,
+                    requested: base_null as u64,
                 })),
             );
         }
+        let mut rows_bytes = 0usize;
         let mut entities: Vec<Value> = Vec::new();
         for e in all.iter().skip(offset).take(limit) {
             check_deadline_cancel(self.call, deadline, &ctx)?;
             let entry = json!({ "kind": e.kind().name(), "iri": e.iri().as_str() });
             let size = serde_json::to_vec(&entry).map_or(0, |v| v.len())
                 + usize::from(!entities.is_empty());
-            if used + size > budget {
+            let next_pos = offset + entities.len() + 1;
+            let next_len = if next_pos < total {
+                next_pos.to_string().len()
+            } else {
+                4 // "null"
+            };
+            let candidate_total = base_null
+                .saturating_add(rows_bytes)
+                .saturating_add(size)
+                .saturating_add(next_len)
+                .saturating_sub(4);
+            if candidate_total > budget {
                 if entities.is_empty() {
                     return Err(ctx.engine(sparkles::Error::BudgetExceeded(
                         sparkles::error::Budget {
                             kind: sparkles::error::BudgetKind::ResultBytes,
                             limit: budget as u64,
-                            requested: (used + size) as u64,
+                            requested: candidate_total as u64,
                         },
                     )));
                 }
                 break;
             }
-            used += size;
+            rows_bytes = rows_bytes.saturating_add(size);
             entities.push(entry);
         }
         let next = offset + entities.len();
@@ -770,9 +790,11 @@ impl Tools<'_> {
             Value::Null
         };
         let out = response(entities, next);
-        let final_size = serde_json::to_vec(&out)
-            .map_or(usize::MAX, |v| v.len())
+        let final_size = sparkles::handles::ontology::wire::json_bytes_controlled(&out, &opts)
+            .map_err(|e| ctx.engine(e))?
+            .len()
             .saturating_add(branch_extra);
+        check_deadline_cancel(self.call, deadline, &ctx)?;
         if final_size > budget {
             return Err(
                 ctx.engine(sparkles::Error::BudgetExceeded(sparkles::error::Budget {
