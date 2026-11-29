@@ -1,16 +1,5 @@
-//! Row 1231's marker repair diagnostic and Item 1250's explicit uncut `0/0` control arm,
-//! with both ground-body selection and the decoupled ground-body cut turned off
-//! (`SPARKLES_ROOTED_SELECT_GROUND=0`, `SPARKLES_ROOTED_GROUND_BODY_CUT=0`,
-//! `SPARKLES_ROOTED_SEL_PARTNERS_X=0`). Because these environment variables are read once
-//! per process, this binary holds one test.
-//!
-//! Covers:
-//! 1. Row 1231's tautology fixture (`CASE`) under explicit unfiltered mode `1`, default
-//!    filtered mode `129`, and repair off, asserting zero marker deficits and exact HermiT
-//!    oracle agreement.
-//! 2. The Item 1220/1250 fixtures that complete uncut (`z1n`, `r1_meet`, `r1_h41f`,
-//!    `s5b_s5e`), anchoring the uncut `0/0` control arm against the same HermiT oracle
-//!    taxonomies asserted by `dl_ground_body_cut_contain`.
+//! Marker return diagnostics with both selection rules and the non-root ground-body
+//! cut disabled. These fixtures complete under the uncut differential arm.
 
 use sparkles_owl::classify::{Classifier, Consistency, Expansion, Limits, Tier, marker_test_mode};
 use sparkles_owl::model::{Axiom, Class, Entity};
@@ -208,13 +197,13 @@ fn oracle_pairs(
 
 #[test]
 fn a_tautological_return_product_is_owed_nothing() {
-    // SAFETY: the test binary holds this one test, and nothing reads the environment
-    // before it is set.
-    unsafe {
-        std::env::set_var("SPARKLES_ROOTED_SELECT_GROUND", "0");
-        std::env::set_var("SPARKLES_ROOTED_GROUND_BODY_CUT", "0");
-        std::env::set_var("SPARKLES_ROOTED_SEL_PARTNERS_X", "0");
-    }
+    use crate::classify::dl_rules::{TestArm, set_test_arm};
+    set_test_arm(Some(TestArm {
+        select_ground: false,
+        ground_body_cut: false,
+        sel_partners_x: false,
+        join_exempt: 2,
+    }));
     let ax = ofn_read::parse(CASE).unwrap().axioms;
     let case_classes = signature_classes(&ax);
     assert_eq!(

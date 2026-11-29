@@ -4155,9 +4155,6 @@ const COUNTING_CLASH: &str = ":o a owl:Ontology .
 /// the number restrictions into its case analysis and answers in full.
 #[test]
 fn classification_counts_by_default() {
-    if std::env::var_os("SPARKLES_COUNTING").is_some_and(|v| v == "0") {
-        return;
-    }
     let ds = dataset(COUNTING_CLASH);
     let answer = ds
         .ontology()
@@ -4187,9 +4184,6 @@ fn classification_counts_by_default() {
 /// handle takes individuals and unions together into the rooted run and answers in full.
 #[test]
 fn classification_is_rooted_by_default() {
-    if std::env::var_os("SPARKLES_ROOTED").is_some_and(|v| v == "0") {
-        return;
-    }
     let ds = dataset(
         ":o a owl:Ontology .
         :K a owl:Class . :S a owl:Class . :D1 a owl:Class . :D2 a owl:Class . :Ans a owl:Class .

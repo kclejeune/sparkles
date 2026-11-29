@@ -345,7 +345,7 @@ fn the_disjunctive_rules_refuse_individuals_when_unrooted_and_take_them_by_defau
     assert_eq!(ex.len(), 1, "{ex:#?}");
     assert_eq!(out.stats.tier, Tier::Disjunctive);
     assert_eq!(out.stats.outside_el.taken, 1);
-    // by default (roadmap item 823), unless SPARKLES_ROOTED=0, the rooted run takes both
+    // by default (roadmap item 823), the rooted run takes both
     let (out, ex) = run(body);
     let rooted = Limits::default().rooted;
     assert_eq!(ex.len(), usize::from(!rooted), "{ex:#?}");
@@ -674,7 +674,7 @@ fn a_covered_successor_preserves_the_classification_of_a_witness() {
     // domain C5 and therefore in C4, so a0 is also in C1.
     // On one and eight threads the covered-successor check changes a witness
     // verdict for this fixture. Both paths select the world for C3.
-    let fixture = include_str!("fixtures/horn_individuals/covered_successor_witness.ofn");
+    let fixture = include_str!("../fixtures/horn_individuals/covered_successor_witness.ofn");
     let doc = ofn_read::parse(fixture).unwrap();
     let (out, excluded) = run_axioms(&doc.axioms);
     assert!(excluded.is_empty(), "left out: {excluded:#?}");

@@ -196,6 +196,7 @@ impl<T: Named> Names<T> {
     }
 
     /// Exact retained heap bytes of this table, including the hashbrown bucket allocation.
+    #[cfg(test)]
     pub fn exact_bytes(&self) -> usize {
         self.items
             .capacity()
@@ -365,6 +366,7 @@ pub struct Interner {
 
 /// Exact heap allocation size of an `Arc<T>`'s `ArcInner<T>` control block and payload,
 /// accounting for both atomic reference counts and target alignment.
+#[cfg(test)]
 pub fn arc_payload_bytes<T>() -> Option<usize> {
     let header = std::alloc::Layout::array::<std::sync::atomic::AtomicUsize>(2).ok()?;
     let (layout, _) = header.extend(std::alloc::Layout::new::<T>()).ok()?;
@@ -389,6 +391,7 @@ pub struct CanonMap {
 }
 
 impl CanonMap {
+    #[cfg(test)]
     pub fn new_from_parts(
         reps: Vec<NamedIndividual>,
         map: FxHashMap<NamedIndividual, u32>,
@@ -416,6 +419,7 @@ impl CanonMap {
     }
 
     #[inline]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -1522,10 +1526,6 @@ pub struct Roles {
     pub comp_fwd: FxHashMap<(Role, Role), Vec<Role>>,
 }
 
-/// The variable that turns the left-linear composition of [`Roles::finish_chains`] off
-/// when it is `0`, for measurements (roadmap item 956).
-pub const LINEAR_CHAINS_ENV: &str = "SPARKLES_LINEAR_CHAINS";
-
 /// No role, in [`Roles::inv`].
 pub const NO_ROLE: Role = Role::MAX;
 
@@ -1682,18 +1682,12 @@ impl Roles {
     ) -> Result<(), E> {
         let n = self.sup.len();
         let mut linear = vec![false; n];
-        // a switch for measurements, which composes every pair as before
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let off =
-            *OFF.get_or_init(|| std::env::var_os(LINEAR_CHAINS_ENV).is_some_and(|v| v == "0"));
         // the roles that two of their own links compose into, and the pairs with a link
         // by each of them on the right, which one pass over the table finds
         let mut right_of: FxHashMap<Role, Vec<Role>> = FxHashMap::default();
-        if !off {
-            for t in 0..n as Role {
-                if self.keeps_forward(t) && self.comp(t, t).contains(&t) {
-                    right_of.insert(t, Vec::new());
-                }
+        for t in 0..n as Role {
+            if self.keeps_forward(t) && self.comp(t, t).contains(&t) {
+                right_of.insert(t, Vec::new());
             }
         }
         if !right_of.is_empty() {

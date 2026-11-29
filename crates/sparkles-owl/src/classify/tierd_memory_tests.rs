@@ -5411,14 +5411,12 @@ fn a_rooted_run_takes_the_class_scaled_bound_by_default() {
             None => go(),
         }
     };
-    if std::env::var_os("SPARKLES_ROOTED_BOUND_PER_CLASS").is_none() {
-        let cap = run(None);
-        assert!(
-            cap > ROOTED_WORK_BOUND,
-            "default cap {cap} scales with the classes"
-        );
-        assert_eq!(cap, run(Some(true)));
-    }
+    let cap = run(None);
+    assert!(
+        cap > ROOTED_WORK_BOUND,
+        "default cap {cap} scales with the classes"
+    );
+    assert_eq!(cap, run(Some(true)));
     assert_eq!(run(Some(false)), ROOTED_WORK_BOUND);
 }
 
@@ -8948,7 +8946,7 @@ fn split_round2_single_ledger_entry_baseline_and_cleanup_regressions() {
             },
             || {
                 sat_cap
-                    .run_splitting(
+                    .run_attempt(
                         &refs,
                         None,
                         0,
@@ -9007,7 +9005,7 @@ fn split_round2_single_ledger_entry_baseline_and_cleanup_regressions() {
             },
             || {
                 sat_pool
-                    .run_splitting(
+                    .run_attempt(
                         &refs,
                         None,
                         0,
@@ -10282,7 +10280,7 @@ fn split_round6_reduced_merge_does_not_copy_unchanged_exclusions() {
         },
         || {
             measure(|| {
-                sat.run_splitting(
+                sat.run_attempt(
                     &refs,
                     None,
                     0,

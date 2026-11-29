@@ -1604,9 +1604,6 @@ SubClassOf(:X ObjectUnionOf(:Y :Z))",
 /// without counting, which leaves the axioms that count out.
 #[test]
 fn counting_false_leaves_the_axioms_that_count_out() {
-    if std::env::var_os("SPARKLES_COUNTING").is_none_or(|v| v != "0") {
-        assert!(Limits::default().counting);
-    }
     let ax = axioms(COUNTING);
     for threads in [1, 4] {
         let mut k = Classifier::of(&ax);
@@ -2418,13 +2415,10 @@ fn a_context_that_gives_way_sends_the_products_of_its_links_first() {
 /// individual, so K ⊑ ∃s.D ⊑ Ans. The qualified role of B comes back from C over the
 /// predecessor before the s-restriction arrives. A run that counts either finds K ⊑ Ans
 /// or does not answer in full, and with item 1229's repair it answers in full. Without the
-/// repair, `SPARKLES_COUNTING_LATE_UNIT=0` or `=1`, a run without the root does neither.
+/// repair, a run without the root does neither.
 #[test]
 fn a_late_restriction_into_a_successor_that_already_answered_counts_with_it() {
-    let repair = !matches!(
-        std::env::var("SPARKLES_COUNTING_LATE_UNIT").as_deref(),
-        Ok("0" | "1")
-    );
+    let repair = crate::classify::dl_rules::late_unit_mode() == 2;
     for late in [
         "SubClassOf(:K ObjectUnionOf(:X1 :X2))
          SubClassOf(:X1 :A)
@@ -2485,15 +2479,11 @@ fn a_late_restriction_into_a_successor_that_already_answered_counts_with_it() {
 /// analysis. Under the eager strategy both restrictions reach the one successor whose core
 /// is C and D, which sent its clauses over the predecessor when the r-edge was made, and
 /// the s-edge comes later. The functional p makes the two successors one, so K ⊑ ∃s.D ⊑ Ans.
-/// A run that counts without the root misses it without item 1229's repair, which is on
-/// unless `SPARKLES_COUNTING_LATE_UNIT` is 0 or 1.
+/// A run that counts without the root misses it without item 1229's repair, which the default uses.
 #[test]
 fn a_late_restriction_that_shares_an_eager_successor_counts_with_it() {
     // the repair answers in full with counting
-    let repair = !matches!(
-        std::env::var("SPARKLES_COUNTING_LATE_UNIT").as_deref(),
-        Ok("0" | "1")
-    );
+    let repair = crate::classify::dl_rules::late_unit_mode() == 2;
     let ax = axioms(
         "SubClassOf(:K ObjectSomeValuesFrom(:r :C))
          SubClassOf(:K ObjectAllValuesFrom(:r :D))

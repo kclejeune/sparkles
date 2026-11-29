@@ -28,6 +28,10 @@ memory of the process after reading and at the end. `--heap` also counts the byt
 the last classification held at once beyond the axioms read, which slows the run and
 checks the estimate. `--taxonomy FILE` writes the direct taxonomy as
 sorted `EQ` and `SUB` lines, so that two runs or two reasoners can be compared.
+Use `--el-only` for an ELK comparison. The example accepts `--expansion cautious`
+or `--expansion eager` and keeps `--eager` as an alias. Set `--max-memory BYTES`
+for memory and `--dl-work` for the counting and rooted work limit. Unrooted attempts
+have their own `--dl-attempt-work` and `--dl-attempt-width` limits.
 
 A classification time starts with the axioms in memory and ends with the taxonomy built.
 It includes the collection of the axioms' references, normalization and indexing,
@@ -117,7 +121,7 @@ and ROBOT is the OWL API tool that OBO release pipelines classify with.
 ## Correctness evidence
 
 The [rooted at-most comparison](RESULTS.md#rooted-at-most-agreement) runs
-`el_classify --rooted --counting` on generated ontologies with both expansion strategies.
+`el_classify` on generated ontologies with both expansion strategies.
 It compares the transitive closure of each complete named taxonomy with HermiT, including
 equivalent and unsatisfiable classes and the consistency of the ontology. It records parse
 failures and answers outside the work bound separately. Ratios of derived conclusions

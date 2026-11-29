@@ -3,7 +3,7 @@
 //!
 //! A rooted run that was not asked to count leaves out a Horn axiom that needs counting,
 //! such as a functional property or a minimum above one, while a run without
-//! [`Limits::rooted`](super::Limits::rooted) gives the same ontology to the Horn rules,
+//! the experimental uncounted rooted arm gives the same ontology to the Horn rules,
 //! which take it. Such a run refuses Tier D before it normalizes anything, so that the
 //! Horn rules take the axioms in the same build, with the interner as a run without the
 //! option leaves it.

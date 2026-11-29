@@ -1,15 +1,6 @@
-//! Item 1250 containment-arm regression tests: with ground-body selection and R1 partner
-//! selection both off (`SPARKLES_ROOTED_SELECT_GROUND=0`,
-//! `SPARKLES_ROOTED_SEL_PARTNERS_X=0`), Layer 1 (`Stored::gbody` cut, default-on) and
-//! Layer 3 (`M-return-cf` default `129` when `Limits::rooted_marker_repair` is enabled)
-//! keep every ground-body growth reproduction within the default rooted work bound, with
-//! zero marker deficits and exact agreement with HermiT's independent oracle taxonomies
-//! across threads, expansion strategies, and marker-repair modes.
-//!
-//! Because `SPARKLES_ROOTED_SELECT_GROUND` and `SPARKLES_ROOTED_SEL_PARTNERS_X` are cached
-//! once per process in `OnceLock`, this binary holds one test that runs its cases in turn.
-//! The companion binary `dl_marker_diag_contain` runs the explicit uncut `0/0` control arm
-//! (`SPARKLES_ROOTED_GROUND_BODY_CUT=0`) on the fixtures that complete uncut.
+//! Ground-body containment with both selection rules disabled. The non-root ground-body
+//! cut and filtered marker return keep each fixture within the default rooted bound
+//! and give HermiT's taxonomy across thread counts and expansion strategies.
 
 use sparkles_owl::classify::{Classifier, Consistency, Expansion, Limits, Tier, marker_test_mode};
 use sparkles_owl::model::{Axiom, AxiomKind, Class, Entity};
@@ -463,12 +454,13 @@ fn oracle_pairs(f: &Fixture, classes: &[Class]) -> BTreeSet<(Class, Class)> {
 
 #[test]
 fn ground_body_cut_and_m_return_cf_contain_growth_without_losing_answers() {
-    // SAFETY: this test binary holds this one test, and nothing reads the environment
-    // before these variables are set.
-    unsafe {
-        std::env::set_var("SPARKLES_ROOTED_SELECT_GROUND", "0");
-        std::env::set_var("SPARKLES_ROOTED_SEL_PARTNERS_X", "0");
-    }
+    use crate::classify::dl_rules::{TestArm, set_test_arm};
+    set_test_arm(Some(TestArm {
+        select_ground: false,
+        ground_body_cut: true,
+        sel_partners_x: false,
+        join_exempt: 2,
+    }));
 
     let fixtures = [
         Fixture {

@@ -40,8 +40,7 @@
 //! key with several bounds takes the one with the fewest canonical subjects. It counts
 //! each candidate's subjects before it collects the subject lists of the fewest, so the
 //! selection's temporary memory does not depend on the order of the bounds.
-//! `SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored encoding and
-//! `SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding.
+//! Tests can force an encoding for comparison.
 //!
 //! Every fresh name has the IRI prefix [`PREFIX`], and an ontology that names anything with
 //! it is left to the run without the reductions. The run hides the classes among them from
@@ -3577,24 +3576,40 @@ pub fn plan_budgeted_for_data<'a, E>(
     admit: &mut impl FnMut(usize) -> bool,
     allow_data: bool,
 ) -> Result<Plan, E> {
-    static KEY_ENCODING: std::sync::OnceLock<KeyEncoding> = std::sync::OnceLock::new();
-    let encoding =
-        *KEY_ENCODING.get_or_init(|| match std::env::var_os("SPARKLES_ROOTED_FACTORED_KEYS") {
-            Some(v) if v == "1" => KeyEncoding::Factored,
-            Some(v) if v == "0" => KeyEncoding::Pair,
-            _ => KeyEncoding::Auto,
-        });
+    #[cfg(test)]
+    let encoding = KEY_ENCODING_TEST.with(|encoding| encoding.get());
+    #[cfg(not(test))]
+    let encoding = KeyEncoding::Auto;
     plan_keyed(
         axioms, memory, canon, live_base, poll, admit, allow_data, encoding,
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static KEY_ENCODING_TEST: std::cell::Cell<KeyEncoding> =
+        const { std::cell::Cell::new(KeyEncoding::Auto) };
+}
+
+#[cfg(test)]
+pub(super) fn with_key_encoding<T>(encoding: KeyEncoding, run: impl FnOnce() -> T) -> T {
+    struct Restore(KeyEncoding);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEY_ENCODING_TEST.with(|encoding| encoding.set(self.0));
+        }
+    }
+    let _restore = Restore(KEY_ENCODING_TEST.with(|test| test.replace(encoding)));
+    run()
+}
+
 /// How a plan encodes its object keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeyEncoding {
+pub(super) enum KeyEncoding {
     /// Pair encoding while every key's pair encoding fits, and factoring by savings after.
     Auto,
     /// Pair encoding for every key.
+    #[cfg(test)]
     Pair,
     /// Factored encoding for every object-only key.
     Factored,
@@ -4088,6 +4103,7 @@ fn plan_keyed<'a, E>(
             pair_total = pair_total.saturating_add(cost.pair.unwrap_or(usize::MAX));
             factored_total = factored_total.saturating_add(cost.factored.unwrap_or(usize::MAX));
             least += match encoding {
+                #[cfg(test)]
                 KeyEncoding::Pair => key_weight(cost.pair),
                 KeyEncoding::Factored => key_weight(cost.factored),
                 KeyEncoding::Auto => key_weight(cost.pair).min(key_weight(cost.factored)),
@@ -4099,6 +4115,7 @@ fn plan_keyed<'a, E>(
         return Ok(Plan::Declined);
     }
     let uniform = match encoding {
+        #[cfg(test)]
         KeyEncoding::Pair => Some(false),
         KeyEncoding::Factored => Some(true),
         KeyEncoding::Auto => (pair_total <= limit).then_some(false),

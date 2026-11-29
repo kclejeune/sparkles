@@ -77,12 +77,19 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
-Item 823 turns rooted classification on by default. `Limits::default()` sets `rooted` to
-`true` unless `SPARKLES_ROOTED=0` is set in the environment, `el_classify` and
-`incremental_classify` take `--no-rooted`, and `rooted: false` stays available for
-differential comparison until item 1430 consolidates the switches. Default rooted runs keep
-`AttemptProvenance::OriginalDefault` rather than `Ineligible` so item 663's named-domain
-top-property projection stays active on the default path when no disjunctive rewrite runs.
+Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
+Horn and disjunctive rules, including counting, rooted classification and datatype-checker
+attempts. Tier D uses the entailment order for number restrictions where its encoding
+allows it, deterministic scheduling for its bounded counting and rooted attempts, and
+filtered marker returns. The internal bounded retries preserve exclusions and partial
+answers. Eligible unrooted Tier D runs can still reuse contexts across edits.
+`Limits::el_only` selects ELK parity, and the caller can still choose the expansion
+strategy and resource limits. Item 663's named-domain top-property projection stays
+active on the default path when no disjunctive rewrite runs. Switch names in the
+recorded comparisons below refer to the earlier classifier.
+
+Item 823 made rooted classification the default. The differential runs below use the
+comparison controls from that implementation.
 
 On Boat worker `bx_azx7qhs7`, four-thread release `el_classify` runs built from commit
 `65d0e0e2` (tree `4ea2de5d`, Rust 1.99.1 and Boxington) across all 206 readable
@@ -2441,10 +2448,7 @@ these items, which item 1415 also follows. Only the run with counting answers th
 in full, and the default of counting waits on that file as item
 896 states.
 
-Item 896 turns counting on by default. `Limits::default()` sets `counting`, the
-command-line tools and the server take that default, and `counting: false` or
-`SPARKLES_COUNTING=0` gives the run without counting for diagnostics until item 1430
-consolidates the switches. An ontology without an axiom that needs counting makes no
+Item 896 turned counting on by default. An ontology without an axiom that needs counting makes no
 counting attempt, and its run is the run without counting. The probe of item 768's data
 attempt refused every run with counting requested, so the default alone would have left
 out the data restrictions of ore_ont_11401 and ore_ont_7525, whose runs without counting
@@ -7961,16 +7965,11 @@ classes of an unfolding are numbered by its automaton's states.
 ### Nominals in the disjunctive rules
 
 This section is the design of item 603's sixth phase, which extends the disjunctive rules
-to nominals. The rules it describes are built, including keys and the universal property of
-item 805, and run by default since item 823 (`Limits::rooted` defaults to `true`, with
-`rooted: false` and `SPARKLES_ROOTED=0` as explicit opt-outs until item 1430), while the
-completeness proof for item 804's departures remains open under item 1220. Two of the 50 `shoi` fixtures of the phase's gate pass the work
-bound of a rooted run without item 1061's merging and item 1075's equality split. With `rooted: false` the disjunctive rules
-refuse ontologies with individuals and nominals as the section above says, and every run
-takes the paths it took before these rules existed. The option changes nothing for an
-ontology without individuals, nominals or the universal object property. The measurements of the journal's rules are at the end of
-this section, and the departures of item 804 that follow them are the design the run
-follows where this section says so.
+to nominals. The rules include the keys and universal property of item 805 and run when
+the ontology needs them. The completeness proof for item 804's departures remains open
+under item 1220. Two of the 50 `shoi` fixtures in the phase's gate exceed the rooted
+work bound under the rules now selected. The measurements of the journal's rules and
+the departures of item 804 follow.
 
 A run of the disjunctive rules with nominals uses the general rooted calculus of Tena
 Cucala, Cuenca Grau and Horrocks in the journal version, *Pay-As-You-Go Consequence-Based

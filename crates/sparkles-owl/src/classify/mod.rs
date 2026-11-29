@@ -29,7 +29,7 @@
 //! property, is used as far as the calculus goes and reported as partial. Every
 //! subsumption the classifier answers is entailed. It derives every entailed subsumption
 //! between named classes when no axiom is reported as partial or left out, except in a
-//! rooted run ([`Limits::rooted`], on by default), whose calculus departs from the
+//! rooted run, whose calculus departs from the
 //! published rules and whose completeness is not proved, so that its finished answer and
 //! `complete` say only that the run ended and left nothing out.
 //!
@@ -89,9 +89,11 @@ pub(crate) use dl_reduce::{axiom_retained_heap_bytes, btree_map_bytes, btree_set
 mod anchor_subsumption_tests;
 mod dl_root;
 mod dl_rules;
+#[cfg(test)]
 mod dl_top_cases;
 #[cfg(test)]
 mod dl_top_cases_tests;
+#[cfg(test)]
 mod dl_top_rewrite;
 mod dt_sat;
 #[cfg(test)]
@@ -146,8 +148,12 @@ mod world;
 mod world_retirement_mixed_tests;
 
 pub use dl::{OutsideEl, Tier};
-#[doc(hidden)]
-pub use dl_root::marker_test_mode;
+#[cfg(test)]
+use dl_root::marker_test_mode;
+
+#[cfg(test)]
+#[path = "../../tests/internal/mod.rs"]
+mod differential_tests;
 pub use index::Gap;
 pub use query::Description;
 pub use taxonomy::{Node as TaxonomyNode, Taxonomy};
@@ -226,7 +232,7 @@ fn drawing_on(
 
 /// The most conclusions a rooted run of Tier D without counting derives before it passes
 /// its bound and the run starts again without the rooted rules, which leaves the axioms
-/// outside OWL 2 EL out and reports them, as a run without [`Limits::rooted`] does.
+/// outside OWL 2 EL out and reports them, as an unrooted run does.
 /// Of the 50 `shoi` fixtures, 45 finish within 190,000 conclusions on one and on four
 /// threads, and the other five derive millions, as F24's measured effect records.
 const ROOTED_WORK_BOUND: usize = 1 << 19;
@@ -237,15 +243,13 @@ const ROOTED_WORK_BOUND: usize = 1 << 19;
 /// about 9.5 conclusions for each of its 398,583 classes, which a fixed bound refuses.
 const ROOTED_WORK_PER_CLASS: usize = 32;
 
-/// Whether the rooted work bound scales with the visible named classes, which it does
-/// unless `SPARKLES_ROOTED_BOUND_PER_CLASS=0` turns the scaling off (item 1061).
+/// Whether the rooted work bound scales with the visible named classes (item 1061).
 fn rooted_bound_per_class() -> bool {
     #[cfg(test)]
     if let Some(on) = ROOTED_BOUND_PER_CLASS_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_BOUND_PER_CLASS").is_none_or(|v| v != "0"))
+    true
 }
 
 /// The default non-counting rooted work bound for `distinct_named_classes` visible named
@@ -497,65 +501,47 @@ fn count_actual_queue_len(ctx: &Contexts, dynamic: Option<&saturate::Dynamic>) -
     total
 }
 
-/// Whether item 1061 phase 2 rooted constant merging is enabled by default
-/// (`SPARKLES_ROOTED_MERGE=1`), off by default.
+#[cfg(test)]
 fn rooted_merge_switch() -> bool {
-    #[cfg(test)]
     if let Some(on) = ROOTED_MERGE_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_MERGE").is_some_and(|v| v == "1"))
+    false
 }
 
 /// Whether a generated item 805 hub participates in constant merging when
-/// `rooted_merge` is on (`SPARKLES_ROOTED_MERGE_HUB=0` disables it for ablation).
+/// the experimental constant merge runs in differential tests.
+#[cfg(test)]
 fn merge_hub() -> bool {
-    #[cfg(test)]
     if let Some(on) = ROOTED_MERGE_HUB_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_MERGE_HUB").is_none_or(|v| v != "0"))
+    true
 }
 
-/// Whether eligible constant-merging runs rotate the root context to `roots[0]`
-/// (`SPARKLES_ROOTED_MERGE_ROOT_FIRST=0` disables it for ablation).
+/// Whether an experimental constant-merge run schedules the root first.
+#[cfg(test)]
 fn merge_root_first() -> bool {
-    #[cfg(test)]
     if let Some(on) = ROOTED_MERGE_ROOT_FIRST_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("SPARKLES_ROOTED_MERGE_ROOT_FIRST").is_none_or(|v| v != "0")
-    })
+    true
 }
 
-/// Whether to print merge restart diagnostics to stderr (`SPARKLES_ROOTED_MERGE_TRACE=1`).
-fn merge_trace() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_MERGE_TRACE").is_some_and(|v| v == "1"))
-}
-
-/// Whether item 1075 rooted disjunctive constant-equality splitting is enabled by default
-/// (`SPARKLES_ROOTED_EQ_SPLIT=1`), off by default.
+#[cfg(test)]
 fn rooted_eq_split_switch() -> bool {
-    #[cfg(test)]
     if let Some(on) = ROOTED_EQ_SPLIT_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_SPLIT").is_some_and(|v| v == "1"))
+    false
 }
 
-/// Opt in to OWL class-expression cases over the universal object property.
-/// The universal-property cases that split a rooted run under
-/// `SPARKLES_ROOTED_TOP_CASES=1`, within the planner's bounds. They split a run without
+/// Experimental universal-property cases within the planner's bounds. They split a run without
 /// counting, and a run that may count but has no axiom that needs counting is such a run
 /// (roadmap item 896). The axioms are read for one that needs counting only after the
 /// planner has accepted them, so the read stays within the planner's bounds on axioms and
 /// entities, and it polls the limits before each axiom.
+#[cfg(test)]
 fn top_case_plan<'a>(
     axioms: &[&'a AxiomKind],
     limits: &Limits,
@@ -568,12 +554,12 @@ fn top_case_plan<'a>(
     else {
         return Ok(None);
     };
-    if limits.counting {
+    if limits.counting() {
         #[cfg(test)]
         TOP_CASES_COUNTING_SCANS.with(|n| n.set(n.get() + 1));
         for &k in axioms {
             poll(limits)?;
-            if dl_norm::axiom_counts(k, true, limits.tierd_data, &|| poll(limits).is_err())
+            if dl_norm::axiom_counts(k, true, limits.tierd_data(), &|| poll(limits).is_err())
                 .map_err(|_| poll(limits).err().unwrap_or(Error::Cancelled))?
             {
                 return Ok(None);
@@ -583,75 +569,51 @@ fn top_case_plan<'a>(
     Ok(Some(plan))
 }
 
+#[cfg(test)]
 fn rooted_top_cases_switch() -> bool {
-    #[cfg(test)]
     if let Some(on) = ROOTED_TOP_CASES_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_TOP_CASES").is_some_and(|v| v == "1"))
+    false
 }
 
+#[cfg(test)]
 const DEFAULT_SPLIT_PROBE: usize = 16_384;
+#[cfg(test)]
 const DEFAULT_SPLIT_MAX_DEPTH: usize = 8;
+#[cfg(test)]
 const DEFAULT_SPLIT_MAX_LEAVES: usize = 32;
 
+#[cfg(test)]
 fn split_probe_threshold() -> usize {
-    #[cfg(test)]
     if let Some(v) = ROOTED_EQ_SPLIT_PROBE_TEST.with(|c| c.get()) {
         return v;
     }
-    static VAL: OnceLock<usize> = OnceLock::new();
-    *VAL.get_or_init(|| {
-        std::env::var("SPARKLES_ROOTED_EQ_SPLIT_PROBE")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_SPLIT_PROBE)
-    })
+    DEFAULT_SPLIT_PROBE
 }
 
+#[cfg(test)]
 fn split_child_eager() -> bool {
-    #[cfg(test)]
     if let Some(v) = ROOTED_EQ_SPLIT_CHILD_EAGER_TEST.with(|c| c.get()) {
         return v;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("SPARKLES_ROOTED_EQ_SPLIT_CHILD_EAGER").is_none_or(|v| v != "0")
-    })
+    true
 }
 
+#[cfg(test)]
 fn split_max_depth() -> usize {
-    #[cfg(test)]
     if let Some(v) = ROOTED_EQ_SPLIT_MAX_DEPTH_TEST.with(|c| c.get()) {
         return v;
     }
-    static VAL: OnceLock<usize> = OnceLock::new();
-    *VAL.get_or_init(|| {
-        std::env::var("SPARKLES_ROOTED_EQ_SPLIT_MAX_DEPTH")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_SPLIT_MAX_DEPTH)
-    })
+    DEFAULT_SPLIT_MAX_DEPTH
 }
 
+#[cfg(test)]
 fn split_max_leaves() -> usize {
-    #[cfg(test)]
     if let Some(v) = ROOTED_EQ_SPLIT_MAX_LEAVES_TEST.with(|c| c.get()) {
         return v;
     }
-    static VAL: OnceLock<usize> = OnceLock::new();
-    *VAL.get_or_init(|| {
-        std::env::var("SPARKLES_ROOTED_EQ_SPLIT_MAX_LEAVES")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_SPLIT_MAX_LEAVES)
-    })
-}
-
-fn split_trace() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_SPLIT_TRACE").is_some_and(|v| v == "1"))
+    DEFAULT_SPLIT_MAX_LEAVES
 }
 
 #[cfg(test)]
@@ -802,12 +764,8 @@ const HORN_MEMORY_FLOOR: usize = 1 << 30;
 /// transitive parthood again (roadmap 693).
 const HORN_MEMORY_FACTOR: usize = 64;
 
-/// What bounds a run: the worker threads, a deadline, a memory budget and a cancellation
-/// check, and the rules it may use. The default has every option off except
-/// [`coverage`](Limits::coverage), [`counting`](Limits::counting),
-/// [`rooted`](Limits::rooted), [`rooted_marker_repair`](Limits::rooted_marker_repair),
-/// [`tierd_data`](Limits::tierd_data), [`number_order`](Limits::number_order) and
-/// [`dl_steps`](Limits::dl_steps).
+/// Options for OWL classification. The default uses the canonical OWL 2 DL
+/// classifier with module coverage. Set [`el_only`](Limits::el_only) for the EL rules.
 #[derive(Clone)]
 pub struct Limits {
     /// classify by the OWL 2 EL rules alone, as ELK does: the Horn rules of item 603
@@ -856,11 +814,9 @@ pub struct Limits {
     /// the most conclusions, kept or redundant, that a run of Tier D with counting derives
     /// before the run starts again without counting, and that a rooted run without
     /// counting derives before the run starts again without the rooted rules. `None`
-    /// takes a bound of [`DL_WORK_BOUND`] conclusions for a run that counts and the
-    /// larger of [`ROOTED_WORK_BOUND`] and 32 conclusions per visible named class for a
-    /// rooted run without counting (unless `SPARKLES_ROOTED_BOUND_PER_CLASS=0` keeps
-    /// [`ROOTED_WORK_BOUND`]). It applies only with
-    /// [`counting`](Limits::counting) or [`rooted`](Limits::rooted). A run that counts
+    /// takes [`DL_WORK_BOUND`] for a run that counts and the larger of
+    /// [`ROOTED_WORK_BOUND`] and 32 conclusions per visible named class for a rooted run
+    /// without counting. Counting
     /// also charges the restrictions that its Pred rule reads, 16 to a conclusion, so that
     /// a run whose clauses over predecessors derive nothing still reaches the bound. A run
     /// of Tier D with neither has the bound of
@@ -883,7 +839,7 @@ pub struct Limits {
     /// answer is the one the caller gets. A run that starts again over the same axioms
     /// can derive more than that sum, so a kept run can answer in full where such a run
     /// falls back (F24, "Incremental native DL classification"). The run keeps the
-    /// driver without steps ([`dl_steps`](Limits::dl_steps)), so on several threads an
+    /// driver without steps, so on several threads an
     /// ontology whose run derives about the bound can answer in full on one schedule and
     /// fall back on another.
     pub dl_attempt_work: Option<usize>,
@@ -897,127 +853,129 @@ pub struct Limits {
     /// starts again in full, as past the bound, and a kept run whose products stay within
     /// it can answer in full where a run that starts again passes it.
     pub dl_attempt_width: Option<usize>,
-    /// whether Tier D counts, which is on by default (roadmap item 896). A run that counts
-    /// takes number restrictions, functional and inverse functional properties, disjoint
-    /// properties and asymmetric properties into the case analysis, and it is complete for
-    /// them when it finishes within [`dl_work`](Limits::dl_work). An attempt that passes
-    /// that bound or the memory budget starts again without counting, with the attempt
-    /// policy of a run without counting, which leaves those axioms out and reports them,
-    /// so such a classification costs the failed attempt beside what the run without
-    /// counting costs. An ontology without such axioms has no counting attempt, and its
-    /// run is the run without counting. False turns counting off, and
-    /// `SPARKLES_COUNTING=0` turns the default off for diagnostics.
-    pub counting: bool,
-    /// whether Tier D takes an ontology with individuals or nominals through the root of a
-    /// rooted run (F24, "Nominals in the disjunctive rules"), which is on by default
-    /// (roadmap item 823). A rooted run takes nominals, class and property assertions,
-    /// equalities and inequalities of individuals and negative assertions into the case
-    /// analysis, and its run has a bound of [`dl_work`](Limits::dl_work) conclusions, past
-    /// which the run starts again without the rooted rules and reports the axioms outside
-    /// OWL 2 EL, with [`Stats::dl_rooted_over`] set. Every answer of a rooted run is
-    /// entailed; F24 records the calculus's departures from the published rules and the
-    /// fixtures it finishes. A rooted run takes keys over object properties and the
-    /// universal object property by rewriting them into class axioms over fresh names, and
-    /// a run of the rewritten axioms always starts from nothing. It refuses an ontology
-    /// with keys over data properties, the top data property or a functional data property,
-    /// and one whose keys or universal property the rewriting declines, which take the
-    /// non-rooted paths. The option changes nothing for an ontology without individuals,
-    /// nominals or the universal object property. False turns the rooted run off, and
-    /// `SPARKLES_ROOTED=0` turns the default off for diagnostics.
-    pub rooted: bool,
-    /// whether a rooted run withdraws an answer that can miss an entailment of a
-    /// conditional ground fact (roadmap item 1231), which is off by default and changes
-    /// nothing without [`rooted`](Limits::rooted). After its saturation the run looks for
-    /// a context that holds a ground literal as a condition and a context registered with
-    /// the root for one of the literal's individuals that the condition does not reach.
-    /// When it finds one, the run starts again without the rooted rules, as past its bound,
-    /// and reports [`Stats::dl_rooted_declined`]. The check is a partial containment: it
-    /// exempts contexts that it assumes the condition reaches some other way, which is
-    /// unproved, and it also withdraws complete answers. The default
-    /// [`rooted_marker_repair`](Limits::rooted_marker_repair) delivers such facts instead.
-    /// True turns the check on, which a run with the repair off needs to keep from
-    /// answering without those entailments.
-    pub rooted_decline: bool,
-    /// whether a rooted run repairs the delivery of conditional ground facts (roadmap item
-    /// 1231), which is on by default and changes nothing without
-    /// [`rooted`](Limits::rooted). A context that holds a ground literal as a condition
-    /// tells the root, which sends the literal's marker to the contexts registered for its
-    /// individuals, and the root returns its clauses whose bodies are such literals to the
-    /// contexts that hold them. The run uses M-return-cf (`MREPAIR_ON | MREPAIR_CF`, items
-    /// 1250 and 1231), which resolves a returned clause only against holder premises whose
-    /// body has no ground or `f_e(u)` literal, both when the return arrives and when a
-    /// premise arrives later. The repair's completeness is not proved. False turns it
-    /// off, and `SPARKLES_ROOTED_MARKER_REPAIR` overrides the setting for measurements,
-    /// with `0` (off), `1` (unfiltered `MREPAIR_ON`), or a sum of the bits of
-    /// [`dl_rules::DlRun::mrepair`].
-    pub rooted_marker_repair: bool,
-    /// whether item 1061 phase 2 rooted constant merging on asserted `SameIndividual`
-    /// axioms and unconditionally root-entailed unit constant equalities is enabled
-    /// (default off; `SPARKLES_ROOTED_MERGE=1` turns it on).
-    #[doc(hidden)]
-    pub rooted_merge: bool,
-    /// whether item 1075 demand-driven binary equality case splitting on disjunctive
-    /// constant equalities in rooted runs is enabled (default off;
-    /// `SPARKLES_ROOTED_EQ_SPLIT=1` turns it on).
-    #[doc(hidden)]
-    pub rooted_eq_split: bool,
-    /// whether a run, rooted or not and with counting or without it, that Tier D refuses
-    /// only for its data properties, or whose Tier D would leave out axioms for their data
-    /// restrictions, starts again with every data component on the datatype checker
-    /// (roadmap items 768, 1385 and 1386, default on; `SPARKLES_TIERD_DATA=0` turns it
-    /// off).
-    #[doc(hidden)]
-    pub tierd_data: bool,
-    /// whether a run that counts without the root orders its number restrictions by
-    /// entailment (F24, "The order between number restrictions"), which is on by default
-    /// and changes nothing without [`counting`](Limits::counting). `≥m r.F` entails
-    /// `≥n s.G` when `m ≥ n`, `r ⊑ s` and `F ⊑ G` are told, and contradicts `≤k s.G` when
-    /// `m > k`. The run tells itself these consequences of the ontology, and a context
-    /// that holds a minimum does not make the witnesses of a minimum that it entails. The
-    /// answers are those of a run without the order that finishes, and a run with it
-    /// finishes on ontologies with many related cardinalities, such as the Protein
-    /// Ontology, where the run without it passes [`dl_work`](Limits::dl_work). A run
-    /// that passes the bound either way can spend longer before it does: the
-    /// classification of ore_ont_6485 of the ORE 2015 DL sample with counting, the
-    /// attempt and the run without counting together, takes 213 ms with the order and
-    /// 188 ms without it on one thread. False turns the order off.
-    pub number_order: bool,
-    /// Makes the saturations of a run of Tier D that has a bound on its derived
-    /// conclusions proceed in steps, so that the run derives the same conclusions, passes
-    /// or keeps its bound on them, and so answers in full or falls back, in the same way
-    /// on every number of threads and every schedule (roadmap item 727). On by default.
-    /// The runs with such a bound are a run that counts and a rooted run. The bound of any
-    /// other run of Tier D, [`dl_attempt_work`](Limits::dl_attempt_work), keeps the driver
-    /// without steps, and that includes the run that starts again without counting after
-    /// a run that counted passed its bound. A
-    /// step activates the waiting contexts in parallel and delivers their messages at its
-    /// end in a fixed order.
-    /// The run does not repeat on one thread an attempt that passed its bound. A rooted
-    /// run and a run with [`Expansion::Eager`] that has the bound run their saturations
-    /// on one thread with the option. A run without the bound has no outcome that a
-    /// schedule decides, so the option changes nothing for it. The memory budget, the
-    /// deadline and a cancellation still stop a run when they are reached. False takes
-    /// the driver whose threads deliver their messages during the saturation, with no
-    /// step between them. With it a run near its bound can answer in full on one
-    /// schedule and fall back on another, and an attempt that passed the bound on
-    /// several threads is repeated on one.
-    pub dl_steps: bool,
-    /// How far Tier D reduces the automata by which it unfolds the universal restrictions
-    /// on properties that chains or transitivity reach (roadmap item 712), for the
-    /// comparison of the forms: 0 not at all, 1 merging the states that accept the same
-    /// words by the same transitions, and 2 also dropping a transition that another from
-    /// the same state into the same state covers by a superproperty. `None` takes
-    /// `SPARKLES_DL_AUTOMATA` when it is set and 2 otherwise, and a level above 2 is 2.
-    /// A run that finishes gives the same taxonomy at every level, and 2 derives the fewest
-    /// conclusions, so an attempt can pass its bound at a lower level where it finishes at 2.
-    pub dl_automata: Option<u8>,
+    // Differential controls are private to the classifier tests.
+    #[cfg(test)]
+    pub(crate) counting: bool,
+    #[cfg(test)]
+    pub(crate) rooted: bool,
+    #[cfg(test)]
+    pub(crate) rooted_decline: bool,
+    #[cfg(test)]
+    pub(crate) rooted_marker_repair: bool,
+    #[cfg(test)]
+    pub(crate) rooted_merge: bool,
+    #[cfg(test)]
+    pub(crate) rooted_eq_split: bool,
+    #[cfg(test)]
+    pub(crate) tierd_data: bool,
+    #[cfg(test)]
+    pub(crate) number_order: bool,
+    #[cfg(test)]
+    pub(crate) dl_steps: bool,
+    #[cfg(test)]
+    pub(crate) dl_automata: Option<u8>,
 }
 
 impl Limits {
-    /// The level of [`dl_automata`](Limits::dl_automata) that a run takes.
+    fn counting(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.counting
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    fn rooted(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.rooted
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    fn rooted_decline(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.rooted_decline
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn rooted_marker_repair(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.rooted_marker_repair
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    fn rooted_merge(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.rooted_merge
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn rooted_eq_split(&self) -> bool {
+        self.rooted_eq_split
+    }
+
+    fn tierd_data(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.tierd_data
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    fn number_order(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.number_order
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    fn dl_steps(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.dl_steps
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
     fn dl_automata_level(&self) -> u8 {
-        self.dl_automata
-            .map_or_else(horn::dl_reduction, |l| l.min(2))
+        #[cfg(test)]
+        if let Some(level) = self.dl_automata {
+            return level.min(2);
+        }
+        2
     }
 }
 
@@ -1039,15 +997,25 @@ impl Default for Limits {
             dl_work: None,
             dl_attempt_work: None,
             dl_attempt_width: None,
-            counting: counting_on(),
-            rooted: rooted_on(),
+            #[cfg(test)]
+            counting: true,
+            #[cfg(test)]
+            rooted: true,
+            #[cfg(test)]
             rooted_decline: false,
+            #[cfg(test)]
             rooted_marker_repair: true,
+            #[cfg(test)]
             rooted_merge: rooted_merge_switch(),
+            #[cfg(test)]
             rooted_eq_split: rooted_eq_split_switch(),
-            tierd_data: tierd_data_on(),
+            #[cfg(test)]
+            tierd_data: true,
+            #[cfg(test)]
             number_order: true,
+            #[cfg(test)]
             dl_steps: true,
+            #[cfg(test)]
             dl_automata: None,
         }
     }
@@ -1205,13 +1173,13 @@ pub struct Stats {
     /// Tier D with counting passed its bound on derived conclusions, so the run
     /// classified again without counting and left the axioms that need it out
     pub dl_counting_over: bool,
-    /// a rooted run of Tier D ([`Limits::rooted`]) passed its bound on derived
+    /// a rooted run of Tier D passed its bound on derived
     /// conclusions, so the run classified again without the rooted rules and left the
     /// axioms outside OWL 2 EL out, as a run without the option does
     pub dl_rooted_over: bool,
     /// a rooted run of Tier D finished with a ground literal held as a condition that does
     /// not reach a context registered for one of its individuals
-    /// ([`Limits::rooted_decline`]), so its answer could miss entailments and the run
+    /// during a differential test, so its answer could miss entailments and the run
     /// classified again without the rooted rules, as past its bound, and left the axioms
     /// outside OWL 2 EL out
     pub dl_rooted_declined: bool,
@@ -1265,7 +1233,7 @@ pub struct Classification {
     /// answer of a run that stopped ([`Limits::partial`]). Every subsumption the taxonomy
     /// holds is entailed either way, and outside a rooted run the classes not in
     /// [`incomplete`](Classification::incomplete) have their complete answer. In a
-    /// rooted run ([`Limits::rooted`], on by default), whose calculus's completeness is
+    /// rooted run, whose calculus's completeness is
     /// not yet proved, `complete` records only that the run terminated and left no axiom
     /// out or partial, so an empty [`incomplete`](Classification::incomplete) list does
     /// not by itself prove completeness.
@@ -1274,7 +1242,7 @@ pub struct Classification {
     /// partial answer of a run that stopped. This is what
     /// [`complete`](Classification::complete) meant before it covered the axioms left
     /// out, and it is the meaning of a profile reasoner such as ELK, which ignores the
-    /// axioms outside its fragment. In a rooted run ([`Limits::rooted`]), whose
+    /// axioms outside its fragment. In a rooted run, whose
     /// completeness is not yet proved, this records only that the run terminated on the
     /// axioms it took.
     pub complete_for_taken: bool,
@@ -1283,7 +1251,7 @@ pub struct Classification {
     /// bottom-locality module holds an axiom left out (see
     /// [`transform::Coverage`](crate::transform::Coverage)). It can be empty while
     /// [`complete`](Classification::complete) is false, when no class's answer depends on
-    /// what was left out, and in a rooted run ([`Limits::rooted`], on by default) it can
+    /// what was left out, and in a rooted run it can
     /// also be empty even though the rooted calculus's completeness is not yet proved.
     pub incomplete: Vec<Class>,
     /// whether the ontology has a model, as far as the run knows: a partial answer can
@@ -2339,19 +2307,25 @@ pub struct Saturation {
     /// generated hub of the currently active item 805 reduction, if any
     active_hub: Option<NamedIndividual>,
     /// winning merge-stop payload returned from `run_once` to `run_merging`
+    #[cfg(test)]
     merge_stop: Option<MergeStop>,
     /// set for the remainder of a call when `collect_same` declines on memory refusal
     merge_disabled: bool,
     /// retained self-contained answer published by a completed item 1075 split tree
+    #[cfg(test)]
     pub(super) split_answer: Option<Box<SplitAnswer>>,
-    /// winning split-stop payload returned from `run_once` to `run_splitting`
+    /// winning split-stop payload returned from `run_once` to the split driver
+    #[cfg(test)]
     split_stop: Option<SplitStop>,
-    /// active item 1075 branch configuration during a `run_splitting` branch evaluation
+    /// active item 1075 branch configuration during a split branch
+    #[cfg(test)]
     split_cfg: Option<SplitBranchCfg>,
     /// expressions of `ax.individuals` retained from a completed forked leaf for
     /// complete nominal consistency validation in `export_leaf`
+    #[cfg(test)]
     leaf_individuals: Vec<Ex>,
     /// set when a forked branch loses rooted eligibility (or reduction declines)
+    #[cfg(test)]
     split_ineligible: bool,
     /// the normalized axioms of the last OWL 2 EL run, which a kept run patches with
     /// the normalization of its edit (roadmap item 1254)
@@ -2375,6 +2349,7 @@ pub struct Saturation {
 }
 
 /// Payload transferred from a winning `Stop::Merge` out of `run_once` into `run_merging`.
+#[cfg(test)]
 struct MergeStop {
     pairs: Vec<(u32, u32)>,
     pairs_bytes: usize,
@@ -2384,8 +2359,9 @@ struct MergeStop {
     active_hub: Option<NamedIndividual>,
 }
 
-/// Payload transferred from a winning `Stop::Split` out of `run_once` into `run_splitting`.
+/// Payload transferred from a winning `Stop::Split` out of `run_once` into the split driver.
 /// Carries only interner individual IDs so no IRI string is cloned while the branch is live.
+#[cfg(test)]
 struct SplitStop {
     choice: SplitChoice,
     spent: usize,
@@ -2393,12 +2369,14 @@ struct SplitStop {
     peak: usize,
 }
 
+#[cfg(test)]
 enum SplitChoice {
     Equality { u_id: u32, v_id: u32, prio: u8 },
     TopProperty,
 }
 
 /// Per-branch configuration passed from `run_splitting` into `run` / `run_once`.
+#[cfg(test)]
 struct SplitBranchCfg {
     mode: dl_rules::SplitMode,
     probe: usize,
@@ -2412,6 +2390,7 @@ struct SplitBranchCfg {
 }
 
 /// The synchronized outer ledger shared across the split tree.
+#[cfg(test)]
 struct SplitLedger<'a> {
     held_base: usize,
     live: AtomicUsize,
@@ -2421,6 +2400,7 @@ struct SplitLedger<'a> {
     limits: &'a Limits,
     lock: parking_lot::Mutex<()>,
 }
+#[cfg(test)]
 impl SplitLedger<'_> {
     fn delta_checked(&self, d: isize) -> Result<usize, usize> {
         let _g = self.lock.lock();
@@ -2574,6 +2554,7 @@ impl SplitLedger<'_> {
     }
 }
 
+#[cfg(test)]
 impl ScratchBudget for &SplitLedger<'_> {
     fn poll(&self) -> Result<(), Error> {
         poll(self.limits)
@@ -2600,6 +2581,7 @@ impl ScratchBudget for &SplitLedger<'_> {
 
 /// A named equality proved before the universal-property fork holds in every
 /// leaf. Project the prefix partition to original names before reusing it.
+#[cfg(test)]
 fn project_top_partition(
     from: &Merge,
     names: &[NamedIndividual],
@@ -2631,6 +2613,7 @@ fn project_top_partition(
     Ok(projected)
 }
 
+#[cfg(test)]
 fn build_top_case<'a>(
     plan: &dl_top_cases::Plan<'a>,
     axioms: &[&'a AxiomKind],
@@ -2648,6 +2631,7 @@ fn build_top_case<'a>(
     }
 }
 
+#[cfg(test)]
 struct SplitFrame {
     depth: usize,
     eq_child: bool,
@@ -2657,6 +2641,7 @@ struct SplitFrame {
     neq: Vec<(NamedIndividual, NamedIndividual)>,
     neq_bytes: usize,
 }
+#[cfg(test)]
 impl SplitFrame {
     fn neq_owned_bytes(neq: &Vec<(NamedIndividual, NamedIndividual)>) -> usize {
         neq.capacity()
@@ -2670,6 +2655,7 @@ impl SplitFrame {
 }
 
 /// Clones a branch disequality list after pre-admitting its exact byte cost against `ledger`.
+#[cfg(test)]
 fn clone_split_neq(
     src: &[(NamedIndividual, NamedIndividual)],
     ledger: &SplitLedger<'_>,
@@ -2714,6 +2700,7 @@ fn clone_split_neq(
 /// Remaps and deduplicates disequalities after a union. A collapsed pair proves the
 /// branch inconsistent. The returned byte total, when present, includes the old and new
 /// buffers at the point of admission.
+#[cfg(test)]
 fn remap_split_neq(
     merge: &Merge,
     neq: &mut Vec<(NamedIndividual, NamedIndividual)>,
@@ -2784,6 +2771,7 @@ fn remap_split_neq(
 
 /// Self-contained classification & `describe` answer published by a completed item 1075
 /// split tree (`0`, `1`, or `>= 2` consistent leaves).
+#[cfg(test)]
 pub(super) struct SplitAnswer {
     pub(super) consistent: bool,
     pub(super) taxonomy: Taxonomy,
@@ -2796,6 +2784,7 @@ pub(super) struct SplitAnswer {
     pub(super) node_insts: Vec<Vec<u32>>,
 }
 
+#[cfg(test)]
 impl SplitAnswer {
     pub(super) fn owned_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<SplitAnswer>()
@@ -2901,11 +2890,13 @@ impl SplitAnswer {
     }
 }
 
+#[cfg(test)]
 enum BuildCanonErr {
     Poll(Error),
     Memory(usize),
 }
 
+#[cfg(test)]
 enum LeafExportResult {
     Inconsistent,
     Consistent {
@@ -2921,6 +2912,7 @@ enum LeafExportResult {
 /// (`NamedIndividual` starting with `index::ANONYMOUS`) anonymous individuals use one
 /// canonical `(is_anon, raw)` representation and hash identically.
 #[inline]
+#[cfg(test)]
 fn canonical_merge_parts(is_anon: bool, raw: &str) -> (bool, &str) {
     if is_anon {
         (true, raw)
@@ -2935,6 +2927,7 @@ fn canonical_merge_parts(is_anon: bool, raw: &str) -> (bool, &str) {
 /// allocating `"_:label"`. Callers normalize via [`canonical_merge_parts`] first so
 /// asserted and harvested anonymous individuals hash and compare identically.
 #[inline]
+#[cfg(test)]
 fn merge_name_hash(is_anon: bool, raw: &str) -> u64 {
     use std::hash::{BuildHasher, Hasher};
     debug_assert!(is_anon || !raw.starts_with(index::ANONYMOUS));
@@ -2949,6 +2942,7 @@ fn merge_name_hash(is_anon: bool, raw: &str) -> u64 {
 
 /// Full key equality on hash collisions without allocating `"_:label"`.
 #[inline]
+#[cfg(test)]
 fn merge_name_eq(stored: &NamedIndividual, is_anon: bool, raw: &str) -> bool {
     if is_anon {
         stored
@@ -2965,6 +2959,7 @@ fn merge_name_eq(stored: &NamedIndividual, is_anon: bool, raw: &str) -> bool {
 /// with `dl_reduce::PREFIX`), Tier 1 = item 1281 anonymous individual, Tier 2 = generated
 /// hub of the active item 805 reduction.
 #[inline]
+#[cfg(test)]
 fn rep_key<'a>(n: &'a NamedIndividual, active_hub: Option<&NamedIndividual>) -> (u8, &'a str) {
     let tier = if active_hub.is_some_and(|h| h == n) {
         2
@@ -3063,6 +3058,7 @@ impl Merge {
             .saturating_add(self.active_hub.as_ref().map_or(0, |h| h.as_str().len()))
     }
 
+    #[cfg(test)]
     fn find(&mut self, mut x: u32) -> u32 {
         let mut r = x;
         while self.parent[r as usize] != r {
@@ -3076,6 +3072,7 @@ impl Merge {
         r
     }
 
+    #[cfg(test)]
     fn set_active_hub(
         &mut self,
         hub: Option<NamedIndividual>,
@@ -3102,6 +3099,7 @@ impl Merge {
         Ok(())
     }
 
+    #[cfg(test)]
     fn intern_parts(
         &mut self,
         is_anon: bool,
@@ -3204,6 +3202,7 @@ impl Merge {
         Ok(id)
     }
 
+    #[cfg(test)]
     fn union_parts(
         &mut self,
         a_anon: bool,
@@ -3240,6 +3239,7 @@ impl Merge {
         Ok(true)
     }
 
+    #[cfg(test)]
     fn union_individual(
         &mut self,
         a: &Individual,
@@ -3258,6 +3258,7 @@ impl Merge {
         self.union_parts(aa, ar, ba, br, live_base, admit)
     }
 
+    #[cfg(test)]
     fn union_named(
         &mut self,
         a: &NamedIndividual,
@@ -3272,6 +3273,7 @@ impl Merge {
     /// final canonical representative, pre-admitting exact heap bytes (including
     /// `ArcInner`, hash table, owned strings, and temporary root-to-slot index) before
     /// allocating. Returns `Ok(None)` without allocation when no alias exists.
+    #[cfg(test)]
     fn build_canon(
         &mut self,
         live_base: usize,
@@ -3403,6 +3405,7 @@ impl Merge {
 
     /// Returns the canonical representative of `n` in this partition without mutating
     /// path compression (or `n` itself when `n` is not in the union-find).
+    #[cfg(test)]
     fn rep_of_named_ref<'a>(&'a self, n: &'a NamedIndividual) -> &'a NamedIndividual {
         let (is_anon, raw) = canonical_merge_parts(false, n.as_str());
         let h = merge_name_hash(is_anon, raw);
@@ -3421,6 +3424,7 @@ impl Merge {
 
     /// Clones this union-find table for a child split branch, pre-admitting exact UF bytes
     /// against `admit` before allocation while sharing immutable `Arc<CanonMap>` read-only.
+    #[cfg(test)]
     fn clone_admitted(
         &self,
         live_base: usize,
@@ -3487,10 +3491,15 @@ enum KeptTier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RuleKey {
     el_only: bool,
+    #[cfg(test)]
     counting: bool,
+    #[cfg(test)]
     rooted: bool,
+    #[cfg(test)]
     rooted_merge: bool,
+    #[cfg(test)]
     rooted_eq_split: bool,
+    #[cfg(test)]
     number_order: bool,
     eager: bool,
     skip_dl: bool,
@@ -3498,6 +3507,7 @@ struct RuleKey {
     no_per_holder: bool,
     no_rooted: bool,
     /// the reduction of Tier D's automata, which numbers the fresh classes of an unfolding
+    #[cfg(test)]
     dl_automata: u8,
 }
 
@@ -5212,27 +5222,6 @@ enum DeclineCause {
     Other,
 }
 
-/// Whether [`Limits::default`] counts (roadmap item 896), `SPARKLES_COUNTING=0` turning
-/// the default off for diagnostics.
-fn counting_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_COUNTING").is_none_or(|v| v != "0"))
-}
-
-/// Whether [`Limits::default`] takes the rooted run (roadmap item 823), `SPARKLES_ROOTED=0`
-/// turning the default off for diagnostics.
-fn rooted_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED").is_none_or(|v| v != "0"))
-}
-
-/// Whether runs may try Tier D with their data on the checker, `SPARKLES_TIERD_DATA=0`
-/// turning it off for comparisons.
-fn tierd_data_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_TIERD_DATA").is_none_or(|v| v != "0"))
-}
-
 /// Whether data attempts report their decisions on standard error,
 /// `SPARKLES_TIERD_DATA_DIAG=1`.
 fn tierd_data_diag() -> bool {
@@ -5313,12 +5302,18 @@ impl Saturation {
             merge: Merge::default(),
             canon_want: None,
             active_hub: None,
+            #[cfg(test)]
             merge_stop: None,
             merge_disabled: false,
+            #[cfg(test)]
             split_answer: None,
+            #[cfg(test)]
             split_stop: None,
+            #[cfg(test)]
             split_cfg: None,
+            #[cfg(test)]
             leaf_individuals: Vec::new(),
+            #[cfg(test)]
             split_ineligible: false,
             retained_norm: None,
             patch_ix: None,
@@ -5334,7 +5329,10 @@ impl Saturation {
     /// split abort) so `describe(&C)` returns `None`.
     fn invalidate_for_error(&mut self) {
         self.dirty = true;
-        self.split_answer = None;
+        #[cfg(test)]
+        {
+            self.split_answer = None;
+        }
     }
 
     /// The axioms of the last run that it left out or used only in part, in order.
@@ -5470,7 +5468,10 @@ impl Saturation {
         LAST_ADAPTIVE_PREADMIT.with(|c| c.set(None));
         // Drop any retained split answer without forcing `self.dirty = true`, so ordinary
         // switch-off incremental runs keep their contexts untouched.
-        self.split_answer = None;
+        #[cfg(test)]
+        {
+            self.split_answer = None;
+        }
         // the class assertions that another one stands for add nothing (roadmap item
         // 1281), and the run reads the other axioms, whose list it holds beside the
         // caller's
@@ -5585,6 +5586,7 @@ impl Saturation {
     /// discards the provisional partition and disables merging for the rest of this call
     /// (optional prepass policy). Cancellation and timeout errors propagate immediately
     /// after invalidating any cached state (`self.dirty = true`).
+    #[cfg(test)]
     fn collect_same(
         &mut self,
         axioms: &[&AxiomKind],
@@ -5699,11 +5701,47 @@ impl Saturation {
         }
     }
 
-    /// Runs `self.run(...)`, handling item 1075 demand-driven binary equality splitting
+    #[cfg(not(test))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_attempt(
+        &mut self,
+        axioms: &[&AxiomKind],
+        changes: Option<Changes<'_>>,
+        held_bytes: usize,
+        limits: &Limits,
+        admitted: &std::sync::Arc<AtomicUsize>,
+        call_peak: &mut usize,
+        with_taxonomy: bool,
+        attempt: AttemptProvenance,
+    ) -> Result<(bool, Option<Taxonomy>, Stats), Error> {
+        let mut result = self.run(
+            axioms,
+            changes,
+            held_bytes,
+            limits,
+            admitted,
+            call_peak,
+            with_taxonomy,
+            attempt,
+        );
+        match &mut result {
+            Ok((_, _, stats)) => {
+                stats.peak_memory = stats.peak_memory.max(*call_peak);
+                *call_peak = stats.peak_memory;
+            }
+            Err(Error::Memory { used, .. }) => {
+                *call_peak = (*call_peak).max(self.el_track_memory_stop.unwrap_or(*used));
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Runs the experimental item 1075 demand-driven binary equality splitting
     /// (`S1-Bin` + `S2`) composed with item 1061 phase 2 clean constant-merge restarts.
     ///
     /// - Eligible ONLY on full `classify` calls (`with_taxonomy && !limits.partial`) when
-    ///   `limits.rooted && limits.rooted_eq_split && !limits.el_only && !self.no_rooted && !self.skip_dl`.
+    ///   `limits.rooted() && limits.rooted_eq_split() && !limits.el_only && !self.no_rooted && !self.skip_dl`.
     /// - When 0 splits occur, returns directly on the no-fork fast path with
     ///   `self.split_answer = None`, `self.index.is_some()`, `self.dirty = false`.
     /// - When a fork occurs, evaluates the binary DFS tree within one frozen `attempt_bound`,
@@ -5711,7 +5749,8 @@ impl Saturation {
     ///   consistency across all real nominals (including anonymous witnesses and generated
     ///   hubs), projects to the original visible signature, and publishes one `SplitAnswer`.
     #[allow(clippy::too_many_arguments)]
-    fn run_splitting(
+    #[cfg(test)]
+    fn run_attempt(
         &mut self,
         axioms: &[&AxiomKind],
         mut changes: Option<Changes<'_>>,
@@ -5722,8 +5761,8 @@ impl Saturation {
         with_taxonomy: bool,
         attempt: AttemptProvenance,
     ) -> Result<(bool, Option<Taxonomy>, Stats), Error> {
-        let eligible = limits.rooted
-            && (limits.rooted_eq_split || rooted_top_cases_switch())
+        let eligible = limits.rooted()
+            && (limits.rooted_eq_split() || rooted_top_cases_switch())
             && !limits.el_only
             && !limits.partial
             && with_taxonomy
@@ -5746,8 +5785,9 @@ impl Saturation {
         // default counted (roadmap item 896)
         let top_cases = top_case_plan(axioms, limits)?;
         let uncounted;
-        let limits = if top_cases.is_some() && limits.counting {
+        let limits = if top_cases.is_some() && limits.counting() {
             uncounted = Limits {
+                #[cfg(test)]
                 counting: false,
                 ..limits.clone()
             };
@@ -5755,7 +5795,7 @@ impl Saturation {
         } else {
             limits
         };
-        if !limits.rooted_eq_split && top_cases.is_none() {
+        if !limits.rooted_eq_split() && top_cases.is_none() {
             return self.run_merging(
                 axioms,
                 changes,
@@ -6247,7 +6287,7 @@ impl Saturation {
                     break 'dfs;
                 }
                 epoch_counter = epoch_counter.wrapping_add(1).max(1);
-                let can_split = limits.rooted_eq_split
+                let can_split = limits.rooted_eq_split()
                     && !force_no_split
                     && frame.depth < max_depth
                     && planned_leaves < max_leaves;
@@ -6559,12 +6599,6 @@ impl Saturation {
                                     neq_len: frame.neq.len(),
                                 },
                             );
-                            if split_trace() {
-                                eprintln!(
-                                    "SPLIT leaf={} depth={} consistent=false work={} spent={}",
-                                    leaves, frame.depth, stats.dl_work, dl_rooted_spent
-                                );
-                            }
                             self.reset_empty();
                             self.canon_want = None;
                             #[cfg(test)]
@@ -6647,12 +6681,6 @@ impl Saturation {
                         match exported {
                             Ok(LeafExportResult::Inconsistent) => {
                                 leaves += 1;
-                                if split_trace() {
-                                    eprintln!(
-                                        "SPLIT leaf={} depth={} consistent=false(closed) work={}",
-                                        leaves, frame.depth, stats.dl_work
-                                    );
-                                }
                                 break 'branch;
                             }
                             Ok(LeafExportResult::Consistent {
@@ -6662,12 +6690,6 @@ impl Saturation {
                                 owned_bytes,
                             }) => {
                                 leaves += 1;
-                                if split_trace() {
-                                    eprintln!(
-                                        "SPLIT leaf={} depth={} consistent=true work={}",
-                                        leaves, frame.depth, stats.dl_work
-                                    );
-                                }
                                 if acc.consistent_leaves == 0 {
                                     acc.subs = vis_subs;
                                     acc.top = vis_top;
@@ -6909,12 +6931,6 @@ impl Saturation {
                                 Ok((true, _)) => {
                                     // Self-disequality collision proves branch inconsistent immediately!
                                     leaves += 1;
-                                    if split_trace() {
-                                        eprintln!(
-                                            "SPLIT leaf={} depth={} inconsistent(merge-neq-collision)",
-                                            leaves, frame.depth
-                                        );
-                                    }
                                     break 'branch;
                                 }
                                 Ok((false, _)) => {}
@@ -7215,12 +7231,6 @@ impl Saturation {
                                         neq_len: fallback_neq_len,
                                     },
                                 );
-                                if split_trace() {
-                                    eprintln!(
-                                        "SPLIT universal-property depth={} cases={nroots} spent={}",
-                                        frame.depth, stop.spent
-                                    );
-                                }
                                 break 'branch;
                             };
                             // Item 1075 STOP_SPLIT! Fork binary children B_eq (u == v) and B_ne (u != v).
@@ -7478,25 +7488,6 @@ impl Saturation {
                                         depth: next_depth,
                                         prio,
                                     },
-                                );
-                            }
-                            if split_trace() {
-                                let ru = frame.merge.rep_of_named_ref(&stop_u);
-                                let rv = frame.merge.rep_of_named_ref(&stop_v);
-                                let (lo, hi) = if ru.as_str() <= rv.as_str() {
-                                    (ru, rv)
-                                } else {
-                                    (rv, ru)
-                                };
-                                eprintln!(
-                                    "SPLIT fork={} depth={}->{next_depth} prio={} pair=({}, {}) spent={} bound={}",
-                                    splits,
-                                    frame.depth,
-                                    prio,
-                                    lo.as_str(),
-                                    hi.as_str(),
-                                    dl_rooted_spent,
-                                    stop.bound
                                 );
                             }
 
@@ -7940,11 +7931,12 @@ impl Saturation {
                 // Run ONE clean disabled-split retry on original axioms carrying `spent_so_far`
                 // against the exact same frozen `attempt_bound`.
                 let disabled = Limits {
+                    #[cfg(test)]
                     rooted_eq_split: false,
                     ..limits.clone()
                 };
-                if disabled.rooted
-                    && disabled.rooted_merge
+                if disabled.rooted()
+                    && disabled.rooted_merge()
                     && !disabled.el_only
                     && !self.merge_disabled
                 {
@@ -8140,6 +8132,7 @@ impl Saturation {
     /// rows and public instance lists, after validating complete consistency across ALL
     /// real nominals (including anonymous witnesses and reduction-generated hubs) and
     /// closing over ALL met classes (including hidden reduction-generated classes).
+    #[cfg(test)]
     fn export_split_leaf(
         &self,
         orig_classes: &[Class],
@@ -8794,6 +8787,7 @@ impl Saturation {
     /// against the same enclosing work bound while preserving memory high-water marks,
     /// pool credit, deadlines, cancellation, and genuine fallback semantics.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn run_merging(
         &mut self,
         axioms: &[&AxiomKind],
@@ -8820,6 +8814,7 @@ impl Saturation {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn run_merging_with_carry(
         &mut self,
         axioms: &[&AxiomKind],
@@ -8888,7 +8883,6 @@ impl Saturation {
                     // and `stop.pairs`.
                     let old_inds = std::mem::take(&mut self.interner.individuals);
                     let old_inds_bytes = old_inds.exact_bytes();
-                    let pair_count = stop.pairs.len();
                     self.reset_empty();
                     self.reduced = false;
                     self.canon_want = None;
@@ -9003,16 +8997,6 @@ impl Saturation {
                         restarts: self.merge.restarts,
                     });
                     self.merge.frozen_bound.get_or_insert(stop.bound);
-                    if merge_trace() {
-                        eprintln!(
-                            "MERGE restart={} spent={} bound={} merged={} pairs={}",
-                            self.merge.restarts,
-                            self.merge.spent,
-                            stop.bound,
-                            self.merge.shared.as_ref().map_or(0, |c| c.len()),
-                            pair_count,
-                        );
-                    }
                 }
             }
         }
@@ -9042,10 +9026,14 @@ impl Saturation {
         self.merge.clear();
         self.canon_want = None;
         self.active_hub = None;
-        self.merge_stop = None;
+        #[cfg(test)]
+        {
+            self.merge_stop = None;
+        }
         self.merge_disabled = false;
         let mut call_peak = 0usize;
-        if limits.rooted && limits.rooted_merge && !limits.el_only {
+        #[cfg(test)]
+        if limits.rooted() && limits.rooted_merge() && !limits.el_only {
             self.collect_same(axioms, held_bytes, limits, &admitted, &mut call_peak)?;
         }
         self.dl_worked.store(false, Ordering::Relaxed);
@@ -9055,7 +9043,7 @@ impl Saturation {
         } else {
             AttemptProvenance::OriginalDefault
         };
-        let mut r = self.run_splitting(
+        let mut r = self.run_attempt(
             axioms,
             changes,
             held_bytes,
@@ -9091,10 +9079,11 @@ impl Saturation {
             self.dl_worked.store(false, Ordering::Relaxed);
             self.rooted_declined = false;
             self.el_track_memory_stop = None;
-            if limits.rooted && limits.rooted_merge && !limits.el_only && !self.merge_disabled {
+            #[cfg(test)]
+            if limits.rooted() && limits.rooted_merge() && !limits.el_only && !self.merge_disabled {
                 self.collect_same(axioms, held_bytes, limits, &admitted, &mut call_peak)?;
             }
-            r = self.run_splitting(
+            r = self.run_attempt(
                 axioms,
                 None,
                 held_bytes,
@@ -9122,10 +9111,11 @@ impl Saturation {
             self.rooted_declined = false;
             self.el_track_memory_stop = None;
             self.el_no_track = true;
-            if limits.rooted && limits.rooted_merge && !limits.el_only && !self.merge_disabled {
+            #[cfg(test)]
+            if limits.rooted() && limits.rooted_merge() && !limits.el_only && !self.merge_disabled {
                 self.collect_same(axioms, held_bytes, limits, &admitted, &mut call_peak)?;
             }
-            r = self.run_splitting(
+            r = self.run_attempt(
                 axioms,
                 None,
                 held_bytes,
@@ -9151,6 +9141,7 @@ impl Saturation {
             &mut call_peak,
             with_taxonomy,
         );
+        #[cfg(test)]
         self.retry_one_thread(
             &mut r,
             &mut declined,
@@ -9182,7 +9173,7 @@ impl Saturation {
             self.canon_want = None;
             self.dl_worked.store(false, Ordering::Relaxed);
             self.no_per_holder = true;
-            r = self.run_splitting(
+            r = self.run_attempt(
                 axioms,
                 None,
                 held_bytes,
@@ -9209,6 +9200,7 @@ impl Saturation {
             {
                 over_used = over_used.max(retry_used);
             }
+            #[cfg(test)]
             let retry_res = self.retry_one_thread(
                 &mut r,
                 &mut declined,
@@ -9220,6 +9212,7 @@ impl Saturation {
                 with_taxonomy,
             );
             self.no_per_holder = false;
+            #[cfg(test)]
             retry_res?;
             per_holder_over = Some(over_used);
         }
@@ -9242,8 +9235,9 @@ impl Saturation {
             self.canon_want = None;
             self.dl_worked.store(false, Ordering::Relaxed);
             self.no_counting = true;
-            if limits.rooted
-                && limits.rooted_merge
+            #[cfg(test)]
+            if limits.rooted()
+                && limits.rooted_merge()
                 && !limits.el_only
                 && !self.no_rooted
                 && !self.merge_disabled
@@ -9258,7 +9252,7 @@ impl Saturation {
                     return Err(e);
                 }
             }
-            r = self.run_splitting(
+            r = self.run_attempt(
                 axioms,
                 None,
                 held_bytes,
@@ -9300,7 +9294,10 @@ impl Saturation {
             // what the pool admitted.
             self.merge.clear();
             self.canon_want = None;
-            self.merge_stop = None;
+            #[cfg(test)]
+            {
+                self.merge_stop = None;
+            }
             self.reset_empty();
             self.dl_worked.store(false, Ordering::Relaxed);
             self.no_rooted = true;
@@ -9336,7 +9333,10 @@ impl Saturation {
             // what the pool admitted for the run of Tier D.
             self.merge.clear();
             self.canon_want = None;
-            self.merge_stop = None;
+            #[cfg(test)]
+            {
+                self.merge_stop = None;
+            }
             self.reset_empty();
             self.skip_dl = true;
             r = self.run(
@@ -9371,7 +9371,10 @@ impl Saturation {
             // still holds.
             self.merge.clear();
             self.canon_want = None;
-            self.merge_stop = None;
+            #[cfg(test)]
+            {
+                self.merge_stop = None;
+            }
             self.reset_empty();
             let el = Limits {
                 el_only: true,
@@ -9406,7 +9409,10 @@ impl Saturation {
         self.merge.clear();
         self.canon_want = None;
         self.active_hub = None;
-        self.merge_stop = None;
+        #[cfg(test)]
+        {
+            self.merge_stop = None;
+        }
         self.merge_disabled = false;
         if let Ok((_, _, stats)) = &mut r {
             stats.peak_memory = stats.peak_memory.max(call_peak);
@@ -9710,7 +9716,10 @@ impl Saturation {
         };
         self.merge.clear();
         self.canon_want = None;
-        self.merge_stop = None;
+        #[cfg(test)]
+        {
+            self.merge_stop = None;
+        }
         self.reset_empty();
         self.dl_worked.store(false, Ordering::Relaxed);
         self.no_rooted = true;
@@ -9731,6 +9740,7 @@ impl Saturation {
     /// threads using one thread, whose message delivery order is fixed, before falling
     /// back further.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn retry_one_thread(
         &mut self,
         r: &mut Result<(bool, Option<Taxonomy>, Stats), Error>,
@@ -9745,7 +9755,7 @@ impl Saturation {
         if let Err(Error::Memory { .. }) = r
             && self.dl_tried
             && limits.threads != 1
-            && !limits.dl_steps
+            && !limits.dl_steps()
             && !limits.el_only
             && !self.partial_over
             && !self.numeric_halt
@@ -9756,7 +9766,7 @@ impl Saturation {
             // depends on the order in which the threads delivered the contexts'
             // conclusions: the run starts again on one thread, whose order is fixed, before
             // it falls back further. A schedule that stays within the bound where one
-            // thread does not still answers in full. A run in steps (`Limits::dl_steps`)
+            // thread does not still answers in full. A run in steps
             // derives the same on every schedule and does not repeat. Its charges draw
             // first on what the pool admitted for the first run.
             self.reset_empty();
@@ -9767,8 +9777,8 @@ impl Saturation {
                 threads: 1,
                 ..limits.clone()
             };
-            if one.rooted
-                && one.rooted_merge
+            if one.rooted()
+                && one.rooted_merge()
                 && !one.el_only
                 && !self.no_rooted
                 && !self.merge_disabled
@@ -9779,7 +9789,7 @@ impl Saturation {
                 }
                 return Err(e);
             }
-            *r = self.run_splitting(
+            *r = self.run_attempt(
                 axioms,
                 None,
                 held_bytes,
@@ -9817,8 +9827,14 @@ impl Saturation {
         self.dynamic = None;
         self.dl_run = None;
         self.last_roots = Vec::new();
-        self.split_answer = None;
-        self.leaf_individuals = Vec::new();
+        #[cfg(test)]
+        {
+            self.split_answer = None;
+        }
+        #[cfg(test)]
+        {
+            self.leaf_individuals = Vec::new();
+        }
         self.retained_norm = None;
         self.patch_ix = None;
         self.patch_changed = None;
@@ -10794,18 +10810,18 @@ impl Saturation {
         // real in rules that do not take those marks, so such a run normalizes as a run
         // without the option does and leaves the axioms with individuals out (roadmap
         // items 1265 and 1281).
-        let allow_rooted = limits.rooted && !self.no_rooted;
+        let allow_rooted = limits.rooted() && !self.no_rooted;
         // Whether Tier D counts in this run. The run that starts again without counting
         // after a counting run passed its bound takes the data policy of a run without
         // counting, as it takes its attempt policy (roadmap items 1386 and 1395).
-        let counts = limits.counting && !self.no_counting;
+        let counts = limits.counting() && !self.no_counting;
         #[cfg(test)]
         let probe_on = !self.dl_data_no_probe;
         #[cfg(not(test))]
         let probe_on = true;
         let probe_data = self.dl_data == DataMode::Probe
             && probe_on
-            && limits.tierd_data
+            && limits.tierd_data()
             && reduction.is_none()
             && !candidates.is_empty()
             && !limits.el_only
@@ -11054,7 +11070,7 @@ impl Saturation {
         // own.
         let horn_keeps_share = tier_d
             && rooted
-            && !limits.counting
+            && !limits.counting()
             && reduction.is_none()
             && (self.horn_share
                 || horn_share::refuses(
@@ -11083,7 +11099,7 @@ impl Saturation {
                 dl_norm::Allowed {
                     counting: counts,
                     rooted,
-                    order: limits.number_order,
+                    order: limits.number_order(),
                     per_holder: !self.no_per_holder,
                     automata: limits.dl_automata_level(),
                     data: data_attempt,
@@ -11726,14 +11742,17 @@ impl Saturation {
         let attempt_kept = std::mem::take(&mut self.dl_data_kept);
         let direct = attempt_kept
             && probe_on
-            && limits.tierd_data
-            && !limits.counting
+            && limits.tierd_data()
+            && !limits.counting()
             && changes.is_some_and(|c| c.added.iter().chain(c.removed).all(|k| tier_neutral(k)));
         if attempt_kept && !direct {
             self.kept = None;
         }
-        let want_canon = if limits.rooted
-            && ((limits.rooted_merge && !self.merge_disabled) || self.split_cfg.is_some())
+        let use_partition = limits.rooted_merge() && !self.merge_disabled;
+        #[cfg(test)]
+        let use_partition = use_partition || self.split_cfg.is_some();
+        let want_canon = if limits.rooted()
+            && use_partition
             && !self.no_rooted
             && !limits.el_only
             && !self.skip_dl
@@ -11757,7 +11776,7 @@ impl Saturation {
         });
         let mut pre_outside = PreOutside::Unknown;
         let mut pre_start: Option<Instant> = None;
-        if limits.rooted && !self.no_rooted && !limits.el_only && !self.skip_dl {
+        if limits.rooted() && !self.no_rooted && !limits.el_only && !self.skip_dl {
             #[cfg(test)]
             let _plan_guard = admission_test::enter_plan(self.merge.restarts);
             if let Err(e) = poll(limits) {
@@ -11803,7 +11822,7 @@ impl Saturation {
             };
             let pre_scan = match scan_for_planner(
                 axioms,
-                limits.tierd_data,
+                limits.tierd_data(),
                 threads_of(limits),
                 limits,
                 &mut admit_workers,
@@ -11880,7 +11899,7 @@ impl Saturation {
                         plan_base,
                         &mut || poll(limits),
                         &mut plan_admit,
-                        limits.tierd_data,
+                        limits.tierd_data(),
                     ) {
                         Ok(p) => {
                             #[cfg(test)]
@@ -11952,7 +11971,7 @@ impl Saturation {
                                 // the build over the original axioms below gives them to the Horn
                                 // rules (roadmap item 1286). Every axiom that refuses is outside
                                 // OWL 2 EL, so the check reads all the rewritten axioms.
-                                let share = !limits.counting
+                                let share = !limits.counting()
                                     && all.iter().any(|k| !dl::shape(k).horn)
                                     && match horn_share::refuses(
                                         &all,
@@ -12082,6 +12101,7 @@ impl Saturation {
                                         return Err(e);
                                     }
                                     _ => {
+                                        #[cfg(test)]
                                         if self.split_cfg.as_ref().is_some_and(|c| c.forked) {
                                             self.split_ineligible = true;
                                             self.reset_empty();
@@ -12105,6 +12125,7 @@ impl Saturation {
                             }
                         }
                     }
+                    #[cfg(test)]
                     if declined && self.split_cfg.as_ref().is_some_and(|c| c.forked) {
                         self.split_ineligible = true;
                         self.reset_empty();
@@ -12155,8 +12176,8 @@ impl Saturation {
         // A decline in the clauses of a component is caused by the data axioms alone, so an
         // edit whose axioms are all neutral to the tier, and so name no data, cannot remove
         // it, whether it adds or removes them (roadmap item 1387).
-        let counts = limits.counting && !self.no_counting;
-        let allow_rooted = limits.rooted && !self.no_rooted;
+        let counts = limits.counting() && !self.no_counting;
+        let allow_rooted = limits.rooted() && !self.no_rooted;
         let cause = std::mem::replace(&mut self.dl_data_cause, DeclineCause::Other);
         if std::mem::take(&mut self.dl_data_declined)
             && self.dl_data_declined_counting == counts
@@ -12321,16 +12342,22 @@ impl Saturation {
         let changes = changes.filter(|_| !again);
         let key = RuleKey {
             el_only: limits.el_only,
-            counting: limits.counting,
-            rooted: limits.rooted,
-            rooted_merge: limits.rooted_merge,
-            rooted_eq_split: limits.rooted_eq_split,
-            number_order: limits.number_order,
+            #[cfg(test)]
+            counting: limits.counting(),
+            #[cfg(test)]
+            rooted: limits.rooted(),
+            #[cfg(test)]
+            rooted_merge: limits.rooted_merge(),
+            #[cfg(test)]
+            rooted_eq_split: limits.rooted_eq_split(),
+            #[cfg(test)]
+            number_order: limits.number_order(),
             eager: limits.expansion == Expansion::Eager,
             skip_dl: self.skip_dl,
             no_counting: self.no_counting,
             no_per_holder: self.no_per_holder,
             no_rooted: self.no_rooted,
+            #[cfg(test)]
             dl_automata: limits.dl_automata_level(),
         };
         // what the last run left, when this run may keep its contexts
@@ -12657,6 +12684,7 @@ impl Saturation {
         self.horn_tried = horn;
         let disj = ax.dl.is_some();
         self.dl_tried = disj;
+        #[cfg(test)]
         if self
             .split_cfg
             .as_ref()
@@ -12671,10 +12699,11 @@ impl Saturation {
                 used: normalized_peak.max(outside_peak),
             });
         }
-        if self.merge.restarts > 0
-            && !self.split_cfg.as_ref().is_some_and(|c| c.top_case)
-            && (!disj || ix.dl.as_deref().and_then(|d| d.root).is_none())
-        {
+        let check_rooted_eligibility = self.merge.restarts > 0;
+        #[cfg(test)]
+        let check_rooted_eligibility =
+            check_rooted_eligibility && !self.split_cfg.as_ref().is_some_and(|c| c.top_case);
+        if check_rooted_eligibility && (!disj || ix.dl.as_deref().and_then(|d| d.root).is_none()) {
             // Rooted eligibility was lost after a derived merge restart: never answer in
             // Horn/EL/unrooted-DL using aliases derived by the discarded rooted theory.
             self.merge.clear();
@@ -12832,7 +12861,7 @@ impl Saturation {
             _ => dl_rules::DlRun::new(limits.expansion == Expansion::Eager, self.dl_worked.clone()),
         });
         let mut dl_run = dl_run.map(|mut d| {
-            d.mrepair = dl_root::marker_repair(limits.rooted_marker_repair);
+            d.mrepair = dl_root::marker_repair(limits.rooted_marker_repair());
             d.weight_clause_heads = ix.dl.as_deref().is_some_and(|index| index.root.is_some())
                 && dl_rules::weight_rooted_clause_heads();
             d
@@ -13401,20 +13430,24 @@ impl Saturation {
             &'static str,
             usize,
         )> = None;
+        #[cfg(test)]
         let merge_discover =
-            self.dl_rooted && !self.dl_counted && limits.rooted_merge && !self.merge_disabled;
-        let split_active = self.dl_rooted
-            && !self.dl_counted
-            && self
-                .split_cfg
-                .as_ref()
-                .is_some_and(|c| c.mode != dl_rules::SplitMode::Disabled);
-        if (merge_discover || split_active)
-            && merge_root_first()
-            && let Some(root) = rooted
-            && let Some(at) = roots.iter().position(|&r| r == root)
+            self.dl_rooted && !self.dl_counted && limits.rooted_merge() && !self.merge_disabled;
+        #[cfg(test)]
         {
-            roots[..=at].rotate_right(1);
+            let split_active = self.dl_rooted
+                && !self.dl_counted
+                && self
+                    .split_cfg
+                    .as_ref()
+                    .is_some_and(|c| c.mode != dl_rules::SplitMode::Disabled);
+            if (merge_discover || split_active)
+                && merge_root_first()
+                && let Some(root) = rooted
+                && let Some(at) = roots.iter().position(|&r| r == root)
+            {
+                roots[..=at].rotate_right(1);
+            }
         }
         if let Some(d) = &mut dl_run {
             // a run that counts has the bound of the limits, and the run that starts again
@@ -13424,7 +13457,7 @@ impl Saturation {
             // only an attempt has a limit on the choices of a product
             d.set_width_limit(0);
             if self.dl_rooted && !self.dl_counted {
-                let (adaptive_on, diag_on) = if limits.dl_steps {
+                let (adaptive_on, diag_on) = if limits.dl_steps() {
                     (
                         limits.dl_work.is_none() && dl_rules::rooted_adaptive_bound(),
                         dl_rules::rooted_adaptive_diag(),
@@ -13441,7 +13474,7 @@ impl Saturation {
                     rooted_work_bound(visible_named_classes, rooted_bound_per_class());
                 let selected = select_rooted_bound(
                     limits.dl_work,
-                    limits.dl_steps,
+                    limits.dl_steps(),
                     adaptive_on,
                     policy,
                     fallback_fixed,
@@ -13456,13 +13489,14 @@ impl Saturation {
                 if self.merge.spent > 0 {
                     d.add_carried(self.merge.spent);
                 }
-                if limits.dl_steps
+                if limits.dl_steps()
                     && (matches!(selected, RootedBoundPolicy::Adaptive(_)) || diag_on)
                 {
                     let enforce = matches!(selected, RootedBoundPolicy::Adaptive(_));
                     pending_adaptive =
                         Some((policy, enforce, diag_on, selected.name(), effective_cap));
                 }
+                #[cfg(test)]
                 if merge_discover {
                     d.set_merge(true);
                     if !merge_hub()
@@ -13472,6 +13506,7 @@ impl Saturation {
                         d.merge_skip = Some(id);
                     }
                 }
+                #[cfg(test)]
                 if let Some(cfg) = &self.split_cfg
                     && cfg.mode != dl_rules::SplitMode::Disabled
                     && self.interner.individuals.len() < u32::MAX as usize
@@ -13606,7 +13641,7 @@ impl Saturation {
         } else {
             limits.max_memory
         };
-        // With `Limits::dl_steps` every saturation of a run of Tier D that has a bound on
+        // Every saturation of a run of Tier D that has a bound on
         // its derived conclusions runs in steps. A run without the bound gives the same
         // answer on every schedule and keeps the driver without steps. The ids of a rooted
         // run's literals and of the eager strategy's contexts follow the order in which
@@ -13617,7 +13652,7 @@ impl Saturation {
         // 1.3 to 1.9 times less time than in steps on the laptop. Such an attempt either finishes well within its
         // bound or runs on far past it, so a schedule decides its outcome only for an
         // ontology near the bound, as it does for the memory budget.
-        let fixed = limits.dl_steps
+        let fixed = limits.dl_steps()
             && disj
             && dl_run.as_ref().is_some_and(|d| d.bounded())
             && !self.dl_attempt;
@@ -13856,6 +13891,7 @@ impl Saturation {
             (_, Some(Stop::Merge { used })) => {
                 // Disable merge and split discovery outside the main round and inspect the
                 // winning payload after all workers have joined.
+                #[cfg(test)]
                 if let Some(d) = &dl_run {
                     d.set_merge(false);
                     d.set_split_mode(dl_rules::SplitMode::Disabled);
@@ -13892,6 +13928,7 @@ impl Saturation {
                 });
             }
             (_, Some(Stop::Split { used })) => {
+                #[cfg(test)]
                 if let Some(d) = &dl_run {
                     let allow_top = d.split_mode().allows_top();
                     d.set_merge(false);
@@ -17019,7 +17056,7 @@ impl Saturation {
                     rooted_lemma_tests::unfinished();
                 }
             }
-            let decline = dl_root::marker_decline(limits.rooted_decline);
+            let decline = dl_root::marker_decline(limits.rooted_decline());
             if self.dl_rooted && open.is_none() && (dl_root::marker_diag() || decline.is_some()) {
                 #[cfg(test)]
                 if admission_test::observing() {
@@ -17432,14 +17469,15 @@ impl Saturation {
         }
         // Move `ax.individuals` out of `ax` and free normalized axioms BEFORE computing
         // `assemble_peak` and `retained`, since neither includes `ax.bytes()`.
+        #[cfg(test)]
         if self.split_cfg.is_some() && !with_taxonomy {
             self.leaf_individuals = std::mem::take(&mut ax.individuals);
         }
         // the normalized axioms that the run keeps at its end, if they fit (item 1254)
-        let mut norm_src = (std::mem::take(&mut self.norm_retainable)
-            && self.split_cfg.is_none()
-            && open.is_none())
-        .then(|| (std::mem::take(&mut ax), visible_named_classes));
+        let retain_norm = std::mem::take(&mut self.norm_retainable) && open.is_none();
+        #[cfg(test)]
+        let retain_norm = retain_norm && self.split_cfg.is_none();
+        let mut norm_src = retain_norm.then(|| (std::mem::take(&mut ax), visible_named_classes));
         // it stays live through the assembly of the tracked EL dependencies, which counts
         // it and sheds it before the dependencies
         let mut src_bytes = norm_src.as_ref().map_or(0, |(a, _)| a.bytes());
@@ -17829,8 +17867,9 @@ impl Saturation {
             // retained size counts with the index
             let kept = self.retained_norm.take();
             let counts = self.index.as_mut().and_then(|ix| ix.counts.take());
+            #[cfg(test)]
+            let kept = kept.filter(|_| self.split_answer.is_none());
             let freed_norm = kept
-                .filter(|_| self.split_answer.is_none())
                 .map_or(0, |r| r.bytes())
                 .saturating_add(counts.map_or(0, |c| c.bytes()));
             post_drop_held = post_drop_held
@@ -18080,6 +18119,7 @@ impl Saturation {
             .saturating_mul(std::mem::size_of::<usize>())
     }
 
+    #[cfg(test)]
     fn residual_outer_bytes(&self) -> usize {
         self.ctx
             .capacity()
@@ -18105,6 +18145,7 @@ impl Saturation {
 
     /// Live saturated leaf footprint on `self` excluding `canon_live_bytes()` and
     /// `merge.uf_bytes()`, which are accounted once by `SplitLedger` across all frames.
+    #[cfg(test)]
     fn leaf_live_bytes_without_canon_and_merge(&self) -> usize {
         if let Some(ix) = &self.index {
             self.index_bytes(ix)
@@ -18132,11 +18173,19 @@ impl Saturation {
     }
 
     fn retained_bytes(&self, held_bytes: usize, root_bytes: usize, world_bytes: usize) -> usize {
+        #[cfg(test)]
         if let Some(split) = &self.split_answer {
             return held_bytes
                 .saturating_add(split.owned_bytes())
                 .saturating_add(self.residual_outer_bytes());
         }
+        #[cfg(test)]
+        let leaf_bytes = self
+            .leaf_individuals
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Ex>());
+        #[cfg(not(test))]
+        let leaf_bytes = 0;
         self.index_bytes(self.index.as_ref().expect("completed index"))
             + held_bytes
             + root_bytes
@@ -18145,10 +18194,7 @@ impl Saturation {
             + self.dl_run.as_ref().map_or(0, |d| {
                 d.table.bytes() + d.lits.bytes() + d.split_meta_bytes()
             })
-            + self
-                .leaf_individuals
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Ex>())
+            + leaf_bytes
             + world_bytes
             + self.el_deps.bytes()
             + self.chain_ranged_bytes()
@@ -19500,6 +19546,7 @@ impl Saturation {
     /// Zero-allocation streaming visitor over raw named subsumers of a saturated context
     /// (`self.worlds` or `self.ctx`). Returns `None` if `e` has no saturated context, or
     /// `Some(unsat)` after invoking `f(sub)` for every `Node::Class` or `Node::Top` subsumer.
+    #[cfg(test)]
     fn for_each_raw_subsumer(&self, e: Ex, mut f: impl FnMut(Ex)) -> Option<bool> {
         if let Some((bottom, subs)) = self.worlds.get(&e) {
             for &s in subs {
@@ -25865,7 +25912,7 @@ Ontology(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl1061/forward");
         let names = ["s1-g1-002", "s2-g2-009", "s2-g2-211", "s2-g2-298"];
         let run = |ax: &[crate::model::Axiom], forward: bool, limits: &Limits| {
-            dl_root::with_marker_diag_override(limits.rooted_marker_repair, || {
+            dl_root::with_marker_diag_override(limits.rooted_marker_repair(), || {
                 dl_rules::with_shared_facts_override(true, || {
                     dl_rules::with_forward_facts_override(forward, || {
                         let mut k = Classifier::of(ax);

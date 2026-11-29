@@ -4991,9 +4991,6 @@ async fn kept_route_refusals_are_never_cached_and_take_strict_selectors() {
 /// of three and a maximum of two into its case analysis and answers in full.
 #[tokio::test]
 async fn classify_counts_by_default() {
-    if std::env::var_os("SPARKLES_COUNTING").is_some_and(|v| v == "0") {
-        return;
-    }
     let s = server_with_memory(
         "@prefix : <http://ex.org/> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
@@ -5088,9 +5085,6 @@ async fn kept_classification_http_assertions_slot_is_isolated_and_reused() {
 /// takes individuals and unions together into the rooted run and answers in full.
 #[tokio::test]
 async fn classify_is_rooted_by_default() {
-    if std::env::var_os("SPARKLES_ROOTED").is_some_and(|v| v == "0") {
-        return;
-    }
     let s = server_with_memory(
         "@prefix : <http://ex.org/> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .

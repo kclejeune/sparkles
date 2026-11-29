@@ -2,7 +2,7 @@
 //! reference reasoner and the measurements of `docs/benchmarks/el-classification`.
 //!
 //! ```text
-//! el_classify [--threads N] [--counting|--no-counting] [--no-number-order] [--rooted|--no-rooted] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--no-dl-steps] [--ofn-out FILE] [--taxonomy FILE] [--repeat N] [--heap] [--owned] INPUT
+//! el_classify [--el-only] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--ofn-out FILE] [--taxonomy FILE] [--repeat N] [--heap] [--owned] INPUT
 //! ```
 //!
 //! INPUT is functional-style syntax (`.ofn`, or any file that starts with `Prefix(` or
@@ -24,7 +24,7 @@
 
 use oxrdf::Triple;
 use oxrdfio::{RdfFormat, RdfParser};
-use sparkles_owl::classify::{Classifier, Gap, Limits, Saturation, logical};
+use sparkles_owl::classify::{Classifier, Expansion, Gap, Limits, Saturation, logical};
 use sparkles_owl::{Axiom, ofn, ofn_read, read};
 use std::alloc::{GlobalAlloc, Layout};
 use std::io::Write;
@@ -85,16 +85,13 @@ fn main() {
     let mut heap = false;
     let mut el_only = false;
     let mut owned = false;
-    let mut eager = false;
+    let mut expansion = Expansion::Cautious;
+    let mut max_memory = None;
     let mut dl_work: Option<usize> = None;
     let mut coverage_work: Option<usize> = None;
     let mut coverage = true;
     let mut dl_attempt_work: Option<usize> = None;
     let mut dl_attempt_width: Option<usize> = None;
-    let mut counting = sparkles_owl::classify::Limits::default().counting;
-    let mut number_order = true;
-    let mut rooted = sparkles_owl::classify::Limits::default().rooted;
-    let mut dl_steps = true;
     let mut input = None;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -105,26 +102,33 @@ fn main() {
             "--heap" => heap = true,
             "--owned" => owned = true,
             "--el-only" => el_only = true,
-            "--eager" => eager = true,
-            "--counting" => counting = true,
-            "--no-counting" => counting = false,
-            "--number-order" => number_order = true,
-            "--no-number-order" => number_order = false,
-            "--rooted" => rooted = true,
-            "--no-rooted" => rooted = false,
-            "--dl-steps" => dl_steps = true,
-            "--no-dl-steps" => dl_steps = false,
+            "--eager" => expansion = Expansion::Eager,
+            "--expansion" => {
+                expansion = match args.next().as_deref() {
+                    Some("cautious") => Expansion::Cautious,
+                    Some("eager") => Expansion::Eager,
+                    _ => panic!("--expansion takes cautious or eager"),
+                };
+            }
+            "--max-memory" => {
+                max_memory = Some(
+                    args.next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("--max-memory BYTES"),
+                );
+            }
             "--dl-work" => dl_work = args.next().and_then(|v| v.parse().ok()),
             "--no-coverage" => coverage = false,
             "--coverage-work" => coverage_work = args.next().and_then(|v| v.parse().ok()),
             "--dl-attempt-work" => dl_attempt_work = args.next().and_then(|v| v.parse().ok()),
             "--dl-attempt-width" => dl_attempt_width = args.next().and_then(|v| v.parse().ok()),
+            _ if a.starts_with('-') => panic!("unknown option {a}"),
             _ => input = Some(a),
         }
     }
     let Some(input) = input else {
         eprintln!(
-            "usage: el_classify [--threads N] [--counting|--no-counting] [--no-number-order] [--rooted|--no-rooted] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--no-dl-steps] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] INPUT"
+            "usage: el_classify [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] INPUT"
         );
         std::process::exit(2);
     };
@@ -174,20 +178,13 @@ fn main() {
     let limits = Limits {
         threads,
         el_only,
-        expansion: if eager {
-            sparkles_owl::classify::Expansion::Eager
-        } else {
-            sparkles_owl::classify::Expansion::Cautious
-        },
+        expansion,
+        max_memory,
         dl_work,
         coverage,
         coverage_work,
         dl_attempt_work,
         dl_attempt_width,
-        counting,
-        rooted,
-        number_order,
-        dl_steps,
         ..Limits::default()
     };
     let mut times = Vec::new();
@@ -409,47 +406,6 @@ fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A rooted run that withdraws its answer (roadmap item 1231) claims nothing in the
-    /// report, and says why.
-    #[test]
-    fn a_declined_rooted_answer_claims_nothing_in_the_report() {
-        let text = "Prefix(:=<http://example.org/h#>)
-            Ontology(<http://example.org/h>
-            SubClassOf(:K ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:w) :G)))
-            SubClassOf(:K ObjectHasValue(:q :v))
-            SubClassOf(ObjectSomeValuesFrom(:q :Y) :Ans)
-            ClassAssertion(ObjectSomeValuesFrom(:p :D) :u)
-            SubClassOf(:D ObjectSomeValuesFrom(:r :E))
-            SubClassOf(:E ObjectHasValue(:r2 :w))
-            SubClassOf(ObjectSomeValuesFrom(:r2 :G) :C2)
-            SubClassOf(:C2 ObjectHasValue(:s :v))
-            SubClassOf(:C2 ObjectAllValuesFrom(:s :Y))
-            SubClassOf(:Q ObjectUnionOf(:Q1 :Q2)))";
-        let doc =
-            ofn_read::parse_with(text, ofn_read::Options { skip_rules: true }).expect("parse");
-        for decline in [true, false] {
-            let mut k = Classifier::of(&doc.axioms);
-            let out = k
-                .classify(&Limits {
-                    threads: 1,
-                    rooted: true,
-                    rooted_decline: decline,
-                    rooted_marker_repair: false,
-                    ..Limits::default()
-                })
-                .expect("classify");
-            let r = answer(&out, &k.excluded(), 0);
-            let claim = r["complete"] == true
-                && r["incomplete"].as_array().is_some_and(|v| v.is_empty())
-                && r["outside"] == 0
-                && r["dlOverBudget"] == false
-                && r["dlRootedOver"] == false
-                && r["dlRootedDeclined"] == false;
-            assert_eq!(claim, !decline, "{r}");
-            assert_eq!(r["dlRootedDeclined"], decline, "{r}");
-        }
-    }
 
     /// The report keeps every field it had, and adds `dlRootedDeclined`.
     #[test]

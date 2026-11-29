@@ -133,37 +133,14 @@ enum Member {
     Loop(Role),
 }
 
-/// How much of the work that roadmap item 1025 found beside the rules of individuals a
-/// run leaves out: 0 runs the rules as they were, 1 leaves out work that changes no
-/// conclusion, which is R7's search for a pair when the predecessor that triggers it is
-/// not a real predecessor that a restriction counts, the checks of the run's bounds after
-/// a search that did nothing, and the copies of a context's at-most restrictions, 2 also
-/// passes over a link that the Horn rules give a context beside a
-/// link to the same context by a subrole, in a run with individuals, and R6's core for a
-/// predecessor that is the successor itself, 3 also sends a successor no `RealBack`
-/// along a link that no at-most restriction counts ([`real_back_along`]), and 4 also sends
-/// `owl:Thing` and the individuals no `Real` from the rule of an existential restriction
-/// ([`Sink::real_from_start`]), the default.
-/// `SPARKLES_HORN_RULES` sets it, for the comparison of the forms.
-#[inline]
-pub fn spare() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        std::env::var("SPARKLES_HORN_RULES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4)
-    })
-}
-
 /// Whether a context with an instance tells a successor linked by `r` that it is real
 /// (`RealBack`). R7 reads it at the successor only of a predecessor that an at-most
 /// restriction counts, which a link by a role that [`HornIx::uncounted`] lists never is,
 /// at the successor or at a context that stands for the same element and takes the link
-/// by the same role, so from level 3 the link carries none (roadmap item 1025).
+/// by the same role (roadmap item 1025).
 #[inline]
 pub fn real_back_along(ix: &Index, r: Role) -> bool {
-    spare() < 3 || ix.horn.as_ref().is_none_or(|h| h.counts_back(r))
+    ix.horn.as_ref().is_none_or(|h| h.counts_back(r))
 }
 
 /// The at-most restriction at `i` of a context's list, when it has that many. The rules
@@ -177,7 +154,7 @@ fn atmost_at(st: &State, i: usize) -> Option<(Role, Ex)> {
 
 /// Whether a context with the Horn state `h` passes over a link by `r` to `n` that the
 /// Horn rules give it, because it links to `n` by a subrole of `r` already
-/// ([`spare`], level 2). [`succ`] asks it for a context of few successors, and the
+/// (item 1025). [`succ`] asks it for a context of few successors, and the
 /// search for witnesses for any, since a context may have passed over the link while it
 /// had few.
 pub fn covered(ix: &Index, h: &HornSt, r: Role, n: Ex) -> bool {
@@ -188,11 +165,10 @@ pub fn covered(ix: &Index, h: &HornSt, r: Role, n: Ex) -> bool {
         None => true,
         Some(i) => roles.inv(r2).is_some_and(|i2| roles.sub(i2, i)),
     };
-    spare() >= 2
-        && h.succ
-            .list
-            .iter()
-            .any(|&(r2, n2)| n2 == n && r2 != r && roles.sub(r2, r) && inverse(r2))
+    h.succ
+        .list
+        .iter()
+        .any(|&(r2, n2)| n2 == n && r2 != r && roles.sub(r2, r) && inverse(r2))
 }
 
 /// The successors past which a context keeps every link the Horn rules give it, so
@@ -599,15 +575,6 @@ fn succ_body<S: Sink>(
     let h = hs(st);
     if !h.dirty && h.all_roles.iter().any(|&s| roles.sub(r, s)) {
         h.pending.push((r, n));
-    }
-    if spare() == 0 {
-        let atmost = hs(st).atmost.clone();
-        for (s, b) in atmost {
-            if roles.sub(r, s) && held_succ(st, n, b) {
-                counted(ix, me, st, s, b, Member::Link(r, n), out);
-            }
-        }
-        return true;
     }
     let mut i = 0;
     while let Some((s, b)) = atmost_at(st, i) {
@@ -1036,7 +1003,7 @@ fn identify<S: Sink>(
             }
             // a predecessor holds for good the core it was sent once, and one that is
             // the successor itself holds its own
-            if (m != n2 || spare() < 2) && told.first(m, n2) {
+            if m != n2 && told.first(m, n2) {
                 send_core(ix, m, n2, out);
             }
             if let Some(i) = roles.inv(r2) {
@@ -1396,22 +1363,6 @@ fn propagate_singular<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     if !is_singular(st) {
         return;
     }
-    if spare() == 0 {
-        let atmost = hs(st).atmost.clone();
-        let mut told = Vec::new();
-        for (s, b) in atmost {
-            for (m, _) in preds(ix, st, s, b) {
-                told.push(m);
-            }
-        }
-        let h = hs(st);
-        for m in told {
-            if h.told_singular.insert(m) {
-                out.send(m, Concl::Singular);
-            }
-        }
-        return;
-    }
     let mut i = 0;
     while let Some((s, b)) = atmost_at(st, i) {
         for (m, _) in preds(ix, st, s, b) {
@@ -1431,56 +1382,7 @@ fn r7<S: Sink>(ix: &Index, me: Ex, st: &mut State, only: Option<Ex>, out: &mut S
     if !is_singular(st) {
         return;
     }
-    if spare() >= 1 {
-        return r7_spare(ix, me, st, only, out);
-    }
-    let Some(x) = &st.extra else { return };
-    let atmost = x.horn.atmost.clone();
-    for (s, b) in atmost {
-        let real: Vec<(Ex, Role)> = preds(ix, st, s, b)
-            .into_iter()
-            .filter(|&(m, _)| {
-                st.extra
-                    .as_ref()
-                    .is_some_and(|x| x.horn.real_preds.contains(&m))
-            })
-            .collect();
-        let looped = members(ix, st, s, b)
-            .iter()
-            .any(|m| matches!(m, Member::Loop(_)));
-        // the pairs to consider: all of them, or those with the one predecessor the
-        // trigger named
-        let firsts: Vec<(Ex, Role)> = match only {
-            Some(o) => real.iter().copied().filter(|&(m, _)| m == o).collect(),
-            None => real.clone(),
-        };
-        let mut work = 0usize;
-        for &(m1, r1) in &firsts {
-            if looped {
-                out.send(m1, Concl::Same(me));
-                out.me(Concl::Same(m1));
-            }
-            for &(m2, r2) in &real {
-                work += 1;
-                if work.is_multiple_of(64) && !out.go_on() {
-                    return;
-                }
-                if m2 == m1 || (only.is_none() && m2 > m1) {
-                    continue;
-                }
-                if clash(ix, r1, r2) {
-                    out.send(m1, Concl::Sub(BOTTOM));
-                    out.send(m2, Concl::Sub(BOTTOM));
-                } else {
-                    out.send(m1, Concl::Same(m2));
-                    out.send(m2, Concl::Same(m1));
-                }
-            }
-        }
-        if !out.go_on() {
-            return;
-        }
-    }
+    r7_spare(ix, me, st, only, out);
 }
 
 /// The steps of reading after which [`r7_spare`] checks the run's bounds: one for an
@@ -1890,22 +1792,15 @@ mod tests {
     /// comes second is kept, as is a link by another role (item 1025).
     #[test]
     fn a_link_beside_one_by_a_subrole_is_passed_over() {
-        // the levels below 2 keep every link, which the comparison of the forms runs
-        let pass = spare() >= 2;
         let (ix, me, n) = roles_index();
         let mut st = State::default();
         let mut out = Polled::new();
         assert!(succ(&ix, me, &mut st, 0, n, false, &mut out));
         assert_eq!(out.sent, vec![(n, Concl::Back(me, 0))]);
         let mut out = Polled::new();
-        assert_eq!(succ(&ix, me, &mut st, 1, n, false, &mut out), !pass);
-        if pass {
-            assert!(out.sent.is_empty() && out.local.is_empty());
-            assert_eq!(hs(&mut st).succ.list, vec![(0, n)]);
-        } else {
-            assert_eq!(out.sent, vec![(n, Concl::Back(me, 1))]);
-            assert_eq!(hs(&mut st).succ.list, vec![(0, n), (1, n)]);
-        }
+        assert!(!succ(&ix, me, &mut st, 1, n, false, &mut out));
+        assert!(out.sent.is_empty() && out.local.is_empty());
+        assert_eq!(hs(&mut st).succ.list, vec![(0, n)]);
         // a link by a role with an inverse stays beside a subrole's link whose inverse
         // the run does not have, since the target reads its links through the inverse
         let mut other =
@@ -1945,7 +1840,7 @@ mod tests {
                 dead: Vec::new(),
                 uncounted: Vec::new(),
             }));
-            let over = under && pass;
+            let over = under;
             let mut st3 = State::default();
             let mut out = Polled::new();
             assert!(succ(&both, me, &mut st3, 0, n, false, &mut out));
@@ -1991,25 +1886,23 @@ mod tests {
         st.back[0].1.insert(m);
         st.back.push((1, Small::default()));
         st.back[1].1.insert(me);
-        // the rules as they were check the bounds after every restriction
-        let spared = spare() >= 1;
         // no predecessor is real
         let mut out = Polled::new();
         r7(&ix, me, &mut st, Some(n), &mut out);
         assert!(out.sent.is_empty() && out.local.is_empty());
-        assert!(!spared || out.checks.get() == 0);
+        assert_eq!(out.checks.get(), 0);
         // one real predecessor makes no pair
         hs(&mut st).real_preds.insert(n);
         let mut out = Polled::new();
         r7(&ix, me, &mut st, Some(n), &mut out);
         assert!(out.sent.is_empty());
-        assert!(!spared || out.checks.get() == 0);
+        assert_eq!(out.checks.get(), 0);
         // a real predecessor that the restriction does not count is in no pair
         hs(&mut st).real_preds.insert(me);
         let mut out = Polled::new();
         r7(&ix, me, &mut st, Some(me), &mut out);
         assert!(out.sent.is_empty());
-        assert!(!spared || out.checks.get() == 0);
+        assert_eq!(out.checks.get(), 0);
         // two real predecessors that it counts are one element
         hs(&mut st).real_preds.insert(m);
         let mut out = Polled::new();
@@ -2127,7 +2020,7 @@ mod tests {
             let mut out = Polled::new();
             r7(&ix, me, st, only, &mut out);
             assert!(out.sent.is_empty());
-            let least = if spare() >= 1 { srcs.len() / 64 } else { 1 };
+            let least = srcs.len() / 64;
             assert!(out.checks.get() >= least, "for {only:?}");
         }
     }
@@ -2165,10 +2058,8 @@ mod tests {
         // not real; the rules as they were check first after the pair
         let mut out = stopped(1);
         r7(&ix, me, &mut st, None, &mut out);
-        if spare() >= 1 {
-            assert!(all >= 500 / 64);
-            assert_eq!((out.sent, out.checks.get()), (0, 2));
-        }
+        assert!(all >= 500 / 64);
+        assert_eq!((out.sent, out.checks.get()), (0, 2));
         // 200 real predecessors that the restriction counts, of which the first triggers
         // the rule: after its pairs the rule passes the other 199 as first members, and
         // the eighth check, which ends the run, falls among them
@@ -2183,9 +2074,7 @@ mod tests {
         let mut out = stopped(7);
         r7(&ix, me, &mut st, Some(100), &mut out);
         assert_eq!(out.sent, 2 * 199);
-        if spare() >= 1 {
-            assert_eq!(out.checks.get(), 8);
-        }
+        assert_eq!(out.checks.get(), 8);
         // loops by roles that the restriction does not count, and one real predecessor
         let mut st = State::default();
         hs(&mut st).singular = true;
@@ -2210,9 +2099,7 @@ mod tests {
         hs(&mut st).real_preds.insert(m);
         let mut out = stopped(0);
         r7(&ix, me, &mut st, None, &mut out);
-        if spare() >= 1 {
-            assert_eq!((out.sent, out.checks.get()), (0, 1));
-        }
+        assert_eq!((out.sent, out.checks.get()), (0, 1));
         let mut out = Polled::new();
         r7(&ix, me, &mut st, None, &mut out);
         assert_eq!(out.sent.len(), 2);

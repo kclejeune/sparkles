@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### One default OWL 2 DL classifier
+
+Classification now selects counting, rooted rules and datatype attempts from the ontology.
+The Rust classifier limits and benchmark examples drop their old mode switches. Use
+`--el-only` for ELK parity and the existing expansion and resource controls to configure
+a run. Bounded retries still report excluded axioms and return partial results when
+requested (roadmap item 1430).
+
 ### Rooted runs omit stably subsumed conclusions before derivation
 
 Rooted OWL 2 DL runs without counting check each context's live clause store before

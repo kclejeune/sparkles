@@ -466,36 +466,26 @@ fn a_context_that_gives_way_keeps_shq_041_within_the_bound_without_the_order() {
     }
 }
 
-/// The repaired selection switches are cached per process. Run the checked arms in two
-/// copies of this test binary so every worker sees the requested settings.
+/// Both selection arms retain the reference taxonomies within the rooted work cap.
 #[test]
 fn the_repaired_selection_regressions_finish_with_hermits_taxonomies() {
-    const ARM: &str = "SPARKLES_TEST_REPAIR_BOUNDS_ARM";
-    const TEST: &str = "the_repaired_selection_regressions_finish_with_hermits_taxonomies";
-    let Some(arm) = std::env::var_os(ARM) else {
-        for select in ["1", "0"] {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(ARM, select)
-                .env("SPARKLES_ROOTED_SELECT_GROUND", select)
-                .env("SPARKLES_ROOTED_SEL_PARTNERS_X", select)
-                .env("SPARKLES_ROOTED_GROUND_BODY_CUT", "1")
-                .env("SPARKLES_ROOTED_JOIN_EXEMPT", "2")
-                .env("SPARKLES_ROOTED_SHARED_FACTS", "0")
-                .output()
-                .unwrap();
-            assert!(
-                child.status.success(),
-                "selection {select} failed:\n{}\n{}",
-                String::from_utf8_lossy(&child.stdout),
-                String::from_utf8_lossy(&child.stderr),
-            );
-        }
-        return;
-    };
+    use crate::classify::dl_rules::{TestArm, set_test_arm};
+    for select_ground in [true, false] {
+        set_test_arm(Some(TestArm {
+            select_ground,
+            ground_body_cut: true,
+            sel_partners_x: select_ground,
+            join_exempt: 2,
+        }));
+        check_repaired_selection(select_ground);
+        set_test_arm(None);
+    }
+}
+
+fn check_repaired_selection(select_ground: bool) {
     let dir = fixtures().with_file_name("dl_repair_bounds");
     let mut cases = vec![("s2-g2-011", dir.join("s2-g2-011.hermit.ofn"))];
-    if arm == "1" {
+    if select_ground {
         cases.push(("shoi-022-merged", fixtures().join("shoi-022.hermit.ofn")));
     }
 

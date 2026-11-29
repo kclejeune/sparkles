@@ -8,12 +8,6 @@ use super::super::dl_rules::{
 use super::*;
 use std::mem::size_of;
 use std::ops::ControlFlow::{self, Break, Continue};
-use std::sync::OnceLock;
-
-pub(in crate::classify) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_ATMOST").is_none_or(|v| v != "0"))
-}
 
 fn ground(t: RTerm) -> bool {
     matches!(t, RTerm::C(_) | RTerm::Fc(..))

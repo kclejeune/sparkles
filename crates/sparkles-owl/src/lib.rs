@@ -65,3 +65,8 @@ pub mod write_common;
 pub use model::*;
 pub use read::{Mode, Ontology, ReadOptions, is_terminological};
 pub use write_common::{MAX_REPORTED_SKIPPED, SkippedAxiom, WriteError, WriteOptions, WriteReport};
+
+// Differential classifier tests use crate-private controls. Public API tests live
+// in the integration suite alongside these sources.
+#[cfg(test)]
+extern crate self as sparkles_owl;

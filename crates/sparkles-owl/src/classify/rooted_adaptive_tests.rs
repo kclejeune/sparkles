@@ -181,17 +181,11 @@ fn stored_layout_and_dl_run_off_overhead() {
     assert_eq!(run.bytes(), 0);
 }
 
-/// Item 1061: the rooted bound scales with the visible named classes unless
-/// `SPARKLES_ROOTED_BOUND_PER_CLASS=0` turns the scaling off, and the scaled bound never
-/// falls below the fixed one.
+/// The rooted bound scales with the visible named classes and never falls below
+/// the fixed allowance from item 1061.
 #[test]
 fn the_rooted_bound_scales_with_the_named_classes_by_default() {
-    if std::env::var_os("SPARKLES_ROOTED_BOUND_PER_CLASS").is_none() {
-        assert!(
-            rooted_bound_per_class(),
-            "the per-class bound is on by default"
-        );
-    }
+    assert!(rooted_bound_per_class());
     // 16,384 classes or fewer keep the fixed bound, and each class past them adds 32
     assert_eq!(rooted_work_bound(0, true), ROOTED_WORK_BOUND);
     assert_eq!(rooted_work_bound(5, true), ROOTED_WORK_BOUND);

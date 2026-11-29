@@ -2542,7 +2542,7 @@ pub fn saturate_counted_tracked(
     // `Real` from the rule of an existential restriction, since each is real from its
     // initialization in this run (roadmap item 1025)
     #[cfg(debug_assertions)]
-    if raw_stop == STOP_NONE && run.horn && horn_rules::spare() >= 4 && ix.has_individuals() {
+    if raw_stop == STOP_NONE && run.horn && ix.has_individuals() {
         for &e in std::iter::once(&TOP).chain(&ix.nominals) {
             if let Some(c) = ctx.get(e as usize).and_then(|c| c.get()) {
                 let st = c.st.lock();
@@ -3369,7 +3369,6 @@ impl Sink for Out<'_, '_> {
 
     fn real_from_start(&self, ix: &Index, n: Ex) -> bool {
         self.run.horn
-            && horn_rules::spare() >= 4
             && ix.has_individuals()
             && (n == TOP || matches!(ix.head(n).node, Node::Nominal(_)))
     }
@@ -11132,7 +11131,7 @@ mod horn_delivery_tests {
         );
         let (m, n, o) = (f.class("M"), f.class("N"), f.class("O"));
         let (r, q) = (f.role("r"), f.role("q"));
-        let filtered = horn_rules::spare() >= 3;
+        let filtered = true;
         let orders = [
             [Concl::Real(REAL_ROOT), Concl::Succ(r, n), Concl::Succ(q, o)],
             [Concl::Succ(r, n), Concl::Succ(q, o), Concl::Real(REAL_ROOT)],
