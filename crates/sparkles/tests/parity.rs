@@ -735,6 +735,12 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("patchOntologyImportMap", Process),
         server_only!("loadOntologyImportCatalog", Process),
         server_only!("fetchOntologyImport", Process),
+        // real-time co-editing presence and SSE rooms (item 629) live in the server's
+        // in-memory CoeditHub across HTTP clients
+        server_only!("getOntologyCoeditPresence", Process),
+        server_only!("updateOntologyCoeditPresence", Process),
+        server_only!("leaveOntologyCoeditPresence", Process),
+        server_only!("streamOntologyCoedit", Process),
         // ------------------------------------------------------------------- schema
         op!("getSchema", "schema.report", |ds| {
             if let Ok(r) = ds.schema().report(&Default::default()) {
