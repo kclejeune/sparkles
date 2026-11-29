@@ -2,6 +2,7 @@
 
 use super::{Broken, EL_QL_FORBIDDEN_DATATYPES, broken, datatypes, individuals};
 use crate::model::*;
+use crate::vocab;
 use std::collections::{BTreeMap, BTreeSet};
 
 const ENTITIES: &str = "OWL 2 Profiles §2.2.1";
@@ -364,6 +365,588 @@ pub(super) fn breaks_with_anonymous_polled<E>(
         | K::AsymmetricObjectProperty(_)
         | K::DisjointDataProperties(_) => Ok(true),
         _ => Ok(false),
+    }
+}
+
+/// Outcome of an allocation-free, cooperatively polled EL profile and item 805
+/// rewrite-trigger scan of one logical axiom (after excluding `top_inclusion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElTopScan {
+    /// Inside OWL 2 EL (allowing anonymous individuals) and not a rewrite trigger.
+    InEl,
+    /// Outside OWL 2 EL and not a rewrite trigger.
+    OutsideEl,
+    /// Triggers item 805's rewrite planner (`HasKey` eligible for rewriting or a
+    /// nontrivial mention of `owl:topObjectProperty`).
+    RewriteTrigger,
+}
+
+/// First rule of [`axiom_kind_with`] (with `anonymous = true`) broken by `kind`, returning
+/// on the first structural violation without allocating a `Vec<Broken>` or collecting the
+/// axiom's signature in a `BTreeSet`.
+pub(super) fn first_with_anonymous(kind: &AxiomKind) -> Option<Broken> {
+    fn ope_first(p: &ObjectPropertyExpression) -> Option<Broken> {
+        matches!(p, ObjectPropertyExpression::InverseOf(_))
+            .then(|| broken(PROPERTIES, "ObjectInverseOf is not allowed"))
+    }
+    fn dr_first(r: &DataRange) -> Option<Broken> {
+        match r {
+            DataRange::Datatype(_) => None,
+            DataRange::IntersectionOf(rs) => rs.iter().find_map(dr_first),
+            DataRange::OneOf(ls) if ls.len() == 1 => None,
+            DataRange::OneOf(_) => Some(broken(
+                RANGES,
+                "DataOneOf with more than one literal is not allowed",
+            )),
+            DataRange::UnionOf(_) => Some(broken(RANGES, "DataUnionOf is not allowed")),
+            DataRange::ComplementOf(_) => Some(broken(RANGES, "DataComplementOf is not allowed")),
+            DataRange::DatatypeRestriction(..) => {
+                Some(broken(RANGES, "DatatypeRestriction is not allowed"))
+            }
+        }
+    }
+    fn ce_first(c: &ClassExpression) -> Option<Broken> {
+        use ClassExpression as C;
+        match c {
+            C::Class(_) | C::DataHasValue(..) => None,
+            C::ObjectIntersectionOf(cs) => cs.iter().find_map(ce_first),
+            C::ObjectOneOf(is) => (is.len() != 1).then(|| {
+                broken(
+                    CLASSES,
+                    "ObjectOneOf with more than one individual is not allowed",
+                )
+            }),
+            C::ObjectSomeValuesFrom(p, inner) => ope_first(p).or_else(|| ce_first(inner)),
+            C::ObjectHasValue(p, _) | C::ObjectHasSelf(p) => ope_first(p),
+            C::DataSomeValuesFrom(_, r) => dr_first(r),
+            other => Some(broken(
+                CLASSES,
+                format!("{} is not allowed", other.type_name()),
+            )),
+        }
+    }
+    fn note_dt<'a>(iri: &'a str, best: &mut Option<&'a str>) {
+        if EL_QL_FORBIDDEN_DATATYPES.contains(&iri) && best.is_none_or(|b| iri < b) {
+            *best = Some(iri);
+        }
+    }
+    fn note_lit<'a>(l: &'a Literal, best: &mut Option<&'a str>) {
+        if l.language().is_none() {
+            note_dt(l.datatype(), best);
+        }
+    }
+    fn dr_dts<'a>(r: &'a DataRange, best: &mut Option<&'a str>) {
+        match r {
+            DataRange::Datatype(d) => note_dt(d.as_str(), best),
+            DataRange::IntersectionOf(rs) => rs.iter().for_each(|r| dr_dts(r, best)),
+            DataRange::OneOf(ls) => ls.iter().for_each(|l| note_lit(l, best)),
+            DataRange::UnionOf(_)
+            | DataRange::ComplementOf(_)
+            | DataRange::DatatypeRestriction(..) => {}
+        }
+    }
+    fn ce_dts<'a>(c: &'a ClassExpression, best: &mut Option<&'a str>) {
+        use ClassExpression as C;
+        match c {
+            C::DataHasValue(_, l) => note_lit(l, best),
+            C::ObjectIntersectionOf(cs) => cs.iter().for_each(|c| ce_dts(c, best)),
+            C::ObjectSomeValuesFrom(_, inner) => ce_dts(inner, best),
+            C::DataSomeValuesFrom(_, r) => dr_dts(r, best),
+            _ => {}
+        }
+    }
+
+    use AxiomKind as K;
+    let structural = match kind {
+        K::SubClassOf(a, b) => ce_first(a).or_else(|| ce_first(b)),
+        K::EquivalentClasses(cs) => cs.iter().find_map(ce_first),
+        K::DisjointClasses(cs) => cs.iter().find_map(ce_first),
+        K::SubObjectPropertyOf(sub, sup) => match sub {
+            SubObjectPropertyExpression::Expression(p) => ope_first(p),
+            SubObjectPropertyExpression::Chain(ps) => ps.iter().find_map(ope_first),
+        }
+        .or_else(|| ope_first(sup)),
+        K::EquivalentObjectProperties(ps) => ps.iter().find_map(ope_first),
+        K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
+            ope_first(p).or_else(|| ce_first(c))
+        }
+        K::ReflexiveObjectProperty(p) | K::TransitiveObjectProperty(p) => ope_first(p),
+        K::DataPropertyDomain(_, c) => ce_first(c),
+        K::DataPropertyRange(_, r) | K::DatatypeDefinition(_, r) => dr_first(r),
+        K::HasKey(c, ops, _) => ce_first(c).or_else(|| ops.iter().find_map(ope_first)),
+        K::ClassAssertion(c, _) => ce_first(c),
+        K::ObjectPropertyAssertion(p, ..) | K::NegativeObjectPropertyAssertion(p, ..) => {
+            ope_first(p)
+        }
+        K::DisjointUnion(..)
+        | K::DisjointObjectProperties(_)
+        | K::InverseObjectProperties(..)
+        | K::FunctionalObjectProperty(_)
+        | K::InverseFunctionalObjectProperty(_)
+        | K::IrreflexiveObjectProperty(_)
+        | K::SymmetricObjectProperty(_)
+        | K::AsymmetricObjectProperty(_)
+        | K::DisjointDataProperties(_) => Some(broken(
+            AXIOMS,
+            format!("{} is not allowed", kind.axiom_type().name()),
+        )),
+        _ => None,
+    };
+    if structural.is_some() {
+        return structural;
+    }
+
+    let mut best: Option<&str> = None;
+    match kind {
+        K::Declaration(_) => return None,
+        K::SubClassOf(a, b) => {
+            ce_dts(a, &mut best);
+            ce_dts(b, &mut best);
+        }
+        K::EquivalentClasses(cs) => cs.iter().for_each(|c| ce_dts(c, &mut best)),
+        K::DisjointClasses(cs) => cs.iter().for_each(|c| ce_dts(c, &mut best)),
+        K::ObjectPropertyDomain(_, c)
+        | K::ObjectPropertyRange(_, c)
+        | K::DataPropertyDomain(_, c)
+        | K::HasKey(c, ..)
+        | K::ClassAssertion(c, _) => ce_dts(c, &mut best),
+        K::DataPropertyRange(_, r) => dr_dts(r, &mut best),
+        K::DatatypeDefinition(d, r) => {
+            note_dt(d.as_str(), &mut best);
+            dr_dts(r, &mut best);
+        }
+        K::DataPropertyAssertion(_, _, l) | K::NegativeDataPropertyAssertion(_, _, l) => {
+            note_lit(l, &mut best);
+        }
+        K::AnnotationAssertion(_, _, AnnotationValue::Literal(l)) => note_lit(l, &mut best),
+        _ => {}
+    }
+    best.map(|d| broken(ENTITIES, format!("the datatype <{d}> is not allowed")))
+}
+
+/// Fused allocation-free, cooperatively polled EL profile check and item 805 rewrite
+/// trigger scan for one axiom (caller must filter out non-logical axioms and
+/// `index::top_inclusion` first). Accumulates AST-node ticks into `visited` across both
+/// axioms and operands, polling `poll` every `poll_step` nodes.
+pub(super) fn breaks_and_top_with_anonymous_polled<E>(
+    kind: &AxiomKind,
+    allow_data_keys: bool,
+    poll_step: usize,
+    visited: &mut usize,
+    poll: &mut impl FnMut() -> Result<(), E>,
+) -> Result<ElTopScan, E> {
+    #[inline]
+    fn is_top(p: &ObjectPropertyExpression) -> bool {
+        p.named().as_str() == vocab::OWL_TOP_OBJECT_PROPERTY
+    }
+    #[inline]
+    fn forbidden_dt(iri: &str) -> bool {
+        EL_QL_FORBIDDEN_DATATYPES.contains(&iri)
+    }
+    #[inline]
+    fn lit_breaks(l: &Literal) -> bool {
+        l.language().is_none() && forbidden_dt(l.datatype())
+    }
+    #[inline]
+    fn ope_breaks(p: &ObjectPropertyExpression) -> bool {
+        matches!(p, ObjectPropertyExpression::InverseOf(_))
+    }
+    #[inline]
+    fn tick<E>(
+        visited: &mut usize,
+        step: usize,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        *visited += 1;
+        if (*visited).is_multiple_of(step) {
+            poll()?;
+        }
+        Ok(())
+    }
+    fn dr_breaks<E>(
+        r: &DataRange,
+        step: usize,
+        visited: &mut usize,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        tick(visited, step, poll)?;
+        match r {
+            DataRange::Datatype(d) => Ok(forbidden_dt(d.as_str())),
+            DataRange::IntersectionOf(rs) => {
+                for r in rs {
+                    if dr_breaks(r, step, visited, poll)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            DataRange::OneOf(ls) => Ok(ls.len() != 1 || ls.iter().any(lit_breaks)),
+            DataRange::UnionOf(_)
+            | DataRange::ComplementOf(_)
+            | DataRange::DatatypeRestriction(..) => Ok(true),
+        }
+    }
+    fn ce_has_top<E>(
+        c: &ClassExpression,
+        step: usize,
+        visited: &mut usize,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        use ClassExpression as C;
+        tick(visited, step, poll)?;
+        match c {
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                for elem in cs {
+                    if ce_has_top(elem, step, visited, poll)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            C::ObjectComplementOf(f) => ce_has_top(f, step, visited, poll),
+            C::ObjectSomeValuesFrom(p, f) | C::ObjectAllValuesFrom(p, f) => {
+                Ok(is_top(p) || ce_has_top(f, step, visited, poll)?)
+            }
+            C::ObjectHasValue(p, _) | C::ObjectHasSelf(p) => Ok(is_top(p)),
+            C::ObjectMinCardinality(_, p, f)
+            | C::ObjectMaxCardinality(_, p, f)
+            | C::ObjectExactCardinality(_, p, f) => {
+                if is_top(p) {
+                    return Ok(true);
+                }
+                match f {
+                    Some(inner) => ce_has_top(inner, step, visited, poll),
+                    None => Ok(false),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+    fn ce_scan<E>(
+        c: &ClassExpression,
+        el_broken: &mut bool,
+        step: usize,
+        visited: &mut usize,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        use ClassExpression as C;
+        tick(visited, step, poll)?;
+        match c {
+            C::Class(_) => Ok(false),
+            C::DataHasValue(_, l) => {
+                if !*el_broken && lit_breaks(l) {
+                    *el_broken = true;
+                }
+                Ok(false)
+            }
+            C::ObjectIntersectionOf(cs) => {
+                for elem in cs {
+                    if ce_scan(elem, el_broken, step, visited, poll)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            C::ObjectOneOf(is) => {
+                if is.len() != 1 {
+                    *el_broken = true;
+                }
+                Ok(false)
+            }
+            C::ObjectSomeValuesFrom(p, f) => {
+                if is_top(p) {
+                    return Ok(true);
+                }
+                if ope_breaks(p) {
+                    *el_broken = true;
+                }
+                ce_scan(f, el_broken, step, visited, poll)
+            }
+            C::ObjectHasValue(p, _) | C::ObjectHasSelf(p) => {
+                if is_top(p) {
+                    return Ok(true);
+                }
+                if ope_breaks(p) {
+                    *el_broken = true;
+                }
+                Ok(false)
+            }
+            C::DataSomeValuesFrom(_, r) => {
+                if !*el_broken && dr_breaks(r, step, visited, poll)? {
+                    *el_broken = true;
+                }
+                Ok(false)
+            }
+            C::ObjectUnionOf(cs) => {
+                *el_broken = true;
+                for elem in cs {
+                    if ce_has_top(elem, step, visited, poll)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            C::ObjectComplementOf(f) => {
+                *el_broken = true;
+                ce_has_top(f, step, visited, poll)
+            }
+            C::ObjectAllValuesFrom(p, f) => {
+                *el_broken = true;
+                if is_top(p) {
+                    return Ok(true);
+                }
+                ce_has_top(f, step, visited, poll)
+            }
+            C::ObjectMinCardinality(_, p, f)
+            | C::ObjectMaxCardinality(_, p, f)
+            | C::ObjectExactCardinality(_, p, f) => {
+                *el_broken = true;
+                if is_top(p) {
+                    return Ok(true);
+                }
+                match f {
+                    Some(inner) => ce_has_top(inner, step, visited, poll),
+                    None => Ok(false),
+                }
+            }
+            _ => {
+                *el_broken = true;
+                Ok(false)
+            }
+        }
+    }
+
+    use AxiomKind as K;
+    let step = poll_step.max(1);
+    tick(visited, step, poll)?;
+    let mut el_broken = false;
+    match kind {
+        K::Declaration(_) => Ok(ElTopScan::InEl),
+        K::SubClassOf(a, b) => {
+            if ce_scan(a, &mut el_broken, step, visited, poll)?
+                || ce_scan(b, &mut el_broken, step, visited, poll)?
+            {
+                return Ok(ElTopScan::RewriteTrigger);
+            }
+            Ok(if el_broken {
+                ElTopScan::OutsideEl
+            } else {
+                ElTopScan::InEl
+            })
+        }
+        K::EquivalentClasses(cs) => {
+            for c in cs {
+                if ce_scan(c, &mut el_broken, step, visited, poll)? {
+                    return Ok(ElTopScan::RewriteTrigger);
+                }
+            }
+            Ok(if el_broken {
+                ElTopScan::OutsideEl
+            } else {
+                ElTopScan::InEl
+            })
+        }
+        K::DisjointClasses(cs) => {
+            for c in cs {
+                if ce_scan(c, &mut el_broken, step, visited, poll)? {
+                    return Ok(ElTopScan::RewriteTrigger);
+                }
+            }
+            Ok(if el_broken {
+                ElTopScan::OutsideEl
+            } else {
+                ElTopScan::InEl
+            })
+        }
+        K::DisjointUnion(_, cs) => {
+            for c in cs {
+                if ce_has_top(c, step, visited, poll)? {
+                    return Ok(ElTopScan::RewriteTrigger);
+                }
+            }
+            Ok(ElTopScan::OutsideEl)
+        }
+        K::SubObjectPropertyOf(sub, sup) => {
+            if is_top(sup) {
+                return Ok(ElTopScan::RewriteTrigger);
+            }
+            if ope_breaks(sup) {
+                el_broken = true;
+            }
+            match sub {
+                SubObjectPropertyExpression::Expression(p) => {
+                    if is_top(p) {
+                        return Ok(ElTopScan::RewriteTrigger);
+                    }
+                    if ope_breaks(p) {
+                        el_broken = true;
+                    }
+                }
+                SubObjectPropertyExpression::Chain(ps) => {
+                    for p in ps {
+                        tick(visited, step, poll)?;
+                        if is_top(p) {
+                            return Ok(ElTopScan::RewriteTrigger);
+                        }
+                        if ope_breaks(p) {
+                            el_broken = true;
+                        }
+                    }
+                }
+            }
+            Ok(if el_broken {
+                ElTopScan::OutsideEl
+            } else {
+                ElTopScan::InEl
+            })
+        }
+        K::EquivalentObjectProperties(ps) => {
+            for p in ps {
+                tick(visited, step, poll)?;
+                if is_top(p) {
+                    return Ok(ElTopScan::RewriteTrigger);
+                }
+                if ope_breaks(p) {
+                    el_broken = true;
+                }
+            }
+            Ok(if el_broken {
+                ElTopScan::OutsideEl
+            } else {
+                ElTopScan::InEl
+            })
+        }
+        K::DisjointObjectProperties(ps) => {
+            for p in ps {
+                tick(visited, step, poll)?;
+                if is_top(p) {
+                    return Ok(ElTopScan::RewriteTrigger);
+                }
+            }
+            Ok(ElTopScan::OutsideEl)
+        }
+        K::InverseObjectProperties(p, q) => {
+            if is_top(p) || is_top(q) {
+                Ok(ElTopScan::RewriteTrigger)
+            } else {
+                Ok(ElTopScan::OutsideEl)
+            }
+        }
+        K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
+            if is_top(p) {
+                return Ok(ElTopScan::RewriteTrigger);
+            }
+            if ope_breaks(p) {
+                el_broken = true;
+            }
+            if ce_scan(c, &mut el_broken, step, visited, poll)? {
+                return Ok(ElTopScan::RewriteTrigger);
+            }
+            Ok(if el_broken {
+                ElTopScan::OutsideEl
+            } else {
+                ElTopScan::InEl
+            })
+        }
+        K::FunctionalObjectProperty(p)
+        | K::InverseFunctionalObjectProperty(p)
+        | K::IrreflexiveObjectProperty(p)
+        | K::SymmetricObjectProperty(p)
+        | K::AsymmetricObjectProperty(p) => {
+            if is_top(p) {
+                Ok(ElTopScan::RewriteTrigger)
+            } else {
+                Ok(ElTopScan::OutsideEl)
+            }
+        }
+        K::ReflexiveObjectProperty(p) | K::TransitiveObjectProperty(p) => {
+            if is_top(p) {
+                Ok(ElTopScan::RewriteTrigger)
+            } else if ope_breaks(p) {
+                Ok(ElTopScan::OutsideEl)
+            } else {
+                Ok(ElTopScan::InEl)
+            }
+        }
+        K::DataPropertyDomain(_, c) => {
+            if ce_scan(c, &mut el_broken, step, visited, poll)? {
+                return Ok(ElTopScan::RewriteTrigger);
+            }
+            Ok(if el_broken {
+                ElTopScan::OutsideEl
+            } else {
+                ElTopScan::InEl
+            })
+        }
+        K::DataPropertyRange(_, r) => Ok(if dr_breaks(r, step, visited, poll)? {
+            ElTopScan::OutsideEl
+        } else {
+            ElTopScan::InEl
+        }),
+        K::DatatypeDefinition(d, r) => {
+            if forbidden_dt(d.as_str()) || dr_breaks(r, step, visited, poll)? {
+                Ok(ElTopScan::OutsideEl)
+            } else {
+                Ok(ElTopScan::InEl)
+            }
+        }
+        K::HasKey(c, ops, ds) => {
+            let object_key = !ops.is_empty() && ds.is_empty();
+            let data_key = allow_data_keys && !ds.is_empty();
+            if object_key || data_key {
+                return Ok(ElTopScan::RewriteTrigger);
+            }
+            if ce_scan(c, &mut el_broken, step, visited, poll)? {
+                return Ok(ElTopScan::RewriteTrigger);
+            }
+            for p in ops {
+                tick(visited, step, poll)?;
+                if is_top(p) {
+                    return Ok(ElTopScan::RewriteTrigger);
+                }
+                if ope_breaks(p) {
+                    el_broken = true;
+                }
+            }
+            Ok(if el_broken {
+                ElTopScan::OutsideEl
+            } else {
+                ElTopScan::InEl
+            })
+        }
+        K::ClassAssertion(c, _) => {
+            if ce_scan(c, &mut el_broken, step, visited, poll)? {
+                return Ok(ElTopScan::RewriteTrigger);
+            }
+            Ok(if el_broken {
+                ElTopScan::OutsideEl
+            } else {
+                ElTopScan::InEl
+            })
+        }
+        K::ObjectPropertyAssertion(p, ..) | K::NegativeObjectPropertyAssertion(p, ..) => {
+            if is_top(p) {
+                Ok(ElTopScan::RewriteTrigger)
+            } else if ope_breaks(p) {
+                Ok(ElTopScan::OutsideEl)
+            } else {
+                Ok(ElTopScan::InEl)
+            }
+        }
+        K::DataPropertyAssertion(_, _, l) | K::NegativeDataPropertyAssertion(_, _, l) => {
+            Ok(if lit_breaks(l) {
+                ElTopScan::OutsideEl
+            } else {
+                ElTopScan::InEl
+            })
+        }
+        K::AnnotationAssertion(_, _, AnnotationValue::Literal(l)) => Ok(if lit_breaks(l) {
+            ElTopScan::OutsideEl
+        } else {
+            ElTopScan::InEl
+        }),
+        K::DisjointDataProperties(_) => Ok(ElTopScan::OutsideEl),
+        _ => Ok(ElTopScan::InEl),
     }
 }
 

@@ -11103,3 +11103,362 @@ fn a_context_s_repair_state_is_read_only_in_its_slot() {
     let x = super::dl_rules::dl(&st).expect("dl state");
     mrep_peek(x, &sink, |_| ());
 }
+
+/// Item 823 Round 2 P1: pre-planner discovery must cooperatively poll both wide
+/// expressions (such as a wide `ObjectUnionOf` beside a rewrite trigger) and long
+/// sequences of default-arm outside-EL axioms (such as `FunctionalObjectProperty`) inside
+/// the planner phase without scanning the whole input unpolled first.
+#[test]
+fn rooted_prescan_polls_wide_union_and_default_arm_axioms_inside_plan() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use parking_lot::Mutex;
+
+    // 1. Wide union + top-role domain + named assertion: cancellation tripped right after
+    //    the entry poll must stop inside the polled planner discovery (PlanStart -> PollErr).
+    let mut wide = String::from("SubClassOf(:A ObjectUnionOf(");
+    for i in 0..4096 {
+        use std::fmt::Write;
+        let _ = write!(&mut wide, ":U{i} ");
+    }
+    wide.push_str(
+        "))\n\
+         ObjectPropertyDomain(owl:topObjectProperty :B)\n\
+         ClassAssertion(:A :a)\n",
+    );
+    let wide_input = axioms(&wide);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_cb = polls.clone();
+    let phases: Arc<Mutex<Vec<MergePhase>>> = Arc::new(Mutex::new(Vec::new()));
+    let phases_probe = phases.clone();
+    let mut k_wide = Classifier::of(&wide_input);
+    let err = with_merge_probe(
+        move |phase| phases_probe.lock().push(phase),
+        || {
+            k_wide.classify(&Limits {
+                threads: 1,
+                rooted: true,
+                cancelled: Some(Arc::new(move || {
+                    polls_cb.fetch_add(1, Ordering::SeqCst) >= 1
+                })),
+                ..Limits::default()
+            })
+        },
+    )
+    .expect_err("wide union with trigger must stop on cancellation");
+    assert!(matches!(err, Error::Cancelled), "got {err:?}");
+    let trace = phases.lock().clone();
+    assert!(
+        trace.contains(&MergePhase::PlanStart { restarts: 0 }),
+        "cancellation must occur inside the polled planner discovery phase: {trace:?}"
+    );
+    assert!(
+        trace.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::PollErr,
+        }),
+        "wide-union stop must report PlanDone(PollErr): {trace:?}"
+    );
+
+    // 2. Long sequence of default-arm outside-EL axioms (`FunctionalObjectProperty`):
+    //    cancellation tripped right after the entry poll must stop inside discovery rather
+    //    than finishing the whole scan and reporting PlanDone(NotNeeded).
+    let mut funcs = String::from("SubClassOf(:A :B)\n");
+    for i in 0..2500 {
+        use std::fmt::Write;
+        let _ = writeln!(&mut funcs, "FunctionalObjectProperty(:fp{i})");
+    }
+    let funcs_input = axioms(&funcs);
+    let polls2 = Arc::new(AtomicUsize::new(0));
+    let polls2_cb = polls2.clone();
+    let phases2: Arc<Mutex<Vec<MergePhase>>> = Arc::new(Mutex::new(Vec::new()));
+    let phases2_probe = phases2.clone();
+    let mut k_funcs = Classifier::of(&funcs_input);
+    let err2 = with_merge_probe(
+        move |phase| phases2_probe.lock().push(phase),
+        || {
+            k_funcs.classify(&Limits {
+                threads: 1,
+                rooted: true,
+                cancelled: Some(Arc::new(move || {
+                    polls2_cb.fetch_add(1, Ordering::SeqCst) >= 1
+                })),
+                ..Limits::default()
+            })
+        },
+    )
+    .expect_err("default-arm outside-EL sequence must stop on cancellation");
+    assert!(matches!(err2, Error::Cancelled), "got {err2:?}");
+    let trace2 = phases2.lock().clone();
+    assert!(
+        trace2.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::PollErr,
+        }),
+        "default-arm outside-EL sequence must poll and report PlanDone(PollErr), not NotNeeded: {trace2:?}"
+    );
+    assert!(
+        !trace2.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::NotNeeded,
+        }),
+        "cancelled scan must not report PlanDone(NotNeeded): {trace2:?}"
+    );
+}
+
+/// Item 823 Round 2 P1: on a disjunctive ontology with outside-EL axioms and a rewrite
+/// trigger, pre-planner discovery must allocate zero uncharged heap scratch and delegate
+/// cleanly to the budgeted planner, where a refused charge declines the rewrite without
+/// pre-plan charges or pre-plan diagnostic growth.
+#[test]
+fn rooted_prescan_refused_charge_on_disjunctive_trigger_declines_without_preplan_scratch() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use parking_lot::Mutex;
+
+    let mut body = String::new();
+    for i in 0..128 {
+        use std::fmt::Write;
+        let _ = writeln!(&mut body, "FunctionalObjectProperty(:fp{i})");
+    }
+    body.push_str("SubClassOf(:A ObjectUnionOf(");
+    for i in 0..2048 {
+        use std::fmt::Write;
+        let _ = write!(&mut body, ":U{i} ");
+    }
+    body.push_str(
+        "))\n\
+         ObjectPropertyDomain(owl:topObjectProperty :B)\n\
+         ClassAssertion(:A :a)\n",
+    );
+    let input = axioms(&body);
+
+    let in_plan = Arc::new(AtomicBool::new(false));
+    let saw_plan_start = Arc::new(AtomicBool::new(false));
+    let charges_before_plan = Arc::new(AtomicUsize::new(0));
+    let refused_in_plan = Arc::new(AtomicBool::new(false));
+    let peak_at_first_refusal = Arc::new(AtomicUsize::new(usize::MAX));
+    let phases: Arc<Mutex<Vec<MergePhase>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let in_plan_probe = in_plan.clone();
+    let saw_start_probe = saw_plan_start.clone();
+    let phases_probe = phases.clone();
+    let in_plan_cb = in_plan.clone();
+    let saw_start_cb = saw_plan_start.clone();
+    let before_cb = charges_before_plan.clone();
+    let refused_cb = refused_in_plan.clone();
+    let peak_cb = peak_at_first_refusal.clone();
+    let charge = Arc::new(move |_bytes: usize| -> bool {
+        if !saw_start_cb.load(Ordering::SeqCst) {
+            before_cb.fetch_add(1, Ordering::SeqCst);
+        }
+        if in_plan_cb.load(Ordering::SeqCst) {
+            let _ = peak_cb.compare_exchange(
+                usize::MAX,
+                sample().peak,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            refused_cb.store(true, Ordering::SeqCst);
+            return false;
+        }
+        true
+    });
+
+    let axiom_refs: Vec<&AxiomKind> = input.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::default();
+    let (res, _total_sample) = measure(|| {
+        with_merge_probe(
+            move |phase| {
+                match phase {
+                    MergePhase::PlanStart { restarts: 0 } => {
+                        saw_start_probe.store(true, Ordering::SeqCst);
+                        in_plan_probe.store(true, Ordering::SeqCst);
+                    }
+                    MergePhase::PlanDone { restarts: 0, .. } => {
+                        in_plan_probe.store(false, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                phases_probe.lock().push(phase);
+            },
+            || {
+                sat.classify(
+                    &axiom_refs,
+                    None,
+                    &Limits {
+                        threads: 1,
+                        rooted: true,
+                        charge: Some(charge),
+                        ..Limits::default()
+                    },
+                )
+            },
+        )
+    });
+    let out = res.expect("refused planner charge must decline rewrite and fall back cleanly");
+    assert_eq!(
+        charges_before_plan.load(Ordering::SeqCst),
+        0,
+        "no charge may occur before PlanStart"
+    );
+    assert!(
+        refused_in_plan.load(Ordering::SeqCst),
+        "planner must attempt and hit charge refusal"
+    );
+    let pre_refusal_peak = peak_at_first_refusal.load(Ordering::SeqCst);
+    assert!(
+        pre_refusal_peak < 8 * 1024,
+        "pre-planner discovery allocated {pre_refusal_peak} bytes before the first planner admission check"
+    );
+    let trace = phases.lock().clone();
+    assert!(
+        trace.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::Declined,
+        }),
+        "disjunctive trigger with refused planner growth must emit PlanDone(Declined): {trace:?}"
+    );
+    assert!(out.consistent);
+
+    // Also verify that on a no-trigger ontology with outside-EL axioms, retaining
+    // materialized pre-scan diagnostics consults `charge` before growing and drops
+    // cleanly if refused.
+    let no_trig = axioms(
+        "Declaration(Class(:A))\n\
+         Declaration(Class(:B))\n\
+         SubClassOf(:A :B)\n\
+         InverseObjectProperties(:r :s)\n",
+    );
+    let no_trig_refs: Vec<&AxiomKind> = no_trig.iter().map(|a| &a.kind).collect();
+    let charge_calls = Arc::new(AtomicUsize::new(0));
+    let charge_calls_cb = charge_calls.clone();
+    let mut sat2 = Saturation::default();
+    let out2 = sat2
+        .classify(
+            &no_trig_refs,
+            None,
+            &Limits {
+                threads: 1,
+                rooted: true,
+                charge: Some(Arc::new(move |_bytes| {
+                    // Refuse only the first charge (pre_outside materialization) so it
+                    // drops cleanly and lets run_once_with proceed.
+                    charge_calls_cb.fetch_add(1, Ordering::SeqCst) >= 1
+                })),
+                ..Limits::default()
+            },
+        )
+        .expect("refused pre-scan diagnostic charge must drop cleanly and finish");
+    assert!(out2.consistent);
+    assert!(
+        charge_calls.load(Ordering::SeqCst) >= 1,
+        "materializing retained outside-EL diagnostics must consult charge"
+    );
+}
+
+/// Item 823 Round 2 P2-1: EL/Horn ontologies with a rewrite trigger (`HasKey` or
+/// nontrivial `owl:topObjectProperty`) must still enter the budgeted planner so that
+/// memory refusal yields `Plan::Declined` and clears any active canonical merge partition
+/// (`canon_want` / `merge_disabled`) before the original build.
+#[test]
+fn rooted_prescan_preserves_plan_declined_on_horn_key_and_top_property_with_merge() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use parking_lot::Mutex;
+
+    let cases = [
+        (
+            "horn_has_key",
+            "Declaration(Class(:Person))\n\
+             Declaration(ObjectProperty(:id))\n\
+             Declaration(NamedIndividual(:a))\n\
+             Declaration(NamedIndividual(:b))\n\
+             HasKey(:Person (:id) ())\n\
+             ClassAssertion(:Person :a)\n\
+             SameIndividual(:a :b)\n",
+        ),
+        (
+            "horn_top_property_domain",
+            "Declaration(Class(:Person))\n\
+             Declaration(NamedIndividual(:a))\n\
+             Declaration(NamedIndividual(:b))\n\
+             ObjectPropertyDomain(owl:topObjectProperty :Person)\n\
+             ClassAssertion(:Person :a)\n\
+             SameIndividual(:a :b)\n",
+        ),
+    ];
+
+    for (name, body) in cases {
+        let input = axioms(body);
+        let mut k_unrooted = Classifier::of(&input);
+        let unrooted = k_unrooted
+            .classify(&Limits {
+                threads: 1,
+                rooted: false,
+                ..Limits::default()
+            })
+            .expect("unrooted reference");
+
+        let in_plan = Arc::new(AtomicBool::new(false));
+        let refused_in_plan = Arc::new(AtomicBool::new(false));
+        let phases: Arc<Mutex<Vec<MergePhase>>> = Arc::new(Mutex::new(Vec::new()));
+        let in_plan_probe = in_plan.clone();
+        let phases_probe = phases.clone();
+        let in_plan_cb = in_plan.clone();
+        let refused_cb = refused_in_plan.clone();
+        let charge = Arc::new(move |_bytes: usize| -> bool {
+            if in_plan_cb.load(Ordering::SeqCst) {
+                refused_cb.store(true, Ordering::SeqCst);
+                return false;
+            }
+            true
+        });
+
+        let mut k = Classifier::of(&input);
+        let out = with_merge_probe(
+            move |phase| {
+                match phase {
+                    MergePhase::PlanStart { restarts: 0 } => {
+                        in_plan_probe.store(true, Ordering::SeqCst);
+                    }
+                    MergePhase::PlanDone { restarts: 0, .. } => {
+                        in_plan_probe.store(false, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                phases_probe.lock().push(phase);
+            },
+            || {
+                k.classify(&Limits {
+                    threads: 1,
+                    rooted: true,
+                    rooted_merge: true,
+                    charge: Some(charge),
+                    ..Limits::default()
+                })
+            },
+        )
+        .expect("declined Horn trigger with merge must fall back cleanly");
+
+        let trace = phases.lock().clone();
+        assert!(
+            refused_in_plan.load(Ordering::SeqCst),
+            "{name}: budgeted planner must attempt admission and hit refusal; trace={trace:?}"
+        );
+        assert!(
+            trace.contains(&MergePhase::PlanDone {
+                restarts: 0,
+                outcome: PlanKind::Declined,
+            }),
+            "{name}: expected PlanDone(Declined) rather than NotNeeded; trace={trace:?}"
+        );
+        assert!(
+            k.sat.canon_want.is_none(),
+            "{name}: Plan::Declined must clear canon_want before the original build"
+        );
+        assert!(
+            k.sat.interner.canon.is_none(),
+            "{name}: Plan::Declined must not carry canonical partition into the original build"
+        );
+        assert_eq!(out.consistent, unrooted.consistent, "{name}: consistency");
+        assert_eq!(out.taxonomy, unrooted.taxonomy, "{name}: taxonomy");
+    }
+}

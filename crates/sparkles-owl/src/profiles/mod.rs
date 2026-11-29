@@ -120,6 +120,7 @@ pub(crate) fn broken(rule: &'static str, message: impl Into<String>) -> Broken {
 /// The rules of OWL 2 EL that one axiom breaks, without the global restriction on the
 /// ranges of property chains and without the rule against anonymous individuals, which
 /// the classifier takes as fresh individuals that no answer names (roadmap item 1281).
+#[cfg(test)]
 pub(crate) fn el_axiom_with_anonymous(ax: &AxiomKind) -> Vec<Broken> {
     el::axiom_kind_with(ax, true)
 }
@@ -132,7 +133,7 @@ pub(crate) fn el_first(ax: &AxiomKind) -> Option<Broken> {
     if el::certainly_el(ax) {
         None
     } else {
-        el_axiom_with_anonymous(ax).into_iter().next()
+        el::first_with_anonymous(ax)
     }
 }
 
@@ -144,6 +145,20 @@ pub(crate) fn el_breaks_with_anonymous_polled<E>(
     poll: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<bool, E> {
     el::breaks_with_anonymous_polled(ax, poll_step, poll)
+}
+
+pub(crate) use el::ElTopScan;
+
+/// Fused allocation-free, cooperatively polled EL profile check and item 805 rewrite
+/// trigger scan for one logical axiom (after excluding `top_inclusion`).
+pub(crate) fn el_breaks_and_top_with_anonymous_polled<E>(
+    ax: &AxiomKind,
+    allow_data_keys: bool,
+    poll_step: usize,
+    visited: &mut usize,
+    poll: &mut impl FnMut() -> Result<(), E>,
+) -> Result<ElTopScan, E> {
+    el::breaks_and_top_with_anonymous_polled(ax, allow_data_keys, poll_step, visited, poll)
 }
 
 /// Checks axioms one at a time against several profiles. The ontology given to
@@ -600,7 +615,19 @@ mod el_first_tests {
             let all = el_axiom_with_anonymous(&k);
             let first = el_first(&k);
             let breaks = el_breaks_with_anonymous_polled(&k, 1, &mut || Ok::<(), ()>(())).unwrap();
+            let mut visited = 0usize;
+            let fused = el_breaks_and_top_with_anonymous_polled(
+                &k,
+                false,
+                1,
+                &mut visited,
+                &mut || Ok::<(), ()>(()),
+            )
+            .unwrap();
             prop_assert_eq!(breaks, !all.is_empty());
+            if fused != ElTopScan::RewriteTrigger {
+                prop_assert_eq!(fused == ElTopScan::OutsideEl, breaks);
+            }
             prop_assert_eq!(
                 first.map(|b| (b.rule, b.message)),
                 all.into_iter().next().map(|b| (b.rule, b.message))
