@@ -717,6 +717,14 @@ fn extend_other_set<T: Clone + Ord>(
     Ok(())
 }
 
+fn json_obj(entries: impl IntoIterator<Item = (&'static str, J)>) -> J {
+    let mut m = Map::new();
+    for (k, v) in entries {
+        m.insert(k.to_string(), v);
+    }
+    J::Object(m)
+}
+
 fn render_polled<T>(
     items: impl IntoIterator<Item = T>,
     poll: &mut impl FnMut(EntityBodyPhase) -> Result<()>,
@@ -825,7 +833,7 @@ fn entity_body_with_poll(
                         &c,
                         opts,
                         |i, _| Ok(each(i)),
-                        || poll(EntityBodyPhase::AssertionPrepass),
+                        |_| poll(EntityBodyPhase::AssertionPrepass),
                     )?;
                 }
                 let mut raw_instances: BTreeSet<Individual> = BTreeSet::new();
@@ -916,20 +924,26 @@ fn entity_body_with_poll(
                         continue;
                     }
                     prev_key = Some((ps, ds));
-                    keys.push(json!({
-                        "objectProperties": render_polled(ps.iter(), &mut poll, |x| ope_json(x, r))?,
-                        "dataProperties": render_polled(ds.iter(), &mut poll, |d| J::from(d.as_str()))?,
-                    }));
+                    keys.push(json_obj([
+                        (
+                            "objectProperties",
+                            render_polled(ps.iter(), &mut poll, |x| ope_json(x, r))?,
+                        ),
+                        (
+                            "dataProperties",
+                            render_polled(ds.iter(), &mut poll, |d| J::from(d.as_str()))?,
+                        ),
+                    ]));
                 }
-                j["class"] = json!({
-                    "superClasses": super_classes,
-                    "subClasses": sub_classes,
-                    "equivalentClasses": equivalent_classes,
-                    "disjointClasses": disjoint_classes,
-                    "disjointUnions": disjoint_unions,
-                    "keys": keys,
-                    "instances": instances,
-                });
+                j["class"] = json_obj([
+                    ("superClasses", super_classes),
+                    ("subClasses", sub_classes),
+                    ("equivalentClasses", equivalent_classes),
+                    ("disjointClasses", disjoint_classes),
+                    ("disjointUnions", J::Array(disjoint_unions)),
+                    ("keys", J::Array(keys)),
+                    ("instances", J::Array(instances)),
+                ]);
             }
             EntityKind::ObjectProperty => {
                 let p = ObjectPropertyExpression::from(sparkles_owl::ObjectProperty::new(iri));
@@ -990,16 +1004,40 @@ fn entity_body_with_poll(
                         _ => {}
                     }
                 }
-                j["objectProperty"] = json!({
-                    "domains": render_polled(&raw_domains, &mut poll, |x| ce_json(x, r))?,
-                    "ranges": render_polled(&raw_ranges, &mut poll, |x| ce_json(x, r))?,
-                    "superProperties": render_polled(&raw_super, &mut poll, |x| ope_json(x, r))?,
-                    "subProperties": render_polled(&raw_sub, &mut poll, |x| sub_ope_json(x, r))?,
-                    "equivalentProperties": render_polled(&raw_eq, &mut poll, |x| ope_json(x, r))?,
-                    "disjointProperties": render_polled(&raw_disj, &mut poll, |x| ope_json(x, r))?,
-                    "inverseProperties": render_polled(&raw_inv, &mut poll, |x| ope_json(x, r))?,
-                    "characteristics": render_polled(&raw_chars, &mut poll, |t| J::from(t.name()))?,
-                });
+                j["objectProperty"] = json_obj([
+                    (
+                        "domains",
+                        render_polled(&raw_domains, &mut poll, |x| ce_json(x, r))?,
+                    ),
+                    (
+                        "ranges",
+                        render_polled(&raw_ranges, &mut poll, |x| ce_json(x, r))?,
+                    ),
+                    (
+                        "superProperties",
+                        render_polled(&raw_super, &mut poll, |x| ope_json(x, r))?,
+                    ),
+                    (
+                        "subProperties",
+                        render_polled(&raw_sub, &mut poll, |x| sub_ope_json(x, r))?,
+                    ),
+                    (
+                        "equivalentProperties",
+                        render_polled(&raw_eq, &mut poll, |x| ope_json(x, r))?,
+                    ),
+                    (
+                        "disjointProperties",
+                        render_polled(&raw_disj, &mut poll, |x| ope_json(x, r))?,
+                    ),
+                    (
+                        "inverseProperties",
+                        render_polled(&raw_inv, &mut poll, |x| ope_json(x, r))?,
+                    ),
+                    (
+                        "characteristics",
+                        render_polled(&raw_chars, &mut poll, |t| J::from(t.name()))?,
+                    ),
+                ]);
             }
             EntityKind::DataProperty => {
                 let p = sparkles_owl::DataProperty::new(iri);
@@ -1041,15 +1079,33 @@ fn entity_body_with_poll(
                         _ => {}
                     }
                 }
-                j["dataProperty"] = json!({
-                    "domains": render_polled(&raw_domains, &mut poll, |x| ce_json(x, r))?,
-                    "ranges": render_polled(&raw_ranges, &mut poll, |d| dr_json(d, r))?,
-                    "superProperties": render_polled(&raw_super, &mut poll, |d| J::from(d.as_str()))?,
-                    "subProperties": render_polled(&raw_sub, &mut poll, |d| J::from(d.as_str()))?,
-                    "equivalentProperties": render_polled(&raw_eq, &mut poll, |d| J::from(d.as_str()))?,
-                    "disjointProperties": render_polled(&raw_disj, &mut poll, |d| J::from(d.as_str()))?,
-                    "functional": functional,
-                });
+                j["dataProperty"] = json_obj([
+                    (
+                        "domains",
+                        render_polled(&raw_domains, &mut poll, |x| ce_json(x, r))?,
+                    ),
+                    (
+                        "ranges",
+                        render_polled(&raw_ranges, &mut poll, |d| dr_json(d, r))?,
+                    ),
+                    (
+                        "superProperties",
+                        render_polled(&raw_super, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    (
+                        "subProperties",
+                        render_polled(&raw_sub, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    (
+                        "equivalentProperties",
+                        render_polled(&raw_eq, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    (
+                        "disjointProperties",
+                        render_polled(&raw_disj, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    ("functional", J::Bool(functional)),
+                ]);
             }
             EntityKind::AnnotationProperty => {
                 let p = sparkles_owl::AnnotationProperty::new(iri);
@@ -1079,12 +1135,24 @@ fn entity_body_with_poll(
                         _ => {}
                     }
                 }
-                j["annotationProperty"] = json!({
-                    "superProperties": render_polled(&raw_super, &mut poll, |d| J::from(d.as_str()))?,
-                    "subProperties": render_polled(&raw_sub, &mut poll, |d| J::from(d.as_str()))?,
-                    "domains": render_polled(&raw_domains, &mut poll, |x| J::from(x.as_str()))?,
-                    "ranges": render_polled(&raw_ranges, &mut poll, |x| J::from(x.as_str()))?,
-                });
+                j["annotationProperty"] = json_obj([
+                    (
+                        "superProperties",
+                        render_polled(&raw_super, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    (
+                        "subProperties",
+                        render_polled(&raw_sub, &mut poll, |d| J::from(d.as_str()))?,
+                    ),
+                    (
+                        "domains",
+                        render_polled(&raw_domains, &mut poll, |x| J::from(x.as_str()))?,
+                    ),
+                    (
+                        "ranges",
+                        render_polled(&raw_ranges, &mut poll, |x| J::from(x.as_str()))?,
+                    ),
+                ]);
             }
             EntityKind::Datatype => {
                 let d = sparkles_owl::Datatype::new(iri);
@@ -1099,9 +1167,10 @@ fn entity_body_with_poll(
                         raw_defs.insert(dr.clone());
                     }
                 }
-                j["datatype"] = json!({
-                    "definitions": render_polled(&raw_defs, &mut poll, |x| dr_json(x, r))?,
-                });
+                j["datatype"] = json_obj([(
+                    "definitions",
+                    render_polled(&raw_defs, &mut poll, |x| dr_json(x, r))?,
+                )]);
             }
             EntityKind::NamedIndividual => {
                 let i = Individual::named(iri);
@@ -1122,7 +1191,7 @@ fn entity_body_with_poll(
                             }
                             Ok(true)
                         },
-                        || poll(EntityBodyPhase::AssertionPrepass),
+                        |_| poll(EntityBodyPhase::AssertionPrepass),
                     )?;
                     o.property_assertions_with_poll(
                         &i,
@@ -1132,10 +1201,10 @@ fn entity_body_with_poll(
                                 truncated = true;
                                 return Ok(false);
                             }
-                            assertions.push(axiom_json(&ax, Some(o.graph_name(g)), r));
+                            assertions.push(axiom_json(ax, Some(o.graph_name(g)), r));
                             Ok(true)
                         },
-                        || poll(EntityBodyPhase::AssertionPrepass),
+                        |_| poll(EntityBodyPhase::AssertionPrepass),
                     )?;
                     let mut same: BTreeSet<Individual> = BTreeSet::new();
                     let mut different: BTreeSet<Individual> = BTreeSet::new();
@@ -1195,12 +1264,12 @@ fn entity_body_with_poll(
                             }
                             Ok(!(same_cut && different_cut))
                         },
-                        || poll(EntityBodyPhase::AssertionPrepass),
+                        |_| poll(EntityBodyPhase::AssertionPrepass),
                     )?;
                     (same, different)
                 } else {
                     let mut raw_types: BTreeSet<ClassExpression> = BTreeSet::new();
-                    let mut raw_assertions: BTreeSet<Axiom> = BTreeSet::new();
+                    let mut raw_assertions: BTreeSet<&Axiom> = BTreeSet::new();
                     let mut same: BTreeSet<Individual> = BTreeSet::new();
                     let mut different: BTreeSet<Individual> = BTreeSet::new();
                     for (idx, ax) in onto.axiom_set().enumerate() {
@@ -1217,7 +1286,7 @@ fn entity_body_with_poll(
                             | AxiomKind::NegativeDataPropertyAssertion(_, s, _)
                                 if *s == i =>
                             {
-                                raw_assertions.insert(ax.clone());
+                                raw_assertions.insert(ax);
                             }
                             AxiomKind::SameIndividual(is) => {
                                 extend_other_set(&mut same, is, &i, &mut poll)?;
@@ -1251,12 +1320,18 @@ fn entity_body_with_poll(
                     }
                     (same, different)
                 };
-                j["namedIndividual"] = json!({
-                    "types": types,
-                    "sameIndividuals": render_polled(&same, &mut poll, |x| individual_json(x, r))?,
-                    "differentIndividuals": render_polled(&different, &mut poll, |x| individual_json(x, r))?,
-                    "assertions": assertions,
-                });
+                j["namedIndividual"] = json_obj([
+                    ("types", J::Array(types)),
+                    (
+                        "sameIndividuals",
+                        render_polled(&same, &mut poll, |x| individual_json(x, r))?,
+                    ),
+                    (
+                        "differentIndividuals",
+                        render_polled(&different, &mut poll, |x| individual_json(x, r))?,
+                    ),
+                    ("assertions", J::Array(assertions)),
+                ]);
             }
         }
     }
@@ -3374,12 +3449,21 @@ mod tests {
              @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
              ex:Head a owl:Class .\n\
              ex:Member a owl:Class .\n\
-             ex:Head owl:disjointUnionOf ( ",
+             ex:Head owl:disjointUnionOf _:l1 , _:l2 .\n\
+             _:l1 rdf:first ex:Member ; rdf:rest ( ",
         );
+        let mut list = String::new();
         for _ in 0..800 {
-            ttl.push_str("ex:Member ");
+            list.push_str("ex:Member ");
         }
-        ttl.push_str(") .\n");
+        ttl.push_str(&list);
+        ttl.push_str(") .\n_:l2 rdf:first ex:Member ; rdf:rest ( ");
+        ttl.push_str(&list);
+        ttl.push_str(") .\n[] a owl:Axiom ; owl:annotatedSource ex:Head ; owl:annotatedProperty owl:disjointUnionOf ; owl:annotatedTarget _:l2 ; rdfs:comment \"dup\" .\n");
+        let ttl = format!(
+            "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n{ttl}"
+        );
         let ds = Dataset::memory();
         ds.load_str(&ttl, oxrdfio::RdfFormat::Turtle).unwrap();
         let req = OntologyRequest::default();
@@ -3387,8 +3471,8 @@ mod tests {
         let o = ds.ontology().open(&req, &opts).unwrap();
         assert_eq!(
             o.ontology.axioms.len(),
-            3,
-            "expected two declarations + single wide DisjointUnion axiom"
+            4,
+            "expected two declarations + two structurally equal DisjointUnion axioms with distinct annotations"
         );
         let r = renderer(&ds);
         let q = EntityQuery {
@@ -3398,24 +3482,54 @@ mod tests {
             limit: 1,
         };
 
+        let mut full_operand_polls = 0usize;
         let mut full_render_polls = 0usize;
         let body = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
-            if phase == EntityBodyPhase::Render {
-                full_render_polls += 1;
+            match phase {
+                EntityBodyPhase::OperandScan => full_operand_polls += 1,
+                EntityBodyPhase::Render => full_render_polls += 1,
+                EntityBodyPhase::AnnotationsScan
+                | EntityBodyPhase::StructuralScan
+                | EntityBodyPhase::AssertionPrepass => {}
             }
             Ok(())
         })
         .unwrap();
-        assert_eq!(body["class"]["disjointUnions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            body["class"]["disjointUnions"].as_array().unwrap().len(),
+            1,
+            "duplicate wide unions must deduplicate to one entry"
+        );
         assert_eq!(
             body["class"]["disjointUnions"][0].as_array().unwrap().len(),
-            800
+            801
+        );
+        assert!(
+            full_operand_polls >= 4,
+            "expected >= 4 deduplication comparison polls via iters_eq_polled, got {full_operand_polls}"
         );
         assert!(
             full_render_polls >= 5,
-            "expected >= 5 render polls for 800-member disjointUnionOf, got {full_render_polls}"
+            "expected >= 5 render polls for 801-member disjointUnionOf, got {full_render_polls}"
         );
 
+        // Cancel strictly inside iters_eq_polled deduplication (2nd operand poll = index 256).
+        let mut operand_polls = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
+            if phase == EntityBodyPhase::OperandScan {
+                operand_polls += 1;
+                if operand_polls == 2 {
+                    return Err(Error::Cancelled);
+                }
+            }
+            Ok(())
+        })
+        .expect_err("mid-deduplication cancellation must stop entity_body");
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert_eq!(operand_polls, 2);
+        assert!(operand_polls < full_operand_polls);
+
+        // Cancel strictly inside member rendering (3rd render poll).
         let mut render_polls = 0usize;
         let err = entity_body_with_poll("t", &o, &req, &r, &q, &opts, |phase| {
             if phase == EntityBodyPhase::Render {
@@ -3450,7 +3564,8 @@ mod tests {
         let req = OntologyRequest::default();
         let opts = QueryOptions::default();
         let o = ds.ontology().open(&req, &opts).unwrap();
-        assert!(o.ontology.axioms.len() >= 1000);
+        let scan_windows = o.ontology.axioms.len().div_ceil(256);
+        assert!(scan_windows >= 4);
         let r = renderer(&ds);
 
         // Class report with assertions=true and zero matching instances must poll during
@@ -3469,10 +3584,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(
-            full_class_prepass >= 4,
-            "expected >= 4 eager prepass polls in instances, got {full_class_prepass}"
-        );
+        assert_eq!(full_class_prepass, scan_windows);
         let mut class_prepass = 0usize;
         let mut class_render = 0usize;
         let err = entity_body_with_poll("t", &o, &req, &r, &class_q, &opts, |phase| {
@@ -3497,7 +3609,7 @@ mod tests {
         assert_eq!(class_render, 0);
 
         // Individual report with assertions=true and zero matching assertions must poll
-        // across types_of, property_assertions, and equalities eager prepasses.
+        // across all three eager prepasses: types_of, property_assertions, and equalities.
         let ind_q = EntityQuery {
             iri: "http://ex.org/Lonely".to_string(),
             kind: Some(EntityKind::NamedIndividual),
@@ -3512,43 +3624,132 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(
-            full_ind_prepass >= 12,
-            "expected >= 12 eager prepass polls across types_of/property_assertions/equalities, got {full_ind_prepass}"
+        assert_eq!(
+            full_ind_prepass,
+            3 * scan_windows,
+            "expected exact poll count across types_of + property_assertions + equalities"
         );
-        let mut ind_prepass = 0usize;
-        let err = entity_body_with_poll("t", &o, &req, &r, &ind_q, &opts, |phase| {
-            if phase == EntityBodyPhase::AssertionPrepass {
-                ind_prepass += 1;
-                if ind_prepass == 2 {
-                    return Err(Error::Cancelled);
+        for target in [2, scan_windows + 2, 2 * scan_windows + 2] {
+            let mut ind_prepass = 0usize;
+            let err = entity_body_with_poll("t", &o, &req, &r, &ind_q, &opts, |phase| {
+                if phase == EntityBodyPhase::AssertionPrepass {
+                    ind_prepass += 1;
+                    if ind_prepass == target {
+                        return Err(Error::Cancelled);
+                    }
                 }
+                Ok(())
+            })
+            .expect_err("mid-prepass cancellation must stop asserted individual report");
+            assert!(matches!(err, Error::Cancelled), "got {err:?}");
+            assert_eq!(ind_prepass, target);
+        }
+
+        // Public wrapper with relative timeout=0 must anchor before prepass polling,
+        // even for an individual missing from the dictionary.
+        let missing = Individual::named("http://ex.org/NotInDictionary");
+        let zero_timeout = QueryOptions {
+            timeout: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        };
+        let err = o
+            .equalities(&missing, &zero_timeout, |_, _| Ok(true))
+            .expect_err("relative timeout=0 must expire during equalities prepass");
+        assert!(matches!(err, Error::Timeout), "got {err:?}");
+    }
+
+    #[test]
+    fn entity_body_asserted_wide_all_different_stops_mid_operand_scan() {
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex.org/> .\n\
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             ex:I0 a owl:NamedIndividual .\n\
+             [] a owl:AllDifferent ; owl:distinctMembers ( ex:I0 ",
+        );
+        for i in 1..800 {
+            let _ = write!(ttl, "ex:I{i} ");
+        }
+        ttl.push_str(") .\n");
+        let ds = Dataset::memory();
+        ds.load_str(&ttl, oxrdfio::RdfFormat::Turtle).unwrap();
+        let req = OntologyRequest::default();
+        let opts = QueryOptions::default();
+        let o = ds.ontology().open(&req, &opts).unwrap();
+        let r = renderer(&ds);
+
+        // With limit=1, the report borrows the eager DifferentIndividuals axiom and
+        // stops after reaching limit=1 without walking all 800 members.
+        let q_limited = EntityQuery {
+            iri: "http://ex.org/I0".to_string(),
+            kind: Some(EntityKind::NamedIndividual),
+            assertions: true,
+            limit: 1,
+        };
+        let mut limited_polls = 0usize;
+        let body = entity_body_with_poll("t", &o, &req, &r, &q_limited, &opts, |phase| {
+            if phase == EntityBodyPhase::AssertionPrepass {
+                limited_polls += 1;
             }
             Ok(())
         })
-        .expect_err("mid-prepass cancellation must stop asserted individual report");
-        assert!(matches!(err, Error::Cancelled), "got {err:?}");
-        assert_eq!(ind_prepass, 2);
-        assert!(ind_prepass < full_ind_prepass);
+        .unwrap();
+        assert_eq!(
+            body["namedIndividual"]["differentIndividuals"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(body["truncated"], true);
+        let scan_windows = o.ontology.axioms.len().div_ceil(256);
+        assert_eq!(
+            limited_polls,
+            3 * scan_windows + 1,
+            "limit=1 must stop after first operand poll without scanning remaining 799 members"
+        );
 
-        // Also verify Opened::equalities_with_poll stops mid-prepass on zero matches.
-        let lonely = Individual::named("http://ex.org/Lonely");
-        let mut eq_polls = 0usize;
-        let err = o
-            .equalities_with_poll(
-                &lonely,
-                &opts,
-                |_, _, _| panic!("unexpected match"),
-                || {
-                    eq_polls += 1;
-                    if eq_polls == 2 {
+        // With limit=1000, cancelling mid-operand-scan inside the wide AllDifferent
+        // stops before rendering.
+        let q_wide = EntityQuery {
+            iri: "http://ex.org/I0".to_string(),
+            kind: Some(EntityKind::NamedIndividual),
+            assertions: true,
+            limit: 1000,
+        };
+        let mut full_wide_polls = 0usize;
+        entity_body_with_poll("t", &o, &req, &r, &q_wide, &opts, |phase| {
+            if phase == EntityBodyPhase::AssertionPrepass {
+                full_wide_polls += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            full_wide_polls >= 3 * scan_windows + 4,
+            "expected >= 4 operand polls inside 800-member AllDifferent, got {full_wide_polls}"
+        );
+        let stop_at = 3 * scan_windows + 2;
+        let mut wide_polls = 0usize;
+        let mut render_polls = 0usize;
+        let err = entity_body_with_poll("t", &o, &req, &r, &q_wide, &opts, |phase| {
+            match phase {
+                EntityBodyPhase::AssertionPrepass => {
+                    wide_polls += 1;
+                    if wide_polls == stop_at {
                         return Err(Error::Cancelled);
                     }
-                    Ok(())
-                },
-            )
-            .expect_err("mid-prepass cancellation must stop equalities");
+                }
+                EntityBodyPhase::Render => render_polls += 1,
+                EntityBodyPhase::AnnotationsScan
+                | EntityBodyPhase::StructuralScan
+                | EntityBodyPhase::OperandScan => {}
+            }
+            Ok(())
+        })
+        .expect_err("mid-operand-scan cancellation must stop wide AllDifferent");
         assert!(matches!(err, Error::Cancelled), "got {err:?}");
-        assert_eq!(eq_polls, 2);
+        assert_eq!(wide_polls, stop_at);
+        assert!(wide_polls < full_wide_polls);
+        assert_eq!(render_polls, 0);
     }
 }
