@@ -744,43 +744,22 @@ EquivalentClasses(:D ObjectIntersectionOf(:C ObjectSomeValuesFrom(:p :B)))
         assert_eq!(unmapped, w.unmapped);
     }
 
-    /// A predicate in the SWRL namespace that the ontology declares an annotation property
-    /// is read with the terminology, so the document of a chained command holds its
-    /// statement as an annotation assertion, which a classification drops as having no
-    /// logical content. A classification of the working ontology after `reason` or
-    /// `materialize` still counts the statement's triple as unmapped, with the assertions
-    /// and without them, and a strict one refuses, as a classification of the file read
-    /// directly does, from Turtle and from functional-style syntax.
-    #[test]
-    fn a_chained_classification_counts_a_swrl_statement_that_the_terminology_read() {
+    /// Checks that a classification of the Turtle file `ttl` and of the functional-style
+    /// file `ofn`, each read directly and as the working ontology after `reason` and after
+    /// `materialize`, lists `statement` as the one triple that maps to no axiom, with the
+    /// assertions and without them, and that a strict one refuses, while the document of
+    /// each transformation still holds the statement (`kept`).
+    fn chained_swrl_statement(
+        ttl: &str,
+        ofn: &str,
+        statement: &str,
+        kept: &dyn Fn(&Document) -> bool,
+    ) {
         let d = tempfile::tempdir().unwrap();
-        let ttl = d.path().join("o.ttl");
-        std::fs::write(
-            &ttl,
-            "@prefix : <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
-             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
-             @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
-             :A a owl:Class . swrl:body a owl:AnnotationProperty . :rule swrl:body rdf:nil .",
-        )
-        .unwrap();
-        let ofn = d.path().join("o.ofn");
-        std::fs::write(
-            &ofn,
-            "Prefix(:=<http://ex.org/>)
-Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
-Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
-Ontology(<http://ex.org/o>
-Declaration(Class(:A))
-Declaration(AnnotationProperty(swrl:body))
-AnnotationAssertion(swrl:body :rule rdf:nil)
-)
-",
-        )
-        .unwrap();
-        let body = "http://www.w3.org/2003/11/swrl#body";
-        let statement = format!(
-            "<http://ex.org/rule> <{body}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>"
-        );
+        let ttl_path = d.path().join("o.ttl");
+        std::fs::write(&ttl_path, ttl).unwrap();
+        let ofn_path = d.path().join("o.ofn");
+        std::fs::write(&ofn_path, ofn).unwrap();
         let opts = QueryOptions::default();
         let incomplete = |file: &OntologyFile, what: &str| {
             for assertions in [false, true] {
@@ -802,12 +781,7 @@ AnnotationAssertion(swrl:body :rule rdf:nil)
                 assert!(err.to_string().contains("map to no axiom"), "{what}: {err}");
             }
         };
-        let kept = |doc: &Document| {
-            doc.axioms.iter().any(|a| {
-                matches!(&a.kind, AxiomKind::AnnotationAssertion(p, _, _) if p.as_str() == body)
-            })
-        };
-        for input in [&ttl, &ofn] {
+        for input in [&ttl_path, &ofn_path] {
             let name = input.display().to_string();
             let file = OntologyFile::read(input, &OntologyRequest::default(), 1)
                 .unwrap()
@@ -824,14 +798,156 @@ AnnotationAssertion(swrl:body :rule rdf:nil)
                         .map(drop),
                 }
                 .unwrap();
-                assert!(kept(&w.doc), "{name} {step}: {:?}", w.doc.axioms);
+                assert!(kept(&w.doc), "{name} {step}: {:?}", w.doc);
                 let file = w.to_file().unwrap();
                 incomplete(&file, &format!("{name} after {step}"));
                 // the document the file hands on still holds the statement
                 let (doc, _) = file.into_counted_document(&opts).unwrap();
-                assert!(kept(&doc), "{name} {step}: {:?}", doc.axioms);
+                assert!(kept(&doc), "{name} {step}: {:?}", doc);
             }
         }
+    }
+
+    const SWRL_BODY: &str = "http://www.w3.org/2003/11/swrl#body";
+
+    /// A predicate in the SWRL namespace that the ontology declares an annotation property
+    /// is read with the terminology, so the document of a chained command holds its
+    /// statement as an annotation assertion, which a classification drops as having no
+    /// logical content. A classification of the working ontology after `reason` or
+    /// `materialize` still counts the statement's triple as unmapped, with the assertions
+    /// and without them, and a strict one refuses, as a classification of the file read
+    /// directly does, from Turtle and from functional-style syntax.
+    #[test]
+    fn a_chained_classification_counts_a_swrl_statement_that_the_terminology_read() {
+        chained_swrl_statement(
+            "@prefix : <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+             @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+             :A a owl:Class . swrl:body a owl:AnnotationProperty . :rule swrl:body rdf:nil .",
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+AnnotationAssertion(swrl:body :rule rdf:nil)
+)
+",
+            &format!(
+                "<http://ex.org/rule> <{SWRL_BODY}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>"
+            ),
+            &|doc| {
+                doc.axioms.iter().any(|a| {
+                    matches!(&a.kind, AxiomKind::AnnotationAssertion(p, _, _) if p.as_str() == SWRL_BODY)
+                })
+            },
+        );
+    }
+
+    /// An annotation of the ontology by a SWRL predicate is a statement on the ontology's
+    /// node, which the header holds and no axiom does. A classification counts its triple
+    /// as unmapped and a strict one refuses, read directly and as the working ontology
+    /// after `reason` or `materialize`, whose header keeps the annotation.
+    #[test]
+    fn a_chained_classification_counts_a_swrl_annotation_of_the_ontology() {
+        chained_swrl_statement(
+            "@prefix : <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+             @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+             :o a owl:Ontology . :o swrl:body rdf:nil .
+             :A a owl:Class . swrl:body a owl:AnnotationProperty .",
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Annotation(swrl:body rdf:nil)
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+)
+",
+            &format!(
+                "<http://ex.org/o> <{SWRL_BODY}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>"
+            ),
+            &|doc| {
+                doc.header
+                    .annotations
+                    .iter()
+                    .any(|a| a.property.as_str() == SWRL_BODY)
+            },
+        );
+    }
+
+    /// The rule triples that a search of an ontology read from axioms counts from the terms
+    /// of its header and axioms are those that the writer writes for them, as a set, here
+    /// for a nested annotation of the ontology, an assertion of an inverse property, an
+    /// annotated SWRL class assertion, an annotated equivalence of three, whose pairs the
+    /// writer annotates each, a data property assertion, and one triple that two annotated
+    /// axioms write.
+    #[test]
+    fn the_rule_triples_counted_from_axioms_are_those_the_writer_writes() {
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("o.ofn");
+        std::fs::write(
+            &input,
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Annotation(Annotation(swrl:head \"inner\") swrl:body rdf:nil)
+Declaration(Class(:A))
+Declaration(Class(:B))
+Declaration(Class(:C))
+Declaration(Class(swrl:Imp))
+Declaration(ObjectProperty(swrl:argument1))
+Declaration(DataProperty(swrl:argument2))
+Declaration(AnnotationProperty(swrl:body))
+Declaration(AnnotationProperty(swrl:head))
+ObjectPropertyAssertion(Annotation(rdfs:label \"i\") ObjectInverseOf(swrl:argument1) :x :y)
+ClassAssertion(Annotation(swrl:body \"c\") swrl:Imp :r)
+EquivalentClasses(Annotation(swrl:body \"e\") :A :B :C)
+DataPropertyAssertion(Annotation(rdfs:label \"d\") swrl:argument2 :x \"v\")
+AnnotationAssertion(Annotation(rdfs:label \"one\") swrl:body :rule rdf:nil)
+AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
+)
+",
+        )
+        .unwrap();
+        let file = read(&input).to_file().unwrap();
+        let o = &file.ontology;
+        assert!(o.triples.is_empty());
+        assert!(o.axioms.keys().any(|a| matches!(
+            &a.kind,
+            AxiomKind::EquivalentClasses(cs) if cs.len() == 3
+        )));
+        let written: std::collections::HashSet<oxrdf::Triple> =
+            sparkles_owl::write::ontology_triples(
+                &o.header,
+                o.axioms.keys(),
+                &mut sparkles_owl::write::counter("written"),
+            )
+            .into_iter()
+            .filter(super::super::classify::rule_triple)
+            .collect();
+        let opts = QueryOptions::default();
+        let work = super::super::classify::file_working(&opts);
+        let found = super::super::classify::file_rule_triples(o, &opts, &work).unwrap();
+        // 2 of the header, 1 inverse, 2 of the class assertion, 2 of the equivalence's
+        // pairs, 1 data and 1 shared
+        assert_eq!(written.len(), 9, "{written:#?}");
+        assert_eq!(found.count, written.len(), "{:#?}", found.triples);
+        assert_eq!(found.triples.len(), written.len());
+        // the triples of nodes the ontology names agree exactly, and the writer's own blank
+        // nodes are counted as many times
+        let named = |ts: &mut dyn Iterator<Item = &oxrdf::Triple>| -> Vec<String> {
+            let mut v: Vec<String> = ts
+                .filter(|t| matches!(t.subject, oxrdf::NamedOrBlankNode::NamedNode(_)))
+                .map(|t| t.to_string())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(named(&mut found.triples.iter()), named(&mut written.iter()));
     }
 
     #[cfg(unix)]

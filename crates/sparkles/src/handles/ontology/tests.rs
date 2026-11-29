@@ -2714,25 +2714,141 @@ AnnotationAssertion(swrl:body :rule \"{value}\")
                 ),
             )
             .unwrap();
-            for path in [&ttl, &ofn] {
+            // the statement as an annotation of the ontology, which the header holds
+            let header = dir.path().join("header.ofn");
+            std::fs::write(
+                &header,
+                format!(
+                    "Prefix(:=<http://ex.org/>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Annotation(swrl:body \"{value}\")
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+)
+"
+                ),
+            )
+            .unwrap();
+            for path in [&ttl, &ofn, &header] {
                 let what = format!("{} {}", path.display(), value.len());
                 let file = super::file::OntologyFile::read(path, &OntologyRequest::default(), 1)
                     .unwrap()
                     .expect("the file reads directly");
+                let axioms = file.ontology.triples.is_empty();
+                super::super::classify::RULE_COPIES.with(|n| n.set(0));
                 let out = file.classify(&ClassifyRequest::default(), &capped);
+                let copies = super::super::classify::RULE_COPIES.with(|n| n.get());
                 if value.len() < 1024 {
                     let out = out.unwrap();
                     assert!(!out.classification.complete, "{what}");
                     assert_eq!(out.classification.unmapped.count, 1, "{what}");
+                    if axioms {
+                        assert_eq!(copies, 1, "{what}");
+                    }
                 } else {
                     assert!(
                         matches!(&out, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory),
                         "{what}: {:?}",
                         out.as_ref().err()
                     );
+                    // the oversized statement was refused before any copy of it was made
+                    assert_eq!(copies, 0, "{what}");
                 }
             }
         }
+    }
+
+    /// Two annotation assertions that differ only in their annotations write the same
+    /// triple, which a graph holds once. A classification of the functional-style file
+    /// counts and lists it once, as a classification of the same axioms in Turtle does,
+    /// where each annotation is a reification of that one triple.
+    #[test]
+    fn a_swrl_triple_that_two_annotated_axioms_write_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ofn = dir.path().join("twice.ofn");
+        std::fs::write(
+            &ofn,
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Declaration(Class(:A))
+Declaration(AnnotationProperty(swrl:body))
+AnnotationAssertion(Annotation(rdfs:label \"one\") swrl:body :rule rdf:nil)
+AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
+)
+",
+        )
+        .unwrap();
+        let ttl = dir.path().join("twice.ttl");
+        std::fs::write(
+            &ttl,
+            "@prefix : <http://ex.org/> .
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+             :A a owl:Class . swrl:body a owl:AnnotationProperty .
+             :rule swrl:body rdf:nil .
+             [] a owl:Axiom ; owl:annotatedSource :rule ; owl:annotatedProperty swrl:body ;
+                owl:annotatedTarget rdf:nil ; rdfs:label \"one\" .
+             [] a owl:Axiom ; owl:annotatedSource :rule ; owl:annotatedProperty swrl:body ;
+                owl:annotatedTarget rdf:nil ; rdfs:label \"two\" .
+",
+        )
+        .unwrap();
+        let statement = format!(
+            "<{}> <http://www.w3.org/2003/11/swrl#body> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>",
+            ex("rule")
+        );
+        for path in [&ofn, &ttl] {
+            let what = path.display().to_string();
+            let file = super::file::OntologyFile::read(path, &OntologyRequest::default(), 1)
+                .unwrap()
+                .expect("the file reads directly");
+            for c in [ClassifyRequest::default(), terminology()] {
+                let k = file.classify(&c, &opts()).unwrap().classification;
+                assert!(!k.complete, "{what}");
+                assert_eq!(k.unmapped.count, 1, "{what}: {:?}", k.unmapped);
+                assert_eq!(k.unmapped.triples.len(), 1, "{what}: {:?}", k.unmapped);
+                assert_eq!(k.unmapped.triples[0].to_string(), statement, "{what}");
+            }
+        }
+    }
+
+    /// A request that finds another searching the store's ontology for the triples of
+    /// SWRL rules waits for it rather than searching too, and stops waiting at its
+    /// deadline, which it would not reach if it searched itself. A later request searches
+    /// once the other is gone.
+    #[test]
+    fn a_request_waiting_for_the_search_of_swrl_triples_can_be_cancelled() {
+        let ds = Dataset::memory();
+        ds.update(&format!(
+            "{PREFIXES} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{
+                :A a owl:Class . swrl:body a owl:AnnotationProperty . :rule swrl:body rdf:nil .
+            }}"
+        ))
+        .unwrap();
+        let opened = ds
+            .ontology()
+            .open(&OntologyRequest::default(), &opts())
+            .unwrap();
+        let shared = &opened.ontology;
+        {
+            let _searching = shared.rules_search.lock();
+            let soon = QueryOptions {
+                deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(50)),
+                ..opts()
+            };
+            let out = shared.rule_triples(&soon);
+            assert!(matches!(out, Err(Error::Timeout)), "{:?}", out.err());
+            assert!(shared.rules.get().is_none());
+        }
+        let rules = shared.rule_triples(&opts()).unwrap();
+        assert_eq!(rules.count, 1);
+        assert_eq!(rules.sample.len(), 1);
     }
 
     /// An assertion triple that maps to no axiom, here a class assertion of a blank node

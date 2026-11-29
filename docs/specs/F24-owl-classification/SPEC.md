@@ -7745,8 +7745,10 @@ The store finds those triples once for each kept ontology and keeps their count 
 first hundred of them, as many as a report lists, which the read of the ontology charges.
 An ontology read from axioms, such as a functional-style file or the working ontology that
 the `classify` step of a chained command reads, holds no triples. Its classification
-writes the triples of each axiom that can hold such a triple and counts those that belong
-to a rule, under the classification's memory budget. A triple
+counts the rule triples that the header's annotations and the axioms would write, from
+the terms they hold and without writing them. A triple that several annotated axioms
+write is counted once, as a graph holds it once. Each copy that a report keeps is charged
+to the classification's memory budget before it is made. A triple
 belongs to a rule when its predicate is in the SWRL namespace or it types its subject
 with a SWRL class, such as `swrl:Imp`, `swrl:ClassAtom` or `swrl:Variable`. A
 classification of an ontology with a rule answers incomplete, with every class

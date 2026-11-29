@@ -180,6 +180,9 @@ pub struct SharedOntology {
     /// the triples of SWRL rules that the read took with the terminology, found once and
     /// charged to `_memory` at the read ([`classify::RuleTriples::BYTES`])
     rules: std::sync::OnceLock<classify::RuleTriples>,
+    /// held by the one request that searches for `rules`, so that requests that find the
+    /// cell empty together search once
+    rules_search: parking_lot::Mutex<()>,
 }
 
 impl SharedOntology {
@@ -188,12 +191,26 @@ impl SharedOntology {
     /// They are found at the first call, under the cancellation and deadline of `opts`,
     /// and kept with the ontology, so a kept classification's repeat does not look for
     /// them again. What they hold is bounded, and the read charged it with the ontology.
+    /// One request searches at a time, so the search and its sample happen once for the
+    /// ontology. A request that finds another searching waits for it while it checks its
+    /// own cancellation and deadline, and searches itself when the other stopped first.
     pub(crate) fn rule_triples(&self, opts: &QueryOptions) -> Result<&classify::RuleTriples> {
-        if let Some(rules) = self.rules.get() {
-            return Ok(rules);
+        loop {
+            if let Some(rules) = self.rules.get() {
+                return Ok(rules);
+            }
+            if let Some(_search) = self
+                .rules_search
+                .try_lock_for(std::time::Duration::from_millis(5))
+            {
+                if let Some(rules) = self.rules.get() {
+                    return Ok(rules);
+                }
+                let found = classify::rule_triples_of(&self.value, opts)?;
+                return Ok(self.rules.get_or_init(|| found));
+            }
+            check(opts)?;
         }
-        let found = classify::rule_triples_of(&self.value, opts)?;
-        Ok(self.rules.get_or_init(|| found))
     }
 }
 
@@ -1656,6 +1673,7 @@ impl Ontologies {
             value: ontology,
             _memory: lease,
             rules: std::sync::OnceLock::new(),
+            rules_search: parking_lot::Mutex::new(()),
         });
         let inner = Arc::new(inner);
         if keep {
