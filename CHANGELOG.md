@@ -284,6 +284,10 @@ instead of 2 ms, with the peak resident memory about 2.5 GB instead of 1.7 GB. T
 approximate single-host numbers. See
 [the F24 outcome](docs/specs/F24-owl-classification/SPEC.md#classification-with-the-assertions-by-default).
 
+### Ontology classification, DL queries and Manchester parsing over MCP and CLI (items 586 and 661)
+
+MCP adds `ontology_classify`, `ontology_dl_query` and `ontology_parse` alongside `ontology_axioms`. `ontology_classify` runs OWL 2 EL, Horn and disjunctive classification with class descriptions, bounded class frames, `elOnly`, `partial`, `strict` and `expansion` under caller-scoped graph visibility, import-map resolution and MCP limits, and supports taxonomy writes to a `target` graph with `dryRun`, `changes`, `ifHead` and compact committed-write receipts when updates and write grants allow them. `ontology_dl_query` and `ontology_parse` evaluate DL query expressions in Manchester, functional-style or JSON form and parse Manchester syntax against the ontology's vocabulary, prefixes and import map, returning `invalid-manchester` with UTF-16 spans and bounded candidates (`candidateCount`, `candidatesTruncated`) on parse failure. The CLI adds `sparkles ontology dl-query` and `sparkles ontology parse` against local databases (`--loc`), ontology files (`--file`) and remote servers (`--server` with `--dataset`), reporting unknown satisfiability or consistency statuses and Manchester span diagnostics.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body

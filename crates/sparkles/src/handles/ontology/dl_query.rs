@@ -293,6 +293,16 @@ impl AdmittedDlQueryAnswer {
     fn into_value(self) -> DlQueryAnswer {
         Arc::into_inner(self.0).expect("unshared DL answer").value
     }
+
+    /// Bytes currently held by this admitted answer's memory credit.
+    pub fn admitted_bytes(&self) -> u64 {
+        self.0
+            ._memory
+            .iter()
+            .flatten()
+            .map(Memory::bytes)
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 impl std::ops::Deref for AdmittedDlQueryAnswer {
@@ -300,6 +310,37 @@ impl std::ops::Deref for AdmittedDlQueryAnswer {
 
     fn deref(&self) -> &DlQueryAnswer {
         &self.0.value
+    }
+}
+
+/// A Manchester [`Vocabulary`] that retains its request memory credit until dropped.
+pub struct AdmittedVocabulary {
+    vocabulary: Vocabulary,
+    _memory: Memory,
+}
+
+impl AdmittedVocabulary {
+    /// The underlying Manchester vocabulary.
+    pub fn vocabulary(&self) -> &Vocabulary {
+        &self.vocabulary
+    }
+
+    /// Release the memory credit and take ownership of the vocabulary.
+    pub fn into_inner(self) -> Vocabulary {
+        self.vocabulary
+    }
+
+    /// Bytes currently charged to this vocabulary's memory budget.
+    pub fn admitted_bytes(&self) -> u64 {
+        self._memory.bytes()
+    }
+}
+
+impl std::ops::Deref for AdmittedVocabulary {
+    type Target = Vocabulary;
+
+    fn deref(&self) -> &Vocabulary {
+        &self.vocabulary
     }
 }
 
@@ -364,6 +405,37 @@ impl Ontologies {
         Vocabulary::of_ontology(&o.ontology, self.ds.prefixes())
     }
 
+    /// Build [`vocabulary`](Self::vocabulary) under `opts`'s memory budget, deadline and
+    /// cancellation token, holding the memory credit until the returned
+    /// [`AdmittedVocabulary`] drops.
+    pub fn vocabulary_admitted(
+        &self,
+        o: &Opened,
+        opts: &QueryOptions,
+    ) -> Result<AdmittedVocabulary> {
+        let (vocabulary, _memory) = self.vocabulary_with_memory(o, opts)?;
+        Ok(AdmittedVocabulary {
+            vocabulary,
+            _memory,
+        })
+    }
+
+    fn vocabulary_with_memory(
+        &self,
+        o: &Opened,
+        opts: &QueryOptions,
+    ) -> Result<(Vocabulary, Memory)> {
+        check(opts)?;
+        let mut mem = Memory::query_after(opts, o.request_bytes);
+        let v = Vocabulary::try_of_ontology(
+            &o.ontology,
+            self.ds.prefixes(),
+            || check(opts),
+            |bytes| mem.grow(bytes),
+        )?;
+        Ok((v, mem))
+    }
+
     /// Read Manchester `text` as `what` against the ontology `o` (spec U12). A text
     /// that does not parse is an [`Error::Component`] of the `owl` component with the
     /// code `invalid-manchester`, whose source is the [`manchester::Error`] with its
@@ -383,13 +455,45 @@ impl Ontologies {
         what: What,
         opts: &QueryOptions,
     ) -> Result<Parsed> {
-        let mut v = self.vocabulary(o);
+        self.parse_manchester_with_vocabulary(o, text, what, opts)
+            .map(|(p, _)| p)
+    }
+
+    /// Like [`parse_manchester`](Self::parse_manchester), returning the admitted
+    /// [`AdmittedVocabulary`] built for parsing so callers can reuse it for rendering
+    /// while keeping its memory credit held until rendering finishes.
+    pub fn parse_manchester_with_vocabulary(
+        &self,
+        o: &Opened,
+        text: &str,
+        what: What,
+        opts: &QueryOptions,
+    ) -> Result<(Parsed, AdmittedVocabulary)> {
+        let (mut v, mut mem) = self.vocabulary_with_memory(o, opts)?;
         let mut tries = 0;
         loop {
-            let e = match manchester::parse(text, what, &v) {
-                Ok(p) => return Ok(p),
+            check(opts)?;
+            let base_bytes = mem.bytes();
+            let e = match manchester::parse_with(
+                text,
+                what,
+                &v,
+                || check(opts),
+                |bytes| mem.grow(bytes as u64),
+            )? {
+                Ok(p) => {
+                    return Ok((
+                        p,
+                        AdmittedVocabulary {
+                            vocabulary: v,
+                            _memory: mem,
+                        },
+                    ));
+                }
                 Err(e) => e,
             };
+            // Release transient parse-attempt bytes before checking retry or returning error.
+            mem.shrink_to(base_bytes);
             // an unknown name, or a known one of another kind, such as an individual
             // punned with a class
             let retry = matches!(
@@ -426,6 +530,8 @@ impl Ontologies {
                 return Err(manchester_error(e, text));
             }
             for ent in found {
+                let len = ent.iri().as_str().len();
+                mem.grow((len.saturating_mul(4).saturating_add(256)) as u64)?;
                 v.add_entity(ent);
             }
         }

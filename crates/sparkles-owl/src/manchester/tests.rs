@@ -1007,3 +1007,368 @@ fn lookahead_uses_borrowed_prefix_components_across_hash_boundaries() {
     );
     assert!(used_big >= dt_long.len());
 }
+
+#[test]
+fn parse_with_stops_during_lex_parse_and_before_return() {
+    let mut v = Vocabulary::new([("ex", "http://ex.org/")]);
+    for i in 0..80 {
+        let iri = format!("http://ex.org/ns{i}/Dup");
+        v.add_entity(Entity::Class(Class::new(&iri)));
+        v.add_label(&iri, &format!("Label {i}"));
+    }
+    v.add_entity(Entity::Class(Class::new("http://ex.org/A")));
+
+    // 1) Stop during lexing of a long token stream
+    let long_expr = (0..120).map(|_| "A").collect::<Vec<_>>().join(" and ");
+    let mut lex_checks = 0usize;
+    let err = parse_with(
+        &long_expr,
+        What::ClassExpression,
+        &v,
+        || {
+            lex_checks += 1;
+            if lex_checks == 2 {
+                Err("stopped-in-lex")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-lex");
+
+    // 2) Stop during ambiguity candidate materialization (never masks stop behind parse error)
+    let mut amb_checks = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || {
+            amb_checks += 1;
+            // After lex checks (2) + whole (1) + resolve (1), trip during candidate loop
+            if amb_checks >= 5 {
+                Err("stopped-in-ambiguity")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-ambiguity");
+
+    // 3) Memory admission refusal during ambiguity candidate materialization
+    let mut admitted = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || Ok(()),
+        |bytes| {
+            admitted += bytes;
+            if admitted > 1024 {
+                Err("memory-exceeded")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "memory-exceeded");
+
+    // 4) Stop check right before returning success
+    let mut final_checks = 0usize;
+    let mut total_checks = 0usize;
+    parse_with(
+        "A",
+        What::ClassExpression,
+        &v,
+        || {
+            total_checks += 1;
+            Ok::<(), ()>(())
+        },
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(total_checks >= 4);
+    let err = parse_with(
+        "A",
+        What::ClassExpression,
+        &v,
+        || {
+            final_checks += 1;
+            if final_checks == total_checks {
+                Err("stopped-before-return")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-before-return");
+}
+
+#[test]
+fn parse_with_admits_prefixed_annotation_iri_and_stops_during_bucket_lookup() {
+    let long_ns = format!("http://ex.org/{}/", "n".repeat(16_384));
+    let mut v = Vocabulary::new([("ex", "http://ex.org/"), ("big", long_ns.as_str())]);
+    v.add_entity(Entity::AnnotationProperty(AnnotationProperty::new(
+        "http://ex.org/label",
+    )));
+    for i in 0..128 {
+        let iri = format!("http://ex.org/ns{i}/Dup");
+        v.add_entity(Entity::Class(Class::new(&iri)));
+    }
+
+    // 1) Short prefixed annotation range fits lexer budget (< 2 KiB), but its expanded
+    //    16 KiB IRI is rejected by `Parser::iri` BEFORE allocating the expanded string.
+    let mut admitted = 0usize;
+    let err = parse_with(
+        "ex:label Range big:T",
+        What::Axiom,
+        &v,
+        || Ok(()),
+        |bytes| {
+            admitted += bytes;
+            if admitted > 2048 {
+                Err("iri-budget-exceeded")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "iri-budget-exceeded");
+    assert!(
+        admitted > 16_384,
+        "controller must see the full expanded IRI length before expansion: admitted={admitted}"
+    );
+
+    // 2) Large same-name bucket: stop INSIDE `charge_names_budget` while traversing the
+    //    bucket (well before all 128 entities are allocated or ambiguity formatting runs).
+    let mut bucket_admits = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || Ok(()),
+        |bytes| {
+            bucket_admits += 1;
+            if bucket_admits >= 5 {
+                Err("stopped-during-bucket-lookup")
+            } else {
+                let _ = bytes;
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-during-bucket-lookup");
+    assert!(
+        bucket_admits < 10,
+        "must stop early during bucket traversal, not after allocating all 128 entities: {bucket_admits}"
+    );
+
+    // Also verify `check()` stops inside `charge_names_budget` on the 32-entry poll stride.
+    let mut checks = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || {
+            checks += 1;
+            // lex start (1) + lex end (2) + whole (3) + resolve (4) + bucket idx 0 (5) + idx 32 (6)
+            if checks == 6 {
+                Err("stopped-in-bucket-check")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-bucket-check");
+}
+
+#[test]
+fn parse_with_counts_overlapping_iri_copies_and_polls_punned_lookahead() {
+    let long_ns = format!("http://ex.org/{}/", "n".repeat(16_384));
+    let long_iri = format!("{long_ns}T");
+    let mut v = Vocabulary::new([("ex", "http://ex.org/"), ("big", long_ns.as_str())]);
+    v.add_entity(Entity::Class(Class::new("http://ex.org/C")));
+    v.add_entity(Entity::AnnotationProperty(AnnotationProperty::new(
+        "http://ex.org/label",
+    )));
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(&long_iri)));
+    v.add_entity(Entity::DataProperty(DataProperty::new(&long_iri)));
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(
+        "http://ex.org/p",
+    )));
+    v.add_entity(Entity::DataProperty(DataProperty::new("http://ex.org/p")));
+    for i in 0..128 {
+        v.add_entity(Entity::Class(Class::new(format!(
+            "http://ex.org/ns{i}/Dup"
+        ))));
+    }
+
+    // 1) Overlapping copies on a punned prefixed property (`big:T` as ObjectProperty +
+    //    DataProperty): budget covers 1 copy (20 KiB) but not expanded + 2 owned entities
+    //    (~48 KiB) -> refuses before constructing the overlapping copies.
+    let mut admitted = 0usize;
+    let err = parse_with(
+        "big:T Range ex:C",
+        What::Axiom,
+        &v,
+        || Ok(()),
+        |bytes| {
+            admitted += bytes;
+            if admitted > 24_000 {
+                Err("overlap-punned-refused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "overlap-punned-refused");
+    assert!(
+        admitted >= 48_000,
+        "must charge expanded string + both owned entity copies: admitted={admitted}"
+    );
+
+    // 2) Overlapping copies in `Parser::iri` (`ex:label Range big:T`): budget covers 1 copy
+    //    (20 KiB) but not the expanded string + owned NamedNode (~32 KiB).
+    let mut iri_admitted = 0usize;
+    let err = parse_with(
+        "ex:label Range big:T",
+        What::Axiom,
+        &v,
+        || Ok(()),
+        |bytes| {
+            iri_admitted += bytes;
+            if iri_admitted > 24_000 {
+                Err("overlap-annotation-iri-refused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "overlap-annotation-iri-refused");
+    assert!(
+        iri_admitted >= 32_000,
+        "Parser::iri must charge both expanded string and owned Iri: {iri_admitted}"
+    );
+
+    // 3) Cancellation observed DURING punned-filler `data_ahead` / `lookup_kinds_with`
+    //    before `resolve` even runs on the `Dup` bucket.
+    let mut lookahead_checks = 0usize;
+    let mut lookahead_admits = 0usize;
+    let err = parse_with(
+        "ex:p some Dup",
+        What::ClassExpression,
+        &v,
+        || {
+            lookahead_checks += 1;
+            // After lex + whole + prop resolve of `ex:p`, `data_ahead` enters `lookup_kinds_with`
+            // on the 128-entry `Dup` bucket and polls every 32 entries without admitting `Dup`.
+            if lookahead_checks == 8 {
+                Err("stopped-in-punned-lookahead")
+            } else {
+                Ok(())
+            }
+        },
+        |bytes| {
+            lookahead_admits += bytes;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-punned-lookahead");
+    assert!(
+        lookahead_admits < 4096,
+        "must stop during lookahead before admitting the 128-entry Dup bucket: {lookahead_admits}"
+    );
+
+    // 4) Wrong-kind prefixed IRI (`big:OnlyProp` declared only as ObjectProperty, parsed
+    //    as ClassExpression): `by_iri` does not allocate a wasted `Found::Unknown.iri`
+    //    string when `others` is non-empty, so 2 copies (expanded + 1 Entity) are charged.
+    let only_prop_iri = format!("{long_ns}OnlyProp");
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(&only_prop_iri)));
+    let mut wrong_kind_admitted = 0usize;
+    let err = parse_with(
+        "big:OnlyProp",
+        What::ClassExpression,
+        &v,
+        || Ok(()),
+        |bytes| {
+            wrong_kind_admitted += bytes;
+            if wrong_kind_admitted > 24_000 {
+                Err("wrong-kind-2copy-refused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "wrong-kind-2copy-refused");
+    assert!(
+        wrong_kind_admitted >= 32_000,
+        "wrong-kind prefixed lookup must admit expanded + Entity copy before allocation: {wrong_kind_admitted}"
+    );
+
+    // 5) Name-resolved annotation IRI (`ap Domain 'Destination'` with a 16 KiB IRI behind
+    //    the short label): `Parser::iri` moves the resolved `NamedNode` out of `es` without
+    //    cloning the IRI string or the token, so a single admitted copy suffices.
+    let ap_iri = format!("{EX}ap");
+    let dest_iri = format!("{long_ns}Destination");
+    v.add_entity(Entity::AnnotationProperty(AnnotationProperty::new(&ap_iri)));
+    v.add_entity(Entity::Class(Class::new(&dest_iri)));
+    v.add_label(&dest_iri, "Destination");
+    let mut ann_admitted = 0usize;
+    // The admission callback cannot see an unadmitted clone, so the test allocator
+    // counts every byte the parse requests. Inputs are built before measuring.
+    let (parsed, sample) = crate::classify::measure_allocations(|| {
+        parse_with(
+            "ap Domain 'Destination'",
+            What::Axiom,
+            &v,
+            || Ok(()),
+            |bytes| {
+                ann_admitted += bytes;
+                // Tight enough to fail if a second 16 KiB IRI copy were admitted,
+                // while allowing the single admitted resolution of `Destination`.
+                if ann_admitted > 24_000 {
+                    Err("ann-second-copy-exceeded")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    });
+    let requested = sample.requested_alloc_bytes + sample.requested_realloc_bytes;
+    assert!(
+        requested < 2 * dest_iri.len(),
+        "annotation domain must allocate one resolved IRI copy, not clone it: {requested} bytes requested for a {} byte IRI",
+        dest_iri.len()
+    );
+    let parsed =
+        parsed.expect("annotation domain with moved IRI must fit within single-copy budget");
+    match parsed {
+        Ok(Parsed::Axiom(ax)) => match ax.kind {
+            AxiomKind::AnnotationPropertyDomain(p, dom) => {
+                assert_eq!(p.0.as_str(), ap_iri);
+                assert_eq!(dom.as_str(), dest_iri);
+            }
+            other => panic!("expected AnnotationPropertyDomain, got {other:?}"),
+        },
+        other => panic!("expected Parsed::Axiom, got {other:?}"),
+    }
+    assert!(
+        (16_000..=24_000).contains(&ann_admitted),
+        "annotation domain must admit one resolved IRI copy: {ann_admitted}"
+    );
+}

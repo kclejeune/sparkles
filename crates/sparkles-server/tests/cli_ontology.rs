@@ -2094,6 +2094,281 @@ fn ontology_writers_remote_server_stdout_formats() {
             parse_and_assert_writer_onto_stdout(&format!("remote {cmd}"), fmt, &body);
         }
     }
+
+    // Remote `sparkles ontology parse` and `sparkles ontology dl-query`
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "parse",
+            "GO_0000001",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "remote parse: {}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["as"], "classExpression", "{j}");
+    assert_eq!(
+        j["value"], "http://purl.obolibrary.org/obo/GO_0000001",
+        "{j}"
+    );
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "dl-query",
+            "GO_0000003",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--answers",
+            "subclasses",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "remote dl-query: {}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let subs: Vec<&str> = j["subclasses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        subs.contains(&"http://purl.obolibrary.org/obo/GO_0000001"),
+        "{j}"
+    );
+}
+
+#[test]
+fn dl_query_and_parse_local_and_file() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::write(dir.join("onto.ttl"), DATA).unwrap();
+    let o = sparkles(dir, &["load", "--loc", "db", "onto.ttl"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+
+    // parse class expression against local database
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "parse",
+            "teaches some Course",
+            "--loc",
+            "db",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["as"], "classExpression", "{j}");
+    assert_eq!(j["ofn"], "ObjectSomeValuesFrom(:teaches :Course)", "{j}");
+    assert_eq!(j["manchester"], ":teaches some :Course", "{j}");
+
+    // parse axiom in ofn and text formats against --file
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "parse",
+            "Professor SubClassOf teaches some Course",
+            "--file",
+            "onto.ttl",
+            "--as",
+            "axiom",
+            "--format",
+            "ofn",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert_eq!(
+        out(&o).trim(),
+        "SubClassOf(:Professor ObjectSomeValuesFrom(:teaches :Course))"
+    );
+
+    // invalid Manchester fails with non-zero status and prints reason and span
+    let o = sparkles(dir, &["ontology", "parse", "NoSuchClass", "--loc", "db"]);
+    assert_ne!(o.status.code(), Some(0));
+    let e = err(&o);
+    assert!(e.contains("NoSuchClass"), "{e}");
+    assert!(e.contains("reason: unknown"), "{e}");
+    assert!(e.contains("span: 0..11"), "{e}");
+
+    // invalid Manchester with --format json prints structured error JSON
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "parse",
+            "NoSuchClass",
+            "--loc",
+            "db",
+            "--format",
+            "json",
+        ],
+    );
+    assert_ne!(o.status.code(), Some(0));
+    let e = err(&o);
+    assert!(e.contains("\"code\": \"invalid-manchester\""), "{e}");
+    assert!(e.contains("\"reason\": \"unknown\""), "{e}");
+
+    // --file works even when SPARKLES_SERVER is set in the environment
+    let o = Command::new(BIN)
+        .args([
+            "ontology",
+            "parse",
+            "teaches some Course",
+            "--file",
+            "onto.ttl",
+            "--format",
+            "ofn",
+        ])
+        .current_dir(dir)
+        .env("SPARKLES_SERVER", "http://127.0.0.1:9")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert_eq!(out(&o).trim(), "ObjectSomeValuesFrom(:teaches :Course)");
+
+    // out-of-range --timeout returns a clean argument error instead of panicking
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "dl-query",
+            "teaches some Course",
+            "--loc",
+            "db",
+            "--timeout",
+            "1e30",
+        ],
+    );
+    assert_ne!(o.status.code(), Some(0));
+    assert!(err(&o).contains("out of range"), "{}", err(&o));
+
+    // --reasoning rl text output reports unknown satisfiability/consistency explicitly
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "dl-query",
+            "Professor",
+            "--loc",
+            "db",
+            "--reasoning",
+            "rl",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(
+        s.contains("status:     satisfiability unknown, consistency unknown"),
+        "{s}"
+    );
+
+    // unsatisfiable class expression reports unsatisfiable, consistent
+    let o = sparkles(dir, &["ontology", "dl-query", "owl:Nothing", "--loc", "db"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("status:     unsatisfiable, consistent"), "{s}");
+
+    // dl-query in Manchester syntax against local database (json and text)
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "dl-query",
+            "teaches some Course",
+            "--loc",
+            "db",
+            "--answers",
+            "subclasses",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["reasoning"]["engine"], "el", "{j}");
+    assert_eq!(j["reasoning"]["complete"], true, "{j}");
+    let subs: Vec<&str> = j["subclasses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(subs.contains(&"http://ex.org/Professor"), "{j}");
+
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "dl-query",
+            "teaches some Course",
+            "--loc",
+            "db",
+            "--answers",
+            "subclasses",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("expression: :teaches some :Course"), "{s}");
+    assert!(s.contains("http://ex.org/Professor"), "{s}");
+
+    // dl-query with --syntax functional and --el-only against --file
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "dl-query",
+            "ObjectSomeValuesFrom(:teaches :Course)",
+            "--file",
+            "onto.ttl",
+            "--syntax",
+            "functional",
+            "--el-only",
+            "--answers",
+            "subclasses",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["reasoning"]["elOnly"], true, "{j}");
+    assert_eq!(j["counts"]["subclasses"], 1, "{j}");
+
+    // dl-query with --syntax json
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "dl-query",
+            r#"{"type":"ObjectSomeValuesFrom","property":"http://ex.org/teaches","class":"http://ex.org/Course"}"#,
+            "--loc",
+            "db",
+            "--syntax",
+            "json",
+            "--answers",
+            "subclasses",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["counts"]["subclasses"], 1, "{j}");
 }
 
 const INFER_DATA: &str = r#"@prefix : <http://ex.org/> .

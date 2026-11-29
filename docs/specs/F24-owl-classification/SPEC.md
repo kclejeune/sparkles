@@ -283,6 +283,23 @@ separate slots so neither mode clobbers or mis-serves the other across classific
 incremental updates, kept reads and DL queries, while evicting the other slot if combined
 retained bytes exceed the one-gigabyte retention cap.
 
+Item 586 exposes ontology classification over MCP as `ontology_classify`. The tool accepts
+the ontology read selectors (`graph`, `imports`, `mode`), `assertions`, `elOnly`, `about`,
+`nodes`, `limit`, `offset`, `threads`, `partial`, `strict`, `expansion`, `projection` and
+`lang`, resolves `owl:imports` through the dataset import map and vocabulary resources, and
+returns the classification JSON of `POST /$/ontology/{ds}/classify` under the caller's graph
+visibility, memory budget, deadline, cancellation and result byte cap. When MCP updates are
+enabled, `ontology_classify` also accepts `target`, `message`, `dryRun`, `changes` and
+`ifHead` to preview or commit the inferred taxonomy to a named graph and returns the new head
+commit sequence in `written.commit`. It reserves compact write-receipt headroom before
+committing, and if the full response exceeds `--mcp-max-bytes` or hits post-commit admission
+or deadline limits, it falls back to a compact `truncated: true` receipt so a completed commit
+never reports a budget or timeout error. It enforces read-only server, `--allow-update`,
+dataset write and `Update` endpoint grants, and registers calls with a non-empty `target` as
+writes for MCP admission and OAuth scope checks. Without `--allow-update`, the tool schema
+omits the write arguments and marks the tool read-only. `ontology_classify` belongs to the
+`admin` MCP tool profile only.
+
 Item 867 enables at-least restrictions above one beside individuals in the Horn rules,
 using Kazakov's Lemma 2 unfolding into fresh, pairwise disjoint subclasses of the filler
 up to `MAX_AT_LEAST`. For Horn ontologies with individuals, nominals, at-most-one
@@ -3401,7 +3418,7 @@ tests cover the answer, the functional-style form, dry runs and the caller's gra
 CLI test classifies a file and a database, and each binding's tests classify and write a
 taxonomy.
 
-**Roadmap follow-ups.** An MCP tool is item 586. Complete reasoning with
+**Roadmap follow-ups.** An MCP tool was item 586. Complete reasoning with
 individuals and datatypes was item 587, with item 605. The literals and datatypes the
 classifier cannot compare and chains through the top property are item 663, and
 incremental runs that follow merges, keys and worlds were item 664. Reads that

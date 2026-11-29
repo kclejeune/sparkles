@@ -740,6 +740,12 @@ async fn a03_tool_list() {
             "ontology_entities",
             #[cfg(feature = "ontology")]
             "ontology_entity",
+            #[cfg(feature = "ontology")]
+            "ontology_classify",
+            #[cfg(feature = "ontology")]
+            "ontology_dl_query",
+            #[cfg(feature = "ontology")]
+            "ontology_parse",
             "read_chunks",
             "list_sources",
             "ingest_profile",
@@ -764,7 +770,7 @@ async fn a03_tool_list() {
     {
         expected.insert(at + offset, (def.name, def.input));
     }
-    // the ontology tools (their own tests check the schemas' content)
+    // the ontology tools (their own tests check each schema's content)
     #[cfg(feature = "ontology")]
     {
         let at = expected

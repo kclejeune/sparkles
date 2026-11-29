@@ -77,11 +77,48 @@ pub fn ends_word(c: char) -> bool {
 }
 
 pub fn tokens(text: &str) -> Result<Vec<(Tok, Span)>, Error> {
+    match tokens_with(text, || Ok::<(), std::convert::Infallible>(()), |_| Ok(())) {
+        Ok(res) => res,
+        Err(never) => match never {},
+    }
+}
+
+fn tok_bytes(t: &Tok) -> usize {
+    let payload = match t {
+        Tok::Name(Name::Iri(s) | Name::Word(s) | Name::Quoted(s)) => s.len(),
+        Tok::Str {
+            value,
+            lang,
+            datatype,
+        } => {
+            value.len()
+                + lang.as_ref().map_or(0, String::len)
+                + datatype.as_ref().map_or(0, |(n, _)| match n {
+                    Name::Iri(s) | Name::Word(s) | Name::Quoted(s) => s.len(),
+                })
+        }
+        Tok::Number(s) => s.len(),
+        _ => 0,
+    };
+    std::mem::size_of::<(Tok, Span)>().saturating_add(payload)
+}
+
+pub fn tokens_with<E>(
+    text: &str,
+    mut check: impl FnMut() -> Result<(), E>,
+    mut admit: impl FnMut(usize) -> Result<(), E>,
+) -> Result<Result<Vec<(Tok, Span)>, Error>, E> {
+    check()?;
     let mut out = Vec::new();
     let b = text.as_bytes();
     let mut i = 0;
+    let mut steps: usize = 0;
     let at = |i: usize| text[i..].chars().next();
     while let Some(c) = at(i) {
+        steps = steps.wrapping_add(1);
+        if steps & 63 == 0 {
+            check()?;
+        }
         if c.is_whitespace() {
             i += c.len_utf8();
             continue;
@@ -99,6 +136,7 @@ pub fn tokens(text: &str) -> Result<Vec<(Tok, Span)>, Error> {
         };
         if let Some(t) = single {
             i += 1;
+            admit(tok_bytes(&t))?;
             out.push((t, Span::new(start, i)));
             continue;
         }
@@ -113,7 +151,9 @@ pub fn tokens(text: &str) -> Result<Vec<(Tok, Span)>, Error> {
                 {
                     let iri = &text[i + 1..i + 1 + end];
                     i += end + 2;
-                    out.push((Tok::Name(Name::Iri(iri.to_string())), Span::new(start, i)));
+                    let tok = Tok::Name(Name::Iri(iri.to_string()));
+                    admit(tok_bytes(&tok))?;
+                    out.push((tok, Span::new(start, i)));
                     continue;
                 }
                 let eq = b.get(i + 1) == Some(&b'=');
@@ -124,15 +164,25 @@ pub fn tokens(text: &str) -> Result<Vec<(Tok, Span)>, Error> {
                     _ => ">",
                 };
                 i += if eq { 2 } else { 1 };
-                out.push((Tok::Op(op), Span::new(start, i)));
+                let tok = Tok::Op(op);
+                admit(tok_bytes(&tok))?;
+                out.push((tok, Span::new(start, i)));
             }
             '\'' => {
-                let (s, end) = quoted(text, i, '\'')?;
+                let (s, end) = match quoted_with(text, i, '\'', &mut check, &mut admit)? {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(e)),
+                };
                 i = end;
-                out.push((Tok::Name(Name::Quoted(s)), Span::new(start, i)));
+                let tok = Tok::Name(Name::Quoted(s));
+                admit(std::mem::size_of::<(Tok, Span)>())?;
+                out.push((tok, Span::new(start, i)));
             }
             '"' => {
-                let (value, end) = quoted(text, i, '"')?;
+                let (value, end) = match quoted_with(text, i, '"', &mut check, &mut admit)? {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(e)),
+                };
                 i = end;
                 let mut lang = None;
                 let mut datatype = None;
@@ -141,11 +191,12 @@ pub fn tokens(text: &str) -> Result<Vec<(Tok, Span)>, Error> {
                         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
                         .unwrap_or(text.len() - i - 1);
                     if n == 0 {
-                        return Err(Error::syntax(
+                        return Ok(Err(Error::syntax(
                             Span::new(i, i + 1),
                             "a language tag follows '@'",
-                        ));
+                        )));
                     }
+                    admit(n)?;
                     lang = Some(text[i + 1..i + 1 + n].to_string());
                     i += 1 + n;
                 } else if text[i..].starts_with("^^") {
@@ -153,33 +204,40 @@ pub fn tokens(text: &str) -> Result<Vec<(Tok, Span)>, Error> {
                     let (name, end) = match at(ds) {
                         Some('<') => match text[ds + 1..].find('>') {
                             Some(n) => {
+                                admit(n)?;
                                 (Name::Iri(text[ds + 1..ds + 1 + n].to_string()), ds + n + 2)
                             }
                             None => {
-                                return Err(Error::syntax(
+                                return Ok(Err(Error::syntax(
                                     Span::new(ds, text.len()),
                                     "the IRI has no closing '>'",
-                                ));
+                                )));
                             }
                         },
                         Some('\'') => {
-                            let (s, end) = quoted(text, ds, '\'')?;
+                            let (s, end) =
+                                match quoted_with(text, ds, '\'', &mut check, &mut admit)? {
+                                    Ok(v) => v,
+                                    Err(e) => return Ok(Err(e)),
+                                };
                             (Name::Quoted(s), end)
                         }
                         Some(c) if !ends_word(c) => {
                             let n = text[ds..].find(ends_word).unwrap_or(text.len() - ds);
+                            admit(n)?;
                             (Name::Word(text[ds..ds + n].to_string()), ds + n)
                         }
                         _ => {
-                            return Err(Error::syntax(
+                            return Ok(Err(Error::syntax(
                                 Span::new(i, (ds + 1).min(text.len())),
                                 "a datatype follows '^^'",
-                            ));
+                            )));
                         }
                     };
                     datatype = Some((name, Span::new(ds, end)));
                     i = end;
                 }
+                admit(std::mem::size_of::<(Tok, Span)>())?;
                 out.push((
                     Tok::Str {
                         value,
@@ -198,11 +256,13 @@ pub fn tokens(text: &str) -> Result<Vec<(Tok, Span)>, Error> {
                 } else {
                     Tok::Name(Name::Word(w.to_string()))
                 };
+                admit(tok_bytes(&t))?;
                 out.push((t, Span::new(start, i)));
             }
         }
     }
-    Ok(out)
+    check()?;
+    Ok(Ok(out))
 }
 
 /// Whether a word is written as a number: it starts with a digit, or with a sign or a
@@ -219,13 +279,32 @@ pub fn number_like(w: &str) -> bool {
 /// A quoted string from `start`, which holds the quote, with its escapes read: `\\`,
 /// the quote itself, and the JSON escapes `\n`, `\t`, `\r`, `\b`, `\f`, `\/` and
 /// `\uXXXX`. The answer is the string and the byte after the closing quote.
-fn quoted(text: &str, start: usize, q: char) -> Result<(String, usize), Error> {
+fn quoted_with<E>(
+    text: &str,
+    start: usize,
+    q: char,
+    check: &mut impl FnMut() -> Result<(), E>,
+    admit: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Result<(String, usize), Error>, E> {
     let mut s = String::new();
     let mut it = text[start + 1..].char_indices();
+    let mut chars_seen: usize = 0;
+    let mut admitted_len: usize = 0;
     while let Some((k, c)) = it.next() {
+        chars_seen = chars_seen.wrapping_add(1);
+        if chars_seen & 255 == 0 {
+            check()?;
+            if s.len() > admitted_len {
+                admit(s.len() - admitted_len)?;
+                admitted_len = s.len();
+            }
+        }
         let here = start + 1 + k;
         if c == q {
-            return Ok((s, here + 1));
+            if s.len() > admitted_len {
+                admit(s.len() - admitted_len)?;
+            }
+            return Ok(Ok((s, here + 1)));
         }
         if c != '\\' {
             s.push(c);
@@ -262,27 +341,27 @@ fn quoted(text: &str, start: usize, q: char) -> Result<(String, usize), Error> {
                 match code.and_then(char::from_u32) {
                     Some(c) => s.push(c),
                     None => {
-                        return Err(Error::syntax(
+                        return Ok(Err(Error::syntax(
                             Span::new(here, here + 2 + hex.len()),
                             "the \\u escape names no character",
-                        ));
+                        )));
                     }
                 }
             }
             e if e == q || e == '\\' || e == '/' => s.push(e),
             e => {
-                return Err(Error::syntax(
+                return Ok(Err(Error::syntax(
                     Span::new(here, here + 1 + e.len_utf8()),
                     format!("unknown escape '\\{e}'"),
-                ));
+                )));
             }
         }
     }
-    Err(Error::syntax(
+    Ok(Err(Error::syntax(
         Span::new(start, text.len()),
         format!(
             "the quoted {} has no closing {q}",
             if q == '"' { "literal" } else { "name" }
         ),
-    ))
+    )))
 }

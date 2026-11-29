@@ -441,13 +441,54 @@ impl Vocabulary {
         o: &Ontology,
         prefixes: impl IntoIterator<Item = (P, N)>,
     ) -> Vocabulary {
-        let mut v = Vocabulary::new(prefixes);
+        match Vocabulary::try_of_ontology(
+            o,
+            prefixes,
+            || Ok::<(), std::convert::Infallible>(()),
+            |_| Ok(()),
+        ) {
+            Ok(v) => v,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Like [`Vocabulary::of_ontology`], polling `check` for deadlines/cancellation and
+    /// admitting estimated memory growth via `admit` as prefixes, entities and labels are
+    /// indexed.
+    pub fn try_of_ontology<P: Into<String>, N: Into<String>, E>(
+        o: &Ontology,
+        prefixes: impl IntoIterator<Item = (P, N)>,
+        mut check: impl FnMut() -> Result<(), E>,
+        mut admit: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Vocabulary, E> {
+        check()?;
+        admit(512)?;
+        let mut v = Vocabulary::new(std::iter::empty::<(String, String)>());
+        for (i, (p, n)) in prefixes.into_iter().enumerate() {
+            if i & 255 == 0 {
+                check()?;
+            }
+            let p = p.into();
+            let n = n.into();
+            admit((p.len().saturating_add(n.len()).saturating_add(64)) as u64)?;
+            v.add_prefix(p, n);
+        }
+        let mut step = 0usize;
         for k in EntityKind::ALL {
             for e in o.entities(k) {
+                if step & 255 == 0 {
+                    check()?;
+                }
+                step = step.wrapping_add(1);
+                let len = e.iri().as_str().len();
+                admit((len.saturating_mul(4).saturating_add(256)) as u64)?;
                 v.add_entity(e);
             }
         }
-        for ax in o.axiom_set() {
+        for (i, ax) in o.axiom_set().enumerate() {
+            if i & 255 == 0 {
+                check()?;
+            }
             if let AxiomKind::AnnotationAssertion(
                 p,
                 AnnotationSubject::Iri(s),
@@ -455,10 +496,17 @@ impl Vocabulary {
             ) = &ax.kind
                 && LABEL_PROPERTIES.contains(&p.as_str())
             {
+                let bytes = s
+                    .as_str()
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(l.value().len().saturating_mul(2))
+                    .saturating_add(128);
+                admit(bytes as u64)?;
                 v.add_label(s.as_str(), l.value());
             }
         }
-        v
+        Ok(v)
     }
 
     fn kind(&mut self, iri: &str, k: EntityKind) {
@@ -660,8 +708,14 @@ impl Vocabulary {
     /// Return the subset of `want` kinds that `n` matches under the same stage precedence
     /// as [`Self::lookup`] (exact match across all wanted kinds outranks built-ins, which
     /// outrank folded names, which outrank the empty-prefix fallback), without allocating
-    /// [`Entity`] values or expanded prefix strings.
-    pub(crate) fn lookup_kinds(&self, n: &lex::Name, want: &[EntityKind]) -> EntityKindMask {
+    /// [`Entity`] values or expanded prefix strings, polling `ctrl` periodically while
+    /// walking same-name buckets so cancellation or deadlines stop lookahead promptly.
+    pub(crate) fn lookup_kinds_with<'c>(
+        &self,
+        n: &lex::Name,
+        want: &[EntityKind],
+        mut ctrl: Option<&mut (dyn parse::Control + 'c)>,
+    ) -> Result<EntityKindMask, ()> {
         let mask_slice = |have: &[EntityKind]| {
             let mut mask = EntityKindMask::default();
             for &k in want {
@@ -672,9 +726,17 @@ impl Vocabulary {
             mask
         };
         let mask_iri = |iri: &str| mask_slice(self.kinds(iri));
-        let mask_iris = |iris: Option<&BTreeSet<String>>| {
+        let mask_iris = |iris: Option<&BTreeSet<String>>,
+                         ctrl: &mut Option<&mut (dyn parse::Control + 'c)>|
+         -> Result<EntityKindMask, ()> {
             let mut mask = EntityKindMask::default();
-            for iri in iris.into_iter().flatten() {
+            for (idx, iri) in iris.into_iter().flatten().enumerate() {
+                if idx & 31 == 0
+                    && let Some(c) = ctrl.as_deref_mut()
+                    && !c.check()
+                {
+                    return Err(());
+                }
                 let have = self.kinds(iri);
                 for &k in want {
                     if have.contains(&k) {
@@ -682,30 +744,30 @@ impl Vocabulary {
                     }
                 }
             }
-            mask
+            Ok(mask)
         };
         let simple = match n {
-            lex::Name::Iri(i) => return mask_iri(i),
+            lex::Name::Iri(i) => return Ok(mask_iri(i)),
             lex::Name::Word(w) => {
                 if let Some((ns, local)) = self.expand_parts(w) {
                     let have = self.kinds_concat(ns, local);
                     if !have.is_empty() {
-                        return mask_slice(have);
+                        return Ok(mask_slice(have));
                     }
-                    return mask_iris(self.names.get(w));
+                    return mask_iris(self.names.get(w), &mut ctrl);
                 }
                 w.as_str()
             }
             lex::Name::Quoted(q) => q.as_str(),
         };
-        let exact = mask_iris(self.names.get(simple));
+        let exact = mask_iris(self.names.get(simple), &mut ctrl)?;
         if !exact.is_empty() {
-            return exact;
+            return Ok(exact);
         }
         if let Some(iri) = self.builtin.get(simple) {
             let b = mask_iri(iri);
             if !b.is_empty() {
-                return b;
+                return Ok(b);
             }
         }
         let folded_key: std::borrow::Cow<'_, str> =
@@ -714,28 +776,35 @@ impl Vocabulary {
             } else {
                 std::borrow::Cow::Owned(simple.to_lowercase())
             };
-        let folded = mask_iris(self.folded.get(folded_key.as_ref()));
+        let folded = mask_iris(self.folded.get(folded_key.as_ref()), &mut ctrl)?;
         if !folded.is_empty() {
-            return folded;
+            return Ok(folded);
         }
         if matches!(n, lex::Name::Word(_))
             && let Some((_, ns)) = self.prefixes.iter().find(|(p, _)| p.is_empty())
         {
-            return mask_slice(self.kinds_concat(ns, simple));
+            return Ok(mask_slice(self.kinds_concat(ns, simple)));
         }
-        EntityKindMask::default()
+        Ok(EntityKindMask::default())
     }
 
-    fn charge_names_budget<'a>(
+    fn charge_names_budget<'a, 'c>(
         &self,
         iris: impl IntoIterator<Item = &'a String>,
         want: &[EntityKind],
         budget: &mut Option<ByteBudget>,
+        ctrl: &mut Option<&mut (dyn parse::Control + 'c)>,
     ) -> Result<(), ()> {
-        let Some(b) = budget.as_mut() else {
+        if budget.is_none() && ctrl.is_none() {
             return Ok(());
-        };
-        for iri in iris {
+        }
+        for (idx, iri) in iris.into_iter().enumerate() {
+            if idx & 31 == 0
+                && let Some(c) = ctrl.as_deref_mut()
+                && !c.check()
+            {
+                return Err(());
+            }
             let have = self.kinds(iri);
             let match_count = want.iter().filter(|k| have.contains(k)).count();
             let count = if match_count > 0 {
@@ -744,41 +813,76 @@ impl Vocabulary {
                 have.len()
             };
             if count > 0 {
-                b.charge(iri.len().saturating_mul(count))?;
+                let iri_bytes = iri.len().saturating_mul(count);
+                if let Some(b) = budget.as_mut() {
+                    b.charge(iri_bytes)?;
+                }
+                if let Some(c) = ctrl.as_deref_mut()
+                    && !c.admit(iri_bytes.saturating_add(count.saturating_mul(64)))
+                {
+                    return Err(());
+                }
             }
         }
         Ok(())
     }
 
-    /// Like [`Self::lookup`], charging resolved IRI byte lengths to `budget` BEFORE
-    /// allocating expanded prefix strings or owned [`Entity`] values.
-    pub(crate) fn lookup_bounded(
+    /// Like [`Self::lookup`], charging resolved IRI byte lengths to `budget` and/or `ctrl`
+    /// BEFORE allocating expanded prefix strings or owned [`Entity`] values.
+    pub(crate) fn lookup_bounded<'c>(
         &self,
         n: &lex::Name,
         want: &[EntityKind],
         budget: &mut Option<ByteBudget>,
+        mut ctrl: Option<&mut (dyn parse::Control + 'c)>,
     ) -> Result<Found, ()> {
-        let charge_one = |len: usize, budget: &mut Option<ByteBudget>| -> Result<(), ()> {
+        let copies_for = |have: &[EntityKind], expanded: bool| -> usize {
+            let match_count = want.iter().filter(|k| have.contains(k)).count();
+            let owned_entities = if match_count > 0 {
+                match_count
+            } else {
+                have.len().max(1)
+            };
+            owned_entities.saturating_add(usize::from(expanded))
+        };
+        let charge_iri = |len: usize,
+                          copies: usize,
+                          budget: &mut Option<ByteBudget>,
+                          ctrl: &mut Option<&mut (dyn parse::Control + 'c)>|
+         -> Result<(), ()> {
             if let Some(b) = budget.as_mut() {
                 b.charge(len)?;
+            }
+            if let Some(c) = ctrl.as_deref_mut()
+                && (!c.check()
+                    || !c.admit(
+                        len.saturating_mul(copies)
+                            .saturating_add(copies.saturating_mul(64)),
+                    ))
+            {
+                return Err(());
             }
             Ok(())
         };
         let simple = match n {
             lex::Name::Iri(i) => {
-                charge_one(i.len(), budget)?;
+                let copies = copies_for(self.kinds(i), false);
+                charge_iri(i.len(), copies, budget, &mut ctrl)?;
                 return Ok(self.by_iri(i, want));
             }
             lex::Name::Word(w) => {
-                if let Some(exp_len) = self.expanded_len(w) {
-                    charge_one(exp_len, budget)?;
+                if let Some((ns, local)) = self.expand_parts(w) {
+                    let exp_len = ns.len().saturating_add(local.len());
+                    let have = self.kinds_concat(ns, local);
+                    let copies = copies_for(have, true);
+                    charge_iri(exp_len, copies, budget, &mut ctrl)?;
                     if let Some(iri) = self.expand(w) {
                         if !self.kinds(&iri).is_empty() {
                             return Ok(self.by_iri(&iri, want));
                         }
                         if let Some(list) = self.names.get(w) {
-                            self.charge_names_budget(list, want, budget)?;
-                            let (hits, _) = self.by_names(list, want);
+                            self.charge_names_budget(list, want, budget, &mut ctrl)?;
+                            let (hits, _) = self.by_names_with(list, want, &mut ctrl)?;
                             if !hits.is_empty() {
                                 return Ok(Found::Entities(hits));
                             }
@@ -791,24 +895,32 @@ impl Vocabulary {
             lex::Name::Quoted(q) => q.as_str(),
         };
         if let Some(list) = self.names.get(simple) {
-            self.charge_names_budget(list, want, budget)?;
+            self.charge_names_budget(list, want, budget, &mut ctrl)?;
         }
-        let (hits, mut others) = self.by_names(self.names.get(simple).into_iter().flatten(), want);
+        let (hits, mut others) = self.by_names_with(
+            self.names.get(simple).into_iter().flatten(),
+            want,
+            &mut ctrl,
+        )?;
         if !hits.is_empty() {
             return Ok(Found::Entities(hits));
         }
         if let Some(iri) = self.builtin.get(simple) {
-            self.charge_names_budget([iri], want, budget)?;
-            let (hits, _) = self.by_names([iri], want);
+            self.charge_names_budget([iri], want, budget, &mut ctrl)?;
+            let (hits, _) = self.by_names_with([iri], want, &mut ctrl)?;
             if !hits.is_empty() {
                 return Ok(Found::Entities(hits));
             }
         }
         let folded_key = simple.to_lowercase();
         if let Some(list) = self.folded.get(&folded_key) {
-            self.charge_names_budget(list, want, budget)?;
+            self.charge_names_budget(list, want, budget, &mut ctrl)?;
         }
-        let (hits, o) = self.by_names(self.folded.get(&folded_key).into_iter().flatten(), want);
+        let (hits, o) = self.by_names_with(
+            self.folded.get(&folded_key).into_iter().flatten(),
+            want,
+            &mut ctrl,
+        )?;
         if !hits.is_empty() {
             return Ok(Found::Entities(hits));
         }
@@ -820,7 +932,8 @@ impl Vocabulary {
             && !self.kinds_concat(ns, simple).is_empty()
         {
             let exp_len = ns.len().saturating_add(simple.len());
-            charge_one(exp_len, budget)?;
+            let copies = copies_for(self.kinds_concat(ns, simple), true);
+            charge_iri(exp_len, copies, budget, &mut ctrl)?;
             let mut iri = String::with_capacity(exp_len);
             iri.push_str(ns);
             iri.push_str(simple);
@@ -838,7 +951,7 @@ impl Vocabulary {
             .collect();
         if hits.is_empty() {
             Found::Unknown {
-                iri: Some(iri.to_string()),
+                iri: have.is_empty().then(|| iri.to_string()),
                 others: have
                     .iter()
                     .map(|k| Entity::of_kind(*k, crate::model::iri(iri)))
@@ -854,15 +967,31 @@ impl Vocabulary {
         iris: impl IntoIterator<Item = &'a String>,
         want: &[EntityKind],
     ) -> (Vec<Entity>, Vec<Entity>) {
+        self.by_names_with(iris, want, &mut None)
+            .expect("uncontrolled by_names cannot stop")
+    }
+
+    fn by_names_with<'a, 'c>(
+        &self,
+        iris: impl IntoIterator<Item = &'a String>,
+        want: &[EntityKind],
+        ctrl: &mut Option<&mut (dyn parse::Control + 'c)>,
+    ) -> Result<(Vec<Entity>, Vec<Entity>), ()> {
         let mut hits = Vec::new();
         let mut others = Vec::new();
-        for iri in iris {
+        for (idx, iri) in iris.into_iter().enumerate() {
+            if idx & 31 == 0
+                && let Some(c) = ctrl.as_deref_mut()
+                && !c.check()
+            {
+                return Err(());
+            }
             match self.by_iri(iri, want) {
                 Found::Entities(es) => hits.extend(es),
                 Found::Unknown { others: o, .. } => others.extend(o),
             }
         }
-        (hits, others)
+        Ok((hits, others))
     }
 
     /// The entities of the wanted kinds that a name stands for. A full IRI or a prefixed
@@ -1108,6 +1237,79 @@ pub fn parse(text: &str, what: What, v: &Vocabulary) -> Result<Parsed, Error> {
         What::Literal => Parsed::Literal(literal(text, v)?),
         What::Axiom => Parsed::Axiom(axiom(text, v)?),
     })
+}
+
+/// Read `text` as `what` with periodic stop checks (`check`) and incremental memory
+/// admission (`admit`) across lexing, parsing, and ambiguity/kind candidate materialization.
+///
+/// Returns `Err(E)` when `check` or `admit` stops the parse, `Ok(Err(Error))` for a
+/// Manchester syntax/resolution error, or `Ok(Ok(Parsed))` on success.
+pub fn parse_with<E>(
+    text: &str,
+    what: What,
+    v: &Vocabulary,
+    mut check: impl FnMut() -> Result<(), E>,
+    mut admit: impl FnMut(usize) -> Result<(), E>,
+) -> Result<Result<Parsed, Error>, E> {
+    let toks = match lex::tokens_with(text, &mut check, &mut admit)? {
+        Ok(toks) => toks,
+        Err(e) => {
+            check()?;
+            return Ok(Err(e));
+        }
+    };
+    struct Ctrl<'a, C, A, E> {
+        check: &'a mut C,
+        admit: &'a mut A,
+        err: Option<E>,
+    }
+    impl<C, A, E> parse::Control for Ctrl<'_, C, A, E>
+    where
+        C: FnMut() -> Result<(), E>,
+        A: FnMut(usize) -> Result<(), E>,
+    {
+        fn check(&mut self) -> bool {
+            if self.err.is_some() {
+                return false;
+            }
+            if let Err(e) = (self.check)() {
+                self.err = Some(e);
+                return false;
+            }
+            true
+        }
+
+        fn admit(&mut self, bytes: usize) -> bool {
+            if self.err.is_some() {
+                return false;
+            }
+            if let Err(e) = (self.admit)(bytes) {
+                self.err = Some(e);
+                return false;
+            }
+            true
+        }
+    }
+    let mut ctrl = Ctrl {
+        check: &mut check,
+        admit: &mut admit,
+        err: None,
+    };
+    let parser = parse::Parser::from_tokens(toks, text.len(), v).with_control(&mut ctrl);
+    let res = match what {
+        What::ClassExpression => parser
+            .whole(|p| p.description())
+            .map(Parsed::ClassExpression),
+        What::DataRange => parser.whole(|p| p.data_range()).map(Parsed::DataRange),
+        What::Individual => parser.whole(|p| p.individual()).map(Parsed::Individual),
+        What::Literal => parser.whole(|p| p.literal()).map(Parsed::Literal),
+        What::Axiom => parser.whole(|p| p.axiom()).map(Parsed::Axiom),
+    };
+    if let Some(e) = ctrl.err.take() {
+        return Err(e);
+    }
+    check()?;
+    Ok(res)
 }
 
 #[cfg(test)]

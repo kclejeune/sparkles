@@ -25,6 +25,7 @@ use sparkles::error::{Error, Result};
 use sparkles::sparql::output::{NativeBudget, NativeReservation, OwnedBytes, OwnedJson, OwnedText};
 use sparkles::task::Control;
 use std::alloc::Layout;
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -141,6 +142,10 @@ impl Write for SseData<'_> {
     }
 }
 
+/// Largest JSON-encoded request ID that an uncredited error frame echoes. A refused
+/// response whose ID is longer answers with a fixed error and a null ID instead.
+const MAX_UNCREDITED_ID_BYTES: usize = 1024;
+
 fn valid_event_id(id: &str) -> bool {
     !id.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
 }
@@ -193,6 +198,205 @@ fn encode_with_framing<T: Serialize>(
         Ok(())
     })?;
     bytes_from_owned(bytes, budget, trim_on_drop)
+}
+
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.checked_add(buf.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "encoded frame length overflow")
+        })?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The JSON-encoded length of `value`, measured without allocating an encoded copy.
+pub(super) fn encoded_json_len<T: Serialize + ?Sized>(value: &T) -> Option<usize> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.0)
+}
+
+fn write_framed<T: Serialize, W: Write>(
+    writer: &mut W,
+    value: &T,
+    framing: Framing<'_>,
+) -> io::Result<()> {
+    match framing {
+        Framing::Json => {
+            serde_json::to_writer(&mut *writer, value).map_err(io::Error::other)?;
+        }
+        Framing::NdJson => {
+            serde_json::to_writer(&mut *writer, value).map_err(io::Error::other)?;
+            writer.write_all(b"\n")?;
+        }
+        Framing::Sse { event_id, retry } => {
+            writer.write_all(b"data: ")?;
+            serde_json::to_writer(
+                SseData {
+                    writer: &mut *writer,
+                    prev_cr: false,
+                },
+                value,
+            )
+            .map_err(io::Error::other)?;
+            writer.write_all(b"\n")?;
+            if let Some(id) = event_id {
+                writeln!(writer, "id: {id}")?;
+            }
+            if let Some(retry) = retry {
+                writeln!(writer, "retry: {}", retry.as_millis() as u64)?;
+            }
+            writer.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+/// Wire frame backed by an exclusive one-shot pre-commit `NativeReservation`.
+/// Dropping the frame frees the backing `Vec` storage FIRST before returning the
+/// reservation to the slot so no live buffer overlaps with a subsequent poll.
+struct ReservedFrame {
+    bytes: Vec<u8>,
+    reserve: Option<NativeReservation>,
+    return_slot: Option<std::sync::Weak<Mutex<Option<NativeReservation>>>>,
+    trim_on_drop: Option<Preparation>,
+}
+
+impl AsRef<[u8]> for ReservedFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for ReservedFrame {
+    fn drop(&mut self) {
+        // Release physical Vec storage BEFORE returning credit to the slot so a
+        // subsequent poll can never overlap with this frame's allocation.
+        drop(std::mem::take(&mut self.bytes));
+        if let Some(res) = self.reserve.take() {
+            let unreturned = match self.return_slot.take().and_then(|w| w.upgrade()) {
+                Some(slot) => {
+                    let mut guard = slot.lock();
+                    if guard.is_none() {
+                        *guard = Some(res);
+                        None
+                    } else {
+                        Some(res)
+                    }
+                }
+                None => Some(res),
+            };
+            drop(unreturned);
+        }
+        // Trim after the slot lock is released. A reservation back in the slot is still
+        // charged, so trimming to used keeps it and gives back only idle grant slack.
+        if let Some(prep) = self.trim_on_drop.take() {
+            prep.trim_grant();
+        }
+    }
+}
+
+fn encode_reserved_framing<T: Serialize>(
+    value: &T,
+    framing: Framing<'_>,
+    fresh_budget: Option<&NativeBudget>,
+    fallback_slot: Option<&Arc<Mutex<Option<NativeReservation>>>>,
+    trim_on_drop: Option<Preparation>,
+) -> Result<Bytes> {
+    if let Framing::Sse {
+        event_id: Some(id), ..
+    } = framing
+        && !valid_event_id(id)
+    {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid SSE event ID",
+        )));
+    }
+    // Prefer a fresh per-frame admission (with the current poll's control) so concurrent
+    // polls each hold independent capacity + owner credit via `encode_with_framing`.
+    let mut fresh_err = None;
+    if let Some(b) = fresh_budget {
+        match encode_with_framing(value, b, framing, trim_on_drop.clone()) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => fresh_err = Some(err),
+        }
+    }
+    let reject = || {
+        fresh_err.unwrap_or_else(|| {
+            trim_on_drop
+                .as_ref()
+                .map_or_else(overflow, Preparation::exhausted)
+        })
+    };
+    let Some(slot) = fallback_slot else {
+        return Err(reject());
+    };
+    // Measure exact encoded length with zero heap allocation BEFORE taking credit or
+    // allocating the backing Vec, and include `BytesOwnerLayout<ReservedFrame>` metadata.
+    let mut counter = CountingWriter(0);
+    write_framed(&mut counter, value, framing).map_err(Error::Io)?;
+    let exact_len = counter.0;
+    let owner_metadata = u64::try_from(std::mem::size_of::<BytesOwnerLayout<ReservedFrame>>())
+        .map_err(|_| overflow())?;
+    let required = u64::try_from(exact_len)
+        .map_err(|_| overflow())?
+        .checked_add(owner_metadata)
+        .ok_or_else(overflow)?;
+    // Fail closed if the slot is currently occupied by another live frame OR if the
+    // pre-commit reservation is smaller than exact_len + owner_metadata.
+    let taken = {
+        let mut guard = slot.lock();
+        if guard.as_ref().is_some_and(|res| res.bytes() >= required) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    let Some(res) = taken else {
+        return Err(reject());
+    };
+    let restore_and_err = |res: NativeReservation, err: Error| -> Result<Bytes> {
+        let mut guard = slot.lock();
+        if guard.is_none() {
+            *guard = Some(res);
+        }
+        Err(err)
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(exact_len).is_err() {
+        return restore_and_err(res, reject());
+    }
+    let cap_plus_owner = u64::try_from(out.capacity())
+        .ok()
+        .and_then(|c| c.checked_add(owner_metadata));
+    if cap_plus_owner.is_none_or(|total| total > res.bytes()) {
+        drop(out);
+        return restore_and_err(res, reject());
+    }
+    if let Err(io_err) = write_framed(&mut out, value, framing) {
+        drop(out);
+        return restore_and_err(res, Error::Io(io_err));
+    }
+    let final_cap_plus_owner = u64::try_from(out.capacity())
+        .ok()
+        .and_then(|c| c.checked_add(owner_metadata));
+    if final_cap_plus_owner.is_none_or(|total| total > res.bytes()) {
+        drop(out);
+        return restore_and_err(res, reject());
+    }
+    Ok(Bytes::from_owner(ReservedFrame {
+        bytes: out,
+        reserve: Some(res),
+        return_slot: Some(Arc::downgrade(slot)),
+        trim_on_drop,
+    }))
 }
 
 fn encode_uncredited_framing<T: Serialize>(value: &T, framing: Framing<'_>) -> Bytes {
@@ -384,10 +588,139 @@ pub(super) fn bounded_why_empty_summary(value: &Value) -> Option<Value> {
     Some(summary)
 }
 
+/// Memory headroom reserved before committing an `ontology_classify` taxonomy write so a
+/// request whose memory ceiling cannot hold even a compact receipt and its wire frame
+/// refuses before commit, and the reservation pays for the compact receipt through delivery.
+pub(super) const COMPACT_CLASSIFY_RECEIPT_RESERVE: u64 = 4096;
+
+const MAX_COMPACT_CLASSIFY_RECEIPT_BYTES: usize = 1024;
+
+/// A bounded committed-write receipt paired with its one-shot pre-commit reservation slot.
+/// Taking from `reserve` grants exclusive ownership of the pre-commit reservation to one
+/// live wire frame at a time; concurrent polls must obtain a fresh per-frame reservation.
+#[derive(Clone)]
+pub(super) struct CommittedFallback {
+    pub(super) receipt: Value,
+    pub(super) reserve: Option<Arc<Mutex<Option<NativeReservation>>>>,
+}
+
+/// Build a strictly bounded (<= 2 KiB serialized) committed-write receipt for
+/// `ontology_classify` when a taxonomy write has already committed (`written.committed == true`)
+/// so post-commit adapter or transport admission failures never replace a committed write
+/// with a budget or timeout error.
+pub(super) fn bounded_committed_classify_receipt(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let written = obj.get("written")?.as_object()?;
+    if written.get("committed") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let dataset = obj
+        .get("dataset")
+        .and_then(Value::as_str)
+        .map(|s| truncate_json_str_bytes(s, 128))
+        .unwrap_or("");
+    let commit = obj.get("commit").and_then(Value::as_u64).unwrap_or(0);
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|s| truncate_json_str_bytes(s, 32))
+        .unwrap_or("lenient");
+    let consistent = obj
+        .get("consistent")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let consistency = obj
+        .get("consistency")
+        .and_then(Value::as_str)
+        .map(|s| truncate_json_str_bytes(s, 32))
+        .unwrap_or("consistent");
+    let complete = obj
+        .get("complete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let complete_for_taken = obj
+        .get("completeForTaken")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let partial = obj
+        .get("partial")
+        .and_then(Value::as_bool)
+        .unwrap_or(!complete_for_taken);
+    let tier = obj
+        .get("tier")
+        .and_then(Value::as_str)
+        .map(|s| truncate_json_str_bytes(s, 32))
+        .unwrap_or("el");
+    let classes = obj.get("classes").and_then(Value::as_u64).unwrap_or(0);
+    let node_count = obj.get("nodeCount").and_then(Value::as_u64).unwrap_or(0);
+    let unsat_count = obj
+        .get("unsatisfiableCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let incomplete_count = obj
+        .get("incompleteCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let excluded_count = obj
+        .get("excludedCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let written_commit = written
+        .get("commit")
+        .and_then(Value::as_u64)
+        .unwrap_or(commit);
+    let added = written.get("added").and_then(Value::as_u64).unwrap_or(0);
+    let present = written.get("present").and_then(Value::as_u64).unwrap_or(0);
+    let removed = written.get("removed").and_then(Value::as_u64).unwrap_or(0);
+    let inserted = written.get("inserted").and_then(Value::as_u64).unwrap_or(0);
+    let deleted = written.get("deleted").and_then(Value::as_u64).unwrap_or(0);
+    let kept = written.get("kept").and_then(Value::as_u64).unwrap_or(0);
+    let mut receipt = serde_json::json!({
+        "dataset": dataset,
+        "commit": commit,
+        "mode": mode,
+        "consistent": consistent,
+        "consistency": consistency,
+        "complete": complete,
+        "completeForTaken": complete_for_taken,
+        "partial": partial,
+        "tier": tier,
+        "classes": classes,
+        "nodeCount": node_count,
+        "unsatisfiableCount": unsat_count,
+        "incompleteCount": incomplete_count,
+        "excludedCount": excluded_count,
+        "truncated": true,
+        "written": {
+            "committed": true,
+            "commit": written_commit,
+            "added": added,
+            "present": present,
+            "removed": removed,
+            "absent": [],
+            "declared": [],
+            "addedAxioms": [],
+            "removedAxioms": [],
+            "axiomsTruncated": true,
+            "inserted": inserted,
+            "deleted": deleted,
+            "kept": kept,
+        },
+    });
+    if let Some(branch) = obj.get("branch").and_then(Value::as_str) {
+        receipt["branch"] = Value::String(truncate_json_str_bytes(branch, 128).to_string());
+    }
+    debug_assert!(
+        serde_json::to_vec(&receipt).is_ok_and(|b| b.len() <= MAX_COMPACT_CLASSIFY_RECEIPT_BYTES)
+    );
+    Some(receipt)
+}
+
 enum RetainedCallKind {
     Text(OwnedText),
     JsonText(OwnedJson),
     Structured(OwnedJson),
+    CommittedFallback(Box<Value>),
     Error {
         text: OwnedText,
         error_meta: OwnedJson,
@@ -399,7 +732,8 @@ struct RetainedCallInner {
     modern: bool,
     budget: NativeBudget,
     preparation: Preparation,
-    _credit: NativeReservation,
+    committed_fallback: Option<Box<CommittedFallback>>,
+    _credit: Option<NativeReservation>,
 }
 
 /// An immutable, `Arc`-shared MCP `tools/call` result whose rendered payload stays
@@ -476,7 +810,8 @@ impl RetainedCallResult {
                 modern,
                 budget,
                 preparation: preparation.clone(),
-                _credit: credit,
+                committed_fallback: None,
+                _credit: Some(credit),
             }),
         })
     }
@@ -486,6 +821,18 @@ impl RetainedCallResult {
         value: &Value,
         preparation: &Preparation,
         modern: bool,
+    ) -> Result<Self> {
+        Self::from_structured_ref_with_fallback(value, preparation, modern, None)
+    }
+
+    /// Like [`Self::from_structured_ref`], attaching a pre-built committed-write receipt
+    /// and its pre-commit reservation so task-poll or wire-frame admission failures fall
+    /// back to the already-reserved compact receipt without allocating outside the ledger.
+    pub(super) fn from_structured_ref_with_fallback(
+        value: &Value,
+        preparation: &Preparation,
+        modern: bool,
+        committed_fallback: Option<CommittedFallback>,
     ) -> Result<Self> {
         let budget = NativeBudget::from_preparation(preparation)?;
         let kind = RetainedCallKind::Structured(budget.json(value)?);
@@ -497,9 +844,31 @@ impl RetainedCallResult {
                 modern,
                 budget,
                 preparation: preparation.clone(),
-                _credit: credit,
+                committed_fallback: committed_fallback.map(Box::new),
+                _credit: Some(credit),
             }),
         })
+    }
+
+    /// Wrap an already-reserved compact committed-write receipt directly as a retained
+    /// result when admitting the full classification payload fails after commit.
+    pub(super) fn from_committed_fallback(
+        fallback: CommittedFallback,
+        budget: NativeBudget,
+        preparation: &Preparation,
+        modern: bool,
+    ) -> Self {
+        let receipt = fallback.receipt.clone();
+        Self {
+            inner: Arc::new(RetainedCallInner {
+                kind: RetainedCallKind::CommittedFallback(Box::new(receipt)),
+                modern,
+                budget,
+                preparation: preparation.clone(),
+                committed_fallback: Some(Box::new(fallback)),
+                _credit: None,
+            }),
+        }
     }
 
     pub(super) fn modern(&self) -> bool {
@@ -508,6 +877,17 @@ impl RetainedCallResult {
 
     pub(super) fn budget(&self) -> &NativeBudget {
         &self.inner.budget
+    }
+
+    pub(super) fn preparation(&self) -> &Preparation {
+        &self.inner.preparation
+    }
+
+    /// Pre-built compact receipt and its pre-commit reservation for a committed
+    /// `ontology_classify` write, used when post-commit task-poll or wire-frame
+    /// admission cannot deliver the full payload.
+    pub(super) fn committed_fallback(&self) -> Option<&CommittedFallback> {
+        self.inner.committed_fallback.as_deref()
     }
 
     pub(super) fn trim_grant(&self) {
@@ -546,6 +926,7 @@ impl RetainedCallResult {
                 let v: Value = serde_json::from_str(j.as_str()).unwrap_or(Value::Null);
                 CallToolResult::structured(v)
             }
+            RetainedCallKind::CommittedFallback(v) => CallToolResult::structured((**v).clone()),
             RetainedCallKind::Error { text, error_meta } => {
                 let mut meta = MetaObject::default();
                 if let Ok(v) = serde_json::from_str(error_meta.as_str()) {
@@ -617,10 +998,14 @@ impl Serialize for RetainedCallResult {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
+        if let RetainedCallKind::CommittedFallback(_) = &self.inner.kind {
+            return self.to_call_tool_result().serialize(serializer);
+        }
         let (text, structured, is_error, error_meta) = match &self.inner.kind {
             RetainedCallKind::Text(t) => (t.as_str(), None, false, None),
             RetainedCallKind::JsonText(j) => (j.as_str(), None, false, None),
             RetainedCallKind::Structured(j) => (j.as_str(), Some(j.as_raw()), false, None),
+            RetainedCallKind::CommittedFallback(_) => unreachable!("handled above"),
             RetainedCallKind::Error { text, error_meta } => {
                 (text.as_str(), None, true, Some(error_meta.as_raw()))
             }
@@ -748,15 +1133,16 @@ impl Serialize for RetainedResourceResult {
     }
 }
 
-/// Wire shape for a completed `GetTaskResult` whose `result` borrows a `RetainedCallResult`.
+/// Wire shape for a completed `GetTaskResult` whose `result` borrows a `RetainedCallResult`
+/// or a compact committed fallback `CallToolResult`.
 /// Matches `rmcp::model::GetTaskResult` verbatim, including outer `"resultType": "complete"`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CompletedTaskWire<'a> {
+struct CompletedTaskWire<'a, R: Serialize> {
     result_type: ResultType,
     #[serde(flatten)]
     task: &'a Task,
-    result: &'a RetainedCallResult,
+    result: &'a R,
 }
 
 #[derive(Serialize)]
@@ -770,6 +1156,15 @@ struct JsonRpcEnvelope<'a, R: Serialize> {
 struct JsonRpcErrorEnvelope<'a> {
     jsonrpc: &'static str,
     id: &'a RequestId,
+    error: rmcp::ErrorData,
+}
+
+/// A JSON-RPC error whose `id` serializes as null, for a refused response whose request
+/// ID is too long to echo without credit.
+#[derive(Serialize)]
+struct JsonRpcNullIdErrorEnvelope {
+    jsonrpc: &'static str,
+    id: (),
     error: rmcp::ErrorData,
 }
 
@@ -797,6 +1192,17 @@ pub(super) enum StagedResponse {
         frame_budget: TaskFrameBudget,
         cancel: Arc<AtomicBool>,
     },
+    /// Completed `ontology_classify` task whose compact committed receipt is already paid
+    /// for by its pre-commit reservation when fresh-frame admission refuses on `tasks/get`.
+    TaskFallback {
+        id: RequestId,
+        task: Box<Task>,
+        receipt: Value,
+        modern: bool,
+        control: Control,
+        reserve: Option<Arc<Mutex<Option<NativeReservation>>>>,
+        trim_on_drop: Preparation,
+    },
     Resource {
         id: RequestId,
         result: RetainedResourceResult,
@@ -806,15 +1212,26 @@ pub(super) enum StagedResponse {
 impl StagedResponse {
     pub(super) fn id(&self) -> &RequestId {
         match self {
-            Self::Tool { id, .. } | Self::TaskCompleted { id, .. } | Self::Resource { id, .. } => {
-                id
-            }
+            Self::Tool { id, .. }
+            | Self::TaskCompleted { id, .. }
+            | Self::TaskFallback { id, .. }
+            | Self::Resource { id, .. } => id,
         }
+    }
+
+    /// Move the request ID out without copying it, leaving a placeholder behind.
+    fn take_id(&mut self) -> RequestId {
+        let (Self::Tool { id, .. }
+        | Self::TaskCompleted { id, .. }
+        | Self::TaskFallback { id, .. }
+        | Self::Resource { id, .. }) = self;
+        std::mem::replace(id, RequestId::Number(0))
     }
 
     pub(super) fn modern(&self) -> bool {
         match self {
             Self::Tool { result, .. } | Self::TaskCompleted { result, .. } => result.modern(),
+            Self::TaskFallback { modern, .. } => *modern,
             Self::Resource { result, .. } => result.inner.modern,
         }
     }
@@ -830,6 +1247,7 @@ impl StagedResponse {
             Self::Tool { result, .. } | Self::TaskCompleted { result, .. } => {
                 result.inner.preparation.clone()
             }
+            Self::TaskFallback { trim_on_drop, .. } => trim_on_drop.clone(),
             Self::Resource { result, .. } => result.inner.preparation.clone(),
         }
     }
@@ -837,16 +1255,34 @@ impl StagedResponse {
     /// Encode this staged response into a credited `Bytes` frame under its `NativeBudget`.
     pub(super) fn encode_frame(&self, framing: Framing<'_>) -> Result<Bytes> {
         match self {
-            Self::Tool { id, result } => encode_with_framing(
-                &JsonRpcEnvelope {
-                    jsonrpc: "2.0",
-                    id,
-                    result,
-                },
-                result.budget(),
-                framing,
-                None,
-            ),
+            Self::Tool { id, result } => {
+                if matches!(result.inner.kind, RetainedCallKind::CommittedFallback(_))
+                    && let Some(fb) = result.committed_fallback()
+                {
+                    let call_res = result.to_call_tool_result();
+                    return encode_reserved_framing(
+                        &JsonRpcEnvelope {
+                            jsonrpc: "2.0",
+                            id,
+                            result: call_res,
+                        },
+                        framing,
+                        Some(result.budget()),
+                        fb.reserve.as_ref(),
+                        Some(result.inner.preparation.clone()),
+                    );
+                }
+                encode_with_framing(
+                    &JsonRpcEnvelope {
+                        jsonrpc: "2.0",
+                        id,
+                        result,
+                    },
+                    result.budget(),
+                    framing,
+                    None,
+                )
+            }
             Self::TaskCompleted {
                 id,
                 task,
@@ -867,6 +1303,48 @@ impl StagedResponse {
                 framing,
                 Some(result.inner.preparation.clone()),
             ),
+            Self::TaskFallback {
+                id,
+                task,
+                receipt,
+                modern,
+                control,
+                reserve,
+                trim_on_drop,
+            } => {
+                let mut result = CallToolResult::structured(receipt.clone());
+                if *modern {
+                    let meta = result.meta.get_or_insert_with(MetaObject::default);
+                    if let Ok(v) = serde_json::to_value(implementation()) {
+                        meta.insert(SERVER_INFO.to_string(), v);
+                    }
+                } else {
+                    result.result_type = None;
+                }
+                // Declared before `fresh_budget` so the retry's charges, including a parent
+                // header admitted before a refused child context, are released before the
+                // grant trims, on delivery and on refusal alike.
+                let _trim_after_retry = TrimOnDrop(trim_on_drop.clone());
+                let fresh_budget = trim_on_drop
+                    .child_with_control(control.clone())
+                    .and_then(|child| NativeBudget::from_preparation(&child))
+                    .ok();
+                encode_reserved_framing(
+                    &JsonRpcEnvelope {
+                        jsonrpc: "2.0",
+                        id,
+                        result: CompletedTaskWire {
+                            result_type: ResultType::COMPLETE,
+                            task: task.as_ref(),
+                            result: &result,
+                        },
+                    },
+                    framing,
+                    fresh_budget.as_ref(),
+                    reserve.as_ref(),
+                    Some(trim_on_drop.clone()),
+                )
+            }
             Self::Resource { id, result } => encode_with_framing(
                 &JsonRpcEnvelope {
                     jsonrpc: "2.0",
@@ -888,7 +1366,11 @@ impl StagedResponse {
     /// `RetainedResourceResult`) and trims unused `INITIAL_GRANT` slack from the
     /// backing `PoolGrant` so idle HTTP bodies and SSE replay caches hold only the
     /// encoded frame's actual bytes.
-    pub(super) fn into_frame_or_error(self, framing: Framing<'_>, max_timeout_secs: f64) -> Bytes {
+    pub(super) fn into_frame_or_error(
+        mut self,
+        framing: Framing<'_>,
+        max_timeout_secs: f64,
+    ) -> Bytes {
         match self.encode_frame(framing) {
             Ok(bytes) => {
                 let trim_prep = self.trim_preparation();
@@ -898,17 +1380,94 @@ impl StagedResponse {
                 bytes
             }
             Err(err) => {
-                let id = self.id().clone();
+                // Move the ID out instead of copying it, and measure its encoding without
+                // allocating, so an unadmitted error frame echoes only a bounded ID.
+                let id = self.take_id();
+                let echo_id =
+                    encoded_json_len(&id).is_some_and(|len| len <= MAX_UNCREDITED_ID_BYTES);
                 let modern = self.modern();
                 let is_tool = matches!(self, Self::Tool { .. });
-                let trim_prep =
-                    matches!(self, Self::TaskCompleted { .. }).then(|| self.trim_preparation());
-                // Release all retained payload credit before building the tiny error frame.
+                let committed_fallback = match &self {
+                    Self::Tool { result, .. } | Self::TaskCompleted { result, .. } => {
+                        result.inner.committed_fallback.as_deref().cloned()
+                    }
+                    Self::TaskFallback { .. } | Self::Resource { .. } => None,
+                };
+                let task_for_fallback = match &self {
+                    Self::TaskCompleted { task, .. } if committed_fallback.is_some() => {
+                        Some(task.as_ref().clone())
+                    }
+                    _ => None,
+                };
+                let trim_prep = self.trim_preparation();
+                // Declared before `fallback_budget` so that, on every exit including a
+                // delivered fallback frame, the cloned child budget releases its charges
+                // before the grant trims back to what the retained response still uses.
+                let _trim_after_fallback = TrimOnDrop(trim_prep.clone());
+                let fallback_budget = match &self {
+                    Self::Tool { result, .. } if committed_fallback.is_some() => {
+                        Some(result.budget().clone())
+                    }
+                    Self::TaskCompleted { frame_budget, .. } if committed_fallback.is_some() => {
+                        Some(frame_budget.budget.clone())
+                    }
+                    _ => None,
+                };
+                // Release all retained payload credit before building the tiny fallback or error frame.
                 drop(self);
-                if let Some(prep) = trim_prep {
-                    prep.trim_grant();
-                }
-                let req_id = id.to_string();
+                let err = if let Some(fb) = committed_fallback {
+                    let mut result = CallToolResult::structured(fb.receipt);
+                    if modern {
+                        let meta = result.meta.get_or_insert_with(MetaObject::default);
+                        if let Ok(v) = serde_json::to_value(implementation()) {
+                            meta.insert(SERVER_INFO.to_string(), v);
+                        }
+                    } else {
+                        result.result_type = None;
+                    }
+                    let encoded = if let Some(task) = task_for_fallback {
+                        encode_reserved_framing(
+                            &JsonRpcEnvelope {
+                                jsonrpc: "2.0",
+                                id: &id,
+                                result: CompletedTaskWire {
+                                    result_type: ResultType::COMPLETE,
+                                    task: &task,
+                                    result: &result,
+                                },
+                            },
+                            framing,
+                            fallback_budget.as_ref(),
+                            fb.reserve.as_ref(),
+                            Some(trim_prep.clone()),
+                        )
+                    } else {
+                        encode_reserved_framing(
+                            &JsonRpcEnvelope {
+                                jsonrpc: "2.0",
+                                id: &id,
+                                result,
+                            },
+                            framing,
+                            fallback_budget.as_ref(),
+                            fb.reserve.as_ref(),
+                            Some(trim_prep.clone()),
+                        )
+                    };
+                    match encoded {
+                        Ok(bytes) => return bytes,
+                        Err(fallback_err) => fallback_err,
+                    }
+                } else {
+                    err
+                };
+                drop(fallback_budget);
+                trim_prep.trim_grant();
+                let req_id = if echo_id {
+                    Cow::Owned(id.to_string())
+                } else {
+                    Cow::Borrowed("omitted")
+                };
                 let tool_err = ErrorContext {
                     timeout_secs: max_timeout_secs,
                     max_timeout_secs,
@@ -916,6 +1475,21 @@ impl StagedResponse {
                     request_id: &req_id,
                 }
                 .engine(err);
+                if !echo_id {
+                    // No credit covers this frame, so it carries a fixed message and a
+                    // null ID rather than the caller's oversized ID.
+                    return encode_uncredited_framing(
+                        &JsonRpcNullIdErrorEnvelope {
+                            jsonrpc: "2.0",
+                            id: (),
+                            error: rmcp::ErrorData::internal_error(
+                                "the response was refused and its request ID is too long to echo",
+                                Some(tool_err.meta()),
+                            ),
+                        },
+                        framing,
+                    );
+                }
                 if is_tool {
                     let mut meta = MetaObject::default();
                     meta.insert(ERROR_META.to_string(), tool_err.meta());
@@ -1559,5 +2133,225 @@ mod tests {
         assert!(slot2.arm_cancel_hook(move || f3.store(true, Ordering::SeqCst)));
         slot2.close();
         assert!(fired2.load(Ordering::SeqCst));
+    }
+
+    fn child_admits(prep: &Preparation) -> bool {
+        prep.child_with_control(Control::none())
+            .and_then(|child| NativeBudget::from_preparation(&child))
+            .is_ok()
+    }
+
+    /// Fill `prep` to its limit, then free 64-byte blockers until a fresh-control child
+    /// admits, so a poll admits its child budget but cannot fit any receipt frame.
+    fn block_to_child_headroom(prep: &Preparation) -> (NativeBudget, Vec<NativeReservation>) {
+        let blocker = NativeBudget::from_preparation(prep).unwrap();
+        let mut blockers = Vec::new();
+        for step in [4096u64, 64] {
+            while let Ok(r) = blocker.reserve(step) {
+                blockers.push(r);
+            }
+        }
+        while !child_admits(prep) {
+            blockers
+                .pop()
+                .expect("child admission fits within the preparation limit");
+        }
+        (blocker, blockers)
+    }
+
+    /// Trim and record the grant, after proving that a poll's child admission grows it,
+    /// so a later equality with this value shows the poll's charges were trimmed away.
+    fn pre_poll_grant(prep: &Preparation, grant: &PoolGrant) -> u64 {
+        prep.trim_grant();
+        let pre_poll = grant.granted();
+        let probe = prep
+            .child_with_control(Control::none())
+            .and_then(|child| NativeBudget::from_preparation(&child))
+            .unwrap();
+        assert!(
+            grant.granted() > pre_poll,
+            "a poll's child admission must grow the trimmed grant"
+        );
+        drop(probe);
+        prep.trim_grant();
+        assert_eq!(grant.granted(), pre_poll);
+        pre_poll
+    }
+
+    fn completed_task(id: &str) -> Task {
+        Task::new(
+            id.to_string(),
+            rmcp::model::TaskStatus::Completed,
+            "2026-01-01T00:00:00Z".to_string(),
+            "2026-01-01T00:00:00Z".to_string(),
+        )
+    }
+
+    #[test]
+    fn fallback_polls_restore_pre_poll_grant_after_slot_delivery_and_rejection() {
+        let (prep, grant, pool, _) = fixture(1 << 20);
+        let receipt = serde_json::json!({
+            "written": {"committed": true, "commit": 7},
+            "truncated": true,
+        });
+        let pre_budget = NativeBudget::from_preparation(&prep).unwrap();
+        let slot = Arc::new(Mutex::new(Some(
+            pre_budget
+                .reserve(COMPACT_CLASSIFY_RECEIPT_RESERVE)
+                .unwrap(),
+        )));
+        let full = serde_json::json!({
+            "written": {"committed": true, "commit": 7},
+            "payload": "p".repeat(32 << 10),
+        });
+        let retained = RetainedCallResult::from_structured_ref_with_fallback(
+            &full,
+            &prep,
+            true,
+            Some(CommittedFallback {
+                receipt: receipt.clone(),
+                reserve: Some(slot.clone()),
+            }),
+        )
+        .unwrap();
+        let (blocker, mut blockers) = block_to_child_headroom(&prep);
+        let pre_poll = pre_poll_grant(&prep, &grant);
+        let fallback = |id: i64| StagedResponse::TaskFallback {
+            id: RequestId::Number(id),
+            task: Box::new(completed_task("t-fallback")),
+            receipt: receipt.clone(),
+            modern: true,
+            control: Control::none(),
+            reserve: Some(slot.clone()),
+            trim_on_drop: prep.clone(),
+        };
+
+        // 1. `TaskCompleted` whose full frame refuses delivers the compact receipt from
+        //    the slot, and its cloned child budget is trimmed before the frame idles.
+        let frame_budget = retained.fresh_frame_budget(Control::none()).unwrap();
+        let frame = StagedResponse::TaskCompleted {
+            id: RequestId::Number(1),
+            task: Box::new(completed_task("t-completed")),
+            result: retained.clone(),
+            frame_budget,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+        .into_frame_or_error(Framing::Json, 30.0);
+        let v: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(v["result"]["result"]["structuredContent"], receipt, "{v}");
+        assert!(slot.lock().is_none(), "the receipt must come from the slot");
+        assert_eq!(
+            grant.granted(),
+            pre_poll,
+            "a slot-delivered TaskCompleted frame must not leave the poll's child slack"
+        );
+
+        // 2. A `TaskFallback` poll rejected while the slot is occupied trims its admitted
+        //    child budget before returning the bounded error frame.
+        let rejected = fallback(2).into_frame_or_error(Framing::Json, 30.0);
+        let v: Value = serde_json::from_slice(&rejected).unwrap();
+        assert!(v["error"].is_object(), "{v}");
+        assert_eq!(
+            grant.granted(),
+            pre_poll,
+            "a rejected TaskFallback poll must not leave the poll's child slack"
+        );
+        drop(rejected);
+        drop(frame);
+        assert!(
+            slot.lock().is_some(),
+            "dropping the frame restores the slot"
+        );
+        assert_eq!(grant.granted(), pre_poll);
+
+        // 3. A `TaskFallback` poll delivered from the slot trims its retry budget while
+        //    the frame is still alive, and dropping the frame leaves the grant unchanged.
+        let frame = fallback(3).encode_frame(Framing::Json).unwrap();
+        assert!(slot.lock().is_none(), "the receipt must come from the slot");
+        assert_eq!(
+            grant.granted(),
+            pre_poll,
+            "a slot-delivered TaskFallback frame must not leave the retry's slack"
+        );
+
+        // 4. With room for the parent header but not the child context, a rejected
+        //    `TaskFallback` retry still trims the header's growth of the grant.
+        while child_admits(&prep) {
+            blockers.push(blocker.reserve(64).unwrap());
+        }
+        drop(
+            blocker
+                .reserve(512)
+                .expect("room for the 512-byte parent header"),
+        );
+        prep.trim_grant();
+        let header_only = grant.granted();
+        let rejected = fallback(4).into_frame_or_error(Framing::Json, 30.0);
+        let v: Value = serde_json::from_slice(&rejected).unwrap();
+        assert!(v["error"].is_object(), "{v}");
+        assert_eq!(
+            grant.granted(),
+            header_only,
+            "a refused child admission must not leave the header's growth behind"
+        );
+        drop(rejected);
+        drop(frame);
+        assert!(slot.lock().is_some());
+        assert_eq!(grant.granted(), header_only);
+
+        drop((blockers, blocker, retained, slot, pre_budget, prep));
+        drop(grant);
+        assert_eq!(pool.granted(), 0);
+    }
+
+    /// A `TaskFallback` whose poll was cancelled and which has no receipt slot, so every
+    /// credited attempt refuses and the transport must build its uncredited error frame.
+    fn refused_fallback(id: RequestId) -> (StagedResponse, Arc<QueryPool>) {
+        let (prep, _grant, pool, _) = fixture(1 << 20);
+        let staged = StagedResponse::TaskFallback {
+            id,
+            task: Box::new(completed_task("t-refused")),
+            receipt: serde_json::json!({"written": {"committed": true}}),
+            modern: true,
+            control: Control::with_cancel(Arc::new(AtomicBool::new(true))),
+            reserve: None,
+            trim_on_drop: prep,
+        };
+        (staged, pool)
+    }
+
+    #[test]
+    fn uncredited_error_frame_echoes_only_a_bounded_request_id() {
+        let string_id = |s: String| RequestId::String(s.into());
+        // The encoded ID of `n` plain characters is `n + 2` bytes with its quotes.
+        let at_bound = "a".repeat(MAX_UNCREDITED_ID_BYTES - 2);
+        let (staged, _pool) = refused_fallback(string_id(at_bound.clone()));
+        let frame = staged.into_frame_or_error(Framing::Json, 30.0);
+        let v: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(v["id"], at_bound.as_str(), "an ID at the bound is echoed");
+        assert!(v["error"].is_object(), "{v}");
+
+        let over = [
+            "a".repeat(MAX_UNCREDITED_ID_BYTES - 1),
+            "a".repeat(8192),
+            // 200 raw bytes that encode as 1,202 bytes of `\u0001` escapes.
+            "\u{1}".repeat(200),
+        ];
+        for id in over {
+            let (staged, _pool) = refused_fallback(string_id(id));
+            let frame = staged.into_frame_or_error(Framing::Json, 30.0);
+            assert!(
+                frame.len() <= 1024,
+                "an unadmitted error frame must stay bounded: {} bytes",
+                frame.len()
+            );
+            let v: Value = serde_json::from_slice(&frame).unwrap();
+            assert!(v["id"].is_null(), "an oversized ID is not echoed: {v}");
+            assert!(v["error"].is_object(), "{v}");
+        }
+        let (staged, _pool) = refused_fallback(RequestId::Number(5));
+        let v: Value =
+            serde_json::from_slice(&staged.into_frame_or_error(Framing::NdJson, 30.0)).unwrap();
+        assert_eq!(v["id"], 5);
     }
 }

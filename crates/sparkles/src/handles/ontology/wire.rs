@@ -2607,20 +2607,37 @@ pub fn dl_expression(
     handle: &super::Ontologies,
     o: &Opened,
     a: &Map<String, J>,
-    mut q: DlQueryRequest,
+    q: DlQueryRequest,
     prefixes: &[(String, String)],
     opts: &QueryOptions,
 ) -> Result<DlQueryRequest> {
+    dl_expression_with_vocabulary(handle, o, a, q, prefixes, opts).map(|(q, _)| q)
+}
+
+/// Like [`dl_expression`], also returning the admitted Manchester vocabulary when
+/// Manchester parsing built one so callers can reuse it for rendering while holding its
+/// memory credit.
+pub fn dl_expression_with_vocabulary(
+    handle: &super::Ontologies,
+    o: &Opened,
+    a: &Map<String, J>,
+    mut q: DlQueryRequest,
+    prefixes: &[(String, String)],
+    opts: &QueryOptions,
+) -> Result<(DlQueryRequest, Option<super::dl_query::AdmittedVocabulary>)> {
     let syntax = string(a, "syntax")?.unwrap_or("manchester");
+    let mut vocab = None;
     q.expression = match (a.get("expression"), syntax) {
         (None | Some(J::Null), _) => return Err(bad("expression: the class expression to query")),
         (Some(J::String(s)), "manchester") => {
-            match handle.parse_manchester(
+            let (parsed, v) = handle.parse_manchester_with_vocabulary(
                 o,
                 s,
                 sparkles_owl::manchester::What::ClassExpression,
                 opts,
-            )? {
+            )?;
+            vocab = Some(v);
+            match parsed {
                 sparkles_owl::manchester::Parsed::ClassExpression(c) => c,
                 _ => unreachable!("asked for a class expression"),
             }
@@ -2642,7 +2659,7 @@ pub fn dl_expression(
             ));
         }
     };
-    Ok(q)
+    Ok((q, vocab))
 }
 
 /// The JSON of a DL query's answer, as `POST /$/ontology/{ds}/dl-query` answers it:

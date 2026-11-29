@@ -42,6 +42,8 @@ pub const PROFILES: &[Profile] = &[
             "graphql_query",
             "ontology_entities",
             "ontology_entity",
+            "ontology_dl_query",
+            "ontology_parse",
         ],
     },
     Profile {
@@ -88,6 +90,9 @@ pub const PROFILES: &[Profile] = &[
             "ontology_axioms",
             "ontology_entities",
             "ontology_entity",
+            "ontology_classify",
+            "ontology_dl_query",
+            "ontology_parse",
             "entailment_diff",
             "review_claims",
             "resolve_identities",
@@ -189,6 +194,9 @@ mod tests {
             "ontology_axioms",
             "ontology_entities",
             "ontology_entity",
+            "ontology_classify",
+            "ontology_dl_query",
+            "ontology_parse",
         ];
         let known = super::super::schemas::all_tools();
         for p in PROFILES {

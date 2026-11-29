@@ -59,6 +59,9 @@ pub fn all_tools() -> Vec<&'static str> {
         v.push("ontology_axioms");
         v.push("ontology_entities");
         v.push("ontology_entity");
+        v.push("ontology_classify");
+        v.push("ontology_dl_query");
+        v.push("ontology_parse");
     }
     v.extend(super::evidence::NAMES);
     v.extend(super::catalog::READ);

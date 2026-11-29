@@ -65,7 +65,12 @@ const BOUNDED_DIAGNOSTIC_MAX_BYTES: usize = 512;
 /// Maximum bytes copied from a single name, IRI, or ontology label in bounded diagnostics.
 const BOUNDED_SNIPPET_BYTES: usize = 64;
 
-pub struct Parser<'v> {
+pub(crate) trait Control {
+    fn check(&mut self) -> bool;
+    fn admit(&mut self, bytes: usize) -> bool;
+}
+
+pub struct Parser<'v, 'c> {
     toks: Vec<(Tok, Span)>,
     pos: usize,
     /// the end of the tokens this parser reads, which an axiom sets to read one side
@@ -76,15 +81,22 @@ pub struct Parser<'v> {
     paren_depth: usize,
     budget: Option<ByteBudget>,
     max_error_bytes: Option<usize>,
+    ctrl: Option<&'c mut dyn Control>,
 }
 
-impl<'v> Parser<'v> {
-    pub fn new(text: &str, v: &'v Vocabulary) -> Result<Parser<'v>, Error> {
+impl<'v> Parser<'v, 'v> {
+    pub fn new(text: &str, v: &'v Vocabulary) -> Result<Parser<'v, 'v>, Error> {
         let toks = lex::tokens(text)?;
         Ok(Self::from_tokens(toks, text.len(), v))
     }
+}
 
-    pub(super) fn from_tokens(toks: Vec<(Tok, Span)>, len: usize, v: &'v Vocabulary) -> Parser<'v> {
+impl<'v, 'c> Parser<'v, 'c> {
+    pub(super) fn from_tokens(
+        toks: Vec<(Tok, Span)>,
+        len: usize,
+        v: &'v Vocabulary,
+    ) -> Parser<'v, 'c> {
         Parser {
             end: toks.len(),
             toks,
@@ -95,7 +107,13 @@ impl<'v> Parser<'v> {
             paren_depth: 0,
             budget: None,
             max_error_bytes: None,
+            ctrl: None,
         }
+    }
+
+    pub(super) fn with_control(mut self, ctrl: &'c mut dyn Control) -> Self {
+        self.ctrl = Some(ctrl);
+        self
     }
 
     pub fn with_budget(mut self, max_bytes: usize) -> Self {
@@ -104,13 +122,33 @@ impl<'v> Parser<'v> {
         self
     }
 
+    fn poll(&mut self) -> Result<(), Error> {
+        if let Some(ctrl) = self.ctrl.as_deref_mut()
+            && !ctrl.check()
+        {
+            return Err(Error::syntax(self.here(), ""));
+        }
+        Ok(())
+    }
+
+    fn admit_bytes(&mut self, bytes: usize) -> Result<(), Error> {
+        if let Some(ctrl) = self.ctrl.as_deref_mut()
+            && !ctrl.admit(bytes)
+        {
+            return Err(Error::syntax(self.here(), ""));
+        }
+        Ok(())
+    }
+
     /// Reads with `f` and checks that nothing is left.
     pub fn whole<T>(mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        self.poll()?;
         if self.end == 0 {
             return Err(Error::syntax(Span::new(0, self.len), "the text is empty"));
         }
         let out = f(&mut self)?;
         self.done()?;
+        self.poll()?;
         Ok(out)
     }
 
@@ -300,6 +338,7 @@ impl<'v> Parser<'v> {
     }
 
     fn nest(&mut self) -> Result<(), Error> {
+        self.poll()?;
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(Error::syntax(
@@ -311,6 +350,7 @@ impl<'v> Parser<'v> {
     }
 
     fn nest_paren(&mut self) -> Result<(), Error> {
+        self.poll()?;
         self.paren_depth += 1;
         if self.paren_depth > MAX_SYNTAX_DEPTH {
             return Err(Error::syntax(
@@ -354,7 +394,11 @@ impl<'v> Parser<'v> {
         want: &[K],
         what: &str,
     ) -> Result<Vec<Entity>, Error> {
-        let found = match self.v.lookup_bounded(n, want, &mut self.budget) {
+        self.poll()?;
+        let found = match self
+            .v
+            .lookup_bounded(n, want, &mut self.budget, self.ctrl.as_deref_mut())
+        {
             Ok(f) => f,
             Err(()) => {
                 return Err(Error::syntax(
@@ -380,18 +424,30 @@ impl<'v> Parser<'v> {
                     let mut cands = es.clone();
                     cands.dedup_by(|a, b| a.iri() == b.iri());
                     let r = crate::ofn::Renderer::new(self.v.prefixes().iter().cloned());
-                    let list: Vec<String> = cands
-                        .iter()
-                        .map(|e| {
-                            let mut s =
-                                format!("{} ({}", r.iri(e.iri().as_str()), kind_word(e.kind()));
-                            if let Some(l) = self.v.label(e.iri().as_str()) {
-                                s.push_str(&format!(", labelled '{l}'"));
-                            }
-                            s.push(')');
-                            s
-                        })
-                        .collect();
+                    let mut list: Vec<String> = Vec::with_capacity(cands.len());
+                    let mut candidates: Vec<super::Candidate> = Vec::with_capacity(cands.len());
+                    for (idx, e) in cands.iter().enumerate() {
+                        if idx & 31 == 0 {
+                            self.poll()?;
+                        }
+                        let label = self.v.label(e.iri().as_str());
+                        let cand_bytes = e
+                            .iri()
+                            .as_str()
+                            .len()
+                            .saturating_mul(2)
+                            .saturating_add(label.map_or(0, |l| l.len().saturating_mul(2)))
+                            .saturating_add(96);
+                        self.admit_bytes(cand_bytes)?;
+                        let mut s = format!("{} ({}", r.iri(e.iri().as_str()), kind_word(e.kind()));
+                        if let Some(l) = label {
+                            s.push_str(&format!(", labelled '{l}'"));
+                        }
+                        s.push(')');
+                        list.push(s);
+                        candidates.push(self.v.candidate(e));
+                    }
+                    self.poll()?;
                     return Err(Error {
                         kind: ErrorKind::Ambiguous,
                         message: format!(
@@ -401,7 +457,7 @@ impl<'v> Parser<'v> {
                             list.join(", ")
                         ),
                         span,
-                        candidates: cands.iter().map(|e| self.v.candidate(e)).collect(),
+                        candidates,
                     });
                 }
                 Ok(es)
@@ -433,6 +489,22 @@ impl<'v> Parser<'v> {
                             candidates: Vec::new(),
                         });
                     }
+                    let mut candidates = Vec::with_capacity(others.len());
+                    for (idx, e) in others.iter().enumerate() {
+                        if idx & 31 == 0 {
+                            self.poll()?;
+                        }
+                        let label = self.v.label(e.iri().as_str());
+                        let cand_bytes = e
+                            .iri()
+                            .as_str()
+                            .len()
+                            .saturating_add(label.map_or(0, str::len))
+                            .saturating_add(64);
+                        self.admit_bytes(cand_bytes)?;
+                        candidates.push(self.v.candidate(e));
+                    }
+                    self.poll()?;
                     let kinds: Vec<&str> = others.iter().map(|e| kind_word(e.kind())).collect();
                     return Err(Error {
                         kind: ErrorKind::Kind,
@@ -443,13 +515,15 @@ impl<'v> Parser<'v> {
                             join_or(&kinds),
                         ),
                         span,
-                        candidates: others.iter().map(|e| self.v.candidate(e)).collect(),
+                        candidates,
                     });
                 }
                 match iri {
-                    Some(iri) => self
-                        .parse_iri_checked(span, &iri)
-                        .map(|i| vec![Entity::of_kind(want[0], i)]),
+                    Some(iri) => {
+                        self.admit_bytes(iri.len().saturating_add(64))?;
+                        self.parse_iri_checked(span, &iri)
+                            .map(|i| vec![Entity::of_kind(want[0], i)])
+                    }
                     None => {
                         let message = if let Some(max_bytes) = self.max_error_bytes {
                             let mut msg = String::with_capacity(max_bytes.min(160));
@@ -707,8 +781,13 @@ impl<'v> Parser<'v> {
     /// Whether a data range rather than a class expression starts at token `k`.
     /// It skips the `not` and `(` that open either kind in a loop, so a long run of them
     /// costs no stack.
-    fn data_ahead(&self, mut k: usize) -> bool {
+    fn data_ahead(&mut self, mut k: usize) -> Result<bool, Error> {
+        let mut steps = 0usize;
         loop {
+            if steps & 63 == 0 {
+                self.poll()?;
+            }
+            steps = steps.wrapping_add(1);
             match self.tok(k) {
                 Some(Tok::Name(Name::Word(w))) if w == "not" => k += 1,
                 Some(Tok::LParen) => k += 1,
@@ -716,18 +795,35 @@ impl<'v> Parser<'v> {
             }
         }
         if self.restriction_ahead_at(k) {
-            return false;
+            return Ok(false);
         }
-        match self.tok(k) {
-            Some(Tok::Str { .. } | Tok::Number(_)) => true,
-            Some(Tok::Name(Name::Word(w))) if w == "true" || w == "false" => true,
-            Some(Tok::LBrace) => self.literal_ahead(k + 1),
+        if k >= self.end {
+            return Ok(false);
+        }
+        match self.toks.get(k).map(|(t, _)| t) {
+            Some(Tok::Str { .. } | Tok::Number(_)) => Ok(true),
+            Some(Tok::Name(Name::Word(w))) if w == "true" || w == "false" => Ok(true),
+            Some(Tok::LBrace) => Ok(self.literal_ahead(k + 1)),
             Some(Tok::Name(n)) => {
-                self.tok(k + 1) == Some(&Tok::LBracket)
-                    || self.v.lookup_kinds(n, &[K::Datatype]).contains(K::Datatype)
-                        && !self.v.lookup_kinds(n, &[K::Class]).contains(K::Class)
+                if self.tok(k + 1) == Some(&Tok::LBracket) {
+                    return Ok(true);
+                }
+                let is_dt = self
+                    .v
+                    .lookup_kinds_with(n, &[K::Datatype], self.ctrl.as_deref_mut())
+                    .map_err(|()| Error::syntax(self.here(), ""))?
+                    .contains(K::Datatype);
+                if !is_dt {
+                    return Ok(false);
+                }
+                let is_cls = self
+                    .v
+                    .lookup_kinds_with(n, &[K::Class], self.ctrl.as_deref_mut())
+                    .map_err(|()| Error::syntax(self.here(), ""))?
+                    .contains(K::Class);
+                Ok(!is_cls)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -762,8 +858,8 @@ impl<'v> Parser<'v> {
             _ => match kw.as_str() {
                 "value" => self.literal_ahead(self.pos),
                 "Self" => false,
-                "min" | "max" | "exactly" => self.data_ahead(self.pos + 1),
-                _ => self.data_ahead(self.pos),
+                "min" | "max" | "exactly" => self.data_ahead(self.pos + 1)?,
+                _ => self.data_ahead(self.pos)?,
             },
         };
         let need_object = |p: &Prop| -> Result<Ope, Error> {
@@ -1125,7 +1221,7 @@ impl<'v> Parser<'v> {
             ));
         }
         let left = match left {
-            Left::Punned(es) => self.choose(&kw, es),
+            Left::Punned(es) => self.choose(&kw, es)?,
             left => left,
         };
         let kind = match (kw.as_str(), left) {
@@ -1276,29 +1372,35 @@ impl<'v> Parser<'v> {
     /// The kind of a punned left side, which the axiom's keyword and its right side
     /// decide: a class where it can be one, a data property for a range that is a data
     /// range, and otherwise the kind that a name on the right has.
-    fn choose(&self, kw: &str, es: Vec<Entity>) -> Left {
+    fn choose(&mut self, kw: &str, es: Vec<Entity>) -> Result<Left, Error> {
         if matches!(es[0], Entity::Class(_)) {
-            return Left::of(es[0].clone());
+            return Ok(Left::of(es[0].clone()));
         }
         if kw == "Range" {
-            let data = self.data_ahead(self.pos);
+            let data = self.data_ahead(self.pos)?;
             if let Some(e) = es
                 .iter()
                 .find(|e| matches!(e, Entity::DataProperty(_)) == data)
             {
-                return Left::of(e.clone());
+                return Ok(Left::of(e.clone()));
             }
         }
-        if let Some(Tok::Name(n)) = self.tok(self.pos) {
-            let right_kinds = self.v.lookup_kinds(
-                n,
-                &[K::ObjectProperty, K::DataProperty, K::AnnotationProperty],
-            );
+        if self.pos < self.end
+            && let Some((Tok::Name(n), _)) = self.toks.get(self.pos)
+        {
+            let right_kinds = self
+                .v
+                .lookup_kinds_with(
+                    n,
+                    &[K::ObjectProperty, K::DataProperty, K::AnnotationProperty],
+                    self.ctrl.as_deref_mut(),
+                )
+                .map_err(|()| Error::syntax(self.here(), ""))?;
             if let Some(e) = es.iter().find(|e| right_kinds.contains(e.kind())) {
-                return Left::of(e.clone());
+                return Ok(Left::of(e.clone()));
             }
         }
-        Left::of(es[0].clone())
+        Ok(Left::of(es[0].clone()))
     }
 
     pub(super) fn data_property(&mut self) -> Result<DataProperty, Error> {
@@ -1317,11 +1419,11 @@ impl<'v> Parser<'v> {
 
     /// An IRI, as the domain or range of an annotation property names one.
     fn iri(&mut self) -> Result<Iri, Error> {
+        self.poll()?;
         let span = self.here();
         let iri = match self.peek() {
             Some(Tok::Name(Name::Iri(i))) => {
                 let len = i.len();
-                let owned = i.clone();
                 if let Some(b) = self.budget.as_mut()
                     && b.charge(len).is_err()
                 {
@@ -1330,11 +1432,15 @@ impl<'v> Parser<'v> {
                         "resolved term bytes exceeded the expression budget",
                     ));
                 }
-                owned
+                // Account for both the cloned string and the owned `Iri` constructed by `parse_iri_checked`.
+                self.admit_bytes(len.saturating_mul(2).saturating_add(128))?;
+                match self.peek() {
+                    Some(Tok::Name(Name::Iri(i))) => i.clone(),
+                    _ => unreachable!("peeked"),
+                }
             }
             Some(Tok::Name(Name::Word(w))) if self.v.expanded_len(w).is_some() => {
                 let exp_len = self.v.expanded_len(w).expect("checked");
-                let w = w.clone();
                 if let Some(b) = self.budget.as_mut()
                     && b.charge(exp_len).is_err()
                 {
@@ -1343,17 +1449,41 @@ impl<'v> Parser<'v> {
                         "resolved term bytes exceeded the expression budget",
                     ));
                 }
-                self.v.expand(&w).expect("checked")
+                // Account for both the expanded string and the owned `Iri` constructed by `parse_iri_checked`.
+                self.admit_bytes(exp_len.saturating_mul(2).saturating_add(128))?;
+                match self.peek() {
+                    Some(Tok::Name(Name::Word(w))) => self.v.expand(w).expect("checked"),
+                    _ => unreachable!("peeked"),
+                }
             }
-            Some(Tok::Name(n)) => {
-                let n = n.clone();
-                let es = self.resolve(&n, span, &K::ALL, "an IRI")?;
-                es[0].iri().as_str().to_string()
+            Some(Tok::Name(_)) => {
+                let pos = self.pos;
+                let Tok::Name(n) = std::mem::replace(&mut self.toks[pos].0, Tok::Comma) else {
+                    unreachable!("peeked name");
+                };
+                let res = self.resolve(&n, span, &K::ALL, "an IRI");
+                self.toks[pos].0 = Tok::Name(n);
+                let es = res?;
+                self.pos += 1;
+                return Ok(Self::entity_into_iri(
+                    es.into_iter().next().expect("resolved"),
+                ));
             }
             _ => return Err(self.expected("an IRI")),
         };
-        self.bump();
+        self.pos += 1;
         self.parse_iri_checked(span, &iri)
+    }
+
+    fn entity_into_iri(entity: Entity) -> Iri {
+        match entity {
+            Entity::Class(e) => e.0,
+            Entity::Datatype(e) => e.0,
+            Entity::ObjectProperty(e) => e.0,
+            Entity::DataProperty(e) => e.0,
+            Entity::AnnotationProperty(e) => e.0,
+            Entity::NamedIndividual(e) => e.0,
+        }
     }
 
     /// An axiom without a keyword between its sides: a characteristic such as

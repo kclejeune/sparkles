@@ -7,7 +7,7 @@ use std::cell::Cell;
 /// prepared before enabling it and remain alive through the measured insertion region.
 /// Realloc peaks conservatively include old/new overlap. No hook allocates.
 #[derive(Clone, Copy, Default, Debug)]
-pub(in crate::classify) struct Sample {
+pub(crate) struct Sample {
     enabled: bool,
     pub live: usize,
     pub peak: usize,
@@ -242,7 +242,7 @@ pub(in crate::classify) fn restart_peak() -> usize {
         v.live
     })
 }
-pub(in crate::classify) fn measure<T>(f: impl FnOnce() -> T) -> (T, Sample) {
+pub(crate) fn measure<T>(f: impl FnOnce() -> T) -> (T, Sample) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
