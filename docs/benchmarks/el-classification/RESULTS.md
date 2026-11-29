@@ -2506,6 +2506,73 @@ the tip's medians are 0.89 and 1.12 on those two files, with ranges of 0.77 to 0
 0.87 to 1.21, so neither is a speedup or a slowdown. On the other four ORE files the tip
 on four threads is 4% to 12% faster than the base, below 1 in every round.
 
+### The bound on the disjunctive attempt beyond the development set
+
+Roadmap item 1011 ran the attempts of item 990's bound at `e45808db` on Boat worker
+`bx_ddthxzdc` beyond the development set. The runs cover the 82 files of the ORE 2015 DL
+final set with an axiom outside the Horn fragment, the development set and disjoint copies
+of item 969's generated ontologies. The held-out set was not read. The other 105 files of
+the final set classify with the EL or the Horn rules and reach no attempt, and the reader
+refuses `ore_ont_16542`. Of the 32 files whose classification reaches an attempt, the
+bound or the width limit ends nine on one thread with the default limits. `ore_ont_7192`
+passed the 6 GiB cap of its run and is not among them. In one run each on eight threads
+with the bound and the width limit off, the nine end as follows. A diagnostic build
+logged the work at 65,536 conclusions and at every power of two and every point halfway
+between two powers after it, so a memory budget falls between the last logged checkpoint
+and the next one.
+
+| Ontology | Set | Classes | Default bound | Eight threads with the bound off |
+|---|---|---:|---:|---|
+| `ore_ont_2738` | final | 45,619 | 17,517,696 | Finishes after 39,437,397 conclusions |
+| `ore_ont_1603` | final | 349 | 2,097,152 | Finishes after 9,003,225 conclusions |
+| `ore_ont_11695` | final | 11,786 | 4,525,824 | Passes its memory budget between 6.3 and 8.4 million |
+| `ore_ont_9663` | development | 58,192 | 22,345,728 | Passes its memory budget between 8.4 and 12.6 million |
+| `ore_ont_14817` | development | 58,364 | 22,411,776 | Passes its memory budget between 12.6 and 16.8 million |
+| `ore_ont_5162` | final | 58,389 | 22,421,376 | Passes its memory budget between 12.6 and 16.8 million |
+| `ore_ont_3215` | development | 54,973 | 21,109,632 | Passes its memory budget after more than 50.3 million |
+| `ore_ont_541` | development | 59 | 2,097,152 | Passes its memory budget after more than 268 million |
+| `ore_ont_11554` | final | 95 | 2,097,152 | Last checkpoint at 201,326,592 about 644 s after its first, then the 900 s timeout |
+
+`ore_ont_4669` passes its memory budget before its bound in the one-thread default run and
+in the eight-thread run. Across every run with the bound off, `ore_ont_2738` finishes after
+39.4 to 40.2 million conclusions and `ore_ont_1603` after 9.0 to 12.1 million. The base
+also ran both on one and four threads by default and with the work bound off and the
+default width limit kept. Both give the same taxonomy in every arm, and finishing takes
+the axioms left out from 13 to none and from 86 to 14. In one classification each, whose
+wall times on the Boat worker are approximate, `ore_ont_2738` took 40.9 s on one thread
+and 16.7 s on four with the work bound off against 17.2 and 18.0 s by default, and
+`ore_ont_1603` took 37.3 and 34.2 s against 1.5 and 1.4 s. The generated ontology
+`g02304`, with 11 classes, finishes after 535,722 conclusions on one thread, and its
+attempt on four disjoint copies finishes after 2,142,888 with the bound off but passes the
+floor of 2,097,152 with it. On four threads three copies already pass it, and copies of
+`g00740` and `g01228` behave alike.
+
+The diagnostic build also counted how many conclusions the clause stores kept and how many
+they found subsumed. The comparison below takes the files whose default bound is above the
+floor, labels each by the outcome of its attempt in the eight-thread run above, and reads
+each run at its first checkpoint at or past 2,097,152 conclusions. The matrix ran each such
+file three times per number of threads. The files that finish ran with the bound off. The
+others ran with a bound of 8,388,608, at which 52 of their 54 runs ended, and the other two
+ended at their memory budget. `ore_ont_2738` ran ten more times per number of threads with a
+bound of 2,400,000. The share that the stores drop as subsumed separates the two groups
+within one, four and eight threads, the numbers of threads that measured both, but no one
+share separates them on every number.
+
+| Threads | Runs | Files that finish | Files that pass their memory budget |
+|---:|---|---:|---:|
+| 1 | 3 per file | 0.638 to 0.709 | 0.000 to 0.469 |
+| 2 | 10 of `ore_ont_2738` | 0.524 to 0.724 | Not run |
+| 4 | 3 per file and 10 more of `ore_ont_2738` | 0.409 to 0.696 | 0.000 to 0.319 |
+| 8 | 3 per file and 10 more of `ore_ont_2738` | 0.390 to 0.678 | 0.000 to 0.287 |
+
+On four and eight threads only `ore_ont_2738` sets the lower end for the files that
+finish. On the same two groups the largest clause store, the work per store and the growth
+of the live clauses from two to four million conclusions overlap, as the
+[F24 outcome](../../specs/F24-owl-classification/SPEC.md#outcome) details, so the bound
+keeps its form and item 1011 stays open. The
+[record](runs/2026-11-28-disjunctive-bound-form-boat-e45808db/record.json) holds every
+summary.
+
 ### The check for a repeated universal
 
 The rule for a new universal searched the context's list of universals for the same role
@@ -3090,6 +3157,12 @@ holds every classification of the rounds on `atlas`, the twelve further rounds a
 one-thread runs of `ore_ont_14817` and `ore_ont_3215`, the sweep's
 taxonomy hashes, the scan of witnesses and worlds of item 868, the runs of `ore_ont_7192`
 and `ore_ont_11378` on the laptop and the scripts that ran.
+
+The [Boat record of item 1011's bound beyond the development set](runs/2026-11-28-disjunctive-bound-form-boat-e45808db/record.json)
+holds the triage of the development and final sets, the counters of the unbounded attempts
+on eight threads, the drop shares of the matrix on one, four and eight threads, the base
+checks with their taxonomy hashes, the runs of the generated copies, the diagnostic patch
+and the scripts.
 
 The [laptop record of items 990 and 1011's products](runs/2026-11-20-disjunctive-products-laptop-53a51148/record.json)
 holds the instruction counts, the corpus sweep with its comparison, the counter sweeps of
