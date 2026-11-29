@@ -1168,6 +1168,134 @@ Ontology(
         }
     }
 
+    /// Fresh-label assignment uses fixed stack scratch bounded by `UNMAPPED_LISTED`, so
+    /// both the initial file rule scan (with 100 colliding carried blank nodes and zero
+    /// remaining budget headroom beyond the single sampled rule copy) and late
+    /// `avoid_collision` relabeling assign non-colliding labels without allocating
+    /// unbudgeted scratch tables.
+    #[test]
+    fn fresh_rule_labels_avoid_hundred_carried_blanks_at_exact_copy_budget() {
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("single.ofn");
+        std::fs::write(
+            &input,
+            "Prefix(:=<http://ex.org/>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+  Declaration(AnnotationProperty(swrl:body))
+  Declaration(Class(:A))
+  Declaration(Class(:B))
+  SubClassOf(Annotation(swrl:body \"x\") :A :B)
+)
+",
+        )
+        .unwrap();
+        let file = read(&input).to_file().unwrap();
+        assert!(file.ontology.triples.is_empty());
+
+        let pred = oxrdf::NamedNode::new_unchecked("http://ex.org/p");
+        let val = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("v"));
+        let carried: Vec<oxrdf::Triple> = (1..=sparkles_owl::classify::UNMAPPED_LISTED)
+            .map(|i| {
+                oxrdf::Triple::new(
+                    oxrdf::BlankNode::new_unchecked(format!("rule{i}")),
+                    pred.clone(),
+                    val.clone(),
+                )
+            })
+            .collect();
+
+        // Measure the exact single-copy charge (zero remaining headroom for any heap
+        // scratch table).
+        let unbounded = QueryOptions::default();
+        let probe_work = super::super::classify::file_working(&unbounded);
+        let probe = super::super::classify::file_rule_triples_for_report(
+            &file.ontology,
+            &unbounded,
+            &probe_work,
+            &[&carried],
+        )
+        .unwrap();
+        let exact_bytes = probe_work.lock().bytes();
+        assert!(exact_bytes > 256 && exact_bytes < 512, "{exact_bytes}");
+        assert_eq!(probe.unmapped.triples.len(), 1);
+        assert_eq!(
+            probe.unmapped.triples[0].subject,
+            oxrdf::BlankNode::new_unchecked("rule101").into()
+        );
+
+        // One byte less than the copy charge refuses before making the copy.
+        let short_opts = QueryOptions {
+            max_memory_bytes: Some(exact_bytes - 1),
+            ..QueryOptions::default()
+        };
+        let short_work = super::super::classify::file_working(&short_opts);
+        super::super::classify::RULE_COPIES.with(|n| n.set(0));
+        let refused = super::super::classify::file_rule_triples_for_report(
+            &file.ontology,
+            &short_opts,
+            &short_work,
+            &[&carried],
+        );
+        assert!(
+            matches!(&refused, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!(super::super::classify::RULE_COPIES.with(|n| n.get()), 0);
+
+        // Exact copy budget admits the copy and assigns `_:rule101` with zero headroom.
+        let exact_opts = QueryOptions {
+            max_memory_bytes: Some(exact_bytes),
+            ..QueryOptions::default()
+        };
+        let exact_work = super::super::classify::file_working(&exact_opts);
+        let rules = super::super::classify::file_rule_triples_for_report(
+            &file.ontology,
+            &exact_opts,
+            &exact_work,
+            &[&carried],
+        )
+        .unwrap();
+        assert_eq!(exact_work.lock().bytes(), exact_bytes);
+        assert_eq!(rules.unmapped.count, 1);
+        assert_eq!(rules.unmapped.triples.len(), 1);
+        assert_eq!(
+            rules.unmapped.triples[0].subject,
+            oxrdf::BlankNode::new_unchecked("rule101").into()
+        );
+
+        // Late assertion relabeling: keep `_:rule101` when `extra` does not collide, and
+        // relabel to `_:rule102` when `extra` collides with `_:rule101` (with `_:rule100`
+        // in `extra`'s object position and `_:rule1.._:rule99` in the report tail).
+        let mut out = rules.unmapped.clone();
+        for t in &carried[..sparkles_owl::classify::UNMAPPED_LISTED - 1] {
+            out.push(t);
+        }
+        assert_eq!(out.triples.len(), sparkles_owl::classify::UNMAPPED_LISTED);
+        let non_colliding = oxrdf::Triple::new(
+            oxrdf::BlankNode::new_unchecked("other"),
+            pred.clone(),
+            val.clone(),
+        );
+        rules.avoid_collision(&mut out, Some(&non_colliding));
+        assert_eq!(
+            out.triples[0].subject,
+            oxrdf::BlankNode::new_unchecked("rule101").into()
+        );
+
+        let colliding = oxrdf::Triple::new(
+            oxrdf::BlankNode::new_unchecked("rule101"),
+            pred,
+            oxrdf::BlankNode::new_unchecked("rule100"),
+        );
+        rules.avoid_collision(&mut out, Some(&colliding));
+        assert_eq!(
+            out.triples[0].subject,
+            oxrdf::BlankNode::new_unchecked("rule102").into()
+        );
+    }
+
     /// The working read takes a header annotation by `rdf:type` with a SWRL class as its
     /// value, which the writer writes as a typing of the ontology's node by that class, a
     /// triple of a SWRL rule. A classification of the working ontology after `reason` or

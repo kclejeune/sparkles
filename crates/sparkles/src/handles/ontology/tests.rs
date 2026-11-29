@@ -2857,6 +2857,18 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
     #[test]
     fn a_waiter_for_swrl_triples_respects_cancellation_and_deadline_when_publication_arrives() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        const CHANNEL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                AFTER_RULES_WAIT_CHECK.with(|h| {
+                    let _ = h.borrow_mut().take();
+                });
+                TEST_NOW.with(|c| c.set(None));
+            }
+        }
+
         let make = || {
             let ds = Dataset::memory();
             ds.update(&format!(
@@ -2871,34 +2883,42 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
                 .ontology
         };
 
-        // Case 1: caller cancellation arrives while publication finishes.
-        {
-            let shared = make();
+        let spawn_searcher = |shared: Arc<SharedOntology>| {
             let (locked_tx, locked_rx) = std::sync::mpsc::channel();
             let (publish_tx, publish_rx) = std::sync::mpsc::channel();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let searcher_shared = Arc::clone(&shared);
             let searcher = std::thread::spawn(move || {
-                let guard = searcher_shared.rules_search.lock();
-                locked_tx.send(()).unwrap();
-                publish_rx.recv().unwrap();
+                let guard = shared.rules_search.lock();
+                if locked_tx.send(()).is_err() {
+                    return;
+                }
+                if publish_rx.recv_timeout(CHANNEL_WAIT).is_err() {
+                    return;
+                }
                 let found =
-                    classify::rule_triples_of(&searcher_shared.value, &QueryOptions::default())
-                        .unwrap();
-                let _ = searcher_shared.rules.get_or_init(|| found);
+                    classify::rule_triples_of(&shared.value, &QueryOptions::default()).unwrap();
+                let _ = shared.rules.get_or_init(|| found);
                 drop(guard);
-                done_tx.send(()).unwrap();
+                let _ = done_tx.send(());
             });
-            locked_rx.recv().unwrap();
+            locked_rx.recv_timeout(CHANNEL_WAIT).unwrap();
+            (searcher, publish_tx, done_rx)
+        };
+
+        // Case 1: caller cancellation arrives while publication finishes.
+        {
+            let shared = make();
+            let (searcher, publish_tx, done_rx) = spawn_searcher(Arc::clone(&shared));
 
             let cancel = Arc::new(AtomicBool::new(false));
             let hook_ran = Arc::new(AtomicBool::new(false));
             let hook_cancel = Arc::clone(&cancel);
             let hook_flag = Arc::clone(&hook_ran);
+            let hook_guard = HookGuard;
             AFTER_RULES_WAIT_CHECK.with(|h| {
                 *h.borrow_mut() = Some(Box::new(move || {
                     publish_tx.send(()).unwrap();
-                    done_rx.recv().unwrap();
+                    done_rx.recv_timeout(CHANNEL_WAIT).unwrap();
                     hook_cancel.store(true, Ordering::Relaxed);
                     hook_flag.store(true, Ordering::Relaxed);
                 }));
@@ -2908,6 +2928,8 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
                 ..opts()
             };
             let out = shared.rule_triples(&cancelled);
+            // Release any untaken hook (dropping `publish_tx`) before joining the searcher.
+            drop(hook_guard);
             searcher.join().unwrap();
             assert!(hook_ran.load(Ordering::Relaxed));
             assert!(shared.rules.get().is_some());
@@ -2917,36 +2939,23 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
             assert_eq!(rules.sample.len(), 1);
         }
 
-        // Case 2: caller deadline expires while publication finishes.
+        // Case 2: caller deadline expires deterministically at the hook while publication
+        // finishes, so scheduler delays cannot expire the deadline before the hook runs.
         {
             let shared = make();
-            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-            let (publish_tx, publish_rx) = std::sync::mpsc::channel();
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let searcher_shared = Arc::clone(&shared);
-            let searcher = std::thread::spawn(move || {
-                let guard = searcher_shared.rules_search.lock();
-                locked_tx.send(()).unwrap();
-                publish_rx.recv().unwrap();
-                let found =
-                    classify::rule_triples_of(&searcher_shared.value, &QueryOptions::default())
-                        .unwrap();
-                let _ = searcher_shared.rules.get_or_init(|| found);
-                drop(guard);
-                done_tx.send(()).unwrap();
-            });
-            locked_rx.recv().unwrap();
+            let (searcher, publish_tx, done_rx) = spawn_searcher(Arc::clone(&shared));
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            let base = std::time::Instant::now();
+            let deadline = base + std::time::Duration::from_secs(60);
             let hook_ran = Arc::new(AtomicBool::new(false));
             let hook_flag = Arc::clone(&hook_ran);
+            let hook_guard = HookGuard;
+            TEST_NOW.with(|c| c.set(Some(base)));
             AFTER_RULES_WAIT_CHECK.with(|h| {
                 *h.borrow_mut() = Some(Box::new(move || {
                     publish_tx.send(()).unwrap();
-                    done_rx.recv().unwrap();
-                    while std::time::Instant::now() <= deadline {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
+                    done_rx.recv_timeout(CHANNEL_WAIT).unwrap();
+                    TEST_NOW.with(|c| c.set(Some(deadline)));
                     hook_flag.store(true, Ordering::Relaxed);
                 }));
             });
@@ -2955,6 +2964,9 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
                 ..opts()
             };
             let out = shared.rule_triples(&timed);
+            // Release any untaken hook (dropping `publish_tx`) and restore the clock
+            // before joining the searcher.
+            drop(hook_guard);
             searcher.join().unwrap();
             assert!(hook_ran.load(Ordering::Relaxed));
             assert!(shared.rules.get().is_some());

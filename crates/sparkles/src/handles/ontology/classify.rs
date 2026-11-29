@@ -48,7 +48,7 @@ use crate::sparql::QueryOptions;
 use crate::store::Snapshot;
 use crate::{Budget, BudgetKind};
 use oxrdf::{Literal, NamedNode, Term, Triple};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use sparkles_core::algo::Control;
 use sparkles_core::algo::pool::Par;
 use sparkles_owl::classify::{
@@ -1450,7 +1450,7 @@ const RULE_POLL: usize = 1 << 14;
 /// read's unmapped triples, which the read lists in order, so as not to count one of
 /// them again. The pass keeps nothing but the bounded sample and checks the request's
 /// cancellation and deadline as it goes. An ontology read from axioms holds no triples,
-/// and [`file_rule_triples`] searches its axioms instead.
+/// and [`file_rule_triples_for_report`] searches its axioms instead.
 pub(crate) fn rule_triples_of(
     o: &sparkles_owl::read::Ontology,
     opts: &QueryOptions,
@@ -1500,9 +1500,18 @@ impl FileRules {
         if rules_len == 0 || !self.fresh[..rules_len].iter().any(Option::is_some) {
             return;
         }
-        let extra_has_blank = matches!(extra.subject, oxrdf::NamedOrBlankNode::BlankNode(_))
-            || matches!(extra.object, oxrdf::Term::BlankNode(_));
-        if !extra_has_blank {
+        let collides = |b: &oxrdf::BlankNode| {
+            out.triples[..rules_len]
+                .iter()
+                .zip(&self.fresh[..rules_len])
+                .any(|(t, fresh)| {
+                    fresh.is_some()
+                        && matches!(&t.subject, oxrdf::NamedOrBlankNode::BlankNode(s) if s == b)
+                })
+        };
+        let extra_collides = matches!(&extra.subject, oxrdf::NamedOrBlankNode::BlankNode(b) if collides(b))
+            || matches!(&extra.object, oxrdf::Term::BlankNode(b) if collides(b));
+        if !extra_collides {
             return;
         }
         let (rule_part, rest) = out.triples.split_at_mut(rules_len);
@@ -1514,74 +1523,110 @@ impl FileRules {
     }
 }
 
+/// Formats `"rule{k}"` into a fixed stack buffer without heap allocation.
+fn format_rule_label(k: u64, buf: &mut [u8; 24]) -> &str {
+    buf[..4].copy_from_slice(b"rule");
+    let mut digits = [0u8; 20];
+    let mut n = k;
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let len = digits.len() - start;
+    buf[4..4 + len].copy_from_slice(&digits[start..]);
+    std::str::from_utf8(&buf[..4 + len]).expect("ASCII rule label")
+}
+
+/// Whether `candidate` already appears as a source blank-node label in `triples`
+/// (excluding subjects marked fresh) or in any slice of `extra_avoid`.
+fn label_in_use(
+    candidate: &str,
+    triples: &[Triple],
+    fresh_subjects: &[Option<u64>],
+    extra_avoid: &[&[Triple]],
+) -> bool {
+    for (t, fresh) in triples.iter().zip(fresh_subjects.iter()) {
+        if fresh.is_none()
+            && matches!(&t.subject, oxrdf::NamedOrBlankNode::BlankNode(b) if b.as_str() == candidate)
+        {
+            return true;
+        }
+        if matches!(&t.object, oxrdf::Term::BlankNode(b) if b.as_str() == candidate) {
+            return true;
+        }
+    }
+    for extra in extra_avoid {
+        for t in *extra {
+            if matches!(&t.subject, oxrdf::NamedOrBlankNode::BlankNode(b) if b.as_str() == candidate)
+                || matches!(&t.object, oxrdf::Term::BlankNode(b) if b.as_str() == candidate)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Assigns `rule{k}` blank-node labels to generated subjects in `triples`, preserving
 /// grouping by fresh ID while avoiding every source blank-node label present in
-/// `triples` (both subject and object positions) and in `extra_avoid`.
+/// `triples` (both subject and object positions) and in `extra_avoid`. Uses fixed
+/// stack scratch bounded by [`UNMAPPED_LISTED`] so label assignment allocates no
+/// unbudgeted scratch tables.
 fn assign_fresh_labels(
     triples: &mut [Triple],
     fresh_subjects: &[Option<u64>],
     extra_avoid: &[&[Triple]],
 ) {
+    assert_eq!(triples.len(), fresh_subjects.len());
+    assert!(triples.len() <= UNMAPPED_LISTED);
     if !fresh_subjects.iter().any(Option::is_some) {
         return;
     }
-    let labels: Vec<Option<oxrdf::BlankNode>> = {
-        let mut used: FxHashSet<&str> = FxHashSet::default();
-        for (t, fresh) in triples.iter().zip(fresh_subjects.iter()) {
-            if fresh.is_none()
-                && let oxrdf::NamedOrBlankNode::BlankNode(b) = &t.subject
-            {
-                used.insert(b.as_str());
-            }
-            if let oxrdf::Term::BlankNode(b) = &t.object {
-                used.insert(b.as_str());
-            }
-        }
-        for extra in extra_avoid {
-            for t in *extra {
-                if let oxrdf::NamedOrBlankNode::BlankNode(b) = &t.subject {
-                    used.insert(b.as_str());
-                }
-                if let oxrdf::Term::BlankNode(b) = &t.object {
-                    used.insert(b.as_str());
-                }
-            }
-        }
-        let mut assigned: FxHashMap<u64, oxrdf::BlankNode> = FxHashMap::default();
-        let mut next: u64 = 1;
-        fresh_subjects
+    let mut assigned = [(0u64, 0u64); UNMAPPED_LISTED];
+    let mut assigned_len = 0usize;
+    let mut chosen = [None; UNMAPPED_LISTED];
+    let mut next: u64 = 1;
+    let mut buf = [0u8; 24];
+    for (idx, fresh) in fresh_subjects.iter().enumerate() {
+        let Some(id) = *fresh else {
+            continue;
+        };
+        if let Some(&(_, k)) = assigned[..assigned_len]
             .iter()
-            .map(|fresh| {
-                let id = (*fresh)?;
-                let bnode = assigned.entry(id).or_insert_with(|| {
-                    loop {
-                        let label = format!("rule{next}");
-                        next += 1;
-                        if !used.contains(label.as_str()) {
-                            return oxrdf::BlankNode::new_unchecked(label);
-                        }
-                    }
-                });
-                Some(bnode.clone())
-            })
-            .collect()
-    };
-    for (t, bnode) in triples.iter_mut().zip(labels) {
-        if let Some(bnode) = bnode {
-            t.subject = bnode.into();
+            .find(|&&(seen, _)| seen == id)
+        {
+            chosen[idx] = Some(k);
+            continue;
+        }
+        let k = loop {
+            let candidate = next;
+            next += 1;
+            let label = format_rule_label(candidate, &mut buf);
+            if !label_in_use(label, triples, fresh_subjects, extra_avoid) {
+                break candidate;
+            }
+        };
+        assigned[assigned_len] = (id, k);
+        assigned_len += 1;
+        chosen[idx] = Some(k);
+    }
+    for (t, k) in triples.iter_mut().zip(chosen) {
+        if let Some(k) = k {
+            let label = format_rule_label(k, &mut buf);
+            if !matches!(&t.subject, oxrdf::NamedOrBlankNode::BlankNode(b) if b.as_str() == label) {
+                t.subject = oxrdf::BlankNode::new_unchecked(label).into();
+            }
         }
     }
 }
 
-/// The triples of SWRL rules that the terminology of a file mapped to axioms, counted,
-/// with copies of the first [`UNMAPPED_LISTED`] of them, as a classification of the file
-/// reports them. An ontology read from triples gives them by [`rule_triples_of`]. An
-/// ontology read from axioms, such as a functional-style document or the document of a
-/// chained command, holds no triples, so [`AxiomRules`] counts the rule triples that the
-/// header and the axioms of the terminology would write, as a read of the written triples
-/// would, without writing them. The search and the copies it keeps are charged to `work`
-/// before they are made, and it checks the request's cancellation and deadline as it
-/// goes.
+/// Test shorthand for [`file_rule_triples_for_report`] with no external triples to
+/// avoid, returning only the reported [`Unmapped`] summary.
 #[cfg(test)]
 pub(crate) fn file_rule_triples(
     o: &sparkles_owl::read::Ontology,
@@ -1591,8 +1636,16 @@ pub(crate) fn file_rule_triples(
     file_rule_triples_for_report(o, opts, work, &[]).map(|r| r.unmapped)
 }
 
-/// [`file_rule_triples`] for a file classification report, choosing generated blank-node
-/// labels that also avoid any source blank-node labels in `avoid`.
+/// The triples of SWRL rules that the terminology of a file mapped to axioms, counted,
+/// with copies of the first [`UNMAPPED_LISTED`] of them, as a classification of the file
+/// reports them. An ontology read from triples gives them by [`rule_triples_of`]. An
+/// ontology read from axioms, such as a functional-style document or the document of a
+/// chained command, holds no triples, so [`AxiomRules`] counts the rule triples that the
+/// header and the axioms of the terminology would write, as a read of the written triples
+/// would, without writing them, choosing generated blank-node labels that avoid any
+/// source blank-node labels in `avoid`. The search and the copies it keeps are charged
+/// to `work` before they are made, and it checks the request's cancellation and deadline
+/// as it goes.
 pub(crate) fn file_rule_triples_for_report(
     o: &sparkles_owl::read::Ontology,
     opts: &QueryOptions,
@@ -1937,7 +1990,7 @@ thread_local! {
 
 /// [`unmapped_of`] for a classification, which also counts the triples of SWRL rules that
 /// the terminology mapped to axioms, `rules` of them listed first by `listed`
-/// ([`RuleTriples`], [`file_rule_triples`]), after the terminology's own unmapped
+/// ([`RuleTriples`], [`file_rule_triples_for_report`]), after the terminology's own unmapped
 /// triples and in the order [`stage_unmapped`] charges them, as it counts the rules'
 /// triples among the assertions ([`classified`]). The transformations of a chained
 /// command count [`unmapped_of`] alone.

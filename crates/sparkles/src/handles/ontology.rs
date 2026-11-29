@@ -229,6 +229,9 @@ thread_local! {
     #[allow(clippy::type_complexity)]
     static AFTER_RULES_WAIT_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Optional clock override for [`check`] on the current test thread so deadline
+    /// interleavings can be driven deterministically without wall-clock races.
+    static TEST_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 impl std::ops::Deref for SharedOntology {
@@ -1467,6 +1470,16 @@ impl Editor {
     }
 }
 
+#[cfg(not(test))]
+fn check_now() -> Instant {
+    Instant::now()
+}
+
+#[cfg(test)]
+fn check_now() -> Instant {
+    TEST_NOW.with(|c| c.get()).unwrap_or_else(Instant::now)
+}
+
 fn check(opts: &QueryOptions) -> Result<()> {
     if opts
         .cancel
@@ -1478,7 +1491,7 @@ fn check(opts: &QueryOptions) -> Result<()> {
     if let Some(c) = &opts.cancellation {
         c.check()?;
     }
-    if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+    if opts.deadline.is_some_and(|d| check_now() >= d) {
         return Err(Error::Timeout);
     }
     Ok(())
