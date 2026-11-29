@@ -207,7 +207,9 @@ impl Eqs<'_> {
                     return true;
                 }
                 XLit::Atom(d, t)
-                    if t == s1 && matches!(self.ix.head(d).node, Node::SelfLoop(_)) =>
+                    if t == s1
+                        && (matches!(self.ix.head(d).node, Node::SelfLoop(_))
+                            || self.dx.self_atoms.binary_search(&d).is_ok()) =>
                 {
                     return true;
                 }

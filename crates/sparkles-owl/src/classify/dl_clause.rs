@@ -269,19 +269,24 @@ pub const X: u64 = 2;
 pub const F: u64 = 3;
 /// `s(x, f(x))`, read through the hierarchy when it is a premise
 pub const RL: u64 = 4;
-/// `f(x) ≈ t`, with t a smaller successor term or y
+/// `f(x) ≈ t`, with t a smaller successor term, x or y
 pub const EQ: u64 = 5;
-/// `f(x) ≉ t`, with t a smaller successor term or y
+/// `f(x) ≉ t`, with t a smaller successor term, x or y
 pub const NE: u64 = 6;
 /// A literal of a rooted run that the six forms above cannot hold, by its id in the run's
 /// [`Lits`]: one that mentions a constant, a loop `s(x, x)`, or an equality of x and y.
 pub const XL: u64 = 7;
 
-/// A term an equality relates to a successor term: the predecessor y or a successor
-/// term `g(x)`, coded as 0 for y and `g + 1`, so that the code orders the terms.
+/// A term an equality relates to a successor term: the predecessor y, the context's own
+/// element x, or a successor term `g(x)`, coded as 0 for y, 1 for x and `g + 1`, so that
+/// the code orders the terms `y < x < g(x)`. No existential restriction has the id of
+/// `owl:Thing`, 0, so `g + 1` is never 1. A run without the root packs `f(x) ≈ x` this
+/// way when it counts the current element as its own neighbour (item 1450). A rooted run
+/// keeps that equality in the general form, and `x ≈ y` is never packed.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Term {
     Y,
+    X,
     Fun(Ex),
 }
 
@@ -290,15 +295,19 @@ impl Term {
     fn code(self) -> u32 {
         match self {
             Term::Y => 0,
-            Term::Fun(g) => g + 1,
+            Term::X => 1,
+            Term::Fun(g) => {
+                debug_assert_ne!(g, super::index::TOP, "a successor term of owl:Thing");
+                g + 1
+            }
         }
     }
     #[inline]
     fn of(code: u32) -> Term {
-        if code == 0 {
-            Term::Y
-        } else {
-            Term::Fun(code - 1)
+        match code {
+            0 => Term::Y,
+            1 => Term::X,
+            _ => Term::Fun(code - 1),
         }
     }
 }
@@ -360,7 +369,14 @@ impl Lit {
             }
             // both y
             Term::Y => unreachable!("two different terms of which y is the greater"),
+            Term::X => unreachable!("x and y have no packed equality"),
         }
+    }
+    /// Whether the equality or inequality of `a` and `b` has a packed form: one of the
+    /// terms is a successor term, or they are the same term.
+    #[inline]
+    pub fn packs(a: Term, b: Term) -> bool {
+        a == b || matches!(a, Term::Fun(_)) || matches!(b, Term::Fun(_))
     }
     /// `a ≈ b`, oriented with the greater term first
     #[inline]
@@ -769,6 +785,7 @@ impl Lits {
         use RTerm::Fx;
         let fun = |t: Term| match t {
             Term::Y => RTerm::Y,
+            Term::X => RTerm::X,
             Term::Fun(g) => Fx(g),
         };
         match l.kind() {
@@ -971,6 +988,20 @@ impl Clause {
                 out.push(head[i]);
             }
         }
+    }
+
+    /// Whether a clause of a run without the root whose head has no maximal literal may go
+    /// to a predecessor: each general literal of its head is `x ≈ y`, which Pred sends as
+    /// `f(x) ≈ x`. A head with `x ≉ y` stays in its context, since that literal is no
+    /// trigger of Pred and leaving it out would strengthen the clause (item 1450).
+    pub fn unrooted_pred_ready(&self, lits: &Lits) -> bool {
+        self.head().iter().all(|&l| {
+            l.kind() != XL
+                || matches!(
+                    lits.view(l, |_| None),
+                    XLit::Eq(RTerm::X, RTerm::Y) | XLit::Eq(RTerm::Y, RTerm::X)
+                )
+        })
     }
 
     /// The maximal literals of the head under the context order: the one literal over a
@@ -1837,6 +1868,9 @@ pub struct Store {
     /// whether a stop of the run cut off an inference of the rules, whose conclusions the
     /// store may lack
     pub interrupted: bool,
+    /// the clause that [`Store::next_prepare_id`] prepared last and whether it joins the
+    /// Pred list, which [`Store::next_commit`] takes instead of reading the head again
+    prepared: Option<(u32, bool)>,
 }
 
 impl Clone for Store {
@@ -1863,6 +1897,7 @@ impl Clone for Store {
             by_anchor: self.by_anchor.clone(),
             owned_bytes: 0,
             interrupted: self.interrupted,
+            prepared: self.prepared,
         };
         copy.owned_bytes = copy.compute_bytes();
         copy
@@ -2472,17 +2507,25 @@ impl Store {
             .0
     }
 
+    /// Whether processed clause `id` with maximal literals `max` joins the Pred list of a
+    /// run without the root. Admission and insertion both use it, so a clause that stays in
+    /// its context, such as one whose head holds `x ≉ y`, asks for no Pred growth.
+    fn pred_listed(&self, rooted: Option<&Rooted>, id: u32, max: &[Lit], lits: &Lits) -> bool {
+        max.is_empty() && rooted.is_none() && self.clauses[id as usize].c.unrooted_pred_ready(lits)
+    }
+
     /// Upper bound on peak allocation needed to index processed clause `id` with maximal
-    /// literals `max`.
+    /// literals `max`, where `listed` says whether it joins the Pred list.
     fn next_growth_bound(
         &self,
         ix: &Index,
         rooted: Option<&Rooted>,
         id: u32,
         max: &[Lit],
+        listed: bool,
     ) -> Option<usize> {
         let mut bound = 0usize;
-        if max.is_empty() && rooted.is_none() {
+        if listed {
             bound = bound.checked_add(vec_grow_bound(&self.preds)?)?;
         }
         if max.len() > 1 {
@@ -2622,6 +2665,7 @@ impl Store {
         rooted: Option<&Rooted>,
         id: u32,
         max: &[Lit],
+        pred_ok: bool,
     ) -> usize {
         let mut delta = 0usize;
         {
@@ -2630,7 +2674,7 @@ impl Store {
             s.max = max.first().copied();
         }
         // a rooted run lists the clauses over the predecessor by its own test
-        if max.is_empty() && rooted.is_none() {
+        if max.is_empty() && rooted.is_none() && pred_ok {
             delta += vec_push_delta(&mut self.preds, id);
         }
         if max.len() > 1 {
@@ -2699,7 +2743,7 @@ impl Store {
                 None => s.c.maximal(ix, max),
                 Some(o) => s.c.maximal_rooted(o, max),
             }
-            let delta = self.index_processed(ix, rooted, id, max);
+            let delta = self.index_processed(ix, rooted, id, max, true);
             self.grown += delta;
             return Some(id);
         }
@@ -2775,18 +2819,22 @@ impl Store {
 
     /// Computes the maximal literals of live queued clause `id` into `max` and returns the
     /// index-growth bound (`None` on overflow) without popping or mutating processing indexes.
+    /// It records whether the clause joins the Pred list, which [`Store::next_commit`] takes.
     pub fn next_prepare_id(
-        &self,
+        &mut self,
         ix: &Index,
         rooted: Option<&Rooted>,
         id: u32,
         max: &mut Vec<Lit>,
+        lits: &Lits,
     ) -> Option<usize> {
         match rooted {
             None => self.clauses[id as usize].c.maximal(ix, max),
             Some(o) => self.clauses[id as usize].c.maximal_rooted(o, max),
         }
-        self.next_growth_bound(ix, rooted, id, max)
+        let listed = self.pred_listed(rooted, id, max, lits);
+        self.prepared = Some((id, listed));
+        self.next_growth_bound(ix, rooted, id, max, listed)
     }
 
     /// Pops and indexes the clause prepared by [`Store::next_prepare_id`], returning the
@@ -2804,7 +2852,11 @@ impl Store {
         if popped.is_some() {
             dl.on_queue_pop(1);
         }
-        self.index_processed(ix, rooted, id, max)
+        let listed = match self.prepared.take() {
+            Some((p, listed)) if p == id => listed,
+            _ => self.pred_listed(rooted, id, max, &dl.lits),
+        };
+        self.index_processed(ix, rooted, id, max, listed)
     }
 
     /// Whether the processing queue still holds at least one entry.
@@ -2844,7 +2896,8 @@ impl Store {
             self.interrupted = true;
             return None;
         }
-        let Some(bound) = self.next_prepare_id(ix, rooted, id, max) else {
+        let Some(bound) = self.next_prepare_id(ix, rooted, id, max, &scratch_guard.dl().lits)
+        else {
             scratch_guard.speculative_overflow();
             self.interrupted = true;
             return None;

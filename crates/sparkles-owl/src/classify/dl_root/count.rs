@@ -334,6 +334,9 @@ pub(super) fn on_max<S: Sink>(
         if !on_filler(ix, st, a, t, prem, gbody, found, out) {
             return false;
         }
+        if matches!(t, RTerm::Fc(..)) && !on_self_filler(ix, st, a, t, prem, gbody, found, out) {
+            return false;
+        }
     } else if !matches!(v, XLit::Role(..)) {
         return true;
     }
@@ -409,11 +412,16 @@ pub(super) fn on_max<S: Sink>(
     // rows whose required role lies above one of its directions, since the original
     // test asks whether the premise's role lies below the row's role. Each candidate
     // keeps both original tests. A table shorter than the dispatch threshold is
-    // scanned.
+    // scanned, and so is a premise whose atom is the self-count atom of a row.
     let rows = if !dx.rooted_dispatch(dx.atmosts.len()) {
         RuleRows::Scan
     } else {
         match v {
+            // A self-count atom also meets the rows whose diagonal it is (item 1450),
+            // which the holder postings do not list.
+            XLit::Atom(a, t) if ground(t) && dx.self_atoms.binary_search(&a).is_ok() => {
+                RuleRows::Scan
+            }
             XLit::Atom(a, t) if ground(t) => dx.maxima_for_guard(a),
             _ => directions(v, inv)
                 .map(|(_, s, _)| dx.rooted_maxima_for_role(ix, s))
@@ -434,6 +442,20 @@ pub(super) fn on_max<S: Sink>(
                 && a == guard
             {
                 if !rule.apply(ix, st, t, None, given, found, out) {
+                    return Break(false);
+                }
+                out.release_to(found.held_bytes());
+                if found.over {
+                    return Break(true);
+                }
+            }
+            // item 1450: a ground holder that is its own neighbour by q, with that
+            // diagonal as the fixed premise
+            if let XLit::Atom(a, t) = v
+                && ground(t)
+                && dx.self_of.get(&q) == Some(&a)
+            {
+                if !rule.apply(ix, st, t, Some(t), given, found, out) {
                     return Break(false);
                 }
                 out.release_to(found.held_bytes());
@@ -511,6 +533,69 @@ pub(in crate::classify) fn on_filler<S: Sink>(
                         return false;
                     }
                 }
+            }
+        }
+    }
+    true
+}
+
+/// Item 1450: the qualified diagonal `D_{S,B}(t)` from its two premises `D_S(t)` and `B(t)`
+/// at a successor term t of a constant. The Horn rules of this store combine two atoms
+/// only at a constant, so the maximum over t meets its own qualified diagonal only by
+/// this rule. A premise of the pair is the given clause, and each live premise of the
+/// other atom is its partner.
+#[allow(clippy::too_many_arguments)]
+fn on_self_filler<S: Sink>(
+    ix: &Index,
+    st: &State,
+    a: Ex,
+    t: RTerm,
+    prem: &Side,
+    gbody: bool,
+    found: &mut Found,
+    out: &mut Guard<'_, S>,
+) -> bool {
+    let dx = dix(ix);
+    if dx.self_quals.is_empty() || gbody {
+        return true;
+    }
+    let Some(d) = dl(st) else { return true };
+    let inv = inv_of(ix, dx);
+    for &(s, b, atom) in &dx.self_quals {
+        if !scanning(found, out) {
+            return false;
+        }
+        let Some(diag) = super::super::dl_rules::diagonal(ix, s) else {
+            continue;
+        };
+        let other = if atom == a {
+            continue;
+        } else if a == diag {
+            b
+        } else if a == b {
+            diag
+        } else {
+            continue;
+        };
+        let Some(p) = out.dl().lits.get(XLit::Atom(other, t), inv) else {
+            continue;
+        };
+        let Some(mut edge) = QualifiedEdge::lookup(ix, d, XLit::Atom(atom, t), found, out) else {
+            return false;
+        };
+        if edge.held {
+            continue;
+        }
+        for &i in pivots(d, p) {
+            if !scanning(found, out) {
+                return false;
+            }
+            let s = &d.store.clauses[i as usize];
+            if s.dead || s.gbody {
+                continue;
+            }
+            if !edge.qualify(ix, st, prem, Some((i, p)), found, out) {
+                return false;
             }
         }
     }
@@ -618,6 +703,15 @@ impl Maximum {
             None
         };
         let ids = roles_at(d, u);
+        // item 1450: the holder is its own neighbour by the premises of its diagonal of
+        // q, unless that diagonal is the fixed premise
+        let self_lit = if fixed == Some(u) {
+            None
+        } else {
+            dx.self_of
+                .get(&self.q)
+                .and_then(|&a| out.dl().lits.get(XLit::Atom(a, u), inv))
+        };
         let k = (self.n as usize).saturating_add(usize::from(fixed.is_none()));
         let mut refs_count = 0usize;
         let mut gbody_count = 0;
@@ -637,6 +731,16 @@ impl Maximum {
                             if w == u && Some(t) != fixed && dx.sub(ix, s, self.q) {
                                 visit(t, (i, l));
                             }
+                        }
+                    }
+                }
+                if let Some(l) = self_lit {
+                    for &i in pivots(d, l) {
+                        if !scanning(found, out) {
+                            return false;
+                        }
+                        if !d.store.clauses[i as usize].dead {
+                            visit(u, (i, l));
                         }
                     }
                 }

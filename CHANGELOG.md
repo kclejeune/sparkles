@@ -59,6 +59,16 @@ difference unresolved. Each context's store
 takes 32 bytes more. `SPARKLES_DL_ANCHOR_CONTRADICTIONS=0` restores the single list, and
 item 1565 follows the backward pass, which still reads every stored clause.
 
+### Counted loops in Tier D
+
+The disjunctive and rooted rules count the current element as its own neighbour when a
+self restriction, a reflexive property or an equality gives it a loop on a counted role.
+A maximum then merges the element with a successor, its predecessor or a named
+individual, and the rooted rules count a named individual and its successor terms the
+same way. Such runs keep their self and reflexive axioms instead of falling back. A run
+without the rooted option keeps the earlier fallback when it counts a loop and also has a
+minimum of two or more, even on an unrelated property, which item 1555 follows.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body

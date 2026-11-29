@@ -89,6 +89,11 @@ pub struct DlAx {
     /// processing may skip while unit processing still fires every pair in `ax.subs`
     /// (item 896, R1b).
     pub skip_weaken: FxHashMap<Ex, Vec<Ex>>,
+    /// item 1450: for each counted role S and filler B (⊤ when unqualified) of an at-most
+    /// or lazy clause that a diagonal can reach, the unary atom of the current element as
+    /// its own `S_B`-neighbour, `S(x, x) ∧ B(x)`: the diagonal of S, or its conjunction
+    /// with B
+    pub self_counts: Vec<(Role, Ex, Ex)>,
 }
 
 impl DlAx {
@@ -104,6 +109,7 @@ impl DlAx {
             + self.lazy.capacity() * std::mem::size_of::<LazyAx>()
             + self.low.capacity() * 4
             + self.least.capacity() * std::mem::size_of::<(Ex, Option<Ex>)>()
+            + self.self_counts.capacity() * 12
             + super::saturate::table_bytes(
                 self.blockers.capacity(),
                 std::mem::size_of::<(Ex, Vec<Ex>)>(),
@@ -154,6 +160,7 @@ impl DlAx {
                 .sum::<usize>()
             + self.low.len() * 4
             + self.least.len() * std::mem::size_of::<(Ex, Option<Ex>)>()
+            + self.self_counts.len() * 12
             + super::saturate::table_bytes(
                 self.blockers.len(),
                 std::mem::size_of::<(Ex, Vec<Ex>)>(),
@@ -361,6 +368,9 @@ struct Out {
     /// whether an inverse property occurs, which a symmetric or inverse functional
     /// property also makes
     inverse: bool,
+    /// whether a run without the root gave a minimum of two or more its globally disjoint
+    /// witness classes, which a counted loop can make unsound (item 1450)
+    witnesses: bool,
     /// the checker ranges and functional data properties of a run that takes its data
     /// restrictions as checker atoms (roadmap item 768)
     dt_ranges: Vec<(Role, super::dtcheck::range::Rid)>,
@@ -384,6 +394,7 @@ struct OutMark {
     low: usize,
     least: usize,
     inverse: bool,
+    witnesses: bool,
     dt_ranges: usize,
     functional: usize,
 }
@@ -406,6 +417,7 @@ impl Out {
             low: self.low.len(),
             least: self.least.len(),
             inverse: self.inverse,
+            witnesses: self.witnesses,
             dt_ranges: self.dt_ranges.len(),
             functional: self.functional.len(),
         }
@@ -427,6 +439,7 @@ impl Out {
         self.low.truncate(m.low);
         self.least.truncate(m.least);
         self.inverse = m.inverse;
+        self.witnesses = m.witnesses;
         self.dt_ranges.truncate(m.dt_ranges);
         self.functional.truncate(m.functional);
     }
@@ -496,6 +509,7 @@ impl Out {
         self.low.extend(o.low);
         self.least.extend(o.least);
         self.inverse |= o.inverse;
+        self.witnesses |= o.witnesses;
         self.dt_ranges.extend(o.dt_ranges);
         self.functional.extend(o.functional);
     }
@@ -953,6 +967,7 @@ impl Norm<'_, '_> {
             self.out.ne.push((m, es));
             return Ok(m);
         }
+        self.out.witnesses |= n >= 2;
         self.out.disjoint.push(bs);
         let h = self.conj(es);
         if !self.order {
@@ -2125,27 +2140,27 @@ fn normalize_within(
             }
         }
     }
-    // Counted clauses cannot yet use the current node as a neighbour. In an
-    // unrooted run a loop on a simple counted role needs a self restriction or
-    // reflexive subrole of that role. A rooted equality can also make a loop.
-    let incompatible_counting = if diagonals && counting {
-        if rooted {
-            !all.atmost.is_empty() || !all.lazy.is_empty() || !all.ne.is_empty()
-        } else {
-            count_reaches_diagonal(&self_roles, ax, &all, &inv, &rb, stop)?
-        }
-    } else {
-        false
-    };
+    // Item 1450: the at-most rule counts the current element as its own neighbour
+    // through a unary atom for each counted role and filler. In an unrooted run a loop
+    // on a simple counted role needs a self restriction or reflexive subrole of that
+    // role. A rooted equality can also make a loop, and with the diagonal rules a
+    // collapsed edge becomes a diagonal atom, so a rooted run counts every role.
+    let self_count = counting
+        && diagonals_allowed
+        && (diagonals || !all.irreflexive.is_empty())
+        && (rooted || count_reaches_diagonal(&self_roles, ax, &all, &inv, &rb, stop)?);
     // Opening the ordinary uncounted tier for a diagonal must not trade away
     // counting axioms the Horn rules previously took.
     let preserve_horn = diagonals
         && !rooted
         && !counting
         && super::horn_share::unrooted_refuses(axioms, it, ax, stop)?;
+    // The disjoint witness classes of an unrooted minimum assume that no holder is its
+    // own neighbour, so such a run keeps the earlier fallback (item 1555).
+    let colours = self_count && !rooted && all.witnesses;
     if needs_nom
         || non_simple
-        || incompatible_counting
+        || colours
         || preserve_horn
         || self_roles.iter().any(|&r| !rb.simple(r))
     {
@@ -2241,9 +2256,11 @@ fn normalize_within(
     };
     let seen = unfold(it, ax, &all.clauses, &all.lazy, &mut rb, allowed.automata);
     drop(rb);
-    if diagonal_rules {
-        DiagonalRules::add(it, ax, &all, &seen, &inv, limit, stop)?;
-    }
+    let self_counts = if diagonal_rules {
+        DiagonalRules::add(it, ax, &all, &seen, &inv, self_count, limit, stop)?
+    } else {
+        Vec::new()
+    };
     drop(seen);
     let mut dl = DlAx {
         clauses: all.clauses,
@@ -2269,6 +2286,7 @@ fn normalize_within(
             .iter()
             .map(|l| (l.0, (!spared.contains(&l.0)).then_some(l.1)))
             .collect(),
+        self_counts,
         ..DlAx::default()
     };
     // the hypothetical successor of each existential restriction
@@ -3120,18 +3138,24 @@ struct DiagonalRules<'a> {
     inv: &'a [Role],
     limit: Option<usize>,
     baseline: usize,
+    /// the bytes of the working buffers that are live beside the growth a check admits
+    held: usize,
 }
 
 impl DiagonalRules<'_> {
+    /// Adds the diagonal rules, and with `self_count` returns the atoms of
+    /// [`DlAx::self_counts`] for the counted roles and fillers of `out`.
+    #[allow(clippy::too_many_arguments)]
     fn add(
         it: &mut Interner,
         ax: &mut Axioms,
         out: &Out,
         seen: &FxHashSet<(Ex, bool)>,
         inv: &[Role],
+        self_count: bool,
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
-    ) -> Result<(), Halt> {
+    ) -> Result<Vec<(Role, Ex, Ex)>, Halt> {
         let mut reads = 0usize;
         let mut tick = |n: usize| {
             reads += n;
@@ -3161,6 +3185,7 @@ impl DiagonalRules<'_> {
             inv,
             limit,
             baseline,
+            held: 0,
         };
         let nodes = rules.it.nodes.len();
         let subs = rules.subs.len();
@@ -3217,7 +3242,44 @@ impl DiagonalRules<'_> {
                 rules.at_same_element(r, e, filler)?;
             }
         }
-        Ok(())
+        // The current element is its own S_B-neighbour when S(x, x) and B(x) hold. The
+        // conjunction is registered as a negative occurrence, so the rules derive it.
+        let mut counts: Vec<(Role, Ex, Ex)> = Vec::new();
+        if self_count {
+            // The pairs are deduplicated in their order of appearance by a table, so that
+            // every row read is polled, and the table and the result live through every
+            // later check.
+            let n = out.atmost.len().saturating_add(out.lazy.len());
+            let entry = std::mem::size_of::<(Role, Ex)>();
+            let table = super::dl_clause::hash_table_grow_bound(0, 0, n, entry);
+            let result = n.checked_mul(std::mem::size_of::<(Role, Ex, Ex)>());
+            rules.check(table.zip(result).and_then(|(t, r)| t.checked_add(r)))?;
+            let mut seen_pairs: FxHashSet<(Role, Ex)> =
+                FxHashSet::with_capacity_and_hasher(n, Default::default());
+            counts.reserve_exact(n);
+            rules.held = super::dl_clause::hash_table_bytes(seen_pairs.capacity(), entry)
+                .saturating_add(counts.capacity() * std::mem::size_of::<(Role, Ex, Ex)>());
+            rules.check(Some(0))?;
+            let rows = out
+                .atmost
+                .iter()
+                .map(|&(_, _, s, b)| (s, b))
+                .chain(out.lazy.iter().map(|&(_, _, s, b, _)| (s, b)));
+            for (s, b) in rows {
+                tick(1)?;
+                if !seen_pairs.insert((s, b)) {
+                    continue;
+                }
+                let d = rules.diagonal(s)?;
+                let atom = rules.both(d, b)?;
+                if atom != d {
+                    rules.include(atom, atom)?;
+                }
+                debug_assert!(counts.len() < counts.capacity());
+                counts.push((s, b, atom));
+            }
+        }
+        Ok(counts)
     }
 
     fn at_same_element(&mut self, r: Role, holder: Ex, head: Ex) -> Result<(), Halt> {
@@ -3235,6 +3297,7 @@ impl DiagonalRules<'_> {
             .saturating_add(self.it.core_bytes())
             .saturating_add(self.it.dt_run_memo_bytes())
             .saturating_add(self.subs.capacity() * 8)
+            .saturating_add(self.held)
             .saturating_add(extra.unwrap_or(usize::MAX));
         if used > limit {
             return Err(Halt::Memory(used));
@@ -3776,6 +3839,7 @@ mod tests {
                 &Out::default(),
                 &FxHashSet::default(),
                 &inv,
+                false,
                 Some(cap),
                 &|| false,
             ),
@@ -3783,6 +3847,62 @@ mod tests {
         ));
         assert!(it.get(&Node::SelfLoop(r)).is_none());
         assert!(ax.subs.is_empty());
+    }
+
+    #[test]
+    fn self_counts_keep_their_buffers_in_every_memory_check() {
+        // Item 1450: N rows of one qualified maximum give one self-count atom. The working
+        // buffer over the N rows and the result vector are live while that atom is interned
+        // and included, so the smallest cap that admits the rules is above the run's final
+        // retained bytes by at least the N pairs of that buffer and one result entry.
+        const N: usize = 20_000;
+        let fixture = || {
+            let mut it = Interner::new();
+            let r = it.object_role(role("r").named());
+            let h = it.class(&Class::new("http://ex.org/H"));
+            let b = it.class(&Class::new("http://ex.org/B"));
+            let mut out = Out::default();
+            out.atmost.resize(N, (h, 1, r, b));
+            let inv = super::super::horn::inverses(&it);
+            (it, Axioms::default(), out, inv)
+        };
+        let attempt = |cap: Option<usize>| {
+            let (mut it, mut ax, out, inv) = fixture();
+            let seen = FxHashSet::default();
+            let baseline = {
+                let mut tick = |_: usize| Ok::<(), Halt>(());
+                ax.bytes_poll(&mut tick)
+                    .unwrap()
+                    .saturating_sub(ax.subs.capacity() * 8)
+                    + out.bytes_poll(&mut tick).unwrap()
+                    + super::super::dl_clause::hash_table_bytes(
+                        seen.capacity(),
+                        std::mem::size_of::<(Ex, bool)>(),
+                    )
+                    + it.dt_run_static_bytes()
+            };
+            let res = DiagonalRules::add(&mut it, &mut ax, &out, &seen, &inv, true, cap, &|| false);
+            let done = baseline + it.core_bytes() + ax.subs.capacity() * 8;
+            (res.map(|c| c.len()), done)
+        };
+        let (all, done) = attempt(None);
+        assert_eq!(all.unwrap(), 1);
+        let (mut lo, mut hi) = (0usize, done * 4 + N * 64);
+        assert!(attempt(Some(hi)).0.is_ok());
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if attempt(Some(mid)).0.is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let rows = N * std::mem::size_of::<(Role, Ex)>();
+        let result = std::mem::size_of::<(Role, Ex, Ex)>();
+        assert!(
+            hi >= done + rows + result,
+            "smallest cap {hi}, final retained {done}, row buffer {rows}, result {result}"
+        );
     }
 
     #[test]

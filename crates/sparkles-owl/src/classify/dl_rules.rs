@@ -140,6 +140,18 @@ pub struct DlIx {
     pub witnesses: FxHashMap<Ex, Ex>,
     /// by expression, whether it is a minimum's name, for the order of atoms
     least: Vec<bool>,
+    /// item 1450: for each counted role, and the inverse of a qualified one, the unary atom
+    /// of the current element as its own neighbour, as [`super::dl_norm::DlAx::self_counts`]
+    pub(super) self_of: FxHashMap<Role, Ex>,
+    /// item 1450: the counted roles S with a filler B other than ⊤ and the atom of
+    /// `S(x, x) ∧ B(x)`, which a ground term gets from its two premises
+    pub(super) self_quals: Vec<(Role, Ex, Ex)>,
+    /// item 1450: the atoms of [`DlIx::self_of`], sorted, so that a rule tests an atom
+    /// with a binary search
+    pub(super) self_atoms: Vec<Ex>,
+    /// item 1450: the rows that count by a self-count atom, as the atom and the row's
+    /// position, at-most restrictions first and then lazy clauses, sorted by atom
+    self_rows: Vec<(Ex, u32)>,
 }
 
 impl DlIx {
@@ -278,13 +290,28 @@ impl DlIx {
                 })
             }
         };
+        let self_counts: FxHashMap<(Role, Ex), Ex> = dl
+            .self_counts
+            .iter()
+            .map(|&(s, b, a)| ((s, b), a))
+            .collect();
+        let selfs = |d: &mut DlIx, s: Role, b: Ex, q: Role| {
+            if let Some(&a) = self_counts.get(&(s, b)) {
+                d.self_of.insert(q, a);
+                if q >= d.base {
+                    d.self_of.insert(q ^ 1, a);
+                }
+            }
+        };
         for &(m, k, s, b) in &dl.atmost {
             let q = qualified(&mut d, s, b);
+            selfs(&mut d, s, b, q);
             d.atmost.insert(m, (k, q));
             d.atmosts.push((m, k, q));
         }
         for (guard, k, s, b, head) in &dl.lazy {
             let q = qualified(&mut d, *s, *b);
+            selfs(&mut d, *s, *b, q);
             let id = d.lazy.len() as u32;
             if let Some(g) = *guard {
                 d.lazy_by_guard.entry(g).or_default().push(id);
@@ -292,6 +319,29 @@ impl DlIx {
             d.lazy
                 .push((*guard, *k, q, head.clone().into_boxed_slice()));
         }
+        d.self_quals = dl
+            .self_counts
+            .iter()
+            .filter(|&&(_, b, _)| b != TOP)
+            .copied()
+            .collect();
+        d.self_atoms = d.self_of.values().copied().collect();
+        d.self_atoms.sort_unstable();
+        d.self_atoms.dedup();
+        let lazy_start = d.atmosts.len() as u32;
+        let mut rows: Vec<(Ex, u32)> = Vec::new();
+        for (i, &(_, _, q)) in d.atmosts.iter().enumerate() {
+            if let Some(&a) = d.self_of.get(&q) {
+                rows.push((a, i as u32));
+            }
+        }
+        for (j, &(_, _, q, _)) in d.lazy.iter().enumerate() {
+            if let Some(&a) = d.self_of.get(&q) {
+                rows.push((a, lazy_start + j as u32));
+            }
+        }
+        rows.sort_unstable();
+        d.self_rows = rows;
         d.order = dl.order;
         d.blockers = dl
             .blockers
@@ -499,6 +549,10 @@ impl DlIx {
                 .map(|(_, _, _, h)| h.len() * 4)
                 .sum::<usize>()
             + table_bytes(self.lazy_by_guard.capacity(), 32)
+            + table_bytes(self.self_of.capacity(), 8)
+            + self.self_quals.capacity() * 12
+            + self.self_atoms.capacity() * 4
+            + self.self_rows.capacity() * 8
             + self
                 .lazy_by_guard
                 .values()
@@ -588,6 +642,10 @@ impl DlIx {
                 .map(|(_, _, _, h)| h.len() * 4)
                 .sum::<usize>()
             + table_bytes(self.lazy_by_guard.len(), 32)
+            + table_bytes(self.self_of.len(), 8)
+            + self.self_quals.len() * 12
+            + self.self_atoms.len() * 4
+            + self.self_rows.len() * 8
             + self
                 .lazy_by_guard
                 .values()
@@ -2661,7 +2719,8 @@ fn role_of(ix: &Index, e: Ex) -> Option<Role> {
     }
 }
 
-/// The registered unary atom for a role's diagonal, shared with its inverse.
+/// The registered unary atom for a role's diagonal, shared with its inverse. A qualified
+/// role `S_B` of a run that counts the current element has the atom of `S(x, x) ∧ B(x)`.
 pub(super) fn diagonal(ix: &Index, r: Role) -> Option<Ex> {
     let find = |r| {
         ix.selfs
@@ -2669,7 +2728,74 @@ pub(super) fn diagonal(ix: &Index, r: Role) -> Option<Ex> {
             .ok()
             .map(|i| ix.selfs[i].1)
     };
-    find(r).or_else(|| ix.roles.inv(r).and_then(find))
+    find(r)
+        .or_else(|| ix.roles.inv(r).and_then(find))
+        .or_else(|| {
+            let d = ix.dl.as_deref()?;
+            if r >= d.base {
+                d.self_of.get(&r).copied()
+            } else {
+                None
+            }
+        })
+}
+
+/// The at-most restrictions and lazy clauses whose role counts the current element
+/// through the unary atom `a`, with the holder, the bound, the role and the lazy head.
+fn self_rows<'a>(dx: &'a DlIx, a: Ex) -> impl Iterator<Item = (Holder<'a>, u32, Role, &'a [Ex])> {
+    let start = dx.self_rows.partition_point(|&(b, _)| b < a);
+    let lazy_start = dx.atmosts.len();
+    dx.self_rows[start..]
+        .iter()
+        .take_while(move |&&(b, _)| b == a)
+        .map(move |&(_, i)| {
+            let i = i as usize;
+            if i < lazy_start {
+                let (m, n, q) = dx.atmosts[i];
+                (Holder::Class(m), n, q, &[][..])
+            } else {
+                let (m, n, q, head) = &dx.lazy[i - lazy_start];
+                (m.map_or(Holder::Unit, Holder::Class), *n, *q, &head[..])
+            }
+        })
+}
+
+/// A new premise of the unary atom `a(x)` that makes x its own neighbour by a counted role
+/// (item 1450): each at-most restriction and lazy clause of that role takes x as a fixed
+/// candidate. Each row it visits is a read of the activation's meter, so that many rows
+/// of the atom whose holder has no premise here still meet a check of the bounds.
+pub(super) fn at_most_self<S: Sink>(
+    ix: &Index,
+    st: &State,
+    a: Ex,
+    prem: &Side,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> bool {
+    let dx = dix(ix);
+    if dx.self_atoms.binary_search(&a).is_err() {
+        return true;
+    }
+    let meter = Meter::checks();
+    for (holder, n, q, head) in self_rows(dx, a) {
+        if !meter.read(1, &*guard) {
+            return false;
+        }
+        if !at_most(
+            ix,
+            st,
+            n,
+            q,
+            holder,
+            Some(AtMostFixed::Edge(RTerm::X, prem)),
+            head,
+            found,
+            guard,
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Normalize diagonal role atoms before they enter the literal store.
@@ -2723,6 +2849,37 @@ fn for_each_partner_x(
     for i in d.store.with_x(a) {
         let s = &d.store.clauses[i as usize];
         if (allow_sel || !s.sel) && !f(s.c.body(), s.c.head(), Some(lit)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// [`for_each_partner_x`], with each entry of the store's index of `X(a)` a read of
+/// `meter` before the entry is tested, so that entries of dead or selected clauses that it
+/// passes over also meet a check of the bounds. False once a check stopped the meter or
+/// `f` answered false. The visit `f` reads the partner's literals through the same meter.
+fn for_each_partner_x_read<S: Sink + ?Sized>(
+    st: &State,
+    out: &S,
+    meter: &Meter,
+    a: Ex,
+    mut f: impl FnMut(&[Lit], &[Lit], Option<Lit>) -> bool,
+) -> bool {
+    if a == TOP || st.subs.contains(&a) {
+        return meter.read(1, out) && f(&[], &[], None);
+    }
+    let Some(d) = dl(st) else {
+        return true;
+    };
+    let lit = Lit::x(a);
+    let allow_sel = sel_partners_x();
+    for &i in d.store.by_x.get(&a).into_iter().flatten() {
+        if !meter.read(1, out) {
+            return false;
+        }
+        let s = &d.store.clauses[i as usize];
+        if !s.dead && (allow_sel || !s.sel) && !f(s.c.body(), s.c.head(), Some(lit)) {
             return false;
         }
     }
@@ -3982,6 +4139,10 @@ impl Found {
     /// The number of products, for tests.
     pub(super) fn products_len(&self) -> usize {
         self.prods.len()
+    }
+    /// The premise lists of product `i`, for tests.
+    pub(super) fn product_lists(&self, i: usize) -> &[Vec<Side>] {
+        &self.prods[i].0
     }
     /// The rule that each product is traced under, for tests.
     pub(super) fn product_rules(&self) -> Vec<&'static str> {
@@ -5834,6 +5995,20 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
     if dx.counting && equality_tautology(&head) {
         return;
     }
+    // a run without the root that counts the current element holds x ≈ y and x ≉ y in
+    // the general form, which Factor can put in one head (item 1450)
+    if dx.counting && dx.root.is_none() && head.iter().any(|l| l.kind() == XL) {
+        let lits = &out.dl().lits;
+        let inv = |r| dx.inv(ix, r);
+        if let (Some(e), Some(n)) = (
+            lits.get(XLit::Eq(RTerm::X, RTerm::Y), inv),
+            lits.get(XLit::Ne(RTerm::X, RTerm::Y), inv),
+        ) && head.binary_search(&e).is_ok()
+            && head.binary_search(&n).is_ok()
+        {
+            return;
+        }
+    }
     // a hypothetical successor's conclusion with an empty body whose literals hold neither
     // x nor y holds in every model, since the context's clauses hold of every element
     // under no assumption, so it goes to the root as a fact, once, and comes back as the
@@ -6639,7 +6814,7 @@ fn univ_over<S: Sink>(
 /// Borrowed holder premise source for [`at_most`], avoiding eager `Vec<Side>` allocation
 /// before admission.
 #[derive(Clone, Copy)]
-enum Holder<'a> {
+pub(super) enum Holder<'a> {
     Class(Ex),
     Unit,
     Prem(&'a Side),
@@ -6658,7 +6833,7 @@ fn for_each_holder(
 }
 
 #[derive(Clone, Copy)]
-enum AtMostFixed<'a> {
+pub(super) enum AtMostFixed<'a> {
     Edge(RTerm, &'a Side),
     Predecessor,
 }
@@ -6676,7 +6851,7 @@ fn has_predecessor(st: &State) -> bool {
 /// before allocation and remain covered for their full lifetime across product reservations
 /// and prune.
 #[allow(clippy::too_many_arguments)]
-fn at_most<S: Sink>(
+pub(super) fn at_most<S: Sink>(
     ix: &Index,
     st: &State,
     n: u32,
@@ -6690,6 +6865,8 @@ fn at_most<S: Sink>(
     use std::mem::size_of;
     enum CandKind {
         Y(Role),
+        /// x as its own neighbour, by the premises of the unary atom (item 1450)
+        SelfX(Ex),
         Unit,
         Fixed,
         Refs(usize, usize),
@@ -6902,6 +7079,64 @@ fn at_most<S: Sink>(
     refs.sort_unstable();
     debug_assert_eq!(refs.capacity(), refs_len);
 
+    // 3b. x is its own neighbour when the atom of the diagonal of q holds of it (item
+    //     1450). A fixed x is the new premise of that atom, which `fixed` already holds.
+    let mut self_cand: Option<(Ex, usize, usize)> = None;
+    if let Some(&a) = dx.self_of.get(&q)
+        && fixed.is_none_or(|(g, _)| g != RTerm::X)
+    {
+        let mut count = 0usize;
+        let mut sides = 0usize;
+        let mut over = false;
+        let meter = Meter::checks();
+        let out = &*guard;
+        let visited = for_each_partner_x_read(st, out, &meter, a, |pb, ph, without| {
+            let Some(b) = super::dl_root::side_parts_bytes_read(
+                &meter,
+                out,
+                &empty_side,
+                pb,
+                ph,
+                without,
+                None,
+            ) else {
+                return false;
+            };
+            let Some(b) = b.and_then(|b| sides.checked_add(b)) else {
+                over = true;
+                return false;
+            };
+            sides = b;
+            count += 1;
+            true
+        });
+        let stopped = !visited && !over;
+        let bytes = count
+            .checked_mul(size_of::<Side>())
+            .and_then(|b| b.checked_add(sides));
+        match bytes {
+            _ if stopped => {
+                drop(refs);
+                guard.release_to(found.held_bytes());
+                return false;
+            }
+            _ if over => {
+                drop(refs);
+                guard.release_to(found.held_bytes());
+                guard.speculative_overflow();
+                return false;
+            }
+            None => {
+                drop(refs);
+                guard.release_to(found.held_bytes());
+                guard.speculative_overflow();
+                return false;
+            }
+            Some(_) if count == 0 => {}
+            Some(b) => self_cand = Some((a, count, b)),
+        }
+    }
+
     // 4. Count exact candidate terms and check bounds BEFORE allocating `cands`.
     let mut distinct_ref_terms = 0usize;
     let mut prev_term: Option<RTerm> = None;
@@ -6912,7 +7147,11 @@ fn at_most<S: Sink>(
         }
     }
     let fixed_extra = usize::from(fixed.is_some() && !fixed_in_units);
-    let cand_len = usize::from(has_y.is_some()) + units_count + distinct_ref_terms + fixed_extra;
+    let cand_len = usize::from(has_y.is_some())
+        + usize::from(self_cand.is_some())
+        + units_count
+        + distinct_ref_terms
+        + fixed_extra;
     let k = n as usize + 1;
     if cand_len < k {
         drop(refs);
@@ -6971,6 +7210,14 @@ fn at_most<S: Sink>(
             kind: CandKind::Y(i),
             count: 1,
             bytes: size_of::<Side>() + size_of::<Lit>(),
+        });
+    }
+    if let Some((a, count, bytes)) = self_cand {
+        cands.push(AtMostCand {
+            term: RTerm::X,
+            kind: CandKind::SelfX(a),
+            count,
+            bytes,
         });
     }
     let fun_start = cands.len();
@@ -7128,8 +7375,15 @@ fn at_most<S: Sink>(
             head.extend(extra.iter().map(|&a| Lit::x(a)));
             for (a, &i) in cur.iter().enumerate() {
                 for &j in &cur[a + 1..] {
-                    let v = XLit::Eq(cands[i].term, cands[j].term);
-                    let made = admit_lit(v, |s| dx.inv(ix, s), guard);
+                    let made = match (cands[i].term, cands[j].term) {
+                        // a run without the root packs f(x) ≈ x
+                        (RTerm::X, RTerm::Fx(f)) | (RTerm::Fx(f), RTerm::X)
+                            if dx.root.is_none() =>
+                        {
+                            Some(Lit::eq(Term::Fun(f), Term::X))
+                        }
+                        (s, t) => admit_lit(XLit::Eq(s, t), |r| dx.inv(ix, r), guard),
+                    };
                     let Some(Made::Lit(l)) = made else {
                         debug_assert!(
                             made.is_none(),
@@ -7153,10 +7407,50 @@ fn at_most<S: Sink>(
             for &i in cur {
                 let list = match cands[i].kind {
                     CandKind::Y(inv_q) => vec![(vec![Lit::ry(inv_q)], Vec::new())],
+                    CandKind::SelfX(a) => {
+                        let mut v = Vec::with_capacity(cands[i].count);
+                        let meter = Meter::checks();
+                        let out = &*guard;
+                        let visited = for_each_partner_x_read(st, out, &meter, a, |pb, ph, w| {
+                            let Some(side) = super::dl_root::merge_parts_read(
+                                &meter,
+                                out,
+                                &empty_side,
+                                pb,
+                                ph,
+                                w,
+                                None,
+                            ) else {
+                                return false;
+                            };
+                            v.push(side);
+                            true
+                        });
+                        if !visited {
+                            ok = false;
+                            break 'subsets;
+                        }
+                        v
+                    }
                     CandKind::Unit => vec![unit()],
                     CandKind::Fixed => {
+                        // a fixed premise can be wide, such as a diagonal that arrives last,
+                        // so it is copied in spans of the activation's meter
                         let (_, p) = fixed.expect("fixed candidate");
-                        vec![(p.0.clone(), p.1.clone())]
+                        let meter = Meter::checks();
+                        let Some(side) = super::dl_root::merge_parts_read(
+                            &meter,
+                            &*guard,
+                            &empty_side,
+                            &p.0,
+                            &p.1,
+                            None,
+                            None,
+                        ) else {
+                            ok = false;
+                            break 'subsets;
+                        };
+                        vec![side]
                     }
                     CandKind::Refs(start, end) => {
                         let store = store.expect("dl store for role refs");
@@ -7450,17 +7744,57 @@ fn replay_counting_predecessor<S: Sink>(ix: &Index, st: &mut State, out: &mut S)
 }
 
 /// `l` with its successor term f(x) replaced by t, the Eq rule's conclusion literal.
+/// `x ≈ y` and `x ≉ y` have no packed form, and [`paramodulate`] interns them.
 fn rewrite(ix: &Index, dx: &DlIx, l: Lit, t: Term) -> Option<Made> {
     Some(match (l.kind(), t) {
         (F, Term::Fun(g)) => Made::Lit(Lit::f(g, l.atom())),
         (F, Term::Y) => Made::Lit(Lit::y(l.atom())),
+        // f(x) ≈ x (item 1450)
+        (F, Term::X) => Made::Lit(Lit::x(l.atom())),
         (RL, Term::Fun(g)) => Made::Lit(Lit::rl(g, l.atom())),
         // s(x, y) is s⁻(y, x)
         (RL, Term::Y) => Made::Lit(Lit::ry(dx.inv(ix, l.atom())?)),
-        (EQ, t) => Lit::eq(t, l.term()),
-        (NE, t) => Lit::ne(t, l.term()),
+        // s(x, x) is the diagonal of s
+        (RL, Term::X) => Made::Lit(Lit::x(diagonal(ix, l.atom())?)),
+        (EQ, t) if Lit::packs(t, l.term()) => Lit::eq(t, l.term()),
+        (NE, t) if Lit::packs(t, l.term()) => Lit::ne(t, l.term()),
         _ => return None,
     })
+}
+
+/// The general form of the equality or inequality of two terms of a run without the
+/// root, for the pair `x` and `y` that has no packed form.
+fn pair_xlit(kind: u64, a: Term, b: Term) -> XLit {
+    let t = |t: Term| match t {
+        Term::Y => RTerm::Y,
+        Term::X => RTerm::X,
+        Term::Fun(g) => RTerm::Fx(g),
+    };
+    if kind == EQ {
+        XLit::Eq(t(a), t(b))
+    } else {
+        XLit::Ne(t(a), t(b))
+    }
+}
+
+/// The equality or inequality of two terms, packed when it can be and interned otherwise.
+/// `None` when the interning is not admitted.
+fn pair_lit<S: Sink>(
+    ix: &Index,
+    kind: u64,
+    a: Term,
+    b: Term,
+    guard: &mut Guard<'_, S>,
+) -> Option<Made> {
+    if Lit::packs(a, b) {
+        return Some(if kind == EQ {
+            Lit::eq(a, b)
+        } else {
+            Lit::ne(a, b)
+        });
+    }
+    let dx = dix(ix);
+    admit_lit(pair_xlit(kind, a, b), |s| dx.inv(ix, s), guard)
 }
 
 /// The Eq rule of a premise `c1` with maximal `f(x) ≈ t` into a premise `c2` with the
@@ -7477,7 +7811,18 @@ fn paramodulate<S: Sink>(
     guard: &mut Guard<'_, S>,
 ) -> bool {
     found.rule = "param";
-    match rewrite(ix, dx, l2, t) {
+    // x and y have no packed pair in either role: f(x) ≈ x into f(x) ≈ y, and f(x) ≈ y
+    // into f(x) ≈ x or f(x) ≉ x
+    let made = match l2.kind() {
+        EQ | NE if !Lit::packs(t, l2.term()) => {
+            let Some(m) = pair_lit(ix, l2.kind(), t, l2.term(), guard) else {
+                return false;
+            };
+            Some(m)
+        }
+        _ => rewrite(ix, dx, l2, t),
+    };
+    match made {
         Some(Made::Lit(l)) => {
             let Some(bytes) = side_parts_bytes(c1, &c2.0, &c2.1, None, Some(l)) else {
                 guard.speculative_overflow();
@@ -7549,7 +7894,10 @@ fn on_eq<S: Sink>(
     // Factor: Γ → Δ ∨ f ≈ u ∨ f ≈ t gives Γ → Δ ∨ u ≉ t ∨ f ≈ t
     for &o in &prem.1 {
         if o.kind() == EQ && o.fun() == f {
-            let extra_lit = match Lit::ne(o.term(), t) {
+            let Some(ne) = pair_lit(ix, NE, o.term(), t, guard) else {
+                return false;
+            };
+            let extra_lit = match ne {
                 Made::Lit(n) => Some(n),
                 Made::False => None,
                 Made::True => continue,
@@ -7773,6 +8121,10 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
             }
         }
         if !on_filler(ix, st, d, &unit, &mut found, &mut found_guard) {
+            mark_interrupted(st);
+            return;
+        }
+        if !at_most_self(ix, st, d, &unit, &mut found, &mut found_guard) {
             mark_interrupted(st);
             return;
         }
@@ -8710,6 +9062,16 @@ fn pred<S: Sink>(
         RL if dx.counting => p.kind() == RL && p.fun() == f && dx.sub(ix, p.atom(), n.atom()),
         _ => n == p,
     };
+    // In a run without the root, `x ≈ y` is the one general literal of a head, which the
+    // at-most rule makes when x is its own neighbour (item 1450), and it reaches the
+    // predecessor as `f(x) ≈ x`.
+    let xy = |lits: &Lits, l: Lit| {
+        dx.root.is_none()
+            && matches!(
+                lits.view(l, inv),
+                XLit::Eq(RTerm::X, RTerm::Y) | XLit::Eq(RTerm::Y, RTerm::X)
+            )
+    };
 
     // Pass 0 (zero allocations): validate clause, count `ground_len`, `head_len`, `need_len`,
     // and check whether `fixed` fits at least one body place.
@@ -8786,6 +9148,7 @@ fn pred<S: Sink>(
                     Ok(Some(_)) => head_len += 1,
                     Err(()) => return true,
                 },
+                XL if xy(lits, l) => head_len += 1,
                 _ => return true,
             }
         }
@@ -8936,6 +9299,11 @@ fn pred<S: Sink>(
                 match l.kind() {
                     Y => head.push(Lit::x(l.atom())),
                     RY => head.push(Lit::rl(f, l.atom())),
+                    XL if dx.root.is_none() => {
+                        if let Made::Lit(m) = Lit::eq(Term::Fun(f), Term::X) {
+                            head.push(m);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -9120,7 +9488,8 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S, budget: u
                     inv: &inv,
                     ground_total,
                 };
-                x.store.next_prepare_id(ix, Some(&o), id, &mut max)
+                x.store
+                    .next_prepare_id(ix, Some(&o), id, &mut max, &max_guard.dl().lits)
             };
             max_guard.release_to(max.capacity() * std::mem::size_of::<Lit>());
             let Some(bound) = bound else {
@@ -9143,7 +9512,9 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S, budget: u
             };
             max_guard.commit_dl(bound, delta);
         } else {
-            let bound = x.store.next_prepare_id(ix, None, id, &mut max);
+            let bound = x
+                .store
+                .next_prepare_id(ix, None, id, &mut max, &max_guard.dl().lits);
             max_guard.release_to(max.capacity() * std::mem::size_of::<Lit>());
             let Some(bound) = bound else {
                 max_guard.speculative_overflow();
@@ -9256,7 +9627,7 @@ fn process<S: Sink>(
     let ready = if rooted {
         pred_ready(ix, dx, &found_guard.dl().lits, c)
     } else {
-        max.is_empty()
+        max.is_empty() && c.unrooted_pred_ready(&found_guard.dl().lits)
     };
     if ready {
         // Pred: the clause goes to the predecessors whose role meets its role atoms
@@ -9618,6 +9989,10 @@ fn process<S: Sink>(
                         }
                     }
                     if !on_filler(ix, st, d, &prem, &mut found, &mut found_guard) {
+                        mark_interrupted(st);
+                        return;
+                    }
+                    if !at_most_self(ix, st, d, &prem, &mut found, &mut found_guard) {
                         mark_interrupted(st);
                         return;
                     }
