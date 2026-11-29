@@ -519,8 +519,57 @@ and a randomized sequence of class edits beside random assertions and keys at on
 threads, each checked against a fresh run and a counted build. A stop after the patch, a
 miss inside it and an edit that the patch does not cover are checked too. A sweep of memory
 caps and of a refusing pool below the kept run's peak finds caps that the build's budget
-refuses inside the patch, after which the run answers as a fresh run does. This path has
-no benchmark, since the synthetic ontology holds no assertions.
+refuses inside the patch, after which the run answers as a fresh run does.
+
+Item 1365 then extends the patch to edits of assertions about named individuals. These are
+class and object property assertions, `SameIndividual`, `DifferentIndividuals`, negative
+object property assertions, declarations of individuals and class axioms with nominals.
+The kept state counts how often the held axioms other than declarations name each named
+individual, where it held one flag for each individual, so the state takes 4 bytes for each
+individual in place of 1, which is the memory this path trades for speed. The individuals
+of assertions are removed from the state by count. The index patch reads the individuals
+that the normalization meets after the edit, sets the index's individuals from them, and
+gives those it no longer meets, which the run passes to the invalidation with the changed
+expressions. That read polls and admits what it allocates as the rest of the patch does.
+An assertion over a role with a range, and an `ObjectHasValue` class assertion over one,
+gives an existential restriction the individual as its successor and tells the individual
+the range, which the counts do not follow, so the build hands the last index back and the
+run compares the two indexes. So does an edit that names an individual over an index with
+negative self restrictions when the first individual comes or the last one goes. A base
+whose met individuals differ from those its axioms name keeps its state for class edits and
+normalizes every axiom for an edit that names an individual. Edits that name anonymous
+individuals, keys, data properties, datatypes or top and bottom properties normalize every
+axiom and compare as before.
+
+A run over an ontology whose lone class assertions of anonymous individuals stand for one
+another reads a list without the redundant ones (item 1281), and such a run kept nothing to
+patch. It now keeps its normalized axioms and patches them and its index for the edits
+above, since those name no anonymous individual and so leave the same assertions out. The
+state records whether its run read such a list, and a run patches it only when its own list
+leaves assertions out in the same way, which a run whose scan the budget refuses does not.
+
+Tests run fixed and seeded randomized sequences of assertion edits beside the base with
+keys and data at one and four threads, the first individual coming and the last one going,
+the handbacks over a ranged role and beside negative self restrictions, and edits beside
+lone anonymous assertions, including edits of those assertions, which normalize every
+axiom. Each kept run is compared with a fresh run on its taxonomy, its consistency and
+the satisfiability and instances of every class, and with the oracle's normalization and
+counted build. A stop at a poll and a refused admission inside the read of the met
+individuals start again with a fresh run's answer, and the bound of what the state
+allocates covers an edit of 900 assertions over 600 new individuals. On the synthetic
+ontology with 5,000 individuals, one class assertion each and 3,000 property assertions
+over a role without a range added, on Boat worker `bx_z8s55a5v` in three rounds of
+alternating runs of `e45808db` and `c351c8ed` with edits of assertions, every run passed
+the check against a fresh classifier. The kept edit fell from 50.5 to 22.5 ms with one
+thread and from 56.5 to 20.3 ms with four, at 0.38 to 0.53 and 0.31 to 0.44 of the base's
+time per round, and the kept index stage fell from 33.2 to 13.9 ms and from 31.2 to 12.7
+ms. The kept memory grew by 364,620 bytes, 0.78% with one thread. A fresh classifier run
+beside the kept one took 1.03 to 1.30 of the base's time with one thread and 0.82 to 1.13
+with four. On the same worker in the same session the class-axiom edits of the ontology
+without assertions measured 0.67 to 0.89 of the base's time with one thread and 0.87 to
+0.98 with four, and a fresh run 0.72 to 0.96 and 0.98 to 1.09. These are approximate Boat
+timings, and the check on `atlas` of a fresh run beside a kept classifier stays with item
+1365.
 
 Item 1277 charges the modules' pass of [completeness for the whole
 ontology](#completeness-for-the-whole-ontology) to the classifier's memory budget and the
