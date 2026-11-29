@@ -485,21 +485,37 @@ status.
 
 This Boat census is approximate development evidence for item 1284 and not a
 benchmark-host timing result. Release builds of `el_classify` ran on Boat
-worker `bx_pf8y6tj5` comparing base `99691a71` with the rooted reductions of
-item 1284. Unrooted runs stay unchanged. The inputs are the 12 unsealed ORE
+worker `bx_pf8y6tj5` with Rust 1.99.1 and Boxington 1.29.1. The base arm is
+commit `99691a71` with `crates` tree `f71487c9`. The full ordinary and
+diagnostic census change arm is commit `53a8692b` with `crates` tree
+`a2dea22e`. After selective role-hierarchy lookup in `on_role`, index-build
+budget admission and shared cooperative polling were added, the release build
+at `crates` tree `c6e0dea3` re-checked all ordinary-route rows in the table
+below together with the `ore_ont_10006` and `ore_ont_1673` Horn controls and
+reproduced identical DL work units, stored-clause counts, left-out axiom counts
+and byte-identical taxonomies. Unrooted runs stay unchanged.
+
+The census covers 28 inputs across five cohorts. They are the 12 unsealed ORE
 2015 DL development cases from the `b47b582b` census, item 1282's six ablated
-and six original top-property files, three controls and `ore_ont_15803`. The
-sealed ORE 2015 DL final set stays untouched until item 603's Phase 8 gate.
-HermiT 1.4.5.519 checks the named signature and mutual entailment of subclass
-and equivalence edges.
+and six original top-property files, three controls (`ore_ont_10362`,
+`ore_ont_3250` and `ore_ont_5857`) and `ore_ont_15803`. Each run used a
+120-second external timeout. The sealed ORE 2015 DL final set stays untouched
+until item 603's Phase 8 gate. HermiT 1.4.5.519 references are available for 16
+of the 22 original files and five of the six ablated files, checking the named
+signature and mutual entailment of subclass and equivalence edges. The
+remaining six original files and ablated `ore_ont_9654` time out, exhaust heap
+memory or fail on SWRL built-ins in HermiT.
 
-On the ordinary route (`--rooted`, default counting and assertions on), every
-Horn-covered file retains identical Horn coverage (`dlWork = 0`) and
-byte-identical taxonomies across one thread and four eager threads. Every file
-that enters rooted Tier D derives fewer conclusions with byte-identical
-taxonomies and zero HermiT discrepancies.
+On the ordinary route with `--rooted` and default counting and assertions
+enabled, every Horn-covered file retains identical Horn coverage (`dlWork = 0`),
+identical left-out axiom counts and byte-identical taxonomies across one thread
+(`--threads 1`) and four eager threads (`--threads 4 --eager`). Shared runs set
+`SPARKLES_ROOTED_SHARED_FACTS=1`, `SPARKLES_ROOTED_MERGE=1`,
+`SPARKLES_ROOTED_EQ_SPLIT=1` and `SPARKLES_ROOTED_EQ_KNOWN=1`. Every file that
+enters rooted Tier D uses fewer DL work units with byte-identical taxonomies
+and zero HermiT discrepancies.
 
-| File | Route and configuration | Base conclusions | Change conclusions | Change | Left-out axioms | HermiT missing / extra |
+| File | Route and configuration | Base DL work units | Change DL work units | Change | Left-out axioms | HermiT missing / extra |
 |---|---|---:|---:|---:|---:|---|
 | `ore_ont_15803` | Ordinary, 1 thread and 4 eager | 3,778,885 | 381,444 | −89.9% | 0 | 0 / 0 |
 | `ore_ont_15803` | Ordinary, shared switches, 1 thread | 3,752,506 | 355,065 | −90.5% | 0 | 0 / 0 |
@@ -509,18 +525,24 @@ taxonomies and zero HermiT discrepancies.
 
 On `ore_ont_15803`, pure top-universal indexing removes the per-constant
 seeding of top-level universal restrictions and lowers rooted work from
-3,778,885 to 381,444 conclusions, below the fixed 524,288 bound as well as the
-per-class bound. On `ore_ont_5184` with shared switches, stored clauses also
-fall from 308,922 to 156,444. Sixteen of the 18 development and ablated files
-still decline counting rooted saturation at the Nom rule of item 1283 and keep
-their Horn answers on the ordinary route.
+3,778,885 to 381,444 DL work units, below the fixed 524,288 bound as well as
+the per-class bound. On `ore_ont_5184` with shared switches, stored clauses
+also fall from 308,922 to 156,444 because stored ground pure top-universal
+units are omitted. Sixteen of the 18 development and ablated files still
+decline counting rooted saturation at the Nom rule of item 1283 and keep their
+Horn answers on the ordinary route.
 
-A separate diagnostic build bypasses item 1286's Horn share under
-`--rooted --no-counting` to expose rooted saturation on those files. Shared
-runs enable `SPARKLES_ROOTED_SHARED_FACTS`, `SPARKLES_ROOTED_MERGE`,
-`SPARKLES_ROOTED_EQ_SPLIT` and `SPARKLES_ROOTED_EQ_KNOWN`.
+A separate pair of diagnostic release binaries built from base `99691a71`
+(`crates` tree `f71487c9`) and change `53a8692b` (`crates` tree `a2dea22e`)
+patches `crates/sparkles-owl/src/classify/mod.rs` to bypass item 1286's two
+Horn-share routing checks (`horn_keeps_share` in `Saturation::build` and
+`share` in `Saturation::run`) when `LANE_PRE1286=1` is set. Both diagnostic
+arms run with `--rooted --no-counting`, a 120-second external timeout, either
+`--dl-work 524288` or the default per-class work bound, and `--threads 1` or
+`--threads 4 --eager`. Shared runs enable the same four environment switches as
+above.
 
-| File | Bound and configuration | Base conclusions | Change conclusions | Left-out axioms | HermiT missing / extra |
+| File | Bound and configuration | Base DL work units | Change DL work units | Left-out axioms | HermiT missing / extra |
 |---|---|---:|---:|---:|---|
 | `ore_ont_10006` | 524,288, stock, 1 thread | Work bound | 432,512 | 2 | 0 / 0 |
 | `ore_ont_10006` | 524,288, shared, 1 thread | Work bound | 412,093 | 2 | 0 / 0 |
@@ -538,8 +560,8 @@ runs enable `SPARKLES_ROOTED_SHARED_FACTS`, `SPARKLES_ROOTED_MERGE`,
 | `ore_ont_10362` | 524,288, stock, 1 thread | 3,273 | 2,532 | 1 | 0 / 0 |
 | `ore_ont_3250` | 524,288, shared, 1 thread | 1,546 | 1,344 | 15 | 17 / 0 |
 
-`ore_ont_10006` and ablated `ore_ont_5502` now finish below 524,288
-conclusions even with all opt-in rooted switches off and match HermiT's exact
+`ore_ont_10006` and ablated `ore_ont_5502` now finish below 524,288 DL work
+units even with all opt-in rooted switches off and match HermiT's exact
 taxonomies. `ore_ont_1673` now finishes under the per-class bound in stock
 one-thread and shared four-thread eager runs as well as shared one-thread runs,
 matching HermiT in each. Every checked HermiT comparison across all modes

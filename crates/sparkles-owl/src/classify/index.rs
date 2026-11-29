@@ -3913,31 +3913,83 @@ impl Index {
         ix.vals = it.copy_values()?;
         ix.numeric_ledger = it.ranges.ledger.clone();
         if let Some(d) = &ax.dl {
-            let dx = super::dl_rules::DlIx::new(d, &ax.disjoint, &ix, it.nodes.len());
-            ix.dl = Some(Box::new(dx));
-            if !d.irreflexive.is_empty() {
-                let count = ix.roles.sup.len();
-                let mut reads = 0usize;
-                let mut tick = |n: usize| {
-                    reads += n;
-                    if reads >= 128 {
-                        reads = 0;
-                        if stop() {
-                            return Err(Halt::Stopped);
-                        }
+            let mut dx = super::dl_rules::DlIx::new(d, &ax.disjoint, &ix, it.nodes.len());
+            let mut reads = 0usize;
+            let mut tick = |n: usize| {
+                reads += n;
+                if reads >= 128 {
+                    reads = 0;
+                    if stop() {
+                        return Err(Halt::Stopped);
                     }
-                    Ok(())
-                };
+                }
+                Ok(())
+            };
+            let halt = |e| match e {
+                super::Error::Memory { used, .. } => Halt::Memory(used),
+                _ => Halt::Stopped,
+            };
+            let mut retained_top = 0usize;
+            if dx.root.is_some() {
                 if stop() {
                     return Err(Halt::Stopped);
                 }
                 let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
-                let halt = |e| match e {
-                    super::Error::Memory { used, .. } => Halt::Memory(used),
-                    _ => Halt::Stopped,
-                };
+                let mut pair_budget = super::horn::PairBudget::new(limit, ax);
                 if charge.is_some() || limit.is_some() {
-                    let index_bytes = ix.bytes_poll(&mut tick)?.saturating_add(count);
+                    let base_index = ix
+                        .bytes_poll(&mut tick)?
+                        .checked_add(dx.bytes_poll(&mut tick)?)
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                    if let Some(g) = &mut charge {
+                        g.grow(base_index).map_err(halt)?;
+                    } else {
+                        pair_budget.init_baseline_poll(it, &mut tick)?;
+                        pair_budget.set_fixed(base_index);
+                        pair_budget.check(it, 0)?;
+                    }
+                }
+                let mut live_scratch = 0usize;
+                let mut admit = |bytes: usize, grow: bool| -> Result<(), Halt> {
+                    if bytes == 0 {
+                        return Ok(());
+                    }
+                    if grow {
+                        live_scratch = live_scratch
+                            .checked_add(bytes)
+                            .ok_or(Halt::Memory(usize::MAX))?;
+                        if let Some(g) = &mut charge {
+                            g.grow(bytes).map_err(halt)?;
+                        } else if pair_budget.is_bounded() {
+                            pair_budget.check(it, live_scratch)?;
+                        }
+                    } else {
+                        let drop_bytes = bytes.min(live_scratch);
+                        live_scratch -= drop_bytes;
+                        if let Some(g) = &mut charge {
+                            g.release(drop_bytes);
+                        }
+                    }
+                    Ok(())
+                };
+                let retained = dx.build_top_universals(&ix, &mut tick, &mut admit)?;
+                if let Some(g) = charge {
+                    g.commit_retained(retained).map_err(halt)?;
+                    retained_top = retained;
+                }
+            }
+            ix.dl = Some(Box::new(dx));
+            if !d.irreflexive.is_empty() {
+                let count = ix.roles.sup.len();
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+                if charge.is_some() || limit.is_some() {
+                    let index_bytes = ix
+                        .bytes_poll(&mut tick)?
+                        .saturating_sub(retained_top)
+                        .saturating_add(count);
                     if let Some(g) = &mut charge {
                         g.grow(index_bytes).map_err(halt)?;
                     } else {
