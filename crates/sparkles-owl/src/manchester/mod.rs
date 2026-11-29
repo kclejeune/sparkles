@@ -441,13 +441,54 @@ impl Vocabulary {
         o: &Ontology,
         prefixes: impl IntoIterator<Item = (P, N)>,
     ) -> Vocabulary {
-        let mut v = Vocabulary::new(prefixes);
+        match Vocabulary::try_of_ontology(
+            o,
+            prefixes,
+            || Ok::<(), std::convert::Infallible>(()),
+            |_| Ok(()),
+        ) {
+            Ok(v) => v,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Like [`Vocabulary::of_ontology`], polling `check` for deadlines/cancellation and
+    /// admitting estimated memory growth via `admit` as prefixes, entities and labels are
+    /// indexed.
+    pub fn try_of_ontology<P: Into<String>, N: Into<String>, E>(
+        o: &Ontology,
+        prefixes: impl IntoIterator<Item = (P, N)>,
+        mut check: impl FnMut() -> Result<(), E>,
+        mut admit: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Vocabulary, E> {
+        check()?;
+        admit(512)?;
+        let mut v = Vocabulary::new(std::iter::empty::<(String, String)>());
+        for (i, (p, n)) in prefixes.into_iter().enumerate() {
+            if i & 255 == 0 {
+                check()?;
+            }
+            let p = p.into();
+            let n = n.into();
+            admit((p.len().saturating_add(n.len()).saturating_add(64)) as u64)?;
+            v.add_prefix(p, n);
+        }
+        let mut step = 0usize;
         for k in EntityKind::ALL {
             for e in o.entities(k) {
+                if step & 255 == 0 {
+                    check()?;
+                }
+                step = step.wrapping_add(1);
+                let len = e.iri().as_str().len();
+                admit((len.saturating_mul(4).saturating_add(256)) as u64)?;
                 v.add_entity(e);
             }
         }
-        for ax in o.axiom_set() {
+        for (i, ax) in o.axiom_set().enumerate() {
+            if i & 255 == 0 {
+                check()?;
+            }
             if let AxiomKind::AnnotationAssertion(
                 p,
                 AnnotationSubject::Iri(s),
@@ -455,10 +496,17 @@ impl Vocabulary {
             ) = &ax.kind
                 && LABEL_PROPERTIES.contains(&p.as_str())
             {
+                let bytes = s
+                    .as_str()
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(l.value().len().saturating_mul(2))
+                    .saturating_add(128);
+                admit(bytes as u64)?;
                 v.add_label(s.as_str(), l.value());
             }
         }
-        v
+        Ok(v)
     }
 
     fn kind(&mut self, iri: &str, k: EntityKind) {

@@ -421,6 +421,28 @@ async fn classify_read_write_preview_and_permissions() {
         .await;
     assert_eq!(preview["dryRun"], true, "{preview}");
     assert_eq!(preview["wouldCommit"], true, "{preview}");
+    assert!(
+        !preview["changes"]["quads"].as_array().unwrap().is_empty(),
+        "{preview}"
+    );
+    assert_eq!(head(&server, "t"), before);
+
+    // stale ifHead on dryRun reports outcome: precondition-failed in the preview
+    let stale_preview = c3
+        .structured(
+            "ontology_classify",
+            json!({
+                "target": "http://ex.org/inferred",
+                "dryRun": true,
+                "ifHead": before + 10,
+            }),
+        )
+        .await;
+    assert_eq!(stale_preview["dryRun"], true, "{stale_preview}");
+    assert_eq!(
+        stale_preview["outcome"], "precondition-failed",
+        "{stale_preview}"
+    );
     assert_eq!(head(&server, "t"), before);
 
     // stale ifHead refuses the write
@@ -435,7 +457,7 @@ async fn classify_read_write_preview_and_permissions() {
         .await;
     assert_eq!(e["code"], "precondition-failed", "{e}");
 
-    // real taxonomy write commits into target graph
+    // real taxonomy write commits into target graph and exposes both source and write commit IDs
     let written = c3
         .structured(
             "ontology_classify",
@@ -446,11 +468,62 @@ async fn classify_read_write_preview_and_permissions() {
             }),
         )
         .await;
+    assert_eq!(written["commit"], before, "{written}");
     assert_eq!(written["written"]["committed"], true, "{written}");
+    assert_eq!(written["written"]["commit"], before + 1, "{written}");
     assert!(
         written["written"]["added"].as_u64().unwrap_or(0) > 0,
         "{written}"
     );
+    assert_eq!(head(&server, "t"), before + 1);
+
+    // verify target graph actually contains the inferred Nucleus subClassOf CellPart triple
+    let listed = c3
+        .structured(
+            "ontology_axioms",
+            json!({
+                "graph": "http://ex.org/inferred",
+                "imports": false,
+                "type": "SubClassOf",
+            }),
+        )
+        .await;
+    assert!(
+        listed
+            .to_string()
+            .contains("SubClassOf(ex:Nucleus ex:CellPart)"),
+        "{listed}"
+    );
+
+    // caller with dataset Write on Patch only (no Update endpoint grant) is refused with 403
+    let patch_only_access = crate::auth::Access::of(crate::auth::Grants {
+        restricted: vec![crate::auth::Restricted {
+            dataset: "t".into(),
+            level: crate::auth::Level::Write,
+            graphs: None,
+            endpoints: Some(vec![crate::auth::Endpoint::Patch]),
+            lifts: Vec::new(),
+            branches: None,
+            server_models: false,
+            views: Vec::new(),
+        }],
+        ..Default::default()
+    });
+    let patch_only = crate::auth::Principal::new(
+        crate::auth::Kind::User,
+        "patch-only",
+        crate::auth::Scheme::Basic,
+        patch_only_access,
+    );
+    let err = call_as(
+        &server,
+        patch_only,
+        "ontology_classify",
+        json!({"target": "http://ex.org/inferred2"}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code.as_ref(), "forbidden");
+    assert_eq!(err.status, 403);
     assert_eq!(head(&server, "t"), before + 1);
 }
 
@@ -718,4 +791,496 @@ fn classify_dl_query_and_parse_respect_graph_visibility() {
     )
     .unwrap_err();
     assert_eq!(write_err.status, 403, "{write_err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn classify_write_returns_compact_receipt_under_small_max_bytes() {
+    let server = writable_with(
+        McpConfig {
+            allow_update: true,
+            max_bytes: 1024,
+            ..McpConfig::default()
+        },
+        EL_ONTO,
+    );
+    let mut c = Client::start(server.clone());
+    let before = head(&server, "t");
+    // A dryRun with many changes that overflows max_bytes refuses cleanly without changing head
+    let (_, e) = c
+        .error(
+            "ontology_classify",
+            json!({
+                "target": "http://ex.org/inferred",
+                "dryRun": true,
+                "changes": 50,
+            }),
+        )
+        .await;
+    assert_eq!(e["code"], "budget-result-bytes", "{e}");
+    assert_eq!(head(&server, "t"), before);
+
+    // A real commit whose full body + nodes exceeds 1024 bytes still succeeds with a compact receipt
+    let out = c
+        .structured(
+            "ontology_classify",
+            json!({
+                "target": "http://ex.org/inferred",
+                "nodes": true,
+                "message": "compact receipt write",
+            }),
+        )
+        .await;
+    assert_eq!(out["truncated"], true, "{out}");
+    assert_eq!(out["commit"], before, "{out}");
+    assert_eq!(out["written"]["committed"], true, "{out}");
+    assert_eq!(out["written"]["commit"], before + 1, "{out}");
+    assert_eq!(head(&server, "t"), before + 1);
+    assert!(
+        serde_json::to_vec(&out).unwrap().len() <= 1024,
+        "compact receipt exceeded 1024 bytes: {out}"
+    );
+}
+
+#[test]
+fn mcp_ontology_tools_respect_import_map_and_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = McpConfig {
+        allow_update: true,
+        ..McpConfig::default()
+    };
+    let mut st = AppState::new(dir.path(), StoreOptions::default(), cfg.max_timeout).unwrap();
+    st.read_only = false;
+    let st = Arc::new(st);
+    let ds = st.attach("t", DbType::Mem, None).unwrap();
+    ds.store.set_prefix("ex", "http://ex.org/").unwrap();
+    ds.dataset
+        .update(
+            "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             PREFIX ex: <http://ex.org/>
+             INSERT DATA {
+               ex:main a owl:Ontology ; owl:imports <http://ex.org/upper> .
+               ex:A a owl:Class . ex:B a owl:Class .
+               ex:A rdfs:subClassOf ex:B .
+               GRAPH <urn:g:upper> {
+                 ex:Upper a owl:Class .
+                 ex:B rdfs:subClassOf ex:Upper .
+               }
+             }",
+        )
+        .unwrap();
+    crate::assist::write_file(
+        &st,
+        &ds,
+        "ontology-imports.json",
+        &json!({
+            "map": {
+                "http://ex.org/upper": { "graph": "urn:g:upper", "source": "manual" }
+            }
+        }),
+    )
+    .unwrap();
+    let server = McpServer::new(st, cfg);
+
+    // classify resolves mapped import urn:g:upper
+    let cls = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_classify",
+        json!({"about": "ex:A"}),
+    )
+    .unwrap();
+    let supers: Vec<&str> = cls["class"]["superClasses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(supers.contains(&"http://ex.org/Upper"), "{cls}");
+
+    // dl_query and parse resolve names declared only in the mapped import
+    let dl = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_dl_query",
+        json!({"expression": "Upper", "answers": ["subclasses"]}),
+    )
+    .unwrap();
+    assert!(dl.to_string().contains("http://ex.org/A"), "{dl}");
+
+    let parsed = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "Upper"}),
+    )
+    .unwrap();
+    assert_eq!(parsed["value"], "http://ex.org/Upper", "{parsed}");
+
+    // ontology_axioms also resolves the mapped import
+    let axioms = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_axioms",
+        json!({"about": "http://ex.org/Upper"}),
+    )
+    .unwrap();
+    assert!(axioms["total"].as_u64().unwrap_or(0) >= 1, "{axioms}");
+
+    // target overlapping the mapped imported graph is refused
+    let overlap = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_classify",
+        json!({"target": "urn:g:upper"}),
+    )
+    .unwrap_err();
+    assert_eq!(overlap.code.as_ref(), "bad-argument", "{overlap:?}");
+
+    // imports: false skips the mapped import
+    let no_imp = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_classify",
+        json!({"about": "ex:A", "imports": false}),
+    )
+    .unwrap();
+    assert!(
+        !no_imp.to_string().contains("http://ex.org/Upper"),
+        "{no_imp}"
+    );
+
+    // caller who cannot read urn:g:upper does not see Upper
+    let hidden = crate::auth::Principal::local().hiding_graphs(&["urn:g:upper".into()]);
+    let masked = call_as(
+        &server,
+        hidden.clone(),
+        "ontology_classify",
+        json!({"about": "ex:A"}),
+    )
+    .unwrap();
+    assert!(
+        !masked.to_string().contains("http://ex.org/Upper"),
+        "{masked}"
+    );
+    let masked_parse =
+        call_as(&server, hidden, "ontology_parse", json!({"text": "Upper"})).unwrap_err();
+    assert_eq!(masked_parse.code.as_ref(), "invalid-manchester");
+}
+
+fn check_schema(value: &Value, schema: &Value, path: &str) {
+    if let Some(ty) = schema.get("type") {
+        let actual = match value {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        let allowed: Vec<&str> = match ty {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let ok = allowed.contains(&actual) || (actual == "integer" && allowed.contains(&"number"));
+        assert!(
+            ok,
+            "{path}: expected type {allowed:?}, got {actual} ({value})"
+        );
+    }
+    if let Some(en) = schema.get("enum").and_then(Value::as_array) {
+        assert!(en.contains(value), "{path}: {value} not in enum {en:?}");
+    }
+    if let Some(obj) = value.as_object() {
+        if let Some(req) = schema.get("required").and_then(Value::as_array) {
+            for k in req.iter().filter_map(Value::as_str) {
+                assert!(
+                    obj.contains_key(k),
+                    "{path}: missing required key '{k}' in {value}"
+                );
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            for (k, v) in obj {
+                if let Some(sub) = props.get(k) {
+                    check_schema(v, sub, &format!("{path}.{k}"));
+                }
+            }
+        }
+    }
+    if let Some(arr) = value.as_array()
+        && let Some(items) = schema.get("items")
+    {
+        for (i, item) in arr.iter().enumerate() {
+            check_schema(item, items, &format!("{path}[{i}]"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ontology_outputs_match_declared_output_schemas() {
+    let cfg = McpConfig {
+        allow_update: true,
+        ..McpConfig::default()
+    };
+    let server = writable_with(cfg.clone(), EL_ONTO);
+    let mut c = Client::start(server);
+
+    let cls_schema = super::super::ontology::classify_tool_def(&cfg)
+        .output
+        .unwrap();
+    let dl_schema = super::super::ontology::dl_query_tool_def(&cfg)
+        .output
+        .unwrap();
+    let parse_schema = super::super::ontology::parse_tool_def(&cfg).output.unwrap();
+
+    // classify normal + dry-run with graph changes
+    let cls = c
+        .structured(
+            "ontology_classify",
+            json!({"nodes": true, "about": "ex:Nucleus"}),
+        )
+        .await;
+    check_schema(&cls, &cls_schema, "classify");
+
+    let dry = c
+        .structured(
+            "ontology_classify",
+            json!({"target": "http://ex.org/inferred", "dryRun": true, "changes": 5}),
+        )
+        .await;
+    check_schema(&dry, &cls_schema, "classify.dryRun");
+
+    // dl_query named class (expression.json is string), complex expression (object), and RL (nulls)
+    let dl_named = c
+        .structured("ontology_dl_query", json!({"expression": "Cell"}))
+        .await;
+    assert!(dl_named["expression"]["json"].is_string(), "{dl_named}");
+    check_schema(&dl_named, &dl_schema, "dl_query.named");
+
+    let dl_complex = c
+        .structured(
+            "ontology_dl_query",
+            json!({"expression": "partOf some Cell"}),
+        )
+        .await;
+    assert!(dl_complex["expression"]["json"].is_object(), "{dl_complex}");
+    check_schema(&dl_complex, &dl_schema, "dl_query.complex");
+
+    let dl_rl = c
+        .structured(
+            "ontology_dl_query",
+            json!({"expression": "CellPart", "reasoning": "rl"}),
+        )
+        .await;
+    assert!(dl_rl["satisfiable"].is_null(), "{dl_rl}");
+    assert!(dl_rl["consistent"].is_null(), "{dl_rl}");
+    check_schema(&dl_rl, &dl_schema, "dl_query.rl");
+
+    // ontology_parse for every `as` production
+    for (as_, text) in [
+        ("classExpression", "partOf some Cell"),
+        ("dataRange", "xsd:integer"),
+        ("individual", "n1"),
+        ("literal", "\"hello\""),
+        ("axiom", "Nucleus SubClassOf CellPart"),
+    ] {
+        let p = c
+            .structured("ontology_parse", json!({"text": text, "as": as_}))
+            .await;
+        check_schema(&p, &parse_schema, &format!("parse.{as_}"));
+    }
+}
+
+#[test]
+fn classify_conflict_returns_409_and_preserves_head() {
+    let server = writable_with(
+        McpConfig {
+            allow_update: true,
+            ..McpConfig::default()
+        },
+        EL_ONTO,
+    );
+    let ds = server.state.get("t").unwrap();
+    // Target graph declares a PROV-O property as ObjectProperty -> taxonomy provenance conflict
+    ds.dataset
+        .update(
+            "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             INSERT DATA {
+               GRAPH <http://ex.org/inferred> {
+                 <http://www.w3.org/ns/prov#wasGeneratedBy> a owl:ObjectProperty .
+               }
+             }",
+        )
+        .unwrap();
+    let before = head(&server, "t");
+    let err = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_classify",
+        json!({"target": "http://ex.org/inferred"}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code.as_ref(), "conflict", "{err:?}");
+    assert_eq!(err.status, 409, "{err:?}");
+    assert_eq!(head(&server, "t"), before);
+}
+
+#[test]
+fn manchester_diagnostics_utf16_ambiguity_and_byte_budget() {
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         ex:Emoji a owl:Class ; rdfs:label \"😀\" .\n\
+         ex:A1 a owl:Class ; rdfs:label \"Ambig\" .\n\
+         ex:A2 a owl:Class ; rdfs:label \"Ambig\" .\n",
+    );
+    for i in 0..40 {
+        ttl.push_str(&format!(
+            "ex:Dup{i:02} a owl:Class ; rdfs:label \"Dup\" .\n"
+        ));
+    }
+    let server = writable_with(
+        McpConfig {
+            max_bytes: 1024,
+            ..McpConfig::default()
+        },
+        &ttl,
+    );
+
+    // Non-BMP character before ambiguous token: `'😀' and Ambig` ->
+    // `'`(1) + `😀`(2 UTF-16 code units) + `'`(1) + ` and `(5) = 9, so Ambig is at 9..14
+    let err2 = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "'😀' and Ambig"}),
+    )
+    .unwrap_err();
+    let data2 = err2.data.as_ref().unwrap();
+    assert_eq!(data2["reason"], "ambiguous", "{data2}");
+    assert_eq!(data2["start"], 9, "{data2}");
+    assert_eq!(data2["end"], 14, "{data2}");
+    assert_eq!(data2["candidates"].as_array().unwrap().len(), 2, "{data2}");
+
+    // Many-candidate ambiguity is bounded to max_bytes (1024) while keeping reason and span
+    let many = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "Dup"}),
+    )
+    .unwrap_err();
+    assert_eq!(many.code.as_ref(), "invalid-manchester");
+    let meta_len = serde_json::to_vec(&many.meta()).unwrap().len();
+    assert!(
+        many.text().len() + meta_len <= 1024,
+        "oversized diagnostic: text={} meta={meta_len}",
+        many.text().len()
+    );
+    let mdata = many.data.as_ref().unwrap();
+    assert_eq!(mdata["reason"], "ambiguous", "{mdata}");
+    assert_eq!(mdata["start"], 0, "{mdata}");
+    assert_eq!(mdata["end"], 3, "{mdata}");
+    assert_eq!(mdata["candidatesTruncated"], true, "{mdata}");
+    assert_eq!(mdata["candidateCount"], 40, "{mdata}");
+
+    // dl_query exceeding max_bytes refuses with budget-result-bytes
+    let dl_big = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_dl_query",
+        json!({"expression": "owl:Thing", "answers": ["subclasses"]}),
+    )
+    .unwrap_err();
+    assert_eq!(dl_big.code.as_ref(), "budget-result-bytes", "{dl_big:?}");
+}
+
+#[test]
+fn warm_cache_memory_budget_timeout_and_cancellation() {
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n",
+    );
+    for i in 0..30 {
+        ttl.push_str(&format!(
+            "ex:Class{i:02} a owl:Class ; rdfs:label \"Class number {i:02}\" .\n"
+        ));
+    }
+    // Warm the ontology cache first on a server with a normal memory budget
+    let server = writable_with(McpConfig::default(), &ttl);
+    let ok = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "Class00"}),
+    )
+    .unwrap();
+    assert_eq!(ok["value"], "http://ex.org/Class00");
+
+    // 1) Cancellation on a warm cached ontology is caught before returning
+    let cancelled_call = Call {
+        arrived: std::time::Instant::now(),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        request_id: "cancel-test".into(),
+        principal: crate::auth::Principal::local(),
+        headers: None,
+        held: None,
+        grant: None,
+        preparation: None,
+    };
+    let cancel_err = super::super::tools::run(
+        &server,
+        "ontology_parse",
+        json!({"text": "Class00"}).as_object().unwrap().clone(),
+        &cancelled_call,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(cancel_err.code.as_ref(), "internal", "{cancel_err:?}");
+
+    // 2) Expired deadline on a warm cached ontology returns timeout
+    let expired_call = Call {
+        arrived: std::time::Instant::now() - std::time::Duration::from_secs(60),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        request_id: "timeout-test".into(),
+        principal: crate::auth::Principal::local(),
+        headers: None,
+        held: None,
+        grant: None,
+        preparation: None,
+    };
+    let timeout_err = super::super::tools::run(
+        &server,
+        "ontology_dl_query",
+        json!({"expression": "Class00"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        &expired_call,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(timeout_err.code.as_ref(), "timeout", "{timeout_err:?}");
+
+    // 3) Tight memory budget on a warm cached ontology refuses vocabulary construction
+    let tight_server = McpServer::new(
+        server.state.clone(),
+        McpConfig {
+            query_memory_bytes: Some(256),
+            ..McpConfig::default()
+        },
+    );
+    let mem_err = call_as(
+        &tight_server,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "Class00"}),
+    )
+    .unwrap_err();
+    assert_eq!(mem_err.code.as_ref(), "budget-memory", "{mem_err:?}");
 }

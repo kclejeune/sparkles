@@ -2194,10 +2194,91 @@ fn dl_query_and_parse_local_and_file() {
         "SubClassOf(:Professor ObjectSomeValuesFrom(:teaches :Course))"
     );
 
-    // invalid Manchester fails with non-zero status
+    // invalid Manchester fails with non-zero status and prints reason and span
     let o = sparkles(dir, &["ontology", "parse", "NoSuchClass", "--loc", "db"]);
     assert_ne!(o.status.code(), Some(0));
-    assert!(err(&o).contains("NoSuchClass"), "{}", err(&o));
+    let e = err(&o);
+    assert!(e.contains("NoSuchClass"), "{e}");
+    assert!(e.contains("reason: unknown"), "{e}");
+    assert!(e.contains("span: 0..11"), "{e}");
+
+    // invalid Manchester with --format json prints structured error JSON
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "parse",
+            "NoSuchClass",
+            "--loc",
+            "db",
+            "--format",
+            "json",
+        ],
+    );
+    assert_ne!(o.status.code(), Some(0));
+    let e = err(&o);
+    assert!(e.contains("\"code\": \"invalid-manchester\""), "{e}");
+    assert!(e.contains("\"reason\": \"unknown\""), "{e}");
+
+    // --file works even when SPARKLES_SERVER is set in the environment
+    let o = Command::new(BIN)
+        .args([
+            "ontology",
+            "parse",
+            "teaches some Course",
+            "--file",
+            "onto.ttl",
+            "--format",
+            "ofn",
+        ])
+        .current_dir(dir)
+        .env("SPARKLES_SERVER", "http://127.0.0.1:9")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert_eq!(out(&o).trim(), "ObjectSomeValuesFrom(:teaches :Course)");
+
+    // out-of-range --timeout returns a clean argument error instead of panicking
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "dl-query",
+            "teaches some Course",
+            "--loc",
+            "db",
+            "--timeout",
+            "1e30",
+        ],
+    );
+    assert_ne!(o.status.code(), Some(0));
+    assert!(err(&o).contains("out of range"), "{}", err(&o));
+
+    // --reasoning rl text output reports unknown satisfiability/consistency explicitly
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "dl-query",
+            "Professor",
+            "--loc",
+            "db",
+            "--reasoning",
+            "rl",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(
+        s.contains("status:     satisfiability unknown, consistency unknown"),
+        "{s}"
+    );
+
+    // unsatisfiable class expression reports unsatisfiable, consistent
+    let o = sparkles(dir, &["ontology", "dl-query", "owl:Nothing", "--loc", "db"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let s = out(&o);
+    assert!(s.contains("status:     unsatisfiable, consistent"), "{s}");
 
     // dl-query in Manchester syntax against local database (json and text)
     let o = sparkles(

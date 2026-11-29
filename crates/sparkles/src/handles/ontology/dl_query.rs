@@ -364,6 +364,28 @@ impl Ontologies {
         Vocabulary::of_ontology(&o.ontology, self.ds.prefixes())
     }
 
+    /// Build [`vocabulary`](Self::vocabulary) under `opts`'s memory budget, deadline and
+    /// cancellation token.
+    pub fn vocabulary_admitted(&self, o: &Opened, opts: &QueryOptions) -> Result<Vocabulary> {
+        self.vocabulary_with_memory(o, opts).map(|(v, _)| v)
+    }
+
+    fn vocabulary_with_memory(
+        &self,
+        o: &Opened,
+        opts: &QueryOptions,
+    ) -> Result<(Vocabulary, Memory)> {
+        check(opts)?;
+        let mut mem = Memory::query(opts);
+        let v = Vocabulary::try_of_ontology(
+            &o.ontology,
+            self.ds.prefixes(),
+            || check(opts),
+            |bytes| mem.grow(bytes),
+        )?;
+        Ok((v, mem))
+    }
+
     /// Read Manchester `text` as `what` against the ontology `o` (spec U12). A text
     /// that does not parse is an [`Error::Component`] of the `owl` component with the
     /// code `invalid-manchester`, whose source is the [`manchester::Error`] with its
@@ -383,11 +405,27 @@ impl Ontologies {
         what: What,
         opts: &QueryOptions,
     ) -> Result<Parsed> {
-        let mut v = self.vocabulary(o);
+        self.parse_manchester_with_vocabulary(o, text, what, opts)
+            .map(|(p, _)| p)
+    }
+
+    /// Like [`parse_manchester`](Self::parse_manchester), returning the admitted
+    /// [`Vocabulary`] built for parsing so callers can reuse it for rendering without
+    /// rebuilding the vocabulary a second time.
+    pub fn parse_manchester_with_vocabulary(
+        &self,
+        o: &Opened,
+        text: &str,
+        what: What,
+        opts: &QueryOptions,
+    ) -> Result<(Parsed, Vocabulary)> {
+        let (mut v, mut mem) = self.vocabulary_with_memory(o, opts)?;
+        mem.grow((text.len().saturating_mul(8).saturating_add(256)) as u64)?;
         let mut tries = 0;
         loop {
+            check(opts)?;
             let e = match manchester::parse(text, what, &v) {
-                Ok(p) => return Ok(p),
+                Ok(p) => return Ok((p, v)),
                 Err(e) => e,
             };
             // an unknown name, or a known one of another kind, such as an individual
@@ -426,6 +464,8 @@ impl Ontologies {
                 return Err(manchester_error(e, text));
             }
             for ent in found {
+                let len = ent.iri().as_str().len();
+                mem.grow((len.saturating_mul(4).saturating_add(256)) as u64)?;
                 v.add_entity(ent);
             }
         }

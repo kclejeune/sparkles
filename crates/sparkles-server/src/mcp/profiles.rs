@@ -40,7 +40,6 @@ pub const PROFILES: &[Profile] = &[
             "share_query",
             "explain_inference",
             "graphql_query",
-            "ontology_classify",
             "ontology_dl_query",
             "ontology_parse",
         ],

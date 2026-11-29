@@ -54,6 +54,12 @@ pub(super) use imports::{
     catalog as imports_catalog, fetch as imports_fetch, get_map as imports_get,
     patch_map as imports_patch,
 };
+pub(crate) fn import_targets(
+    st: &AppState,
+    ds: &Arc<Dataset>,
+) -> sparkles_reasoner::inputs::ImportTargets {
+    imports::targets(st, ds)
+}
 mod patterns;
 pub(super) use patterns::{apply as patterns_apply, preview as patterns_preview};
 

@@ -173,7 +173,7 @@ pub enum OntologyCmd {
         /// The class expression to query
         expression: String,
         /// An ontology file to query without a database
-        #[arg(long, conflicts_with_all = ["loc", "server"])]
+        #[arg(long)]
         file: Option<PathBuf>,
         #[command(flatten)]
         at: Target,
@@ -212,7 +212,7 @@ pub enum OntologyCmd {
         /// The Manchester syntax text to parse
         text: String,
         /// An ontology file providing vocabulary and prefixes without a database
-        #[arg(long, conflicts_with_all = ["loc", "server"])]
+        #[arg(long)]
         file: Option<PathBuf>,
         #[command(flatten)]
         at: Target,
@@ -534,15 +534,11 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             if partial && target.is_some() {
                 bail!("--target writes a complete taxonomy: leave out --partial");
             }
-            if let Some(t) = timeout
-                && !(t.is_finite() && t > 0.0)
-            {
-                bail!("--timeout: a positive number of seconds");
-            }
+            let timeout_dur = checked_timeout(timeout)?;
             let expansion = sparkles::handles::ontology::wire::expansion_of(Some(&expansion))
                 .map_err(|e| anyhow::anyhow!("--{e}"))?;
             let qopts = sparkles::sparql::QueryOptions {
-                timeout: timeout.map(std::time::Duration::from_secs_f64),
+                timeout: timeout_dur,
                 ..Default::default()
             };
             let about = about
@@ -718,11 +714,13 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             if !["manchester", "functional", "json"].contains(&syntax.as_str()) {
                 bail!("unknown --syntax {syntax}: manchester, functional or json");
             }
-            if let Some(t) = timeout
-                && !(t.is_finite() && t > 0.0)
-            {
-                bail!("--timeout: a positive number of seconds");
+            if file.is_some() && at.loc.is_some() {
+                bail!("query a --file or a database (--loc), not both");
             }
+            if file.is_some() && at.dataset.is_some() {
+                bail!("query a --file or a dataset on --server, not both");
+            }
+            let timeout_dur = checked_timeout(timeout)?;
             let expr_val = if syntax == "json" {
                 let v: J = serde_json::from_str(&expression)
                     .context("EXPRESSION: invalid JSON class expression")?;
@@ -751,7 +749,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 wire.insert("maxDerived".into(), json!(m));
             }
             let qopts = sparkles::sparql::QueryOptions {
-                timeout: timeout.map(std::time::Duration::from_secs_f64),
+                timeout: timeout_dur,
                 ..Default::default()
             };
             let run_local = |ds: &sparkles::Dataset, name: &str| -> Result<J> {
@@ -761,14 +759,21 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 let opts = handle.anchored(&qopts)?;
                 let opened = handle.open(&req, &opts)?;
                 let prefixes: Vec<(String, String)> = ds.prefixes().into_iter().collect();
-                let q = onto::wire::dl_expression(&handle, &opened, &wire, q, &prefixes, &opts)?;
+                let (q, parsed_vocab) = onto::wire::dl_expression_with_vocabulary(
+                    &handle, &opened, &wire, q, &prefixes, &opts,
+                )
+                .map_err(|e| format_manchester_cli_err(e, &format))?;
                 let out = handle.dl_query_opened_admitted(opened, &req, &q, &opts)?;
+                let vocab = match parsed_vocab {
+                    Some(v) => v,
+                    None => handle.vocabulary_admitted(&out.opened, &opts)?,
+                };
                 Ok(onto::wire::dl_query_body(
                     name,
                     &out,
                     &req,
                     &renderer(ds),
-                    &handle.vocabulary(&out.opened),
+                    &vocab,
                     limit,
                 ))
             };
@@ -809,6 +814,12 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             if !["text", "ofn", "omn", "json"].contains(&format.as_str()) {
                 bail!("unknown --format {format}: text, ofn, omn or json");
             }
+            if file.is_some() && at.loc.is_some() {
+                bail!("parse against a --file or a database (--loc), not both");
+            }
+            if file.is_some() && at.dataset.is_some() {
+                bail!("parse against a --file or a dataset on --server, not both");
+            }
             let what = onto::wire::what_of(Some(&as_))?;
             let run_local = |ds: &sparkles::Dataset, name: &str| -> Result<J> {
                 let req = read.request()?;
@@ -816,13 +827,15 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 let qopts = sparkles::sparql::QueryOptions::default();
                 let opts = handle.anchored(&qopts)?;
                 let opened = handle.open(&req, &opts)?;
-                let parsed = handle.parse_manchester(&opened, &text, what, &opts)?;
+                let (parsed, vocab) = handle
+                    .parse_manchester_with_vocabulary(&opened, &text, what, &opts)
+                    .map_err(|e| format_manchester_cli_err(e, &format))?;
                 Ok(onto::wire::parse_body(
                     name,
                     &opened,
                     &req,
                     &renderer(ds),
-                    &handle.vocabulary(&opened),
+                    &vocab,
                     what,
                     &parsed,
                 ))
@@ -1143,6 +1156,53 @@ fn load_file_dataset(f: &Path) -> Result<sparkles::Dataset> {
         .load(&[source])
         .with_context(|| format!("cannot read {}", f.display()))?;
     Ok(ds)
+}
+
+fn checked_timeout(timeout: Option<f64>) -> Result<Option<std::time::Duration>> {
+    match timeout {
+        None => Ok(None),
+        Some(t) if !(t.is_finite() && t > 0.0) => bail!("--timeout: a positive number of seconds"),
+        Some(t) => std::time::Duration::try_from_secs_f64(t)
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("--timeout: value out of range")),
+    }
+}
+
+fn format_manchester_cli_err(e: sparkles::Error, format: &str) -> anyhow::Error {
+    if let sparkles::Error::Component(c) = &e
+        && c.component == "owl"
+        && let Some(f) = c
+            .source
+            .as_ref()
+            .and_then(|s| s.downcast_ref::<onto::dl_query::ManchesterFailure>())
+    {
+        let j = f.json();
+        if format == "json" {
+            return anyhow::anyhow!(
+                "{}",
+                serde_json::to_string_pretty(&j).unwrap_or_else(|_| j.to_string())
+            );
+        }
+        let reason = j["reason"].as_str().unwrap_or("syntax");
+        let start = j["start"].as_u64().unwrap_or(0);
+        let end = j["end"].as_u64().unwrap_or(start);
+        let mut msg = format!("{e} (reason: {reason}, span: {start}..{end})");
+        if let Some(cands) = j["candidates"].as_array().filter(|a| !a.is_empty()) {
+            let list: Vec<String> = cands
+                .iter()
+                .map(|c| {
+                    let iri = c["iri"].as_str().unwrap_or("");
+                    match c["label"].as_str() {
+                        Some(l) => format!("{iri} ({l})"),
+                        None => iri.to_string(),
+                    }
+                })
+                .collect();
+            msg.push_str(&format!("; candidates: {}", list.join(", ")));
+        }
+        return anyhow::anyhow!(msg);
+    }
+    e.into()
 }
 
 /// The axioms of JSON files, each a list of axioms or one axiom.
@@ -1514,15 +1574,15 @@ fn print_dl_query(j: &J, format: &str) -> Result<()> {
             }
             println!(
                 "status:     {}, {}",
-                if j["satisfiable"].as_bool() == Some(true) {
-                    "satisfiable"
-                } else {
-                    "unsatisfiable"
+                match j["satisfiable"].as_bool() {
+                    Some(true) => "satisfiable",
+                    Some(false) => "unsatisfiable",
+                    None => "satisfiability unknown",
                 },
-                if j["consistent"].as_bool() == Some(true) {
-                    "consistent"
-                } else {
-                    "inconsistent"
+                match j["consistent"].as_bool() {
+                    Some(true) => "consistent",
+                    Some(false) => "inconsistent",
+                    None => "consistency unknown",
                 },
             );
             for (key, label) in [

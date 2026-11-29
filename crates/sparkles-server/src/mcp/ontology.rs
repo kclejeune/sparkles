@@ -94,8 +94,11 @@ fn expand_iri(s: &str, prefix_map: &BTreeMap<String, String>) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
-/// The ontology the shared read arguments name.
+/// The ontology the shared read arguments name, including the dataset's configured
+/// import map and matching vocabulary-resource targets (spec U12, import resolution).
 fn ontology_request(
+    st: &crate::state::AppState,
+    ds: &std::sync::Arc<crate::state::Dataset>,
     graph: &Option<Value>,
     imports: Option<bool>,
     mode: Option<&str>,
@@ -129,27 +132,110 @@ fn ontology_request(
         req.mode = owl::Mode::parse(m)
             .ok_or_else(|| ToolError::bad_argument("mode: lenient or strict"))?;
     }
+    req.import_targets = crate::http::ontology::import_targets(st, ds);
     Ok(req)
 }
 
 /// The ontology the arguments name.
-fn request(a: &Args) -> Result<OntologyRequest, ToolError> {
-    ontology_request(&a.graph, a.imports, a.mode.as_deref())
+fn request(
+    st: &crate::state::AppState,
+    ds: &std::sync::Arc<crate::state::Dataset>,
+    a: &Args,
+) -> Result<OntologyRequest, ToolError> {
+    ontology_request(st, ds, &a.graph, a.imports, a.mode.as_deref())
 }
 
-/// Map ontology handle errors to structured MCP tool errors, preserving Manchester
-/// parse spans/candidates and strict classification refusal codes.
-fn ontology_tool_error(e: sparkles::Error, ctx: &ErrorContext) -> ToolError {
+/// Cap a `ManchesterFailure` tool error (text + structured metadata) to `max_bytes`
+/// while preserving `reason`, UTF-16 `start`/`end` offsets, and as many `candidates`
+/// as fit.
+fn bounded_manchester_error(
+    f: &onto::dl_query::ManchesterFailure,
+    raw_message: &str,
+    max_bytes: usize,
+) -> ToolError {
+    let full = f.json();
+    let full_err = ToolError::new("invalid-manchester", 400, raw_message).data(full.clone());
+    let fits = |err: &ToolError| {
+        let meta_len = serde_json::to_vec(&err.meta()).map_or(usize::MAX, |v| v.len());
+        err.text().len().saturating_add(meta_len) <= max_bytes
+    };
+    if fits(&full_err) {
+        return full_err;
+    }
+    let total_candidates = full
+        .get("candidates")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let reason = full
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("syntax");
+    let start = full.get("start").and_then(Value::as_u64).unwrap_or(0);
+    let end = full.get("end").and_then(Value::as_u64).unwrap_or(start);
+    let short_msg = if total_candidates > 0 {
+        format!("ambiguous Manchester name ({total_candidates} candidates) at {start}..{end}")
+    } else {
+        let limit = max_bytes / 6;
+        if raw_message.len() <= limit {
+            raw_message.to_string()
+        } else {
+            let mut cut = limit;
+            while cut > 0 && !raw_message.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!("{}…", &raw_message[..cut])
+        }
+    };
+    let make = |cands: Vec<Value>, truncated: bool| {
+        let mut d = json!({
+            "error": short_msg,
+            "code": "invalid-manchester",
+            "reason": reason,
+            "start": start,
+            "end": end,
+        });
+        if total_candidates > 0 {
+            d["candidates"] = Value::Array(cands);
+            d["candidateCount"] = json!(total_candidates);
+            if truncated {
+                d["candidatesTruncated"] = json!(true);
+            }
+        }
+        ToolError::new("invalid-manchester", 400, short_msg.clone()).data(d)
+    };
+    if let Some(all) = full.get("candidates").and_then(Value::as_array) {
+        let mut kept = Vec::new();
+        for c in all {
+            kept.push(c.clone());
+            let truncated = kept.len() < total_candidates;
+            if !fits(&make(kept.clone(), truncated)) {
+                kept.pop();
+                break;
+            }
+        }
+        let truncated = kept.len() < total_candidates;
+        let candidate_err = make(kept, truncated);
+        if fits(&candidate_err) {
+            return candidate_err;
+        }
+    }
+    make(Vec::new(), total_candidates > 0)
+}
+
+/// Map ontology handle errors to structured MCP tool errors, preserving bounded
+/// Manchester parse spans/candidates, taxonomy conflicts and strict refusal codes.
+fn ontology_tool_error(e: sparkles::Error, ctx: &ErrorContext, max_bytes: usize) -> ToolError {
     match e {
         sparkles::Error::Invalid(m) => ToolError::bad_argument(m),
         sparkles::Error::NotFound(m) => ToolError::new("not-found", 404, m),
+        sparkles::Error::Conflict(m) => ToolError::new("conflict", 409, m),
         sparkles::Error::Component(c) if c.component == "owl" => {
             if let Some(f) = c
                 .source
                 .as_ref()
                 .and_then(|s| s.downcast_ref::<onto::dl_query::ManchesterFailure>())
             {
-                ToolError::new("invalid-manchester", 400, c.message.clone()).data(f.json())
+                bounded_manchester_error(f, &c.message, max_bytes)
             } else {
                 ToolError::new(c.code.as_str(), 400, c.message.clone())
             }
@@ -157,11 +243,64 @@ fn ontology_tool_error(e: sparkles::Error, ctx: &ErrorContext) -> ToolError {
         sparkles::Error::Component(c) if c.component == "classifier" => {
             ToolError::new(c.code.as_str(), 422, c.message.clone())
         }
-        sparkles::Error::Component(c) if c.component == "reasoner" => {
+        sparkles::Error::Component(c)
+            if c.component == "reasoner"
+                && matches!(c.code.as_str(), "reasoning-budget" | "reasoning-rules") =>
+        {
             ToolError::new(c.code.as_str(), 422, c.message.clone())
         }
         e => ctx.engine(e),
     }
+}
+
+/// Compact taxonomy-write receipt returned when a committed classification body exceeds
+/// `--mcp-max-bytes`, so a completed commit is never reported as a budget failure.
+fn compact_classify_write_receipt(
+    name: &str,
+    c: &onto::classify::Classified,
+    w: &onto::EditOutcome,
+    req: &OntologyRequest,
+) -> Value {
+    use sparkles::owl::classify::Consistency;
+    let cl = &c.classification;
+    let t = &cl.taxonomy;
+    let consistency = match cl.consistency {
+        Consistency::Consistent => "consistent",
+        Consistency::Inconsistent => "inconsistent",
+        Consistency::Unknown => "unknown",
+    };
+    json!({
+        "dataset": name,
+        "commit": c.opened.snapshot.commit,
+        "mode": req.mode.as_str(),
+        "consistent": cl.consistent,
+        "consistency": consistency,
+        "complete": c.excluded.is_empty() && cl.complete,
+        "completeForTaken": cl.complete_for_taken,
+        "partial": !cl.complete_for_taken,
+        "tier": cl.stats.tier.as_str(),
+        "classes": t.classes().count(),
+        "nodeCount": t.nodes().len(),
+        "unsatisfiableCount": t.unsatisfiable().count(),
+        "incompleteCount": cl.incomplete.len(),
+        "excludedCount": c.excluded.len(),
+        "truncated": true,
+        "written": {
+            "committed": w.receipt.committed,
+            "commit": w.receipt.commit.seq,
+            "added": w.added,
+            "present": w.present,
+            "removed": w.removed,
+            "absent": [],
+            "declared": [],
+            "addedAxioms": [],
+            "removedAxioms": [],
+            "axiomsTruncated": true,
+            "inserted": w.inserted,
+            "deleted": w.deleted,
+            "kept": w.kept,
+        },
+    })
 }
 
 #[derive(Deserialize)]
@@ -257,11 +396,27 @@ fn text(s: &str) -> AnnotationValue {
 }
 
 impl Tools<'_> {
+    /// Result byte budget available to the structured body before `branches::name_branch`
+    /// injects `"branch":"<name>",` on non-main branches.
+    fn ontology_response_budget(&self) -> usize {
+        let overhead = self
+            .call
+            .principal
+            .branch
+            .as_deref()
+            .filter(|b| *b != sparkles::branch::MAIN)
+            .map_or(0, |b| {
+                // `,"branch":"..."`
+                serde_json::to_string(b).map_or(b.len() + 2, |s| s.len()) + 10
+            });
+        self.cfg().max_bytes.saturating_sub(overhead)
+    }
+
     pub(super) fn ontology_axioms(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         let a: Args = parse(args)?;
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
-        let req = request(&a)?;
+        let req = request(&self.server.state, &ds, &a)?;
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
@@ -624,13 +779,20 @@ impl Tools<'_> {
         let a: ClassifyArgs = parse(args)?;
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
-        let req = ontology_request(&a.graph, a.imports, a.mode.as_deref())?;
+        let req = ontology_request(
+            &self.server.state,
+            &ds,
+            &a.graph,
+            a.imports,
+            a.mode.as_deref(),
+        )?;
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let renderer = Renderer::new(prefix_map.clone());
         let deadline = self.call.arrived + timeout;
+        let max_bytes = self.ontology_response_budget();
 
         let limit = a.limit.unwrap_or(100);
         if limit == 0 || limit > MAX_LIST {
@@ -643,14 +805,14 @@ impl Tools<'_> {
             return Err(ToolError::bad_argument("threads must be from 0 to 1024"));
         }
         let expansion = onto::wire::expansion_of(a.expansion.as_deref())
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
         let projection = onto::wire::projection_of(a.projection.as_deref())
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
         let has_lang = a.lang.as_ref().is_some_and(|v| !v.is_null());
         let languages = if let Some(lang) = a.lang.as_ref().filter(|v| !v.is_null()) {
             let mut m = Map::new();
             m.insert("lang".into(), lang.clone());
-            onto::wire::languages_of(&m).map_err(|e| ontology_tool_error(e, &ctx))?
+            onto::wire::languages_of(&m).map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?
         } else {
             Vec::new()
         };
@@ -667,7 +829,7 @@ impl Tools<'_> {
             offset: a.offset.unwrap_or(0),
         };
         q.validate_projection(writes, false, has_lang)
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
 
         if !writes
             && (a.message.is_some()
@@ -761,7 +923,7 @@ impl Tools<'_> {
                     changes,
                     elapsed(),
                 );
-                evidence_bytes(&out, self.cfg().max_bytes, &ctx)?;
+                evidence_bytes(&out, max_bytes, &ctx)?;
                 return Ok(Outcome::Structured(out));
             }
             Err(sparkles::Error::Rejected(_)) if restricted => {
@@ -771,12 +933,21 @@ impl Tools<'_> {
                     "the taxonomy write does not conform to the dataset's validation guard; nothing was written",
                 ));
             }
-            Err(e) => return Err(ontology_tool_error(e, &ctx)),
+            Err(e) => return Err(ontology_tool_error(e, &ctx, max_bytes)),
             Ok(out) => out,
         };
-        let body = classify_body(&ds.name, &out, &req, &renderer, &q)
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
-        evidence_bytes(&body, self.cfg().max_bytes, &ctx)?;
+        let mut body = classify_body(&ds.name, &out, &req, &renderer, &q)
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
+        if let Some(w) = &out.written {
+            if let Some(written_obj) = body.get_mut("written").and_then(Value::as_object_mut) {
+                written_obj.insert("commit".into(), json!(w.receipt.commit.seq));
+            }
+            if evidence_bytes(&body, max_bytes, &ctx).is_err() {
+                body = compact_classify_write_receipt(&ds.name, &out, w, &req);
+            }
+        } else {
+            evidence_bytes(&body, max_bytes, &ctx)?;
+        }
         Ok(Outcome::Structured(body))
     }
 
@@ -784,13 +955,20 @@ impl Tools<'_> {
         let a: DlQueryArgs = parse(args)?;
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
-        let req = ontology_request(&a.graph, a.imports, a.mode.as_deref())?;
+        let req = ontology_request(
+            &self.server.state,
+            &ds,
+            &a.graph,
+            a.imports,
+            a.mode.as_deref(),
+        )?;
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let renderer = Renderer::new(prefix_map.clone());
         let deadline = self.call.arrived + timeout;
+        let max_bytes = self.ontology_response_budget();
 
         let limit = a.limit.unwrap_or(100);
         if limit == 0 || limit > MAX_LIST {
@@ -820,7 +998,7 @@ impl Tools<'_> {
             wire.insert("maxDerived".into(), json!(m));
         }
         let (q, limit) =
-            onto::wire::dl_query_of(&wire).map_err(|e| ontology_tool_error(e, &ctx))?;
+            onto::wire::dl_query_of(&wire).map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
 
         let opts = self
             .query_options(&ds.name, Endpoint::Query, false, deadline, &prefix_map)
@@ -828,25 +1006,25 @@ impl Tools<'_> {
         let handle = ds.dataset.ontology();
         let opts = handle
             .anchored(&opts)
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
         let opened = handle
             .open(&req, &opts)
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
         let pv: Vec<(String, String)> = prefix_map.into_iter().collect();
-        let q = onto::wire::dl_expression(&handle, &opened, &wire, q, &pv, &opts)
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
+        let (q, parsed_vocab) =
+            onto::wire::dl_expression_with_vocabulary(&handle, &opened, &wire, q, &pv, &opts)
+                .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
         let out = handle
             .dl_query_opened_admitted(opened, &req, &q, &opts)
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
-        let body = onto::wire::dl_query_body(
-            &ds.name,
-            &out,
-            &req,
-            &renderer,
-            &handle.vocabulary(&out.opened),
-            limit,
-        );
-        evidence_bytes(&body, self.cfg().max_bytes, &ctx)?;
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
+        let vocab = match parsed_vocab {
+            Some(v) => v,
+            None => handle
+                .vocabulary_admitted(&out.opened, &opts)
+                .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?,
+        };
+        let body = onto::wire::dl_query_body(&ds.name, &out, &req, &renderer, &vocab, limit);
+        evidence_bytes(&body, max_bytes, &ctx)?;
         Ok(Outcome::Structured(body))
     }
 
@@ -854,39 +1032,39 @@ impl Tools<'_> {
         let a: ParseArgs = parse(args)?;
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
-        let req = ontology_request(&a.graph, a.imports, a.mode.as_deref())?;
+        let req = ontology_request(
+            &self.server.state,
+            &ds,
+            &a.graph,
+            a.imports,
+            a.mode.as_deref(),
+        )?;
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let renderer = Renderer::new(prefix_map.clone());
         let deadline = self.call.arrived + timeout;
+        let max_bytes = self.ontology_response_budget();
 
-        let what =
-            onto::wire::what_of(a.as_.as_deref()).map_err(|e| ontology_tool_error(e, &ctx))?;
+        let what = onto::wire::what_of(a.as_.as_deref())
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
         let opts = self
             .query_options(&ds.name, Endpoint::Query, false, deadline, &prefix_map)
             .map_err(|e| ctx.engine(e))?;
         let handle = ds.dataset.ontology();
         let opts = handle
             .anchored(&opts)
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
         let opened = handle
             .open(&req, &opts)
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
-        let parsed = handle
-            .parse_manchester(&opened, &a.text, what, &opts)
-            .map_err(|e| ontology_tool_error(e, &ctx))?;
-        let body = onto::wire::parse_body(
-            &ds.name,
-            &opened,
-            &req,
-            &renderer,
-            &handle.vocabulary(&opened),
-            what,
-            &parsed,
-        );
-        evidence_bytes(&body, self.cfg().max_bytes, &ctx)?;
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
+        let (parsed, vocab) = handle
+            .parse_manchester_with_vocabulary(&opened, &a.text, what, &opts)
+            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
+        let body =
+            onto::wire::parse_body(&ds.name, &opened, &req, &renderer, &vocab, what, &parsed);
+        evidence_bytes(&body, max_bytes, &ctx)?;
         Ok(Outcome::Structured(body))
     }
 }
@@ -949,7 +1127,7 @@ fn full_classify_def(cfg: &super::McpConfig) -> super::schemas::ToolDef {
             "timeoutSeconds": super::schemas::to(cfg)}}),
         output: Some(json!({"type":"object","required":["dataset"],"properties":{
             "dataset":{"type":"string"},"commit":{"type":"integer"},"mode":{"type":"string"},
-            "graphs":{"type":"array","items":{"type":"string"}},
+            "graphs":{"type":"array","items":{"type":["string","object"]}},
             "consistent":{"type":"boolean"},"consistency":{"enum":["consistent","inconsistent","unknown"]},
             "complete":{"type":"boolean"},"completeForTaken":{"type":"boolean"},"partial":{"type":"boolean"},
             "tier":{"type":"string"},"reused":{"type":"boolean"},
@@ -958,7 +1136,9 @@ fn full_classify_def(cfg: &super::McpConfig) -> super::schemas::ToolDef {
             "incompleteCount":{"type":"integer"},"incomplete":{"type":"array","items":{"type":"string"}},
             "excludedCount":{"type":"integer"},"excluded":{"type":"array","items":{"type":"object"}},
             "stats":{"type":"object"},"nodes":{"type":"array","items":{"type":"object"}},
-            "class":{"type":"object"},"frame":{"type":"object"},"written":{"type":"object"},
+            "class":{"type":"object"},"frame":{"type":"object"},
+            "truncated":{"type":"boolean"},
+            "written":{"type":"object","properties":{"committed":{"type":"boolean"},"commit":{"type":"integer"}}},
             "dryRun":{"type":"boolean"},"wouldCommit":{"type":"boolean"},"outcome":{"type":"string"},"head":{"type":"integer"},
             "elapsedMs":{"type":"number"}}})),
         read_only: false,
@@ -991,9 +1171,9 @@ pub(super) fn dl_query_tool_def(cfg: &super::McpConfig) -> super::schemas::ToolD
             "dataset":{"type":"string"},"commit":{"type":"integer"},"mode":{"type":"string"},
             "graphs":{"type":"array","items":{"type":"string"}},
             "expression":{"type":"object","required":["manchester","ofn","json"],"properties":{
-                "manchester":{"type":"string"},"ofn":{"type":"string"},"json":{"type":"object"}}},
+                "manchester":{"type":"string"},"ofn":{"type":"string"},"json":{"type":["string","object"]}}},
             "reasoning":{"type":"object"},
-            "satisfiable":{"type":"boolean"},"consistent":{"type":"boolean"},"incremental":{"type":"boolean"},
+            "satisfiable":{"type":["boolean","null"]},"consistent":{"type":["boolean","null"]},"incremental":{"type":"boolean"},
             "equivalents":{"type":"array","items":{"type":"string"}},
             "superclasses":{"type":"array","items":{"type":"string"}},
             "directSuperclasses":{"type":"array","items":{"type":"string"}},

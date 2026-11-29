@@ -82,7 +82,7 @@ The `shacl-af` profile materializes SHACL Advanced Features (`sh:TripleRule` and
 
 #### Concurrent OWL 2 EL, Horn, and ALCHI classification
 
-`sparkles_owl::classify` (`ds.ontology().classify()`, `POST /$/ontology/{ds}/classify`, `sparkles ontology classify`, and bindings) computes named-class taxonomies, equivalences, unsatisfiable classes, and consistency using a consequence-based calculus across three tiers:
+`sparkles_owl::classify` (`ds.ontology().classify()`, `POST /$/ontology/{ds}/classify`, `sparkles ontology classify`, bindings, and MCP `ontology_classify`) computes named-class taxonomies, equivalences, unsatisfiable classes, and consistency using a consequence-based calculus across three tiers:
 
 | Tier | Covered constructs | Defaults and fallback behavior |
 |---|---|---|
