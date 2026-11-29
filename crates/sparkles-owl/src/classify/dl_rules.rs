@@ -109,6 +109,8 @@ pub struct DlIx {
     low: Vec<bool>,
     /// the pairs of disjoint roles, closed under inverses and order
     pub(super) rdis: Vec<(Role, Role)>,
+    /// By role, whether it is simple and below a declared irreflexive role or its inverse.
+    pub(super) irreflexive: Vec<bool>,
     /// with counting, for each role and qualified role t, whether a role literal below t
     /// can hold over a successor term: the roles of the existential restrictions, the
     /// qualified roles they give, and their inverses once a predecessor can be counted
@@ -498,6 +500,7 @@ impl DlIx {
                 .as_deref()
                 .map_or(0, CountingRules::bytes)
             + self.rdis.capacity() * 8
+            + self.irreflexive.capacity()
             + self.carry.capacity()
             + self.consts.capacity() * 8
             + table_bytes(self.ne_of.capacity(), 32)
@@ -586,6 +589,7 @@ impl DlIx {
                 .as_deref()
                 .map_or(0, CountingRules::logical_bytes)
             + self.rdis.len() * 8
+            + self.irreflexive.len()
             + self.carry.len()
             + self.consts.len() * 8
             + table_bytes(self.ne_of.len(), 32)
@@ -660,6 +664,11 @@ impl DlIx {
         } else {
             ix.roles.sub(r, s)
         }
+    }
+
+    /// Whether the rooted rules forbid loops on this role.
+    pub(super) fn is_irreflexive(&self, r: Role) -> bool {
+        self.irreflexive.get(r as usize) == Some(&true)
     }
 
     /// The inverse of a role.
@@ -5527,6 +5536,58 @@ fn equality_tautology(head: &[Lit]) -> bool {
     })
 }
 
+/// Remove false role loops from the head before maximality, or discard the clause
+/// when it has one in the body. Compaction reuses the admitted head buffer.
+pub(super) fn simplify_irreflexive<S: Sink>(
+    ix: &Index,
+    st: &mut State,
+    body: &[Lit],
+    head: &mut Vec<Lit>,
+    out: &S,
+) -> bool {
+    use super::dl_clause::XLit;
+
+    let dx = dix(ix);
+    if dx.irreflexive.is_empty() {
+        return true;
+    }
+    let inv = |r| dx.inv(ix, r);
+    let is_loop = |l: Lit| {
+        l.kind() == XL
+            && matches!(
+                out.dl().lits.view(l, inv),
+                XLit::Role(r, a, b) if a == b && dx.is_irreflexive(r)
+            )
+    };
+    let meter = Meter::checks();
+    match meter.scan(body, out, |&l| !is_loop(l)) {
+        Some(true) => {}
+        Some(false) => return false,
+        None => {
+            mark_interrupted(st);
+            return false;
+        }
+    }
+    let mut read = 0;
+    let mut keep = 0;
+    while read < head.len() {
+        let Some(span) = meter.span(head.len() - read, out) else {
+            mark_interrupted(st);
+            return false;
+        };
+        for pos in read..read + span {
+            let l = head[pos];
+            if !is_loop(l) {
+                head[keep] = l;
+                keep += 1;
+            }
+        }
+        read += span;
+    }
+    head.truncate(keep);
+    true
+}
+
 /// Adds a clause the rules derived in this context: a unit over x goes to the EL rules, an
 /// empty clause makes the context unsatisfiable, and any other clause goes to the store
 /// unless it is redundant.
@@ -5535,6 +5596,9 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
         return;
     }
     out.worked(1);
+    if !simplify_irreflexive(ix, st, &body, &mut head, out) {
+        return;
+    }
     // Only an exact empty-body unit delivered from the root via `rpred_c` in this run
     // acquires `Stored::fact = true`; a local strengthening or conditional clause does not.
     let incoming_unit_fact = out.dl().shared_facts

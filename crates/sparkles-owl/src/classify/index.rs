@@ -3758,6 +3758,63 @@ impl Index {
         if let Some(d) = &ax.dl {
             let dx = super::dl_rules::DlIx::new(d, &ax.disjoint, &ix, it.nodes.len());
             ix.dl = Some(Box::new(dx));
+            if !d.irreflexive.is_empty() {
+                let count = ix.roles.sup.len();
+                let mut reads = 0usize;
+                let mut tick = |n: usize| {
+                    reads += n;
+                    if reads >= 128 {
+                        reads = 0;
+                        if stop() {
+                            return Err(Halt::Stopped);
+                        }
+                    }
+                    Ok(())
+                };
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+                let halt = |e| match e {
+                    super::Error::Memory { used, .. } => Halt::Memory(used),
+                    _ => Halt::Stopped,
+                };
+                if charge.is_some() || limit.is_some() {
+                    let index_bytes = ix.bytes_poll(&mut tick)?.saturating_add(count);
+                    if let Some(g) = &mut charge {
+                        g.grow(index_bytes).map_err(halt)?;
+                    } else {
+                        super::horn::PairBudget::new(limit, ax).check(it, index_bytes)?;
+                    }
+                }
+                let mut irreflexive = vec![false; count];
+                for &r in &d.irreflexive {
+                    tick(1)?;
+                    irreflexive[r as usize] = true;
+                    if let Some(i) = ix.roles.inv(r) {
+                        irreflexive[i as usize] = true;
+                    }
+                }
+                // The hierarchy is transitively closed. Roles marked during this
+                // pass are also irreflexive, so they can serve as superroles.
+                for (r, sup) in ix.roles.sup.iter().enumerate() {
+                    tick(1)?;
+                    if irreflexive[r] {
+                        continue;
+                    }
+                    for &s in sup {
+                        tick(1)?;
+                        if irreflexive[s as usize] {
+                            irreflexive[r] = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(g) = charge {
+                    g.commit_retained(count).map_err(halt)?;
+                }
+                ix.dl.as_mut().expect("Tier D index").irreflexive = irreflexive;
+            }
         }
         // the Horn rules pass over dominated successors when no context's conclusions
         // depend on its predecessors (item 710)

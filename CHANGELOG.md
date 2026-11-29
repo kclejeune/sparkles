@@ -549,8 +549,17 @@ piece of a rewritten disjunctive axiom keeps the rewriting. The four `dl603` fix
 and `sroiq-030` and `sroiq-032` are inconsistent as HermiT finds them. Across the 640
 `dl603` fixtures a rooted run misses 1,225 of HermiT's subsumptions against 1,349 before. A
 run asked to count that passes its bound still starts again without counting and leaves
-those axioms out. Rooted runs remain off by default, and item 1326 follows the irreflexive
-properties that the rooted rules still leave out.
+those axioms out.
+
+### Functional-style operands and rooted irreflexivity
+
+The functional-style reader accepts repeated class union and intersection operands
+after checking written arity. An expression with one distinct operand reduces to that
+operand.
+
+Opt-in rooted classification takes simple irreflexive properties beside nominals and
+individuals. It detects explicit loops and loops closed by equalities, including on
+inverse roles and subroles.
 
 ### Shared ground reasoning in rooted runs (item 1061)
 

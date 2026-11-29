@@ -1764,7 +1764,7 @@ fn head_extra_read<S: Sink + ?Sized>(
 
 /// [`side_parts_bytes`], reading the partner's head through `meter` in spans: `None` once a
 /// check of the bounds stopped the meter, and `Some(None)` on an overflow of the size.
-fn side_parts_bytes_read<S: Sink + ?Sized>(
+pub(super) fn side_parts_bytes_read<S: Sink + ?Sized>(
     meter: &Meter,
     out: &S,
     prem: &Side,
@@ -1787,7 +1787,7 @@ fn side_parts_bytes_read<S: Sink + ?Sized>(
 
 /// [`merge_parts`], copying and counting through `meter` in spans, with the same exact
 /// capacities, `None` once a check of the bounds stopped the meter.
-fn merge_parts_read<S: Sink + ?Sized>(
+pub(super) fn merge_parts_read<S: Sink + ?Sized>(
     meter: &Meter,
     out: &S,
     prem: &Side,
@@ -3050,6 +3050,9 @@ fn derive_covered<S: Sink>(
     }
     out.dl().count_root(1);
     out.worked(1);
+    if !super::dl_rules::simplify_irreflexive(ix, st, &body, &mut head, out) {
+        return false;
+    }
     let inv = inv_of(ix, dix(ix));
     let lits = &out.dl().lits;
     body.retain(|&l| !matches!(lits.view(l, inv), XLit::Atom(TOP, _)));
@@ -13034,6 +13037,233 @@ pub(super) mod tests {
                 d.has(&[XLit::Atom(cc, ua)]),
                 "C(a), role first {role_first}"
             );
+        }
+    }
+
+    #[test]
+    fn irreflexive_mixed_clash_preserves_both_guards_and_residual_heads() {
+        for equality_first in [true, false] {
+            for reverse in [true, false] {
+                for matches in [true, false] {
+                    let mut s = Sig::new();
+                    let [na, nb] = ["a", "b"].map(|name| s.ind(name));
+                    let [g, h, a, b, z] = ["G", "H", "A", "B", "Z"].map(|name| s.class(name));
+                    let r = s.role("r");
+                    s.dl.irreflexive.push(r);
+                    let clauses = probe_flush(
+                        s,
+                        |_| z,
+                        |ix, _| {
+                            let x = RTerm::X;
+                            let u = c(na, ix);
+                            let v = if matches { u } else { c(nb, ix) };
+                            let (left, right) = if reverse { (v, x) } else { (x, v) };
+                            let mut clauses = vec![
+                                (
+                                    vec![XLit::Atom(g, x)],
+                                    vec![XLit::Eq(x, u), XLit::Atom(a, x)],
+                                ),
+                                (
+                                    vec![XLit::Atom(h, x)],
+                                    vec![XLit::Role(r, left, right), XLit::Atom(b, x)],
+                                ),
+                            ];
+                            if !equality_first {
+                                clauses.reverse();
+                            }
+                            clauses
+                        },
+                    );
+                    let got = clauses.iter().any(|(body, head)| {
+                        let x = RTerm::X;
+                        body.len() == 2
+                            && body.contains(&XLit::Atom(g, x))
+                            && body.contains(&XLit::Atom(h, x))
+                            && head.len() == 2
+                            && head.contains(&XLit::Atom(a, x))
+                            && head.contains(&XLit::Atom(b, x))
+                    });
+                    assert_eq!(got, matches, "{equality_first} {reverse}: {clauses:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn irreflexive_loops_simplify_both_derive_paths_before_maximality() {
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let [a, b, c0] = ["A", "B", "C"].map(|name| s.class(name));
+        let r = s.role("r");
+        let e = s.some_h(r, c0);
+        s.dl.irreflexive.push(r);
+        let (ix, _) = probe_ix(s);
+        let run = DlRun::new(false, Default::default());
+        let inv = inv_of(&ix, dix(&ix));
+        let l = |v| match run.lits.lit(v, inv) {
+            Made::Lit(l) => l,
+            _ => panic!("a literal"),
+        };
+        let RTerm::C(u) = c(na, &ix) else {
+            unreachable!();
+        };
+        let f = RTerm::Fc(e, u);
+        let a = l(XLit::Atom(a, f));
+        let b = l(XLit::Atom(b, RTerm::C(u)));
+        let loop_lit = l(XLit::Role(r, RTerm::C(u), RTerm::C(u)));
+        let successor_loop = l(XLit::Role(r, f, f));
+        let order = super::super::dl_clause::Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: false,
+        };
+        let clause = Clause::new(vec![b], vec![a, loop_lit]);
+        let mut max = Vec::new();
+        clause.maximal_rooted(&order, &mut max);
+        assert_eq!(max, vec![a]);
+        for root in [false, true] {
+            let mut out = Probe {
+                run: &run,
+                sent: Vec::new(),
+                mine: Vec::new(),
+            };
+            let mut st = State::default();
+            let derive = |st: &mut State, out: &mut Probe<'_>, side| {
+                if root {
+                    super::derive(&ix, st, side, out);
+                } else {
+                    super::super::dl_rules::derive(&ix, st, side, out);
+                }
+            };
+            for loop_lit in [loop_lit, successor_loop] {
+                derive(&mut st, &mut out, (vec![loop_lit], vec![a]));
+                assert!(dl(&st).is_none());
+            }
+            let head = vec![a, loop_lit, successor_loop];
+            derive(&mut st, &mut out, (vec![b], head));
+            let store = &dl(&st).unwrap().store;
+            assert_eq!(store.clauses.len(), 1);
+            assert_eq!(store.clauses[0].c.body(), &[b]);
+            assert_eq!(store.clauses[0].c.head(), &[a]);
+        }
+    }
+
+    #[test]
+    fn simplifying_a_wide_irreflexive_head_polls_before_storage() {
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let r = s.role("r");
+        s.dl.irreflexive.push(r);
+        let (ix, _) = probe_ix(s);
+        let run = DlRun::new(false, Default::default());
+        let a = c(na, &ix);
+        let Made::Lit(l) = run.lits.lit(XLit::Role(r, a, a), inv_of(&ix, dix(&ix))) else {
+            unreachable!();
+        };
+        let mut out = Stops::new(&run);
+        out.refuse = true;
+        let mut st = State::default();
+        super::derive(&ix, &mut st, (vec![], vec![l; 2 * METER_CHECK]), &mut out);
+        assert_eq!(out.polls.get(), 1);
+        assert!(st.interrupted && dl(&st).is_none());
+    }
+
+    #[test]
+    fn a_constant_successor_equality_closes_an_irreflexive_loop_with_sharing() {
+        for equality_first in [false, true] {
+            let mut s = Sig::new();
+            let na = s.ind("a");
+            let c0 = s.class("C");
+            let r = s.role("r");
+            let e = s.some_h(r, c0);
+            s.dl.irreflexive.push(r);
+            let run = DlRun::new(false, Default::default()).with_shared_facts(true);
+            let done = saturate_after_with_run(s, &[], None, run, |ix, _| {
+                let a = c(na, ix);
+                let RTerm::C(u) = a else { unreachable!() };
+                let f = RTerm::Fc(e, u);
+                let mut clauses = vec![
+                    (vec![], vec![XLit::Role(r, a, f)]),
+                    (vec![], vec![XLit::Eq(f, a)]),
+                ];
+                if equality_first {
+                    clauses.reverse();
+                }
+                clauses
+            });
+            assert!(done.bottom(), "equality first {equality_first}");
+        }
+    }
+
+    #[test]
+    fn irreflexivity_meets_an_implicit_successor_edge_in_either_order() {
+        use super::super::dl_rules as rules;
+
+        for equality_first in [true, false] {
+            let mut s = Sig::new();
+            let a = s.class("A");
+            let b = s.class("B");
+            let r = s.role("r");
+            let e = s.some_h(r, b);
+            s.dl.irreflexive.push(r);
+            let (ix, _) = probe_ix(s);
+            let run = DlRun::new(false, Default::default());
+            let mut out = Probe {
+                run: &run,
+                sent: Vec::new(),
+                mine: Vec::new(),
+            };
+            let mut st = State {
+                init: true,
+                ..State::default()
+            };
+            let inv = inv_of(&ix, dix(&ix));
+            let Made::Lit(eq) = run.lits.lit(XLit::Eq(RTerm::Fx(e), RTerm::X), inv) else {
+                unreachable!();
+            };
+            let add_equality = |st: &mut State, out: &mut Probe<'_>| {
+                rules::derive(&ix, st, (vec![], vec![eq]), out);
+                rules::flush(&ix, a, st, out, 100);
+            };
+            let add_unit = |st: &mut State, out: &mut Probe<'_>| {
+                assert!(st.subs.insert(e));
+                rules::sub(&ix, a, st, e, out);
+            };
+            if equality_first {
+                add_equality(&mut st, &mut out);
+                add_unit(&mut st, &mut out);
+            } else {
+                add_unit(&mut st, &mut out);
+                add_equality(&mut st, &mut out);
+            }
+            assert!(out.mine.iter().any(|c| matches!(c, Concl::Sub(BOTTOM))));
+        }
+    }
+
+    #[test]
+    fn a_guarded_predecessor_equality_closes_ordinary_and_rooted_successor_edges() {
+        for ground in [false, true] {
+            let mut s = Sig::new();
+            let na = s.ind("a");
+            let [a, b] = ["A", "B"].map(|name| s.class(name));
+            let r = s.role("r");
+            let e = s.some_h(r, b);
+            s.dl.irreflexive.push(r);
+            let (successor, predecessor) = if ground {
+                s.sub(na, e);
+                (s.dl.hyp[&e], None)
+            } else {
+                s.sub(a, e);
+                (b, Some(a))
+            };
+            let done = saturate_after(s, &[successor], predecessor, |_, _| {
+                vec![(
+                    vec![XLit::Atom(b, RTerm::X)],
+                    vec![XLit::Eq(RTerm::X, RTerm::Y)],
+                )]
+            });
+            assert!(done.bottom(), "ground {ground}: {:?}", done.clauses());
         }
     }
 

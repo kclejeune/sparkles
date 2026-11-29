@@ -77,6 +77,34 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+Item 1325 checks the written arity of functional-style class unions and intersections
+independently of operand deduplication. A construct with fewer than two written operands
+is invalid. When the set has one distinct operand, the reader returns that
+expression. The resulting ontology classifies as its simplified form. Item 1476 follows
+data ranges and the OWL/XML and RDF readers.
+
+Item 1326 keeps simple irreflexive roles in the rooted index. The index marks each declared
+role, its inverse and their subroles. Tier D interns the inverse of every named object
+property before it closes the role hierarchy under inverses, so the subroles of an inverse
+are marked too. It admits one flag per role when an irreflexivity axiom is taken. When self
+restrictions or reflexive roles activate the diagonal rules of item 1285, those rules check
+irreflexivity instead and the rooted index keeps no flags. The two rooted derive paths
+remove a loop from a clause head in place and discard a clause with a loop in its body
+before ordering or storage. The rules poll the
+run's bounds while building the role table, matching equality premises and simplifying
+clauses.
+
+The ordinary equality rules can close loops on constants and on their successor terms.
+For `x ≈ u` and `R(x, u)` or `R(u, x)`, the rooted rules keep the bodies and other
+disjuncts of both premises and drop the contradicted role atom. The rule applies in either
+arrival order and derives the two premises' residual clause directly.
+
+Ten `dl603` fixtures have an irreflexive property and mention individuals in axioms.
+Classification takes the property in each fixture and gives HermiT's taxonomy on nine
+with either tested schedule. The two missing subsumptions for `mixed-038` also occur in
+the preceding classifier. Item 1475 follows the excluded disjoint union that entails
+them.
+
 The OWL 2 EL classifier is delivered as roadmap item 580 and covers OWL 2 EL, apart
 from the literals and the chains that item 663 follows, since item 587. Item 603 extends
 it to Horn ontologies without individuals, as [the Horn rules](#the-horn-rules)
@@ -954,8 +982,7 @@ a memory refusal of its Horn build is the Horn rules' own and does not set
 `Stats::dl_over_budget`, and it sets neither `Stats::dl_rooted_over` nor
 `Stats::dl_rooted_declined`. A run asked to count that passes its bound starts again without
 counting and leaves those axioms out, as before counting was built, which item 1324
-follows. Items 1326 and 768 follow the remaining irreflexive properties and data axioms
-that the rooted rules leave out.
+follows. Item 768 follows the data axioms that the rooted rules leave out.
 
 At b47b582b, `mixed-031`, `sroiq-017`, `sroiq-030` and `sroiq-032` left out 1, 1, 1 and 4
 more axioms in a rooted run than by default, and `sroiq-032` was consistent where the
@@ -6563,9 +6590,11 @@ reflexive properties uses the same diagonal atoms as a run without a root. Equal
 that collapses an edge yields the diagonal at its common endpoint. A mixed `x ≈ u`
 and `r(x, u)` can yield the diagonal at either endpoint, with both premises' bodies and
 head alternatives preserved. The atom travels through Succ and Pred as a unary marker.
-The run checks simple irreflexive properties when diagonal rules are active. Item 1326
-follows irreflexive properties in other rooted runs, and item 1385 follows data
-properties. Without counting, the run leaves out the functional, inverse-functional,
+The run checks simple irreflexive properties through the diagonal rules when they are
+active. Other rooted runs take irreflexivity on simple roles and check loops at
+individuals and successor terms, including loops closed by a nominal or an equality.
+The restriction applies to inverses and subroles. Item 1385 follows data properties.
+Without counting, the run leaves out the functional, inverse-functional,
 asymmetric and disjoint properties and the number restrictions that need counting, as the
 rules above do. When one of them is Horn, the Horn rules take it in a run without the
 option, so a rooted run does not trade that share for its disjunctive axioms. Every axiom

@@ -1001,10 +1001,19 @@ impl<'a> Reader<'a> {
         let c = match k {
             "ObjectIntersectionOf" | "ObjectUnionOf" => {
                 let mut cs = BTreeSet::new();
+                let mut operands = 0;
                 while !self.at_close()? {
                     cs.insert(self.class_expression()?);
+                    operands += 1;
                 }
-                if k == "ObjectIntersectionOf" {
+                if operands < 2 {
+                    return Err(
+                        self.error(format!("{k} needs at least 2 operands, not {operands}"))
+                    );
+                }
+                if cs.len() == 1 {
+                    cs.pop_first().expect("one distinct operand")
+                } else if k == "ObjectIntersectionOf" {
                     C::ObjectIntersectionOf(cs)
                 } else {
                     C::ObjectUnionOf(cs)
@@ -1383,6 +1392,48 @@ mod tests {
         }
         d.push_str(")\n");
         d
+    }
+
+    #[test]
+    fn repeated_object_operands_simplify_after_checking_written_arity() {
+        use crate::classify::{Classifier, Limits};
+
+        let read = |expr: &str| {
+            parse(&format!(
+                "Prefix(:=<http://ex.org/>) Ontology(SubClassOf(:A {expr}) SubClassOf(:C :B))"
+            ))
+        };
+        let simplified = read(":C").unwrap();
+        let expected = Classifier::of(&simplified.axioms)
+            .classify(&Limits::default())
+            .unwrap();
+        assert!(expected.taxonomy.is_subclass(
+            &Class::new("http://ex.org/A"),
+            &Class::new("http://ex.org/B")
+        ));
+        for constructor in ["ObjectUnionOf", "ObjectIntersectionOf"] {
+            for operands in ["", ":C"] {
+                let expr = format!("{constructor}({operands})");
+                assert!(
+                    read(&expr)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("at least 2 operands"),
+                    "{expr}"
+                );
+            }
+            let expr = format!("{constructor}(:C :C)");
+            let repeated = read(&expr).unwrap();
+            assert_eq!(repeated, simplified);
+            let actual = Classifier::of(&repeated.axioms)
+                .classify(&Limits::default())
+                .unwrap();
+            assert_eq!(actual.taxonomy, expected.taxonomy, "{expr}");
+            assert_eq!(
+                read(&format!("{constructor}(:C :D :C)")).unwrap(),
+                read(&format!("{constructor}(:C :D)")).unwrap(),
+            );
+        }
     }
 
     #[test]
