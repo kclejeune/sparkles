@@ -25,12 +25,14 @@ Across 3,040 fresh generated fixtures (seed `8232026`), all 2,554 complete Spark
 match HermiT 1.4.5.519 exactly (2,891 of 3,019 exact overall including partial runs) with
 zero unsound extra subsumptions, zero extra unsatisfiable classes and zero false
 inconsistencies across all 3,019 HermiT-completed cases. All 361 EL runs across `ore-el`, development EL files, `go.ofn` and `chebi_lite.ofn`
-produce byte-for-byte identical taxonomies. Quiet Intel `atlas` ABBA qualification clears
-nine of ten EL benchmark cells within the Intel noise floor after fusing the EL profile
-scan with the rewrite planner check, leaving a `+0.43%` (`+4.04 ms`) small cost on
-`ore_ont_13482.owl` at one thread tracked under item 1690 alongside ORE 2015 DL development
-timing confirmation on `atlas`, while item 1691 tracks the cost of failed rooted attempts
-and rooted setup on development files.
+produce byte-for-byte identical taxonomies. Quiet Intel `atlas` ABBA qualification of the
+landing binary (`fdf32b0b`, binary SHA-256 `89c2f0f74ecdf4e0`, six rounds per cell) clears
+seven of ten EL benchmark cells within the Intel noise floor using an allocation-free,
+cooperatively polled pre-planner EL and rewrite-trigger scan, leaving `+0.67%` to `+0.72%`
+small costs on `ore_ont_1559.owl`, `ore_ont_3524.owl` and `ore_ont_13482.owl` at one thread
+tracked under item 1690 alongside ORE 2015 DL development timing confirmation on `atlas`,
+while item 1691 tracks the cost of failed rooted attempts and rooted setup on development
+files.
 
 ### The Nom rule in rooted classification
 

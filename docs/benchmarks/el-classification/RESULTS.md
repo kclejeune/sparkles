@@ -32,7 +32,7 @@ extra unsatisfiable classes and zero false inconsistencies.
 | `ore_ont_10362` | 3 to 0 | 1.0 | 12.6 | Exact match, complete |
 | `ore_ont_5857` | 38 to 0 | 770.4 | 1,819.3 | Exact match, complete |
 | `ore_ont_9904` | 6 to 0 | 0.9 | 38.6 | Exact match, complete |
-| `ore_ont_15803` | 16 to 0 | 941.1 | 3,117.2 | Complete; HermiT timeout at 120 s (byte-equal to unrooted and [prior HermiT record](#factored-object-keys-in-rooted-classification)) |
+| `ore_ont_15803` | 16 to 0 | 941.1 | 3,117.2 | Complete; HermiT timed out at 120 s on Boat (byte-equal to current `--no-rooted`; semantic HermiT-exact taxonomy confirmed on earlier builds in [factored-key report](#factored-object-keys-in-rooted-classification)) |
 | `ore_ont_3250` | 19 to 15 | 0.5 | 118.5 | Sound partial (0 extra pairs) |
 | `ore_ont_10006` | 12 to 2 | 69.4 | 1,817.9 | Sound partial (byte-equal to unrooted) |
 
@@ -58,34 +58,35 @@ default rooted classification produces zero byte-for-byte taxonomy differences a
 
 Quiet Intel EL timing qualification ran on `atlas` (13th Gen Intel Core i5-13500, running
 alone under both `.heavy.lock` and `.bench.lock`) using one release `el_classify` binary
-built on `wally` (`rustc 1.99.1`, `mbx 1.31.0`, `clang 21.1.8`,
-`MBX_LEARNED_INCREMENTAL=false`, SHA-256 `3420908d099537e9c67f755a75266e76e5ac4ed6a75550eab072d520fcf23201`)
-from the item 823 source with the fused EL profile scan fast-path that skips the rewrite
-planner on Horn and EL ontologies. Each target verified byte-for-byte identical taxonomy
-output and identical tier between `--no-rooted` and default rooted before interleaved
-`A,B,B,A` rounds (`--repeat 5` for six rounds on `go.ofn` and `chebi_lite.ofn`, `--repeat 3`
-for four rounds on the six largest `ore-el` files), pinned to physical P-cores
-(`taskset -c 0` for one thread, `taskset -c 0,2,4,6` for four threads). The raw run record is
-retained in `.artifacts/lanes/wc-823-rooted-default/intel-el-atlas-r2.json`. Nine of ten
-benchmark cells stay within the Intel noise floor (95% bootstrap interval includes `1.0`),
-including `go.ofn`, `chebi_lite.ofn`, `ore_ont_15059.owl`, `ore_ont_1559.owl`,
-`ore_ont_3836.owl`, `ore_ont_3524.owl` and `ore_ont_868.owl`. Only `ore_ont_13482.owl` at one
-thread measures above the floor at `1.0043x` (`+4.04 ms`, 95% interval `1.0010` to `1.0060`,
-round ratios `1.0012` to `1.0057`), which item 1690 tracks alongside quiet Intel confirmation
-of the ORE 2015 DL development corpus.
+built on `wally` (`rustc 1.99.1`, `mbx 1.29.1`, `clang 21.1.8`,
+`MBX_LEARNED_INCREMENTAL=false`, commit `fdf32b0b`, `crates` tree `177b8307`, SHA-256
+`89c2f0f74ecdf4e06b0cf242be61f3104aa4ec96685995ae78baeaa9417a9725`) with the allocation-free,
+cooperatively polled pre-planner EL and rewrite-trigger scan. Each target verified
+byte-for-byte identical taxonomy output and identical tier between `--no-rooted` and default
+rooted before six interleaved `A,B,B,A` rounds (`--repeat 5` on `go.ofn` and
+`chebi_lite.ofn`, `--repeat 3` on the six largest `ore-el` files), pinned to physical
+P-cores (`taskset -c 0` for one thread, `taskset -c 0,2,4,6` for four threads). The raw run
+record is retained in `.artifacts/lanes/wc-823-rooted-default/intel-el-atlas-r3.json`. Seven
+of ten benchmark cells stay within the Intel noise floor (both paired and round-level 95%
+bootstrap intervals include `1.0`), including `go.ofn` at one and four threads,
+`chebi_lite.ofn` at one and four threads, `ore_ont_15059.owl`, `ore_ont_3836.owl` and
+`ore_ont_868.owl`. Three single-thread `ore-el` files measure small costs of `+0.67%` to
+`+0.72%` (`ore_ont_1559.owl` at `1.0070x`, `+4.46 ms`; `ore_ont_3524.owl` at `1.0067x`,
+`+3.54 ms`; and `ore_ont_13482.owl` at `1.0072x`, `+7.37 ms`), which item 1690 tracks
+alongside quiet Intel confirmation of the ORE 2015 DL development corpus.
 
 | File | Threads | `--no-rooted` median ms | Default median ms | Paired median ratio | 95% bootstrap interval | Delta ms |
 |---|---:|---:|---:|---:|---|---:|
-| `go.ofn` | 1 | 314.49 | 314.30 | 0.9978x | `[0.9945, 1.0040]` | -0.19 |
-| `go.ofn` | 4 | 110.06 | 109.91 | 0.9963x | `[0.9936, 1.0036]` | -0.15 |
-| `chebi_lite.ofn` | 1 | 767.28 | 767.61 | 1.0002x | `[0.9988, 1.0021]` | +0.33 |
-| `chebi_lite.ofn` | 4 | 291.16 | 290.24 | 0.9977x | `[0.9921, 1.0007]` | -0.92 |
-| `ore_ont_15059.owl` | 1 | 1,012.86 | 1,017.97 | 1.0026x | `[0.9980, 1.0133]` | +5.11 |
-| `ore_ont_1559.owl` | 1 | 927.63 | 925.94 | 1.0000x | `[0.9945, 1.0171]` | -1.69 |
-| `ore_ont_3836.owl` | 1 | 464.67 | 465.21 | 1.0002x | `[0.9990, 1.0018]` | +0.53 |
-| `ore_ont_3524.owl` | 1 | 533.96 | 533.22 | 0.9972x | `[0.9921, 1.0005]` | -0.74 |
-| `ore_ont_13482.owl` | 1 | 914.84 | 918.88 | 1.0043x | `[1.0010, 1.0060]` | +4.04 |
-| `ore_ont_868.owl` | 1 | 1,443.54 | 1,445.08 | 1.0026x | `[0.9980, 1.0141]` | +1.54 |
+| `go.ofn` | 1 | 308.35 | 307.60 | 0.9977x | `[0.9945, 1.0016]` | -0.74 |
+| `go.ofn` | 4 | 108.96 | 108.94 | 1.0004x | `[0.9950, 1.0040]` | -0.01 |
+| `chebi_lite.ofn` | 1 | 765.17 | 765.15 | 1.0002x | `[0.9978, 1.0051]` | -0.03 |
+| `chebi_lite.ofn` | 4 | 291.94 | 291.09 | 0.9980x | `[0.9937, 1.0051]` | -0.84 |
+| `ore_ont_15059.owl` | 1 | 1,016.05 | 1,016.69 | 1.0002x | `[0.9957, 1.0054]` | +0.64 |
+| `ore_ont_1559.owl` | 1 | 926.80 | 931.26 | 1.0070x | `[1.0040, 1.0142]` | +4.46 |
+| `ore_ont_3836.owl` | 1 | 465.88 | 468.97 | 1.0053x | `[0.9874, 1.0075]` | +3.09 |
+| `ore_ont_3524.owl` | 1 | 535.41 | 538.95 | 1.0067x | `[1.0048, 1.0120]` | +3.54 |
+| `ore_ont_13482.owl` | 1 | 909.40 | 916.77 | 1.0072x | `[1.0045, 1.0099]` | +7.37 |
+| `ore_ont_868.owl` | 1 | 1,459.28 | 1,460.31 | 1.0011x | `[0.9990, 1.0021]` | +1.02 |
 
 ## Data attempts in counting classification
 

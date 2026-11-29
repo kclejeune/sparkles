@@ -96,10 +96,11 @@ complete Sparkles runs match HermiT exactly (65 of 96 match exactly overall incl
 47 partial runs), and all 96 produce zero unsound extra subsumptions, zero extra
 unsatisfiable classes and zero false inconsistencies (raw summary in
 `.artifacts/lanes/wc-823-rooted-default/ore-dev-hermit-summary.json`). `ore_ont_15803` times
-out in HermiT at 120 s on Boat, completes all 398,583 classes, and matches the unrooted
-output and its prior HermiT-exact record in
+out in HermiT at 120 s on Boat, completes all 398,583 classes, and matches the current
+`--no-rooted` taxonomy byte for byte; separately, the earlier factored-key benchmark record in
 [EL classification results](../../benchmarks/el-classification/RESULTS.md#factored-object-keys-in-rooted-classification)
-byte for byte. Across 3,040 fresh generated fixtures (250 per family across 12 families plus
+confirmed semantic HermiT-exact taxonomy equality (named subsumption, equivalence, bottom
+classes and consistency) on earlier builds. Across 3,040 fresh generated fixtures (250 per family across 12 families plus
 40 hand cases, seed `8232026`, raw report in
 `.artifacts/lanes/wc-823-rooted-default/gen3000-report.json`), all 2,554 complete Sparkles
 runs match HermiT 1.4.5.519 exactly (2,891 of 3,019 exact overall including 337 of 465
@@ -109,17 +110,22 @@ nominal, `dl_nom`, `dl_root`, `dl603`, `dl712`, `dl897`, `dl1324`, `dl_repair_bo
 `horn_ranges` test suites. All 361 EL runs (298 `ore-el` files, 59 EL-tier development files,
 `go.ofn` and `chebi_lite.ofn` at one and four threads) produce byte-for-byte identical
 taxonomies. On quiet Intel host `atlas` (13th Gen Intel Core i5-13500, pinned to physical
-P-cores, one release `el_classify` binary built on `wally` with `rustc 1.99.1`, `mbx 1.31.0`,
-`clang 21.1.8` and `MBX_LEARNED_INCREMENTAL=false`, SHA-256 `3420908d099537e9`, raw record
-`.artifacts/lanes/wc-823-rooted-default/intel-el-atlas-r2.json`), same-binary interleaved
-`A,B,B,A` EL qualification with the fused EL profile scan fast-path places nine of ten
-benchmark cells within the Intel noise floor (`go.ofn` 0.9978x at 1t and 0.9963x at 4t,
-`chebi_lite.ofn` 1.0002x at 1t and 0.9977x at 4t, `ore_ont_15059.owl` 1.0026x,
-`ore_ont_1559.owl` 1.0000x, `ore_ont_3836.owl` 1.0002x, `ore_ont_3524.owl` 0.9972x and
-`ore_ont_868.owl` 1.0026x, every 95% interval covering `1.0`). Only `ore_ont_13482.owl` at
-one thread measures `1.0043x` (`914.84` to `918.88 ms`, `+4.04 ms`, 95% interval `1.0010` to
-`1.0060`), which item 1690 tracks alongside quiet Intel confirmation of the ORE 2015 DL
-development corpus. Four-thread development screens also record slowdowns on
+P-cores, one release `el_classify` binary built on `wally` from commit `fdf32b0b` and
+`crates` tree `177b8307` with `rustc 1.99.1`, `mbx 1.29.1`, `clang 21.1.8` and
+`MBX_LEARNED_INCREMENTAL=false`, SHA-256 `89c2f0f74ecdf4e0`, raw record
+`.artifacts/lanes/wc-823-rooted-default/intel-el-atlas-r3.json`, superseding the earlier
+`17588657` measurement in `intel-el-atlas-r2.json`), six same-binary interleaved `A,B,B,A`
+rounds per cell with the allocation-free, cooperatively polled pre-planner EL and
+rewrite-trigger scan place seven of ten benchmark cells within the Intel noise floor
+(`go.ofn` 0.9977x at 1t and 1.0004x at 4t, `chebi_lite.ofn` 1.0002x at 1t and 0.9980x at 4t,
+`ore_ont_15059.owl` 1.0002x, `ore_ont_3836.owl` 1.0053x and `ore_ont_868.owl` 1.0011x, both
+paired and round-level 95% intervals covering `1.0`). Three single-thread `ore-el` cells
+measure small costs of `+0.67%` to `+0.72%`: `ore_ont_1559.owl` at `1.0070x` (`926.80` to
+`931.26 ms`, `+4.46 ms`, paired 95% interval `1.0040` to `1.0142`), `ore_ont_3524.owl` at
+`1.0067x` (`535.41` to `538.95 ms`, `+3.54 ms`, paired 95% interval `1.0048` to `1.0120`) and
+`ore_ont_13482.owl` at `1.0072x` (`909.40` to `916.77 ms`, `+7.37 ms`, paired 95% interval
+`1.0045` to `1.0099`), all tracked under item 1690 alongside quiet Intel confirmation of the
+ORE 2015 DL development corpus. Four-thread development screens also record slowdowns on
 files whose rooted attempt fails and falls back, including `ore_ont_16462` (623 ms to 10.1 s),
 `ore_ont_1673` (1.05 s to 8.96 s), `ore_ont_10754` (21.1 ms to 805 ms, peak estimate
 15.4 MiB to 690.5 MiB) and `ore_ont_15288` (74.0 ms to 1.26 s), which item 1691 tracks.
