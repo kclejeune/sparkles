@@ -434,8 +434,7 @@ merge. The routes are `/$/vocabularies/{ds}` and `/$/change-requests/{ds}`, whic
 Change requests page lists the dataset's vocabularies and requests, shows a request's
 history and approvals, and offers the reviews and merges the caller's roles allow.
 
-These points settle what the candidate phase left open. The coordinator decided the
-`branches.json` format and the access level of changes.
+These points settle what the candidate phase left open.
 
 - Core enforces the requirement. Governing a branch sets its `changeRequests` flag in
   `branches.json`, which a build with such a branch stamps format 5. Under the target's

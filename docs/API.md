@@ -5485,9 +5485,10 @@ kept by dataset identity, so they follow a renamed dataset, a dataset made again
 deleted one's name starts without them, and deleting a dataset removes its records. The
 server keeps at most 1000 vocabularies and 10,000 requests. Once full, the oldest closed
 request makes room, and a server whose requests are all open answers
-`409 governance-limit`. A request holds at most 500 events. Vocabularies and change
-requests are managed through the HTTP API and the web UI's workbench, while the CLI, MCP
-and the bindings only meet the merge refusal.
+`409 governance-limit`. A request holds at most 500 events. Vocabularies are created, changed
+and removed through this API. Change requests are also opened, reviewed and merged on the
+web UI's Change requests page, while the CLI, MCP and the bindings only meet the merge
+refusal.
 
 ### Reverts and cherry-picks
 
