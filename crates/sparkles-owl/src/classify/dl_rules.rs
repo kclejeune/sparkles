@@ -50,6 +50,9 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 mod counting_rules;
 use counting_rules::CountingRules;
+pub(super) use counting_rules::RuleRows;
+#[cfg(test)]
+pub(super) use counting_rules::{ROOTED_DISPATCH_ROWS, scan_only};
 
 /// A clause of the axioms with two or more disjuncts: its body, where an empty one is
 /// `owl:Thing`, and its head.

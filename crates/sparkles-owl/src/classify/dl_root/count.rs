@@ -3,10 +3,11 @@
 //! together into the result, including when a query assumption conditions a merge.
 
 use super::super::dl_rules::{
-    AT_MOST_PAYLOAD, AT_MOST_SUBSETS, AT_MOST_WIDEST, choose, side_bytes,
+    AT_MOST_PAYLOAD, AT_MOST_SUBSETS, AT_MOST_WIDEST, RuleRows, choose, side_bytes,
 };
 use super::*;
 use std::mem::size_of;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::OnceLock;
 
 pub(in crate::classify) fn enabled() -> bool {
@@ -188,6 +189,126 @@ fn scanning<S: Sink>(found: &mut Found, out: &mut S) -> bool {
     true
 }
 
+/// Charges `n` reads as `n` calls of [`scanning`] would. The same conclusions are
+/// charged and the bounds are checked at the same reads, so a run stops where the
+/// scan stops. A stop is tested before each charged block rather than before each
+/// read, and the reads it no longer tests derive nothing.
+fn skipping<S: Sink>(found: &mut Found, out: &mut S, mut n: usize) -> bool {
+    while n != 0 {
+        if out.stopped() {
+            return false;
+        }
+        if found.count_reads_left == 0 {
+            out.worked(1);
+            found.count_reads_left = WORK_READS as u8;
+            if !out.go_on() {
+                return false;
+            }
+        }
+        let take = n.min(usize::from(found.count_reads_left));
+        found.count_reads_left -= take as u8;
+        n -= take;
+    }
+    true
+}
+
+/// Visits the candidate rows of a rooted counting table in ascending order, once each,
+/// and charges one read for every row of the table, as the full scan does. Rows that
+/// are not candidates are charged in blocks before the next candidate, and the rows
+/// after the last candidate when the loop runs to its end. Each candidate's own read
+/// is charged separately, as the scan charges it. `visit` keeps the original
+/// eligibility tests. A break answers its value without charging the rest.
+fn billed_rows<'g, T, S: Sink>(
+    rows: RuleRows<'_>,
+    table: &[T],
+    found: &mut Found,
+    out: &mut Guard<'g, S>,
+    mut visit: impl FnMut(usize, &T, &mut Found, &mut Guard<'g, S>) -> ControlFlow<bool>,
+) -> bool {
+    #[cfg(test)]
+    dispatch_probe::lookup(rows.indexed());
+    let mut next = 0;
+    let mut exit = None;
+    rows.all_rows(table, |row, rule| {
+        if row < next {
+            return true;
+        }
+        #[cfg(test)]
+        dispatch_probe::skipped(row - next);
+        #[cfg(test)]
+        let latched = out.stopped();
+        if !skipping(found, out, row - next) {
+            #[cfg(test)]
+            dispatch_probe::stopped_in_skip(latched);
+            exit = Some(false);
+            return false;
+        }
+        if !scanning(found, out) {
+            exit = Some(false);
+            return false;
+        }
+        next = row + 1;
+        match visit(row, rule, found, out) {
+            Continue(()) => true,
+            Break(answer) => {
+                exit = Some(answer);
+                false
+            }
+        }
+    });
+    match exit {
+        Some(answer) => answer,
+        None => {
+            #[cfg(test)]
+            dispatch_probe::skipped(table.len() - next);
+            #[cfg(test)]
+            let latched = out.stopped();
+            let charged = skipping(found, out, table.len() - next);
+            #[cfg(test)]
+            if !charged {
+                dispatch_probe::stopped_in_skip(latched);
+            }
+            charged
+        }
+    }
+}
+
+/// What the rooted counting loops of the current thread did: the lookups that did not
+/// fall back to the scan, the rows charged without a visit, and the stops on the read
+/// of such a row. A stop on a candidate row's own read is not counted, and neither is
+/// a traversal that starts after the run has already stopped.
+#[cfg(test)]
+pub(in crate::classify) mod dispatch_probe {
+    use std::cell::Cell;
+    std::thread_local! {
+        static SEEN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    }
+
+    fn add(k: usize, n: usize) {
+        SEEN.with(|c| {
+            let mut seen = c.get();
+            seen[k] += n;
+            c.set(seen);
+        });
+    }
+
+    pub(super) fn lookup(indexed: bool) {
+        add(0, usize::from(indexed));
+    }
+
+    pub(super) fn skipped(rows: usize) {
+        add(1, rows);
+    }
+
+    pub(super) fn stopped_in_skip(latched: bool) {
+        add(2, usize::from(!latched));
+    }
+
+    pub(in crate::classify) fn take() -> [usize; 3] {
+        SEEN.with(|c| c.replace([0; 3]))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Given<'a> {
     side: &'a Side,
@@ -221,15 +342,13 @@ pub(super) fn on_max<S: Sink>(
         if pure && gbody {
             continue;
         }
-        for (k, &(r, b)) in dx.quals.iter().enumerate() {
-            if !scanning(found, out) {
-                return false;
-            }
+        let rows = dx.rooted_qualifiers_for_role(ix, s);
+        let qualified = billed_rows(rows, &dx.quals, found, out, |k, &(r, b), found, out| {
             if !dx.sub(ix, s, r) {
-                continue;
+                return Continue(());
             }
             let Some(a) = out.dl().lits.get(XLit::Atom(b, t), inv) else {
-                continue;
+                return Continue(());
             };
             let q = dx.base + 2 * k as Role;
             let implicit = match t {
@@ -239,19 +358,19 @@ pub(super) fn on_max<S: Sink>(
             };
             let Some(mut edge) = QualifiedEdge::lookup(ix, d, XLit::Role(q, u, t), found, out)
             else {
-                return false;
+                return Break(false);
             };
             if edge.held {
-                continue;
+                return Continue(());
             }
             if implicit {
                 if !edge.qualify(ix, st, prem, None, found, out) {
-                    return false;
+                    return Break(false);
                 }
             } else if ground(t) {
                 for &i in pivots(d, a) {
                     if !scanning(found, out) {
-                        return false;
+                        return Break(false);
                     }
                     let s = &d.store.clauses[i as usize];
                     if s.dead || pure && s.gbody {
@@ -259,60 +378,83 @@ pub(super) fn on_max<S: Sink>(
                     }
                     let p = (i, a);
                     if !edge.qualify(ix, st, prem, Some(p), found, out) {
-                        return false;
+                        return Break(false);
                     }
                 }
             } else {
                 for &i in with_term(d, t) {
                     if !scanning(found, out) {
-                        return false;
+                        return Break(false);
                     }
                     for &l in maxima(d, i) {
                         if !scanning(found, out) {
-                            return false;
+                            return Break(false);
                         }
                         if l == a {
                             if !edge.qualify(ix, st, prem, Some((i, a)), found, out) {
-                                return false;
+                                return Break(false);
                             }
                             break;
                         }
                     }
                 }
             }
-        }
-    }
-    let given = Given { side: prem, gbody };
-    for &(guard, n, q) in &dx.atmosts {
-        if !scanning(found, out) {
+            Continue(())
+        });
+        if !qualified {
             return false;
         }
-        let rule = Maximum { guard, n, q };
-        if let XLit::Atom(a, t) = v
-            && ground(t)
-            && a == guard
-        {
-            if !rule.apply(ix, st, t, None, given, found, out) {
-                return false;
-            }
-            out.release_to(found.held_bytes());
-            if found.over {
-                return true;
-            }
+    }
+    // An atom premise meets only the rows of its holder. A role premise meets only the
+    // rows whose required role lies above one of its directions, since the original
+    // test asks whether the premise's role lies below the row's role. Each candidate
+    // keeps both original tests. A table shorter than the dispatch threshold is
+    // scanned.
+    let rows = if !dx.rooted_dispatch(dx.atmosts.len()) {
+        RuleRows::Scan
+    } else {
+        match v {
+            XLit::Atom(a, t) if ground(t) => dx.maxima_for_guard(a),
+            _ => directions(v, inv)
+                .map(|(_, s, _)| dx.rooted_maxima_for_role(ix, s))
+                .reduce(RuleRows::union)
+                .unwrap_or(RuleRows::Posting([].iter())),
         }
-        for (u, s, t) in directions(v, inv) {
-            if dx.sub(ix, s, q) {
-                if !rule.apply(ix, st, u, Some(t), given, found, out) {
-                    return false;
+    };
+    let given = Given { side: prem, gbody };
+    billed_rows(
+        rows,
+        &dx.atmosts,
+        found,
+        out,
+        |_, &(guard, n, q), found, out| {
+            let rule = Maximum { guard, n, q };
+            if let XLit::Atom(a, t) = v
+                && ground(t)
+                && a == guard
+            {
+                if !rule.apply(ix, st, t, None, given, found, out) {
+                    return Break(false);
                 }
                 out.release_to(found.held_bytes());
                 if found.over {
-                    return true;
+                    return Break(true);
                 }
             }
-        }
-    }
-    true
+            for (u, s, t) in directions(v, inv) {
+                if dx.sub(ix, s, q) {
+                    if !rule.apply(ix, st, u, Some(t), given, found, out) {
+                        return Break(false);
+                    }
+                    out.release_to(found.held_bytes());
+                    if found.over {
+                        return Break(true);
+                    }
+                }
+            }
+            Continue(())
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -800,5 +942,147 @@ impl Maximum {
         }
         out.release_to(found.held_bytes() + scratch);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// Records each charge and check of the bounds, and stops at the `stop`-th check.
+    struct Tape {
+        events: RefCell<Vec<&'static str>>,
+        checks: Cell<usize>,
+        stop: Option<usize>,
+        stopped: Cell<bool>,
+    }
+
+    impl Tape {
+        fn new(stop: Option<usize>) -> Self {
+            Tape {
+                events: RefCell::default(),
+                checks: Cell::new(0),
+                stop,
+                stopped: Cell::new(false),
+            }
+        }
+    }
+
+    impl Sink for Tape {
+        fn send(&mut self, _: Ex, _: Concl) {}
+        fn me(&mut self, _: Concl) {}
+        fn worked(&mut self, n: usize) {
+            for _ in 0..n {
+                self.events.borrow_mut().push("work");
+            }
+        }
+        fn go_on(&self) -> bool {
+            self.events.borrow_mut().push("check");
+            self.checks.set(self.checks.get() + 1);
+            if Some(self.checks.get()) == self.stop {
+                self.stopped.set(true);
+            }
+            !self.stopped.get()
+        }
+        fn stopped(&self) -> bool {
+            self.stopped.get()
+        }
+    }
+
+    #[test]
+    fn skipped_reads_charge_and_check_as_the_scan_does() {
+        for left in 0..=WORK_READS as u8 {
+            for n in 0..80 {
+                for stop in [None, Some(1), Some(2), Some(4)] {
+                    let mut scan = (Found::default(), Tape::new(stop));
+                    scan.0.count_reads_left = left;
+                    let scanned = (0..n).all(|_| scanning(&mut scan.0, &mut scan.1));
+                    let mut skip = (Found::default(), Tape::new(stop));
+                    skip.0.count_reads_left = left;
+                    let skipped = skipping(&mut skip.0, &mut skip.1, n);
+                    let case = format!("left {left}, reads {n}, stop {stop:?}");
+                    assert_eq!(scanned, skipped, "{case}");
+                    assert_eq!(scan.1.events, skip.1.events, "{case}");
+                    assert_eq!(scan.0.count_reads_left, skip.0.count_reads_left, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The indexed traversal charges and checks every read as the scan of the whole
+    /// table does, and the probe counts a stop inside skipped rows exactly when the
+    /// scan stops on a row that is not a candidate. A gap of two rows with two
+    /// prepaid reads left stops on the candidate, and that stop is not counted.
+    #[test]
+    fn indexed_rows_stop_where_the_scan_stops_and_tell_skipped_rows_apart() {
+        let table = [(); 40];
+        let postings: [&[u32]; 6] = [&[], &[0], &[2], &[1, 2, 17, 18], &[5, 21, 39], &[16, 33]];
+        let mut cases = 0;
+        for left in 0..=WORK_READS as u8 {
+            for rows in postings {
+                for stop in [None, Some(1), Some(2), Some(3)] {
+                    let case = format!("left {left}, rows {rows:?}, stop {stop:?}");
+                    let mut scan = (Found::default(), Tape::new(stop));
+                    scan.0.count_reads_left = left;
+                    let mut stopped_on = None;
+                    for row in 0..table.len() {
+                        if !scanning(&mut scan.0, &mut scan.1) {
+                            stopped_on = Some(row);
+                            break;
+                        }
+                    }
+                    let mut bill = (Found::default(), Tape::new(stop));
+                    bill.0.count_reads_left = left;
+                    let mut visited = Vec::new();
+                    dispatch_probe::take();
+                    let billed = billed_rows(
+                        RuleRows::Posting(rows.iter()),
+                        &table,
+                        &mut bill.0,
+                        &mut Guard::new(&mut bill.1),
+                        |row, _, _, _| {
+                            visited.push(row);
+                            Continue(())
+                        },
+                    );
+                    let [_, _, stops] = dispatch_probe::take();
+                    assert_eq!(stopped_on.is_none(), billed, "{case}");
+                    assert_eq!(scan.1.events, bill.1.events, "{case}");
+                    assert_eq!(scan.0.count_reads_left, bill.0.count_reads_left, "{case}");
+                    let reached = |&&row: &&u32| stopped_on.is_none_or(|s| (row as usize) < s);
+                    let want: Vec<usize> = rows
+                        .iter()
+                        .filter(reached)
+                        .map(|&row| row as usize)
+                        .collect();
+                    assert_eq!(visited, want, "{case}");
+                    let in_gap = stopped_on.is_some_and(|s| !rows.contains(&(s as u32)));
+                    assert_eq!(stops, usize::from(in_gap), "{case}");
+                    cases += usize::from(stopped_on.is_some());
+                    if left == 2 && rows == [2] && stop == Some(1) {
+                        assert_eq!((stopped_on, stops), (Some(2), 0), "{case}");
+                    }
+                }
+                // A traversal that starts after the run stopped charges nothing and
+                // counts no stop.
+                let mut late = (Found::default(), Tape::new(None));
+                late.0.count_reads_left = left;
+                late.1.stopped.set(true);
+                dispatch_probe::take();
+                let billed = billed_rows(
+                    RuleRows::Posting(rows.iter()),
+                    &table,
+                    &mut late.0,
+                    &mut Guard::new(&mut late.1),
+                    |_, _, _, _| Continue(()),
+                );
+                let case = format!("left {left}, rows {rows:?}, already stopped");
+                assert!(!billed, "{case}");
+                assert!(late.1.events.borrow().is_empty(), "{case}");
+                assert_eq!(dispatch_probe::take()[2], 0, "{case}");
+            }
+        }
+        assert!(cases > 0);
     }
 }

@@ -117,6 +117,8 @@ mod retained_norm_tests;
 #[cfg(test)]
 mod rooted_adaptive_tests;
 #[cfg(test)]
+mod rooted_count_dispatch_tests;
+#[cfg(test)]
 mod rooted_lemma_tests;
 mod saturate;
 #[cfg(test)]
