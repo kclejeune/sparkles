@@ -581,7 +581,10 @@ async fn kept_axiom_pages_are_admitted_to_the_query_memory_pool() {
             .ontology()
             .classify(
                 &OntologyRequest::default(),
-                &ClassifyRequest::default(),
+                &ClassifyRequest {
+                    assertions: false,
+                    ..Default::default()
+                },
                 &Default::default(),
             )
             .unwrap();
