@@ -101,6 +101,12 @@ pub(super) enum Point {
         inv_peak: usize,
         held: usize,
     },
+    /// The admission of a kept OWL 2 EL run that reads the changed expressions from its
+    /// index patch rather than comparing two indexes (roadmap item 1365).
+    PatchedAdmit {
+        live_base: usize,
+        held: usize,
+    },
     InvalidateInitialStart,
     InvalidateInitialEnd,
     InvalidateLargeCoreStart,

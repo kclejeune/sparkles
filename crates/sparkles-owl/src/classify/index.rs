@@ -20,9 +20,11 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 mod patch;
-pub(super) use patch::{Edit, Miss};
 #[cfg(test)]
-pub(super) use patch::{PATCH_ADMITTED, PATCH_POLLS, PATCH_REFUSE};
+pub(super) use patch::{
+    CHECK_CHANGED, PATCH_ADMITTED, PATCH_BUDGET_REFUSALS, PATCH_MISS, PATCH_POLLS, PATCH_REFUSE,
+};
+pub(super) use patch::{Edit, Miss};
 
 /// An interned class expression.
 pub type Ex = u32;
@@ -1375,6 +1377,7 @@ impl Interner {
 
 /// The rules of the role hierarchy, the chains and the ranges.
 #[derive(Default, PartialEq)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Roles {
     /// for each role, its superroles with itself, sorted
     pub sup: Vec<Vec<Role>>,

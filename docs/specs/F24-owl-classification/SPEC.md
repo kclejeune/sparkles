@@ -486,15 +486,41 @@ A list that does not fit lays its array out again in the order of the heads with
 an eighth of the live entries, since the arrays of a build have no spare room and the first
 spilled list would otherwise double the whole array. On the 52,668-axiom synthetic
 ontology on Boat worker `bx_z8s55a5v`, in three rounds of alternating runs of `e45808db`
-and the change that each passed the check against a fresh classifier, the kept index stage
-fell from 8.7 to 6.3 ms with one thread and from 10.9 to 7.4 ms with four, and the kept
-edit fell from 27.6 to 20.2 ms and from 26.7 to 21.5 ms, at 0.72 to 1.16 of the base's time
-per round with one thread and 0.77 to 0.94 with four. The counts and the room in the
-arrays add 258,099 bytes, 0.60% of the kept memory with one thread. A fresh classifier run
-took 0.81 to 1.11 of the base's time, within the worker's spread. The kept
-index stage still passes over every axiom to check the profile and to look for datatype
-checker components, and edits of assertions, which item 590 waits for, still build the
+and `cb52c6e0`, which has the admission and polling above, every run passed the check
+against a fresh classifier. The kept index stage fell from 6.6 to 5.4 ms with one thread
+and from 5.8 to 3.7 ms with four, and the kept edit fell from 18.1 to 16.6 ms and from 12.9
+to 10.8 ms, at 0.83 to 0.96 of the base's time per round with one thread and 0.81 to 0.85
+with four. The counts and the room in the arrays add 258,099 bytes, 0.60% of the kept
+memory with one thread. A fresh classifier run took 0.90 to 1.05 of the base's time, within
+the worker's spread. These timings are approximate Boat timings. The kept index stage still
+passes over every axiom to check the profile and to look for datatype checker components,
+and edits that name individuals, keys or data, which item 590 waits for, still build the
 whole index. Item 1365 follows both.
+
+A kept run over a base with individuals, keys or data tracks its contexts by comparing the
+last index with the new one. When its edit holds only class axioms that the normalized
+axioms patch, and its index has no top role and no rules that the patch does not cover,
+the run now patches the index as well. The patch gives the expressions of the last index
+whose successor, told subsumers, conjunctions, negative existential restrictions or
+disjointness sets it changed, and the run marks those for the invalidation instead of
+comparing two indexes. Such an edit changes no individual, key, universal restriction or
+checker component, so the rest of the comparison's summary of the last index stays empty.
+The run admits the list, the marks and the invalidation's scratch on its memory budget
+before it allocates them. A build that does not patch, because the edit interns a role or
+an expression that the patch does not cover, hands the last index back as it was, and the
+run compares the two indexes as before. A patch that misses after it has changed the index
+leaves neither, and the run starts again as a fresh run.
+
+Tests check that the list holds every expression that a comparison of a copy of the index
+before the patch with the index after it finds, and only those when the edit changes no
+disjointness set. They run fixed sequences beside class and property assertions, equal and
+different individuals, a nominal, an object key and a data key at one and four threads,
+and a randomized sequence of class edits beside random assertions and keys at one and four
+threads, each checked against a fresh run and a counted build. A stop after the patch, a
+miss inside it and an edit that the patch does not cover are checked too. A sweep of memory
+caps and of a refusing pool below the kept run's peak finds caps that the build's budget
+refuses inside the patch, after which the run answers as a fresh run does. This path has
+no benchmark, since the synthetic ontology holds no assertions.
 
 Item 1277 charges the modules' pass of [completeness for the whole
 ontology](#completeness-for-the-whole-ontology) to the classifier's memory budget and the

@@ -206,6 +206,18 @@ thread_local! {
     /// budget does.
     pub(in crate::classify) static PATCH_REFUSE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Set by a test to make index patches on this thread check the expressions they
+    /// give as changed against a comparison of a copy of the index before the patch
+    /// with the index after it.
+    pub(in crate::classify) static CHECK_CHANGED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Set by a test to make the next index patch on this thread miss once it has
+    /// changed the index, as a patch that finds its counts out of step does.
+    pub(in crate::classify) static PATCH_MISS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// The admissions of index patches on this thread that the build's budget refused.
+    pub(in crate::classify) static PATCH_BUDGET_REFUSALS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 impl Ctl<'_> {
@@ -272,6 +284,10 @@ struct Patch<'a> {
     extra: FxHashMap<(Ex, Ex), i64>,
     stack: Vec<Ex>,
     ctl: Ctl<'a>,
+    /// the heads of the index before the patch
+    old_len: usize,
+    /// the expressions of the index before the patch whose rules the patch changed
+    changed: Vec<Ex>,
 }
 
 /// The work between two polls of a patch.
@@ -436,6 +452,9 @@ impl Patch<'_> {
     /// Sets the successor of `e`, growing the heads to an expression the patch interned.
     fn set_succ(&mut self, e: Ex, succ: Ex, it: &Interner) -> Result<(), Miss> {
         grow_heads(&mut self.ix.heads, it, &mut self.ctl)?;
+        if (e as usize) < self.old_len && self.ix.heads[e as usize].succ != succ {
+            Self::push(&mut self.ctl, &mut self.changed, e)?;
+        }
         self.ix.heads[e as usize].succ = succ;
         Ok(())
     }
@@ -469,6 +488,7 @@ fn grow_heads(heads: &mut Vec<Head>, it: &Interner, ctl: &mut Ctl<'_>) -> Result
 /// repeats. It merges the head's sorted list with the head's sorted changes, so its work
 /// follows the list and the changes, and it is written over the old one when it fits and
 /// at the end otherwise.
+#[allow(clippy::too_many_arguments)]
 fn apply_table<T: Copy + Ord>(
     heads: &mut [Head],
     flat: &mut Vec<T>,
@@ -477,6 +497,8 @@ fn apply_table<T: Copy + Ord>(
     span: impl Fn(&mut Head) -> &mut Span,
     set: bool,
     ctl: &mut Ctl<'_>,
+    old_len: usize,
+    changed: &mut Vec<Ex>,
 ) -> Result<(), Miss> {
     // for one entry, its additions before its removals, since an expression the edit
     // registers and drops again gives both
@@ -531,6 +553,10 @@ fn apply_table<T: Copy + Ord>(
                 }
             }
             list.extend_from_slice(&old[k..]);
+            if (h as usize) < old_len && list.as_slice() != old {
+                ctl.room(changed, 1)?;
+                changed.push(h);
+            }
         }
         let (old, new) = (s.len as usize, list.len());
         let start = if new <= old {
@@ -652,8 +678,51 @@ impl Index {
     /// Patches the index of the last run of a kept OWL 2 EL run with an edit of class
     /// axioms (roadmap item 1365), over the interner of the new run, whose normalization
     /// of the edit interned the edit's expressions. `has_sub` says whether the held
-    /// axioms give an inclusion after the edit. After an `Err` the index and its counts
-    /// are out of step and the caller drops the index.
+    /// axioms give an inclusion after the edit. It gives the expressions of the index
+    /// before the patch whose successor, told subsumers, conjunctions, negative
+    /// existential restrictions or disjointness sets the patch changed, sorted, with the
+    /// head count before the patch. The list holds every expression that
+    /// [`Index::changed`] finds between the index before and after the patch, and may
+    /// hold more members of disjointness sets that the edit removes and gives again. After an
+    /// `Err` the index and its counts are out of step and the caller drops the index.
+    /// Whether [`Index::patch`] may patch this index over the interner `it`, which the
+    /// patch checks before it changes anything, so that a caller can keep the index
+    /// as it is when it does not: the index has counts that agree with the interner's
+    /// roles and data values, it has no rules of another tier, no checker components
+    /// and no top roles, and the expressions interned since its build are classes,
+    /// intersections and existential restrictions.
+    pub(in crate::classify) fn patch_covers(&self, it: &Interner) -> bool {
+        self.patch_tables_covered()
+            && self.counts.as_ref().is_some_and(|c| {
+                c.roles == it.roles.len()
+                    && c.vals == it.vals.len()
+                    && c.neg.len() == self.heads.len()
+            })
+            // the expressions interned since the build, by the edit's normalization,
+            // take the heads of expressions without rules, which only those the patch
+            // covers do
+            && it.nodes[self.heads.len().min(it.nodes.len())..]
+                .iter()
+                .all(|n| {
+                    matches!(
+                        n,
+                        Node::Class(_) | Node::Conj(..) | Node::Exist(..) | Node::Top | Node::Bottom
+                    )
+                })
+    }
+
+    /// Whether the tables of this index that no edit of class axioms changes are ones
+    /// that [`Index::patch`] covers: it has counts, no rules of another tier, no checker
+    /// components, no top roles and no top-chain rules.
+    pub(in crate::classify) fn patch_tables_covered(&self) -> bool {
+        self.counts.is_some()
+            && self.horn.is_none()
+            && self.dl.is_none()
+            && self.dt.is_none()
+            && self.top_chain.is_none()
+            && self.tops.iter().all(Option::is_none)
+    }
+
     pub(in crate::classify) fn patch(
         &mut self,
         edit: &Edit<'_>,
@@ -661,32 +730,8 @@ impl Index {
         it: &mut Interner,
         poll: &dyn Fn() -> Result<(), Error>,
         admit: &mut dyn FnMut(usize) -> Result<(), Error>,
-    ) -> Result<(), Miss> {
-        let Some(c) = self.counts.as_ref() else {
-            return Err(Miss::Uncovered);
-        };
-        if c.roles != it.roles.len()
-            || c.vals != it.vals.len()
-            || c.neg.len() != self.heads.len()
-            || self.horn.is_some()
-            || self.dl.is_some()
-            || self.dt.is_some()
-            || self.top_chain.is_some()
-            || self.tops.iter().any(Option::is_some)
-        {
-            return Err(Miss::Uncovered);
-        }
-        // the expressions interned since the build, by the edit's normalization, take
-        // the heads of expressions without rules, which only those the patch covers do
-        if it.nodes[self.heads.len().min(it.nodes.len())..]
-            .iter()
-            .any(|n| {
-                !matches!(
-                    n,
-                    Node::Class(_) | Node::Conj(..) | Node::Exist(..) | Node::Top | Node::Bottom
-                )
-            })
-        {
+    ) -> Result<(usize, Vec<Ex>), Miss> {
+        if !self.patch_covers(it) {
             return Err(Miss::Uncovered);
         }
         let mut ctl = Ctl {
@@ -720,6 +765,7 @@ impl Index {
                 &mut ctl,
             )?;
         }
+        let old_len = self.heads.len();
         grow_heads(&mut self.heads, it, &mut ctl)?;
         let n = it.nodes.len();
         {
@@ -737,6 +783,8 @@ impl Index {
             extra: FxHashMap::default(),
             stack: Vec::new(),
             ctl,
+            old_len,
+            changed: Vec::new(),
         };
         // the additions first, so that an expression that the edit moves from one axiom
         // to another keeps its rules
@@ -803,6 +851,7 @@ impl Index {
             mut conj,
             mut exist,
             mut ctl,
+            mut changed,
             ..
         } = p;
         grow_heads(&mut ix.heads, it, &mut ctl)?;
@@ -824,6 +873,8 @@ impl Index {
             |h| &mut h.told,
             true,
             &mut ctl,
+            old_len,
+            &mut changed,
         )?;
         apply_table(
             &mut ix.heads,
@@ -833,6 +884,8 @@ impl Index {
             |h| &mut h.conj,
             false,
             &mut ctl,
+            old_len,
+            &mut changed,
         )?;
         apply_table(
             &mut ix.heads,
@@ -842,13 +895,30 @@ impl Index {
             |h| &mut h.exist,
             false,
             &mut ctl,
+            old_len,
+            &mut changed,
         )?;
         if let Some(sets) = edit.sets {
             ix.disjoint = regroup(&mut ix.heads, sets, &mut ctl)?;
+            // the members of the sets that came or went read other sets, which a
+            // comparison of the indexes finds by their members
+            for &e in edit.gone_sets.iter().chain(edit.new_sets).flatten() {
+                ctl.tick(1)?;
+                if (e as usize) < old_len {
+                    ctl.room(&mut changed, 1)?;
+                    changed.push(e);
+                }
+            }
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        #[cfg(test)]
+        if PATCH_MISS.with(|c| c.replace(false)) {
+            return Err(Miss::Underflow);
         }
         // the accounting root that a build takes from the interner
         ix.numeric_ledger = it.ranges.ledger.clone();
-        Ok(())
+        Ok((old_len, changed))
     }
 
     /// The live entries of the told, conjunction and existential arrays, which a build
@@ -860,6 +930,70 @@ impl Index {
 
 #[cfg(test)]
 impl Index {
+    /// A copy of an index without rules of another tier, checker components or
+    /// top-chain rules, which [`Index::patch`] does not cover.
+    pub(in crate::classify) fn test_copy(&self) -> Option<Index> {
+        if self.horn.is_some() || self.dl.is_some() || self.dt.is_some() || self.top_chain.is_some()
+        {
+            return None;
+        }
+        Some(Index {
+            top_chain: None,
+            numeric_ledger: self.numeric_ledger.clone(),
+            heads: self.heads.clone(),
+            told: self.told.clone(),
+            conj: self.conj.clone(),
+            exist: self.exist.clone(),
+            disjoint: self.disjoint.clone(),
+            selfs: self.selfs.clone(),
+            roles: self.roles.clone(),
+            vals: self.vals.clone(),
+            neg_data: self.neg_data.clone(),
+            universal: self.universal.clone(),
+            keys: self.keys.clone(),
+            nominals: self.nominals.clone(),
+            anonymous: self.anonymous.clone(),
+            nominal_selfs: self.nominal_selfs,
+            tops: self.tops,
+            horn: None,
+            dl: None,
+            dt: None,
+            counts: self.counts.clone(),
+        })
+    }
+
+    /// Asserts that the expressions `list` that a patch of `old` into this index gave,
+    /// with the head count `heads` of `old`, hold every expression that
+    /// [`Index::changed`] finds between the two, and only those when `exact`.
+    pub(in crate::classify) fn assert_changed_covers(
+        &self,
+        old: &Index,
+        heads: usize,
+        list: &[Ex],
+        exact: bool,
+    ) {
+        assert_eq!(heads, old.heads.len(), "the head count before the patch");
+        assert!(list.is_sorted(), "the list is sorted");
+        let marks = self.changed(old, &|| Ok::<(), ()>(())).unwrap();
+        let want: Vec<Ex> = (0..marks.len() as Ex)
+            .filter(|&e| marks[e as usize])
+            .collect();
+        for &e in &want {
+            assert!(
+                list.binary_search(&e).is_ok(),
+                "the patch leaves out the changed expression {e}: {:?}",
+                old.heads[e as usize].node
+            );
+        }
+        if exact {
+            assert_eq!(
+                list,
+                want.as_slice(),
+                "the patch gives only changed expressions"
+            );
+        }
+    }
+
     /// Asserts that a patched index reads the rules of `b`, an index built over the same
     /// axioms and interner with counts: the same heads, lists and other tables, the same
     /// logical size, and the same counts.
@@ -904,15 +1038,12 @@ impl Index {
         assert_eq!(self.anonymous, b.anonymous, "anonymous individuals");
         assert_eq!(self.nominal_selfs, b.nominal_selfs);
         assert_eq!(self.tops, b.tops);
-        assert_eq!(self.keys.len(), b.keys.len(), "keys");
-        assert_eq!(self.vals.len(), b.vals.len(), "data values");
-        assert_eq!(
-            self.neg_data.len(),
-            b.neg_data.len(),
-            "negative data restrictions"
-        );
-        assert_eq!(self.roles.range, b.roles.range, "role ranges");
-        assert_eq!(self.roles.sup, b.roles.sup, "role hierarchy");
+        // the tables that an edit of class axioms leaves as they are, which a kept run
+        // that patches the index reads without comparing two indexes (item 1365)
+        assert_eq!(self.keys, b.keys, "keys");
+        assert_eq!(self.vals, b.vals, "data values");
+        assert_eq!(self.neg_data, b.neg_data, "negative data restrictions");
+        assert!(self.roles == b.roles, "role tables");
         assert!(self.horn.is_none() && self.dl.is_none() && self.dt.is_none());
         assert_eq!(self.logical_bytes(), b.logical_bytes(), "logical bytes");
         let (x, y) = (

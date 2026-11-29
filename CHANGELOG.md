@@ -348,15 +348,19 @@ moves those counts. An expression that starts or stops occurring gains or loses 
 that a build gives it, the told subsumers follow the inclusions that appear or vanish,
 and the disjointness table is grouped again when a set changes. An edit that adds a role
 or that the counts do not cover builds the index as before. On the 52,668-axiom synthetic
-EL ontology on a Boat worker, the kept index stage fell from 8.7 to 6.3 ms with one
-thread and from 10.9 to 7.4 ms with four, the kept edit fell from 27.6 to 20.2 ms with one
-thread, and every run matched a fresh classifier. These are approximate Boat timings. The
+EL ontology on a Boat worker, the kept index stage fell from 6.6 to 5.4 ms with one
+thread and from 5.8 to 3.7 ms with four, the kept edit fell from 18.1 to 16.6 ms with one
+thread and from 12.9 to 10.8 ms with four, and every run matched a fresh classifier. These
+are approximate Boat timings. The
 counts add 8 bytes for each interned expression, and with the room that the index's lists
 keep for later patches they add 258 KB or 0.60% of the kept memory on that ontology. The patch
 admits each list and array it allocates on the run's memory budget before allocating it,
 and it polls for cancellation and the deadline by the entries it reads, so a head with a
-long list stops in time. Edits of assertions still build the whole index, which the rest of
-item 1365 follows.
+long list stops in time. A kept run over a base with individuals, keys or data, which
+compared the last index with the new one, now patches the index for an edit of class
+axioms and invalidates its contexts by the expressions that the patch changed. Edits that
+name individuals, keys or data still build the whole index, which the rest of item 1365
+follows.
 
 ### Incremental EL normalization (item 1254)
 

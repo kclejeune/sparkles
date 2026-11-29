@@ -32,6 +32,10 @@ thread_local! {
     /// kept state grew.
     pub(super) static GROWTH: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
+    /// The kept runs on this thread that read the changed expressions from their index
+    /// patch in place of a comparison of two indexes (roadmap item 1365).
+    pub(super) static PATCHED_INVALIDATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// The kept runs on this thread that patched their index in place (roadmap item 1365).
     pub(super) static INDEX_PATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The memory stops of patched runs that went back to the fresh retry instead of a
