@@ -780,10 +780,13 @@ mod tests {
         assert!(eventually(|| pool.waiting() == 3));
         let ran = &AtomicUsize::new(0);
         let claims = &AtomicUsize::new(0);
-        // the first scope's helpers hold the three threads while a second scope asks for
-        // three more
-        let hold = &Barrier::new(4);
-        scope_in(Arc::clone(&pool), |s| {
+        // the first scope's helpers hold the three threads at a gate while a second scope
+        // asks for three more. The scope opens the gate before anything is asserted, and
+        // the gate's guard opens it during an unwind too, so that a wrong answer ends the
+        // test with a failed assertion rather than leave helpers waiting.
+        let gate = &Gate::default();
+        let (claimed, more, threads) = scope_in(Arc::clone(&pool), |s| {
+            let open = gate.opener();
             let claimed = s.spawn_woken(
                 3,
                 || {
@@ -791,15 +794,13 @@ mod tests {
                 },
                 move || {
                     move || {
-                        hold.wait();
+                        gate.wait();
                         ran.fetch_add(1, Ordering::SeqCst);
                     }
                 },
             );
-            assert!(claimed);
-            assert_eq!(claims.load(Ordering::SeqCst), 1);
-            scope_in(Arc::clone(&pool), |inner| {
-                let more = inner.spawn_woken(
+            let more = scope_in(Arc::clone(&pool), |inner| {
+                inner.spawn_woken(
                     3,
                     || {
                         claims.fetch_add(1, Ordering::SeqCst);
@@ -809,35 +810,69 @@ mod tests {
                             ran.fetch_add(100, Ordering::SeqCst);
                         }
                     },
-                );
-                assert!(!more);
+                )
             });
-            assert_eq!(claims.load(Ordering::SeqCst), 1);
-            assert_eq!(pool.threads(), 3);
-            hold.wait();
+            let threads = pool.threads();
+            drop(open);
+            (claimed, more, threads)
         });
+        assert!(claimed);
+        assert!(!more);
+        assert_eq!(threads, 3);
+        assert_eq!(claims.load(Ordering::SeqCst), 1);
         assert_eq!(ran.load(Ordering::SeqCst), 3);
         assert_eq!(pool.threads(), 3);
         // two waiting threads are too few for three helpers
         assert!(eventually(|| pool.waiting() == 3));
         let ran = &AtomicUsize::new(0);
-        let hold = &Barrier::new(2);
+        let gate = &Gate::default();
         let count = move || {
             move || {
                 ran.fetch_add(1, Ordering::SeqCst);
             }
         };
-        scope_in(Arc::clone(&pool), |s| {
-            s.spawn(|| {
-                hold.wait();
-            });
-            assert!(eventually(|| s.waiting() == 2));
-            assert!(!s.spawn_woken(3, || (), count));
-            assert!(s.spawn_woken(2, || (), count));
-            hold.wait();
+        let (two, refused, accepted) = scope_in(Arc::clone(&pool), |s| {
+            let open = gate.opener();
+            s.spawn(move || gate.wait());
+            let two = eventually(|| s.waiting() == 2);
+            let refused = s.spawn_woken(3, || (), count);
+            let accepted = s.spawn_woken(2, || (), count);
+            drop(open);
+            (two, refused, accepted)
         });
+        assert!(two);
+        assert!(!refused);
+        assert!(accepted);
         assert_eq!(ran.load(Ordering::SeqCst), 2);
         assert_eq!(pool.threads(), 3);
+    }
+
+    /// A gate that helpers wait at until it opens. It opens when the guard that
+    /// [`Gate::opener`] returns drops, also during an unwind.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gate {
+        fn wait(&self) {
+            let mut open = self.open.lock();
+            while !*open {
+                self.opened.wait(&mut open);
+            }
+        }
+
+        fn opener(&self) -> impl Drop + '_ {
+            struct Opener<'a>(&'a Gate);
+            impl Drop for Opener<'_> {
+                fn drop(&mut self) {
+                    *self.0.open.lock() = true;
+                    self.0.opened.notify_all();
+                }
+            }
+            Opener(self)
+        }
     }
 
     /// Runs the test `name` of this binary again in a child process that takes the
@@ -875,24 +910,34 @@ mod tests {
         const NAME: &str =
             "classify::helpers::tests::a_failed_wait_aborts_rather_than_unwind_under_a_helper";
         if is_child(NAME) {
+            use std::sync::mpsc::channel;
             let pool = Pool::with_idle(KEEP);
-            let held = String::from("what the helper borrows");
-            FAIL_WAIT.set(true);
+            let (ready, is_ready) = channel::<()>();
+            // never sends, and outlives the scope, so that the helper stays outstanding
+            // until the process ends
+            let (release, released) = channel::<()>();
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 scope_in(pool, |s| {
-                    s.spawn(|| {
-                        std::thread::sleep(Duration::from_millis(200));
-                        eprintln!("helper read {}", held.len());
+                    // the helper owns what it holds, so that it touches nothing of the
+                    // caller's whichever way the scope ends
+                    let owned = String::from("what the helper holds");
+                    s.spawn(move || {
+                        ready.send(()).expect("the caller waits for the helper");
+                        let _ = released.recv();
+                        eprintln!("the helper ended with {}", owned.len());
                     });
+                    is_ready.recv().expect("the helper runs");
+                    FAIL_WAIT.set(true);
                 })
             }));
             eprintln!("the scope unwound");
+            std::mem::forget(release);
             return;
         }
         let (status, err) = in_child(NAME);
         assert_eq!(status.signal(), Some(SIGABRT), "{status:?}: {err}");
         assert!(!err.contains("the scope unwound"), "{err}");
-        assert!(!err.contains("helper read"), "{err}");
+        assert!(!err.contains("the helper ended"), "{err}");
     }
 
     /// A helper's panic payload whose drop panics aborts the process while the second
