@@ -797,7 +797,10 @@ impl<'v, 'c> Parser<'v, 'c> {
         if self.restriction_ahead_at(k) {
             return Ok(false);
         }
-        match self.tok(k).cloned() {
+        if k >= self.end {
+            return Ok(false);
+        }
+        match self.toks.get(k).map(|(t, _)| t) {
             Some(Tok::Str { .. } | Tok::Number(_)) => Ok(true),
             Some(Tok::Name(Name::Word(w))) if w == "true" || w == "false" => Ok(true),
             Some(Tok::LBrace) => Ok(self.literal_ahead(k + 1)),
@@ -807,7 +810,7 @@ impl<'v, 'c> Parser<'v, 'c> {
                 }
                 let is_dt = self
                     .v
-                    .lookup_kinds_with(&n, &[K::Datatype], self.ctrl.as_deref_mut())
+                    .lookup_kinds_with(n, &[K::Datatype], self.ctrl.as_deref_mut())
                     .map_err(|()| Error::syntax(self.here(), ""))?
                     .contains(K::Datatype);
                 if !is_dt {
@@ -815,7 +818,7 @@ impl<'v, 'c> Parser<'v, 'c> {
                 }
                 let is_cls = self
                     .v
-                    .lookup_kinds_with(&n, &[K::Class], self.ctrl.as_deref_mut())
+                    .lookup_kinds_with(n, &[K::Class], self.ctrl.as_deref_mut())
                     .map_err(|()| Error::syntax(self.here(), ""))?
                     .contains(K::Class);
                 Ok(!is_cls)
@@ -1382,11 +1385,13 @@ impl<'v, 'c> Parser<'v, 'c> {
                 return Ok(Left::of(e.clone()));
             }
         }
-        if let Some(Tok::Name(n)) = self.tok(self.pos).cloned() {
+        if self.pos < self.end
+            && let Some((Tok::Name(n), _)) = self.toks.get(self.pos)
+        {
             let right_kinds = self
                 .v
                 .lookup_kinds_with(
-                    &n,
+                    n,
                     &[K::ObjectProperty, K::DataProperty, K::AnnotationProperty],
                     self.ctrl.as_deref_mut(),
                 )
@@ -1454,7 +1459,8 @@ impl<'v, 'c> Parser<'v, 'c> {
             Some(Tok::Name(n)) => {
                 let n = n.clone();
                 let es = self.resolve(&n, span, &K::ALL, "an IRI")?;
-                es[0].iri().as_str().to_string()
+                self.bump();
+                return Ok(es[0].iri().clone());
             }
             _ => return Err(self.expected("an IRI")),
         };

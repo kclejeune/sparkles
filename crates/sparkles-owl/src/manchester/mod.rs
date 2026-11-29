@@ -951,7 +951,7 @@ impl Vocabulary {
             .collect();
         if hits.is_empty() {
             Found::Unknown {
-                iri: Some(iri.to_string()),
+                iri: have.is_empty().then(|| iri.to_string()),
                 others: have
                     .iter()
                     .map(|k| Entity::of_kind(*k, crate::model::iri(iri)))

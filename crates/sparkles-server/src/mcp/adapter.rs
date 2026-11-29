@@ -473,6 +473,7 @@ impl ServerHandler for Adapter {
                                     task: Box::new(task.clone()),
                                     receipt: fb.receipt.clone(),
                                     modern: result.modern(),
+                                    budget: result.budget().clone(),
                                     reserve: fb.reserve.clone(),
                                     trim_on_drop: result.preparation().clone(),
                                 });
@@ -829,11 +830,13 @@ impl ServerHandler for Adapter {
                 && args.get("dryRun") != Some(&Value::Bool(true));
             let mut compact_pre = None;
             if classify_write && let Some(prep) = prep.as_ref() {
+                let reserve_bytes = COMPACT_CLASSIFY_RECEIPT_RESERVE
+                    .saturating_add((req_id_str.len() as u64).saturating_mul(2));
                 let pre =
                     sparkles::sparql::output::NativeBudget::from_preparation(prep).and_then(|b| {
-                        let r = b.reserve(COMPACT_CLASSIFY_RECEIPT_RESERVE)?;
+                        let r = b.reserve(reserve_bytes)?;
                         b.check()?;
-                        Ok((b, Arc::new(r)))
+                        Ok((b, Arc::new(parking_lot::Mutex::new(Some(r)))))
                     });
                 match pre {
                     Ok(pair) => compact_pre = Some(pair),

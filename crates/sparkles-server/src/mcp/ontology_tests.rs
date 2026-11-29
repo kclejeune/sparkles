@@ -1285,8 +1285,8 @@ fn warm_cache_memory_budget_timeout_and_cancellation() {
     assert_eq!(mem_err.code.as_ref(), "budget-memory", "{mem_err:?}");
 }
 
-#[test]
-fn classify_write_precommit_refusal_and_postcommit_transport_fallback() {
+#[tokio::test(flavor = "multi_thread")]
+async fn classify_write_precommit_refusal_and_postcommit_transport_fallback() {
     let cfg = McpConfig {
         allow_update: true,
         ..McpConfig::default()
@@ -1295,32 +1295,25 @@ fn classify_write_precommit_refusal_and_postcommit_transport_fallback() {
     let ds = server.state.get("t").unwrap();
     let head_before = ds.dataset.head_commit().seq;
 
-    // 1) Pre-commit refusal when request Preparation cannot hold even the compact receipt
-    //    must fail before mutating dataset head.
-    let tiny_prep =
-        sparkles::access::Preparation::new(sparkles::task::Control::none(), 512).unwrap();
-    let precommit_call = Call {
-        arrived: std::time::Instant::now(),
-        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        request_id: "precommit-refusal".into(),
-        principal: crate::auth::Principal::local(),
-        headers: None,
-        held: None,
-        grant: None,
-        preparation: Some(tiny_prep),
-    };
-    let pre_err = super::super::tools::run(
-        &server,
-        "ontology_classify",
-        json!({"target": "http://ex.org/inferred"})
-            .as_object()
-            .unwrap()
-            .clone(),
-        &precommit_call,
-    )
-    .err()
-    .unwrap();
-    assert_eq!(pre_err.code.as_ref(), "budget-memory", "{pre_err:?}");
+    // 1) Pre-commit refusal through the real production `Adapter` when request memory
+    //    limit cannot hold even the compact receipt reservation must fail BEFORE mutating
+    //    dataset head.
+    let tight_server = McpServer::new(
+        server.state.clone(),
+        McpConfig {
+            allow_update: true,
+            query_memory_bytes: Some(512),
+            ..McpConfig::default()
+        },
+    );
+    let mut tight_client = Client::start(tight_server);
+    let (_, pre_err) = tight_client
+        .error(
+            "ontology_classify",
+            json!({"target": "http://ex.org/inferred"}),
+        )
+        .await;
+    assert_eq!(pre_err["code"], "budget-memory", "{pre_err}");
     assert_eq!(
         ds.dataset.head_commit().seq,
         head_before,
@@ -1638,30 +1631,31 @@ async fn classify_write_task_poll_returns_compact_receipt_when_frame_budget_refu
     let compact = super::super::retained::bounded_committed_classify_receipt(&committed)
         .expect("committed write yields compact receipt");
 
-    // Pre-reserve compact receipt credit on `prep`, admit the committed result with that
-    // reservation attached, then consume the remaining headroom so `fresh_frame_budget`
-    // refuses when `tasks/get` polls the completed task. The pre-commit reservation must
-    // stay alive through retention and `StagedResponse::TaskFallback` delivery.
+    // Pre-reserve compact receipt credit on `prep` in a one-shot slot, admit the committed
+    // result with that slot attached, then consume the remaining headroom so
+    // `fresh_frame_budget` refuses when `tasks/get` polls the completed task. The one-shot
+    // reservation must be exclusively owned by the live wire frame and returned to the
+    // slot on Drop so sequential polls succeed without sharing one reserve concurrently.
     let prep = sparkles::access::Preparation::new(sparkles::task::Control::none(), 65_536).unwrap();
     let pre_budget = sparkles::sparql::output::NativeBudget::from_preparation(&prep).unwrap();
-    let pre_reserve = Arc::new(
+    let pre_reserve_slot = Arc::new(parking_lot::Mutex::new(Some(
         pre_budget
             .reserve(super::super::retained::COMPACT_CLASSIFY_RECEIPT_RESERVE)
             .unwrap(),
-    );
+    )));
     let retained = super::super::retained::RetainedCallResult::from_structured_ref_with_fallback(
         &committed,
         &prep,
         true,
         Some(super::super::retained::CommittedFallback {
             receipt: compact.clone(),
-            reserve: Some(pre_reserve.clone()),
+            reserve: Some(pre_reserve_slot.clone()),
         }),
     )
     .unwrap();
     assert!(
-        Arc::strong_count(&pre_reserve) >= 2,
-        "retained result must hold the pre-commit reservation"
+        pre_reserve_slot.lock().is_some(),
+        "one-shot pre-commit reservation must sit in the slot until a frame takes it"
     );
     let blocker_budget = sparkles::sparql::output::NativeBudget::from_preparation(&prep).unwrap();
     let mut blockers = Vec::new();
@@ -1956,4 +1950,48 @@ fn bounded_ambiguity_skips_oversized_candidate_and_caps_long_iri_kind() {
     assert_eq!(kmeta["data"]["candidateCount"], 1);
     assert_eq!(kmeta["data"]["candidatesTruncated"], true);
     assert!(kmeta["data"]["candidates"].as_array().unwrap().is_empty());
+
+    // 3) Exact near-limit boundary (Sol Round-5 case): two ambiguous `Dup` classes at
+    //    1,024 bytes where the first has a 201-byte label (actual 1,026 B > 1,024 B) and
+    //    the second has a 5-byte label (actual 634 B <= 1,024 B). Exact 39-byte nested
+    //    text overhead skips the 201-byte candidate and retains the 5-byte candidate.
+    let label_201 = "b".repeat(201);
+    let ttl_boundary = format!(
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         <http://ex.org/a/Dup> a owl:Class ; rdfs:label \"{label_201}\" .\n\
+         <http://ex.org/b/Dup> a owl:Class ; rdfs:label \"short\" .\n"
+    );
+    let server_boundary = writable_with(
+        McpConfig {
+            max_bytes: 1024,
+            ..McpConfig::default()
+        },
+        &ttl_boundary,
+    );
+    let berr = call_as(
+        &server_boundary,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "Dup"}),
+    )
+    .unwrap_err();
+    assert_eq!(berr.code.as_ref(), "invalid-manchester");
+    let btotal = serde_json::to_vec(&berr.text()).unwrap().len()
+        + serde_json::to_vec(&berr.meta()).unwrap().len();
+    assert!(
+        btotal <= 1024,
+        "boundary ambiguity exceeded 1024 bytes: {btotal}"
+    );
+    let bmeta = berr.meta();
+    assert_eq!(bmeta["data"]["reason"], "ambiguous");
+    assert_eq!(bmeta["data"]["candidateCount"], 2);
+    assert_eq!(bmeta["data"]["candidatesTruncated"], true);
+    let bkept = bmeta["data"]["candidates"].as_array().unwrap();
+    assert_eq!(
+        bkept.len(),
+        1,
+        "exact 39-byte nested overhead must skip 201-byte candidate and retain 5-byte one: {bmeta}"
+    );
+    assert_eq!(bkept[0]["iri"], "http://ex.org/b/Dup");
 }

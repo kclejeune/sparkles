@@ -1292,4 +1292,31 @@ fn parse_with_counts_overlapping_iri_copies_and_polls_punned_lookahead() {
         lookahead_admits < 4096,
         "must stop during lookahead before admitting the 128-entry Dup bucket: {lookahead_admits}"
     );
+
+    // 4) Wrong-kind prefixed IRI (`big:OnlyProp` declared only as ObjectProperty, parsed
+    //    as ClassExpression): `by_iri` does not allocate a wasted `Found::Unknown.iri`
+    //    string when `others` is non-empty, so 2 copies (expanded + 1 Entity) are charged.
+    let only_prop_iri = format!("{long_ns}OnlyProp");
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(&only_prop_iri)));
+    let mut wrong_kind_admitted = 0usize;
+    let err = parse_with(
+        "big:OnlyProp",
+        What::ClassExpression,
+        &v,
+        || Ok(()),
+        |bytes| {
+            wrong_kind_admitted += bytes;
+            if wrong_kind_admitted > 24_000 {
+                Err("wrong-kind-2copy-refused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "wrong-kind-2copy-refused");
+    assert!(
+        wrong_kind_admitted >= 32_000,
+        "wrong-kind prefixed lookup must admit expanded + Entity copy before allocation: {wrong_kind_admitted}"
+    );
 }

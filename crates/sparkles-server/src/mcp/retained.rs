@@ -195,11 +195,14 @@ fn encode_with_framing<T: Serialize>(
     bytes_from_owned(bytes, budget, trim_on_drop)
 }
 
-/// Wire frame backed by a pre-commit `NativeReservation` (e.g. a compact committed
-/// `ontology_classify` receipt), keeping the reservation alive until the frame bytes drop.
+/// Wire frame backed by a `NativeReservation` (either a fresh per-poll reservation or the
+/// one-shot pre-commit compact-receipt reservation). When a one-shot slot is supplied,
+/// dropping the frame returns the reservation to the slot so sequential polls reuse it
+/// while concurrent polls must obtain their own independent reservation.
 struct ReservedFrame {
     bytes: Vec<u8>,
-    _reserve: Option<Arc<NativeReservation>>,
+    reserve: Option<NativeReservation>,
+    return_slot: Option<std::sync::Weak<Mutex<Option<NativeReservation>>>>,
     trim_on_drop: Option<Preparation>,
 }
 
@@ -211,7 +214,17 @@ impl AsRef<[u8]> for ReservedFrame {
 
 impl Drop for ReservedFrame {
     fn drop(&mut self) {
-        self._reserve.take();
+        if let Some(res) = self.reserve.take() {
+            if let Some(slot) = self.return_slot.take().and_then(|w| w.upgrade()) {
+                let mut guard = slot.lock();
+                if guard.is_none() {
+                    *guard = Some(res);
+                    // Keep the reservation alive in the slot without trimming it away.
+                    return;
+                }
+            }
+            drop(res);
+        }
         if let Some(prep) = self.trim_on_drop.take() {
             prep.trim_grant();
         }
@@ -221,7 +234,8 @@ impl Drop for ReservedFrame {
 fn encode_reserved_framing<T: Serialize>(
     value: &T,
     framing: Framing<'_>,
-    reserve: Option<Arc<NativeReservation>>,
+    budget: Option<&NativeBudget>,
+    fallback_slot: Option<&Arc<Mutex<Option<NativeReservation>>>>,
     trim_on_drop: Option<Preparation>,
 ) -> Bytes {
     let mut out = Vec::new();
@@ -254,9 +268,25 @@ fn encode_reserved_framing<T: Serialize>(
             out.push(b'\n');
         }
     }
+    let frame_bytes = out.len() as u64;
+    // Prefer a fresh per-frame reservation so concurrent polls each hold independent
+    // credit. Only fall back to taking exclusive ownership of the one-shot pre-commit
+    // reservation when fresh admission refuses (and return it to the slot on Drop).
+    let (reserve, return_slot) = if let Some(b) = budget
+        && let Ok(fresh) = b.reserve(frame_bytes)
+    {
+        (Some(fresh), None)
+    } else if let Some(slot) = fallback_slot {
+        let taken = slot.lock().take();
+        let weak = taken.as_ref().map(|_| Arc::downgrade(slot));
+        (taken, weak)
+    } else {
+        (None, None)
+    };
     Bytes::from_owner(ReservedFrame {
         bytes: out,
-        _reserve: reserve,
+        reserve,
+        return_slot,
         trim_on_drop,
     })
 }
@@ -455,14 +485,15 @@ pub(super) fn bounded_why_empty_summary(value: &Value) -> Option<Value> {
 /// refuses before commit, and the reservation pays for the compact receipt through delivery.
 pub(super) const COMPACT_CLASSIFY_RECEIPT_RESERVE: u64 = 4096;
 
-const MAX_COMPACT_CLASSIFY_RECEIPT_BYTES: usize = 2048;
+const MAX_COMPACT_CLASSIFY_RECEIPT_BYTES: usize = 1024;
 
-/// A bounded committed-write receipt paired with the pre-commit reservation that pays for
-/// its storage and wire delivery.
+/// A bounded committed-write receipt paired with its one-shot pre-commit reservation slot.
+/// Taking from `reserve` grants exclusive ownership of the pre-commit reservation to one
+/// live wire frame at a time; concurrent polls must obtain a fresh per-frame reservation.
 #[derive(Clone)]
 pub(super) struct CommittedFallback {
     pub(super) receipt: Value,
-    pub(super) reserve: Option<Arc<NativeReservation>>,
+    pub(super) reserve: Option<Arc<Mutex<Option<NativeReservation>>>>,
 }
 
 /// Build a strictly bounded (<= 2 KiB serialized) committed-write receipt for
@@ -1051,7 +1082,8 @@ pub(super) enum StagedResponse {
         task: Box<Task>,
         receipt: Value,
         modern: bool,
-        reserve: Option<Arc<NativeReservation>>,
+        budget: NativeBudget,
+        reserve: Option<Arc<Mutex<Option<NativeReservation>>>>,
         trim_on_drop: Preparation,
     },
     Resource {
@@ -1109,7 +1141,8 @@ impl StagedResponse {
                             result: call_res,
                         },
                         framing,
-                        fb.reserve.clone(),
+                        Some(result.budget()),
+                        fb.reserve.as_ref(),
                         Some(result.inner.preparation.clone()),
                     ));
                 }
@@ -1149,6 +1182,7 @@ impl StagedResponse {
                 task,
                 receipt,
                 modern,
+                budget,
                 reserve,
                 trim_on_drop,
             } => {
@@ -1172,7 +1206,8 @@ impl StagedResponse {
                         },
                     },
                     framing,
-                    reserve.clone(),
+                    Some(budget),
+                    reserve.as_ref(),
                     Some(trim_on_drop.clone()),
                 ))
             }
@@ -1231,6 +1266,14 @@ impl StagedResponse {
                     Self::TaskCompleted { .. } => Some(self.trim_preparation()),
                     _ => None,
                 };
+                let fallback_budget = match &self {
+                    Self::Tool { result, .. } | Self::TaskCompleted { result, .. }
+                        if committed_fallback.is_some() =>
+                    {
+                        Some(result.budget().clone())
+                    }
+                    _ => None,
+                };
                 // Release all retained payload credit before building the tiny fallback or error frame.
                 drop(self);
                 if let Some(fb) = committed_fallback {
@@ -1255,7 +1298,8 @@ impl StagedResponse {
                                 },
                             },
                             framing,
-                            fb.reserve,
+                            fallback_budget.as_ref(),
+                            fb.reserve.as_ref(),
                             trim_prep,
                         );
                     }
@@ -1266,7 +1310,8 @@ impl StagedResponse {
                             result,
                         },
                         framing,
-                        fb.reserve,
+                        fallback_budget.as_ref(),
+                        fb.reserve.as_ref(),
                         trim_prep,
                     );
                 }
