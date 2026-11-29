@@ -369,6 +369,9 @@ struct Out {
     /// restrictions as checker atoms (roadmap item 768)
     dt_ranges: Vec<(Role, super::dtcheck::range::Rid)>,
     functional: Vec<Role>,
+    /// Incrementally maintained inner-buffer bytes matching [`Out::bytes_poll`] for
+    /// `disjoint`, `chains`, `clauses`, `ne`, and `lazy`.
+    inner_bytes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -391,6 +394,27 @@ struct OutMark {
     witnesses: bool,
     dt_ranges: usize,
     functional: usize,
+    inner_bytes: usize,
+}
+
+fn vec_grow_for<T>(v: &Vec<T>, add: usize) -> Option<usize> {
+    if add == 0 {
+        return Some(0);
+    }
+    let needed = v.len().checked_add(add)?;
+    if needed <= v.capacity() {
+        return Some(0);
+    }
+    let sz = std::mem::size_of::<T>();
+    let min_cap = if sz == 1 {
+        8
+    } else if sz <= 1024 {
+        4
+    } else {
+        1
+    };
+    let next = v.capacity().checked_mul(2)?.max(needed).max(min_cap);
+    next.checked_mul(sz)
 }
 
 impl Out {
@@ -414,6 +438,7 @@ impl Out {
             witnesses: self.witnesses,
             dt_ranges: self.dt_ranges.len(),
             functional: self.functional.len(),
+            inner_bytes: self.inner_bytes,
         }
     }
 
@@ -436,15 +461,49 @@ impl Out {
         self.witnesses = m.witnesses;
         self.dt_ranges.truncate(m.dt_ranges);
         self.functional.truncate(m.functional);
+        self.inner_bytes = m.inner_bytes;
     }
 
-    fn bytes(&self) -> usize {
-        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
-            .unwrap_or_else(|e| match e {})
+    fn push_disjoint(&mut self, es: Vec<Ex>) {
+        self.inner_bytes = self
+            .inner_bytes
+            .saturating_add(24 + es.capacity().saturating_mul(4));
+        self.disjoint.push(es);
     }
 
-    fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
-        let mut total = self.subs.capacity() * 8
+    fn push_chain(&mut self, rs: Vec<Role>, s: Role) {
+        self.inner_bytes = self
+            .inner_bytes
+            .saturating_add(32 + rs.capacity().saturating_mul(4));
+        self.chains.push((rs, s));
+    }
+
+    fn push_clause(&mut self, body: Vec<Ex>, head: Vec<Ex>) {
+        self.inner_bytes = self.inner_bytes.saturating_add(
+            48 + body
+                .capacity()
+                .saturating_add(head.capacity())
+                .saturating_mul(4),
+        );
+        self.clauses.push((body, head));
+    }
+
+    fn push_ne(&mut self, m: Ex, es: Vec<Ex>) {
+        self.inner_bytes = self
+            .inner_bytes
+            .saturating_add(32 + es.capacity().saturating_mul(4));
+        self.ne.push((m, es));
+    }
+
+    fn push_lazy(&mut self, ax: LazyAx) {
+        self.inner_bytes = self
+            .inner_bytes
+            .saturating_add(ax.4.capacity().saturating_mul(4));
+        self.lazy.push(ax);
+    }
+
+    fn flat_bytes(&self) -> usize {
+        self.subs.capacity() * 8
             + self.disjoint.capacity() * 24
             + self.ranges.capacity() * 8
             + self.role_subs.capacity() * 8
@@ -459,7 +518,47 @@ impl Out {
             + self.low.capacity() * 4
             + self.least.capacity() * 20
             + self.dt_ranges.capacity() * 8
-            + self.functional.capacity() * 4;
+            + self.functional.capacity() * 4
+    }
+
+    fn bytes_fast(&self) -> usize {
+        self.flat_bytes().saturating_add(self.inner_bytes)
+    }
+
+    fn extend_overlap_bytes(&self, o: &Out) -> Option<usize> {
+        let mut total = 0usize;
+        let mut add = |g: Option<usize>| -> Option<()> {
+            total = total.checked_add(g?)?;
+            Some(())
+        };
+        add(vec_grow_for(&self.subs, o.subs.len()))?;
+        add(vec_grow_for(&self.disjoint, o.disjoint.len()))?;
+        add(vec_grow_for(&self.ranges, o.ranges.len()))?;
+        add(vec_grow_for(&self.role_subs, o.role_subs.len()))?;
+        add(vec_grow_for(&self.chains, o.chains.len()))?;
+        add(vec_grow_for(&self.clauses, o.clauses.len()))?;
+        add(vec_grow_for(&self.atmost, o.atmost.len()))?;
+        if !o.rdis.is_empty() && (!self.rdis.is_empty() || self.rdis.capacity() > 0) {
+            add(vec_grow_for(&self.rdis, o.rdis.len()))?;
+        }
+        add(vec_grow_for(&self.irreflexive, o.irreflexive.len()))?;
+        add(vec_grow_for(&self.reflexive, o.reflexive.len()))?;
+        add(vec_grow_for(&self.ne, o.ne.len()))?;
+        add(vec_grow_for(&self.lazy, o.lazy.len()))?;
+        add(vec_grow_for(&self.low, o.low.len()))?;
+        add(vec_grow_for(&self.least, o.least.len()))?;
+        add(vec_grow_for(&self.dt_ranges, o.dt_ranges.len()))?;
+        add(vec_grow_for(&self.functional, o.functional.len()))?;
+        Some(total)
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = self.flat_bytes();
         for es in &self.disjoint {
             tick(1)?;
             total += 24 + es.capacity() * 4;
@@ -506,8 +605,13 @@ impl Out {
         self.witnesses |= o.witnesses;
         self.dt_ranges.extend(o.dt_ranges);
         self.functional.extend(o.functional);
+        self.inner_bytes = self.inner_bytes.saturating_add(o.inner_bytes);
+        debug_assert_eq!(self.bytes_fast(), self.bytes());
     }
 }
+
+/// Polling interval in normalization class-expression and axiom walks.
+const NORM_POLL: usize = 256;
 
 struct Norm<'a, 'b> {
     it: &'a mut Interner,
@@ -531,6 +635,7 @@ struct Norm<'a, 'b> {
     data: bool,
     budget: Option<&'a mut super::horn::PairBudget<'b>>,
     stop: &'a dyn Fn() -> bool,
+    work: &'a mut usize,
     halt: Option<Halt>,
 }
 
@@ -608,6 +713,92 @@ fn role_in(
 }
 
 impl Norm<'_, '_> {
+    fn poll(&mut self) -> Result<(), Why> {
+        *self.work = self.work.wrapping_add(1);
+        if self.work.is_multiple_of(NORM_POLL) && (self.stop)() {
+            self.halt = Some(Halt::Stopped);
+            return Err("cancelled");
+        }
+        Ok(())
+    }
+
+    fn is_bounded(&self) -> bool {
+        self.budget.as_deref().is_some_and(|b| b.is_bounded())
+    }
+
+    fn check_budget(&mut self, extra: Option<usize>) -> Result<(), Why> {
+        let Some(budget) = self.budget.as_deref_mut() else {
+            return Ok(());
+        };
+        if !budget.is_bounded() {
+            return Ok(());
+        }
+        let Some(extra) = extra.and_then(|e| self.out.bytes_fast().checked_add(e)) else {
+            self.halt = Some(Halt::Memory(usize::MAX));
+            return Err("memory limit");
+        };
+        if let Err(h) = budget.check(self.it, extra) {
+            self.halt = Some(h);
+            return Err("memory limit");
+        }
+        Ok(())
+    }
+
+    fn fresh_class_checked(&mut self, temp_bytes: usize) -> Result<Ex, Why> {
+        if self.is_bounded() {
+            let growth = self
+                .it
+                .fresh_class_growth()
+                .and_then(|g| g.checked_add(temp_bytes));
+            self.check_budget(growth)?;
+        }
+        Ok(self.it.fresh_class())
+    }
+
+    fn node_checked(&mut self, node: Node, temp_bytes: usize) -> Result<Ex, Why> {
+        if self.is_bounded() {
+            let growth = self
+                .it
+                .node_growth_checked(&node)
+                .and_then(|g| g.checked_add(temp_bytes));
+            self.check_budget(growth)?;
+        }
+        Ok(self.it.node(node))
+    }
+
+    fn conj_checked(&mut self, mut es: Vec<Ex>, temp_bytes: usize) -> Result<Ex, Why> {
+        es.sort_unstable();
+        es.dedup();
+        es.retain(|&e| e != TOP);
+        if es.contains(&BOTTOM) {
+            return Ok(BOTTOM);
+        }
+        match es.len() {
+            0 => Ok(TOP),
+            1 => Ok(es[0]),
+            _ => {
+                let live_es = es
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Ex>())
+                    .saturating_add(temp_bytes);
+                let mut acc = es[0];
+                for &e in &es[1..] {
+                    self.poll()?;
+                    if acc != e && self.is_bounded() {
+                        let node = Node::Conj(acc.min(e), acc.max(e));
+                        let growth = self
+                            .it
+                            .node_growth_checked(&node)
+                            .and_then(|g| g.checked_add(live_es));
+                        self.check_budget(growth)?;
+                    }
+                    acc = self.it.conj(acc, e);
+                }
+                Ok(acc)
+            }
+        }
+    }
+
     /// The role of an object property expression, with its inverse interned beside it.
     fn role(&mut self, p: &ObjectPropertyExpression) -> Result<Role, Why> {
         role_in(self.it, &mut self.out.inverse, p)
@@ -723,6 +914,7 @@ impl Norm<'_, '_> {
     /// `x` with `x ⊑ c`.
     fn pos(&mut self, c: &ClassExpression, depth: usize) -> Result<Ex, Why> {
         use ClassExpression as C;
+        self.poll()?;
         if depth > 256 {
             return Err("class expressions nested too deeply");
         }
@@ -752,7 +944,7 @@ impl Norm<'_, '_> {
                     1 => es[0],
                     _ => {
                         let x = self.it.fresh_class();
-                        self.out.clauses.push((vec![x], es));
+                        self.out.push_clause(vec![x], es);
                         x
                     }
                 }
@@ -821,7 +1013,7 @@ impl Norm<'_, '_> {
                     _ => {
                         let x = self.it.fresh_class();
                         es.sort_unstable();
-                        self.out.clauses.push((vec![x], es));
+                        self.out.push_clause(vec![x], es);
                         x
                     }
                 }
@@ -935,6 +1127,7 @@ impl Norm<'_, '_> {
         f: Option<&ClassExpression>,
         d: usize,
     ) -> Result<Ex, Why> {
+        self.poll()?;
         if n > MAX_MIN {
             return Err("a minimum cardinality above 64");
         }
@@ -946,35 +1139,102 @@ impl Norm<'_, '_> {
         if fill == BOTTOM {
             return Ok(BOTTOM);
         }
-        let mut bs = Vec::with_capacity(n as usize);
-        let mut es = Vec::with_capacity(n as usize);
+        let count = n as usize;
+        let per_holder = self.rooted || self.per_holder;
+        // Pre-admit temporary witness vectors and witness-family output entries before
+        // allocating any fillers or existential nodes.
+        if self.is_bounded() {
+            let witness_vec = count.checked_mul(std::mem::size_of::<Ex>());
+            let scratch = witness_vec.and_then(|v| v.checked_mul(2));
+            let subs_add = if fill != TOP {
+                count.checked_add(1)
+            } else if per_holder || self.order {
+                Some(1)
+            } else {
+                Some(0)
+            };
+            let subs_grow = subs_add.and_then(|k| vec_grow_for(&self.out.subs, k));
+            let out_grow = if per_holder {
+                vec_grow_for(&self.out.ne, 1)
+                    .and_then(|g| g.checked_add(32))
+                    .and_then(|g| g.checked_add(witness_vec?))
+            } else {
+                let disj = vec_grow_for(&self.out.disjoint, 1)
+                    .and_then(|g| g.checked_add(24))
+                    .and_then(|g| g.checked_add(witness_vec?));
+                let least = if self.order {
+                    vec_grow_for(&self.out.least, 1)
+                } else {
+                    Some(0)
+                };
+                disj.and_then(|dg| dg.checked_add(least?))
+            };
+            let extra = scratch
+                .and_then(|s| s.checked_add(subs_grow?))
+                .and_then(|s| s.checked_add(out_grow?));
+            self.check_budget(extra)?;
+        }
+        let mut bs = if per_holder {
+            Vec::new()
+        } else {
+            Vec::with_capacity(count)
+        };
+        let mut es = Vec::with_capacity(count);
+        let temp_bytes = bs
+            .capacity()
+            .saturating_add(es.capacity())
+            .saturating_mul(std::mem::size_of::<Ex>());
         for _ in 0..n {
-            let b = self.it.fresh_class();
+            self.poll()?;
+            let b = self.fresh_class_checked(temp_bytes)?;
             if fill != TOP {
+                self.check_budget(
+                    vec_grow_for(&self.out.subs, 1).and_then(|g| g.checked_add(temp_bytes)),
+                )?;
                 self.out.subs.push((b, fill));
             }
-            bs.push(b);
-            es.push(self.it.node(Node::Exist(r, b)));
+            if !per_holder {
+                bs.push(b);
+            }
+            let e = self.node_checked(Node::Exist(r, b), temp_bytes)?;
+            es.push(e);
         }
-        if self.rooted || self.per_holder {
+        if per_holder {
             // fillers disjoint everywhere are unsound once a nominal can merge them, or
             // once a holder can be its own neighbour, so the successor terms differ
             // instead, under a holder of their own (item 1555 without the root)
-            let m = self.it.fresh_class();
-            let all = self.conj(es.clone());
+            let m = self.fresh_class_checked(temp_bytes)?;
+            let clone_bytes = es.len().saturating_mul(std::mem::size_of::<Ex>());
+            self.check_budget(temp_bytes.checked_add(clone_bytes))?;
+            let all = self.conj_checked(es.clone(), temp_bytes)?;
+            self.check_budget(
+                vec_grow_for(&self.out.subs, 1)
+                    .and_then(|g| g.checked_add(vec_grow_for(&self.out.ne, 1)?))
+                    .and_then(|g| g.checked_add(32))
+                    .and_then(|g| g.checked_add(temp_bytes)),
+            )?;
             self.out.subs.push((m, all));
-            self.out.ne.push((m, es));
+            self.out.push_ne(m, es);
             return Ok(m);
         }
         self.out.witnesses |= n >= 2;
-        self.out.disjoint.push(bs);
-        let h = self.conj(es);
+        self.check_budget(
+            vec_grow_for(&self.out.disjoint, 1)
+                .and_then(|g| g.checked_add(24))
+                .and_then(|g| g.checked_add(temp_bytes)),
+        )?;
+        self.out.push_disjoint(bs);
+        let h = self.conj_checked(es, 0)?;
         if !self.order {
             return Ok(h);
         }
         // a name of the minimum's own, which no rule builds from the witnesses, so that
         // it holds only where an axiom states the minimum
-        let g = self.it.fresh_class();
+        let g = self.fresh_class_checked(0)?;
+        self.check_budget(
+            vec_grow_for(&self.out.subs, 1)
+                .and_then(|g| g.checked_add(vec_grow_for(&self.out.least, 1)?)),
+        )?;
         self.out.subs.push((g, h));
         self.out.least.push((g, h, n, r, fill));
         Ok(g)
@@ -1002,6 +1262,7 @@ impl Norm<'_, '_> {
     /// `y` with `c ⊑ y`.
     fn neg(&mut self, c: &ClassExpression, depth: usize) -> Result<Ex, Why> {
         use ClassExpression as C;
+        self.poll()?;
         if depth > 256 {
             return Err("class expressions nested too deeply");
         }
@@ -1061,7 +1322,7 @@ impl Norm<'_, '_> {
                     head.dedup();
                     body.sort_unstable();
                     body.dedup();
-                    self.out.clauses.push((body, head));
+                    self.out.push_clause(body, head);
                 }
                 y
             }
@@ -1096,7 +1357,7 @@ impl Norm<'_, '_> {
                     BOTTOM => TOP,
                     _ => {
                         let y = self.it.fresh_class();
-                        self.out.clauses.push((Vec::new(), vec![x, y]));
+                        self.out.push_clause(Vec::new(), vec![x, y]);
                         y
                     }
                 }
@@ -1119,7 +1380,7 @@ impl Norm<'_, '_> {
                     return Ok(BOTTOM);
                 }
                 let y = self.it.fresh_class();
-                self.out.lazy.push((None, n - 1, r, b, vec![y]));
+                self.out.push_lazy((None, n - 1, r, b, vec![y]));
                 y
             }
             C::ObjectMinCardinality(..) => {
@@ -1134,7 +1395,7 @@ impl Norm<'_, '_> {
                 }
                 let e = self.it.node(Node::Exist(r, nf));
                 let y = self.it.fresh_class();
-                self.out.clauses.push((Vec::new(), vec![e, y]));
+                self.out.push_clause(Vec::new(), vec![e, y]);
                 y
             }
             C::ObjectMaxCardinality(n, p, f) => {
@@ -1173,7 +1434,7 @@ impl Norm<'_, '_> {
                 if head.len() == 1 {
                     return Ok(TOP);
                 }
-                self.out.clauses.push((Vec::new(), head));
+                self.out.push_clause(Vec::new(), head);
                 y
             }
             C::ObjectExactCardinality(n, p, f) if self.counting => {
@@ -1208,14 +1469,14 @@ impl Norm<'_, '_> {
                     if hi == BOTTOM {
                         self.out.subs.push((e, y));
                     } else {
-                        self.out.clauses.push((vec![e], vec![y, hi]));
+                        self.out.push_clause(vec![e], vec![y, hi]);
                     }
                 } else {
                     let mut head = vec![y];
                     if hi != BOTTOM {
                         head.push(hi);
                     }
-                    self.out.lazy.push((None, n - 1, r, b, head));
+                    self.out.push_lazy((None, n - 1, r, b, head));
                 }
                 y
             }
@@ -1280,7 +1541,7 @@ impl Norm<'_, '_> {
             BOTTOM => TOP,
             _ => {
                 let y = self.it.fresh_class();
-                self.out.clauses.push((Vec::new(), vec![m, y]));
+                self.out.push_clause(Vec::new(), vec![m, y]);
                 y
             }
         })
@@ -1319,6 +1580,7 @@ impl Norm<'_, '_> {
         let mut todo_r = rhs;
         let mut steps = 0usize;
         while !todo_l.is_empty() || !todo_r.is_empty() {
+            self.poll()?;
             steps += 1;
             if steps > 4096 {
                 return Err("class expressions nested too deeply");
@@ -1373,7 +1635,7 @@ impl Norm<'_, '_> {
                 self.out.subs.push((y, x));
             }
         } else {
-            self.out.clauses.push((body, head));
+            self.out.push_clause(body, head);
         }
         Ok(())
     }
@@ -1429,6 +1691,9 @@ impl Norm<'_, '_> {
             rhs.into_iter().map(|c| (c, false, depth)).collect();
         let mut steps = 0usize;
         while !todo_l.is_empty() || !todo_r.is_empty() {
+            if let Err(why) = self.poll() {
+                return Some(Err(why));
+            }
             steps += 1;
             if steps > 4096 {
                 return if as_neg {
@@ -1589,7 +1854,7 @@ impl Norm<'_, '_> {
                     self.out.subs.push((y, x));
                 }
             } else {
-                self.out.clauses.push((body, head));
+                self.out.push_clause(body, head);
             }
             return Ok(ret);
         }
@@ -1603,8 +1868,7 @@ impl Norm<'_, '_> {
         for &(n_i, r_i, b_i) in &norm_mins[1..] {
             let y_i = self.it.fresh_class();
             self.out
-                .lazy
-                .push((base_guard, n_i - 1, r_i, b_i, vec![y_i]));
+                .push_lazy((base_guard, n_i - 1, r_i, b_i, vec![y_i]));
             body.push(y_i);
         }
         let primary_guard = if body.is_empty() {
@@ -1613,7 +1877,7 @@ impl Norm<'_, '_> {
             Some(self.conj(body))
         };
         let (n_0, r_0, b_0) = norm_mins[0];
-        self.out.lazy.push((primary_guard, n_0 - 1, r_0, b_0, head));
+        self.out.push_lazy((primary_guard, n_0 - 1, r_0, b_0, head));
         Ok(ret)
     }
 
@@ -1652,7 +1916,7 @@ impl Norm<'_, '_> {
                 match rs.len() {
                     0 => {}
                     1 => self.out.role_subs.push((rs[0], s)),
-                    _ => self.out.chains.push((rs, s)),
+                    _ => self.out.push_chain(rs, s),
                 }
             }
             K::EquivalentObjectProperties(ps) => {
@@ -1675,7 +1939,7 @@ impl Norm<'_, '_> {
             }
             K::TransitiveObjectProperty(p) => {
                 let r = self.role(p)?;
-                self.out.chains.push((vec![r, r], r));
+                self.out.push_chain(vec![r, r], r);
             }
             K::ReflexiveObjectProperty(p) if self.diagonals_allowed => {
                 let r = role_in(self.it, &mut false, p)?;
@@ -1769,7 +2033,7 @@ impl Norm<'_, '_> {
                     es.dedup();
                     es.retain(|&e| e != BOTTOM);
                     if es.len() >= 2 {
-                        self.out.disjoint.push(es);
+                        self.out.push_disjoint(es);
                     }
                 }
                 Ok(())
@@ -1859,7 +2123,10 @@ impl Norm<'_, '_> {
                 }
                 Ok(())
             }
-            Err(_) => {
+            Err(why) => {
+                if self.halt.is_some() {
+                    return Err(why);
+                }
                 self.out.truncate(mark);
                 self.sub(vec![c.clone()], vec![])
             }
@@ -1940,6 +2207,9 @@ fn normalize_within(
     diagonals_allowed: bool,
     per_holder: bool,
 ) -> Result<Option<(Vec<bool>, DlAx)>, Halt> {
+    if stop() {
+        return Err(Halt::Stopped);
+    }
     let mut taken = vec![false; axioms.len()];
     // individuals make the run rooted: those the EL part interned before the
     // normalization, and those the axioms outside it hold, anonymous ones among them
@@ -1958,15 +2228,25 @@ fn normalize_within(
             _ => None,
         })
         .collect();
-    for p in named {
+    for (i, p) in named.into_iter().enumerate() {
+        if i.is_multiple_of(NORM_POLL) && stop() {
+            return Err(Halt::Stopped);
+        }
         it.role(RoleName::Inverse(p));
     }
     let mut all = Out::default();
-    let mut all_chain_inner_bytes = 0usize;
     let mut budget = super::horn::PairBudget::new(limit, ax);
+    let mut work = 0usize;
     for (i, k) in axioms.iter().enumerate() {
         if !Norm::is_role_axiom(k) {
             continue;
+        }
+        work = work.wrapping_add(1);
+        if work.is_multiple_of(NORM_POLL) && stop() {
+            return Err(Halt::Stopped);
+        }
+        if budget.is_bounded() {
+            budget.check(it, it.scope_axiom_growth(k).unwrap_or(usize::MAX))?;
         }
         // the fresh classes of an axiom are those of its last run over this interner
         // that normalized it, so that the contexts kept from that run name the same
@@ -1984,6 +2264,7 @@ fn normalize_within(
             data: allowed.data,
             budget: Some(&mut budget),
             stop,
+            work: &mut work,
             halt: None,
         };
         let ok = n.role_axiom(k).is_ok();
@@ -1995,45 +2276,36 @@ fn normalize_within(
         if ok {
             let out = n.out;
             if budget.is_bounded() {
-                if !out.rdis.is_empty() && (!all.rdis.is_empty() || all.rdis.capacity() > 0) {
-                    let old_cap = all.rdis.capacity();
-                    let needed = all.rdis.len().saturating_add(out.rdis.len());
-                    if needed > old_cap {
-                        let next_cap = old_cap.saturating_mul(2).max(needed).max(4);
-                        let growth_bytes = next_cap
-                            .saturating_sub(old_cap)
-                            .saturating_mul(std::mem::size_of::<(Role, Role)>());
-                        budget.check(it, out.bytes().saturating_add(growth_bytes))?;
-                    }
-                }
-                if !out.chains.is_empty() {
-                    all_chain_inner_bytes = all_chain_inner_bytes.saturating_add(
-                        out.chains
-                            .iter()
-                            .map(|(c, _)| 32 + c.capacity() * 4)
-                            .sum::<usize>(),
-                    );
-                }
+                let extra = out
+                    .bytes_fast()
+                    .saturating_add(all.extend_overlap_bytes(&out).unwrap_or(usize::MAX));
+                budget.check(it, extra)?;
             }
             all.extend(out);
             if budget.is_bounded() {
-                let retained = all.role_subs.capacity() * 8
-                    + all.chains.capacity() * 32
-                    + all_chain_inner_bytes
-                    + all.atmost.capacity() * 16
-                    + all.subs.capacity() * 8
-                    + all.rdis.capacity() * 8
-                    + all.irreflexive.capacity() * 4
-                    + all.reflexive.capacity() * 4;
-                budget.set_accum(retained);
+                budget.set_accum(all.bytes_fast());
             }
             taken[i] = true;
         }
     }
     let mut disjunctive = 0;
+    #[cfg(test)]
+    let mut pass2_class_axioms = 0usize;
     for (i, k) in axioms.iter().enumerate() {
         if taken[i] || Norm::is_role_axiom(k) {
             continue;
+        }
+        work = work.wrapping_add(1);
+        if work.is_multiple_of(NORM_POLL) && stop() {
+            return Err(Halt::Stopped);
+        }
+        #[cfg(test)]
+        if per_holder {
+            pass2_class_axioms += 1;
+            emit_per_holder_phase(PerHolderPhase::ClassAxiom(pass2_class_axioms));
+        }
+        if budget.is_bounded() {
+            budget.check(it, it.scope_axiom_growth(k).unwrap_or(usize::MAX))?;
         }
         let scope = Scope::Dl(it.scope_axiom(k));
         it.begin_scope(scope);
@@ -2046,8 +2318,9 @@ fn normalize_within(
             per_holder,
             order,
             data: allowed.data,
-            budget: None,
+            budget: Some(&mut budget),
             stop,
+            work: &mut work,
             halt: None,
         };
         let ok = n.axiom(k).is_ok();
@@ -2060,7 +2333,17 @@ fn normalize_within(
             if !super::dl::shape(k).horn {
                 disjunctive += 1;
             }
-            all.extend(n.out);
+            let out = n.out;
+            if budget.is_bounded() {
+                let extra = out
+                    .bytes_fast()
+                    .saturating_add(all.extend_overlap_bytes(&out).unwrap_or(usize::MAX));
+                budget.check(it, extra)?;
+            }
+            all.extend(out);
+            if budget.is_bounded() {
+                budget.set_accum(all.bytes_fast());
+            }
             taken[i] = true;
         }
     }
@@ -2169,12 +2452,20 @@ fn normalize_within(
         drop(self_roles);
         drop(role_subs);
         drop(inv);
-        if !refused
-            && allowed.per_holder
-            && let Some(per) =
+        if stop() {
+            return Err(Halt::Stopped);
+        }
+        if !refused && allowed.per_holder {
+            #[cfg(test)]
+            emit_per_holder_phase(PerHolderPhase::RetryEntry {
+                nodes_len: it.len(),
+                core_bytes: it.core_bytes(),
+            });
+            if let Some(per) =
                 normalize_within(axioms, it, ax, limit, stop, allowed, relations, true, true)?
-        {
-            return Ok(Some(per));
+            {
+                return Ok(Some(per));
+            }
         }
         // An EL diagonal already blocked the old disjunctive route. Otherwise
         // retry that route and report exactly which extra axioms it leaves out.
@@ -3333,6 +3624,31 @@ impl DiagonalRules<'_> {
         self.subs.push((a, b));
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerHolderPhase {
+    RetryEntry { nodes_len: usize, core_bytes: usize },
+    ClassAxiom(usize),
+}
+
+#[cfg(test)]
+type PerHolderPhaseHook = Box<dyn FnMut(PerHolderPhase)>;
+
+#[cfg(test)]
+thread_local! {
+    static PER_HOLDER_PHASE_HOOK: std::cell::RefCell<Option<PerHolderPhaseHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn emit_per_holder_phase(phase: PerHolderPhase) {
+    PER_HOLDER_PHASE_HOOK.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f(phase);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -4823,5 +5139,305 @@ mod tests {
                 "order={order} must match base depth-256 cardinality boundary handling"
             );
         }
+    }
+
+    #[test]
+    fn per_holder_retry_polls_stop_at_entry_and_during_class_axiom_walk() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let r = self::role("r");
+        let mut owned = vec![
+            union(),
+            AxiomKind::SubClassOf(c("A"), ClassExpression::ObjectHasSelf(r.clone())),
+            AxiomKind::SubClassOf(
+                c("A"),
+                ClassExpression::ObjectMaxCardinality(2, r.clone(), None),
+            ),
+        ];
+        for i in 0..40 {
+            owned.push(AxiomKind::SubClassOf(
+                c(&format!("M{i}")),
+                ClassExpression::ObjectMinCardinality(
+                    MAX_MIN,
+                    r.clone(),
+                    Some(Box::new(c(&format!("F{i}")))),
+                ),
+            ));
+        }
+        let axioms: Vec<&AxiomKind> = owned.iter().collect();
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            ..Allowed::default()
+        };
+
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                PER_HOLDER_PHASE_HOOK.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        let _guard = ClearHook;
+
+        // 1. Cancellation armed at retry entry must stop before normalizing any class axiom
+        // in the second pass.
+        let stop_flag = Rc::new(Cell::new(false));
+        let visited = Rc::new(Cell::new(0usize));
+        {
+            let stop_flag = Rc::clone(&stop_flag);
+            let visited = Rc::clone(&visited);
+            PER_HOLDER_PHASE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |phase| match phase {
+                    PerHolderPhase::RetryEntry { .. } => stop_flag.set(true),
+                    PerHolderPhase::ClassAxiom(n) => visited.set(n),
+                }));
+            });
+        }
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let stop_cb = {
+            let stop_flag = Rc::clone(&stop_flag);
+            move || stop_flag.get()
+        };
+        let err = normalize(&axioms, &mut it, &mut ax, None, &stop_cb, allowed);
+        assert!(
+            matches!(err, Err(Halt::Stopped)),
+            "expected Halt::Stopped at per-holder retry entry, got {:?}",
+            err.err()
+        );
+        assert_eq!(
+            visited.get(),
+            0,
+            "second pass must not normalize class axioms after stop is armed at retry entry"
+        );
+
+        // 2. Cancellation armed during the second pass's class-axiom walk must stop within
+        // a bounded number of witness axioms instead of finishing all 43 class axioms.
+        stop_flag.set(false);
+        visited.set(0);
+        {
+            let stop_flag = Rc::clone(&stop_flag);
+            let visited = Rc::clone(&visited);
+            PER_HOLDER_PHASE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |phase| {
+                    if let PerHolderPhase::ClassAxiom(n) = phase {
+                        visited.set(n);
+                        if n >= 5 {
+                            stop_flag.set(true);
+                        }
+                    }
+                }));
+            });
+        }
+        let mut it2 = Interner::new();
+        let mut ax2 = Axioms::default();
+        let stop_cb2 = {
+            let stop_flag = Rc::clone(&stop_flag);
+            move || stop_flag.get()
+        };
+        let err2 = normalize(&axioms, &mut it2, &mut ax2, None, &stop_cb2, allowed);
+        assert!(
+            matches!(err2, Err(Halt::Stopped)),
+            "expected Halt::Stopped during second-pass class-axiom walk, got {:?}",
+            err2.err()
+        );
+        assert!(
+            visited.get() < 15,
+            "expected early stop during second-pass witness walk, visited {} class axioms",
+            visited.get()
+        );
+    }
+
+    #[test]
+    fn per_holder_witness_family_growth_respects_tight_memory_budget() {
+        let r = self::role("r");
+        let mut owned = vec![
+            union(),
+            AxiomKind::SubClassOf(c("A"), ClassExpression::ObjectHasSelf(r.clone())),
+            AxiomKind::SubClassOf(
+                c("A"),
+                ClassExpression::ObjectMaxCardinality(2, r.clone(), None),
+            ),
+        ];
+        for i in 0..40 {
+            owned.push(AxiomKind::SubClassOf(
+                c(&format!("M{i}")),
+                ClassExpression::ObjectMinCardinality(
+                    MAX_MIN,
+                    r.clone(),
+                    Some(Box::new(c(&format!("F{i}")))),
+                ),
+            ));
+        }
+        let axioms: Vec<&AxiomKind> = owned.iter().collect();
+        let allowed = Allowed {
+            counting: true,
+            order: false,
+            ..Allowed::default()
+        };
+
+        // Direct per-holder pass with a tight cap above the pre-witness baseline must refuse
+        // before interning the 40 witness families (40 * 192 = 7,680 nodes).
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        for i in 0..40 {
+            it.class(&Class::new(format!("http://ex.org/M{i}")));
+            it.class(&Class::new(format!("http://ex.org/F{i}")));
+        }
+        it.shrink_nodes();
+        let nodes_before = it.len();
+        let base_bytes = it.core_bytes() + ax.bytes();
+        let tight_cap = base_bytes + 4096;
+        let err = normalize_within(
+            &axioms,
+            &mut it,
+            &mut ax,
+            Some(tight_cap),
+            &|| false,
+            allowed,
+            ORDER_RELATIONS,
+            true,
+            true,
+        );
+        assert!(
+            matches!(err, Err(Halt::Memory(used)) if used > tight_cap),
+            "expected Halt::Memory under tight cap {tight_cap}, got {:?}",
+            err.err()
+        );
+        assert!(
+            it.len() < nodes_before + 128,
+            "interner grew from {nodes_before} to {} nodes before refusing witness-family growth",
+            it.len()
+        );
+
+        // Full `normalize` under a tight cap must likewise refuse inside the class-axiom
+        // witness walk instead of interning all 40 witness families before `active_self_roles`.
+        let mut it2 = Interner::new();
+        let mut ax2 = Axioms::default();
+        let base2 = it2.core_bytes() + ax2.bytes();
+        let tight_cap2 = base2 + 32 * 1024;
+        let err2 = normalize(
+            &axioms,
+            &mut it2,
+            &mut ax2,
+            Some(tight_cap2),
+            &|| false,
+            allowed,
+        );
+        assert!(
+            matches!(err2, Err(Halt::Memory(used)) if used > tight_cap2),
+            "expected Halt::Memory in full normalize under tight cap {tight_cap2}, got {:?}",
+            err2.err()
+        );
+        assert!(
+            it2.len() < 1000,
+            "full normalize interned {} nodes before refusing witness-family growth",
+            it2.len()
+        );
+
+        // Full `normalize` where Pass 1 finishes right below an interner capacity doubling
+        // boundary and Pass 2 (`per_holder = true`) refuses before doubling `it.nodes` for
+        // the new holder classes.
+        use std::cell::Cell;
+        use std::rc::Rc;
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                PER_HOLDER_PHASE_HOOK.with(|h| *h.borrow_mut() = None);
+            }
+        }
+        let _guard = ClearHook;
+
+        // First measure how many nodes Pass 1 produces before re-entering Pass 2, then
+        // pad `it3` so Pass 1 ends just below a power-of-two node capacity and Pass 2's
+        // new holder classes cross that boundary.
+        let mut probe_it = Interner::new();
+        let mut probe_ax = Axioms::default();
+        let retry_nodes = Rc::new(Cell::new(0usize));
+        let retry_core = Rc::new(Cell::new(0usize));
+        let visited_pass2 = Rc::new(Cell::new(0usize));
+        {
+            let retry_nodes = Rc::clone(&retry_nodes);
+            let retry_core = Rc::clone(&retry_core);
+            let visited = Rc::clone(&visited_pass2);
+            PER_HOLDER_PHASE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |phase| match phase {
+                    PerHolderPhase::RetryEntry {
+                        nodes_len,
+                        core_bytes,
+                    } => {
+                        retry_nodes.set(nodes_len);
+                        retry_core.set(core_bytes);
+                    }
+                    PerHolderPhase::ClassAxiom(n) => visited.set(n),
+                }));
+            });
+        }
+        let _ = normalize(
+            &axioms,
+            &mut probe_it,
+            &mut probe_ax,
+            None,
+            &|| false,
+            allowed,
+        );
+        let pass1_total_nodes = retry_nodes.get();
+        assert!(pass1_total_nodes > 0, "expected Pass 2 retry to trigger");
+        let target_cap = pass1_total_nodes.next_power_of_two();
+        let pad_count = target_cap.saturating_sub(pass1_total_nodes + 5);
+
+        let mut it3_probe = Interner::new();
+        let mut ax3_probe = Axioms::default();
+        for i in 0..pad_count {
+            it3_probe.class(&Class::new(format!("http://ex.org/Pad{i}")));
+        }
+        it3_probe.reserve_nodes(target_cap - it3_probe.len());
+        retry_nodes.set(0);
+        retry_core.set(0);
+        let _ = normalize(
+            &axioms,
+            &mut it3_probe,
+            &mut ax3_probe,
+            None,
+            &|| false,
+            allowed,
+        );
+        let pass1_core = retry_core.get();
+        assert_eq!(retry_nodes.get(), target_cap - 5);
+
+        // Allowing `pass1_core + 128 KiB` lets Pass 1 finish cleanly (its `all` + `RoleBox`
+        // stay well under 128 KiB) while refusing Pass 2 before `it3.nodes` doubles from
+        // `target_cap` to `2 * target_cap` (`target_cap * NODE_BYTES` >= 320 KiB).
+        let mut it3 = Interner::new();
+        let mut ax3 = Axioms::default();
+        for i in 0..pad_count {
+            it3.class(&Class::new(format!("http://ex.org/Pad{i}")));
+        }
+        it3.reserve_nodes(target_cap - it3.len());
+        let cap3 = pass1_core + 128 * 1024;
+        retry_nodes.set(0);
+        visited_pass2.set(0);
+        let err3 = normalize(&axioms, &mut it3, &mut ax3, Some(cap3), &|| false, allowed);
+        assert!(
+            retry_nodes.get() > 0,
+            "Pass 1 must finish and enter Pass 2 under cap {cap3}; err={:?}",
+            err3.err()
+        );
+        assert!(
+            matches!(err3, Err(Halt::Memory(used)) if used > cap3),
+            "expected Halt::Memory during Pass 2 before interner doubling, got {:?}",
+            err3.err()
+        );
+        assert_eq!(
+            it3.nodes.capacity(),
+            target_cap,
+            "Pass 2 must refuse before doubling it.nodes past {target_cap}"
+        );
+        assert!(
+            visited_pass2.get() < 20,
+            "Pass 2 must refuse early when crossing capacity boundary, visited {} axioms",
+            visited_pass2.get()
+        );
     }
 }

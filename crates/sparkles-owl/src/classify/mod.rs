@@ -7687,65 +7687,16 @@ impl Saturation {
             &mut call_peak,
             with_taxonomy,
         );
-        if let Err(Error::Memory { .. }) = r
-            && self.dl_tried
-            && limits.threads != 1
-            && !limits.dl_steps
-            && !limits.el_only
-            && !self.partial_over
-            && !self.numeric_halt
-            && self.dl_worked.load(Ordering::Relaxed)
-            && !self.dl_attempt
-        {
-            // Tier D passed its bound on derived conclusions, and how many it derives
-            // depends on the order in which the threads delivered the contexts'
-            // conclusions: the run starts again on one thread, whose order is fixed, before
-            // it falls back to the Horn rules. A schedule that stays within the bound where
-            // one thread does not still answers in full. A run in steps
-            // (`Limits::dl_steps`) derives the same on every schedule and does not repeat.
-            // Its charges draw first on what the pool admitted for the first run.
-            self.reset_empty();
-            self.merge.clear();
-            self.canon_want = None;
-            self.dl_worked.store(false, Ordering::Relaxed);
-            let one = Limits {
-                threads: 1,
-                ..limits.clone()
-            };
-            if one.rooted
-                && one.rooted_merge
-                && !one.el_only
-                && !self.no_rooted
-                && !self.merge_disabled
-                && let Err(e) =
-                    self.collect_same(axioms, held_bytes, &one, &admitted, &mut call_peak)
-            {
-                if declined.is_some() {
-                    self.no_rooted = false;
-                }
-                return Err(e);
-            }
-            r = self.run_splitting(
-                axioms,
-                None,
-                held_bytes,
-                &one,
-                &admitted,
-                &mut call_peak,
-                with_taxonomy,
-                AttemptProvenance::Ineligible,
-            );
-            self.restart_declined(
-                &mut r,
-                &mut declined,
-                axioms,
-                held_bytes,
-                limits,
-                &admitted,
-                &mut call_peak,
-                with_taxonomy,
-            );
-        }
+        self.retry_one_thread(
+            &mut r,
+            &mut declined,
+            axioms,
+            held_bytes,
+            limits,
+            &admitted,
+            &mut call_peak,
+            with_taxonomy,
+        )?;
         let mut per_holder_over = None;
         if let Err(Error::Memory { used, .. }) = r
             && self.dl_tried
@@ -7758,10 +7709,10 @@ impl Saturation {
         {
             // Tier D with counting passed its bound with the witness terms of each holder
             // that item 1555 gives a run without the root that counts a loop: the run
-            // starts again with the witness classes of the minimums, which leave the self
-            // and reflexive axioms out and reported as before that item, under a bound of
-            // its own, before it goes without counting. Its charges draw first on what the
-            // pool admitted.
+            // starts again with the witness classes of the minimums (leaving out self and
+            // reflexive axioms outside OWL 2 EL, or falling back to Horn when OWL 2 EL
+            // already took a diagonal), under a bound of its own, before it goes without
+            // counting. Its charges draw first on what the pool admitted.
             self.reset_empty();
             self.merge.clear();
             self.canon_want = None;
@@ -7787,8 +7738,26 @@ impl Saturation {
                 &mut call_peak,
                 with_taxonomy,
             );
+            let mut over_used = used;
+            if let Err(Error::Memory {
+                used: retry_used, ..
+            }) = r
+            {
+                over_used = over_used.max(retry_used);
+            }
+            let retry_res = self.retry_one_thread(
+                &mut r,
+                &mut declined,
+                axioms,
+                held_bytes,
+                limits,
+                &admitted,
+                &mut call_peak,
+                with_taxonomy,
+            );
             self.no_per_holder = false;
-            per_holder_over = Some(used);
+            retry_res?;
+            per_holder_over = Some(over_used);
         }
         let mut counting_over = None;
         if let Err(Error::Memory { used: counted, .. }) = r
@@ -8291,6 +8260,82 @@ impl Saturation {
             AttemptProvenance::Ineligible,
         );
         declined.get_or_insert(used);
+    }
+
+    /// Retries a bounded unstepped Tier D run that exceeded its work bound on several
+    /// threads using one thread, whose message delivery order is fixed, before falling
+    /// back further.
+    #[allow(clippy::too_many_arguments)]
+    fn retry_one_thread(
+        &mut self,
+        r: &mut Result<(bool, Option<Taxonomy>, Stats), Error>,
+        declined: &mut Option<usize>,
+        axioms: &[&AxiomKind],
+        held_bytes: usize,
+        limits: &Limits,
+        admitted: &std::sync::Arc<AtomicUsize>,
+        call_peak: &mut usize,
+        with_taxonomy: bool,
+    ) -> Result<(), Error> {
+        if let Err(Error::Memory { .. }) = r
+            && self.dl_tried
+            && limits.threads != 1
+            && !limits.dl_steps
+            && !limits.el_only
+            && !self.partial_over
+            && !self.numeric_halt
+            && self.dl_worked.load(Ordering::Relaxed)
+            && !self.dl_attempt
+        {
+            // Tier D passed its bound on derived conclusions, and how many it derives
+            // depends on the order in which the threads delivered the contexts'
+            // conclusions: the run starts again on one thread, whose order is fixed, before
+            // it falls back further. A schedule that stays within the bound where one
+            // thread does not still answers in full. A run in steps (`Limits::dl_steps`)
+            // derives the same on every schedule and does not repeat. Its charges draw
+            // first on what the pool admitted for the first run.
+            self.reset_empty();
+            self.merge.clear();
+            self.canon_want = None;
+            self.dl_worked.store(false, Ordering::Relaxed);
+            let one = Limits {
+                threads: 1,
+                ..limits.clone()
+            };
+            if one.rooted
+                && one.rooted_merge
+                && !one.el_only
+                && !self.no_rooted
+                && !self.merge_disabled
+                && let Err(e) = self.collect_same(axioms, held_bytes, &one, admitted, call_peak)
+            {
+                if declined.is_some() {
+                    self.no_rooted = false;
+                }
+                return Err(e);
+            }
+            *r = self.run_splitting(
+                axioms,
+                None,
+                held_bytes,
+                &one,
+                admitted,
+                call_peak,
+                with_taxonomy,
+                AttemptProvenance::Ineligible,
+            );
+            self.restart_declined(
+                r,
+                declined,
+                axioms,
+                held_bytes,
+                limits,
+                admitted,
+                call_peak,
+                with_taxonomy,
+            );
+        }
+        Ok(())
     }
 
     /// Drops all run state without allocating a replacement interner; the next
@@ -10770,9 +10815,22 @@ impl Saturation {
                     );
                 }
             } else if self.no_counting {
+                #[cfg(test)]
+                DL_WORK_PHASE_TRACE.with(|t| {
+                    t.borrow_mut().push(DlWorkAttempt {
+                        threads,
+                        no_per_holder: self.no_per_holder,
+                        dl_per_holder: self.dl_per_holder,
+                        no_counting: self.no_counting,
+                        dl_counted: self.dl_counted,
+                    });
+                });
                 d.set_work_limit(DL_RETRY_WORK);
             } else if self.dl_counted {
-                d.set_work_limit(limits.dl_work.unwrap_or(DL_WORK_BOUND).max(1));
+                let bound = limits.dl_work.unwrap_or(DL_WORK_BOUND).max(1);
+                #[cfg(test)]
+                let bound = self.record_dl_work_phase(threads, bound);
+                d.set_work_limit(bound);
             } else {
                 // Any other run has a bound that grows with the classes, past which the
                 // Horn rules answer (roadmap item 990). The classes are the signature's,
@@ -18643,6 +18701,57 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// One-shot test hook forcing `real_parent_atomics` pre-admission refusal before Phase 1.
     static FORCE_REFUSE_REAL_PARENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Phase-controlled actions for Tier D counted runs.
+    static DL_WORK_PHASE_OVERRIDES: std::cell::RefCell<
+        Option<std::collections::VecDeque<DlWorkPhaseAction>>,
+    > = const { std::cell::RefCell::new(None) };
+    /// Attempt trace captured at Tier D work-limit setup.
+    static DL_WORK_PHASE_TRACE: std::cell::RefCell<Vec<DlWorkAttempt>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+enum DlWorkPhaseAction {
+    Default,
+    Limit(usize),
+    Cancel(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+
+#[cfg(test)]
+impl Saturation {
+    fn record_dl_work_phase(&self, threads: usize, mut bound: usize) -> usize {
+        DL_WORK_PHASE_TRACE.with(|t| {
+            t.borrow_mut().push(DlWorkAttempt {
+                threads,
+                no_per_holder: self.no_per_holder,
+                dl_per_holder: self.dl_per_holder,
+                no_counting: self.no_counting,
+                dl_counted: self.dl_counted,
+            });
+        });
+        if let Some(action) =
+            DL_WORK_PHASE_OVERRIDES.with(|q| q.borrow_mut().as_mut().and_then(|q| q.pop_front()))
+        {
+            match action {
+                DlWorkPhaseAction::Limit(override_bound) => bound = override_bound,
+                DlWorkPhaseAction::Cancel(flag) => {
+                    flag.store(true, Ordering::Release);
+                }
+                DlWorkPhaseAction::Default => {}
+            }
+        }
+        bound
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DlWorkAttempt {
+    threads: usize,
+    no_per_holder: bool,
+    dl_per_holder: bool,
+    no_counting: bool,
+    dl_counted: bool,
 }
 
 #[cfg(test)]
@@ -20450,6 +20559,223 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// With `dl_steps: false` on several threads, when both holder-conditional attempts
+    /// and the parallel witness-class attempt exhaust the work bound, the classifier must
+    /// retry the witness-class attempt on one thread before downgrading to uncounted.
+    #[test]
+    fn witness_class_fallback_retries_on_one_thread_before_dropping_counting() {
+        let text = "\
+Prefix(:=<http://ex.org/>)
+Ontology(
+  SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) :B))
+  SubClassOf(:A ObjectMaxCardinality(1 :r))
+  SubClassOf(:K ObjectMinCardinality(2 :s :C))
+  SubClassOf(:K ObjectMaxCardinality(1 :s :C))
+  SubClassOf(:P ObjectUnionOf(:Q :R))
+)";
+        let doc = crate::ofn_read::parse(text).unwrap();
+        let axioms: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let k_class = Class::new("http://ex.org/K");
+        let limits = Limits {
+            threads: 4,
+            counting: true,
+            dl_steps: false,
+            dl_work: Some(1 << 20),
+            ..Limits::default()
+        };
+
+        struct ClearPhaseHooks;
+        impl Drop for ClearPhaseHooks {
+            fn drop(&mut self) {
+                DL_WORK_PHASE_OVERRIDES.with(|q| *q.borrow_mut() = None);
+                DL_WORK_PHASE_TRACE.with(|t| t.borrow_mut().clear());
+            }
+        }
+        let _guard = ClearPhaseHooks;
+
+        // Case 1: parallel + serial per-holder and parallel witness-class exhaust the
+        // bound; serial witness-class succeeds and prevents the uncounted downgrade.
+        DL_WORK_PHASE_TRACE.with(|t| t.borrow_mut().clear());
+        DL_WORK_PHASE_OVERRIDES.with(|q| {
+            *q.borrow_mut() = Some(
+                [
+                    DlWorkPhaseAction::Limit(1),
+                    DlWorkPhaseAction::Limit(1),
+                    DlWorkPhaseAction::Limit(1),
+                    DlWorkPhaseAction::Default,
+                ]
+                .into_iter()
+                .collect(),
+            );
+        });
+        let out = Saturation::new().classify(&axioms, None, &limits).unwrap();
+        let trace = DL_WORK_PHASE_TRACE.with(|t| t.borrow().clone());
+        assert_eq!(
+            trace,
+            vec![
+                DlWorkAttempt {
+                    threads: 4,
+                    no_per_holder: false,
+                    dl_per_holder: true,
+                    no_counting: false,
+                    dl_counted: true,
+                },
+                DlWorkAttempt {
+                    threads: 1,
+                    no_per_holder: false,
+                    dl_per_holder: true,
+                    no_counting: false,
+                    dl_counted: true,
+                },
+                DlWorkAttempt {
+                    threads: 4,
+                    no_per_holder: true,
+                    dl_per_holder: false,
+                    no_counting: false,
+                    dl_counted: true,
+                },
+                DlWorkAttempt {
+                    threads: 1,
+                    no_per_holder: true,
+                    dl_per_holder: false,
+                    no_counting: false,
+                    dl_counted: true,
+                },
+            ],
+            "serial witness-class retry must run with no_per_holder=true and prevent uncounted retry"
+        );
+        assert!(out.stats.dl_over_budget);
+        assert!(
+            !out.stats.dl_counting_over,
+            "successful serial witness-class retry must keep counting"
+        );
+        assert!(
+            out.taxonomy.unsatisfiable().any(|c| c == &k_class),
+            "counting entailment K ⊑ ⊥ must be preserved by serial witness-class retry"
+        );
+
+        // Case 2: serial witness-class retry also exhausts the bound, then downgrades to
+        // uncounted.
+        DL_WORK_PHASE_TRACE.with(|t| t.borrow_mut().clear());
+        DL_WORK_PHASE_OVERRIDES.with(|q| {
+            *q.borrow_mut() = Some(
+                [
+                    DlWorkPhaseAction::Limit(1),
+                    DlWorkPhaseAction::Limit(1),
+                    DlWorkPhaseAction::Limit(1),
+                    DlWorkPhaseAction::Limit(1),
+                ]
+                .into_iter()
+                .collect(),
+            );
+        });
+        let out2 = Saturation::new().classify(&axioms, None, &limits).unwrap();
+        let trace2 = DL_WORK_PHASE_TRACE.with(|t| t.borrow().clone());
+        assert_eq!(
+            trace2,
+            vec![
+                DlWorkAttempt {
+                    threads: 4,
+                    no_per_holder: false,
+                    dl_per_holder: true,
+                    no_counting: false,
+                    dl_counted: true,
+                },
+                DlWorkAttempt {
+                    threads: 1,
+                    no_per_holder: false,
+                    dl_per_holder: true,
+                    no_counting: false,
+                    dl_counted: true,
+                },
+                DlWorkAttempt {
+                    threads: 4,
+                    no_per_holder: true,
+                    dl_per_holder: false,
+                    no_counting: false,
+                    dl_counted: true,
+                },
+                DlWorkAttempt {
+                    threads: 1,
+                    no_per_holder: true,
+                    dl_per_holder: false,
+                    no_counting: false,
+                    dl_counted: true,
+                },
+                DlWorkAttempt {
+                    threads: 4,
+                    no_per_holder: false,
+                    dl_per_holder: false,
+                    no_counting: true,
+                    dl_counted: false,
+                },
+            ],
+            "exhausted serial witness-class retry must fall back to uncounted"
+        );
+        assert!(out2.stats.dl_over_budget);
+        assert!(out2.stats.dl_counting_over);
+        assert!(
+            !out2.taxonomy.unsatisfiable().any(|c| c == &k_class),
+            "uncounted fallback omits K ⊑ ≤1 s.C"
+        );
+
+        // Case 3: cancellation during the parallel witness-class attempt must preserve
+        // stop precedence (no serial witness-class retry, no uncounted downgrade) and
+        // reset `no_per_holder` before returning so subsequent calls reuse per-holder.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_limits = Limits {
+            cancelled: Some({
+                let flag = Arc::clone(&cancel_flag);
+                Arc::new(move || flag.load(Ordering::Acquire))
+            }),
+            ..limits.clone()
+        };
+        // Arm cancellation once the parallel witness-class attempt is entered (attempt 3).
+        DL_WORK_PHASE_TRACE.with(|t| t.borrow_mut().clear());
+        DL_WORK_PHASE_OVERRIDES.with(|q| {
+            *q.borrow_mut() = Some(
+                [
+                    DlWorkPhaseAction::Limit(1),
+                    DlWorkPhaseAction::Limit(1),
+                    DlWorkPhaseAction::Cancel(Arc::clone(&cancel_flag)),
+                ]
+                .into_iter()
+                .collect(),
+            );
+        });
+        let mut sat = Saturation::new();
+        let err = sat.classify(&axioms, None, &cancel_limits);
+        assert!(
+            matches!(err, Err(Error::Cancelled)),
+            "expected Error::Cancelled on parallel witness-class cancellation, got {:?}",
+            err.err()
+        );
+        let trace3 = DL_WORK_PHASE_TRACE.with(|t| t.borrow().clone());
+        assert_eq!(
+            trace3.len(),
+            3,
+            "cancellation on parallel witness-class attempt must not trigger serial or uncounted retries: {trace3:?}"
+        );
+        // Subsequent call on the same Saturation must still use per-holder (no leaked flag).
+        DL_WORK_PHASE_TRACE.with(|t| t.borrow_mut().clear());
+        DL_WORK_PHASE_OVERRIDES.with(|q| *q.borrow_mut() = None);
+        let recovered = sat.classify(&axioms, None, &limits).unwrap();
+        assert!(recovered.complete && sat.excluded().is_empty());
+        assert!(recovered.taxonomy.unsatisfiable().any(|c| c == &k_class));
+        let trace4 = DL_WORK_PHASE_TRACE.with(|t| t.borrow().clone());
+        assert_eq!(
+            trace4,
+            vec![DlWorkAttempt {
+                threads: 4,
+                no_per_holder: false,
+                dl_per_holder: true,
+                no_counting: false,
+                dl_counted: true,
+            }],
+            "no_per_holder must be cleared after cancelled fallback"
+        );
     }
 
     #[test]

@@ -4,6 +4,41 @@ This report is a manual import of the retained run records and includes
 working measurements where noted. Read the [methodology](README.md) with
 each result.
 
+## Per-holder witness inequalities beside counted loops
+
+This Boat census is an approximate working development measurement of coverage, derived
+work and taxonomy agreement for items 1555 and 1607. Published benchmark-host numbers
+keep their own run records. On Boat `bx_6924hp6p` with Rust 1.99.1 and Boxington 1.29.1,
+the release `el_classify` binary compared base `95d9de31` against the development build
+for `9c8fb439` across all 640 `dl603` fixtures in six modes and against HermiT 1.4.5.519.
+No mode reported an error, an unentailed subsumption or a complete taxonomy that
+disagreed with HermiT.
+
+| Mode | Base whole | Tip whole | Base HermiT-exact | Tip HermiT-exact | Base left out | Tip left out | Base over bound | Tip over bound |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Default (counting off), 1T | 291 | 291 | 579 | 579 | 1,030 | 1,030 | 0 | 0 |
+| Counting, 1T | 416 | 440 | 599 | 604 | 607 | 532 | 1 | 2 |
+| Counting, 4T | 416 | 440 | 599 | 604 | 607 | 532 | 1 | 2 |
+| Counting eager, 4T | 416 | 440 | 599 | 604 | 607 | 532 | 1 | 2 |
+| Counting, no number order, 1T | 414 | 438 | 599 | 604 | 620 | 545 | 3 | 4 |
+| Counting, no number order, 4T | 414 | 438 | 599 | 604 | 620 | 545 | 3 | 4 |
+
+With counting on one thread, 25 fixtures leave fewer axioms out, 24 of them become whole,
+and `sriq-002`, `sriq-023`, `sriq-028`, `sriq-041` and `sriq-044` become HermiT-exact.
+Both item 1607 fixtures (`sriq-019` and `sriq-033`) take every axiom, decide consistency
+and match HermiT across thread counts and number-order settings. Although the chosen
+holder-conditional pass disables number-order rewrites, the discarded first normalization
+pass still shifts expression IDs, so `sriq-041` derives 154,753 conclusions with number
+order enabled and 194,659 with it disabled while producing the exact taxonomy in both.
+
+`sriq-010` is the only fixture that newly exceeds the default 262,144-conclusion bound.
+With a raised bound it takes all nine axioms in 526,240 conclusions. Under the stock
+bound it retries with the witness-class encoding and restores the base taxonomy with one
+excluded axiom. In two alternating approximate timing rounds on Boat `bx_6924hp6p`, base
+took 9.83 ms and 10.98 ms while the retry took 395.32 ms and 378.37 ms. Roadmap item 1670
+tracks that cost. The five ORE 2015 DL development files with self restrictions or
+reflexive properties give the same answers as base.
+
 ## Rooted at-most agreement
 
 The release classifier on Boat `bx_9cw43z44` classified 3,000 generated ontologies in
