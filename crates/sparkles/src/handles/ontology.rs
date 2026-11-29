@@ -1649,6 +1649,31 @@ impl Ontologies {
         req: &OntologyRequest,
         opts: &QueryOptions,
     ) -> Result<Opened> {
+        self.open_unchecked_with(snap, req, opts, false)
+    }
+
+    /// [`open_at`](Self::open_at) for the idle kept-classification reuse fast path,
+    /// where a warm ontology cache hit is allowed even if `opts` has already expired or
+    /// been cancelled so the legacy Batch 84 idle reuse contract holds. Cache misses
+    /// still enforce `opts`.
+    pub(super) fn open_at_allow_warm_after_stop(
+        &self,
+        snap: &Arc<Snapshot>,
+        req: &OntologyRequest,
+        opts: &QueryOptions,
+    ) -> Result<Opened> {
+        req.validate()?;
+        self.check_pinned_at(snap, req)?;
+        self.open_unchecked_with(snap, req, opts, true)
+    }
+
+    fn open_unchecked_with(
+        &self,
+        snap: &Arc<Snapshot>,
+        req: &OntologyRequest,
+        opts: &QueryOptions,
+        allow_warm_after_stop: bool,
+    ) -> Result<Opened> {
         req.validate()?;
         // the dataset's caches key an open ontology by commit alone, so a state of
         // another dataset, branch or separately opened copy, which can have the same
@@ -1678,6 +1703,9 @@ impl Ontologies {
             None
         };
         let key = req.key(snap.commit, record.is_some());
+        if !allow_warm_after_stop {
+            check(opts)?;
+        }
         if keep {
             let mut cache = self.ds.state().ontology_cache.lock();
             if let Some(i) = cache.iter().position(|e| e.key == key) {

@@ -582,7 +582,18 @@ impl Ontologies {
         // Projection names read the already triple-masked snapshot, where policy
         // triples can be absent. Re-deciding there could widen the graph grant.
         opts.graphs = opts.graphs.as_ref().map(|access| access.bound(&snap));
-        let o = self.open_at(&snap, req, &opts)?;
+        let idle_kept_possible = !opts.no_cache
+            && opts.graphs.is_none()
+            && snap.cacheable
+            && !c.skip_coverage
+            && c.target.is_none()
+            && (self.ds.pool().is_some() || (opts.pool.is_none() && opts.grant.is_none()))
+            && self.idle_kept_publication_exists(req, &snap, c.el_only);
+        let o = if idle_kept_possible {
+            self.open_at_allow_warm_after_stop(&snap, req, &opts)?
+        } else {
+            self.open_at(&snap, req, &opts)?
+        };
         // a run that skips the modules' pass answers differently, so it is not kept
         let keepable =
             self.can_keep(&o, &opts) && opts.graphs.is_none() && snap.cacheable && !c.skip_coverage;
@@ -624,6 +635,7 @@ impl Ontologies {
         } else if let Some(p) = held {
             (p, true)
         } else {
+            check(&opts)?;
             let work = working(&opts, &o);
             let mut assertions: Vec<Axiom> = Vec::new();
             // the assertion triples that map to no axiom
@@ -777,6 +789,7 @@ impl Ontologies {
         // A read of the assertions maps no declaration, so every logical axiom it gives
         // is one the run with the assertions classifies. The read decodes each triple
         // under the request's memory budget, as the run's own read does.
+        check(opts)?;
         let work = working(opts, o);
         let mut clean = true;
         o.assertions_with_memory(opts, Some(&work), |ax, t, _| {
@@ -791,6 +804,33 @@ impl Ontologies {
     /// held transaction or historical view cannot evict the head's kept result.
     pub(super) fn may_replace_kept(&self, snap: &Snapshot) -> bool {
         self.pinned.is_none() || snap.commit == self.ds.store().snapshot().commit
+    }
+
+    /// Whether an idle kept publication already matches `req`, `snap`, and `el_only`
+    /// without waiting on an active flight. Used only to scope the legacy warm-cache
+    /// reuse exception to the idle kept-classification path.
+    fn idle_kept_publication_exists(
+        &self,
+        req: &OntologyRequest,
+        snap: &Snapshot,
+        el_only: bool,
+    ) -> bool {
+        let key = InputKey::of(self, req, snap);
+        let state = self.ds.state();
+        let Some(_idle) = state.classify_flight.try_lock() else {
+            return false;
+        };
+        state
+            .classify_cache
+            .lock()
+            .slot(el_only)
+            .publication
+            .as_ref()
+            .is_some_and(|p| {
+                p.source.input == key
+                    && p.source.commit == snap.commit
+                    && p.source.el_only == el_only
+            })
     }
 
     /// The kept publication of exactly the opened inputs and commit, if the slot holds

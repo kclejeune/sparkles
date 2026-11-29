@@ -573,7 +573,7 @@ fn top_case_plan<'a>(
         TOP_CASES_COUNTING_SCANS.with(|n| n.set(n.get() + 1));
         for &k in axioms {
             poll(limits)?;
-            if dl_norm::axiom_counts(k, true, &|| poll(limits).is_err())
+            if dl_norm::axiom_counts(k, true, limits.tierd_data, &|| poll(limits).is_err())
                 .map_err(|_| poll(limits).err().unwrap_or(Error::Cancelled))?
             {
                 return Ok(None);

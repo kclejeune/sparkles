@@ -687,6 +687,101 @@ fn idle_legacy_reuse_does_not_waive_new_read_or_projection_deadlines() {
 }
 
 #[test]
+fn warm_cache_ordinary_ontology_reads_enforce_deadline_and_cancellation() {
+    let ds = ds(":A a owl:Class . :B a owl:Class ; rdfs:subClassOf :A .");
+    let first = classify(&ds);
+    let snap = ds.store().snapshot();
+    assert!(ds.ontology().open(&req(), &opts()).unwrap().cached);
+
+    let late = QueryOptions {
+        deadline: Some(std::time::Instant::now() - Duration::from_secs(1)),
+        ..opts()
+    };
+    let cancelled = QueryOptions {
+        cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        ..opts()
+    };
+
+    assert!(matches!(
+        ds.ontology().open(&req(), &late),
+        Err(Error::Timeout)
+    ));
+    assert!(matches!(
+        ds.ontology().open(&req(), &cancelled),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        ds.ontology().open_at(&snap, &req(), &late),
+        Err(Error::Timeout)
+    ));
+    assert!(matches!(
+        ds.ontology().open_at(&snap, &req(), &cancelled),
+        Err(Error::Cancelled)
+    ));
+
+    assert!(matches!(
+        super::super::wire::call(&ds, "summary", &json!({}), &late),
+        Err(Error::Timeout)
+    ));
+    assert!(matches!(
+        super::super::wire::call(&ds, "summary", &json!({}), &cancelled),
+        Err(Error::Cancelled)
+    ));
+
+    let skip_cov = ClassifyRequest {
+        skip_coverage: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        ds.ontology().classify(&req(), &skip_cov, &late),
+        Err(Error::Timeout)
+    ));
+    assert!(matches!(
+        ds.ontology().classify(&req(), &skip_cov, &cancelled),
+        Err(Error::Cancelled)
+    ));
+
+    let reused = ds
+        .ontology()
+        .classify(&req(), &ClassifyRequest::default(), &late)
+        .unwrap();
+    assert!(reused.reused);
+    assert_eq!(reused.publication.id, first.id);
+
+    // When assertions add logical content, a kept terminology classification cannot be
+    // reused by an assertions=true run, so stopped controls must be enforced even when
+    // both the ontology cache and the terminology classification slot are warm.
+    let ds_assert = self::ds(":A a owl:Class . :a a :A .");
+    let term_only = ClassifyRequest {
+        assertions: false,
+        ..Default::default()
+    };
+    let kept_term = ds_assert
+        .ontology()
+        .classify(&req(), &term_only, &opts())
+        .unwrap();
+    assert!(ds_assert.ontology().open(&req(), &opts()).unwrap().cached);
+    assert!(matches!(
+        ds_assert
+            .ontology()
+            .classify(&req(), &ClassifyRequest::default(), &late),
+        Err(Error::Timeout)
+    ));
+    assert!(matches!(
+        ds_assert
+            .ontology()
+            .classify(&req(), &ClassifyRequest::default(), &cancelled),
+        Err(Error::Cancelled)
+    ));
+    let reused_term = ds_assert
+        .ontology()
+        .classify(&req(), &term_only, &late)
+        .unwrap();
+    assert!(reused_term.reused);
+    assert_eq!(reused_term.publication.id, kept_term.publication.id);
+}
+
+#[test]
 fn raw_ontology_selectors_do_not_treat_a_null_body_as_an_empty_object() {
     for op in ["classify", "keptClassification"] {
         assert!(

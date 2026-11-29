@@ -133,18 +133,24 @@ HermiT-exact files plus the two counting-bound overruns with counting. The signe
 four-mode sweep compared `9390dcc5` against `da792f32` across `nocount`,
 `nocount-rooted`, `count` and `count-rooted`:
 
-| Mode (4 threads, `9390dcc5` vs `da792f32`) | Unchanged (taxonomy and coverage) | Changed to complete | HermiT 1.4.5.519 exact matches | Extra pairs |
-|---|---:|---:|---:|---:|
-| `nocount` | 206 / 206 | 0 | Unchanged | 0 |
-| `nocount-rooted` | 206 / 206 | 0 | Unchanged | 0 |
-| `count` | 197 / 206 | 9 | 9 / 9 | 0 |
-| `count-rooted` | 195 / 206 | 11 | 11 / 11 | 0 |
+| Mode (4 threads, `9390dcc5` vs `da792f32`) | Unchanged (taxonomy and coverage) | Changed taxonomies | Changed to complete | HermiT 1.4.5.519 exact matches (newly complete) | Extra pairs (newly complete) |
+|---|---:|---:|---:|---:|---:|
+| `nocount` | 206 / 206 | 0 | 0 | Unmeasured (byte-equal to base) | — |
+| `nocount-rooted` | 206 / 206 | 0 | 0 | Unmeasured (byte-equal to base) | — |
+| `count` | 197 / 206 | 4 | 9 | 9 / 9 | 0 |
+| `count-rooted` | 195 / 206 | 4 | 11 | 11 / 11 | 0 |
 
-Four of the newly complete files recover missing subsumptions, so 202 / 206 taxonomies
-remain byte-equal in both counting modes while 197 / 206 (`count`) and 195 / 206
-(`count-rooted`) are unchanged in both taxonomy and coverage. The eleven newly complete
-files in `count-rooted` are the nine `count` files plus `ore_ont_10321` and
-`ore_ont_9904`. Across the four-thread `count` runs on `da792f32`, eight data-attempt
+The HermiT 1.4.5.519 comparison covers the 20 newly complete cells across `count` and
+`count-rooted`, where every checked cell matches HermiT with zero extra pairs. All
+remaining cells, including both uncounted modes, were verified byte-equal to the
+`9390dcc5` baseline in taxonomy and coverage and were not measured against HermiT. Four
+of the newly complete files recover missing subsumptions, so 4 / 206 taxonomies change
+and 202 / 206 taxonomies remain byte-equal in both counting modes, while coverage
+changes from partial to complete on 9 / 206 files in `count` (197 / 206 unchanged in
+both taxonomy and coverage) and 11 / 206 files in `count-rooted` (195 / 206 unchanged in
+both taxonomy and coverage). The eleven newly complete files in `count-rooted` are the
+nine `count` files plus `ore_ont_10321` and `ore_ont_9904`. Across the four-thread
+`count` runs on `da792f32`, eight data-attempt
 files exceed twice their uncounted four-thread time (`ore_ont_1445`, `ore_ont_3231`,
 `ore_ont_7584`, `ore_ont_12536`, `ore_ont_13306`, `ore_ont_15273`, `ore_ont_8273` and
 `ore_ont_15993`). In `count-rooted`, three files pass the counting bound

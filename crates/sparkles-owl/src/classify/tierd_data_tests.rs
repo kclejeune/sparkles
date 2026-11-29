@@ -248,7 +248,7 @@ fn the_default_of_counting_keeps_the_attempt_without_an_axiom_that_counts() {
 
 /// Whether an axiom needs counting, with a stop check that never stops.
 fn counts(ax: &AxiomKind, rooted: bool) -> bool {
-    dl_norm::axiom_counts(ax, rooted, &|| false).expect("no stop")
+    dl_norm::axiom_counts(ax, rooted, false, &|| false).expect("no stop")
 }
 
 /// The test that an axiom needs counting reads the operands of a disjointness in one pass
@@ -291,7 +291,7 @@ fn the_counting_test_stops_inside_a_wide_disjointness() {
                 false
             };
             assert_eq!(
-                dl_norm::axiom_counts(ax, rooted, &never),
+                dl_norm::axiom_counts(ax, rooted, false, &never),
                 Ok(*expected),
                 "case {i}"
             );
@@ -302,7 +302,7 @@ fn the_counting_test_stops_inside_a_wide_disjointness() {
                 true
             };
             assert_eq!(
-                dl_norm::axiom_counts(ax, rooted, &now),
+                dl_norm::axiom_counts(ax, rooted, false, &now),
                 Err(super::index::Halt::Stopped),
                 "case {i}"
             );

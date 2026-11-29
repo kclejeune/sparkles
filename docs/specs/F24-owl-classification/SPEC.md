@@ -552,14 +552,18 @@ ore_ont_3231, ore_ont_7584, ore_ont_7639, ore_ont_13306 and ore_ont_15273, class
 completely and give HermiT 1.4.5's taxonomies. Before the item they left 1, 5, 3, 2, 3
 and 63 axioms out, and ore_ont_13306 and ore_ont_15273 missed 15 and 5 of HermiT's
 subsumptions. With counting and the rooted option, ore_ont_10321 and ore_ont_9904
-classify completely and match HermiT. Across the 207 development files on four threads in
-the four-mode sweep, counting changes the answers of nine files and of no other, and
-counting with the rooted option changes eleven files: those nine plus ore_ont_10321 and
-ore_ont_9904. Beside the six named files, ore_ont_11401, ore_ont_12536 and ore_ont_7525
-become complete and match HermiT, where ore_ont_11401 and ore_ont_12536 missed 9 and 13
-subsumptions. No answer holds a subsumption that HermiT lacks, and without counting, both
-unrooted and rooted, every parsable file gives the answer it gave before, byte for byte.
-ore_ont_9881 does not parse in either version.
+classify completely and match HermiT. Across the 206 parsable development files on four
+threads in the four-mode sweep, coverage changes from partial to complete on nine files
+with counting and on eleven files with counting and the rooted option, those nine plus
+ore_ont_10321 and ore_ont_9904. Beside the six named files, ore_ont_11401, ore_ont_12536
+and ore_ont_7525 become complete and match HermiT, where ore_ont_11401 and ore_ont_12536
+missed 9 and 13 subsumptions. In each counted mode, four of the newly complete files
+change their taxonomy by recovering missing subsumptions while 202 of 206 taxonomies
+remain byte-equal to the baseline. The HermiT 1.4.5 comparison covers those 20 newly
+complete cells across the two counted modes, and none of those checked cells holds a
+subsumption that HermiT lacks. All remaining cells, including both uncounted modes,
+were verified byte-equal to the baseline in taxonomy and coverage and were not measured
+against HermiT. ore_ont_9881 does not parse in either version.
 
 The complete answers cost more. On one thread on a Boat worker, ore_ont_1445 takes about
 50 ms against 2.1 ms before, ore_ont_3231 about 110 ms against 2.0 ms, ore_ont_7584 about

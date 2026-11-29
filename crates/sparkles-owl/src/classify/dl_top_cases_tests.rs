@@ -30,7 +30,7 @@ const HORN_LEAF: &str = "ClassAssertion(:A :a)
 
 fn parse(body: &str) -> Vec<AxiomKind> {
     ofn_read::parse(&format!(
-        "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(\n{body}\n)"
+        "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>) Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)\nOntology(\n{body}\n)"
     ))
     .unwrap()
     .axioms
@@ -103,6 +103,57 @@ fn the_counting_read_follows_the_switch_and_the_planner() {
         assert!(matches!(plan, Err(Error::Timeout)), "{body}: {plan:?}");
         assert_eq!(scans, 0, "{body}");
     }
+}
+
+/// A data property domain whose object cardinality needs counting under data attempts
+/// keeps the top-case planner from switching counting off (roadmap items 896 and 1386).
+#[test]
+fn a_counting_data_property_domain_declines_top_case_splitting_when_data_attempts_are_enabled() {
+    let body = "DataPropertyDomain(:d ObjectMinCardinality(2 :r :B))
+        DataPropertyAssertion(:d :a \"1\"^^xsd:integer)
+        EquivalentClasses(:B ObjectOneOf(:b))
+        SubClassOf(:U ObjectUnionOf(:V :W))
+        SubClassOf(:A ObjectSomeValuesFrom(owl:topObjectProperty :B))
+        SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :B) :G)";
+    let counting_with_data = Limits {
+        rooted: true,
+        rooted_merge: true,
+        counting: true,
+        tierd_data: true,
+        ..Limits::default()
+    };
+    let (plan, scans) = plan_and_scans(true, body, &counting_with_data);
+    assert!(
+        !plan.unwrap(),
+        "top-case splitting must decline so counting stays enabled for DataPropertyDomain"
+    );
+    assert_eq!(scans, 1);
+
+    // Without data attempts, DataPropertyDomain does not activate counting, so the
+    // top-case plan remains eligible.
+    let counting_without_data = Limits {
+        tierd_data: false,
+        ..counting_with_data.clone()
+    };
+    let (plan, scans) = plan_and_scans(true, body, &counting_without_data);
+    assert!(plan.unwrap());
+    assert_eq!(scans, 1);
+
+    // End-to-end: classifying with top cases, rooted counting, and data attempts enabled
+    // must not enter top-case splitting (which would force counting=false downstream).
+    let doc = ofn_read::parse(&format!(
+        "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>) \
+         Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)\nOntology(\n{body}\n)"
+    ))
+    .unwrap();
+    with_top_cases(|| {
+        with_split_knobs(Some(0), None, None, None, || {
+            let mut classifier = Classifier::new();
+            classifier.add(doc.axioms.iter());
+            let out = classifier.classify(&counting_with_data).unwrap();
+            assert_eq!(out.stats.dl_rooted_splits, 0);
+        });
+    });
 }
 
 #[test]

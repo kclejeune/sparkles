@@ -839,19 +839,21 @@ fn disjoint_operands_count(
     Ok(false)
 }
 
-/// Whether an axiom needs counting, in a `rooted` run or not. It reads the operands that
-/// the normalization reads, at their positions. An equivalence of one class reads nothing.
-/// A class that occurs more than once in a disjointness is read as `C ⊑ ⊥`, in a
-/// negative position, and the classes that occur once are read in negative positions only
-/// when at least two of them remain. A disjoint union reads its repeated classes as `C ⊑ ⊥`
-/// and the others in both positions. It allocates nothing and calls `stop` every
-/// [`COUNTING_POLL_STEP`] visited nodes, giving [`Halt::Stopped`] when `stop` holds.
+/// Whether an axiom needs counting, in a `rooted` run or not and with data attempts active
+/// (`data`) or not. It reads the operands that the normalization reads, at their positions.
+/// An equivalence of one class reads nothing. A class that occurs more than once in a
+/// disjointness is read as `C ⊑ ⊥`, in a negative position, and the classes that occur once
+/// are read in negative positions only when at least two of them remain. A disjoint union
+/// reads its repeated classes as `C ⊑ ⊥` and the others in both positions. It allocates
+/// nothing and calls `stop` every [`COUNTING_POLL_STEP`] visited nodes, giving
+/// [`Halt::Stopped`] when `stop` holds.
 pub(super) fn axiom_counts(
     ax: &AxiomKind,
     rooted: bool,
+    data: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<bool, Halt> {
-    axiom_counts_in(ax, rooted, false, &mut Ticks { visited: 0, stop })
+    axiom_counts_in(ax, rooted, data, &mut Ticks { visited: 0, stop })
 }
 
 fn axiom_counts_in(
