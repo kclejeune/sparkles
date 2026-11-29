@@ -869,6 +869,8 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("forms.json", 1),
     // the import map of the ontology editor (spec U12, import resolution)
     ds("ontology-imports.json", 1),
+    // the automatic classification of the ontology (spec F24, item 589)
+    ds("ontology-classify.json", 1),
     // the managed-graph registry and its owners' settings (see `crate::managed`)
     ds("managed.json", crate::managed::FORMAT),
     ds("evidence.json", 1),

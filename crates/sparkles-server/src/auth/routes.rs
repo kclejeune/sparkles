@@ -85,6 +85,8 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/ontology/{ds}/individuals", &["GET"]),
     ("/$/ontology/{ds}/classification", &["GET"]),
     ("/$/ontology/{ds}/term", &["GET"]),
+    // automatic classification (F24, item 589): read with read, changed with admin
+    ("/$/ontology/{ds}/auto", &["GET", "PUT", "DELETE"]),
     // the import map and the import actions (U12): read with read, changed with admin
     ("/$/ontology/{ds}/imports", &["GET", "PATCH"]),
     ("/$/ontology/{ds}/imports/catalog", &["POST"]),
@@ -504,6 +506,9 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/ontology/{ds}/imports"
         | "/$/ontology/{ds}/imports/catalog"
         | "/$/ontology/{ds}/imports/fetch" => Dataset(Admin),
+        // automatic classification submits runs that read the whole dataset
+        "/$/ontology/{ds}/auto" if get => Dataset(Read),
+        "/$/ontology/{ds}/auto" => Dataset(Admin),
         "/$/ontology/{ds}/patterns/apply" => Dataset(Write),
         "/$/assistant/{ds}" => Dataset(Admin),
         "/$/graphrag/{ds}"
@@ -851,6 +856,7 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         "/$/ontology/{ds}/axioms" if get => Endpoint::Query,
         "/$/ontology/{ds}/axioms" | "/$/ontology/{ds}/patterns/apply" => Endpoint::Update,
         "/$/ontology/{ds}/imports" if get => Endpoint::Query,
+        "/$/ontology/{ds}/auto" if get => Endpoint::Query,
         "/$/ontology/{ds}/imports"
         | "/$/ontology/{ds}/imports/catalog"
         | "/$/ontology/{ds}/imports/fetch" => Endpoint::Update,

@@ -31,11 +31,15 @@
 //! lease token is never written, only its SHA-256 verifier, and failure diagnostics are
 //! bounded and redacted by the worker before they are recorded.
 
+#[cfg(feature = "ontology")]
+mod classify;
 mod ledger;
 mod ops;
 mod outbox;
 mod schedule;
 
+#[cfg(feature = "ontology")]
+pub use classify::{Checkpoint as ClassifyCheckpoint, ClassifyPayload, ClassifyRun};
 pub use ledger::{AttemptView, PublicationView, RecoveryPhase, RunView, State};
 pub use ops::{
     Claimed, Failure, ListFilter, Publication, Published, Recovered, RecoveryStatus, RecoveryView,
@@ -47,8 +51,9 @@ pub use outbox::{
 };
 pub use schedule::{Overlap, RecurringDefinition, RecurringJob, Schedule};
 pub use sparkles_core::jobs::{
-    DELIVERY_PROFILE, Definition, Destination, KIND_QUADS, MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE,
-    PROFILE, READER, Settings, canonical_json, operation_id,
+    BUILTIN_WORKER, DELIVERY_PROFILE, Definition, Destination, KIND_CLASSIFY, KIND_QUADS,
+    MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE, PROFILE, READER, Settings, builtin_kind, canonical_json,
+    digest_hex, operation_id,
 };
 
 use crate::managed::{ManagedError, ManagedErrorKind, OwnerEntry, OwnerKind};
@@ -72,6 +77,10 @@ pub struct Runtime {
     /// outcome reaches the runtime, so a test can order other operations there.
     #[cfg(test)]
     pub(crate) after_commit: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// How long a `classify` run waits after it prepared its publication, its lease
+    /// still watched, so a test can renew, cancel or stop a run that works for a while.
+    #[cfg(all(feature = "ontology", any(test, feature = "failpoints")))]
+    pub(crate) classify_pause: parking_lot::Mutex<Option<std::time::Duration>>,
 }
 
 /// One recorded deadline: the version of the run whose commit grants or extends the
@@ -94,6 +103,8 @@ impl Default for Runtime {
             grants: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             after_commit: parking_lot::Mutex::new(None),
+            #[cfg(all(feature = "ontology", any(test, feature = "failpoints")))]
+            classify_pause: parking_lot::Mutex::new(None),
         }
     }
 }
@@ -232,15 +243,26 @@ pub struct Caller {
     pub admin: bool,
     /// The caller's write view, checked on every business quad of a publication.
     pub write: Option<Arc<crate::access::GraphAccess>>,
+    /// The caller's read view. A run of a built-in kind that reads the dataset, such as
+    /// `classify`, runs with the server's authority over every graph, so its submission
+    /// needs a caller who reads every graph (`None`).
+    pub read: Option<Arc<crate::access::GraphAccess>>,
 }
 
 impl Caller {
+    /// The server's built-in worker ([`BUILTIN_WORKER`]), an administrator without graph
+    /// restrictions.
+    pub fn builtin() -> Caller {
+        Caller::admin(NamedNode::new_unchecked(BUILTIN_WORKER))
+    }
+
     /// A dataset administrator without graph restrictions.
     pub fn admin(principal: NamedNode) -> Caller {
         Caller {
             principal,
             admin: true,
             write: None,
+            read: None,
         }
     }
 
@@ -250,6 +272,7 @@ impl Caller {
             principal,
             admin: false,
             write: None,
+            read: None,
         }
     }
 }
@@ -448,6 +471,19 @@ impl Jobs {
 
     pub(crate) fn runtime(&self) -> &Runtime {
         &self.ds.state().jobs
+    }
+
+    /// The boot epoch of this process for the dataset, which changes at every open.
+    pub fn epoch(&self) -> uuid::Uuid {
+        self.runtime().epoch()
+    }
+
+    /// Make each `classify` run wait `pause` after it prepared its publication, its lease
+    /// still watched, so a test can stop or cancel a run that works for a while.
+    #[cfg(all(feature = "ontology", feature = "failpoints"))]
+    #[doc(hidden)]
+    pub fn set_classify_pause(&self, pause: Option<std::time::Duration>) {
+        *self.runtime().classify_pause.lock() = pause;
     }
 }
 

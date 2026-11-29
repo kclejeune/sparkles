@@ -733,6 +733,10 @@ fn entries() -> Vec<(&'static str, Entry)> {
         // policy; a library caller passes the map's targets in `OntologyRequest`
         server_only!("getOntologyImportMap", Process),
         server_only!("patchOntologyImportMap", Process),
+        // the automatic classification is a schedule of the server's built-in worker
+        server_only!("getAutoClassification", Schedulers),
+        server_only!("setAutoClassification", Schedulers),
+        server_only!("clearAutoClassification", Schedulers),
         server_only!("loadOntologyImportCatalog", Process),
         server_only!("fetchOntologyImport", Process),
         // ------------------------------------------------------------------- schema

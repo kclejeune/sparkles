@@ -63,6 +63,95 @@ fn reasoning(put: &mut dyn FnMut(&str, J)) {
         ),
     );
     put(
+        "ClassifyPayload",
+        doc(
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "graph": {
+                        "description": "The graph or graphs that hold the ontology, as `POST /$/ontology/{ds}/classify` names them: an IRI, `default` or `union`.",
+                        "oneOf": [{ "type": "string" }, array(json!({ "type": "string" }))],
+                    },
+                    "imports": { "type": "boolean", "description": "Whether the run follows `owl:imports`." },
+                    "mode": string_enum(&["lenient", "strict"]),
+                    "elOnly": { "type": "boolean", "description": "Whether the run classifies the OWL 2 EL part only." },
+                    "expansion": string_enum(&["cautious", "eager"]),
+                    "threads": { "type": "integer", "minimum": 0, "maximum": 1024 },
+                },
+            }),
+            "The payload of a `classify` run. Every member is optional, and the defaults are those of an interactive classification.",
+            "automatic-classification",
+        ),
+    );
+    put(
+        "ClassifyCheckpoint",
+        doc(
+            obj(
+                &[
+                    "commit",
+                    "elOnly",
+                    "complete",
+                    "consistency",
+                    "classes",
+                    "unsatisfiable",
+                    "retained",
+                    "reused",
+                ],
+                json!({
+                    "commit": { "type": "integer", "minimum": 0, "description": "The commit that was classified." },
+                    "elOnly": { "type": "boolean" },
+                    "complete": { "type": "boolean", "description": "Whether no axiom was left out or used only in part." },
+                    "consistency": string_enum(&["consistent", "inconsistent", "unknown"]),
+                    "classes": { "type": "integer", "minimum": 0 },
+                    "unsatisfiable": { "type": "integer", "minimum": 0 },
+                    "retained": { "type": "boolean", "description": "Whether the dataset kept the classification as its kept classification." },
+                    "reused": { "type": "boolean", "description": "Whether the dataset's kept classification of the same state answered." },
+                    "graph": { "type": "string", "description": "The graph that holds the taxonomy, when the definition names one." },
+                }),
+            ),
+            "The checkpoint of a `classify` run, which its record keeps.",
+            "automatic-classification",
+        ),
+    );
+    put(
+        "AutoClassifyRequest",
+        doc(
+            obj(
+                &["enabled"],
+                json!({
+                    "enabled": boolean(),
+                    "definition": { "type": "string", "description": "The `classify` definition whose runs the worker submits, `classify` by default." },
+                    "payload": sref("ClassifyPayload"),
+                    "debounceSeconds": { "type": "number", "minimum": 0, "maximum": 31_536_000 },
+                    "maxDelaySeconds": { "type": "number", "minimum": 0, "maximum": 31_536_000 },
+                }),
+            ),
+            "The dataset's automatic classification. A disabled one takes no other member.",
+            "automatic-classification",
+        ),
+    );
+    put(
+        "AutoClassifyStatus",
+        doc(
+            obj(
+                &["enabled"],
+                json!({
+                    "enabled": boolean(),
+                    "definition": { "type": "string" },
+                    "payload": sref("ClassifyPayload"),
+                    "debounceSeconds": { "type": "number" },
+                    "maxDelaySeconds": { "type": "number" },
+                    "active": { "type": "boolean", "description": "False on a read-only server, which runs no automatic classification." },
+                    "classified": sref("ClassifyCheckpoint"),
+                    "stale": { "type": "boolean", "description": "Whether the head moved past the classified commit." },
+                }),
+            ),
+            "The dataset's automatic classification and the commit its latest run classified.",
+            "automatic-classification",
+        ),
+    );
+    put(
         "QueryReasoningSetting",
         doc(
             obj(

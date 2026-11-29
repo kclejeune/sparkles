@@ -217,6 +217,26 @@ responses carry `Sparkles-License-Warning`, and offline commands print one warni
 to standard error. The administrator's NOTICE records the attribution and licence
 obligations.
 
+### Durable and automatic classification (item 589)
+
+A classification can run as a durable job of the built-in `classify` kind, which the
+server's own worker claims and runs without a request deadline. The run renews its lease,
+stops when it is cancelled or the server drains, and is classified again after its retry
+when a drain or a restart interrupts it. Its publication replaces the definition's graph with the taxonomy and its
+PROV-O provenance, and its checkpoint records the classified commit. A run of the whole
+dataset becomes the dataset's kept classification of that commit. `GET`, `PUT` and
+`DELETE /$/ontology/{ds}/auto` configure automatic classification after commits, with a
+debounce and a maximum delay as `/$/reason/{ds}/auto` has. Commits that arrive while a run
+waits are classified together, and the taxonomy's own commit is not classified again.
+A submitter must read every graph and write the taxonomy's graph under a view that
+protects no triple, the publication replaces that graph under the writer, and a refused
+automatic submission is tried again after a growing delay.
+
+#### Format
+
+`jobs.json` stays at format 1 and may define the `classify` kind, which earlier releases
+refuse. The automatic classification is kept in `ontology-classify.json`, format 1.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in

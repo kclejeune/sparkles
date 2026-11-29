@@ -1,6 +1,6 @@
 # C26: Durable jobs and delivery
 
-> **Status:** implemented in part (Phases 1 and 2 shipped for the `quads` kind)
+> **Status:** implemented in part (Phases 1 and 2 shipped for the `quads` kind, and the built-in `classify` kind of Phase 3)
 >
 > **Phases:** Phase 1 adds durable jobs, fenced worker leases, atomic publication and
 > checkpoints through the library and HTTP. Phase 2 adds the delivery outbox, recurring
@@ -263,7 +263,11 @@ check accidentally. No estimate can substitute for any required precondition. It
 validates outputs and budgets, then stages business quads, immutable publication record,
 source checkpoint, completion state and outbox entries in one transaction. The actual
 sequence is assigned under that writer and is the publication's commit. A publication
-whose quads make no net change creates no commit. Its record names the business head it
+whose quads make no net change creates no commit. A built-in kind such as `classify` may
+also replace the content of a definition graph. Under the writer, the publisher then
+deletes each stored quad of that graph that the result does not hold, blank-node quads
+included, and inserts the rest, and the definition's output bound counts the quads that
+change. An external worker's publication cannot replace a graph. Its record names the business head it
 follows instead of a commit, its receipt says that no business commit was created, and a
 retry returns the same receipt. Validation refusal publishes none of these changes. A
 synchronization error is not a success acknowledgement and can leave the transaction
@@ -998,6 +1002,13 @@ configuration history requirement separately in `dataset.json`, so raising the
 reader preserves the proofs an activated or imported dataset requires. A clone with profile 2
 keeps the destination settings and starts with an empty outbox and schedule ledger.
 Item 339 covers Phase 2. Items 899, 900 and 901 track Phase 3.
+
+Phase 3's first registered maintenance kind is `classify`, which roadmap item 589 adds as
+[F24's durable and automatic classification](F24-owl-classification/SPEC.md#durable-and-automatic-classification)
+describes. A built-in kind is claimed only by the server's own worker through
+`Jobs::claim_builtin`, and `Jobs::claim` skips it, so no external worker can publish its
+result. The kind registry refuses a `jobs.json` that defines a kind the release does not
+know, which keeps the settings format at 1.
 
 ### Roadmap follow-ups
 

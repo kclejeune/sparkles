@@ -2897,6 +2897,76 @@
         ],
         "type": "object"
       },
+      "AutoClassifyRequest": {
+        "description": "The dataset's automatic classification. A disabled one takes no other member.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
+        },
+        "properties": {
+          "debounceSeconds": {
+            "maximum": 31536000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "definition": {
+            "description": "The `classify` definition whose runs the worker submits, `classify` by default.",
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "maxDelaySeconds": {
+            "maximum": 31536000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/ClassifyPayload"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "AutoClassifyStatus": {
+        "description": "The dataset's automatic classification and the commit its latest run classified.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
+        },
+        "properties": {
+          "active": {
+            "description": "False on a read-only server, which runs no automatic classification.",
+            "type": "boolean"
+          },
+          "classified": {
+            "$ref": "#/components/schemas/ClassifyCheckpoint"
+          },
+          "debounceSeconds": {
+            "type": "number"
+          },
+          "definition": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "maxDelaySeconds": {
+            "type": "number"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/ClassifyPayload"
+          },
+          "stale": {
+            "description": "Whether the head moved past the classified commit.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
       "AutoReasonRequest": {
         "description": "The dataset's own setting for automatic re-runs.",
         "externalDocs": {
@@ -5281,6 +5351,116 @@
             "type": "object"
           }
         ]
+      },
+      "ClassifyCheckpoint": {
+        "description": "The checkpoint of a `classify` run, which its record keeps.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
+        },
+        "properties": {
+          "classes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "commit": {
+            "description": "The commit that was classified.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "complete": {
+            "description": "Whether no axiom was left out or used only in part.",
+            "type": "boolean"
+          },
+          "consistency": {
+            "enum": [
+              "consistent",
+              "inconsistent",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "elOnly": {
+            "type": "boolean"
+          },
+          "graph": {
+            "description": "The graph that holds the taxonomy, when the definition names one.",
+            "type": "string"
+          },
+          "retained": {
+            "description": "Whether the dataset kept the classification as its kept classification.",
+            "type": "boolean"
+          },
+          "reused": {
+            "description": "Whether the dataset's kept classification of the same state answered.",
+            "type": "boolean"
+          },
+          "unsatisfiable": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "commit",
+          "elOnly",
+          "complete",
+          "consistency",
+          "classes",
+          "unsatisfiable",
+          "retained",
+          "reused"
+        ],
+        "type": "object"
+      },
+      "ClassifyPayload": {
+        "additionalProperties": false,
+        "description": "The payload of a `classify` run. Every member is optional, and the defaults are those of an interactive classification.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
+        },
+        "properties": {
+          "elOnly": {
+            "description": "Whether the run classifies the OWL 2 EL part only.",
+            "type": "boolean"
+          },
+          "expansion": {
+            "enum": [
+              "cautious",
+              "eager"
+            ],
+            "type": "string"
+          },
+          "graph": {
+            "description": "The graph or graphs that hold the ontology, as `POST /$/ontology/{ds}/classify` names them: an IRI, `default` or `union`.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ]
+          },
+          "imports": {
+            "description": "Whether the run follows `owl:imports`.",
+            "type": "boolean"
+          },
+          "mode": {
+            "enum": [
+              "lenient",
+              "strict"
+            ],
+            "type": "string"
+          },
+          "threads": {
+            "maximum": 1024,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
       },
       "CloneRequest": {
         "properties": {
@@ -46937,6 +47117,214 @@
           "Ontology"
         ],
         "x-sparkles-permission": "read"
+      }
+    },
+    "/$/ontology/{ds}/auto": {
+      "delete": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
+        },
+        "operationId": "clearAutoClassification",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoClassifyStatus"
+                }
+              }
+            },
+            "description": "The setting."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Turn the automatic classification off",
+        "tags": [
+          "Ontology"
+        ],
+        "x-sparkles-permission": "admin"
+      },
+      "get": {
+        "description": "The dataset's automatic classification and the checkpoint of the latest successful run of its definition. A caller who does not read every graph sees neither the payload nor the checkpoint.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
+        },
+        "operationId": "getAutoClassification",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
+            "description": "A graph read: an IRI or `default` (repeatable). The default graph when none is named.",
+            "in": "query",
+            "name": "graph",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Follow `owl:imports` to graphs of the dataset (the default).",
+            "in": "query",
+            "name": "imports",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped.",
+            "in": "query",
+            "name": "mode",
+            "schema": {
+              "enum": [
+                "lenient",
+                "strict"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoClassifyStatus"
+                }
+              }
+            },
+            "description": "The setting."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "The automatic classification",
+        "tags": [
+          "Ontology"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "put": {
+        "description": "Turns the automatic classification on or off. While it is on, the server's worker submits a run of the named `classify` definition once the head has not changed for the debounce, or the maximum delay after the classified commit went stale while writes continue. A definition that is not an enabled `classify` definition, or whose submitters leave out the built-in worker, is `409`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#automatic-classification"
+        },
+        "operationId": "setAutoClassification",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutoClassifyRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoClassifyStatus"
+                }
+              }
+            },
+            "description": "The setting."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Set the automatic classification",
+        "tags": [
+          "Ontology"
+        ],
+        "x-sparkles-permission": "admin"
       }
     },
     "/$/ontology/{ds}/axioms": {

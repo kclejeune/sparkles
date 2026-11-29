@@ -123,8 +123,26 @@ pub const MAX_INPUTS: usize = 4096;
 /// external collector.
 pub const KIND_QUADS: &str = "quads";
 
+/// The registered built-in kind that classifies the dataset's OWL ontology (spec F24,
+/// roadmap item 589). Its payload names the ontology read and the classifier's options,
+/// and the server's own worker claims, runs and publishes it. Its publication replaces
+/// the taxonomy in the definition's graph, when it names one, and its checkpoint records
+/// the commit that was classified. A release that does not register the kind refuses a
+/// `jobs.json` that defines it.
+pub const KIND_CLASSIFY: &str = "classify";
+
+/// The principal of the server's built-in worker, which claims runs of the built-in
+/// kinds and submits the automatic runs it schedules.
+pub const BUILTIN_WORKER: &str = "urn:x-sparkles:principal:builtin-worker";
+
 /// The kinds this build registers, with the versions it accepts.
-pub const KINDS: &[(&str, &[u32])] = &[(KIND_QUADS, &[1])];
+pub const KINDS: &[(&str, &[u32])] = &[(KIND_QUADS, &[1]), (KIND_CLASSIFY, &[1])];
+
+/// Whether `kind` is a built-in kind, which only the server's own worker claims, so no
+/// external worker can publish its result.
+pub fn builtin_kind(kind: &str) -> bool {
+    kind == KIND_CLASSIFY
+}
 
 /// Whether this build runs `kind` at `version`.
 pub fn supports_kind(kind: &str, version: u32) -> bool {
@@ -293,6 +311,16 @@ impl Definition {
         }
     }
 
+    /// A definition of the `classify` kind that writes its taxonomy into `graph`, or
+    /// writes none and keeps the classification in memory, with the default policy.
+    pub fn classify(graph: Option<String>) -> Definition {
+        Definition {
+            kind: KIND_CLASSIFY.into(),
+            graphs: graph.into_iter().collect(),
+            ..Definition::quads(Vec::new())
+        }
+    }
+
     /// `sha256:` and the hex digest of the definition's canonical JSON. Two definitions
     /// with the same revision mean the same thing to an accepted run.
     pub fn revision(&self) -> String {
@@ -324,6 +352,23 @@ impl Definition {
             )));
         }
         crate::managed::check_graphs(&self.graphs).map_err(|e| invalid(format!("graphs: {e}")))?;
+        if self.kind == KIND_CLASSIFY {
+            // One graph holds the taxonomy, and one run at a time replaces it, so a
+            // publication's removal of the previous taxonomy sees everything it removes.
+            if self.graphs.len() > 1 {
+                return Err(invalid(
+                    "a classify definition names at most one graph, the taxonomy's".into(),
+                ));
+            }
+            if self.concurrency != 1 {
+                return Err(invalid("a classify definition has concurrency 1".into()));
+            }
+            if self.workers.iter().any(|w| w != BUILTIN_WORKER) {
+                return Err(invalid(format!(
+                    "a classify definition is run by the server's worker {BUILTIN_WORKER} alone"
+                )));
+            }
+        }
         for p in self.workers.iter().chain(&self.submitters) {
             if oxrdf::NamedNode::new(p).is_err() {
                 return Err(invalid(format!("{p:?} is not an IRI")));
