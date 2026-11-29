@@ -13,7 +13,15 @@
 //! unwinds, so a helper may borrow what the caller holds. Each helper gets a thread of
 //! its own, taken from those that wait or started for it, so a helper never waits for
 //! another to end. A panic of the caller's closure passes on once the helpers have ended,
-//! and a panic of a helper makes the scope panic, as `std::thread::scope` does.
+//! and a panic of a helper makes the scope panic, as `std::thread::scope` does. A kept
+//! thread whose helper panicked goes on to run later helpers.
+//!
+//! Two cases end the process, as they do with `std::thread::scope`. A panic payload of a
+//! helper whose drop panics aborts, and so does a failure to allocate. A process that
+//! forks while one of its threads holds the lock of the process's pool leaves the child
+//! unable to take it, so a forked child classifies only when it forked from a process
+//! that had no classification under way, as POSIX allows a child of a process with
+//! threads only async-signal-safe calls until it calls `exec`.
 
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
@@ -22,9 +30,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long a kept thread waits for work before it ends. A process that classifies
-/// again within this time finds its threads, and one that does not keeps none of them.
-pub(super) const IDLE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+/// How long a kept thread of the process's pool waits for work before it ends. A process
+/// that classifies again within this time finds its threads, and one that does not keeps
+/// none of them.
+const IDLE: Duration = Duration::from_secs(2);
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
 
@@ -42,12 +51,33 @@ struct LatchState {
 }
 
 impl Latch {
+    fn new() -> Self {
+        Latch {
+            state: Mutex::new(LatchState {
+                left: 0,
+                panicked: false,
+            }),
+            ended: Condvar::new(),
+        }
+    }
+
+    /// Waits until every helper of the scope has ended, and tells whether one panicked.
+    /// It does not panic.
     fn wait(&self) -> bool {
         let mut s = self.state.lock();
         while s.left > 0 {
             self.ended.wait(&mut s);
         }
         s.panicked
+    }
+
+    /// Counts a helper as ended, the last thing a job does with its scope.
+    fn end(&self) {
+        let mut s = self.state.lock();
+        s.left -= 1;
+        if s.left == 0 {
+            self.ended.notify_all();
+        }
     }
 }
 
@@ -61,30 +91,61 @@ struct Job {
 }
 
 impl Job {
+    /// Counts the helper in its scope. Every count that this adds is taken off by the
+    /// drop of the job it returns.
+    fn new(task: Task, latch: &Arc<Latch>) -> Job {
+        latch.state.lock().left += 1;
+        Job {
+            task: Some(task),
+            latch: Arc::clone(latch),
+        }
+    }
+
     fn run(mut self) {
-        if let Some(task) = self.task.take()
-            && catch_unwind(AssertUnwindSafe(task)).is_err()
-        {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        // the call consumes the closure, so its drop runs inside the catch as well
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(task)) {
             self.latch.state.lock().panicked = true;
+            // `std::thread::scope` aborts when a payload panics on its drop, and so does
+            // this, rather than unwind a kept thread outside any catch
+            if catch_unwind(AssertUnwindSafe(move || drop(payload))).is_err() {
+                std::process::abort();
+            }
         }
     }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        drop(self.task.take());
-        let mut s = self.latch.state.lock();
-        s.left -= 1;
-        if s.left == 0 {
-            self.latch.ended.notify_all();
+        /// Ends the helper also when the drop of a closure that never ran panics.
+        struct End<'a>(&'a Latch);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.end();
+            }
         }
+        let _end = End(&self.latch);
+        drop(self.task.take());
     }
+}
+
+/// How [`Scope::spawn`] found a thread for its helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Start {
+    /// it woke a kept thread that waited for work
+    Woke,
+    /// it started a new thread
+    Spawned,
 }
 
 /// Threads kept between scopes.
 pub(super) struct Pool {
     state: Mutex<PoolState>,
     work: Condvar,
+    /// how long a thread waits for work before it ends
+    idle: Duration,
 }
 
 #[derive(Default)]
@@ -98,10 +159,12 @@ struct PoolState {
 }
 
 impl Pool {
-    pub(super) fn new() -> Arc<Pool> {
+    /// A pool whose threads end after waiting `idle` for work.
+    pub(super) fn with_idle(idle: Duration) -> Arc<Pool> {
         Arc::new(Pool {
             state: Mutex::new(PoolState::default()),
             work: Condvar::new(),
+            idle,
         })
     }
 
@@ -111,14 +174,21 @@ impl Pool {
         self.state.lock().threads
     }
 
+    /// The threads that wait for a job and that no job has claimed. A thread that has run
+    /// its job and not yet come back to wait counts as busy.
+    fn waiting(&self) -> usize {
+        let s = self.state.lock();
+        s.idle.saturating_sub(s.jobs.len())
+    }
+
     /// Gives `job` to a waiting thread that no other job has claimed, or to a new one.
-    fn submit(self: &Arc<Self>, job: Job) {
+    fn submit(self: &Arc<Self>, job: Job) -> Start {
         let mut s = self.state.lock();
         if s.idle > s.jobs.len() {
             s.jobs.push_back(job);
             drop(s);
             self.work.notify_one();
-            return;
+            return Start::Woke;
         }
         s.threads += 1;
         drop(s);
@@ -131,10 +201,13 @@ impl Pool {
             self.state.lock().threads -= 1;
             panic!("failed to spawn thread: {e:?}");
         }
+        Start::Spawned
     }
 
     /// A kept thread: it runs `first`, then the jobs given to it, until it has waited
-    /// [`IDLE`] for one.
+    /// the pool's idle time for one. A job is queued only while more threads wait than
+    /// jobs are queued, and a thread ends only when it timed out with no job queued, so
+    /// every queued job has a thread that takes it.
     fn serve(&self, first: Job) {
         first.run();
         loop {
@@ -145,7 +218,7 @@ impl Pool {
                         break j;
                     }
                     s.idle += 1;
-                    let timed_out = self.work.wait_for(&mut s, IDLE).timed_out();
+                    let timed_out = self.work.wait_for(&mut s, self.idle).timed_out();
                     s.idle -= 1;
                     if timed_out && s.jobs.is_empty() {
                         s.threads -= 1;
@@ -167,7 +240,7 @@ fn pool() -> Arc<Pool> {
     match &*p {
         Some((at, pool)) if *at == pid => Arc::clone(pool),
         _ => {
-            let pool = Pool::new();
+            let pool = Pool::with_idle(IDLE);
             *p = Some((pid, Arc::clone(&pool)));
             pool
         }
@@ -183,23 +256,47 @@ pub(super) struct Scope<'scope, 'env: 'scope> {
 }
 
 impl<'scope> Scope<'scope, '_> {
-    /// Runs `f` on a kept thread. The scope waits for it before it returns.
-    pub(super) fn spawn<F>(&'scope self, f: F)
+    /// Runs `f` on a kept thread, and tells whether the thread waited for work or was
+    /// started for it. The scope waits for `f` to end before it returns.
+    pub(super) fn spawn<F>(&'scope self, f: F) -> Start
     where
         F: FnOnce() + Send + 'scope,
     {
-        self.latch.state.lock().left += 1;
         let task: Box<dyn FnOnce() + Send + 'scope> = Box::new(f);
-        // SAFETY: the types differ only in the lifetime. `scope_in` does not return or
-        // unwind until the latch counts every job of the scope as ended, and a job counts
-        // as ended only after its task has run or been dropped, so the task does not
-        // outlive the borrows of 'scope.
+        // SAFETY: the two types differ only in the lifetime of the closure, which may
+        // borrow for 'scope, so the closure must not run or be dropped after 'scope ends.
+        // It does not, because of these invariants.
+        //
+        // 1. A `Scope` exists only on the stack of `scope_in`, which lends `f` a
+        //    `&'scope Scope` and never hands out the scope itself, so no caller can leak
+        //    or move it. `scope_in` neither returns nor unwinds before `Latch::wait`
+        //    returns, since it catches a panic of `f`, including one in the drop of what
+        //    `f` captured, and `Latch::wait` does not panic.
+        // 2. `Latch::wait` returns only once the latch's count is 0. `Job::new` adds 1 to
+        //    the count and returns the job that owns that 1, with no step between them
+        //    that can panic, and only `Job::drop` takes it off.
+        // 3. `Job::drop` takes the count off only after it has dropped the closure, and
+        //    `Job::run` takes the closure out and consumes it under a catch before the
+        //    job drops. A panic in the closure's drop still takes the count off, through
+        //    the guard in `Job::drop`, once the closure is gone.
+        // 4. Every job is dropped, whatever becomes of it. A queued job stays in the
+        //    pool's queue, which a waiting thread empties and whose drop drops it. A job
+        //    sent to a new thread is run there, or dropped with the thread's closure
+        //    when the thread fails to start. No path forgets a job.
+        // 5. After `Latch::end` takes the last count off, the job touches only the latch,
+        //    which its own `Arc` keeps alive after the scope has returned.
+        // 6. A helper may call `spawn` on the scope it runs in. It counts the new job
+        //    while its own job still holds its count, so the count cannot reach 0 in
+        //    between, and `'scope` keeps the scope's reference from outliving it.
         let task: Task =
             unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'scope>, Task>(task) };
-        self.pool.submit(Job {
-            task: Some(task),
-            latch: Arc::clone(&self.latch),
-        });
+        self.pool.submit(Job::new(task, &self.latch))
+    }
+
+    /// The kept threads of the scope's pool that wait for work and that no helper has
+    /// claimed, so that a spawn of that many helpers wakes them all.
+    pub(super) fn waiting(&self) -> usize {
+        self.pool.waiting()
     }
 }
 
@@ -218,13 +315,7 @@ where
 {
     let s = Scope {
         pool,
-        latch: Arc::new(Latch {
-            state: Mutex::new(LatchState {
-                left: 0,
-                panicked: false,
-            }),
-            ended: Condvar::new(),
-        }),
+        latch: Arc::new(Latch::new()),
         scope: PhantomData,
         env: PhantomData,
     };
@@ -244,21 +335,29 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
-    /// Waits until `pool` has `n` threads, for at most `limit`.
-    fn wait_threads(pool: &Pool, n: usize, limit: Duration) -> usize {
-        let until = Instant::now() + limit;
-        loop {
-            let t = pool.threads();
-            if t == n || Instant::now() >= until {
-                return t;
+    /// An idle time that no test outlasts, so that a test's threads stay while it runs.
+    const KEEP: Duration = Duration::from_secs(3600);
+    /// An idle time short enough for a test to see its threads end.
+    const BRIEF: Duration = Duration::from_millis(10);
+    /// How long a test waits for what must happen soon. It bounds a failure, and no
+    /// passing run comes near it.
+    const PATIENCE: Duration = Duration::from_secs(120);
+
+    /// Waits until `ready` holds, for at most [`PATIENCE`], and tells whether it held.
+    fn eventually(ready: impl Fn() -> bool) -> bool {
+        let until = Instant::now() + PATIENCE;
+        while !ready() {
+            if Instant::now() >= until {
+                return false;
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
         }
+        true
     }
 
     #[test]
     fn helpers_borrow_and_end_before_the_scope_returns() {
-        let pool = Pool::new();
+        let pool = Pool::with_idle(KEEP);
         let mut seen = vec![0usize; 8];
         let ran = AtomicUsize::new(0);
         scope_in(Arc::clone(&pool), |s| {
@@ -279,7 +378,7 @@ mod tests {
     /// would never end if one waited for another's thread.
     #[test]
     fn each_helper_has_a_thread_of_its_own() {
-        let pool = Pool::new();
+        let pool = Pool::with_idle(KEEP);
         for _ in 0..3 {
             let b = Barrier::new(8);
             scope_in(Arc::clone(&pool), |s| {
@@ -295,30 +394,34 @@ mod tests {
 
     #[test]
     fn a_later_scope_reuses_the_waiting_threads() {
-        let pool = Pool::new();
+        let pool = Pool::with_idle(KEEP);
         // four helpers that wait for each other run on four threads at once
         let run = || {
             let b = Barrier::new(4);
             let ids = Mutex::new(Vec::new());
-            scope_in(Arc::clone(&pool), |s| {
-                for _ in 0..4 {
-                    s.spawn(|| {
-                        b.wait();
-                        ids.lock().push(std::thread::current().id());
-                    });
-                }
+            let (waiting, starts) = scope_in(Arc::clone(&pool), |s| {
+                let waiting = s.waiting();
+                let starts: Vec<Start> = (0..4)
+                    .map(|_| {
+                        s.spawn(|| {
+                            b.wait();
+                            ids.lock().push(std::thread::current().id());
+                        })
+                    })
+                    .collect();
+                (waiting, starts)
             });
-            ids.into_inner()
+            (ids.into_inner(), waiting, starts)
         };
-        let first = run();
+        let (first, waiting, starts) = run();
+        assert_eq!(waiting, 0);
+        assert_eq!(starts, vec![Start::Spawned; 4]);
         assert_eq!(pool.threads(), 4);
         // the four threads wait once they have run their jobs
-        let until = Instant::now() + Duration::from_secs(5);
-        while pool.state.lock().idle < 4 && Instant::now() < until {
-            std::thread::yield_now();
-        }
-        assert_eq!(pool.state.lock().idle, 4);
-        let second = run();
+        assert!(eventually(|| pool.waiting() == 4));
+        let (second, waiting, starts) = run();
+        assert_eq!(waiting, 4);
+        assert_eq!(starts, vec![Start::Woke; 4]);
         assert!(
             second.iter().all(|t| first.contains(t)),
             "the second scope ran on the first scope's threads: {first:?} {second:?}"
@@ -326,33 +429,41 @@ mod tests {
         assert_eq!(pool.threads(), 4);
     }
 
-    /// A thread with no work ends after [`IDLE`], so the pool keeps no thread for long.
+    /// A thread with no work ends after the pool's idle time, so the pool keeps no thread
+    /// for long.
     #[test]
     fn waiting_threads_end_after_the_idle_time() {
-        let pool = Pool::new();
+        let pool = Pool::with_idle(BRIEF);
         scope_in(Arc::clone(&pool), |s| {
             for _ in 0..6 {
                 s.spawn(|| ());
             }
         });
         assert!(pool.threads() <= 6);
-        assert_eq!(wait_threads(&pool, 0, IDLE * 20), 0);
-        // and a scope after that starts threads again
+        assert!(eventually(|| pool.threads() == 0));
+        assert_eq!(pool.waiting(), 0);
+        // and a scope after that starts threads again, whose helpers wait for each other so
+        // that none comes back to wait for work before the last has been spawned
         let ran = AtomicUsize::new(0);
-        scope_in(Arc::clone(&pool), |s| {
-            for _ in 0..3 {
-                s.spawn(|| {
-                    ran.fetch_add(1, Ordering::SeqCst);
-                });
-            }
+        let b = Barrier::new(3);
+        let starts: Vec<Start> = scope_in(Arc::clone(&pool), |s| {
+            (0..3)
+                .map(|_| {
+                    s.spawn(|| {
+                        b.wait();
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    })
+                })
+                .collect()
         });
+        assert_eq!(starts, vec![Start::Spawned; 3]);
         assert_eq!(ran.load(Ordering::SeqCst), 3);
-        assert_eq!(wait_threads(&pool, 0, IDLE * 20), 0);
+        assert!(eventually(|| pool.threads() == 0));
     }
 
     #[test]
     fn a_helper_panic_waits_for_the_others_and_passes_on() {
-        let pool = Pool::new();
+        let pool = Pool::with_idle(KEEP);
         let ended = AtomicUsize::new(0);
         let caught = catch_unwind(AssertUnwindSafe(|| {
             scope_in(Arc::clone(&pool), |s| {
@@ -369,20 +480,25 @@ mod tests {
         assert_eq!(e.downcast_ref::<&str>(), Some(&"a scoped thread panicked"));
         assert_eq!(ended.load(Ordering::SeqCst), 3);
         // the thread that panicked is kept and still runs jobs
+        assert!(eventually(|| pool.waiting() == 4));
         let ran = AtomicUsize::new(0);
-        scope_in(Arc::clone(&pool), |s| {
-            for _ in 0..4 {
-                s.spawn(|| {
-                    ran.fetch_add(1, Ordering::SeqCst);
-                });
-            }
+        let starts: Vec<Start> = scope_in(Arc::clone(&pool), |s| {
+            (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                    })
+                })
+                .collect()
         });
+        assert_eq!(starts, vec![Start::Woke; 4]);
         assert_eq!(ran.load(Ordering::SeqCst), 4);
+        assert_eq!(pool.threads(), 4);
     }
 
     #[test]
     fn a_caller_panic_keeps_its_payload_and_waits_for_the_helpers() {
-        let pool = Pool::new();
+        let pool = Pool::with_idle(KEEP);
         let ended = AtomicUsize::new(0);
         let caught = catch_unwind(AssertUnwindSafe(|| {
             scope_in(Arc::clone(&pool), |s| {
@@ -399,40 +515,105 @@ mod tests {
         assert_eq!(ended.load(Ordering::SeqCst), 3);
     }
 
-    /// Scopes on many threads at once share the pool, and each gets all of its helpers.
+    /// A job that no thread runs ends its helper when it drops, also when the drop of its
+    /// closure panics, so that its scope does not wait for it forever.
     #[test]
-    fn concurrent_scopes_share_the_pool() {
-        let pool = Pool::new();
-        let total = AtomicUsize::new(0);
-        std::thread::scope(|outer| {
-            for _ in 0..6 {
-                let pool = Arc::clone(&pool);
-                let total = &total;
-                outer.spawn(move || {
-                    for _ in 0..20 {
-                        let b = Barrier::new(4);
-                        scope_in(Arc::clone(&pool), |s| {
-                            for _ in 0..4 {
-                                s.spawn(|| {
-                                    b.wait();
-                                    total.fetch_add(1, Ordering::SeqCst);
-                                });
-                            }
-                        });
-                    }
-                });
+    fn a_job_dropped_unrun_ends_its_helper_even_when_its_closure_panics_on_drop() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("drop");
             }
-        });
-        assert_eq!(total.load(Ordering::SeqCst), 6 * 20 * 4);
-        // a thread that has ended its job but not yet come back to wait counts as busy,
-        // so the pool may hold more threads than the scopes ever ran at once
-        assert_eq!(wait_threads(&pool, 0, IDLE * 20), 0);
+        }
+        let latch = Arc::new(Latch::new());
+        let quiet = Job::new(Box::new(|| ()), &latch);
+        let loud = {
+            let p = PanicOnDrop;
+            Job::new(
+                Box::new(move || {
+                    let _p = &p;
+                }),
+                &latch,
+            )
+        };
+        assert_eq!(latch.state.lock().left, 2);
+        drop(quiet);
+        assert_eq!(latch.state.lock().left, 1);
+        assert!(catch_unwind(AssertUnwindSafe(move || drop(loud))).is_err());
+        assert_eq!(latch.state.lock().left, 0);
+        assert!(!latch.wait());
     }
 
-    /// A helper may start a scope of its own.
+    /// A helper whose closure panics in its drop after it ran makes the scope panic and
+    /// leaves its thread usable, as a panic in the closure does.
     #[test]
-    fn a_helper_can_open_a_scope() {
-        let pool = Pool::new();
+    fn a_helper_whose_closure_panics_on_drop_makes_the_scope_panic() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("drop");
+            }
+        }
+        let pool = Pool::with_idle(KEEP);
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            scope_in(Arc::clone(&pool), |s| {
+                let p = PanicOnDrop;
+                s.spawn(move || {
+                    let _p = p;
+                });
+            })
+        }));
+        let e = caught.expect_err("the scope panics");
+        assert_eq!(e.downcast_ref::<&str>(), Some(&"a scoped thread panicked"));
+        assert!(eventually(|| pool.waiting() == 1));
+        let ran = AtomicUsize::new(0);
+        scope_in(Arc::clone(&pool), |s| {
+            s.spawn(|| {
+                ran.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.threads(), 1);
+    }
+
+    /// Scopes on many threads at once share the pool, and each gets all of its helpers,
+    /// also while the pool's threads end and start again between them.
+    #[test]
+    fn concurrent_scopes_share_the_pool() {
+        for idle in [KEEP, BRIEF, Duration::ZERO] {
+            let pool = Pool::with_idle(idle);
+            let total = AtomicUsize::new(0);
+            std::thread::scope(|outer| {
+                for _ in 0..6 {
+                    let pool = Arc::clone(&pool);
+                    let total = &total;
+                    outer.spawn(move || {
+                        for _ in 0..20 {
+                            let b = Barrier::new(4);
+                            scope_in(Arc::clone(&pool), |s| {
+                                for _ in 0..4 {
+                                    s.spawn(|| {
+                                        b.wait();
+                                        total.fetch_add(1, Ordering::SeqCst);
+                                    });
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+            assert_eq!(total.load(Ordering::SeqCst), 6 * 20 * 4, "idle {idle:?}");
+            if idle != KEEP {
+                assert!(eventually(|| pool.threads() == 0), "idle {idle:?}");
+            }
+        }
+    }
+
+    /// A helper may start a scope of its own, and a helper may add helpers to the scope
+    /// it runs in.
+    #[test]
+    fn a_helper_can_open_a_scope_and_spawn_into_its_own() {
+        let pool = Pool::with_idle(KEEP);
         let ran = AtomicUsize::new(0);
         scope_in(Arc::clone(&pool), |s| {
             for _ in 0..2 {
@@ -445,15 +626,20 @@ mod tests {
                                 ran.fetch_add(1, Ordering::SeqCst);
                             });
                         }
-                    })
+                    });
+                    s.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(5));
+                        ran.fetch_add(10, Ordering::SeqCst);
+                    });
                 });
             }
         });
-        assert_eq!(ran.load(Ordering::SeqCst), 4);
+        assert_eq!(ran.load(Ordering::SeqCst), 24);
     }
 
     #[test]
     fn the_process_pool_is_one_per_process() {
         assert!(Arc::ptr_eq(&pool(), &pool()));
+        assert_eq!(pool().idle, IDLE);
     }
 }

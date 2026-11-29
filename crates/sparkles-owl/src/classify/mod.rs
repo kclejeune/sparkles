@@ -21894,8 +21894,7 @@ mod tests {
             })
             .collect();
         let kinds: Vec<&AxiomKind> = axioms.iter().collect();
-        let started: &'static std::sync::atomic::AtomicU64 =
-            Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        let started: &'static saturate::Starts = Box::leak(Box::new(saturate::Starts::new()));
         let seen = Arc::new(AtomicBool::new(false));
         let caller = std::thread::current().id();
         // a handshake, bounded so that a failure ends: another thread that looks before
@@ -21914,7 +21913,7 @@ mod tests {
         let hook = {
             let seen = seen.clone();
             move || {
-                let on = || started.load(std::sync::atomic::Ordering::Relaxed) > 0;
+                let on = || started.recorded();
                 let relaxed = std::sync::atomic::Ordering::Relaxed;
                 if std::thread::current().id() != caller {
                     if !on() && !WAITED.replace(true) {
@@ -21941,7 +21940,7 @@ mod tests {
         );
         saturate::STARTED_IN.set(None);
         out.unwrap();
-        assert!(started.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert!(started.recorded());
         assert!(seen.load(std::sync::atomic::Ordering::Relaxed));
     }
 
