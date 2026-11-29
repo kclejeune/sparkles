@@ -3867,7 +3867,7 @@ impl Index {
         if let Some(h) = &ax.horn {
             // the run takes the Horn rules only when one can fire: without universals,
             // at-most restrictions, loops or role clashes the EL rules derive all
-            let hi = horn_index(ax, h, it, &mut ix, &mut b, &mut told, stop)?;
+            let hi = horn_index(ax, h, it, &mut ix, &mut b, &mut told, limit, stop)?;
             let fires = !ix.roles.clash.is_empty()
                 || !ix.roles.reflexive.is_empty()
                 || it
@@ -3905,8 +3905,18 @@ impl Index {
             && ax.dl.is_none()
             && let Some(hi) = ix.horn.as_mut()
         {
+            let mut work = 0usize;
+            let mut poll = || -> Result<(), Halt> {
+                work += 1;
+                if work.is_multiple_of(POLL_WORK) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                Ok(())
+            };
+            let mut scratch = IndexScratch::new(ax, it, limit);
             let mut cand: Vec<(Ex, Role, Ex)> = Vec::new();
             for &(a, c) in &told {
+                poll()?;
                 if a != TOP {
                     break;
                 }
@@ -3914,19 +3924,13 @@ impl Index {
                     && !hi.is(c, super::horn::HornIx::FILLER)
                     && told.binary_search_by_key(&c, |&(lhs, _)| lhs).is_err()
                 {
-                    cand.push((c, s, filler));
+                    scratch.push_vec(&mut cand, (c, s, filler), it)?;
                 }
             }
             if !cand.is_empty() {
+                let used_bytes = cand.len();
+                scratch.grow(used_bytes, it)?;
                 let mut used = vec![false; cand.len()];
-                let mut work = 0usize;
-                let mut poll = || -> Result<(), Halt> {
-                    work += 1;
-                    if work.is_multiple_of(POLL_WORK) && stop() {
-                        return Err(Halt::Stopped);
-                    }
-                    Ok(())
-                };
                 for &(lhs, _) in &b.conj {
                     poll()?;
                     if let Ok(pos) = cand.binary_search_by_key(&lhs, |&(d, _, _)| d) {
@@ -3952,17 +3956,39 @@ impl Index {
                     }
                 }
                 let mut lifted: Vec<Ex> = Vec::new();
-                for ((d, s, filler), is_used) in cand.into_iter().zip(used) {
+                let mut top_atmost: Vec<(Role, Ex)> = Vec::new();
+                for ((d, s, filler), is_used) in cand.iter().copied().zip(used.iter().copied()) {
+                    poll()?;
                     if !is_used {
-                        hi.top_atmost.push((s, filler));
-                        lifted.push(d);
+                        scratch.push_vec(&mut top_atmost, (s, filler), it)?;
+                        scratch.push_vec(&mut lifted, d, it)?;
                     }
                 }
+                let cand_bytes = cand
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Ex, Role, Ex)>());
+                drop(cand);
+                scratch.release(cand_bytes);
+                drop(used);
+                scratch.release(used_bytes);
                 if !lifted.is_empty() {
-                    hi.top_atmost.sort_unstable();
-                    hi.top_atmost.dedup();
-                    hi.top_atmost.shrink_to_fit();
-                    told.retain(|&(a, c)| !(a == TOP && lifted.binary_search(&c).is_ok()));
+                    top_atmost.sort_unstable();
+                    top_atmost.dedup();
+                    top_atmost.shrink_to_fit();
+                    hi.top_atmost = top_atmost;
+                    let mut write = 0usize;
+                    for read in 0..told.len() {
+                        poll()?;
+                        let pair = told[read];
+                        if pair.0 == TOP && lifted.binary_search(&pair.1).is_ok() {
+                            continue;
+                        }
+                        if write != read {
+                            told[write] = pair;
+                        }
+                        write += 1;
+                    }
+                    told.truncate(write);
                 }
             }
         }
@@ -4651,10 +4677,404 @@ fn dt_fires_attempt(
     Ok(Some((refire, refire_guard)))
 }
 
+#[cfg(test)]
+thread_local! {
+    static RANGE_LOOKUP_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_range_lookup_visits() {
+    RANGE_LOOKUP_VISITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn range_lookup_visits() -> usize {
+    RANGE_LOOKUP_VISITS.with(Cell::get)
+}
+
+#[cfg(test)]
+#[inline]
+fn record_range_lookup_visit() {
+    RANGE_LOOKUP_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+/// Tracks temporary scratch allocations in [`Index::build`] through the active
+/// [`super::numeric::Budget`] scratch guard (or [`super::horn::PairBudget`] when only a
+/// raw byte `limit` was passed).
+struct IndexScratch<'a> {
+    guard: Option<super::numeric::ScratchGuard>,
+    fallback: Option<super::horn::PairBudget<'a>>,
+    live: usize,
+}
+
+impl<'a> IndexScratch<'a> {
+    fn new(ax: &'a Axioms, it: &Interner, limit: Option<usize>) -> Self {
+        let guard = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+        let fallback =
+            (guard.is_none() && limit.is_some()).then(|| super::horn::PairBudget::new(limit, ax));
+        Self {
+            guard,
+            fallback,
+            live: 0,
+        }
+    }
+
+    fn grow(&mut self, more: usize, it: &Interner) -> Result<(), Halt> {
+        if more == 0 {
+            return Ok(());
+        }
+        let target = self
+            .live
+            .checked_add(more)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        if let Some(g) = self.guard.as_mut() {
+            g.grow(more).map_err(dt_fires_halt)?;
+        } else if let Some(fb) = self.fallback.as_mut() {
+            fb.check(it, target)?;
+        }
+        self.live = target;
+        Ok(())
+    }
+
+    fn sync_to(&mut self, target: usize, it: &Interner) -> Result<(), Halt> {
+        if target > self.live {
+            self.grow(target - self.live, it)?;
+        } else if self.live > target {
+            let less = self.live - target;
+            if let Some(g) = self.guard.as_mut() {
+                g.shrink(less);
+            }
+            self.live = target;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: usize) {
+        let drop_bytes = bytes.min(self.live);
+        if drop_bytes != 0 {
+            if let Some(g) = self.guard.as_mut() {
+                g.shrink(drop_bytes);
+            }
+            self.live -= drop_bytes;
+        }
+    }
+
+    fn push_vec<T>(&mut self, v: &mut Vec<T>, val: T, it: &Interner) -> Result<(), Halt> {
+        if v.len() == v.capacity() {
+            let elem = std::mem::size_of::<T>();
+            let old_bytes = v
+                .capacity()
+                .checked_mul(elem)
+                .ok_or(Halt::Memory(usize::MAX))?;
+            let next_cap = v
+                .capacity()
+                .checked_mul(2)
+                .ok_or(Halt::Memory(usize::MAX))?
+                .max(4);
+            let next_bytes = next_cap.checked_mul(elem).ok_or(Halt::Memory(usize::MAX))?;
+            self.grow(next_bytes, it)?;
+            v.reserve_exact(next_cap - v.len());
+            let new_bytes = v
+                .capacity()
+                .checked_mul(elem)
+                .ok_or(Halt::Memory(usize::MAX))?;
+            let target = self
+                .live
+                .saturating_sub(next_bytes)
+                .saturating_sub(old_bytes)
+                .checked_add(new_bytes)
+                .ok_or(Halt::Memory(usize::MAX))?;
+            self.sync_to(target, it)?;
+        }
+        v.push(val);
+        Ok(())
+    }
+
+    fn insert_map<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        m: &mut FxHashMap<K, V>,
+        k: K,
+        v: V,
+        it: &Interner,
+    ) -> Result<Option<V>, Halt> {
+        use super::dtcheck::range::{map_backing_bytes, map_growth};
+        if let Some(slot) = m.get_mut(&k) {
+            return Ok(Some(std::mem::replace(slot, v)));
+        }
+        let old_bytes = map_backing_bytes(m);
+        let growth = map_growth(m);
+        if growth > 0 {
+            self.grow(growth, it)?;
+        }
+        let prev = m.insert(k, v);
+        let new_bytes = map_backing_bytes(m);
+        let target = self
+            .live
+            .saturating_sub(growth)
+            .saturating_sub(old_bytes)
+            .checked_add(new_bytes)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        self.sync_to(target, it)?;
+        Ok(prev)
+    }
+
+    fn insert_set<T: Eq + std::hash::Hash>(
+        &mut self,
+        s: &mut FxHashSet<T>,
+        val: T,
+        it: &Interner,
+    ) -> Result<bool, Halt> {
+        use super::dtcheck::range::{table_backing_bytes, table_growth};
+        if s.contains(&val) {
+            return Ok(false);
+        }
+        let old_bytes = table_backing_bytes::<T>(s.capacity());
+        let growth = table_growth::<T>(s.len(), s.capacity());
+        if growth > 0 {
+            self.grow(growth, it)?;
+        }
+        let inserted = s.insert(val);
+        let new_bytes = table_backing_bytes::<T>(s.capacity());
+        let target = self
+            .live
+            .saturating_sub(growth)
+            .saturating_sub(old_bytes)
+            .checked_add(new_bytes)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        self.sync_to(target, it)?;
+        Ok(inserted)
+    }
+}
+
+/// Indexed scratch state for Level 6 range-inverse deduplication (roadmap item 1620).
+/// Restricts cover checks to `min(|imply(c)|, |sup(i)|)` candidates, indexes equivalent
+/// `Node::Exist(r, TOP)` nodes by canonical equivalence-class representative, polls inside
+/// preparation and lookups, and admits simultaneous scratch capacity through [`IndexScratch`].
+struct RangeDedup<'a> {
+    top_by_role: FxHashMap<Role, Ex>,
+    equiv_exist: FxHashMap<Role, (Role, Ex)>,
+    top_told: FxHashSet<(Ex, Ex)>,
+    top_imply: FxHashMap<Ex, Vec<Role>>,
+    rep_cache: FxHashMap<Role, Role>,
+    scratch: IndexScratch<'a>,
+}
+
+impl<'a> RangeDedup<'a> {
+    fn new(
+        ax: &'a Axioms,
+        roles: &Roles,
+        it: &Interner,
+        b: &Builder,
+        told: &[(Ex, Ex)],
+        limit: Option<usize>,
+        tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<Self, Halt> {
+        let mut dedup = Self {
+            top_by_role: FxHashMap::default(),
+            equiv_exist: FxHashMap::default(),
+            top_told: FxHashSet::default(),
+            top_imply: FxHashMap::default(),
+            rep_cache: FxHashMap::default(),
+            scratch: IndexScratch::new(ax, it, limit),
+        };
+        let mut ex_to_role: FxHashMap<Ex, Role> = FxHashMap::default();
+        for &(f, (r, e)) in &b.exist {
+            tick(1)?;
+            if f != TOP || dedup.top_by_role.contains_key(&r) {
+                continue;
+            }
+            dedup.scratch.insert_map(&mut dedup.top_by_role, r, e, it)?;
+            dedup.scratch.insert_map(&mut ex_to_role, e, r, it)?;
+            if matches!(it.nodes[e as usize], Node::Exist(r2, TOP) if r2 == r) {
+                let rep = dedup.equiv_rep(roles, r, it, tick)?;
+                if !dedup.equiv_exist.contains_key(&rep) {
+                    dedup
+                        .scratch
+                        .insert_map(&mut dedup.equiv_exist, rep, (r, e), it)?;
+                }
+            }
+            dedup.add_imply(e, r, it)?;
+        }
+        if !ex_to_role.is_empty() {
+            for &(a, c) in told.iter().chain(&b.told) {
+                tick(1)?;
+                if let Some(&r) = ex_to_role.get(&a)
+                    && dedup.scratch.insert_set(&mut dedup.top_told, (a, c), it)?
+                    && c != a
+                {
+                    dedup.add_imply(c, r, it)?;
+                }
+            }
+        }
+        let ex_bytes = super::dtcheck::range::map_backing_bytes(&ex_to_role);
+        drop(ex_to_role);
+        dedup.scratch.release(ex_bytes);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(dedup.scratch.live, dedup.live_bytes());
+        Ok(dedup)
+    }
+
+    #[cfg(debug_assertions)]
+    fn live_bytes(&self) -> usize {
+        use super::dtcheck::range::{map_backing_bytes, table_backing_bytes};
+        let imply_vecs: usize = self
+            .top_imply
+            .values()
+            .map(|v| v.capacity().saturating_mul(std::mem::size_of::<Role>()))
+            .sum();
+        map_backing_bytes(&self.top_by_role)
+            .saturating_add(map_backing_bytes(&self.equiv_exist))
+            .saturating_add(table_backing_bytes::<(Ex, Ex)>(self.top_told.capacity()))
+            .saturating_add(map_backing_bytes(&self.top_imply))
+            .saturating_add(imply_vecs)
+            .saturating_add(map_backing_bytes(&self.rep_cache))
+    }
+
+    fn add_imply(&mut self, target: Ex, role: Role, it: &Interner) -> Result<(), Halt> {
+        if !self.top_imply.contains_key(&target) {
+            self.scratch
+                .insert_map(&mut self.top_imply, target, Vec::new(), it)?;
+        }
+        let rs = self.top_imply.get_mut(&target).expect("inserted above");
+        self.scratch.push_vec(rs, role, it)
+    }
+
+    /// Smallest role in `r`'s equivalence class under `roles.sub`.
+    fn equiv_rep(
+        &mut self,
+        roles: &Roles,
+        r: Role,
+        it: &Interner,
+        tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<Role, Halt> {
+        let sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+        if sup.is_empty() || (sup.len() == 1 && sup[0] == r) {
+            return Ok(r);
+        }
+        if let Some(&rep) = self.rep_cache.get(&r) {
+            return Ok(rep);
+        }
+        let mut rep = r;
+        for &s in sup {
+            if s >= r {
+                break;
+            }
+            tick(1)?;
+            #[cfg(test)]
+            record_range_lookup_visit();
+            if roles.sub(s, r) {
+                rep = s;
+                break;
+            }
+        }
+        self.scratch.insert_map(&mut self.rep_cache, r, rep, it)?;
+        Ok(rep)
+    }
+
+    fn is_covered(
+        &self,
+        roles: &Roles,
+        i: Role,
+        c: Ex,
+        tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<bool, Halt> {
+        let Some(imply_roles) = self.top_imply.get(&c) else {
+            return Ok(false);
+        };
+        let sup = roles.sup.get(i as usize).map_or(&[][..], Vec::as_slice);
+        let sup_count = sup.len().max(1);
+        if imply_roles.len() <= sup_count {
+            for &r in imply_roles {
+                tick(1)?;
+                #[cfg(test)]
+                record_range_lookup_visit();
+                if roles.sub(i, r) {
+                    return Ok(true);
+                }
+            }
+        } else {
+            let mut check_role = |r: Role| -> Result<bool, Halt> {
+                tick(1)?;
+                #[cfg(test)]
+                record_range_lookup_visit();
+                Ok(self
+                    .top_by_role
+                    .get(&r)
+                    .is_some_and(|&e_r| e_r == c || self.top_told.contains(&(e_r, c))))
+            };
+            if sup.is_empty() {
+                if check_role(i)? {
+                    return Ok(true);
+                }
+            } else {
+                let mut saw_i = false;
+                for &r in sup {
+                    if r == i {
+                        saw_i = true;
+                    }
+                    if check_role(r)? {
+                        return Ok(true);
+                    }
+                }
+                if !saw_i && check_role(i)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn add_range(
+        &mut self,
+        range: (Role, Ex),
+        roles: &Roles,
+        it: &mut Interner,
+        b: &mut Builder,
+        told: &mut Vec<(Ex, Ex)>,
+        tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<(), Halt> {
+        let (i, c) = range;
+        // If an existing negative `∃r.⊤` already covers `i` (`i ⊑ r`) and already implies
+        // `c`, every link under `i` already derives `c` through it.
+        if self.is_covered(roles, i, c, tick)? {
+            return Ok(());
+        }
+        // If an existing negative `∃r.⊤` has an equivalent role (`i ≡ r`), reuse `e_r`
+        // instead of creating a duplicate `Node::Exist(i, TOP)` and duplicate backward
+        // links into `TOP` (roadmap item 1620, level 6).
+        let rep = self.equiv_rep(roles, i, it, tick)?;
+        if let Some(&(r_eq, e_r)) = self.equiv_exist.get(&rep) {
+            told.push((e_r, c));
+            if self.scratch.insert_set(&mut self.top_told, (e_r, c), it)? && c != e_r {
+                self.add_imply(c, r_eq, it)?;
+            }
+            return Ok(());
+        }
+        let e = it.node(Node::Exist(i, TOP));
+        b.negative(e, it);
+        told.push((e, c));
+        if !self.top_by_role.contains_key(&i) {
+            self.scratch.insert_map(&mut self.top_by_role, i, e, it)?;
+            self.add_imply(e, i, it)?;
+        }
+        if !self.equiv_exist.contains_key(&rep)
+            && matches!(it.nodes[e as usize], Node::Exist(r2, TOP) if r2 == i)
+        {
+            self.scratch
+                .insert_map(&mut self.equiv_exist, rep, (i, e), it)?;
+        }
+        if self.scratch.insert_set(&mut self.top_told, (e, c), it)? && c != e {
+            self.add_imply(c, i, it)?;
+        }
+        Ok(())
+    }
+}
+
 /// The index of the Horn rules, built after the occurrences of the normalized axioms:
 /// the universals that the negative existential restrictions stand for where links run
 /// against them, the negative existentials that the ranges stand for, the automata of the
 /// universals on roles that chains reach, and the fillers of the at-most restrictions.
+#[allow(clippy::too_many_arguments)]
 fn horn_index(
     ax: &Axioms,
     h: &super::horn::HornAx,
@@ -4662,6 +5082,7 @@ fn horn_index(
     ix: &mut Index,
     b: &mut Builder,
     told: &mut Vec<(Ex, Ex)>,
+    limit: Option<usize>,
     stop: &dyn Fn() -> bool,
 ) -> Result<super::horn::HornIx, Halt> {
     let roles = &ix.roles;
@@ -4722,62 +5143,6 @@ fn horn_index(
         .map(|(&r, a)| (r, a.trans.iter().any(|t| t.1.is_some_and(linked))))
         .collect();
     // a range of s holds of the predecessors of the links that run against s
-    let dedup_ranges = super::horn_rules::spare() >= 6;
-    let mut top_exist: Vec<(Role, Ex)> = Vec::new();
-    let mut top_told: FxHashSet<(Ex, Ex)> = FxHashSet::default();
-    if dedup_ranges {
-        for &(f, (r, e)) in &b.exist {
-            if f == TOP {
-                top_exist.push((r, e));
-            }
-        }
-        if !top_exist.is_empty() {
-            let exs: FxHashSet<Ex> = top_exist.iter().map(|&(_, e)| e).collect();
-            for &(a, c) in told.iter().chain(&b.told) {
-                if exs.contains(&a) {
-                    top_told.insert((a, c));
-                }
-            }
-        }
-    }
-    let add_range = |i: Role,
-                     c: Ex,
-                     roles: &Roles,
-                     it: &mut Interner,
-                     b: &mut Builder,
-                     told: &mut Vec<(Ex, Ex)>,
-                     top_exist: &mut Vec<(Role, Ex)>,
-                     top_told: &mut FxHashSet<(Ex, Ex)>| {
-        if dedup_ranges {
-            // If an existing negative `∃r.⊤` already covers `i` (`i ⊑ r`) and already
-            // implies `c`, every link under `i` already derives `c` through it.
-            if top_exist
-                .iter()
-                .any(|&(r, e_r)| roles.sub(i, r) && (e_r == c || top_told.contains(&(e_r, c))))
-            {
-                return;
-            }
-            // If an existing negative `∃r.⊤` has an equivalent role (`i ≡ r`), reuse
-            // `e_r` instead of creating a duplicate `Node::Exist(i, TOP)` and duplicate
-            // backward links into `TOP` (roadmap item 1620, level 6).
-            if let Some(&(_, e_r)) = top_exist.iter().find(|&&(r, e_r)| {
-                roles.sub(i, r)
-                    && roles.sub(r, i)
-                    && matches!(it.nodes[e_r as usize], Node::Exist(r2, TOP) if r2 == r)
-            }) {
-                told.push((e_r, c));
-                top_told.insert((e_r, c));
-                return;
-            }
-        }
-        let e = it.node(Node::Exist(i, TOP));
-        b.negative(e, it);
-        told.push((e, c));
-        if dedup_ranges {
-            top_exist.push((i, e));
-            top_told.insert((e, c));
-        }
-    };
     let mut range_work = 0usize;
     let mut range_tick = |w: usize| -> Result<(), Halt> {
         let before = range_work;
@@ -4787,12 +5152,31 @@ fn horn_index(
         }
         Ok(())
     };
+    let mut range_dedup = if super::horn_rules::spare() >= 6 && !ax.ranges.is_empty() {
+        Some(RangeDedup::new(
+            ax,
+            roles,
+            it,
+            b,
+            told,
+            limit,
+            &mut range_tick,
+        )?)
+    } else {
+        None
+    };
     for &(s, c) in &ax.ranges {
-        range_tick(1 + top_exist.len())?;
+        range_tick(1)?;
         if let Some(i) = roles.inv(s)
             && linked(i)
         {
-            add_range(i, c, roles, it, b, told, &mut top_exist, &mut top_told);
+            if let Some(dedup) = range_dedup.as_mut() {
+                dedup.add_range((i, c), roles, it, b, told, &mut range_tick)?;
+            } else {
+                let e = it.node(Node::Exist(i, TOP));
+                b.negative(e, it);
+                told.push((e, c));
+            }
         }
     }
     // ∃r.F ⊑ G is F ⊑ ∀r⁻.G, which the backward links propagate as for EL, and which the
@@ -4914,18 +5298,29 @@ fn horn_index(
         v.dedup();
         v
     };
-    if !later.is_empty() {
+    if !later.is_empty() && !ax.ranges.is_empty() {
         let over_later = roles_over(&ix.roles, &later);
         for &(s, c) in &ax.ranges {
-            range_tick(1 + top_exist.len())?;
+            range_tick(1)?;
             if let Some(i) = ix.roles.inv(s)
                 && !linked(i)
                 && over_later.get(i as usize).copied().unwrap_or(false)
             {
-                add_range(i, c, &ix.roles, it, b, told, &mut top_exist, &mut top_told);
+                if let Some(dedup) = range_dedup.as_mut() {
+                    dedup.add_range((i, c), &ix.roles, it, b, told, &mut range_tick)?;
+                } else {
+                    let e = it.node(Node::Exist(i, TOP));
+                    b.negative(e, it);
+                    told.push((e, c));
+                }
             }
         }
     }
+    #[cfg(debug_assertions)]
+    if let Some(dedup) = range_dedup.as_ref() {
+        debug_assert_eq!(dedup.scratch.live, dedup.live_bytes());
+    }
+    drop(range_dedup);
     // the universals on roles that chains reach, unfolded by the automata, each state a
     // fresh class; the universals the automata make are not unfolded again, in this
     // run or in a later one over the same interner
@@ -7093,18 +7488,28 @@ mod horn_subsumers_index_tests {
 
     #[test]
     fn top_atmost_lifts_functional_property_and_same_tables_detects_change() {
+        let lifted = super::super::horn_rules::spare() >= 5;
         let ix1 = build_index(
             "FunctionalObjectProperty(:f)
              ObjectPropertyAssertion(:f :a :b)",
         );
         let h1 = ix1.horn.as_ref().expect("Horn index");
-        assert_eq!(h1.top_atmost.len(), 1, "functional :f lifted to top_atmost");
-        assert!(
-            !ix1.told_of(ix1.head(TOP))
-                .iter()
-                .any(|&e| matches!(ix1.head(e).node, Node::AtMost1(..))),
-            "lifted AtMost1 must leave told_of(TOP)"
-        );
+        if lifted {
+            assert_eq!(h1.top_atmost.len(), 1, "functional :f lifted to top_atmost");
+            assert!(
+                !ix1.told_of(ix1.head(TOP))
+                    .iter()
+                    .any(|&e| matches!(ix1.head(e).node, Node::AtMost1(..))),
+                "lifted AtMost1 must leave told_of(TOP)"
+            );
+        } else {
+            assert!(h1.top_atmost.is_empty());
+            assert!(
+                ix1.told_of(ix1.head(TOP))
+                    .iter()
+                    .any(|&e| matches!(ix1.head(e).node, Node::AtMost1(..)))
+            );
+        }
 
         let ix2 = build_index(
             "FunctionalObjectProperty(:f)
@@ -7117,9 +7522,11 @@ mod horn_subsumers_index_tests {
 
     #[test]
     fn range_inverse_dedup_reuses_equivalent_domain_existential() {
+        let dedup = super::super::horn_rules::spare() >= 6;
         let ix = build_index(
             "InverseObjectProperties(:p :q)
-             ObjectPropertyDomain(:q :D)
+             EquivalentObjectProperties(:q :q2)
+             ObjectPropertyDomain(:q2 :D)
              ObjectPropertyRange(:p :D)
              ObjectPropertyRange(:p :E)
              ObjectPropertyAssertion(:p :a :b)
@@ -7127,39 +7534,318 @@ mod horn_subsumers_index_tests {
              SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))",
         );
         let top_ex = ix.exist_of(ix.head(TOP));
-        assert_eq!(
-            top_ex.len(),
-            1,
-            "Range(:p, :D) and Range(:p, :E) reuse Domain(:q, :D)'s single Exist(:q, TOP), got {top_ex:?}"
-        );
-        let (_, e_q) = top_ex[0];
-        assert!(
-            ix.told_of(ix.head(e_q)).len() >= 2,
-            "reused Exist(:q, TOP) carries both :D and :E"
-        );
+        if dedup {
+            assert_eq!(
+                top_ex.len(),
+                1,
+                "Range(:p, :D) and Range(:p, :E) reuse equivalent Domain(:q2, :D)'s single Exist(:q2, TOP), got {top_ex:?}"
+            );
+            let (_, e_q) = top_ex[0];
+            assert!(
+                ix.told_of(ix.head(e_q)).len() >= 2,
+                "reused Exist(:q2, TOP) carries both :D and :E"
+            );
+        } else {
+            assert_eq!(
+                top_ex.len(),
+                2,
+                "below level 6, Range(:p, ...) creates a separate Exist(:q, TOP) beside Domain(:q2, :D), got {top_ex:?}"
+            );
+        }
     }
 
     #[test]
     fn direct_forall_drops_duplicate_exist_entry_when_unfolded_not_used() {
-        let ix = build_index(
+        let dropped = super::super::horn_rules::spare() >= 7;
+        let (ax, mut it) = normalize_horn(
             "InverseObjectProperties(:r :ri)
              SubClassOf(ObjectSomeValuesFrom(:r :F) :G)
              ObjectPropertyAssertion(:r :a :b)
+             ObjectPropertyAssertion(:ri :b :a)
              ClassAssertion(:F :b)
              SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))",
         );
-        let f_ex = (0..ix.heads.len() as Ex)
-            .find(|&e| {
-                matches!(ix.head(e).node, Node::Class(_))
-                    && ix
-                        .told_of(ix.head(e))
-                        .iter()
-                        .any(|&t| matches!(ix.head(t).node, Node::Forall(..)))
-            })
-            .expect("class :F with direct Forall");
+        let f_ex = it.class(&Class::new("http://ex.org/F"));
+        let ix = Index::build(&ax, &mut it, None, &|| false).expect("index builds");
         assert!(
-            ix.exist_of(ix.head(f_ex)).is_empty(),
-            "direct Forall(r⁻, e) drops duplicate b.exist entry from exist_of(:F)"
+            ix.told_of(ix.head(f_ex))
+                .iter()
+                .any(|&t| matches!(ix.head(t).node, Node::Forall(..))),
+            ":F must receive the direct Forall(r⁻, e) rule"
         );
+        assert_eq!(
+            ix.exist_of(ix.head(f_ex)).is_empty(),
+            dropped,
+            "direct Forall(r⁻, e) drops duplicate b.exist entry from exist_of(:F) at level 7+"
+        );
+    }
+
+    fn normalize_horn(body: &str) -> (Axioms, Interner) {
+        let doc = ofn_read::parse(&format!(
+            "Prefix(:=<http://ex.org/>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(\n{body}\n)"
+        ))
+        .unwrap();
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let mut out_el = Vec::new();
+        for a in &doc.axioms {
+            if super::super::el_break(&a.kind).is_some() {
+                out_el.push(&a.kind);
+            } else {
+                normalize(&a.kind, &mut it, &mut ax);
+            }
+        }
+        super::super::horn::normalize(&out_el, &mut it, &mut ax, None, &|| false).unwrap();
+        ax.classes.extend(it.met_classes());
+        (ax, it)
+    }
+
+    #[test]
+    fn level6_wide_sparse_roles_avoid_quadratic_scan_and_poll_inner_lookup() {
+        if super::super::horn_rules::spare() < 6 {
+            return;
+        }
+        // 1. N unrelated inverse-role pairs, each with its own domain, range and asserted link.
+        let n = 256usize;
+        let mut distinct = String::from("SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n");
+        let mut shared = String::from("SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n");
+        for k in 0..n {
+            let pair = format!(
+                "InverseObjectProperties(:p{k} :q{k})\n\
+                 ObjectPropertyDomain(:q{k} :D{k})\n\
+                 ObjectPropertyAssertion(:q{k} :a :b)\n"
+            );
+            distinct.push_str(&pair);
+            distinct.push_str(&format!("ObjectPropertyRange(:p{k} :R{k})\n"));
+            shared.push_str(&pair);
+            shared.push_str(&format!("ObjectPropertyRange(:p{k} :SharedR)\n"));
+        }
+
+        let (ax_d, mut it_d) = normalize_horn(&distinct);
+        reset_range_lookup_visits();
+        let _ = Index::build(&ax_d, &mut it_d, None, &|| false).unwrap();
+        let visits_d = range_lookup_visits();
+        assert!(
+            visits_d <= 2 * n,
+            "wide sparse distinct ranges must stay linear, got {visits_d} visits for {n} roles"
+        );
+
+        let (ax_s, mut it_s) = normalize_horn(&shared);
+        reset_range_lookup_visits();
+        let _ = Index::build(&ax_s, &mut it_s, None, &|| false).unwrap();
+        let visits_s = range_lookup_visits();
+        assert!(
+            visits_s <= 4 * n,
+            "wide sparse shared-target ranges must stay linear (each inverse pair has 2 equivalent roles), got {visits_s} visits for {n} roles"
+        );
+
+        // 2. Stop injected strictly during the inner cover lookup (both |imply(Target)| and
+        //    |sup(i_j)| are large, so the inner loop must poll and halt before finishing).
+        let k_side = 300usize;
+        let m_ranges = 250usize;
+        let mut deep = String::from("SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n");
+        for k in 0..k_side {
+            deep.push_str(&format!(
+                "ObjectPropertyDomain(:u{k} :Target)\n\
+                 SubObjectPropertyOf(:base :v{k})\n"
+            ));
+        }
+        for j in 0..m_ranges {
+            deep.push_str(&format!(
+                "SubObjectPropertyOf(:i{j} :base)\n\
+                 InverseObjectProperties(:s{j} :i{j})\n\
+                 ObjectPropertyRange(:s{j} :Target)\n\
+                 ObjectPropertyAssertion(:i{j} :a :b)\n"
+            ));
+        }
+        let (ax_stop, mut it_stop) = normalize_horn(&deep);
+        reset_range_lookup_visits();
+        let res = Index::build(&ax_stop, &mut it_stop, None, &|| range_lookup_visits() > 0);
+        assert_eq!(
+            res.err(),
+            Some(Halt::Stopped),
+            "stop injected during inner range lookup must halt Index::build"
+        );
+        let stopped_visits = range_lookup_visits();
+        assert!(
+            stopped_visits > 0 && stopped_visits < k_side * m_ranges,
+            "inner lookup must stop before visiting the full product ({}), got {stopped_visits}",
+            k_side * m_ranges
+        );
+    }
+
+    #[test]
+    fn level6_range_dedup_admits_scratch_and_skips_when_ranges_empty() {
+        if super::super::horn_rules::spare() < 6 {
+            return;
+        }
+        use super::super::Limits;
+        use super::super::numeric::Budget;
+
+        let n = 128usize;
+        let mut body = String::from("SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n");
+        for k in 0..n {
+            body.push_str(&format!(
+                "InverseObjectProperties(:p{k} :q{k})\n\
+                 ObjectPropertyDomain(:q{k} :D{k})\n\
+                 ObjectPropertyRange(:p{k} :R{k})\n\
+                 ObjectPropertyAssertion(:q{k} :a :b)\n"
+            ));
+        }
+
+        let uncap = Budget::new(&Limits::default(), 0, None);
+        let (ax, mut it_uncap) = normalize_horn(&body);
+        it_uncap.ranges.begin(uncap.clone());
+        let _ = Index::build(&ax, &mut it_uncap, None, &|| false).expect("uncapped build");
+        it_uncap.ranges.end();
+        let peak = uncap.peak();
+        assert!(
+            peak > 0,
+            "level 6 range-dedup scratch must be charged to the index budget"
+        );
+        assert_eq!(
+            uncap.retained_storage().1,
+            0,
+            "temporary level 6 scratch must be released after Index::build"
+        );
+
+        let exact = Budget::new(
+            &Limits {
+                max_memory: Some(peak),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        let (ax_exact, mut it_exact) = normalize_horn(&body);
+        it_exact.ranges.begin(exact);
+        assert!(
+            Index::build(&ax_exact, &mut it_exact, None, &|| false).is_ok(),
+            "cap at exact level 6 scratch peak ({peak}) must succeed"
+        );
+        it_exact.ranges.end();
+
+        let under = Budget::new(
+            &Limits {
+                max_memory: Some(peak - 1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        let (ax_under, mut it_under) = normalize_horn(&body);
+        it_under.ranges.begin(under);
+        let err = Index::build(&ax_under, &mut it_under, None, &|| false);
+        it_under.ranges.end();
+        assert!(
+            matches!(err, Err(Halt::Memory(_))),
+            "cap one byte below level 6 scratch peak ({}) must fail with Halt::Memory, got {:?}",
+            peak - 1,
+            err.err()
+        );
+
+        // With empty ranges, level 6 skips preparation and needs zero range-dedup scratch,
+        // so the same tight cap succeeds.
+        let uncap_empty = Budget::new(&Limits::default(), 0, None);
+        let (mut ax_no_ranges, mut it_empty) = normalize_horn(&body);
+        ax_no_ranges.ranges.clear();
+        it_empty.ranges.begin(uncap_empty.clone());
+        assert!(Index::build(&ax_no_ranges, &mut it_empty, None, &|| false).is_ok());
+        it_empty.ranges.end();
+        assert_eq!(
+            uncap_empty.peak(),
+            0,
+            "empty ax.ranges must skip level 6 scratch preparation"
+        );
+
+        let under_empty = Budget::new(
+            &Limits {
+                max_memory: Some(peak - 1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        let (mut ax_no_ranges2, mut it_empty_cap) = normalize_horn(&body);
+        ax_no_ranges2.ranges.clear();
+        it_empty_cap.ranges.begin(under_empty);
+        assert!(
+            Index::build(&ax_no_ranges2, &mut it_empty_cap, None, &|| false).is_ok(),
+            "same cap must succeed without ranges, proving refusal came from level 6 scratch"
+        );
+        it_empty_cap.ranges.end();
+    }
+
+    #[test]
+    fn level5_top_atmost_admits_scratch_and_polls_filtering() {
+        if super::super::horn_rules::spare() < 5 {
+            return;
+        }
+        use super::super::Limits;
+        use super::super::numeric::Budget;
+
+        let mut body = String::new();
+        for k in 0..64usize {
+            body.push_str(&format!(
+                "FunctionalObjectProperty(:f{k})\n\
+                 ObjectPropertyAssertion(:f{k} :a :b)\n"
+            ));
+        }
+        let uncap = Budget::new(&Limits::default(), 0, None);
+        let (ax, mut it_uncap) = normalize_horn(&body);
+        it_uncap.ranges.begin(uncap.clone());
+        let ix = Index::build(&ax, &mut it_uncap, None, &|| false).expect("uncapped level 5");
+        it_uncap.ranges.end();
+        assert_eq!(ix.horn.as_ref().expect("Horn index").top_atmost.len(), 64);
+        let peak = uncap.peak();
+        assert!(peak > 0, "level 5 scratch must be charged to the budget");
+        assert_eq!(
+            uncap.retained_storage().1,
+            0,
+            "temporary level 5 scratch must be released after Index::build"
+        );
+
+        let under = Budget::new(
+            &Limits {
+                max_memory: Some(peak - 1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        let (ax_under, mut it_under) = normalize_horn(&body);
+        it_under.ranges.begin(under);
+        let err = Index::build(&ax_under, &mut it_under, None, &|| false);
+        it_under.ranges.end();
+        assert!(
+            matches!(err, Err(Halt::Memory(_))),
+            "cap below level 5 scratch peak must fail with Halt::Memory, got {:?}",
+            err.err()
+        );
+
+        // Polling during level 5 candidate collection / final told filtering.
+        let mut it = Interner::new();
+        let mut ax_poll = Axioms {
+            horn: Some(Box::default()),
+            ..Axioms::default()
+        };
+        let r = it.object_role(&ObjectProperty::new("http://ex.org/f"));
+        let atmost = it.node(Node::AtMost1(r, TOP));
+        ax_poll.subs.push((TOP, atmost));
+        for k in 0..POLL_WORK {
+            let c = it.class(&Class::new(format!("http://ex.org/C{k}")));
+            ax_poll.subs.push((TOP, c));
+        }
+        let polls = Cell::new(0usize);
+        let err = Index::build(&ax_poll, &mut it, None, &|| {
+            polls.set(polls.get() + 1);
+            true
+        });
+        assert_eq!(
+            err.err(),
+            Some(Halt::Stopped),
+            "level 5 candidate/filter scan must poll stop"
+        );
+        assert!(polls.get() >= 1);
     }
 }

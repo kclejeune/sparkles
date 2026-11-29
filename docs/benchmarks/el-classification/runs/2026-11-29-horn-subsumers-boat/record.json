@@ -4,6 +4,9 @@
   "host": "Boat bx_8s6zyqwr (sparkles-dev-wc-1620), 8 vCPU AMD EPYC, 16 GiB RAM; approximate timings that await Intel atlas confirmation in item 1720",
   "source": {
     "base": "99691a712582bdca1448120c569a15043e8fcf05",
+    "measured_candidate_commit": "0d764af9a0d6c77f611af6ced60e66f509b2b88f",
+    "measured_candidate_crates_tree": "de8cf98acd77ade6d4f2710ee317f7cbdd3c52da",
+    "post_measurement_crates_note": "Post-measurement review polish in crates touches only Level 6 range-lookup indexing, scratch admission, cooperative polling in Levels 5, 6 and 8, unreachable branch cleanup in horn_rules::forall, and unit-test gating and regressions without altering Horn derivation behavior or conclusions.",
     "levels": "SPARKLES_HORN_RULES levels 5 to 8 (default 8) on top of 99691a712582bdca1448120c569a15043e8fcf05"
   },
   "binaries_sha256": {

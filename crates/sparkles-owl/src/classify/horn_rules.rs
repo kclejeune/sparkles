@@ -198,23 +198,66 @@ fn atmost_at(ix: &Index, st: &State, i: usize) -> Option<(Role, Ex)> {
         .and_then(|x| x.horn.atmost.get(i - top.len()).copied())
 }
 
-/// Whether `back` already holds a backward link from `n` under `inv_s`.
+#[cfg(test)]
+thread_local! {
+    static R4_BACK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_r4_back_visits() {
+    R4_BACK_VISITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn r4_back_visits() -> usize {
+    R4_BACK_VISITS.with(std::cell::Cell::get)
+}
+
+/// Whether `back` already holds a backward link from `n` under `inv_s`, polling
+/// `out.go_on()` every [`POLL`] scanned entries. Returns `None` if the run stopped.
 #[inline]
-fn back_has(roles: &super::index::Roles, back: &[(Role, Small<Ex>)], n: Ex, inv_s: Role) -> bool {
-    back.iter()
-        .any(|(r_back, srcs)| roles.sub(*r_back, inv_s) && srcs.contains(&n))
+fn back_has_poll<S: Sink>(
+    roles: &super::index::Roles,
+    back: &[(Role, Small<Ex>)],
+    n: Ex,
+    inv_s: Role,
+    work: &mut usize,
+    out: &S,
+) -> Option<bool> {
+    for (r_back, srcs) in back {
+        *work += 1;
+        #[cfg(test)]
+        R4_BACK_VISITS.with(|c| c.set(c.get() + 1));
+        if (*work).is_multiple_of(POLL) && !out.go_on() {
+            return None;
+        }
+        if roles.sub(*r_back, inv_s) && srcs.contains(&n) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Whether R4 already sends the non-nominal filler `a` of a universal on `s` from this
-/// satisfiable context to `n` through a backward link from `n` under `s⁻`.
+/// satisfiable context to `n` through a backward link from `n` under `s⁻`, polling
+/// `out.go_on()` across the backward-role bucket scan. Returns `None` if the run stopped.
 #[inline]
-fn r4_covers(ix: &Index, back: &[(Role, Small<Ex>)], bottom: bool, s: Role, a: Ex, n: Ex) -> bool {
-    if bottom || back.is_empty() || matches!(ix.head(a).node, Node::Nominal(_)) {
-        return false;
+fn r4_covers_poll<S: Sink>(
+    ix: &Index,
+    back: &[(Role, Small<Ex>)],
+    s: Role,
+    a: Ex,
+    n: Ex,
+    work: &mut usize,
+    out: &S,
+) -> Option<bool> {
+    if back.is_empty() || matches!(ix.head(a).node, Node::Nominal(_)) {
+        return Some(false);
     }
-    ix.roles
-        .inv(s)
-        .is_some_and(|inv_s| back_has(&ix.roles, back, n, inv_s))
+    match ix.roles.inv(s) {
+        Some(inv_s) => back_has_poll(&ix.roles, back, n, inv_s, work, out),
+        None => Some(false),
+    }
 }
 
 /// Whether a context with the Horn state `h` passes over a link by `r` to `n` that the
@@ -585,14 +628,27 @@ pub fn succ<S: Sink>(
     let back = &st.back;
     let h = &mut st.extra.as_mut().expect("the context's Horn state").horn;
     if !h.dirty && h.all_roles.iter().any(|&s| roles.sub(r, s)) {
-        let skip = spare() >= 8
-            && real
-            && !bottom
-            && matches!(ix.head(n).node, Node::Nominal(_))
-            && h.alls
-                .iter()
-                .filter(|&&(s, a)| roles.sub(r, s) && a != TOP && a != n)
-                .all(|&(s, a)| r4_covers(ix, back, bottom, s, a, n));
+        let mut skip =
+            spare() >= 8 && real && !bottom && matches!(ix.head(n).node, Node::Nominal(_));
+        if skip {
+            let mut work = 0usize;
+            for &(s, a) in &h.alls {
+                work += 1;
+                if work.is_multiple_of(POLL) && !out.go_on() {
+                    return false;
+                }
+                if roles.sub(r, s) && a != TOP && a != n {
+                    match r4_covers_poll(ix, back, s, a, n, &mut work, out) {
+                        Some(true) => {}
+                        Some(false) => {
+                            skip = false;
+                            break;
+                        }
+                        None => return false,
+                    }
+                }
+            }
+        }
         if !skip {
             h.pending.push((r, n));
         }
@@ -813,6 +869,7 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
             .map(|&(_, a)| a)
             .collect()
     };
+    let mut scan_work = 0usize;
     for (idx, (r, n)) in todo.into_iter().enumerate() {
         if use_nom_fast && matches!(ix.head(n).node, Node::Nominal(_)) {
             let start_all = if was_dirty && !dominates(ix) && idx < prev_succ {
@@ -823,18 +880,28 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
             nom_fs.clear();
             let mut has_other_nom = false;
             for &(s, a) in &h.alls[start_all..] {
+                scan_work += 1;
+                if scan_work.is_multiple_of(POLL) && !out.go_on() {
+                    return false;
+                }
                 if roles.sub(r, s) && a != TOP && a != n {
                     if matches!(ix.head(a).node, Node::Nominal(_)) {
                         has_other_nom = true;
                         break;
                     }
-                    if !r4_covers(ix, back, bottom, s, a, n) {
-                        nom_fs.push(a);
+                    match r4_covers_poll(ix, back, s, a, n, &mut scan_work, out) {
+                        Some(true) => {}
+                        Some(false) => nom_fs.push(a),
+                        None => return false,
                     }
                 }
             }
             if !has_other_nom {
                 if nom_fs.is_empty() {
+                    scan_work += 1;
+                    if scan_work.is_multiple_of(POLL) && !out.go_on() {
+                        return false;
+                    }
                     continue;
                 }
                 if nom_fs.len() > 1 {
@@ -911,20 +978,38 @@ pub fn forall<S: Sink>(ix: &Index, _me: Ex, st: &mut State, s: Role, a: Ex, out:
         h.all_roles.push(s);
     }
     if !h.dirty {
-        let check_r4 = spare() >= 8
-            && real
-            && !bottom
-            && !back.is_empty()
-            && !matches!(ix.head(a).node, Node::Nominal(_))
-            && roles.inv(s).is_some();
-        let inv_s = if check_r4 { roles.inv(s) } else { None };
-        let needs = h.succ.list.iter().any(|&(r, n)| {
-            roles.sub(r, s)
-                && !(inv_s.is_some_and(|i| {
-                    matches!(ix.head(n).node, Node::Nominal(_))
-                        && (a == TOP || a == n || back_has(roles, back, n, i))
-                }))
-        });
+        let nom_fast = spare() >= 8 && real && !bottom;
+        let inv_s = if nom_fast && !back.is_empty() && !matches!(ix.head(a).node, Node::Nominal(_))
+        {
+            roles.inv(s)
+        } else {
+            None
+        };
+        let mut work = 0usize;
+        let mut needs = false;
+        for &(r, n) in &h.succ.list {
+            work += 1;
+            if work.is_multiple_of(POLL) && !out.go_on() {
+                return;
+            }
+            if !roles.sub(r, s) {
+                continue;
+            }
+            if nom_fast && matches!(ix.head(n).node, Node::Nominal(_)) {
+                if a == TOP {
+                    continue;
+                }
+                if let Some(i) = inv_s {
+                    match back_has_poll(roles, back, n, i, &mut work, out) {
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => return,
+                    }
+                }
+            }
+            needs = true;
+            break;
+        }
         if needs {
             h.dirty = true;
         }
@@ -2769,13 +2854,20 @@ mod tests {
         );
         out.sent.clear();
 
-        // Adding successor (0, b1): covered by R4, so `succ` does not queue R3 pending.
+        // Adding successor (0, b1): covered by R4, so level 8 does not queue R3 pending.
+        let fast = spare() >= 8;
         succ(&ix, a, &mut st, 0, b1, true, &mut out);
-        assert!(
-            !flush(&ix, a, &mut st, &mut out),
-            "R4-covered nominal successor needs no R3 flush"
+        assert_eq!(
+            flush(&ix, a, &mut st, &mut out),
+            !fast,
+            "R4-covered nominal successor needs no R3 flush at level 8"
         );
-        assert!(out.sent.is_empty());
+        if fast {
+            assert!(out.sent.is_empty());
+        } else {
+            assert_eq!(out.sent, vec![(b1, Concl::Sub(c1))]);
+        }
+        out.sent.clear();
 
         // Adding uncovered nominal successor (0, b2): R3 sends c1 to b2.
         succ(&ix, a, &mut st, 0, b2, true, &mut out);
@@ -2783,29 +2875,197 @@ mod tests {
         assert_eq!(out.sent, vec![(b2, Concl::Sub(c1))]);
         out.sent.clear();
 
-        // Now force a dirty flush by deriving ∀0.c2: R4 sends c2 to b1, and R3 must
-        // send c2 to b2 without resending c1 to b2 once flushed_alls advances.
+        // Now force a dirty flush by deriving ∀0.c2: R4 sends c2 to b1, and at level 8 R3
+        // sends c1, c2 to b2 and advances flushed_alls/flushed_succ.
         forall(&ix, a, &mut st, 0, c2, &mut out);
         assert_eq!(out.sent, vec![(b1, Concl::Sub(c2))]);
         out.sent.clear();
         assert!(flush(&ix, a, &mut st, &mut out));
-        assert_eq!(
-            out.sent,
-            vec![(b2, Concl::Sub(c1)), (b2, Concl::Sub(c2))],
-            "first dirty flush advances flushed_alls/flushed_succ"
-        );
+        if fast {
+            assert_eq!(
+                out.sent,
+                vec![(b2, Concl::Sub(c1)), (b2, Concl::Sub(c2))],
+                "first dirty flush advances flushed_alls/flushed_succ"
+            );
+        } else {
+            assert!(out.sent.contains(&(b2, Concl::Sub(c2))));
+        }
         out.sent.clear();
 
-        // A third universal ∀0.c3 on a later dirty flush must send only c3 to b2, not
-        // resend c1 or c2.
+        // A third universal ∀0.c3 on a later dirty flush must send only c3 to b2 at level 8,
+        // not resend c1 or c2.
         forall(&ix, a, &mut st, 0, c3, &mut out);
         assert_eq!(out.sent, vec![(b1, Concl::Sub(c3))]);
         out.sent.clear();
         assert!(flush(&ix, a, &mut st, &mut out));
+        if fast {
+            assert_eq!(
+                out.sent,
+                vec![(b2, Concl::Sub(c3))],
+                "second dirty flush sends only the new universal c3 to b2"
+            );
+        } else {
+            assert!(out.sent.contains(&(b2, Concl::Sub(c3))));
+        }
+    }
+
+    /// A sink that defers R4 sends (like real saturation) and cancels on its first `go_on`
+    /// poll during an all-covered nominal R3 scan.
+    struct CancelOnFirstPoll {
+        checks: std::cell::Cell<usize>,
+        sent: Vec<(Ex, Concl)>,
+    }
+
+    impl CancelOnFirstPoll {
+        fn new() -> Self {
+            Self {
+                checks: std::cell::Cell::new(0),
+                sent: Vec::new(),
+            }
+        }
+    }
+
+    impl Sink for CancelOnFirstPoll {
+        fn send(&mut self, to: Ex, c: Concl) {
+            self.sent.push((to, c));
+        }
+        fn me(&mut self, _: Concl) {}
+        fn defer(&mut self) -> bool {
+            true
+        }
+        fn go_on(&self) -> bool {
+            self.checks.set(self.checks.get() + 1);
+            false
+        }
+        fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
+            out.clear();
+            super::super::saturate::flatten(ix, e, out);
+        }
+    }
+
+    /// Level 8 coverage scans in `forall`, `flush` (all-covered no-send path) and `succ`
+    /// must poll `out.go_on()` before visiting the full N x M product, and an interrupted
+    /// flush must not advance `(flushed_alls, flushed_succ)`.
+    #[test]
+    fn nominal_r3_all_covered_scans_poll_and_do_not_advance_flushed_prefix() {
+        if spare() < 8 {
+            return;
+        }
+        let n_succ = 64usize;
+        let m_irrel = 64usize;
+        let full_product = n_succ * (m_irrel + 1);
+
+        let mut it = Interner::new();
+        let ind =
+            |name: &str| crate::model::Individual::Named(crate::model::NamedIndividual::new(name));
+        let me = it.individual(&ind("urn:poll:me"));
+        let noms: Vec<Ex> = (0..n_succ)
+            .map(|k| it.individual(&ind(&format!("urn:poll:n{k}"))))
+            .collect();
+        let extra_nom = it.individual(&ind("urn:poll:extra"));
+        let cs: Vec<Ex> = (0..n_succ)
+            .map(|k| it.class(&Class::new(format!("urn:poll:C{k}"))))
+            .collect();
+
+        let n_roles = m_irrel + 2;
+        let mut ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
+        ix.roles.sup = (0..n_roles as Role).map(|r| vec![r]).collect();
+        ix.roles.inv = vec![super::super::index::NO_ROLE; n_roles];
+        ix.roles.inv[0] = 1;
+        ix.roles.inv[1] = 0;
+        ix.horn = Some(Box::new(HornIx {
+            flags: vec![0; it.nodes.len()],
+            base: it.nodes.len() as Ex,
+            dominate: false,
+            dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
+        }));
+
+        let mut st = State {
+            real: true,
+            ..State::default()
+        };
+        // M irrelevant backward-role buckets ahead of bucket 1 (the inverse of role 0).
+        for r in 2..n_roles as Role {
+            let mut s = Small::default();
+            s.insert(me);
+            st.back.push((r, s));
+        }
+        let mut covered = Small::default();
+        for &n in &noms {
+            covered.insert(n);
+        }
+        covered.insert(extra_nom);
+        st.back.push((1, covered));
+        {
+            let h = hs(&mut st);
+            for &n in &noms {
+                h.succ.insert((0, n));
+            }
+        }
+
+        // 1. `forall`: all N nominal successors are covered by R4 over M+1 buckets.
+        reset_r4_back_visits();
+        let mut out = CancelOnFirstPoll::new();
+        forall(&ix, me, &mut st, 0, cs[0], &mut out);
+        let forall_visits = r4_back_visits();
+        assert!(
+            out.checks.get() >= 1,
+            "forall all-covered scan must poll out.go_on()"
+        );
+        assert!(
+            forall_visits < full_product,
+            "forall must stop before full product ({full_product}), visited {forall_visits}"
+        );
+        assert!(!hs(&mut st).dirty);
+
+        // 2. `flush` on all-covered dirty scan (`nom_fs.is_empty()`): must stop early and
+        //    leave `(flushed_alls, flushed_succ)` unadvanced.
+        {
+            let h = hs(&mut st);
+            h.dirty = true;
+            h.flushed_alls = 0;
+            h.flushed_succ = 0;
+        }
+        reset_r4_back_visits();
+        let mut out = CancelOnFirstPoll::new();
+        let sent = flush(&ix, me, &mut st, &mut out);
+        let flush_visits = r4_back_visits();
+        assert!(!sent);
+        assert!(
+            out.checks.get() >= 1,
+            "flush all-covered scan must poll out.go_on()"
+        );
+        assert!(
+            flush_visits < full_product,
+            "flush must stop before full product ({full_product}), visited {flush_visits}"
+        );
         assert_eq!(
-            out.sent,
-            vec![(b2, Concl::Sub(c3))],
-            "second dirty flush sends only the new universal c3 to b2"
+            (hs(&mut st).flushed_alls, hs(&mut st).flushed_succ),
+            (0, 0),
+            "interrupted flush must never advance flushed_alls or flushed_succ"
+        );
+
+        // 3. `succ`: K covered universals over M+1 buckets.
+        {
+            let h = hs(&mut st);
+            h.dirty = false;
+            for &c in &cs[1..] {
+                h.alls.push((0, c));
+            }
+        }
+        reset_r4_back_visits();
+        let mut out = CancelOnFirstPoll::new();
+        succ(&ix, me, &mut st, 0, extra_nom, true, &mut out);
+        let succ_visits = r4_back_visits();
+        assert!(
+            out.checks.get() >= 1,
+            "succ all-covered scan must poll out.go_on()"
+        );
+        assert!(
+            succ_visits < full_product,
+            "succ must stop before full product ({full_product}), visited {succ_visits}"
         );
     }
 }

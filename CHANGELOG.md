@@ -15,8 +15,10 @@ conclusions drop from 1,690,752 to 1,431,073 (−15.4%) and per-classification i
 drop by 7.6 to 9.3% across the four assertion-heavy ORE 2015 DL files, with 0.885 to 0.924
 times the base classification time on one thread and 0.911 to 0.963 on four on a Boat
 worker, and 0.764 to 0.921 times on one thread across six further affected development
-files. Exact taxonomy parity holds across all 207 ORE 2015 DL development files, GO, ChEBI
-lite, 900 generated Horn ontologies and all test fixtures. See the
+files. Exact taxonomy parity holds across all 205 ORE 2015 DL development files that
+classify within 5 GiB, `ore_ont_7192` at 13 GiB, GO, ChEBI lite, 900 generated Horn
+ontologies and all 2,714 valid test fixture input pairs, while both builds identically
+reject `ore_ont_9881` and the 5,036 invalid or reference fixture pairs. See the
 [measurements](docs/benchmarks/el-classification/RESULTS.md#subsumers-in-the-horn-rules-with-individuals).
 
 ### Object-key encoding per key
