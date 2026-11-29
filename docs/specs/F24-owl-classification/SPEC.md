@@ -135,15 +135,27 @@ encoding does, and a report that leaves the bound out or uses it in part marks t
 as partially used. Two named instances can denote one subject through aliases, as in
 item 1227's proof.
 
+A key whose class has several matching bounds takes the one with the fewest canonical
+subjects. Equal counts go to the smaller sorted subject list, then to an enumeration in
+the key's own class expression, and then to the structurally smaller bounding axiom.
+Every bound is sound, so the choice changes only the size of the reduction and the
+recorded provenance. Item 1227 took the first bound in axiom order, so the choice and
+its count no longer depend on the order of the axioms. The counting pass and the
+emission make the same selection, and the key records the selected bound's axiom.
+
 The plan counts every key under both encodings before it emits any key. Every key takes
-the pair encoding while the pair encodings of all keys fit the axiom limit, so every
-ontology that the pair default rewrote gets the same reduction and keeps its answer.
-Otherwise the plan moves keys to the factored encoding in order of the inclusions each
-move saves, largest first, with ties in axiom order, until the total fits. The plan
-declines only when no such choice fits. The order depends on the keys' own counts, so
-an early key cannot crowd out a later one. A uniform choice keeps only the two totals.
-A mixed choice keeps a count table and a move order, which are admitted against the
-memory budget, and the loops that fill them poll for stops.
+the pair encoding while the pair encodings of all keys fit the axiom limit. Every
+ontology that the pair default rewrote with at most one matching bound per key
+therefore gets the same reduction and keeps its answer. Otherwise the plan moves keys to
+the factored encoding in order of the inclusions each move saves, largest first, until
+the total fits. Equal savings go to the structurally smaller key axiom, so reordering
+the axioms does not change which keys are factored. The count alone declines the plan
+only when no such choice fits the axiom limit, and the counting pass stops at the first
+key whose cheapest allowed count takes the running total past the limit. The memory
+budget can still refuse the count table, the move order or the rewritten axioms. A
+uniform choice keeps only the two totals. A mixed choice keeps a count table, a move
+order and the order's merge buffer, which are admitted against the memory budget. The
+loops that fill them and the comparisons of the merge sort poll for stops.
 `SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored encoding and
 `SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding.
 
@@ -6612,9 +6624,9 @@ property make every marker hold. The reduction has about m·n³/2 axioms for n n
 individuals. The axiom limit is the smaller of 131,072 axioms and one axiom per 2 KiB of
 the memory budget, which the pair encoding passes at about 60 individuals for a key with
 one property. Every key takes this encoding while the pair encodings of all keys fit the
-limit. Otherwise [item 1545](#outcome) moves keys to the factored encoding of item 1522,
-and the ontology is not rewritten at all and takes its default answer only when no such
-choice fits. Keys over data properties wait on item 1385.
+limit. Otherwise [item 1545](#outcome) moves keys to the factored encoding of item 1522.
+The ontology is not rewritten at all and takes its default answer when no such choice
+fits the limit or when the memory budget refuses the rewrite. Keys over data properties wait on item 1385.
 
 The first reduction gave each named individual b a fresh property `W_b` with `⊤ ⊑
 ∃W_b.{b}`, so that any element could see b, and marked shared values through

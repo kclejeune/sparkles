@@ -1295,7 +1295,7 @@ fn a_key_past_the_budget_of_the_pair_reduction_is_left_as_it_is_when_pairs_are_f
 
 #[test]
 fn a_key_past_the_budget_of_the_pair_reduction_takes_the_factored_reduction() {
-    // 71 names and one property make 171,534 pair inclusions and 213 factored ones
+    // 71 names and one property make 178,990 pair inclusions and 213 factored ones
     if key_encoding_forced("0") {
         return;
     }
@@ -5270,7 +5270,8 @@ fn asserted_anonymous_same_individual_followed_by_root_derived_named_merge() {
 fn post_merge_reduction_decline_clears_derived_aliases_and_never_leaks_hub() {
     // The cap below is calibrated to the pair encoding of the 8-name key. A forced
     // factored key is smaller, so Pass 1 admits it and the capped run then reaches the
-    // memory limit instead of declining.
+    // memory limit instead of declining. The key-free hub fixture runs in every mode in
+    // `post_merge_reduction_decline_with_a_generated_hub_never_leaks_it`.
     if key_encoding_forced("1") {
         return;
     }
@@ -5404,7 +5405,11 @@ fn post_merge_reduction_decline_clears_derived_aliases_and_never_leaks_hub() {
         k_a.describe(&c("Flag")).unwrap().instances,
         fresh_a.describe(&c("Flag")).unwrap().instances
     );
+}
 
+/// The key-free half of the regression above, which runs whatever the key encoding.
+#[test]
+fn post_merge_reduction_decline_with_a_generated_hub_never_leaks_it() {
     // Part B (Neon B2): Pass 0 synthesizes `urn:sparkles:internal:hub` via
     // `owl:topObjectProperty` (and retargets a wide long-IRI `EquivalentObjectProperties`
     // axiom) and merges `hub -> :a` alongside long anonymous witness merge `_:w0 ≈ _:w1`.

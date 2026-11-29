@@ -310,7 +310,9 @@ keys factored. The forced pair arm matches the base on every run. No incomplete 
 any arm holds a subsumption that HermiT does not derive.
 
 The paired family finishes with pairs through 21 names, at 465,789 derived conclusions,
-and reaches the rooted work bound from 22 names in every arm. Bounded keys over
+and reaches the rooted work bound from 22 through 48 names in every arm. At 64 names the
+pair limit refuses the key, so the base and forced pair arms take the default answer
+while the per-key and forced factored arms reach the work bound. Bounded keys over
 enumerations of six or more names, and the two-property key over four, give no exact
 taxonomy in any arm. Each such run either reaches the work bound or, when the pair limit
 refuses the key, takes the default answer. Controls with the same enumerations and no key
@@ -325,7 +327,8 @@ worker. They are not a published measurement.
 | Sparse, 96 names and 2 properties | refused and 49,361 | 0.4 ms and 24 ms | 13.6 MiB and 26.3 MiB |
 | Paired, 64 names and 2 properties | refused and work bound | 1.3 ms and 244 ms | 13.7 MiB and 136 MiB |
 
-Both arms use pairs for the sparse case with 48 names, so its time difference is noise.
+Both arms use pairs for the sparse case with 48 names, and one run per configuration
+does not separate their times.
 The forced factored encoding finishes that case in 14 to 18 ms at 22 MiB, with HermiT's
 taxonomy. Item 1625 follows such keys, which keep the pair encoding
 because it fits. When the pair limit refuses a dense key, the factored attempt reaches the

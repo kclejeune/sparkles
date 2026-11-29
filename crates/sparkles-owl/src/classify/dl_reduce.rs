@@ -34,7 +34,8 @@
 //! Item 1545 chooses the encoding per key before any key is emitted. Every key takes the
 //! pair encoding when the pair encodings of all keys fit the axiom limit. Otherwise keys
 //! move to the factored encoding in order of the inclusions that the move saves, largest
-//! first, until the total fits. `SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored
+//! first and equal savings by the key axiom's structural order, until the total fits. A
+//! key with several bounds takes the one with the fewest canonical subjects. `SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored
 //! encoding and `SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding.
 //!
 //! Every fresh name has the IRI prefix [`PREFIX`], and an ontology that names anything with
@@ -2425,28 +2426,107 @@ fn index_key_bounds<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>
     Ok(true)
 }
 
-fn key_bound<'a, E, P: FnMut() -> Result<(), E>>(
+/// The bound that a key uses, with its canonical subjects and their admitted bytes.
+struct SelectedBound<'a> {
+    bound: KeyBound<'a>,
+    subjects: Vec<&'a NamedIndividual>,
+    bytes: usize,
+}
+
+/// Selects the bound of a key among its own enumeration and the indexed bounds of a
+/// structurally equal class. The fewest canonical subjects win, then the smaller subject
+/// list, then the key's own enumeration and then the smaller bounding axiom, so the choice
+/// depends on the bounds and not on the order of the axioms. The counting pass and the
+/// emission call it alike, so they count, emit and record the same bound. Returns
+/// `Ok(Err(()))` when `budget` declines a subject list.
+#[allow(clippy::type_complexity)]
+fn select_key_bound<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     c: &'a ClassExpression,
+    axioms: &[&'a AxiomKind],
     bounds: &KeyBounds<'a>,
+    canon: Option<&'a super::index::CanonMap>,
+    budget: &mut PlanBudget<'_, F>,
     poller: &mut Poller<'_, E, P>,
-) -> Result<Option<KeyBound<'a>>, E> {
+) -> Result<Result<Option<SelectedBound<'a>>, ()>, E> {
+    let mut best = None;
     if let Some(individuals) = named_nominal(c, poller)? {
-        return Ok(Some(KeyBound {
+        let own = KeyBound {
             class: c,
             individuals,
             origin: None,
-        }));
+        };
+        if !consider_key_bound(own, axioms, canon, &mut best, budget, poller)? {
+            return Ok(Err(()));
+        }
     }
     let hash = hash_ce_polled(c, poller)?;
     for bound in bounds
         .range((hash, 0)..=(hash, usize::MAX))
-        .map(|(_, bound)| bound)
+        .map(|(_, bound)| *bound)
     {
-        if eq_ce_polled(c, bound.class, poller)? {
-            return Ok(Some(*bound));
+        if eq_ce_polled(c, bound.class, poller)?
+            && !consider_key_bound(bound, axioms, canon, &mut best, budget, poller)?
+        {
+            return Ok(Err(()));
         }
     }
-    Ok(None)
+    Ok(Ok(best))
+}
+
+/// Keeps `bound` in `best` when it precedes the bound kept so far, and releases the subject
+/// list that loses. Returns `Ok(false)` when `budget` declines the subject list.
+fn consider_key_bound<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    bound: KeyBound<'a>,
+    axioms: &[&'a AxiomKind],
+    canon: Option<&'a super::index::CanonMap>,
+    best: &mut Option<SelectedBound<'a>>,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<bool, E> {
+    let Some((subjects, bytes)) = key_subjects(bound.individuals, canon, budget, poller)? else {
+        return Ok(false);
+    };
+    let better = match best {
+        None => true,
+        Some(kept) => {
+            let mut order = subjects.len().cmp(&kept.subjects.len());
+            if order.is_eq() {
+                for (a, b) in subjects.iter().zip(&kept.subjects) {
+                    poller.tick()?;
+                    order = a.cmp(b);
+                    if !order.is_eq() {
+                        break;
+                    }
+                }
+            }
+            if order.is_eq() {
+                // Equal subject lists give the same reduction, and the bounding axiom
+                // decides only the provenance. The comparison is linear in the two axioms.
+                order = match (bound.origin, kept.bound.origin) {
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, Some(_)) => std::cmp::Ordering::Less,
+                    (Some(_), None) => std::cmp::Ordering::Greater,
+                    (Some(a), Some(b)) => axioms[a].cmp(axioms[b]),
+                };
+            }
+            order.is_lt()
+        }
+    };
+    if better {
+        if let Some(old) = best.take() {
+            drop(old.subjects);
+            budget.release(old.bytes);
+        }
+        *best = Some(SelectedBound {
+            bound,
+            subjects,
+            bytes,
+        });
+    } else {
+        drop(subjects);
+        budget.release(bytes);
+    }
+    Ok(true)
 }
 
 /// Collects the subjects of one bound with the same canonical names as the key's full
@@ -2572,14 +2652,17 @@ enum KeyEncoding {
 /// The inclusions of one key under each encoding, `None` past `usize`, and its choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KeyCost {
+    /// the key axiom's position, whose axiom breaks ties between equal savings
+    at: usize,
     pair: Option<usize>,
     factored: Option<usize>,
     use_factored: bool,
 }
 
 impl KeyCost {
-    fn new(subjects: usize, values: usize, roles: usize) -> Self {
+    fn new(at: usize, subjects: usize, values: usize, roles: usize) -> Self {
         KeyCost {
+            at,
             pair: key_axiom_count(subjects, values, roles),
             factored: factored_key_count(subjects, values, roles),
             use_factored: false,
@@ -2604,8 +2687,9 @@ impl KeyCost {
     }
 }
 
-/// Calls `each` with the counts of every object key, over the subjects of its bound when
-/// one applies. Returns `Ok(false)` when `budget` declines a key's subject list.
+/// Calls `each` with the counts of every object key, over the subjects of its selected
+/// bound when one applies, and stops when `each` returns `false`. Returns `Ok(false)` when
+/// `each` stops the scan or `budget` declines a key's subject list.
 #[allow(clippy::too_many_arguments)]
 fn key_costs_polled<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     axioms: &[&'a AxiomKind],
@@ -2614,9 +2698,9 @@ fn key_costs_polled<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>
     n: usize,
     budget: &mut PlanBudget<'_, F>,
     poller: &mut Poller<'_, E, P>,
-    mut each: impl FnMut(KeyCost),
+    mut each: impl FnMut(KeyCost) -> bool,
 ) -> Result<bool, E> {
-    for &k in axioms {
+    for (i, &k) in axioms.iter().enumerate() {
         poller.tick()?;
         let AxiomKind::HasKey(c, ops, _) = k else {
             continue;
@@ -2625,16 +2709,18 @@ fn key_costs_polled<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>
             continue;
         }
         let mut subjects = n;
-        if let Some(bound) = key_bound(c, bounds, poller)? {
-            let Some((names, bytes)) = key_subjects(bound.individuals, canon, budget, poller)?
-            else {
-                return Ok(false);
-            };
-            subjects = subjects.min(names.len());
-            drop(names);
-            budget.release(bytes);
+        match select_key_bound(c, axioms, bounds, canon, budget, poller)? {
+            Err(()) => return Ok(false),
+            Ok(None) => {}
+            Ok(Some(selected)) => {
+                subjects = subjects.min(selected.subjects.len());
+                drop(selected.subjects);
+                budget.release(selected.bytes);
+            }
         }
-        each(KeyCost::new(subjects, n, ops.len()));
+        if !each(KeyCost::new(i, subjects, n, ops.len())) {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -2659,7 +2745,8 @@ fn key_table_polled<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>
     }
     let mut costs = Vec::with_capacity(key_count);
     if !key_costs_polled(axioms, bounds, canon, n, budget, poller, |cost| {
-        costs.push(cost)
+        costs.push(cost);
+        true
     })? {
         drop(costs);
         budget.release(bytes);
@@ -2675,11 +2762,12 @@ fn key_weight(count: Option<usize>) -> u128 {
 }
 
 /// Chooses an encoding for each key so that the keys' total fits `limit`. Returns
-/// `Ok(false)` when no allowed choice fits or `budget` declines the scratch order. The
-/// order of the moves depends on each key's own counts and not on the axioms' order,
-/// apart from ties.
+/// `Ok(false)` when no allowed choice fits or `budget` declines the scratch order. Moves go
+/// to the largest savings first, and equal savings go to the structurally smaller key
+/// axiom in `axioms`, so the choice does not depend on the order of the axioms.
 fn choose_key_encodings<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     costs: &mut [KeyCost],
+    axioms: &[&AxiomKind],
     encoding: KeyEncoding,
     limit: usize,
     budget: &mut PlanBudget<'_, F>,
@@ -2707,7 +2795,8 @@ fn choose_key_encodings<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>
         poller.tick()?;
         moves += usize::from(cost.saving().is_some());
     }
-    let Some(bytes) = moves.checked_mul(std::mem::size_of::<usize>()) else {
+    // the order and the merge buffer of its sort
+    let Some(bytes) = moves.checked_mul(2 * std::mem::size_of::<usize>()) else {
         return Ok(false);
     };
     if !budget.try_add(bytes) {
@@ -2720,8 +2809,17 @@ fn choose_key_encodings<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>
             order.push(i);
         }
     }
-    poller.tick()?;
-    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(costs[i].saving()), i));
+    let mut scratch = vec![0usize; moves];
+    let precedes = |a: usize, b: usize| {
+        let (x, y) = (&costs[a], &costs[b]);
+        y.saving()
+            .cmp(&x.saving())
+            .then_with(|| axioms[x.at].cmp(axioms[y.at]))
+            .then(x.at.cmp(&y.at))
+            .is_lt()
+    };
+    sort_polled(&mut order, &mut scratch, precedes, poller)?;
+    drop(scratch);
     for i in order.iter().copied() {
         poller.tick()?;
         if total <= limit {
@@ -2733,6 +2831,45 @@ fn choose_key_encodings<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>
     drop(order);
     budget.release(bytes);
     Ok(total <= limit)
+}
+
+/// Sorts `items` stably by `precedes` with a bottom-up merge through `scratch`, which has
+/// the same length, polling once per comparison.
+fn sort_polled<E, P: FnMut() -> Result<(), E>>(
+    items: &mut [usize],
+    scratch: &mut [usize],
+    precedes: impl Fn(usize, usize) -> bool,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<(), E> {
+    let len = items.len();
+    debug_assert_eq!(scratch.len(), len);
+    let mut width = 1;
+    while width < len {
+        let mut start = 0;
+        while start < len {
+            let mid = (start + width).min(len);
+            let end = (start + 2 * width).min(len);
+            let (mut a, mut b, mut out) = (start, mid, start);
+            while a < mid && b < end {
+                poller.tick()?;
+                if precedes(items[b], items[a]) {
+                    scratch[out] = items[b];
+                    b += 1;
+                } else {
+                    scratch[out] = items[a];
+                    a += 1;
+                }
+                out += 1;
+            }
+            scratch[out..out + (mid - a)].copy_from_slice(&items[a..mid]);
+            out += mid - a;
+            scratch[out..out + (end - b)].copy_from_slice(&items[b..end]);
+            start = end;
+        }
+        items.copy_from_slice(scratch);
+        width *= 2;
+    }
+    Ok(())
 }
 
 fn plan_with_keys<'a, E>(
@@ -2855,9 +2992,12 @@ fn plan_with_keys<'a, E>(
     }
     // Item 1545 counts every key under both encodings and chooses before emitting. A
     // uniform choice needs only the totals, and only a mixed choice keeps a table.
+    // The scan stops once the cheapest allowed count of the keys so far passes the limit,
+    // so a known refusal does not collect the subjects of the later keys.
     let mut key_count = 0usize;
     let mut pair_total = 0usize;
     let mut factored_total = 0usize;
+    let mut least = 0u128;
     let counted = key_costs_polled(
         axioms,
         &bounds,
@@ -2869,6 +3009,12 @@ fn plan_with_keys<'a, E>(
             key_count += 1;
             pair_total = pair_total.saturating_add(cost.pair.unwrap_or(usize::MAX));
             factored_total = factored_total.saturating_add(cost.factored.unwrap_or(usize::MAX));
+            least += match encoding {
+                KeyEncoding::Pair => key_weight(cost.pair),
+                KeyEncoding::Factored => key_weight(cost.factored),
+                KeyEncoding::Auto => key_weight(cost.pair).min(key_weight(cost.factored)),
+            };
+            least <= limit as u128
         },
     )?;
     if !counted {
@@ -2903,7 +3049,14 @@ fn plan_with_keys<'a, E>(
             };
             costs = table;
             costs_bytes = bytes;
-            if !choose_key_encodings(&mut costs, encoding, limit, &mut budget, &mut poller)? {
+            if !choose_key_encodings(
+                &mut costs,
+                axioms,
+                encoding,
+                limit,
+                &mut budget,
+                &mut poller,
+            )? {
                 return Ok(Plan::Declined);
             }
         }
@@ -2930,12 +3083,17 @@ fn plan_with_keys<'a, E>(
             let mut subject_bytes = 0;
             let mut subjects = inds.as_slice();
             let use_factored = uniform.unwrap_or_else(|| costs[keys].use_factored);
-            if let Some(bound) = key_bound(c, &bounds, &mut poller)? {
-                let Some((names, bytes)) =
-                    key_subjects(bound.individuals, canon, &mut budget, &mut poller)?
-                else {
-                    return Ok(Plan::Declined);
+            let selected =
+                match select_key_bound(c, axioms, &bounds, canon, &mut budget, &mut poller)? {
+                    Err(()) => return Ok(Plan::Declined),
+                    Ok(selected) => selected,
                 };
+            if let Some(SelectedBound {
+                bound,
+                subjects: names,
+                bytes,
+            }) = selected
+            {
                 subject_storage = names;
                 subject_bytes = bytes;
                 if subject_storage.len() < n {
@@ -2951,7 +3109,7 @@ fn plan_with_keys<'a, E>(
                     }
                 }
             }
-            let mut cost = KeyCost::new(subjects.len(), n, ops.len());
+            let mut cost = KeyCost::new(i, subjects.len(), n, ops.len());
             cost.use_factored = use_factored;
             debug_assert!(uniform.is_some() || costs[keys] == cost);
             let Some(count) = cost.chosen() else {
@@ -3952,7 +4110,9 @@ mod tests {
 
     #[test]
     fn choosing_key_encodings_admits_its_order_and_polls() {
-        let mut costs = [cost(Some(100), Some(30)), cost(Some(900), Some(60))];
+        let mut costs = keyed([cost(Some(100), Some(30)), cost(Some(900), Some(60))]);
+        let ids = identity(costs.len());
+        let refs: Vec<_> = ids.iter().collect();
         let mut poller = Poller {
             steps: 0,
             poll: &mut || Ok::<_, ()>(()),
@@ -3966,8 +4126,14 @@ mod tests {
                 false
             },
         };
-        let chosen =
-            choose_key_encodings(&mut costs, KeyEncoding::Auto, 200, &mut budget, &mut poller);
+        let chosen = choose_key_encodings(
+            &mut costs,
+            &refs,
+            KeyEncoding::Auto,
+            200,
+            &mut budget,
+            &mut poller,
+        );
         assert_eq!(chosen, Ok(false), "a refused order declines");
         assert_eq!(budget.held, 0);
         assert!(
@@ -3985,12 +4151,23 @@ mod tests {
                 true
             },
         };
-        let chosen =
-            choose_key_encodings(&mut costs, KeyEncoding::Auto, 89, &mut budget, &mut poller);
+        let chosen = choose_key_encodings(
+            &mut costs,
+            &refs,
+            KeyEncoding::Auto,
+            89,
+            &mut budget,
+            &mut poller,
+        );
         assert_eq!(chosen, Ok(false));
         assert!(!asked, "no order is made when the floor cannot fit");
 
         let mut wide = vec![cost(Some(10), Some(5)); 3 * POLL_WORK];
+        for (at, c) in wide.iter_mut().enumerate() {
+            c.at = at;
+        }
+        let ids = identity(wide.len());
+        let refs: Vec<_> = ids.iter().collect();
         let mut poller = Poller {
             steps: 0,
             poll: &mut || Err::<(), _>(()),
@@ -4004,6 +4181,7 @@ mod tests {
         assert_eq!(
             choose_key_encodings(
                 &mut wide,
+                &refs,
                 KeyEncoding::Auto,
                 limit,
                 &mut budget,
@@ -4049,7 +4227,12 @@ mod tests {
             requested >= bytes,
             "the table is admitted before it is filled"
         );
-        assert!(table.iter().all(|c| *c == KeyCost::new(4, 4, 1)));
+        assert!(
+            table
+                .iter()
+                .enumerate()
+                .all(|(at, c)| *c == KeyCost::new(at, 4, 4, 1))
+        );
 
         let mut budget = PlanBudget {
             live_base: 0,
@@ -4080,13 +4263,40 @@ mod tests {
 
     fn cost(pair: Option<usize>, factored: Option<usize>) -> KeyCost {
         KeyCost {
+            at: 0,
             pair,
             factored,
             use_factored: false,
         }
     }
 
+    /// Gives each cost the position of its key in `identity`.
+    fn keyed<const N: usize>(mut costs: [KeyCost; N]) -> [KeyCost; N] {
+        for (at, cost) in costs.iter_mut().enumerate() {
+            cost.at = at;
+        }
+        costs
+    }
+
+    /// Distinct key axioms whose structural order runs against their position.
+    fn identity(len: usize) -> Vec<AxiomKind> {
+        (0..len)
+            .map(|i| {
+                AxiomKind::HasKey(
+                    ClassExpression::Class(Class::new(format!("urn:test:K{:05}", len - i))),
+                    [ObjectPropertyExpression::Property(ObjectProperty::new(
+                        "urn:test:p",
+                    ))]
+                    .into(),
+                    BTreeSet::new(),
+                )
+            })
+            .collect()
+    }
+
     fn choose(costs: &mut [KeyCost], encoding: KeyEncoding, limit: usize) -> bool {
+        let ids = identity(costs.iter().map(|c| c.at + 1).max().unwrap_or(0));
+        let refs: Vec<_> = ids.iter().collect();
         let mut poller = Poller {
             steps: 0,
             poll: &mut || Ok::<_, ()>(()),
@@ -4096,22 +4306,221 @@ mod tests {
             held: 0,
             admit: &mut |_| true,
         };
-        let ok = choose_key_encodings(costs, encoding, limit, &mut budget, &mut poller).unwrap();
+        let ok =
+            choose_key_encodings(costs, &refs, encoding, limit, &mut budget, &mut poller).unwrap();
         assert_eq!(budget.held, 0, "the move order is released");
         ok
     }
 
     #[test]
+    fn equal_savings_move_the_structurally_smaller_key_in_any_order() {
+        // the key at position 1 has the smaller axiom, so it moves whatever the order
+        let base = keyed([cost(Some(10), Some(5)), cost(Some(10), Some(5))]);
+        for order in [[0, 1], [1, 0]] {
+            let mut costs = [base[order[0]], base[order[1]]];
+            assert!(choose(&mut costs, KeyEncoding::Auto, 15));
+            let moved: Vec<_> = costs
+                .iter()
+                .filter(|c| c.use_factored)
+                .map(|c| c.at)
+                .collect();
+            assert_eq!(moved, [1], "{order:?}");
+        }
+    }
+
+    /// The classes of the keys that a plan factored.
+    fn factored_classes(axioms: &[&AxiomKind], red: &Reduction) -> BTreeSet<ClassExpression> {
+        let mut classes = BTreeSet::new();
+        for (ax, &origin) in red.axioms.iter().zip(&red.origin) {
+            if let AxiomKind::SubClassOf(ClassExpression::ObjectOneOf(_), ClassExpression::Class(n)) =
+                ax
+                && n.as_str().starts_with(&format!("{PREFIX}n"))
+                && let AxiomKind::HasKey(c, ..) = axioms[origin]
+            {
+                classes.insert(c.clone());
+            }
+        }
+        classes
+    }
+
+    fn key_doc(head: &str, keys: &[&str], names: usize) -> Vec<Axiom> {
+        let mut input =
+            format!("Prefix(:=<urn:test:>) Ontology(SubClassOf(:Z ObjectUnionOf(:X :Y)) {head}");
+        for k in keys {
+            input.push(' ');
+            input.push_str(k);
+        }
+        for i in 0..names {
+            input.push_str(&format!(" Declaration(NamedIndividual(:i{i}))"));
+        }
+        input.push(')');
+        crate::ofn_read::parse(&input).unwrap().axioms
+    }
+
+    #[test]
+    fn reordering_equal_keys_factors_the_same_key() {
+        // six names and one property make 110 pair and 18 factored inclusions per key,
+        // and a limit of 200 moves exactly one of the two keys
+        let keys = ["HasKey(:K (:p) ())", "HasKey(:L (:p) ())"];
+        let mut chosen = Vec::new();
+        for order in [[0, 1], [1, 0]] {
+            let doc = key_doc("", &[keys[order[0]], keys[order[1]]], 6);
+            let axioms: Vec<_> = doc.iter().map(|a| &a.kind).collect();
+            let Plan::Ready(red) =
+                encoded_plan(&axioms, Some(200 * AXIOM_BYTES), KeyEncoding::Auto)
+            else {
+                panic!("one move admits the keys");
+            };
+            let classes = factored_classes(&axioms, &red);
+            assert_eq!(classes.len(), 1, "{order:?}");
+            chosen.push(classes);
+        }
+        assert_eq!(chosen[0], chosen[1]);
+    }
+
+    #[test]
+    fn competing_key_bounds_take_the_fewest_subjects_in_any_order() {
+        let all = (0..8)
+            .map(|i| format!(":i{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wide = format!("SubClassOf(:K ObjectOneOf({all}))");
+        let narrow = "SubClassOf(:K ObjectOneOf(:i0 :i1 :i2))".to_owned();
+        let same = "EquivalentClasses(:K ObjectOneOf(:i0 :i1 :i2))".to_owned();
+        let narrow_rules = key_axiom_count(3, 8, 1).unwrap();
+        for (first, second) in [
+            (&wide, &narrow),
+            (&narrow, &wide),
+            (&narrow, &same),
+            (&same, &narrow),
+        ] {
+            let doc = key_doc(&format!("{first} {second}"), &["HasKey(:K (:p) ())"], 8);
+            let axioms: Vec<_> = doc.iter().map(|a| &a.kind).collect();
+            // 100 inclusions admit the pair key over three subjects but not over eight
+            let Plan::Ready(red) =
+                encoded_plan(&axioms, Some(100 * AXIOM_BYTES), KeyEncoding::Auto)
+            else {
+                panic!("the narrow bound admits the key: {first} {second}");
+            };
+            assert!(
+                factored_classes(&axioms, &red).is_empty(),
+                "{first} {second}"
+            );
+            assert_eq!(inclusions_of(&red, 3), narrow_rules, "{first} {second}");
+            let origin = *red.key_bounds.get(&3).expect("the key records its bound");
+            // equal subject lists go to the structurally smaller bounding axiom
+            let kind = |text: &str| key_doc(text, &[], 0)[1].kind.clone();
+            let expected = if [first, second].contains(&&same) {
+                kind(&narrow).min(kind(&same))
+            } else {
+                kind(&narrow)
+            };
+            assert_eq!(*axioms[origin], expected, "{first} {second}");
+        }
+    }
+
+    #[test]
+    fn a_known_refusal_stops_collecting_later_bounds() {
+        // 200 names: the unbounded key needs at least 600 inclusions, and the bounded key
+        // has 150 subjects
+        let bound = (0..150)
+            .map(|i| format!(":i{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let head = format!("SubClassOf(:L ObjectOneOf({bound}))");
+        let keys = ["HasKey(:K (:p) ())", "HasKey(:L (:q) ())"];
+        let mut calls = Vec::new();
+        for order in [[0, 1], [1, 0]] {
+            let doc = key_doc(&head, &[keys[order[0]], keys[order[1]]], 200);
+            let axioms: Vec<_> = doc.iter().map(|a| &a.kind).collect();
+            let mut admitted = 0usize;
+            let plan = plan_with_keys(
+                &axioms,
+                Some(599 * AXIOM_BYTES),
+                None,
+                0,
+                &mut || Ok::<(), ()>(()),
+                &mut |_| {
+                    admitted += 1;
+                    true
+                },
+                KeyEncoding::Auto,
+            )
+            .unwrap();
+            assert!(matches!(plan, Plan::Declined), "{order:?}");
+            calls.push(admitted);
+        }
+        assert!(
+            calls[1] >= calls[0] + 150,
+            "the refusal after the first key must not collect the later bound: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn the_move_order_polls_while_it_sorts() {
+        let len = 8 * POLL_WORK;
+        let ids = identity(len);
+        let refs: Vec<_> = ids.iter().collect();
+        let fresh = || {
+            let mut costs = vec![cost(Some(10), Some(5)); len];
+            for (at, c) in costs.iter_mut().enumerate() {
+                c.at = at;
+            }
+            costs
+        };
+        // one move fits, so the sort is the only long step after the order is filled
+        let limit = 10 * len - 5;
+        let run = |fail_at: usize| {
+            let mut polls = 0usize;
+            let mut poll = || {
+                polls += 1;
+                if polls == fail_at { Err(()) } else { Ok(()) }
+            };
+            let mut poller = Poller {
+                steps: 0,
+                poll: &mut poll,
+            };
+            let mut budget = PlanBudget {
+                live_base: 0,
+                held: 0,
+                admit: &mut |_| true,
+            };
+            let mut costs = fresh();
+            let result = choose_key_encodings(
+                &mut costs,
+                &refs,
+                KeyEncoding::Auto,
+                limit,
+                &mut budget,
+                &mut poller,
+            );
+            (result, polls)
+        };
+        let (done, polls) = run(usize::MAX);
+        assert_eq!(done, Ok(true));
+        let filled = 3 * len / POLL_WORK + 3;
+        assert!(polls > filled + 8, "the sort polls: {polls}");
+        assert_eq!(
+            run(filled).0,
+            Err(()),
+            "a stop during the sort ends the choice"
+        );
+    }
+
+    #[test]
     fn key_encodings_keep_pairs_that_fit_and_move_the_largest_savings_first() {
-        let base = [
+        let base = keyed([
             cost(Some(100), Some(30)),
             cost(Some(900), Some(60)),
             cost(Some(50), Some(80)),
             cost(None, Some(40)),
             cost(Some(0), Some(0)),
-        ];
+        ]);
         let mut all_fit = base;
-        all_fit[3] = cost(Some(10), Some(40));
+        all_fit[3] = KeyCost {
+            at: 3,
+            ..cost(Some(10), Some(40))
+        };
         assert!(choose(&mut all_fit, KeyEncoding::Auto, 1_100));
         assert!(all_fit.iter().all(|c| !c.use_factored), "{all_fit:?}");
 
@@ -4169,15 +4578,8 @@ mod tests {
         };
         assert!(paired_key(&red, 0) && !factored_key(&red, 0));
         assert!(factored_key(&red, 1) && !paired_key(&red, 1));
-        let inclusions = |origin| {
-            red.axioms
-                .iter()
-                .zip(&red.origin)
-                .filter(|(ax, i)| **i == origin && matches!(ax, AxiomKind::SubClassOf(..)))
-                .count()
-        };
-        assert_eq!(inclusions(1), bounded);
-        assert_eq!(inclusions(3), wide);
+        assert_eq!(inclusions_of(&red, 1), bounded);
+        assert_eq!(inclusions_of(&red, 3), wide);
         assert_eq!(red.key_bounds.get(&1), Some(&2));
 
         // the exact allowance keeps the mixed choice, one inclusion less also moves the
