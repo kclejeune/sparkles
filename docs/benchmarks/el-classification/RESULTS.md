@@ -393,9 +393,11 @@ recovering all four baseline `tc=1` panics `s2-g2-020`, `s2-g2-030`, `s2-g2-121`
 `tc=0` in both normalized taxonomy and raw taxonomy file bytes `sha256:2547d48c`, while
 recovering all 11 baseline `tc=1` panics with exact HermiT parity and leaving only the
 three out-of-fragment files `s1-g1-016`, `s1-g1-041` and `s1-g1-080` incomplete), all 50
-`shoi` fixtures and all 76 `dl1061` fixtures with exact HermiT parity. Inputs exceeding
-`tc=0` conclusions drop from 11 on one thread and 10 on four to one (`s2-g2-089` at
-292,131 against 253,110). Inputs that still require universal-property splitting pay the
+`shoi` fixtures and all 76 `dl1061` fixtures with exact HermiT parity. Across the 426
+generated fixtures that completed on both paths (418 paired completions on baseline
+`tc=1`), inputs exceeding `tc=0` conclusions drop from 11 on one thread and 10 on four to
+one (`s2-g2-089` at 292,131 against 253,110). Inputs that still require universal-property
+splitting pay the
 deeper probe (`s2-g2-142` moves from 366,659 to 448,540 on one thread, `s2-g2-127` from
 351,005 to 404,789 and `s2-g2-275` from 299,264 to 417,143); roadmap item 1715 follows
 those remaining probe costs. The

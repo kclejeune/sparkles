@@ -9060,8 +9060,9 @@ normalized taxonomy and raw taxonomy file bytes `sha256:2547d48c`), and all 50 `
 76 `dl1061` fixtures match HermiT. On one thread, `s1-g1-049` falls from 311,066 to 72,401
 conclusions, `s2-g2-153` from 434,215 to 271,362, `s2-g2-156` from 265,554 to 17,481
 (278,562 to 18,153 on four threads), and `s2-g2-209` stays at 16,203 at the default probe
-and falls from 90,243 to 18,459 at an 8,192 probe. Only `s2-g2-089` still uses more
-conclusions than the existing path (292,131 against 253,110), and inputs that still
+and falls from 90,243 to 18,459 at an 8,192 probe. Across the 426 generated fixtures that
+completed on both paths (out of 447 candidate completions), only `s2-g2-089` still uses
+more conclusions than the existing path (292,131 against 253,110), and inputs that still
 require universal-property cases pay the deeper initial probe; roadmap item 1715 follows
 those remaining probe costs.
 
