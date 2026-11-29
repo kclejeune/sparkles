@@ -843,6 +843,7 @@ impl Interner {
         self.map.shrink_to_fit();
     }
 
+    // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     pub fn node(&mut self, n: Node) -> Ex {
         let slot = match n {
@@ -911,6 +912,7 @@ impl Interner {
         }
     }
 
+    // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     pub fn class(&mut self, c: &Class) -> Ex {
         match c.as_str() {
@@ -2377,6 +2379,7 @@ pub const DT_KEY: &str = "a key over a data property that the datatype checker t
 /// its consequences, why. An expression the classifier cannot represent is an error
 /// with the reason, and the axiom that holds it is left out: no stand-in for it is sound
 /// on both sides of a subsumption.
+// SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
 pub fn class_expression(
     c: &ClassExpression,
@@ -3487,6 +3490,7 @@ impl Index {
     ///
     /// The property closure can grow with the square of the properties, so it stops with
     /// the bytes it reached when they pass `limit`, and when `stop` asks it to.
+    // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     #[inline(never)]
     pub fn build(

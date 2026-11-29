@@ -3421,23 +3421,33 @@ rules and messages, and both builds fail on the same two DL files. The
 give the rounds.
 
 Items 722, 1224 and 1288 stabilize the one-thread code layout of the EL and Horn
-classifier and recover the small-cost regressions recorded against items 956 and 1269.
-`Rules::run_worker` separates the EL and Horn saturation workers from the disjunctive
-worker so disjunctive changes stay in ordinary `.text`. On Linux, the hot EL and Horn
-saturation functions live in a 4 KiB page-aligned `.text.sparkles_sat` section and the hot
-index functions in `.text.sparkles_idx`, keeping their addresses modulo 4096 and modulo 64
-fixed against cold changes elsewhere in the crate. `has()` checks `Subs::List` four
-elements at a time (`as_chunks::<4>()`) to match `SUBS_LIST = 12`, avoiding the branchy
-scalar fallback on lists of four to seven members whose alignment drove GO's DSB misses.
-In nine-round `forge` runs, GO classifies 6.2% faster (288.6 against 307.7 ms, 9.4% fewer
-instructions) with cold perturbations staying within 0.11%, `ore_ont_3836` classifies 1.8%
-faster, `ore_ont_9855` 0.7% faster and `ore_ont_7914` 0.4% faster, with no cell slower
-under the Intel rule. Nine-round `forge` comparisons of the historical commits confirm
-that item 1224's costs on `ore_ont_9855` one thread and `ore_ont_13482` four threads and
-item 1288's cost on GO one thread came from code layout rather than composition or index
-work, and that both are recovered. The
+classifier under the release profile and resolve the small-cost layout items recorded
+against items 956 and 1269. `Rules::run_worker` separates the EL and Horn saturation
+workers from the disjunctive worker, and `Sink` dispatch hooks keep cold `WorldSink`
+instantiations of `horn_rules::{sync, succ, flush}` in ordinary `.text`. On Linux, the hot
+EL and Horn saturation functions carry `.text.sparkles_sat` and the hot index functions
+carry `.text.sparkles_idx`, and on Linux x86-64 and AArch64 `pin_page_layout()` requests
+4 KiB input-section alignment via `.p2align 12, , 1` inside `worker_sat` and
+`Index::build`; under `sparkles-owl`'s single codegen unit, all 20 attributed hot symbols
+kept identical virtual addresses across five cold-code perturbations in `worker_disj`,
+`dl_rules::drain` and `WorldSink`. `has()` checks `Subs::List` four elements at a time
+(`as_chunks::<4>()`) to match `SUBS_LIST = 12`, avoiding the branchy scalar fallback on
+lists of four to seven members whose alignment drove GO's DSB misses. In nine-round
+`forge` runs of the exact final tree (`MBX_LEARNED_INCREMENTAL=false`), GO classifies 6.2%
+faster (`288.5` against `307.7 ms`, `0.9383`, 9.4% fewer instructions) with cold
+perturbations within 0.30%, `ore_ont_3836` classifies 0.8% faster (`0.9920`) and
+`ore_ont_9855` 0.5% faster (`0.9946`), while `ore_ont_13482` on one thread runs 1.12%
+slower (`970.0` against `959.0 ms`, `1.0112`, interval `1.0033 to 1.0155`, instructions
+`1.0000`), tracked in roadmap item 1695. Nine-round `forge` comparisons confirm that item
+956 (`0134cd85` against `5f3f69c2`) caused no real slowdown on `ore_ont_9855` one thread
+(`0.9923` unpinned, `0.9941` pinned) or `ore_ont_13482` four threads (`1.0033` noise
+unpinned, `0.9810` pinned) and that the current tree recovers `ore_ont_9855` one thread
+(`0.9925` against `5f3f69c2`) and item 1288's GO one-thread regression (`0.9506` against
+`b47b582b`), while the separate `ore_ont_13482` four-thread drift introduced between
+`89deb60f` and `9390dcc5` (`1.0339` against `5f3f69c2`, flat against `9390dcc5` at
+`0.9939`) is tracked in roadmap item 1695. The
 [EL classification results](../../benchmarks/el-classification/RESULTS.md#page-aligned-hot-sections-and-four-element-list-checks)
-give the measurements.
+and their immutable run record give the full measurements.
 
 The references disagree on two files of the set. On ore_ont_15516, Konclude's parsers all
 failed at the first SWRL rule and it classified an empty ontology. HermiT found the

@@ -1,0 +1,12 @@
+diff -u -r '--exclude=.git' '--exclude=target' '--exclude=.artifacts' /home/user/lanes/wc-722/crates/sparkles-owl/src/classify/saturate.rs /home/user/lanes/wc-722-r2-pert/crates/sparkles-owl/src/classify/saturate.rs
+--- /home/user/lanes/wc-722/crates/sparkles-owl/src/classify/saturate.rs	2026-11-29 14:27:47.093491704 +0000
++++ /home/user/lanes/wc-722-r2-pert/crates/sparkles-owl/src/classify/saturate.rs	2026-11-29 14:33:19.352156695 +0000
+@@ -3998,6 +3998,9 @@
+
+     #[inline(never)]
+     fn worker_disj<R: Rules>(&self, others: Option<&dyn Fn()>) {
++        if std::env::var_os("SPARKLES_WC722_PERTURB").is_some() {
++            eprintln!("wc722-perturb-p-1 {:?}", std::ptr::null::<u8>());
++        }
+         self.worker_body::<R>(others);
+     }

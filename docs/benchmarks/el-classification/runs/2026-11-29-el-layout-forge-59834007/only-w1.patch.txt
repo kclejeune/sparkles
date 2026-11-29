@@ -1,0 +1,15 @@
+diff -u -r '--exclude=.git' '--exclude=target' '--exclude=.artifacts' /home/user/lanes/wc-722/crates/sparkles-owl/src/classify/world.rs /home/user/lanes/wc-722-r2-pert/crates/sparkles-owl/src/classify/world.rs
+--- /home/user/lanes/wc-722/crates/sparkles-owl/src/classify/world.rs	2026-11-29 05:53:59.621667745 +0000
++++ /home/user/lanes/wc-722-r2-pert/crates/sparkles-owl/src/classify/world.rs	2026-11-29 14:42:24.512747816 +0000
+@@ -1861,6 +1861,11 @@
+
+ impl Sink for WorldSink<'_> {
+     fn reserve_data(&mut self, bytes: usize) -> bool {
++        if std::env::var_os("SPARKLES_WC722_PERTURB").is_some() {
++            eprintln!("wc722-perturb-w-1 {:?}", std::ptr::null::<u8>());
++            eprintln!("wc722-perturb-w-2 {:?}", std::ptr::null::<u8>());
++            eprintln!("wc722-perturb-w-3 {:?}", std::ptr::null::<u8>());
++        }
+         if self.halted.get() {
+             return false;
+         }

@@ -1,0 +1,12 @@
+diff -u -r '--exclude=.git' '--exclude=target' '--exclude=.artifacts' /home/user/lanes/wc-722/crates/sparkles-owl/src/classify/dl_rules.rs /home/user/lanes/wc-722-r2-pert/crates/sparkles-owl/src/classify/dl_rules.rs
+--- /home/user/lanes/wc-722/crates/sparkles-owl/src/classify/dl_rules.rs	2026-11-29 05:53:59.606668048 +0000
++++ /home/user/lanes/wc-722-r2-pert/crates/sparkles-owl/src/classify/dl_rules.rs	2026-11-29 14:37:49.330003418 +0000
+@@ -4902,6 +4902,9 @@
+ /// and marks the context's store interrupted, a store made for the mark if the context has
+ /// none, so that the dependency record of a partial answer counts the context as open.
+ pub(super) fn drain<S: Sink>(ix: &Index, st: &mut State, found: Found, out: &mut S) {
++        if std::env::var_os("SPARKLES_WC722_PERTURB").is_some() {
++            eprintln!("wc722-perturb-q-1 {:?}", std::ptr::null::<u8>());
++        }
+     drain_with_covered(ix, st, found, out, &ContextDerive, 0);
+ }

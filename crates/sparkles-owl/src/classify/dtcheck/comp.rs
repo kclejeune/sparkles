@@ -648,6 +648,7 @@ fn axiom_may_trigger(k: &AxiomKind) -> bool {
     }
 }
 
+// SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
 fn class_may_trigger(c: &ClassExpression) -> bool {
     use ClassExpression as C;

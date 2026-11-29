@@ -1,0 +1,6 @@
+# wc-722 phase 4-hist rules (exact-tree candidate vs item 1224/1288 historical bases)
+
+Purpose. Confirm directly on forge that the exact Round 2 candidate (`r2-cand`, built with
+`MBX_LEARNED_INCREMENTAL=false` and `WorldSink` isolated from `.text.sparkles_sat`) matches
+Phase 3 against `5f3f69c2-o` (item 1224 base) and `b47b582b-o` (item 1288 base) on GO 1T,
+`ore_ont_9855` 1T, and `ore_ont_13482` 4T.

@@ -162,6 +162,7 @@ const SMALL: usize = 16;
 
 impl<T: Copy + Eq + std::hash::Hash> Small<T> {
     /// Adds a member, and says whether it is new.
+    // SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     #[inline]
     pub fn insert(&mut self, x: T) -> bool {
@@ -291,6 +292,7 @@ impl Default for Subs {
 
 impl Subs {
     /// Adds a member, and says whether it is new.
+    // SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     #[inline]
     pub fn insert(&mut self, x: Ex) -> bool {
@@ -362,22 +364,32 @@ impl Subs {
     }
 }
 
-/// Raises the alignment of the caller's section to a 4 KiB page boundary, matching the
-/// 64-set indexing of the decoded-instruction and L1 instruction caches on x86-64 so that
-/// hot EL and Horn classification functions placed in a dedicated section keep fixed
-/// addresses modulo 4096 and modulo 64 across unrelated changes elsewhere in the crate
-/// (roadmap item 722).
+/// Requests 4 KiB (`2^12`) alignment on the caller's ELF input section on Linux x86-64
+/// and AArch64, matching the 64-set indexing of x86-64 decoded-instruction and L1
+/// instruction caches (roadmap item 722).
 ///
-/// The directive emits no instruction unless one byte of padding is due at that point.
-/// Its callers are non-inlined anchors in a dedicated `.text.sparkles_*` section.
+/// The directive raises `sh_addralign` on the input section carrying the anchor; it is
+/// intended for `#[inline(never)]` anchors (`Run::worker_sat` and `Index::build`) inside
+/// `.text.sparkles_sat` and `.text.sparkles_idx`. All attributed hot functions share one
+/// 4 KiB-aligned input section with their anchor only while the crate builds as one
+/// codegen unit (`[profile.release.package.sparkles-owl] codegen-units = 1` in
+/// `Cargo.toml`) with private non-COMDAT modules. Different profiles, LTO modes, or
+/// compiler inlining and ordering choices can still change symbol placement.
+///
+/// Other Linux architectures keep the `.text.sparkles_*` section attributes without the
+/// alignment directive, and non-Linux targets omit both.
 #[inline(always)]
 pub(crate) fn pin_page_layout() {
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    // SAFETY: the template holds only an assembler directive, which reads and writes no
-    // register or memory, and the padding it may emit on x86-64 is a one-byte no-op.
+    // SAFETY: `.p2align 12, , 1` is an assembler alignment directive that reads and writes
+    // no register, memory, stack, or flags and caps emitted padding at 1 byte (avoiding
+    // `max_skip = 0`, which GAS/LLVM MC treat as unlimited). On x86-64, at most one `0x90`
+    // NOP byte can be emitted; on AArch64, instruction offsets are 4-byte aligned, so the
+    // required skip to a 4096-byte boundary is always 0 or >= 4 > 1 and the assembler
+    // emits 0 padding bytes while still raising the section's `sh_addralign` to 4096.
     unsafe {
         std::arch::asm!(".p2align 12, , 1", options(nomem, nostack, preserves_flags));
     }
@@ -2143,7 +2155,7 @@ pub fn saturate_counted_tracked(
 
 /// Where a context's rules send their conclusions: to itself, applied in the same pass,
 /// or to the worker's outbox, which delivers them to other contexts' to-do lists.
-struct Out<'r, 'a> {
+pub(super) struct Out<'r, 'a> {
     run: &'r Run<'a>,
     me: Ex,
     local: &'r mut Vec<Concl>,
@@ -2526,6 +2538,33 @@ pub trait Sink {
     /// Schedules waking idle workers for a winning `STOP_SPLIT` strictly after releasing
     /// `split_slot` and `root_st`.
     fn wake_split_stop(&mut self) {}
+    /// Dispatches `horn_rules::sync` into `.text.sparkles_sat` for [`Out`] and ordinary
+    /// `.text` for other sinks so cold sink edits do not shift `.text.sparkles_sat`.
+    #[inline(always)]
+    fn horn_sync(&mut self, ix: &Index, st: &mut State)
+    where
+        Self: Sized,
+    {
+        super::horn_rules::sync_cold(ix, st, self);
+    }
+    /// Dispatches `horn_rules::succ` into `.text.sparkles_sat` for [`Out`] and ordinary
+    /// `.text` for other sinks.
+    #[inline(always)]
+    fn horn_succ(&mut self, ix: &Index, me: Ex, st: &mut State, r: Role, n: Ex, sent: bool) -> bool
+    where
+        Self: Sized,
+    {
+        super::horn_rules::succ_cold(ix, me, st, r, n, sent, self)
+    }
+    /// Dispatches `horn_rules::flush` into `.text.sparkles_sat` for [`Out`] and ordinary
+    /// `.text` for other sinks.
+    #[inline(always)]
+    fn horn_flush(&mut self, ix: &Index, me: Ex, st: &mut State) -> bool
+    where
+        Self: Sized,
+    {
+        super::horn_rules::flush_cold(ix, me, st, self)
+    }
 }
 
 #[cfg(test)]
@@ -2829,6 +2868,7 @@ impl Sink for Out<'_, '_> {
         true
     }
 
+    // SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     #[inline]
     fn send(&mut self, to: Ex, c: Concl) {
@@ -2960,6 +3000,29 @@ impl Sink for Out<'_, '_> {
     fn wake_split_stop(&mut self) {
         self.wake_split = true;
     }
+
+    #[inline(always)]
+    fn horn_sync(&mut self, ix: &Index, st: &mut State) {
+        super::horn_rules::sync_sat(ix, st, self);
+    }
+
+    #[inline(always)]
+    fn horn_succ(
+        &mut self,
+        ix: &Index,
+        me: Ex,
+        st: &mut State,
+        r: Role,
+        n: Ex,
+        sent: bool,
+    ) -> bool {
+        super::horn_rules::succ_sat(ix, me, st, r, n, sent, self)
+    }
+
+    #[inline(always)]
+    fn horn_flush(&mut self, ix: &Index, me: Ex, st: &mut State) -> bool {
+        super::horn_rules::flush_sat(ix, me, st, self)
+    }
 }
 
 impl Out<'_, '_> {
@@ -2967,6 +3030,7 @@ impl Out<'_, '_> {
     /// at a time. An outbox writes them once and gives each destination a run that
     /// points at them, a run without one takes each to-do list's lock once, and a run in
     /// steps keeps a message for each destination in its own list (roadmap item 889).
+    // SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     fn send_all(&mut self, dests: &[Ex], msgs: &[Concl]) {
         if msgs.is_empty() {
@@ -3426,6 +3490,7 @@ impl<'a> Run<'a> {
     /// Delivers a worker's outbox: the messages grouped by destination, each
     /// destination's to-do list taken once, and the contexts they activate added to the
     /// worker's queue.
+    // SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     fn deliver(&self, outbox: &mut Outbox, mine: &mut VecDeque<Ex>) {
         if outbox.is_empty() {
@@ -3511,6 +3576,7 @@ impl<'a> Run<'a> {
     /// target, so that the outbox groups them without sorting each message (roadmap item
     /// 818). Says whether the run goes on, after the checks of the bounds a long flush
     /// makes, and leaves the marks at the lists' ends.
+    // SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     fn flush_links(&self, st: &State, out: &mut Out<'_, '_>, tally: &mut Tally) -> bool {
         if !out.pending {
@@ -3922,6 +3988,7 @@ impl<'a> Run<'a> {
         R::run_worker(self, others);
     }
 
+    // SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section.
     #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     #[inline(never)]
     fn worker_sat<R: Rules>(&self, others: Option<&dyn Fn()>) {
@@ -10798,6 +10865,11 @@ mod linear_chain_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod subs_tests {
+    use super::*;
 
     /// `has` matches every present member and rejects absent ones across every length
     /// around the four-element vector chunk boundary and `SUBS_LIST`.

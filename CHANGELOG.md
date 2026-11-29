@@ -5,13 +5,15 @@
 ### EL classifier code layout and four-element list checks
 
 The OWL 2 EL and Horn classifier now separates its EL and Horn saturation workers from
-the disjunctive worker, places its hot saturation and index functions in 4 KiB
-page-aligned sections on Linux so unrelated cold edits do not shift their DSB and L1I
-cache sets, and checks small subsumer lists four elements at a time in 128-bit SIMD
-registers instead of eight. On `forge`, GO classifies 6.2% faster on one thread with
-9.4% fewer instructions and saturation times stay within 0.4% under cold-code
-perturbations, resolving the small-cost layout regressions tracked under items 722, 1224
-and 1288.
+the disjunctive worker, keeps cold `WorldSink` Horn rule instantiations in ordinary
+`.text`, places hot saturation and index functions in `.text.sparkles_sat` and
+`.text.sparkles_idx` with 4 KiB input-section alignment requested on Linux x86-64 and
+AArch64 under `sparkles-owl`'s single codegen unit, and checks small subsumer lists four
+elements at a time in 128-bit SIMD registers instead of eight. On `forge`, GO classifies
+6.2% faster on one thread with 9.4% fewer user-mode instructions and stays within 0.30%
+across cold-code perturbations in the disjunctive worker, `dl_rules::drain` and
+`WorldSink`, closing items 722, 1224 and 1288 while tracking `ore_ont_13482`'s one-thread
+layout cost and intervening four-thread drift in item 1695.
 
 ### Universal restriction lookup on ordinary edges
 
