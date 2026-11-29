@@ -515,6 +515,28 @@ struct Norm<'a, 'b> {
 /// The largest minimum that becomes that many existential restrictions.
 pub(super) const MAX_MIN: u32 = 64;
 
+/// The nodes that [`axiom_counts`] visits between two calls of its stop check.
+const COUNTING_POLL_STEP: usize = 1024;
+
+/// The stop check of [`axiom_counts`], called every [`COUNTING_POLL_STEP`] visited nodes,
+/// so a wide axiom or a long comparison of two operands answers a stop within a bounded
+/// number of nodes.
+struct Ticks<'a> {
+    visited: usize,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl Ticks<'_> {
+    #[inline]
+    fn tick(&mut self) -> Result<(), Halt> {
+        self.visited += 1;
+        if self.visited.is_multiple_of(COUNTING_POLL_STEP) && (self.stop)() {
+            return Err(Halt::Stopped);
+        }
+        Ok(())
+    }
+}
+
 /// Whether a class expression in a positive (`pos`) or negative position needs counting: a
 /// maximum above zero in a positive position or a minimum above one in a negative one, and
 /// in a `rooted` run also a minimum above one in a positive position and a maximum above
@@ -523,26 +545,89 @@ pub(super) const MAX_MIN: u32 = 64;
 /// that the normalization reads, at their positions. A minimum of zero is `⊤` and its
 /// filler is never read, and a cardinality of zero reads its filler at the opposite
 /// position, as the universal restriction `∀r.¬F` or the existential restriction `∃r.F`.
-fn needs_counting(c: &ClassExpression, pos: bool, rooted: bool) -> bool {
+fn needs_counting(
+    c: &ClassExpression,
+    pos: bool,
+    rooted: bool,
+    t: &mut Ticks<'_>,
+) -> Result<bool, Halt> {
     use ClassExpression as C;
-    let sub = |f: &Option<Box<ClassExpression>>, p: bool| {
-        f.as_deref().is_some_and(|f| needs_counting(f, p, rooted))
+    t.tick()?;
+    let sub = |f: &Option<Box<ClassExpression>>, p: bool, t: &mut Ticks<'_>| match f {
+        Some(f) => needs_counting(f, p, rooted, t),
+        None => Ok(false),
     };
-    match c {
+    Ok(match c {
         C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
-            cs.iter().any(|c| needs_counting(c, pos, rooted))
+            for c in cs {
+                if needs_counting(c, pos, rooted, t)? {
+                    return Ok(true);
+                }
+            }
+            false
         }
-        C::ObjectComplementOf(f) => needs_counting(f, !pos, rooted),
+        C::ObjectComplementOf(f) => needs_counting(f, !pos, rooted, t)?,
         C::ObjectSomeValuesFrom(_, f) | C::ObjectAllValuesFrom(_, f) => {
-            needs_counting(f, pos, rooted)
+            needs_counting(f, pos, rooted, t)?
         }
         C::ObjectMinCardinality(0, ..) => false,
-        C::ObjectMinCardinality(n, _, f) => ((!pos || rooted) && *n >= 2) || sub(f, pos),
-        C::ObjectMaxCardinality(n, _, f) => ((pos || rooted) && *n >= 1) || sub(f, !pos),
-        C::ObjectExactCardinality(0, _, f) => sub(f, !pos),
-        C::ObjectExactCardinality(n, _, f) => *n >= 1 || sub(f, pos) || sub(f, !pos),
+        C::ObjectMinCardinality(n, _, f) => ((!pos || rooted) && *n >= 2) || sub(f, pos, t)?,
+        C::ObjectMaxCardinality(n, _, f) => ((pos || rooted) && *n >= 1) || sub(f, !pos, t)?,
+        C::ObjectExactCardinality(0, _, f) => sub(f, !pos, t)?,
+        C::ObjectExactCardinality(n, _, f) => *n >= 1 || sub(f, pos, t)? || sub(f, !pos, t)?,
         _ => false,
+    })
+}
+
+/// Whether a class needs counting in either position.
+fn either(c: &ClassExpression, rooted: bool, t: &mut Ticks<'_>) -> Result<bool, Halt> {
+    Ok(needs_counting(c, false, rooted, t)? || needs_counting(c, true, rooted, t)?)
+}
+
+/// Whether the operands of a disjointness, or of a disjoint union when `union` holds, need
+/// counting as the normalization reads them. The multiset is sorted, so the occurrences of
+/// one class are adjacent, and the groups are read in one pass with the polled structural
+/// equality and no scratch. A repeated class is read as `C ⊑ ⊥`, in a negative position. A
+/// class that occurs once is read in both positions in a disjoint union, and in a negative
+/// position in a disjointness once a second such class shows that the pairwise
+/// disjointness is read, so the first one's answer waits for the second.
+fn disjoint_operands_count(
+    cs: &Multiset<ClassExpression>,
+    union: bool,
+    rooted: bool,
+    t: &mut Ticks<'_>,
+) -> Result<bool, Halt> {
+    let mut parts = cs.iter().peekable();
+    let mut singles = 0usize;
+    let mut first = false;
+    while let Some(part) = parts.next() {
+        let mut repeated = false;
+        while let Some(&other) = parts.peek() {
+            if !super::dl_reduce::class_eq_polled(part, other, &mut || t.tick())? {
+                break;
+            }
+            parts.next();
+            repeated = true;
+        }
+        if repeated {
+            if needs_counting(part, false, rooted, t)? {
+                return Ok(true);
+            }
+        } else if union {
+            if either(part, rooted, t)? {
+                return Ok(true);
+            }
+        } else {
+            let counts = needs_counting(part, false, rooted, t)?;
+            singles += 1;
+            if singles == 1 {
+                first = counts;
+            } else if first || counts {
+                return Ok(true);
+            }
+        }
     }
+    Ok(false)
 }
 
 /// Whether an axiom needs counting, in a `rooted` run or not. It reads the operands that
@@ -550,34 +635,62 @@ fn needs_counting(c: &ClassExpression, pos: bool, rooted: bool) -> bool {
 /// A class that occurs more than once in a disjointness is read as `C ⊑ ⊥`, in a
 /// negative position, and the classes that occur once are read in negative positions only
 /// when at least two of them remain. A disjoint union reads its repeated classes as `C ⊑ ⊥`
-/// and the others in both positions.
-pub(super) fn axiom_counts(ax: &AxiomKind, rooted: bool) -> bool {
+/// and the others in both positions. It allocates nothing and calls `stop` every
+/// [`COUNTING_POLL_STEP`] visited nodes, giving [`Halt::Stopped`] when `stop` holds.
+pub(super) fn axiom_counts(
+    ax: &AxiomKind,
+    rooted: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, Halt> {
+    axiom_counts_in(ax, rooted, &mut Ticks { visited: 0, stop })
+}
+
+fn axiom_counts_in(ax: &AxiomKind, rooted: bool, t: &mut Ticks<'_>) -> Result<bool, Halt> {
     use AxiomKind as K;
-    let either =
-        |c: &ClassExpression| needs_counting(c, false, rooted) || needs_counting(c, true, rooted);
-    let neg = |c: &&ClassExpression| needs_counting(c, false, rooted);
-    match ax {
-        K::SubClassOf(c, d) => needs_counting(c, false, rooted) || needs_counting(d, true, rooted),
-        K::EquivalentClasses(cs) => cs.len() >= 2 && cs.iter().any(either),
-        K::DisjointUnion(_, cs) => {
-            let (unique, repeated) = super::dl::split_multiset(cs);
-            repeated.iter().any(neg) || unique.into_iter().any(either)
+    t.tick()?;
+    Ok(match ax {
+        K::SubClassOf(c, d) => {
+            needs_counting(c, false, rooted, t)? || needs_counting(d, true, rooted, t)?
         }
-        K::DisjointClasses(cs) => {
-            let (unique, repeated) = super::dl::split_multiset(cs);
-            repeated.iter().any(neg) || (unique.len() >= 2 && unique.iter().any(neg))
+        K::EquivalentClasses(cs) if cs.len() >= 2 => {
+            for c in cs {
+                if either(c, rooted, t)? {
+                    return Ok(true);
+                }
+            }
+            false
         }
+        K::EquivalentClasses(_) => false,
+        K::DisjointUnion(_, cs) => disjoint_operands_count(cs, true, rooted, t)?,
+        K::DisjointClasses(cs) => disjoint_operands_count(cs, false, rooted, t)?,
         K::ObjectPropertyDomain(_, c) | K::ObjectPropertyRange(_, c) => {
-            needs_counting(c, true, rooted)
+            needs_counting(c, true, rooted, t)?
         }
-        K::ClassAssertion(c, _) => rooted && needs_counting(c, true, rooted),
+        K::ClassAssertion(c, _) => rooted && needs_counting(c, true, rooted, t)?,
         // disjoint and asymmetric roles read the role literals of successor terms (DL9)
         K::FunctionalObjectProperty(_)
         | K::InverseFunctionalObjectProperty(_)
         | K::DisjointObjectProperties(_)
         | K::AsymmetricObjectProperty(_) => true,
         _ => false,
+    })
+}
+
+/// Whether any of `axioms` needs counting, by [`axiom_counts`], with one count of visited
+/// nodes across the axioms, so `stop` is called every [`COUNTING_POLL_STEP`] nodes and
+/// axioms.
+pub(super) fn any_counts<'a>(
+    axioms: impl IntoIterator<Item = &'a AxiomKind>,
+    rooted: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, Halt> {
+    let mut t = Ticks { visited: 0, stop };
+    for k in axioms {
+        if axiom_counts_in(k, rooted, &mut t)? {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 fn role_in(
@@ -1924,7 +2037,7 @@ fn normalize_within(
     // normalization, and those the axioms outside it hold, anonymous ones among them
     let rooted = allowed.rooted
         && (!it.individuals.is_empty() || axioms.iter().any(|k| super::index::holds_individual(k)));
-    let counting = allowed.counting && axioms.iter().any(|k| axiom_counts(k, rooted));
+    let counting = allowed.counting && any_counts(axioms.iter().copied(), rooted, stop)?;
     let order = allowed.order && counting && !rooted;
     // every object property has its inverse
     let named: Vec<ObjectProperty> = it

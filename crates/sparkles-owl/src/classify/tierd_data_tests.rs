@@ -210,28 +210,110 @@ fn the_default_of_counting_keeps_the_attempt_without_an_axiom_that_counts() {
     }
     for one in [ignored, disjoint, skipped] {
         let ax = axioms(one);
-        assert!(!dl_norm::axiom_counts(&ax[0], false), "{one}");
+        assert!(!counts(&ax[0], false), "{one}");
     }
     for one in [ignored, skipped] {
-        assert!(!dl_norm::axiom_counts(&axioms(one)[0], true), "{one}");
+        assert!(!counts(&axioms(one)[0], true), "{one}");
     }
     // the operands that the normalization does read still count
     for one in [
         "DisjointClasses(:X :Z ObjectMinCardinality(2 :r :Y))",
         "DisjointClasses(:X ObjectMinCardinality(2 :r :Y) ObjectMinCardinality(2 :r :Y))",
+        "DisjointClasses(:Z ObjectMinCardinality(2 :r :Y))",
+        "DisjointClasses(:A :Z ObjectMinCardinality(2 :r :Y) :W)",
+        // the minimum sorts first, and its answer waits for the second class that occurs once
+        "DisjointClasses(ObjectMinCardinality(2 :r :Y) ObjectMaxCardinality(1 :t :Z))",
         "DisjointUnion(:U :X :X ObjectMaxCardinality(2 :t :Y))",
+        "DisjointUnion(:U :X ObjectMaxCardinality(2 :t :Y))",
         "EquivalentClasses(:X ObjectMaxCardinality(2 :t :Y))",
     ] {
-        assert!(dl_norm::axiom_counts(&axioms(one)[0], false), "{one}");
+        assert!(counts(&axioms(one)[0], false), "{one}");
     }
     // a repeated class of a disjoint union is read as `X ⊑ ⊥` only, and an equivalence of
-    // one class reads nothing
+    // one class reads nothing, nor does a minimum that sorts first and stays the only class
+    // that occurs once beside a repeated one
     for one in [
+        "DisjointClasses(ObjectMinCardinality(2 :r :Y) \
+         ObjectMaxCardinality(1 :t :Z) ObjectMaxCardinality(1 :t :Z))",
         "DisjointUnion(:U :X ObjectMaxCardinality(2 :t :Y) ObjectMaxCardinality(2 :t :Y))",
         "EquivalentClasses(ObjectMaxCardinality(2 :t :Y) ObjectMaxCardinality(2 :t :Y))",
     ] {
-        assert!(!dl_norm::axiom_counts(&axioms(one)[0], false), "{one}");
+        assert!(!counts(&axioms(one)[0], false), "{one}");
     }
+}
+
+/// Whether an axiom needs counting, with a stop check that never stops.
+fn counts(ax: &AxiomKind, rooted: bool) -> bool {
+    dl_norm::axiom_counts(ax, rooted, &|| false).expect("no stop")
+}
+
+/// The test that an axiom needs counting reads the operands of a disjointness in one pass
+/// and calls its stop check inside one wide axiom, both while it reads distinct operands
+/// and while it compares two large repeated ones, so a stop ends it there (roadmap item
+/// 896). The data probe and the normalization of Tier D call it outside the bounds of the
+/// top-case planner.
+#[test]
+fn the_counting_test_stops_inside_a_wide_disjointness() {
+    use ClassExpression as C;
+    use std::cell::Cell;
+    let named = |i: usize| C::Class(Class::new(format!("urn:dt:C{i}")));
+    let wide: Multiset<ClassExpression> = (0..20_000).map(named).collect();
+    let repeat = |c: C| -> Multiset<ClassExpression> { [c.clone(), c].into_iter().collect() };
+    let big = C::ObjectIntersectionOf((0..20_000).map(named).collect());
+    // `(≥2 r.⊤) ⊓ (C0 ⊔ … ⊔ C19999)`, whose minimum the selector reads in a few nodes
+    // and whose comparison with itself reads every class of the union
+    let min = C::ObjectMinCardinality(2, ObjectProperty::new("urn:dt:r").into(), None);
+    let early = C::ObjectIntersectionOf(
+        [
+            C::ObjectIntersectionOf([min].into()),
+            C::ObjectUnionOf((0..20_000).map(named).collect()),
+        ]
+        .into(),
+    );
+    let cases = [
+        (AxiomKind::DisjointClasses(wide.clone()), false),
+        (
+            AxiomKind::DisjointUnion(Class::new("urn:dt:U"), wide),
+            false,
+        ),
+        (AxiomKind::DisjointClasses(repeat(big)), false),
+        (AxiomKind::DisjointClasses(repeat(early)), true),
+    ];
+    for (i, (ax, expected)) in cases.iter().enumerate() {
+        for rooted in [false, true] {
+            let calls = Cell::new(0usize);
+            let never = || {
+                calls.set(calls.get() + 1);
+                false
+            };
+            assert_eq!(
+                dl_norm::axiom_counts(ax, rooted, &never),
+                Ok(*expected),
+                "case {i}"
+            );
+            assert!(calls.get() >= 10, "case {i}: {} stop checks", calls.get());
+            let calls = Cell::new(0usize);
+            let now = || {
+                calls.set(calls.get() + 1);
+                true
+            };
+            assert_eq!(
+                dl_norm::axiom_counts(ax, rooted, &now),
+                Err(super::index::Halt::Stopped),
+                "case {i}"
+            );
+            assert_eq!(calls.get(), 1, "case {i}");
+        }
+    }
+    // the check is shared across the axioms of a probe
+    let few: Vec<AxiomKind> = axioms("SubClassOf(:A :B)\nDisjointClasses(:X :Y)");
+    let calls = Cell::new(0usize);
+    let never = || {
+        calls.set(calls.get() + 1);
+        false
+    };
+    assert_eq!(dl_norm::any_counts(few.iter(), false, &never), Ok(false));
+    assert_eq!(calls.get(), 0);
 }
 
 #[test]

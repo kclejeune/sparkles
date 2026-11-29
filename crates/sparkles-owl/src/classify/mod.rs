@@ -563,7 +563,9 @@ fn top_case_plan<'a>(
         TOP_CASES_COUNTING_SCANS.with(|n| n.set(n.get() + 1));
         for &k in axioms {
             poll(limits)?;
-            if dl_norm::axiom_counts(k, true) {
+            if dl_norm::axiom_counts(k, true, &|| poll(limits).is_err())
+                .map_err(|_| poll(limits).err().unwrap_or(Error::Cancelled))?
+            {
                 return Ok(None);
             }
         }
@@ -9584,7 +9586,7 @@ impl Saturation {
             // counting, so it keeps the attempt (roadmap item 896).
             let counts = limits.counting
                 && !self.no_counting
-                && candidates.iter().any(|k| dl_norm::axiom_counts(k, false));
+                && dl_norm::any_counts(candidates.iter().copied(), false, &stop).map_err(halt)?;
             let refused = if rooted || counts {
                 Some("rooted or counting")
             } else if !self.disj_allowed_data(&ax) {

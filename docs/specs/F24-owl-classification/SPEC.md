@@ -1779,7 +1779,10 @@ decides whether Tier D counts, and it reads the fillers that the normalization r
 their positions, so a maximum inside the filler of a minimum of zero, which the
 normalization reads as `⊤`, needs no counting. Nor does a minimum among disjoint classes
 that the normalization never reads, as in `DisjointClasses(X X ≥2 r.Y)`, where the repeated
-`X` becomes `X ⊑ ⊥` and leaves the minimum the only class that occurs once. A refused run loses nothing that the run
+`X` becomes `X ⊑ ⊥` and leaves the minimum the only class that occurs once. The test reads
+the groups of a disjointness in one pass with no scratch memory, and it checks the deadline
+and the cancellation every 1,024 nodes it reads or compares, since the data probe and the
+normalization call it before their own bounds apply. A refused run loses nothing that the run
 without counting had, because a data attempt declines when Tier D leaves an axiom out, and
 a run without counting leaves out every axiom that needs counting. The universal-property
 cases of a rooted run, which `SPARKLES_ROOTED_TOP_CASES=1` turns on, likewise split a run
