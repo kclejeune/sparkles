@@ -19,6 +19,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
+mod patch;
+pub(super) use patch::{Edit, Miss};
+
 /// An interned class expression.
 pub type Ex = u32;
 
@@ -2560,6 +2563,9 @@ pub struct Index {
     /// what the checker's rule reads, when the run has checker components, whose atoms
     /// no other run's contexts read
     pub dt: Option<Box<super::dt_sat::DtIx>>,
+    /// the occurrence counts that let a kept OWL 2 EL run patch the index in place
+    /// (roadmap item 1365), kept only beside the run's normalized axioms
+    pub(super) counts: Option<Box<patch::Counts>>,
 }
 
 impl Index {
@@ -2604,6 +2610,7 @@ impl Index {
             dl: a_dl,
             dt: a_dt,
             top_chain: a_top_chain,
+            counts: _,
         } = self;
         let Index {
             numeric_ledger: b_ledger,
@@ -2626,6 +2633,7 @@ impl Index {
             dl: b_dl,
             dt: b_dt,
             top_chain: b_top_chain,
+            counts: _,
         } = expected;
         assert!(a_top_chain.is_none() && b_top_chain.is_none());
         assert_eq!(a_dt.is_some(), b_dt.is_some());
@@ -3400,6 +3408,7 @@ impl Index {
     /// Like [`Index::bytes`], polling `tick` across variable-length tables and the Tier D index.
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
         let mut total = self.top_chain.as_ref().map_or(0, |rules| rules.bytes())
+            + self.counts.as_ref().map_or(0, |c| c.bytes())
             + self.heads.capacity() * std::mem::size_of::<Head>()
             + self.told.capacity() * 4
             + self.conj.capacity() * 8
@@ -3443,9 +3452,9 @@ impl Index {
     /// Logical input-size measure of the index, independent of allocator capacities.
     pub fn logical_bytes(&self) -> usize {
         self.heads.len() * std::mem::size_of::<Head>()
-            + self.told.len() * 4
-            + self.conj.len() * 8
-            + self.exist.len() * 8
+            + (self.told.len() - self.spilled()[0]) * 4
+            + (self.conj.len() - self.spilled()[1]) * 8
+            + (self.exist.len() - self.spilled()[2]) * 8
             + self.disjoint.len() * 4
             + self.selfs.len() * 8
             + self.vals.len() * std::mem::size_of::<DataVal>()
@@ -3484,12 +3493,27 @@ impl Index {
     ///
     /// The property closure can grow with the square of the properties, so it stops with
     /// the bytes it reached when they pass `limit`, and when `stop` asks it to.
+    #[cfg(test)]
     pub fn build(
         ax: &Axioms,
         it: &mut Interner,
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Index, Halt> {
+        Self::build_counted(ax, it, limit, stop, false)
+    }
+
+    /// [`Index::build`], which with `counted` also keeps the occurrence counts that let
+    /// a kept OWL 2 EL run patch the index (roadmap item 1365), when the index has no
+    /// rules of the Horn tier, Tier D or the datatype checker and no universal role.
+    pub fn build_counted(
+        ax: &Axioms,
+        it: &mut Interner,
+        limit: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        counted: bool,
+    ) -> Result<Index, Halt> {
+        let counted = counted && ax.horn.is_none() && ax.dl.is_none() && it.dt_run.is_none();
         let mut ix = Index {
             roles: roles(ax, it, limit, stop)?,
             ..Index::default()
@@ -3565,6 +3589,8 @@ impl Index {
                 told.push((a, c));
             }
         }
+        // the told pairs after these come from elsewhere than an inclusion
+        let from_subs = told.len();
         if let Some(d) = &ax.dl {
             for (_, head) in &d.clauses {
                 for &e in head {
@@ -3604,6 +3630,11 @@ impl Index {
         {
             everywhere.push(c);
         }
+        let everywhere_kept = if counted {
+            everywhere.clone()
+        } else {
+            Vec::new()
+        };
         for c in everywhere {
             b.positive(c, it, &mut ix);
             told.push((TOP, c));
@@ -3732,6 +3763,11 @@ impl Index {
             ix.heads[e as usize].succ = succ;
         }
         told.extend(b.told.iter().copied());
+        let extra = if counted && ix.tops.iter().all(Option::is_none) {
+            told[from_subs..].to_vec()
+        } else {
+            Vec::new()
+        };
         // told superexpressions, sorted and without duplicates
         told.sort_unstable();
         told.dedup();
@@ -3777,6 +3813,9 @@ impl Index {
                 refire,
                 refire_guard,
             )?));
+        }
+        if counted && ix.tops.iter().all(Option::is_none) && ix.dt.is_none() {
+            ix.counts = patch::Counts::of(ax, &ix, it, &extra, &everywhere_kept).map(Box::new);
         }
         Ok(ix)
     }

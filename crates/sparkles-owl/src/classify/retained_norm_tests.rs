@@ -136,6 +136,15 @@ fn oracle(sat: &mut Saturation, now: &[AxiomKind]) {
     assert!(ax_a.horn.is_none() && ax_b.horn.is_none());
     assert_eq!(vis_a, vis_b, "visible named classes");
     assert_eq!(out_a, out_b);
+    // the index the step patched in place reads what a build over every axiom reads
+    // (roadmap item 1365)
+    if let Some(ix) = orig.as_ref().filter(|ix| ix.counts.is_some()) {
+        let nodes = sat.interner.len();
+        let built = Index::build_counted(&ax_b, &mut sat.interner, None, &|| false, true)
+            .expect("counted build");
+        assert_eq!(sat.interner.len(), nodes, "the build interns nothing new");
+        ix.assert_patch_equivalent(&built);
+    }
     // the index of the patch reads the same rules as that of every axiom
     let poll = || Ok::<(), ()>(());
     let same = |a: &Index, b: &Index| a.same_tables_el_with_stop(b, &|| false) == Some(true);
@@ -976,7 +985,12 @@ fn a_patch_counts_what_it_allocates() {
         )
     });
     sat.interner.ranges.end();
-    let (r, ax, grown) = out.unwrap().expect("the edit patches");
+    let PatchedNorm {
+        state: r,
+        ax,
+        grown,
+        ..
+    } = out.unwrap().expect("the edit patches");
     assert!(r.subs_table().1 > bytes, "the table of inclusions grew");
     assert!(sample.peak > 0);
     assert!(
@@ -1868,4 +1882,243 @@ fn copying_one_wide_set_polls_inside_it() {
         matches!(out, Err(Error::Cancelled)),
         "a cancellation inside the set stops its copy"
     );
+}
+
+fn index_patches() -> usize {
+    retained_norm::INDEX_PATCHES.with(|c| c.get())
+}
+
+/// [`sequence`], also returning the kept runs that patched the index in place
+/// (roadmap item 1365). The oracle compares each patched index with a counted build.
+fn index_sequence(base: &str, steps: &[&str], threads: usize) -> (usize, usize) {
+    let before = index_patches();
+    let norm = sequence(base, steps, threads);
+    (norm, index_patches() - before)
+}
+
+#[test]
+fn class_edits_patch_the_index_in_place() {
+    let steps = [
+        with(&["SubClassOf(:H :A)"]),
+        with(&["SubClassOf(:H :A)", "SubClassOf(:I :H)"]),
+        with(&["SubClassOf(:I :H)"]),
+        BASE.to_string(),
+        with(&["SubClassOf(:H :A)"]),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let (norm, ix) = index_sequence(BASE, &steps, 1);
+    assert_eq!(norm, steps.len() - 1);
+    assert_eq!(ix, steps.len() - 1, "every patched edit patches the index");
+}
+
+#[test]
+fn an_inclusion_two_axioms_give_keeps_its_told_subsumer() {
+    let two = "SubClassOf(:X ObjectIntersectionOf(:A :B))\nSubClassOf(:X :A)";
+    let steps = [
+        with(&[two]),
+        with(&["SubClassOf(:X ObjectIntersectionOf(:A :B))"]),
+        with(&["SubClassOf(:X :A)"]),
+        with(&[two]),
+        BASE.to_string(),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    assert_eq!(index_sequence(BASE, &steps, 1).1, steps.len() - 1);
+}
+
+#[test]
+fn an_expression_in_both_polarities_keeps_its_rules() {
+    let neg = "SubClassOf(ObjectIntersectionOf(:A :B) :X)";
+    let pos = "SubClassOf(:Y ObjectIntersectionOf(:A :B))";
+    let some_neg = "SubClassOf(ObjectSomeValuesFrom(:r ObjectIntersectionOf(:A :B)) :Z)";
+    let steps = [
+        with(&[neg]),
+        with(&[neg, pos]),
+        with(&[pos]),
+        with(&[pos, some_neg]),
+        with(&[some_neg]),
+        with(&[neg, pos, some_neg]),
+        BASE.to_string(),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    assert_eq!(index_sequence(BASE, &steps, 1).1, steps.len() - 1);
+}
+
+#[test]
+fn ranged_and_empty_roles_give_successors_and_bottom() {
+    let base = format!(
+        "{BASE}\nObjectPropertyRange(:r :R)\nSubObjectPropertyOf(:e owl:bottomObjectProperty)\nSubClassOf(:K ObjectSomeValuesFrom(:e :A))"
+    );
+    let lines = [
+        "SubClassOf(:X ObjectSomeValuesFrom(:r :Y))",
+        "SubClassOf(:W ObjectSomeValuesFrom(:e :Y))",
+        "SubClassOf(ObjectSomeValuesFrom(:e :Y) :V)",
+    ];
+    let mk = |ls: &[&str]| {
+        let mut s = base.clone();
+        for l in ls {
+            s.push('\n');
+            s.push_str(l);
+        }
+        s
+    };
+    let steps = [
+        mk(&[lines[0]]),
+        mk(&[lines[0], lines[1]]),
+        mk(&[lines[1], lines[2]]),
+        mk(&[lines[2]]),
+        mk(&[]),
+        mk(&lines),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    assert_eq!(index_sequence(&base, &steps, 1).1, steps.len() - 1);
+}
+
+#[test]
+fn removing_a_middle_disjointness_set_numbers_the_rest_again() {
+    let base = format!("{BASE}\nDisjointClasses(:A :H)\nDisjointClasses(:E :I)");
+    let steps = [
+        format!("{BASE}\nDisjointClasses(:A :H)\nDisjointClasses(:E :I)\nSubClassOf(:J :A)"),
+        format!("{BASE}\nDisjointClasses(:E :I)\nSubClassOf(:J :A)"),
+        format!("{BASE}\nDisjointClasses(:E :I)\nDisjointClasses(:A :H :J)"),
+        format!("{BASE}\nDisjointClasses(:A :H :J)"),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    assert_eq!(index_sequence(&base, &steps, 1).1, steps.len() - 1);
+}
+
+#[test]
+fn an_edit_with_a_new_role_builds_the_index() {
+    let steps = [
+        with(&["SubClassOf(:H :A)"]),
+        with(&["SubClassOf(:H ObjectSomeValuesFrom(:t :A))"]),
+        with(&[
+            "SubClassOf(:H ObjectSomeValuesFrom(:t :A))",
+            "SubClassOf(:I :H)",
+        ]),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    let (norm, ix) = index_sequence(BASE, &steps, 1);
+    assert_eq!(norm, 2);
+    // the edit that names a new role builds the index, and the next one patches it
+    assert_eq!(ix, 1);
+}
+
+#[test]
+fn repeated_patches_compact_their_lists() {
+    // each step moves the told subsumers of :A, which spill to the end of the array
+    // until a later patch lays the array out again
+    let mut sat = Saturation::new();
+    let mut held = kinds(BASE);
+    let refs: Vec<&AxiomKind> = held.iter().collect();
+    sat.classify(&refs, None, &lim(1)).unwrap();
+    let (mut spilled, mut compacted, mut last) = (false, false, 0);
+    let start = index_patches();
+    for i in 0..24 {
+        let mut s = BASE.to_string();
+        for j in 0..=(i % 6) {
+            s.push_str(&format!(
+                "\nSubClassOf(:A :S{j})\nSubClassOf(:T{i}x{j} ObjectSomeValuesFrom(:r :A))"
+            ));
+        }
+        let now = kinds(&s);
+        edit(&mut sat, &held, &now, 1);
+        let (g, len) = sat.index.as_ref().expect("index").told_garbage();
+        spilled |= g > 0;
+        compacted |= spilled && len < last;
+        last = len;
+        let after = patches();
+        oracle(&mut sat, &now);
+        retained_norm::PATCHES.with(|c| c.set(after));
+        held = now;
+    }
+    assert_eq!(index_patches() - start, 23);
+    assert!(
+        spilled && compacted,
+        "the told array spilled and was compacted"
+    );
+}
+
+/// A seeded generator of small OWL 2 EL class axioms over a few names.
+struct Gen(u64);
+
+impl Gen {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+    fn ce(&mut self, depth: u32) -> String {
+        match if depth == 0 { 0 } else { self.next(4) } {
+            0 | 1 => format!(":C{}", self.next(8)),
+            2 => {
+                let (a, b) = (self.ce(depth - 1), self.ce(depth - 1));
+                if a == b {
+                    a
+                } else {
+                    format!("ObjectIntersectionOf({a} {b})")
+                }
+            }
+            _ => format!(
+                "ObjectSomeValuesFrom(:p{} {})",
+                self.next(2),
+                self.ce(depth - 1)
+            ),
+        }
+    }
+    fn axiom(&mut self) -> String {
+        match self.next(8) {
+            0 => format!("EquivalentClasses(:C{} {})", self.next(8), self.ce(2)),
+            1 => {
+                let (a, b) = (self.next(8), self.next(8));
+                format!("DisjointClasses(:C{a} :C{})", if a == b { 8 } else { b })
+            }
+            _ => format!("SubClassOf({} {})", self.ce(2), self.ce(2)),
+        }
+    }
+}
+
+#[test]
+fn randomized_class_edits_match_a_built_index() {
+    for seed in 0..12u64 {
+        let mut g = Gen(seed.wrapping_add(0x9e37));
+        let head =
+            "ObjectPropertyRange(:p1 :C7)\nSubObjectPropertyOf(:p0 :p1)\nDeclaration(Class(:C0))";
+        let mut held: Vec<String> = (0..10).map(|_| g.axiom()).collect();
+        let body = |held: &[String]| {
+            let mut v: Vec<&String> = held.iter().collect();
+            v.sort();
+            v.dedup();
+            format!(
+                "{head}\n{}",
+                v.into_iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
+        let base = body(&held);
+        let mut steps = Vec::new();
+        for _ in 0..8 {
+            for _ in 0..=g.next(3) {
+                if !held.is_empty() && g.next(2) == 0 {
+                    let i = g.next(held.len() as u64) as usize;
+                    held.remove(i);
+                } else {
+                    held.push(g.axiom());
+                }
+            }
+            steps.push(body(&held));
+        }
+        steps.dedup();
+        let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+        for threads in [1, 2] {
+            let (norm, ix) = index_sequence(&base, &steps, threads);
+            assert!(
+                ix <= norm,
+                "seed {seed}: an index patch follows a patched state"
+            );
+        }
+    }
 }

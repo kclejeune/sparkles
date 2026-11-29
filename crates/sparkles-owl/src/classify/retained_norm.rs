@@ -32,6 +32,8 @@ thread_local! {
     /// kept state grew.
     pub(super) static GROWTH: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
+    /// The kept runs on this thread that patched their index in place (roadmap item 1365).
+    pub(super) static INDEX_PATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The memory stops of patched runs that went back to the fresh retry instead of a
     /// partial answer.
     pub(super) static PARTIAL_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -970,6 +972,11 @@ impl RetainedNorm {
         }
         it.met_individuals.clone_from(&self.met_individuals);
         Ok(ax)
+    }
+
+    /// Whether the held axioms give the inclusion `pair`.
+    pub fn has_sub(&self, pair: (Ex, Ex)) -> bool {
+        self.subs.contains_key(&pair)
     }
 
     /// The bytes the state holds, in constant time.
