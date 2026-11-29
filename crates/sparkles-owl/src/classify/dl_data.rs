@@ -372,12 +372,29 @@ struct Level {
 /// The bytes of the tables of [`Run::connected`] that follow the component's `nr`
 /// properties and `nd` disjoint pairs, before they are made: the local number of each
 /// property and the property of each local number, and the disjoint partners of the local
-/// properties, as offsets, the offsets' copy that places them, and a list.
+/// properties, as offsets, the offsets' copy that places them, and a list. The offsets
+/// are `usize`, since a pair other than a self pair gives a partner to both properties, so
+/// the list can hold twice as many entries as the pairs.
 fn table_bytes(nr: usize, nd: usize) -> Option<usize> {
+    let word = std::mem::size_of::<usize>();
     nr.checked_mul(4)?
         .checked_mul(2)?
-        .checked_add(nr.checked_add(1)?.checked_mul(4)?.checked_mul(2)?)?
+        .checked_add(nr.checked_add(1)?.checked_mul(word)?.checked_mul(2)?)?
         .checked_add(nd.checked_mul(2)?.checked_mul(4)?)
+}
+
+/// The offsets of the partner lists from the counts that `off[x + 1]` holds for each local
+/// property `x`, summed in place. A count is at most twice the pairs, which fits a
+/// `usize` whenever the list's bytes do. `tick` is called once for each property.
+fn partner_offsets<E>(
+    off: &mut [usize],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    for x in 1..off.len() {
+        tick()?;
+        off[x] += off[x - 1];
+    }
+    Ok(())
 }
 
 /// The bytes of the link graph and the scratch of [`Run::connected`] for `n` elements whose
@@ -417,7 +434,7 @@ struct LocalRoles {
     /// the component's number of each local property
     back: Vec<u32>,
     /// the partners of local property `x` are `part[off[x]..off[x + 1]]`
-    off: Vec<u32>,
+    off: Vec<usize>,
     part: Vec<u32>,
 }
 
@@ -516,7 +533,7 @@ impl Run<'_, '_> {
         }
         // the partners among the local properties, counted and then placed
         let m = back.len();
-        let mut off = vec![0u32; m + 1];
+        let mut off = vec![0usize; m + 1];
         for &(x, y) in self.c.disjoint {
             self.tick()?;
             let (lx, ly) = (of[x], of[y]);
@@ -527,20 +544,17 @@ impl Run<'_, '_> {
                 }
             }
         }
-        for x in 0..m {
-            self.tick()?;
-            off[x + 1] += off[x];
-        }
-        let mut part = vec![0u32; off[m] as usize];
+        partner_offsets(&mut off, &mut || self.tick())?;
+        let mut part = vec![0u32; off[m]];
         let mut fill = off.clone();
         for &(x, y) in self.c.disjoint {
             self.tick()?;
             let (lx, ly) = (of[x], of[y]);
             if lx != u32::MAX && ly != u32::MAX {
-                part[fill[lx as usize] as usize] = ly;
+                part[fill[lx as usize]] = ly;
                 fill[lx as usize] += 1;
                 if lx != ly {
-                    part[fill[ly as usize] as usize] = lx;
+                    part[fill[ly as usize]] = lx;
                     fill[ly as usize] += 1;
                 }
             }
@@ -582,7 +596,7 @@ impl Run<'_, '_> {
                     if roles[x].functional {
                         set(&mut fd[row.clone()], lx);
                     }
-                    for &y in &loc.part[loc.off[lx] as usize..loc.off[lx + 1] as usize] {
+                    for &y in &loc.part[loc.off[lx]..loc.off[lx + 1]] {
                         #[cfg(test)]
                         visit(1);
                         self.tick()?;
@@ -3415,9 +3429,9 @@ mod tests {
         assert!(most < 4 << 20, "{most}");
     }
 
-    /// Every unit of the enumeration's loop work counts toward one interval of [`POLL`],
-    /// so a long scan of the emitted pairs and wide rows of properties read the stop at
-    /// most [`POLL`] units apart (roadmap item 1388).
+    /// The entries of the subsumption scan and the words of the rows of properties count
+    /// toward one interval of [`POLL`], so a long scan of the emitted pairs and wide rows
+    /// of properties read the stop at most [`POLL`] units apart (roadmap item 1388).
     #[test]
     fn the_stop_is_read_every_poll_units_of_work() {
         fn gap(c: &Case, cap: usize) -> u64 {
@@ -3520,6 +3534,28 @@ mod tests {
         };
         assert_eq!(run_case(&c, &l), Outcome::Stopped);
         assert_eq!(held.get(), 0);
+    }
+
+    /// The partner offsets sum past `u32::MAX` without wrapping, as a dense disjointness of
+    /// 65,537 properties gives 4,295,032,832 partner entries (roadmap item 1388).
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn the_partner_offsets_pass_the_32_bit_range() {
+        let big = u32::MAX as usize;
+        let mut off = vec![0, big, 1, big, 2];
+        partner_offsets(&mut off, &mut || Ok::<(), ()>(())).unwrap();
+        assert_eq!(off, vec![0, big, big + 1, 2 * big + 1, 2 * big + 3]);
+        // 65,537 properties, each the partner of the other 65,536
+        let n = 65_537usize;
+        let mut off = vec![n - 1; n + 1];
+        off[0] = 0;
+        partner_offsets(&mut off, &mut || Ok::<(), ()>(())).unwrap();
+        assert_eq!(off[n], 4_295_032_832);
+        assert!(off[n] > big);
+        assert!(off.windows(2).all(|w| w[0] <= w[1]));
+        // the tables are sized with offsets of a word each
+        let word = std::mem::size_of::<usize>();
+        assert_eq!(table_bytes(10, 3), Some(10 * 8 + 11 * word * 2 + 3 * 2 * 4));
     }
 
     /// Atoms that share no link give no clause between them, and the enumeration visits

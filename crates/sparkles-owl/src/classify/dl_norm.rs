@@ -2053,7 +2053,7 @@ fn normalize_within(
     }
     let mut all = Out::default();
     let mut all_chain_inner_bytes = 0usize;
-    let mut budget = super::horn::PairBudget::new(limit, ax);
+    let mut budget = super::horn::PairBudget::new(limit, ax).pooled(it);
     for (i, k) in axioms.iter().enumerate() {
         if !Norm::is_role_axiom(k) {
             continue;
@@ -2176,11 +2176,12 @@ fn normalize_within(
                     let old_cap = all.dt_disjoint.capacity();
                     let needed = all.dt_disjoint.len().saturating_add(out.dt_disjoint.len());
                     if needed > old_cap {
+                        // the old list, counted with the budget, the new one and the
+                        // incoming pairs are live together while the list moves
                         let next_cap = old_cap.saturating_mul(2).max(needed).max(4);
-                        let growth_bytes = next_cap
-                            .saturating_sub(old_cap)
-                            .saturating_mul(std::mem::size_of::<(Role, Role)>());
-                        budget.check(it, out_bytes.saturating_add(growth_bytes))?;
+                        let new_bytes =
+                            next_cap.saturating_mul(std::mem::size_of::<(Role, Role)>());
+                        budget.check(it, out_bytes.saturating_add(new_bytes))?;
                     }
                 }
                 all_inner_bytes =
@@ -2321,12 +2322,14 @@ fn normalize_within(
     // before the commit copies them
     if !ax.dt_disjoint.is_empty() && !all.dt_disjoint.is_empty() {
         let needed = ax.dt_disjoint.len().saturating_add(all.dt_disjoint.len());
-        if needed > ax.dt_disjoint.capacity() {
+        let old_cap = ax.dt_disjoint.capacity();
+        if needed > old_cap {
+            // `append` reserves as `reserve` does, at least twice the old capacity, and
+            // the old list, counted with the axioms, stays live beside the new one
+            let next_cap = old_cap.saturating_mul(2).max(needed);
             budget.check(
                 it,
-                needed
-                    .saturating_sub(ax.dt_disjoint.capacity())
-                    .saturating_mul(std::mem::size_of::<(Role, Role)>()),
+                next_cap.saturating_mul(std::mem::size_of::<(Role, Role)>()),
             )?;
         }
     }

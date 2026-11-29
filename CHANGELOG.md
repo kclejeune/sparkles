@@ -7,15 +7,17 @@
 A Tier D data attempt now takes universal, maximum and exact data restrictions in
 negative positions through their duals, `DisjointDataProperties` over checker properties
 and datatype definitions outside OWL 2 EL, which declined the attempt before. The valid
-clauses of a checker component are enumerated over connected sets of its atoms, so a
-component of sixteen or more atoms no longer declines before its first check. A component
+clauses of a checker component are enumerated over connected sets of its atoms, so
+sixteen or more atoms no longer decline a component by themselves. A component
 declines before its first check when it has more heads than the cap of 65,536 or the
 square of its element count passes 64 times the cap, and later when its generated sets
 and checks pass the cap, a check meets a checker bound or a value space is one the checker
 does not count. The graph of links covers only the properties of a component's elements
 and those above them, with lists of disjoint partners, so a component of many properties
 and few atoms holds tables linear in its properties. The pairs of a data property
-disjointness are admitted against the run's memory budget before they are reserved, and
+disjointness are admitted before they are reserved, against the caller's limit and the
+pool's grant with every list that is live while they move, in Tier D and in the Horn
+normalization, and
 the largest cardinality, 4,294,967,295, is taken on the left. A disjointness of checker
 properties or a datatype definition outside OWL 2 EL asks for the attempt when no data
 restriction does.

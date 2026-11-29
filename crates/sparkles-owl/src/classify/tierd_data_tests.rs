@@ -1495,37 +1495,50 @@ fn the_pairs_of_a_data_property_disjointness_are_admitted_before_they_are_reserv
     let pair = std::mem::size_of::<(super::index::Role, super::index::Role)>();
     let one = 2000usize;
     let two = 1400usize;
-    for (body, cap) in [
-        // one buffer of every pair, under a cap of half of it
-        (
-            format!(
-                "{UNION}\nSubClassOf(:A DataHasValue(:p0 \"1\"^^xsd:integer))\n{}",
-                group("p", one)
-            ),
-            one * (one - 1) / 2 * pair / 2,
-        ),
-        // two buffers that fit one beside the other, under a cap that their aggregate
-        // passes
-        (
-            format!(
-                "{UNION}\nSubClassOf(:A DataHasValue(:p0 \"1\"^^xsd:integer))\n\
-                 SubClassOf(:B DataHasValue(:q0 \"1\"^^xsd:integer))\n{}\n{}",
-                group("p", two),
-                group("q", two)
-            ),
-            two * (two - 1) / 2 * pair * 5 / 2,
-        ),
+    let single = format!(
+        "{UNION}\nSubClassOf(:A DataHasValue(:p0 \"1\"^^xsd:integer))\n{}",
+        group("p", one)
+    );
+    let double = format!(
+        "{UNION}\nSubClassOf(:A DataHasValue(:p0 \"1\"^^xsd:integer))\n\
+         SubClassOf(:B DataHasValue(:q0 \"1\"^^xsd:integer))\n{}\n{}",
+        group("p", two),
+        group("q", two)
+    );
+    let buf = two * (two - 1) / 2 * pair;
+    for (body, cap, pool) in [
+        // one buffer of every pair, under a cap of half of it, as the caller's limit and
+        // as the pool's grant
+        (&single, one * (one - 1) / 2 * pair / 2, false),
+        (&single, one * (one - 1) / 2 * pair / 2, true),
+        // two buffers of equal size that fit one beside the other, under a cap between
+        // the three buffers that their growth adds and the four that are live while the
+        // aggregate moves, the old one, the new one of twice its size and the incoming one
+        (&double, buf * 7 / 2, false),
+        (&double, buf * 7 / 2, true),
     ] {
-        let ax = axioms(&body);
+        let ax = axioms(body);
         let all: Vec<&AxiomKind> = ax.iter().collect();
         // the control without a cap takes the attempt
         let mut sat = fresh(Opts::default());
         sat.saturate(&all, None, &limits(Opts::default())).unwrap();
         assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
-        let l = Limits {
-            threads: 1,
-            max_memory: Some(cap),
-            ..Limits::default()
+        let granted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g = granted.clone();
+        let l = if pool {
+            Limits {
+                threads: 1,
+                charge: Some(std::sync::Arc::new(move |n| {
+                    g.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n <= cap
+                })),
+                ..Limits::default()
+            }
+        } else {
+            Limits {
+                threads: 1,
+                max_memory: Some(cap),
+                ..Limits::default()
+            }
         };
         let mut sat = fresh(Opts::default());
         let (res, sample) = measure(|| sat.saturate(&all, None, &l));
@@ -1533,16 +1546,30 @@ fn the_pairs_of_a_data_property_disjointness_are_admitted_before_they_are_reserv
             Err(Error::Memory { .. }) => {}
             Ok(out) => assert!(
                 out.stats.dl_over_budget || !sat.dl_data_last,
-                "the attempt took the run under the cap of {cap}"
+                "the attempt took the run under the cap of {cap}, pool {pool}"
             ),
             Err(e) => panic!("{e:?}"),
         }
         assert!(
             sample.peak <= cap,
-            "{} bytes live under the cap of {cap}",
+            "{} bytes live under the cap of {cap}, pool {pool}",
             sample.peak
         );
     }
+}
+
+/// A datatype definition outside OWL 2 EL asks for the attempt when the only property of
+/// its component is one that only an axiom outside OWL 2 EL names, and that Tier D takes
+/// without the attempt (roadmap item 1388).
+#[test]
+fn a_definition_alone_asks_for_the_attempt() {
+    let body = format!(
+        "DatatypeDefinition(:small DatatypeRestriction(xsd:integer xsd:maxInclusive \"3\"^^xsd:integer))\n\
+         SubClassOf(:K ObjectMinCardinality(0 :r DataMinCardinality(1 :d xsd:integer)))\n{UNION}"
+    );
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
 }
 
 /// A component decline keeps the pass without the attempt across successive edits neutral

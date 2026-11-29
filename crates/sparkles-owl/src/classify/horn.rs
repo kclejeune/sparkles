@@ -1118,6 +1118,9 @@ pub(super) struct PairBudget<'a> {
     ax_bytes: Option<usize>,
     dt_static_bytes: Option<usize>,
     accum_bytes: usize,
+    /// the interner's bytes when the build's budget was last brought up to it, for a
+    /// budget that also admits its checks with the build's budget and its pool grant
+    pool_from: Option<usize>,
 }
 
 impl<'a> PairBudget<'a> {
@@ -1128,43 +1131,80 @@ impl<'a> PairBudget<'a> {
             ax_bytes: None,
             dt_static_bytes: None,
             accum_bytes: 0,
+            pool_from: None,
         }
     }
 
+    /// A budget whose checks are also admitted by the build's budget that the interner's
+    /// ranges hold, with its floor, the caller's limit and its pool grant, when either can
+    /// refuse. The build brings its baseline up to the interner and the axioms before each
+    /// normalization outside OWL 2 EL and records the interner's bytes then, so a check
+    /// charges the interner's growth since that mark beside the accumulated and the
+    /// requested bytes.
+    pub(super) fn pooled(mut self, it: &Interner) -> Self {
+        if let Some(b) = it.ranges.budget.as_ref().filter(|b| b.may_refuse()) {
+            self.pool_from = Some(
+                b.pair_mark()
+                    .unwrap_or_else(|| Self::interner_bytes(it, None)),
+            );
+        }
+        self
+    }
+
+    pub(super) fn interner_bytes(it: &Interner, dt_static: Option<usize>) -> usize {
+        it.core_bytes()
+            .saturating_add(dt_static.unwrap_or_else(|| it.dt_run_static_bytes()))
+            .saturating_add(it.dt_run_memo_bytes())
+    }
+
     pub(super) fn is_bounded(&self) -> bool {
-        self.limit.is_some()
+        self.limit.is_some() || self.pool_from.is_some()
     }
 
     pub(super) fn add_accum(&mut self, bytes: usize) {
-        if self.limit.is_some() {
+        if self.is_bounded() {
             self.accum_bytes = self.accum_bytes.saturating_add(bytes);
         }
     }
 
     pub(super) fn set_accum(&mut self, bytes: usize) {
-        if self.limit.is_some() {
+        if self.is_bounded() {
             self.accum_bytes = bytes;
         }
     }
 
     pub(super) fn check(&mut self, it: &Interner, extra_bytes: usize) -> Result<(), Halt> {
-        let Some(limit) = self.limit else {
+        if !self.is_bounded() {
             return Ok(());
-        };
-        let ax_bytes = *self.ax_bytes.get_or_insert_with(|| self.ax.bytes());
+        }
         let dt_static = *self
             .dt_static_bytes
             .get_or_insert_with(|| it.dt_run_static_bytes());
-        let it_bytes = it
-            .core_bytes()
-            .saturating_add(dt_static)
-            .saturating_add(it.dt_run_memo_bytes());
-        let total = it_bytes
-            .saturating_add(ax_bytes)
-            .saturating_add(self.accum_bytes)
-            .saturating_add(extra_bytes);
-        if total > limit {
-            return Err(Halt::Memory(total));
+        let it_bytes = Self::interner_bytes(it, Some(dt_static));
+        if let Some(limit) = self.limit {
+            let ax_bytes = *self.ax_bytes.get_or_insert_with(|| self.ax.bytes());
+            let total = it_bytes
+                .saturating_add(ax_bytes)
+                .saturating_add(self.accum_bytes)
+                .saturating_add(extra_bytes);
+            if total > limit {
+                return Err(Halt::Memory(total));
+            }
+        }
+        if let (Some(from), Some(b)) = (self.pool_from, it.ranges.budget.as_ref()) {
+            // charged and released at once, so the build's peak and the pool's grant
+            // keep the bytes while the next baseline counts what the run holds
+            let more = it_bytes
+                .saturating_sub(from)
+                .saturating_add(self.accum_bytes)
+                .saturating_add(extra_bytes);
+            if let Err(e) = b.charge_scratch(more) {
+                return Err(Halt::Memory(match e {
+                    crate::classify::Error::Memory { used, .. } => used,
+                    _ => more,
+                }));
+            }
+            b.release_scratch(more);
         }
         Ok(())
     }
@@ -2253,7 +2293,7 @@ pub fn normalize(
     // the class axioms and the role axioms that need simple roles, which go to `ax` only
     // once one is taken
     let mut class_out: Vec<Out> = Vec::new();
-    let mut budget = PairBudget::new(limit, ax);
+    let mut budget = PairBudget::new(limit, ax).pooled(it);
     if budget.is_bounded() {
         budget.add_accum(roles.bytes());
     }

@@ -243,10 +243,14 @@ kind. `∀d.R ⊑ A` becomes `⊤ ⊑ A ⊔ ∃d.¬R`, `≤n d.R ⊑ A` becomes 
 `DisjointDataProperties` axiom over checker properties gives its pairs to the local
 problem, and a `DatatypeDefinition` outside OWL 2 EL is taken when the checker converts
 its range, as the Horn tier takes both. The normalization admits a disjointness's pairs
-against the run's memory budget before it reserves them, both alone and as they join the
-pairs of earlier axioms. Either axiom asks for the attempt when no data restriction does,
-a disjointness when none of its properties is the top or bottom data property and a
-definition when the run has a data property. The successor of a cardinality is a 64-bit
+before it reserves them, against the caller's memory limit and through the build's budget
+with its floor and the pool's grant, both alone and as they join the pairs of earlier
+axioms. While a list of pairs grows, the old list, the new one and the incoming pairs are
+charged in full, since all three are live at once. The Horn normalization admits its pairs
+the same way. Either axiom asks for the attempt when no data restriction does, a
+disjointness when none of its properties is the top or bottom data property and a
+definition when the run has a checker component, which the components find from every
+axiom. The successor of a cardinality is a 64-bit
 count, so the largest cardinality, 4,294,967,295, is taken on the left. Data assertions still decline the attempt, since
 they hold individuals, and a data restriction over several properties is outside the
 checker's atoms. The clause enumeration no longer visits every set of a component's
@@ -273,9 +277,10 @@ check when it has more heads than the cap or when the square of its element coun
 space that the checker does not count. The graph of links numbers only the properties of
 the elements and those above them, and it reads the disjoint pairs from lists of
 partners, so a component of 32,768 properties with one atom holds about 1.25 MiB of
-tables, where a table over every pair of properties would hold 128 MiB. Every unit of
-the enumeration's loop work, such as an entry of the subsumption scan or a word of a row
-of properties, counts toward one interval of 64 units between reads of the stop.
+tables, where a table over every pair of properties would hold 128 MiB. The scan of the
+emitted clauses for one inside a set, the scan of the disjoint partners and the scan of
+the words of two rows of properties count each entry, partner or word toward one interval
+of 64 units between reads of the stop.
 Forty atoms that share no link take one check each under a cap of 200, where the
 exhaustive enumeration declined at once, and the same atoms under a functional property
 give their 780 conflicting pairs. A test checks on

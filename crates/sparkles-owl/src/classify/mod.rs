@@ -8366,6 +8366,38 @@ impl Saturation {
         })
     }
 
+    /// Brings the build's baseline up to what the interner and the axioms hold before a
+    /// normalization outside OWL 2 EL, whose pairs of disjoint properties its checks
+    /// admit beside it, when the caller's limit or its pool can refuse them.
+    fn refresh_pair_base(
+        &self,
+        ax: &Axioms,
+        chain_ranges_bytes: usize,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        let Some(b) = self
+            .interner
+            .ranges
+            .budget
+            .as_ref()
+            .filter(|b| b.may_refuse())
+        else {
+            return Ok(());
+        };
+        let live = self
+            .interner
+            .bytes()
+            .checked_add(ax.bytes())
+            .and_then(|n| n.checked_add(chain_ranges_bytes))
+            .ok_or(Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used: usize::MAX,
+            })?;
+        b.refresh_base(live)?;
+        b.set_pair_mark(horn::PairBudget::interner_bytes(&self.interner, None));
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_inner(
         &mut self,
@@ -8852,8 +8884,8 @@ impl Saturation {
         // A property disjointness or a datatype definition outside OWL 2 EL counts when the
         // attempt can take it: the disjointness when it names neither the top nor the
         // bottom data property, since the attempt puts every other data property on the
-        // checker, and the definition when the run has a data property, whose component
-        // the attempt builds (roadmap item 1388).
+        // checker, and the definition when the run has a checker component, which the
+        // components find from every axiom (roadmap item 1388).
         let data_candidates = self.dl_data == DataMode::Probe
             && candidates.iter().any(|k| {
                 !dl_norm::may_accept(k)
@@ -8862,11 +8894,18 @@ impl Saturation {
                         AxiomKind::DisjointDataProperties(ps) => ps
                             .iter()
                             .all(|d| *d != DataProperty::top() && *d != DataProperty::bottom()),
-                        AxiomKind::DatatypeDefinition(..) => self
-                            .interner
-                            .roles
-                            .iter()
-                            .any(|r| matches!(r, index::RoleName::Data(_))),
+                        // the run's components come from every axiom, so a property
+                        // that only an axiom outside OWL 2 EL names has one, and the
+                        // definition is the one the checker reads, as the attempt's
+                        // normalization asks
+                        AxiomKind::DatatypeDefinition(d, r) => {
+                            !crate::vocab::is_reserved(d.as_str())
+                                && self.interner.dt_run.as_ref().is_some_and(|run| {
+                                    !run.comps.is_empty()
+                                        && run.defs.map().get(d).map(std::sync::Arc::as_ref)
+                                            == Some(r)
+                                })
+                        }
                         _ => true,
                     }
             });
@@ -8988,6 +9027,7 @@ impl Saturation {
         }
         if tier_d && !horn_keeps_share {
             self.dl_tried = true;
+            self.refresh_pair_base(&ax, chain_ranges_bytes, limits)?;
             if let Some((flags, d)) = dl_norm::normalize(
                 &candidates,
                 &mut self.interner,
@@ -9040,6 +9080,8 @@ impl Saturation {
         }
         if !dl_taken && !candidates.is_empty() && !limits.el_only {
             self.horn_tried = true;
+            // a Tier D normalization that took nothing may have interned into the interner
+            self.refresh_pair_base(&ax, chain_ranges_bytes, limits)?;
             let flags = match horn::normalize(
                 &candidates,
                 &mut self.interner,
