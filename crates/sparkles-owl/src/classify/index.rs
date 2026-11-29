@@ -24,7 +24,7 @@ mod patch;
 pub(super) use patch::{
     CHECK_CHANGED, PATCH_ADMITTED, PATCH_BUDGET_REFUSALS, PATCH_MISS, PATCH_POLLS, PATCH_REFUSE,
 };
-pub(super) use patch::{Edit, Miss};
+pub(super) use patch::{Edit, Miss, Patched};
 
 /// An interned class expression.
 pub type Ex = u32;

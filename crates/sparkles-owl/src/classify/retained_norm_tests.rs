@@ -45,11 +45,38 @@ fn edit(sat: &mut Saturation, before: &[AxiomKind], now: &[AxiomKind], threads: 
             &lim(threads),
         )
         .expect("kept run");
-    let fresh = Saturation::new()
+    let mut other = Saturation::new();
+    let fresh = other
         .classify(&refs, None, &lim(threads))
         .expect("fresh run");
     assert_eq!(out.taxonomy, fresh.taxonomy, "taxonomy parity");
     assert_eq!(out.consistent, fresh.consistent);
+    // the instances of each class of the signature, which a stale context of an
+    // individual would change (roadmap item 1365)
+    assert_eq!(answers(sat, &other), answers(&other, &other), "instances");
+}
+
+/// A class with its satisfiability and instances, when the run describes it.
+type Answer = (Class, Option<(bool, Vec<NamedIndividual>)>);
+
+/// The satisfiability and the instances of each class in the signature of `of`, and of
+/// `owl:Thing`, as `sat` describes them.
+fn answers(sat: &Saturation, of: &Saturation) -> Vec<Answer> {
+    let mut classes: Vec<Class> = (0..of.interner.classes.len())
+        .filter(|&id| of.interner.met.get(id).copied().unwrap_or(false))
+        .map(|id| of.interner.classes[id].clone())
+        .collect();
+    classes.push(Class::thing());
+    classes.sort();
+    classes
+        .into_iter()
+        .map(|c| {
+            let d = sat
+                .describe(&c)
+                .map(|d| (d.satisfiable, sorted(&d.instances)));
+            (c, d)
+        })
+        .collect()
 }
 
 fn sorted<T: Ord + Clone>(v: &[T]) -> Vec<T> {
@@ -184,6 +211,10 @@ fn oracle(sat: &mut Saturation, now: &[AxiomKind]) {
         m
     };
     assert_eq!(trim(kept.mentions()), trim(fresh.mentions()), "mentions");
+    let (counts, exact) = kept.individual_counts();
+    let (fresh_counts, fresh_exact) = fresh.individual_counts();
+    assert_eq!(exact, fresh_exact, "exact individual counts");
+    assert_eq!(trim(counts), trim(fresh_counts), "individual counts");
     sat.retained_norm = Some(kept);
     drop(ix_a);
     sat.index = orig;
@@ -370,7 +401,32 @@ fn edits_the_patch_does_not_cover_normalize_every_axiom() {
     };
     assert_eq!(step(&mut sat, &mut held, with(&["SubClassOf(:H :A)"])), 0);
     assert!(sat.retained_norm.is_some());
-    // an assertion names an individual
+    // an assertion about a named individual patches (roadmap item 1365), and one about
+    // an anonymous individual does not
+    assert_eq!(
+        step(
+            &mut sat,
+            &mut held,
+            with(&["SubClassOf(:H :A)", "ClassAssertion(:A :a)"])
+        ),
+        1
+    );
+    assert!(sat.retained_norm.is_some());
+    oracle(&mut sat, &held.clone());
+    assert_eq!(
+        step(
+            &mut sat,
+            &mut held,
+            with(&[
+                "SubClassOf(:H :A)",
+                "ClassAssertion(:A :a)",
+                "ClassAssertion(:A _:x)"
+            ])
+        ),
+        0
+    );
+    assert!(sat.retained_norm.is_some());
+    oracle(&mut sat, &held.clone());
     assert_eq!(
         step(
             &mut sat,
@@ -380,7 +436,6 @@ fn edits_the_patch_does_not_cover_normalize_every_axiom() {
         0
     );
     assert!(sat.retained_norm.is_some());
-    oracle(&mut sat, &held.clone());
     // a role axiom starts the run again
     assert_eq!(
         step(
@@ -1345,11 +1400,16 @@ fn the_apply_bound_covers_the_minimum_capacity() {
         .unwrap();
         assert_eq!(new.ax.disjoint.len(), 1);
         assert_eq!(new.ax.classes.len(), 1);
-        let bound = r.apply_bound(&gone.ax, &new.ax, sat.interner.classes.len());
+        let bound = r.apply_bound(
+            &gone.ax,
+            &new.ax,
+            sat.interner.classes.len(),
+            sat.interner.individuals.len(),
+        );
         let (ok, sample) = numeric::tests::measure(|| {
             r.apply(&gone.ax, &[], &new.ax, &added, &sat.interner, &lim(1))
         });
-        assert!(ok.unwrap(), "the edit applies");
+        assert!(ok.unwrap().is_some(), "the edit applies");
         assert!(
             sample.peak <= bound,
             "the bound {bound} covers the {} bytes that the patch allocated",
@@ -2864,4 +2924,231 @@ fn the_entity_walk_matches_the_signature_checks() {
         n += 1;
     }
     assert!(n > 40, "{n}");
+}
+
+fn handbacks() -> usize {
+    retained_norm::HANDBACKS.with(|c| c.get())
+}
+
+/// Assertion edits over a base with individuals, keys and data patch the normalized
+/// axioms and the index, give the individuals that go, and invalidate the kept contexts
+/// by the expressions the patch gives, at one and four threads (roadmap item 1365).
+#[test]
+fn assertion_edits_patch_the_index_and_give_their_changes() {
+    let steps = [
+        abox_with(&["ClassAssertion(:B :g)"]),
+        abox_with(&["ClassAssertion(:B :g)", "ObjectPropertyAssertion(:p :g :a)"]),
+        abox_with(&["ObjectPropertyAssertion(:p :g :a)", "SameIndividual(:g :h)"]),
+        abox_with(&[
+            "SameIndividual(:g :h)",
+            "DifferentIndividuals(:g :c)",
+            "NegativeObjectPropertyAssertion(:p :h :a)",
+        ]),
+        abox_with(&["Declaration(NamedIndividual(:z))", "SameIndividual(:g :g)"]),
+        abox_with(&[
+            "ClassAssertion(ObjectSomeValuesFrom(:p ObjectOneOf(:c)) :g)",
+            "SubClassOf(:H ObjectHasValue(:p :k))",
+        ]),
+        abox_with(&["ClassAssertion(:N :g)", "ClassAssertion(:H :k)"]),
+        abox_with(&["ClassAssertion(:A :c)"]),
+        abox_with(&["DifferentIndividuals(:a :b)"]),
+        abox_with(&["ClassAssertion(:B :g)"]),
+        ABOX.to_string(),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    for threads in [1, 4] {
+        let (start, back) = (patched_invalidations(), handbacks());
+        let (norm, ix) = index_sequence(ABOX, &steps, threads);
+        assert_eq!(norm, steps.len() - 1, "{threads}: the edits patch");
+        assert_eq!(ix, norm, "{threads}: every patched state patches the index");
+        assert_eq!(
+            patched_invalidations() - start,
+            ix,
+            "{threads}: every patched index gives the invalidation its changes"
+        );
+        assert_eq!(handbacks(), back, "{threads}: no index goes back");
+    }
+}
+
+/// The first individual of a base without individuals and the last one patch the index,
+/// and the run tracks individuals from the changes the patch gives.
+#[test]
+fn the_first_and_the_last_individual_patch_the_index() {
+    let steps = [
+        with(&["SubClassOf(:H :A)"]),
+        with(&["SubClassOf(:H :A)", "ClassAssertion(:A :a)"]),
+        with(&["ClassAssertion(:A :a)", "ObjectPropertyAssertion(:r :a :b)"]),
+        with(&["ObjectPropertyAssertion(:r :a :b)", "ClassAssertion(:C :b)"]),
+        BASE.to_string(),
+        with(&["ClassAssertion(:D :a)"]),
+        BASE.to_string(),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    for threads in [1, 4] {
+        let start = patched_invalidations();
+        let (norm, ix) = index_sequence(BASE, &steps, threads);
+        assert_eq!(norm, steps.len() - 1, "{threads}: the edits patch");
+        assert_eq!(ix, norm, "{threads}: every patched state patches the index");
+        assert_eq!(
+            patched_invalidations() - start,
+            6,
+            "{threads}: the edits that name an individual read their changes"
+        );
+    }
+}
+
+/// An inclusion that an assertion over a role with a range gives hands the last index
+/// back untouched, and the run compares it with a new one, while a class axiom over the
+/// same existential restriction, which the assertion keeps positive, patches.
+#[test]
+fn an_assertion_over_a_ranged_role_compares_the_untouched_index() {
+    let base = abox_with(&[
+        "ObjectPropertyRange(:q :B)",
+        "ObjectPropertyAssertion(:q :a :c)",
+    ]);
+    let plus = |l: &str| format!("{base}\n{l}");
+    let steps = [
+        plus("SubClassOf(:H :A)"),
+        plus("SubClassOf(:H ObjectHasValue(:q :c))"),
+        plus("ObjectPropertyAssertion(:q :e :f)"),
+        plus("SubClassOf(:H :A)"),
+        base.clone(),
+    ];
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    for threads in [1, 4] {
+        let back = handbacks();
+        let (norm, ix) = index_sequence(&base, &steps, threads);
+        assert_eq!(
+            norm,
+            steps.len() - 1,
+            "{threads}: the edits patch the state"
+        );
+        assert_eq!(ix, 2, "{threads}: the class edits patch the index");
+        assert_eq!(
+            handbacks() - back,
+            2,
+            "{threads}: the assertion's edits hand the index back"
+        );
+    }
+}
+
+/// The first individual beside self restrictions turns the self restrictions of
+/// individuals on, so its edit hands the index back and the run answers as a fresh
+/// run does.
+#[test]
+fn the_first_individual_beside_self_restrictions_hands_the_index_back() {
+    let base = with(&["SubClassOf(ObjectHasSelf(:r) :S)"]);
+    let (mut sat, warm) = kept(&base);
+    let now = kinds(&format!("{base}\nSubClassOf(:H :A)\nClassAssertion(:S :a)"));
+    let back = handbacks();
+    edit(&mut sat, &warm, &now, 1);
+    assert_eq!(handbacks() - back, 1, "the edit hands the index back");
+    let later = kinds(&format!(
+        "{base}\nSubClassOf(:H :A)\nClassAssertion(:S :a)\nClassAssertion(:A :b)"
+    ));
+    edit(&mut sat, &now, &later, 1);
+}
+
+/// Over a base whose index the patch does not cover, here one with a top role, an
+/// assertion edit patches the normalized axioms and builds the index, as a class edit
+/// does there.
+#[test]
+fn assertion_edits_beside_a_top_role_patch_the_state_and_build_the_index() {
+    let base = abox_with(&["SubClassOf(:A ObjectSomeValuesFrom(owl:topObjectProperty :B))"]);
+    let (mut sat, warm) = kept(&base);
+    let mut last = warm;
+    for l in [
+        "ClassAssertion(:B :g)",
+        "ObjectPropertyAssertion(:p :g :a)",
+        "SameIndividual(:g :c)",
+    ] {
+        let now = kinds(&format!("{base}\nSubClassOf(:H :A)\n{l}"));
+        let (norm, ix) = (patches(), index_patches());
+        edit(&mut sat, &last, &now, 1);
+        assert_eq!(patches() - norm, 1, "{l}: the state patches");
+        assert_eq!(index_patches(), ix, "{l}: the index is built");
+        last = now;
+    }
+}
+
+impl Gen {
+    /// An assertion over the individuals `:i0` to `:i9`, the unranged roles `:p0` and
+    /// `:p1`, and the ranged role `:p2`, whose assertions hand the index back.
+    fn assertion(&mut self) -> String {
+        let i = self.next(10);
+        let j = (i + 1 + self.next(9)) % 10;
+        match self.next(6) {
+            0 | 1 => format!("ClassAssertion(:C{} :i{i})", self.next(8)),
+            2 => format!("ObjectPropertyAssertion(:p{} :i{i} :i{j})", self.next(3)),
+            3 => format!("SameIndividual(:i{i} :i{j})"),
+            4 => format!("DifferentIndividuals(:i{i} :i{j})"),
+            _ => format!(
+                "ClassAssertion(ObjectHasValue(:p{} :i{j}) :i{i})",
+                self.next(2)
+            ),
+        }
+    }
+}
+
+/// Randomized edits of assertions and class axioms beside keys, data and a ranged role,
+/// at one and four threads, each compared with a fresh run, the instances it answers, a
+/// counted build of the index and a comparison of the index before and after its patch.
+#[test]
+fn randomized_assertion_edits_match_a_fresh_run() {
+    let _check = retained_norm::Scoped::set(&index::CHECK_CHANGED, true);
+    let (mut read, mut back) = (0, 0);
+    for seed in 0..8u64 {
+        let mut g = Gen(seed.wrapping_add(0x51ab));
+        let head = "ObjectPropertyRange(:p2 :C7)\nHasKey(:C3 (:p0) ())\nHasKey(:C5 () (:d))\nDataPropertyAssertion(:d :i4 \"1\"^^xsd:integer)\nSubClassOf(:C6 ObjectSomeValuesFrom(:p0 ObjectOneOf(:i5)))";
+        let mut held: Vec<String> = (0..8).map(|_| g.axiom()).collect();
+        held.extend((0..10).map(|_| g.assertion()));
+        let body = |held: &[String]| {
+            let mut v: Vec<&String> = held.iter().collect();
+            v.sort();
+            v.dedup();
+            let v: Vec<&str> = v.into_iter().map(String::as_str).collect();
+            format!("{head}\n{}", v.join("\n"))
+        };
+        let base = body(&held);
+        let mut steps = Vec::new();
+        for _ in 0..8 {
+            for _ in 0..=g.next(3) {
+                if !held.is_empty() && g.next(2) == 0 {
+                    let i = g.next(held.len() as u64) as usize;
+                    held.remove(i);
+                } else if g.next(3) == 0 {
+                    held.push(g.axiom());
+                } else {
+                    held.push(g.assertion());
+                }
+            }
+            steps.push(body(&held));
+        }
+        steps.dedup();
+        for threads in [1, 4] {
+            let mut sat = Saturation::new();
+            let mut last = distinct(&base);
+            let refs: Vec<&AxiomKind> = last.iter().collect();
+            sat.classify(&refs, None, &lim(threads)).unwrap();
+            for step in &steps {
+                let now = distinct(step);
+                let (before, handed) = (patched_invalidations(), handbacks());
+                edit(&mut sat, &last, &now, threads);
+                back += handbacks() - handed;
+                if patched_invalidations() > before {
+                    read += 1;
+                    let (after, ix_after) = (patches(), index_patches());
+                    oracle(&mut sat, &now);
+                    retained_norm::PATCHES.with(|c| c.set(after));
+                    retained_norm::INDEX_PATCHES.with(|c| c.set(ix_after));
+                }
+                last = now;
+            }
+        }
+    }
+    assert!(
+        read > 24,
+        "the edits read their changes from the patch ({read})"
+    );
+    assert!(back > 0, "some edits hand the index back ({back})");
 }

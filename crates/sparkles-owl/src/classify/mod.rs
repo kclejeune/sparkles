@@ -2268,7 +2268,7 @@ pub struct Saturation {
     /// the head count of the last index before the build's patch and the expressions
     /// whose rules the patch changed, which a kept run that tracks individuals, keys or
     /// data reads in place of a comparison of two indexes (roadmap item 1365)
-    patch_changed: Option<(usize, Vec<Ex>)>,
+    patch_changed: Option<index::Patched>,
     /// the last index, untouched, when such a run's build did not patch it, which the
     /// run then compares with the new one
     patch_back: Option<Index>,
@@ -3685,13 +3685,14 @@ fn patch_bound(axioms: usize) -> usize {
 const PATCH_FLOOR: usize = 64;
 
 /// Whether a kept OWL 2 EL run may normalize an edit of `ax` alone and patch the
-/// normalized axioms of the last run (roadmap item 1254): a class axiom inside OWL 2
-/// EL, or a declaration, that changes no role, names no individual or key and no data
-/// property or datatype, so that it changes only the inclusions, the disjointness sets
-/// and the signature's classes.
+/// normalized axioms of the last run (roadmap item 1254): a class axiom or an assertion
+/// inside OWL 2 EL, or a declaration, that changes no role, names no anonymous
+/// individual, key, top or bottom property, data property or datatype, so that it
+/// changes only the inclusions, the disjointness sets, the individuals of assertions
+/// and the signature's classes and named individuals (roadmap item 1365).
 fn patchable(ax: &AxiomKind) -> bool {
     let m = Mentions::of(ax);
-    !m.needs_full_run(ax) && !m.individual_or_key && !m.data(ax) && el_break(ax).is_none()
+    !m.needs_full_run(ax) && !m.anonymous && !m.key_or_top && !m.data(ax) && el_break(ax).is_none()
 }
 
 /// What a walk of an axiom's entities finds for [`needs_full_run`],
@@ -3703,14 +3704,20 @@ struct Mentions {
     self_restriction: bool,
     /// a named or anonymous individual, a key, or a top or bottom property
     individual_or_key: bool,
+    /// an anonymous individual
+    anonymous: bool,
+    /// a key, or a top or bottom property
+    key_or_top: bool,
     /// a data property or a datatype
     data: bool,
 }
 
 impl Mentions {
     fn of(ax: &AxiomKind) -> Self {
+        let key = matches!(ax, AxiomKind::HasKey(..));
         let mut m = Mentions {
-            individual_or_key: matches!(ax, AxiomKind::HasKey(..)),
+            individual_or_key: key,
+            key_or_top: key,
             ..Mentions::default()
         };
         let _ = crate::model::visit_axiom_entities(ax, &mut |e| -> Result<
@@ -3720,13 +3727,18 @@ impl Mentions {
             use crate::model::EntityRef as R;
             match e {
                 R::SelfRestriction => m.self_restriction = true,
-                R::NamedIndividual(_) | R::AnonymousIndividual => m.individual_or_key = true,
+                R::NamedIndividual(_) => m.individual_or_key = true,
+                R::AnonymousIndividual => {
+                    m.individual_or_key = true;
+                    m.anonymous = true;
+                }
                 R::DataProperty(p) => {
                     m.data = true;
                     if p.as_str() == crate::vocab::OWL_TOP_DATA_PROPERTY
                         || p.as_str() == crate::vocab::OWL_BOTTOM_DATA_PROPERTY
                     {
                         m.individual_or_key = true;
+                        m.key_or_top = true;
                     }
                 }
                 R::ObjectProperty(p)
@@ -3734,6 +3746,7 @@ impl Mentions {
                         || p.as_str() == crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY =>
                 {
                     m.individual_or_key = true;
+                    m.key_or_top = true;
                 }
                 R::Datatype(_) => m.data = true,
                 _ => {}
@@ -8823,7 +8836,12 @@ impl Saturation {
         // Both normalizations, and what the patch allocates, are admitted before it
         // runs. The state is in the build's floor at its size before the edit.
         let before = r.bytes();
-        let bound = r.apply_bound(&gone.ax, &new.ax, self.interner.classes.len());
+        let bound = r.apply_bound(
+            &gone.ax,
+            &new.ax,
+            self.interner.classes.len(),
+            self.interner.individuals.len(),
+        );
         // the edit's inclusions with whether each is held before the edit, and those
         // whose presence the edit changes, which the index patch reads (item 1365)
         let pairs = gone.ax.subs.len().saturating_add(new.ax.subs.len());
@@ -8854,16 +8872,17 @@ impl Saturation {
         }
         held_before.sort_unstable();
         held_before.dedup();
-        if !r.apply(
+        let Some(names_individual) = r.apply(
             &gone.ax,
             c.removed,
             &new.ax,
             c.added,
             &self.interner,
             limits,
-        )? {
+        )?
+        else {
             return Ok(None);
-        }
+        };
         let toggles: Vec<((Ex, Ex), bool)> = held_before
             .into_iter()
             .filter_map(|(pair, was)| {
@@ -8912,6 +8931,7 @@ impl Saturation {
             gone: gone.ax,
             new: new.ax,
             toggles,
+            names_individual,
         }))
     }
 
@@ -8956,7 +8976,7 @@ impl Saturation {
             &self.disjoint,
             if repeats { axioms.len() } else { 0 },
             self.interner.classes.len(),
-            self.interner.met_individuals.len(),
+            self.interner.individuals.len(),
         );
         #[cfg(test)]
         let est = est.saturating_add(retained_norm::EXTRA_ESTIMATE.with(|c| c.get()));
@@ -9862,7 +9882,15 @@ impl Saturation {
         // reads (roadmap item 1365). A patch that the counts do not cover builds the
         // index as any run does.
         let mut ix = match (&patched, old_ix) {
-            (Some(p), Some(mut old)) if old.patch_covers(&self.interner) => {
+            (Some(p), Some(mut old))
+                if old.patch_covers(&self.interner)
+                    && old.patch_admits(
+                        &p.gone.subs,
+                        &p.new.subs,
+                        p.names_individual,
+                        &self.interner,
+                    ) =>
+            {
                 let sets_changed = !p.gone.disjoint.is_empty() || !p.new.disjoint.is_empty();
                 // only a run that reads the changes from the patch has it give them, and
                 // tests that check the list against a comparison of the indexes
@@ -9879,6 +9907,7 @@ impl Saturation {
                     toggles: &p.toggles,
                     sets: sets_changed.then_some(ax.disjoint.as_slice()),
                     emit,
+                    nominals: p.names_individual,
                 };
                 let state = &p.state;
                 // what the patch allocates is admitted on the build's budget before it
@@ -9920,11 +9949,26 @@ impl Saturation {
                         retained_norm::INDEX_PATCHES.with(|c| c.set(c.get() + 1));
                         #[cfg(test)]
                         if let Some(b) = before.as_ref().filter(|_| emit) {
-                            old.assert_changed_covers(b, changed.0, &changed.1, !sets_changed);
+                            old.assert_changed_covers(
+                                b,
+                                changed.heads,
+                                &changed.changed,
+                                !sets_changed,
+                            );
+                            let dead: Vec<Ex> = b
+                                .nominals
+                                .iter()
+                                .copied()
+                                .filter(|n| old.nominals.binary_search(n).is_err())
+                                .collect();
+                            assert_eq!(changed.dead_nominals, dead, "the individuals that go");
                         }
                         #[cfg(test)]
                         if !emit {
-                            assert!(changed.1.is_empty(), "a run that reads no list builds none");
+                            assert!(
+                                changed.changed.is_empty() && changed.dead_nominals.is_empty(),
+                                "a run that reads no list builds none"
+                            );
                         }
                         if read {
                             self.patch_changed = Some(changed);
@@ -11515,13 +11559,18 @@ impl Saturation {
             }
             drop(old);
             Some((changed, dt_align, live_base))
-        } else if let Some((heads, list)) = patch_changed.filter(|_| reuse) {
+        } else if let Some(patched) = patch_changed.filter(|_| reuse) {
             // The index patch gave the expressions of the last index whose rules it
             // changed, so the run marks them without a second index (roadmap item
-            // 1365). The edit changes no individual, key, universal restriction or
-            // checker component, so the summary of the last index is empty but for the
-            // key mask. The run holds the list and the marks beside the closure's
-            // scratch, which it admits first.
+            // 1365). The edit changes no key, universal restriction or checker
+            // component, so the summary of the last index holds the individuals that
+            // went, which the patch gave, and the key mask. The run holds the lists and
+            // the marks beside the closure's scratch, which it admits first.
+            let index::Patched {
+                heads,
+                changed: list,
+                dead_nominals,
+            } = patched;
             stats.incremental = true;
             let slots = self.ctx.len() + dynamic.as_ref().map_or(0, |d| d.len());
             let inv_closure_peak = if el_indiv_reuse {
@@ -11530,7 +11579,10 @@ impl Saturation {
                     self.el_deps.universals_bytes(),
                     self.el_deps.universals.len(),
                     ix.keys.len(),
-                    ix.keys.len(),
+                    dead_nominals
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Ex>())
+                        .saturating_add(ix.keys.len()),
                 )
             } else {
                 invalidation_scratch_peak(slots)
@@ -11549,7 +11601,11 @@ impl Saturation {
                     0
                 };
             let held = live_base
-                .saturating_add(list.capacity().saturating_mul(std::mem::size_of::<Ex>()))
+                .saturating_add(
+                    list.capacity()
+                        .saturating_add(dead_nominals.capacity())
+                        .saturating_mul(std::mem::size_of::<Ex>()),
+                )
                 .saturating_add(heads)
                 .saturating_add(inv_closure_peak);
             #[cfg(test)]
@@ -11579,6 +11635,9 @@ impl Saturation {
             retained_norm::PATCHED_INVALIDATIONS.with(|c| c.set(c.get() + 1));
             if el_indiv_reuse && !ix.keys.is_empty() {
                 el_old_diff.added_key_mask = vec![false; ix.keys.len()];
+            }
+            if el_indiv_reuse {
+                el_old_diff.dead_nominals = dead_nominals;
             }
             Some((changed, None, live_base))
         } else {
@@ -18099,6 +18158,9 @@ struct PatchedNorm {
     gone: Axioms,
     new: Axioms,
     toggles: Vec<((Ex, Ex), bool)>,
+    /// whether an axiom of the edit names an individual, which may change the
+    /// individuals that the normalization meets (roadmap item 1365)
+    names_individual: bool,
 }
 
 /// What the normalization of a run of axioms gives: the normalized axioms, the axioms used

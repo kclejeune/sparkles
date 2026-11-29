@@ -166,6 +166,23 @@ pub struct Edit<'a> {
     /// that reads them in place of a comparison of two indexes asks for, so that a run
     /// that does not compares no lists (roadmap item 1365)
     pub emit: bool,
+    /// whether an axiom of the edit names an individual, so that the individuals the
+    /// normalization met may have changed and the patch reads them again
+    pub nominals: bool,
+}
+
+/// What a patch gives a run that reads its changes in place of a comparison of two
+/// indexes (roadmap item 1365).
+#[derive(Debug, Default)]
+pub struct Patched {
+    /// the head count of the index before the patch
+    pub heads: usize,
+    /// the expressions of the index before the patch whose rules the patch changed,
+    /// sorted
+    pub changed: Vec<Ex>,
+    /// the individuals of the index before the patch that the normalization no longer
+    /// meets, sorted
+    pub dead_nominals: Vec<Ex>,
 }
 
 /// A change to one entry of one head's list.
@@ -334,7 +351,7 @@ impl Patch<'_> {
                     Self::push(&mut self.ctl, &mut self.exist, (f, (r, e), true))?;
                     Self::push(&mut self.ctl, &mut self.stack, f)?;
                 }
-                Node::Class(_) | Node::Top | Node::Bottom => {}
+                Node::Class(_) | Node::Nominal(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
             }
         }
@@ -365,7 +382,7 @@ impl Patch<'_> {
                     Self::push(&mut self.ctl, &mut self.exist, (f, (r, e), false))?;
                     Self::push(&mut self.ctl, &mut self.stack, f)?;
                 }
-                Node::Class(_) | Node::Top | Node::Bottom => {}
+                Node::Class(_) | Node::Nominal(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
             }
         }
@@ -398,10 +415,11 @@ impl Patch<'_> {
                     Self::push(&mut self.ctl, &mut self.stack, b)?;
                     Self::push(&mut self.ctl, &mut self.stack, a)?;
                 }
+                // an existential restriction of an individual over a role with a range
+                // that an assertion tells, which a build gives the individual as its
+                // successor, is left to a build ([`Index::patch_admits`]), and one that
+                // only class axioms name has the successor of any other
                 Node::Exist(r, f) => {
-                    if matches!(it.nodes[f as usize], Node::Nominal(_)) {
-                        return Err(Miss::Uncovered);
-                    }
                     Self::push(&mut self.ctl, &mut self.stack, f)?;
                     if self.ix.roles.is_empty_role(r) {
                         self.bottom(e, 1)?;
@@ -412,7 +430,7 @@ impl Patch<'_> {
                     };
                     self.set_succ(e, succ, it)?;
                 }
-                Node::Class(_) | Node::Top | Node::Bottom => {}
+                Node::Class(_) | Node::Nominal(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
             }
         }
@@ -438,16 +456,13 @@ impl Patch<'_> {
                     Self::push(&mut self.ctl, &mut self.stack, a)?;
                 }
                 Node::Exist(r, f) => {
-                    if matches!(it.nodes[f as usize], Node::Nominal(_)) {
-                        return Err(Miss::Uncovered);
-                    }
                     Self::push(&mut self.ctl, &mut self.stack, f)?;
                     if self.ix.roles.is_empty_role(r) {
                         self.bottom(e, -1)?;
                     }
                     self.set_succ(e, f, it)?;
                 }
-                Node::Class(_) | Node::Top | Node::Bottom => {}
+                Node::Class(_) | Node::Nominal(_) | Node::Top | Node::Bottom => {}
                 _ => return Err(Miss::Uncovered),
             }
         }
@@ -711,9 +726,47 @@ impl Index {
                 .all(|n| {
                     matches!(
                         n,
-                        Node::Class(_) | Node::Conj(..) | Node::Exist(..) | Node::Top | Node::Bottom
+                        Node::Class(_)
+                            | Node::Nominal(_)
+                            | Node::Conj(..)
+                            | Node::Exist(..)
+                            | Node::Top
+                            | Node::Bottom
                     )
                 })
+    }
+
+    /// Whether [`Index::patch`] covers the edit whose removed and added axioms
+    /// normalize to the inclusions `gone` and `new`, read without changing anything, so
+    /// that a caller can keep the index as it is when it does not (roadmap item 1365).
+    /// A build gives an existential restriction `∃r.{b}` that an inclusion tells of an
+    /// individual, over a role with a range, the individual `b` as its successor and
+    /// tells `b` the range, which the counts do not follow, so an edit with such an
+    /// inclusion is left to a build. So is an edit that names an individual over an
+    /// index with self restrictions, whose individuals may come or all go, which turns
+    /// the self restrictions of individuals on or off.
+    pub(in crate::classify) fn patch_admits(
+        &self,
+        gone: &[(Ex, Ex)],
+        new: &[(Ex, Ex)],
+        names_individual: bool,
+        it: &Interner,
+    ) -> bool {
+        let asserted = |&(a, c): &(Ex, Ex)| {
+            matches!(it.nodes[a as usize], Node::Nominal(_))
+                && matches!(
+                    it.nodes[c as usize],
+                    Node::Exist(r, f)
+                        if matches!(it.nodes[f as usize], Node::Nominal(_))
+                            && self.roles.range.get(r as usize).copied().flatten().is_some()
+                )
+        };
+        if gone.iter().chain(new).any(asserted) {
+            return false;
+        }
+        !names_individual
+            || self.selfs.is_empty()
+            || it.met_individuals.iter().any(|&m| m) == !self.nominals.is_empty()
     }
 
     /// Whether the tables of this index that no edit of class axioms changes are ones
@@ -735,7 +788,7 @@ impl Index {
         it: &mut Interner,
         poll: &dyn Fn() -> Result<(), Error>,
         admit: &mut dyn FnMut(usize) -> Result<(), Error>,
-    ) -> Result<(usize, Vec<Ex>), Miss> {
+    ) -> Result<Patched, Miss> {
         if !self.patch_covers(it) {
             return Err(Miss::Uncovered);
         }
@@ -920,13 +973,56 @@ impl Index {
         }
         changed.sort_unstable();
         changed.dedup();
+        // the individuals that the normalization meets after an edit that names one, as
+        // a build reads them from the interner, and those of the index before the patch
+        // that it no longer meets
+        let mut dead_nominals = Vec::new();
+        if edit.nominals {
+            let mut nominals: Vec<Ex> = Vec::new();
+            let mut anonymous: Vec<Ex> = Vec::new();
+            for (i, &m) in it.met_individuals.iter().enumerate() {
+                ctl.tick(1)?;
+                if !m {
+                    continue;
+                }
+                let Some(e) = it.get(&Node::Nominal(i as u32)) else {
+                    continue;
+                };
+                Patch::push(&mut ctl, &mut nominals, e)?;
+                if super::is_anonymous(&it.individuals[i]) {
+                    Patch::push(&mut ctl, &mut anonymous, e)?;
+                }
+            }
+            ctl.tick(nominals.len())?;
+            nominals.sort_unstable();
+            anonymous.sort_unstable();
+            if mark > 0 {
+                for &n in &ix.nominals {
+                    ctl.tick(1)?;
+                    if nominals.binary_search(&n).is_err() {
+                        Patch::push(&mut ctl, &mut dead_nominals, n)?;
+                    }
+                }
+            }
+            debug_assert_eq!(
+                ix.nominal_selfs,
+                !ix.selfs.is_empty() && !nominals.is_empty(),
+                "Index::patch_admits keeps the self restrictions of individuals"
+            );
+            ix.nominals = nominals;
+            ix.anonymous = anonymous;
+        }
         #[cfg(test)]
         if PATCH_MISS.with(|c| c.replace(false)) {
             return Err(Miss::Underflow);
         }
         // the accounting root that a build takes from the interner
         ix.numeric_ledger = it.ranges.ledger.clone();
-        Ok((old_len, changed))
+        Ok(Patched {
+            heads: old_len,
+            changed,
+            dead_nominals,
+        })
     }
 
     /// The live entries of the told, conjunction and existential arrays, which a build
