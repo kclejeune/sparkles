@@ -152,6 +152,15 @@ Roadmap items 1465, 1466, 1467 and 1576 follow the remaining at-most cost, a fix
 the kept replay, pruning in contexts that promote to the root and the unbounded cost of
 comparing waiting choices, which a constructed product raises from 1.74 ms to 844 ms.
 
+### Licence gates on export and publication
+
+Graph Store downloads, dumps, repository backup creation, Git exports and
+linked-data documents warn when the catalog cannot clear the exported data for
+redistribution. `--license-policy enforce` refuses these exports. Warned HTTP
+responses carry `Sparkles-License-Warning`, and offline commands print one warning
+to standard error. The administrator's NOTICE records the attribution and licence
+obligations.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in

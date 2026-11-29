@@ -40,7 +40,7 @@
 use crate::commit::{CommitInfo, rfc3339_ms};
 use crate::error::{Error, Result};
 use crate::store::wal::{self, Direct, DirectLog};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -131,6 +131,8 @@ pub(crate) struct Annotations {
     /// for a group commit fence
     len: u64,
     map: BTreeMap<u64, Annotation>,
+    source_manifests: BTreeSet<u64>,
+    saw_source_manifest: bool,
     /// compute change digests for new commits
     digests: bool,
     /// write records that fit in preallocated space through `O_DIRECT | O_DSYNC`
@@ -152,6 +154,8 @@ impl Annotations {
             tail: None,
             len: 0,
             map: BTreeMap::new(),
+            source_manifests: BTreeSet::new(),
+            saw_source_manifest: false,
             digests,
             direct: false,
             retired: 0,
@@ -237,11 +241,18 @@ impl Annotations {
             len = good as u64;
             tail = Some(Tail::new(f, &path, direct, len));
         }
+        let source_manifests: BTreeSet<u64> = map
+            .iter()
+            .filter(|(_, a)| crate::store::source_manifests::has_reference(a))
+            .map(|(&seq, _)| seq)
+            .collect();
         Ok(Annotations {
             path: Some(path),
             tail,
             len,
             map,
+            saw_source_manifest: !source_manifests.is_empty(),
+            source_manifests,
             digests,
             direct,
             retired: 0,
@@ -257,6 +268,33 @@ impl Annotations {
 
     pub fn get(&self, seq: u64) -> Option<&Annotation> {
         self.map.get(&seq)
+    }
+
+    pub(crate) fn has_source_manifest(&self, through: u64) -> bool {
+        self.source_manifests
+            .first()
+            .is_some_and(|&seq| seq <= through)
+    }
+
+    pub(crate) fn source_manifest_commits(&self, through: u64, limit: usize) -> Vec<u64> {
+        self.source_manifests
+            .range(..=through)
+            .rev()
+            .copied()
+            .take(limit)
+            .collect()
+    }
+
+    pub(crate) fn saw_source_manifest(&self) -> bool {
+        self.saw_source_manifest
+    }
+
+    fn remember(&mut self, seq: u64, annotation: Annotation) {
+        if crate::store::source_manifests::has_reference(&annotation) {
+            self.saw_source_manifest = true;
+            self.source_manifests.insert(seq);
+        }
+        self.map.insert(seq, annotation);
     }
 
     /// Record `a` for commit `seq` (the next commit, not yet durable) and, for a
@@ -275,7 +313,7 @@ impl Annotations {
             return Ok(None);
         }
         let Some(tail) = self.ensure_file(dataset_id)? else {
-            self.map.insert(seq, a);
+            self.remember(seq, a);
             return Ok(None);
         };
         let rec = encode_record(seq, &a);
@@ -283,7 +321,7 @@ impl Annotations {
         match tail.write(at, &rec, prealloc) {
             Ok(w) => {
                 self.len += rec.len() as u64;
-                self.map.insert(seq, a);
+                self.remember(seq, a);
                 Ok(Some(w))
             }
             Err(e) => {
@@ -316,7 +354,7 @@ impl Annotations {
             self.len += data.len() as u64;
             Queued { tail, at, data }
         });
-        self.map.insert(seq, a);
+        self.remember(seq, a);
         Ok(queued)
     }
 
@@ -399,6 +437,7 @@ impl Annotations {
         let Some(a) = self.map.remove(&seq) else {
             return Ok(());
         };
+        self.source_manifests.remove(&seq);
         if let Some(tail) = &self.tail {
             let n = encode_record(seq, &a).len() as u64;
             self.len -= n;
@@ -420,6 +459,7 @@ impl Annotations {
             ));
         }
         self.map = self.map.split_off(&cutoff);
+        self.source_manifests = self.source_manifests.split_off(&cutoff);
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -464,6 +504,7 @@ impl Annotations {
     pub fn forget_before(&mut self, seq: u64) {
         if self.path.is_none() {
             self.map = self.map.split_off(&seq);
+            self.source_manifests = self.source_manifests.split_off(&seq);
         }
     }
 }

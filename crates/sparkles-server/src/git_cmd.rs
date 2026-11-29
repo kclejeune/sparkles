@@ -1,5 +1,6 @@
 //! `sparkles git`: canonical git serialization and branch export (F25 Phases 1 & 2).
 
+use crate::resources::export::{self, DatasetCut, LocalArgs, Versions};
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use serde_json::json;
@@ -91,6 +92,8 @@ pub enum GitCmd {
         /// Output format: text or json
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+        #[command(flatten)]
+        license: LocalArgs,
     },
     /// Write a single dataset snapshot as a canonical git serialization directory
     WriteTree {
@@ -109,6 +112,8 @@ pub enum GitCmd {
         /// Output format: text or json
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+        #[command(flatten)]
+        license: LocalArgs,
     },
     /// Verify a canonical git serialization directory (manifest, paths, checksums, and RDF)
     Verify {
@@ -139,6 +144,7 @@ pub fn run(cmd: GitCmd, opts: StoreOptions) -> Result<()> {
             message,
             mapping,
             format,
+            license,
         } => {
             if !loc.join("CURRENT").is_file() {
                 bail!("{} is not a Sparkles database (no CURRENT)", loc.display());
@@ -158,7 +164,58 @@ pub fn run(cmd: GitCmd, opts: StoreOptions) -> Result<()> {
                 mapping_path: mapping,
                 ..GitExportOptions::default()
             };
-            let report = ds.export_git(&out, &export_opts)?;
+            let (resources, name) = license.catalog(&loc)?;
+            let catalog = export::read(&resources);
+            let report = sparkles::git::export::export_branch_to_git_checked(
+                &ds,
+                &out,
+                &export_opts,
+                |main, selected, commits| {
+                    let head = *commits.end();
+                    if !export::applies(catalog.as_deref(), &name, main, selected, head) {
+                        return Ok(());
+                    }
+                    let historical = *commits.start() != head || to_commit.is_some();
+                    for commit in commits {
+                        let mut snapshot = None;
+                        let mut includes = |graphs: export::Graphs<'_>| {
+                            let snap = if let Some(snap) = &snapshot {
+                                snap
+                            } else {
+                                let snap = if selected.head_commit().seq == commit {
+                                    selected.snapshot()
+                                } else {
+                                    main.snapshot_at_with_branch(
+                                        selected,
+                                        &At::Commit(commit),
+                                        &HistoryOptions::default(),
+                                    )?
+                                    .0
+                                };
+                                snapshot.insert(snap)
+                            };
+                            export::snapshot_coverage(snap, None, export::GraphSelection::All)(
+                                graphs,
+                            )
+                        };
+                        let cut = DatasetCut {
+                            name: &name,
+                            main,
+                            selected,
+                            commit,
+                            versions: if historical {
+                                Versions::Historical
+                            } else {
+                                Versions::Current
+                            },
+                        };
+                        if cut.blocked(&resources, catalog.as_deref(), &mut includes)? {
+                            return license.check(true);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
             match format {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 OutputFormat::Text => {
@@ -183,6 +240,7 @@ pub fn run(cmd: GitCmd, opts: StoreOptions) -> Result<()> {
             at,
             syntax,
             format,
+            license,
         } => {
             if !loc.join("CURRENT").is_file() {
                 bail!("{} is not a Sparkles database (no CURRENT)", loc.display());
@@ -197,7 +255,26 @@ pub fn run(cmd: GitCmd, opts: StoreOptions) -> Result<()> {
             };
             let (snap, resolved) =
                 main.branch_snapshot_at(branch_name, &selector, &HistoryOptions::default())?;
-            let prefixes = main.branch(branch_name)?.prefixes();
+            let selected = main.branch(branch_name)?;
+            let (resources, name) = license.catalog(&loc)?;
+            let catalog = export::read(&resources);
+            let cut = DatasetCut {
+                name: &name,
+                main: &main,
+                selected: &selected,
+                commit: snap.commit,
+                versions: if resolved.historical {
+                    Versions::Historical
+                } else {
+                    Versions::Current
+                },
+            };
+            license.check(cut.blocked(
+                &resources,
+                catalog.as_deref(),
+                &mut export::snapshot_coverage(&snap, None, export::GraphSelection::All),
+            )?)?;
+            let prefixes = selected.prefixes();
             let manifest = write_snapshot_git_tree(
                 snap.as_ref(),
                 &prefixes,

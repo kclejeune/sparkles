@@ -1669,9 +1669,19 @@ pub(crate) struct Catalog {
     /// the newest commit that may have changed the default graph: exact while the
     /// records reach back to it, otherwise the commit before the first record
     last_default: u64,
+    /// Retained commits that can break source provenance, in sequence order.
+    provenance_breaks: std::collections::VecDeque<u64>,
     /// test hook: appends to the file fail
     #[cfg(any(test, feature = "failpoints"))]
     pub(crate) fail_writes: bool,
+}
+
+fn breaks_provenance(commit: &CommitInfo) -> bool {
+    commit.reconstructed
+        || matches!(
+            commit.kind,
+            CommitKind::Merge | CommitKind::CherryPick | CommitKind::Revert
+        )
 }
 
 impl Catalog {
@@ -1684,6 +1694,10 @@ impl Catalog {
             pending: Vec::new(),
             ring: Some(ring.max(1)),
             last_default: root.seq,
+            provenance_breaks: breaks_provenance(&root)
+                .then_some(root.seq)
+                .into_iter()
+                .collect(),
             #[cfg(any(test, feature = "failpoints"))]
             fail_writes: false,
         }
@@ -1784,6 +1798,11 @@ impl Catalog {
             .rev()
             .find(|c| c.default_graph)
             .map_or(first.saturating_sub(1), |c| c.seq);
+        let provenance_breaks = records
+            .iter()
+            .filter(|commit| breaks_provenance(commit))
+            .map(|commit| commit.seq)
+            .collect();
         Ok(Catalog {
             path: Some(path.to_path_buf()),
             file: Some(file),
@@ -1792,6 +1811,7 @@ impl Catalog {
             pending: Vec::new(),
             ring: None,
             last_default,
+            provenance_breaks,
             #[cfg(any(test, feature = "failpoints"))]
             fail_writes: false,
         })
@@ -1812,12 +1832,22 @@ impl Catalog {
         if c.default_graph {
             self.last_default = c.seq;
         }
+        if breaks_provenance(&c) {
+            self.provenance_breaks.push_back(c.seq);
+        }
         self.records.push_back(c);
         if let Some(ring) = self.ring
             && self.records.len() > ring
         {
             self.records.pop_front();
             self.first += 1;
+            if self
+                .provenance_breaks
+                .front()
+                .is_some_and(|&seq| seq < self.first)
+            {
+                self.provenance_breaks.pop_front();
+            }
         }
         if self.file.is_some() {
             self.pending.push(c);
@@ -1908,6 +1938,22 @@ impl Catalog {
         (after + 1..=at).any(|s| self.get(s).is_none_or(|c| c.default_graph))
     }
 
+    pub(crate) fn latest_provenance_break(&self, after: u64, through: u64) -> Option<u64> {
+        if through <= after {
+            return None;
+        }
+        if self.get(through).is_none() {
+            return Some(through);
+        }
+        let index = self
+            .provenance_breaks
+            .partition_point(|&seq| seq <= through);
+        let retained = index.checked_sub(1).map(|i| self.provenance_breaks[i]);
+        retained
+            .or_else(|| self.first.checked_sub(1))
+            .filter(|&seq| seq > after)
+    }
+
     pub fn get(&self, seq: u64) -> Option<CommitInfo> {
         let i = seq.checked_sub(self.first)?;
         self.records.get(i as usize).copied()
@@ -1968,6 +2014,8 @@ impl Catalog {
             self.file = Some(OpenOptions::new().append(true).open(&path)?);
         }
         self.records.drain(..n as usize);
+        let breaks = self.provenance_breaks.partition_point(|&seq| seq < cutoff);
+        self.provenance_breaks.drain(..breaks);
         self.first = cutoff;
         Ok(n)
     }
@@ -2426,6 +2474,37 @@ mod tests {
             default_graph: false,
             unvalidated: true,
         }
+    }
+
+    #[test]
+    fn provenance_breaks_follow_the_cut_and_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commits.bin");
+        let id = uuid::Uuid::new_v4();
+        let root = sample_commit(0);
+        let mut catalog = Catalog::open(&path, id, root, &[]).unwrap();
+        catalog.append(CommitInfo {
+            kind: CommitKind::Merge,
+            ..sample_commit(1)
+        });
+        catalog.append(sample_commit(2));
+        catalog.append(CommitInfo {
+            reconstructed: true,
+            ..sample_commit(3)
+        });
+        let head = sample_commit(4);
+        catalog.append(head);
+        assert_eq!(catalog.latest_provenance_break(0, 2), Some(1));
+        assert_eq!(catalog.latest_provenance_break(0, 4), Some(3));
+        assert_eq!(catalog.latest_provenance_break(3, 4), None);
+
+        assert_eq!(catalog.prune_before(2).unwrap(), 2);
+        assert_eq!(catalog.latest_provenance_break(0, 2), Some(1));
+        assert_eq!(catalog.latest_provenance_break(1, 2), None);
+        drop(catalog);
+        let catalog = Catalog::open(&path, id, head, &[]).unwrap();
+        assert_eq!(catalog.latest_provenance_break(0, 4), Some(3));
+        assert_eq!(catalog.latest_provenance_break(1, 2), None);
     }
 
     #[test]

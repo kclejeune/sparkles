@@ -26,6 +26,7 @@ struct Opts {
     #[cfg(feature = "auth")]
     auth: bool,
     read_only: bool,
+    license_policy: crate::resources::license::Policy,
     /// `repositories.json` entries
     repos: Vec<J>,
     /// a backup config file (loaded without the checks of `BackupState::new`)
@@ -93,6 +94,7 @@ fn server(o: Opts) -> Srv {
     let mut st =
         AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
     st.read_only = o.read_only;
+    st.license_policy = o.license_policy;
     if let Some(m) = o.min_free_disk {
         st.limits.min_free_disk_bytes = Some(m);
     }
@@ -1279,6 +1281,69 @@ async fn e2e_backup_restore_delete_and_metrics() {
     };
     for op in ["put", "get", "head", "list", "delete"] {
         assert!(requests(op) > 0, "no {op} requests counted in\n{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repository_backup_applies_licence_policy_before_upload() {
+    use crate::resources::export::{REFUSED_CODE, WARNING_CODE, WARNING_HEADER};
+    use crate::resources::license::Policy;
+    for (policy, terms) in [
+        (Policy::Warn, "CC-BY-NC-4.0"),
+        (Policy::Enforce, "CC-BY-NC-4.0"),
+        (Policy::Enforce, "CC0-1.0"),
+    ] {
+        let s = server(Opts {
+            license_policy: policy,
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let repo = post(
+            &s.app,
+            "/$/repositories",
+            json!({"name": "local", "type": "fs", "path": dir.path()}),
+        )
+        .await;
+        assert_eq!(repo.status, StatusCode::CREATED, "{}", repo.body);
+        let registered = post(
+            &s.app,
+            "/$/resources",
+            json!({
+                "id": "backup-data", "kind": "dataset", "title": "Backup licence fixture",
+                "dataset": "ds", "license": terms,
+            }),
+        )
+        .await;
+        assert_eq!(
+            registered.status,
+            StatusCode::CREATED,
+            "{}",
+            registered.body
+        );
+        let backup = post(
+            &s.app,
+            "/$/backups/ds",
+            json!({"repository": "local", "name": "b1"}),
+        )
+        .await;
+        if policy == Policy::Enforce && terms == "CC-BY-NC-4.0" {
+            expect(&backup, StatusCode::FORBIDDEN, REFUSED_CODE);
+            assert_eq!(
+                get(&s.app, "/$/backups/ds/local/b1").await.status,
+                StatusCode::NOT_FOUND
+            );
+        } else {
+            assert_eq!(backup.status, StatusCode::ACCEPTED, "{}", backup.body);
+            assert_eq!(
+                backup
+                    .headers
+                    .get(WARNING_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+                (policy == Policy::Warn).then_some(WARNING_CODE)
+            );
+            let task = wait_task(&s.st, backup.body["id"].as_str().unwrap()).await;
+            assert_eq!(task.state, "done", "{:?}", task.message);
+        }
     }
 }
 

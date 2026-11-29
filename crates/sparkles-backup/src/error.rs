@@ -16,6 +16,8 @@ pub enum Code {
     InvalidSchedule,
     /// the server is `--read-only` (403)
     ServerReadOnly,
+    /// The dataset's licence policy refused redistribution (403).
+    LicensePolicyRefused,
     NoSuchRepository,
     NoSuchBackup,
     NoSuchPolicy,
@@ -80,12 +82,13 @@ pub enum Code {
 }
 
 impl Code {
-    pub const ALL: [Code; 40] = [
+    pub const ALL: [Code; 41] = [
         Code::InvalidName,
         Code::InvalidConfig,
         Code::InvalidRequest,
         Code::InvalidSchedule,
         Code::ServerReadOnly,
+        Code::LicensePolicyRefused,
         Code::NoSuchRepository,
         Code::NoSuchBackup,
         Code::NoSuchPolicy,
@@ -130,6 +133,7 @@ impl Code {
             Code::InvalidRequest => "invalid-request",
             Code::InvalidSchedule => "invalid-schedule",
             Code::ServerReadOnly => "server-read-only",
+            Code::LicensePolicyRefused => "license-policy-refused",
             Code::NoSuchRepository => "no-such-repository",
             Code::NoSuchBackup => "no-such-backup",
             Code::NoSuchPolicy => "no-such-policy",
@@ -173,7 +177,7 @@ impl Code {
         match self {
             Code::InvalidName | Code::InvalidConfig | Code::InvalidRequest => 400,
             Code::InvalidSchedule => 400,
-            Code::ServerReadOnly => 403,
+            Code::ServerReadOnly | Code::LicensePolicyRefused => 403,
             Code::NoSuchRepository | Code::NoSuchBackup | Code::NoSuchPolicy => 404,
             Code::RepositoryExists
             | Code::PolicyExists

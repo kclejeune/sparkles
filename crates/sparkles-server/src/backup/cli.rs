@@ -372,6 +372,8 @@ pub enum BackupCmd {
         config: ConfigArg,
         #[command(flatten)]
         out: OutputArg,
+        #[command(flatten)]
+        license: crate::resources::export::LocalArgs,
     },
     /// List a repository's backups, newest first
     List {
@@ -479,6 +481,9 @@ pub enum PolicyCmd {
         /// Data directory of a stopped server
         #[arg(long, alias = "data-dir", value_name = "DIR")]
         data: PathBuf,
+        /// What to do when catalog data cannot be cleared for redistribution
+        #[arg(long, value_enum, default_value_t = crate::resources::license::Policy::Warn)]
+        license_policy: crate::resources::license::Policy,
     },
     /// A policy's backups in its repository, by run, with the retention verdicts
     History { policy: String },
@@ -1545,7 +1550,8 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             dataset,
             config,
             out,
-        } => create(&loc, &repo, name, note, dataset, &config, &out),
+            license,
+        } => create(&loc, &repo, name, note, dataset, &config, &out, &license),
         BackupCmd::List {
             repo,
             dataset,
@@ -1781,6 +1787,7 @@ fn reasoning_file(root: &Path, seq: u64) -> Option<(String, Vec<u8>)> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create(
     loc: &Path,
     repo: &str,
@@ -1789,7 +1796,11 @@ fn create(
     dataset: Option<String>,
     config: &ConfigArg,
     out: &OutputArg,
+    license: &crate::resources::export::LocalArgs,
 ) -> Result<()> {
+    use crate::resources::export::{self, DatasetCut, Versions};
+    let (resources, catalog_name) = license.catalog(loc)?;
+    let catalog = export::read(&resources);
     let dataset = match dataset {
         Some(d) => d,
         None => std::path::absolute(loc)?
@@ -1810,16 +1821,34 @@ fn create(
     }
     let cfg = resolve(repo, config)?;
     let cli = Cli::new()?;
-    let r = cli.open_forbidden(&cfg, true, &[loc.to_path_buf()])?;
     // opens the database (the "in use by another process" error while a server has it)
-    let src = Source::from_closed_branch(
+    let src = Source::from_closed_branch_checked(
         loc,
         crate::branch_cmd::branch().unwrap_or("main"),
         &sparkles::store::MemoryCaptureOptions {
             cancel: Some(cli.ctl().cancel.clone()),
             ..Default::default()
         },
+        |main, selected, commit| {
+            let cut = DatasetCut {
+                name: &catalog_name,
+                main,
+                selected,
+                commit,
+                versions: Versions::Historical,
+            };
+            let blocked = cut.backup(&resources, catalog.as_deref())?;
+            if blocked && license.license_policy == crate::resources::license::Policy::Enforce {
+                return Err(sparkles_backup::BackupError::new(
+                    sparkles_backup::Code::LicensePolicyRefused,
+                    format!("{}: {}", export::REFUSED_CODE, export::MESSAGE),
+                ));
+            }
+            license.check(blocked)?;
+            Ok(())
+        },
     )?;
+    let r = cli.open_forbidden(&cfg, true, &[loc.to_path_buf()])?;
     let branch_root = src
         .branch
         .as_ref()
@@ -2059,7 +2088,12 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
             }
             Ok(())
         }
-        PolicyCmd::Run { policy: name, data } => {
+        PolicyCmd::Run {
+            policy: name,
+            data,
+            license_policy,
+        } => {
+            use crate::resources::{Resources, export, license::Policy};
             if c.keys()?.is_some() {
                 bail!(
                     "repository key overrides are unavailable for policy run; use offline repository commands"
@@ -2179,7 +2213,42 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
                         ))
                     })?);
                     ctl.check()?;
-                    Ok(catalog.run_policy_in(&p, repository, &ctl)?)
+                    let resources = Resources::at_dir(&data);
+                    let license_catalog = export::read(&resources);
+                    let announced = AtomicBool::new(false);
+                    Ok(catalog.run_policy_in_checked(
+                        &p,
+                        repository,
+                        &ctl,
+                        |dataset, store, commit| {
+                            let cut = export::DatasetCut {
+                                name: dataset,
+                                main: store,
+                                selected: store,
+                                commit,
+                                versions: export::Versions::Historical,
+                            };
+                            if !cut.backup(&resources, license_catalog.as_deref())? {
+                                return Ok(());
+                            }
+                            if license_policy == Policy::Enforce {
+                                if !announced.swap(true, Ordering::Relaxed) {
+                                    eprintln!(
+                                        "error [{}]: {}",
+                                        export::REFUSED_CODE,
+                                        export::MESSAGE
+                                    );
+                                }
+                                return Err(sparkles::backup::error(
+                                    sparkles_backup::BackupError::new(
+                                        sparkles_backup::Code::LicensePolicyRefused,
+                                        format!("{}: {}", export::REFUSED_CODE, export::MESSAGE),
+                                    ),
+                                ));
+                            }
+                            export::cli(license_policy, !announced.swap(true, Ordering::Relaxed))
+                        },
+                    )?)
                 })();
                 let _ = send.send(result);
             });

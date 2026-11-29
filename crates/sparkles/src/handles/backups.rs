@@ -35,6 +35,20 @@ impl Backups<'_> {
         tmp: &std::path::Path,
         captured: impl FnOnce(&crate::store::BackupCapture),
     ) -> Result<BackupSummary> {
+        self.create_checked_with(opts, ctl, tmp, |cap| {
+            captured(cap);
+            Ok(())
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn create_checked_with(
+        &self,
+        opts: &crate::backup::CreateOptions,
+        ctl: &Control,
+        tmp: &std::path::Path,
+        check: impl FnOnce(&crate::store::BackupCapture) -> Result<()>,
+    ) -> Result<BackupSummary> {
         ctl.check()?;
         let memory = self.ds.store().root().is_none();
         if memory {
@@ -79,7 +93,7 @@ impl Backups<'_> {
                 &mut capture_metadata,
             )?
         };
-        captured(&cap);
+        check(&cap)?;
         let mut extra = opts.extra.clone();
         if let Some(pending) = pending
             && let Some(bytes) = pending.backup_bytes()?

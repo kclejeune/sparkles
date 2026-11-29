@@ -14,7 +14,7 @@ use sparkles::guard::{CommitIntent, WriteOptions};
 use sparkles::io::{RdfSyntax, Source, SourceData};
 use sparkles::outbound::OutboundPolicy;
 use sparkles::store::{ReplaceTarget, Store};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, Read, Write};
@@ -31,6 +31,91 @@ const DOWNLOAD_TIME: Duration = Duration::from_secs(6 * 3600);
 const MAX_MANIFEST_BYTES: usize = 4 << 20;
 const MAX_MEMORY_MANIFESTS: usize = 128;
 const MAX_MEMORY_BYTES: usize = 16 << 20;
+const MAX_EXPORT_CACHE_BYTES: usize = 8 << 20;
+
+/// Compact per-graph pin summary decoded from a verified load manifest.
+pub(super) struct ExportManifest {
+    pub graphs: Vec<(String, Vec<Pin>)>,
+}
+
+struct CachedExportManifest {
+    digest: String,
+    bytes: usize,
+    manifest: Arc<ExportManifest>,
+}
+
+#[derive(Default)]
+pub(super) struct ExportManifestCache {
+    entries: BTreeMap<(Uuid, u64), CachedExportManifest>,
+    order: VecDeque<(Uuid, u64)>,
+    total_bytes: usize,
+}
+
+impl ExportManifestCache {
+    fn get(&self, key: &(Uuid, u64), digest: &str) -> Option<Arc<ExportManifest>> {
+        self.entries
+            .get(key)
+            .filter(|entry| entry.digest == digest)
+            .map(|entry| entry.manifest.clone())
+    }
+
+    fn insert(&mut self, key: (Uuid, u64), digest: String, manifest: Arc<ExportManifest>) {
+        let bytes = Self::entry_bytes(&digest, &manifest);
+        if bytes > MAX_EXPORT_CACHE_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        while self
+            .total_bytes
+            .checked_add(bytes)
+            .is_none_or(|total| total > MAX_EXPORT_CACHE_BYTES)
+        {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        if self
+            .total_bytes
+            .checked_add(bytes)
+            .is_none_or(|total| total > MAX_EXPORT_CACHE_BYTES)
+        {
+            return;
+        }
+        self.total_bytes += bytes;
+        self.order.push_back(key);
+        self.entries.insert(
+            key,
+            CachedExportManifest {
+                digest,
+                bytes,
+                manifest,
+            },
+        );
+    }
+
+    fn entry_bytes(digest: &str, manifest: &ExportManifest) -> usize {
+        let mut total = std::mem::size_of::<CachedExportManifest>()
+            + std::mem::size_of::<ExportManifest>()
+            + digest.len();
+        for (graph, pins) in &manifest.graphs {
+            total = total
+                .saturating_add(std::mem::size_of::<(String, Vec<Pin>)>())
+                .saturating_add(graph.len());
+            for pin in pins {
+                total = total
+                    .saturating_add(std::mem::size_of::<Pin>())
+                    .saturating_add(pin.resource.len())
+                    .saturating_add(pin.version.len());
+            }
+        }
+        total
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -120,6 +205,14 @@ pub(crate) fn read(st: &AppState, ds: &Dataset, seq: u64) -> ApiResult<Manifest>
     if seq > store.head_commit().seq {
         return Err(missing(seq));
     }
+    read_manifest(&st.resources, store, seq)
+}
+
+pub(super) fn read_manifest(
+    resources: &super::Resources,
+    store: &Store,
+    seq: u64,
+) -> ApiResult<Manifest> {
     let annotation = store.annotation(seq).ok_or_else(|| missing(seq))?;
     let digest = annotation
         .message
@@ -134,7 +227,7 @@ pub(crate) fn read(st: &AppState, ds: &Dataset, seq: u64) -> ApiResult<Manifest>
             .map_err(unreadable)?;
         bytes
     } else {
-        st.resources
+        resources
             .loads
             .records
             .lock()
@@ -150,6 +243,50 @@ pub(crate) fn read(st: &AppState, ds: &Dataset, seq: u64) -> ApiResult<Manifest>
         return Err(missing(seq));
     }
     Ok(manifest)
+}
+
+pub(super) fn read_manifest_for_export(
+    resources: &super::Resources,
+    store: &Store,
+    seq: u64,
+) -> ApiResult<Arc<ExportManifest>> {
+    let annotation = store.annotation(seq).ok_or_else(|| missing(seq))?;
+    let digest = annotation
+        .message
+        .as_deref()
+        .and_then(|message| message.strip_prefix(ANNOTATION))
+        .ok_or_else(|| missing(seq))?;
+    let key = (store.dataset_id(), seq);
+    if let Some(cached) = resources.manifest_cache.lock().get(&key, digest) {
+        return Ok(cached);
+    }
+    let mut manifest = read_manifest(resources, store, seq)?;
+    let files = &mut manifest.plan.files;
+    if !files.is_sorted_by(|a, b| a.graph <= b.graph) {
+        files.sort_unstable_by(|a, b| a.graph.cmp(&b.graph));
+    }
+    let mut graphs = Vec::new();
+    for group in files.chunk_by(|a, b| a.graph == b.graph) {
+        let mut pins: Vec<Pin> = group.iter().map(|f| f.source.clone()).collect();
+        pins.sort();
+        pins.dedup();
+        graphs.push((group[0].graph.clone(), pins));
+    }
+    let summary = Arc::new(ExportManifest { graphs });
+    resources
+        .manifest_cache
+        .lock()
+        .insert(key, digest.to_owned(), summary.clone());
+    Ok(summary)
+}
+
+pub(super) fn has_manifests(store: &Store) -> std::io::Result<bool> {
+    if store.saw_source_manifest() {
+        return Ok(true);
+    }
+    store
+        .root()
+        .map_or(Ok(false), |root| root.join(DIRECTORY).try_exists())
 }
 
 fn forbidden(message: &str) -> crate::http::ApiError {

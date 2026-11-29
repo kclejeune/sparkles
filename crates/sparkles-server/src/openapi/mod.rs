@@ -855,6 +855,14 @@ fn parameters() -> Map<String, J> {
         ),
     );
     put(
+        "licensePolicy",
+        h(
+            "Sparkles-License-Policy",
+            json!({ "type": "string", "enum": ["enforce"] }),
+            "Request enforcement on a Graph Store read. The header cannot relax the server's policy.",
+        ),
+    );
+    put(
         "ifMatch",
         h(
             "If-Match",

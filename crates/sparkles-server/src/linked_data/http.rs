@@ -194,10 +194,14 @@ struct RenderedDocument {
     resolved_history: Option<Resolved>,
     iri_pinned_version: bool,
     memory_charge: MemoryCharge,
+    license_warning: super::Warning,
 }
 
 enum RenderedOutcome {
-    Redirect { iri: String },
+    Redirect {
+        iri: String,
+        license_warning: super::Warning,
+    },
     Document(RenderedDocument),
 }
 
@@ -267,7 +271,7 @@ fn build_document_response(
         h.insert(header::LINK, v);
     }
 
-    resp
+    doc.license_warning.response(resp)
 }
 
 async fn handle_lookup(
@@ -344,7 +348,13 @@ async fn handle_lookup(
             grant,
             redirect_slash,
         )? {
-            LookupOutcome::Redirect { iri } => Ok(RenderedOutcome::Redirect { iri }),
+            LookupOutcome::Redirect {
+                iri,
+                license_warning,
+            } => Ok(RenderedOutcome::Redirect {
+                iri,
+                license_warning,
+            }),
             LookupOutcome::Document(mut desc) => {
                 // Serialize RDF or render HTML on the blocking thread while `desc`
                 // charges the output buffer against the shared request memory budget and
@@ -376,6 +386,7 @@ async fn handle_lookup(
                     mut memory_charge,
                     retained_triples_bytes,
                     retained_snapshot_bytes,
+                    license_warning,
                     ..
                 } = *desc;
                 drop(triples);
@@ -389,6 +400,7 @@ async fn handle_lookup(
                     resolved_history,
                     iri_pinned_version,
                     memory_charge,
+                    license_warning,
                 }))
             }
         }
@@ -396,7 +408,10 @@ async fn handle_lookup(
     .await?;
 
     match rendered {
-        RenderedOutcome::Redirect { iri } => {
+        RenderedOutcome::Redirect {
+            iri,
+            license_warning,
+        } => {
             let location = html::doc_url(
                 &iri,
                 format,
@@ -410,7 +425,7 @@ async fn handle_lookup(
                 h.insert(header::LOCATION, v);
             }
             h.insert(header::VARY, HeaderValue::from_static("Accept"));
-            Ok(resp)
+            Ok(license_warning.response(resp))
         }
         RenderedOutcome::Document(doc) => Ok(build_document_response(
             doc,
@@ -676,7 +691,17 @@ async fn resource_document(
         if !terms.visible {
             return Err(not_found());
         }
-        documentation(read, &resource.input.title, &terms, focus, download)
+        if focus.is_some_and(|iri| !terms.entries.contains_key(iri)) {
+            return Err(not_found());
+        }
+        let warning = read.documentation_license(Some(&catalog), Some(resource), focus, &terms)?;
+        Ok(warning.response(documentation(
+            read,
+            &resource.input.title,
+            &terms,
+            focus,
+            download,
+        )?))
     })
     .await
 }
@@ -691,12 +716,17 @@ async fn ontology_document(
         let params = Params::from_query(&uri);
         let (focus, download) = doc_options(&params)?;
         let terms = read.dataset_terms(&name)?;
+        if focus.is_some_and(|iri| !terms.entries.contains_key(iri)) {
+            return Err(not_found());
+        }
+        let catalog = super::export::read(&read.st.resources);
+        let warning = read.documentation_license(catalog.as_deref(), None, focus, &terms)?;
         let title = terms
             .ontology_iri
             .as_deref()
             .and_then(|iri| terms.entries.get(iri).map(|term| term.label(iri, None)))
             .unwrap_or(&name);
-        documentation(read, title, &terms, focus, download)
+        Ok(warning.response(documentation(read, title, &terms, focus, download)?))
     })
     .await
 }
@@ -721,9 +751,6 @@ fn documentation(
     focus: Option<&str>,
     download: bool,
 ) -> ApiResult {
-    if focus.is_some_and(|iri| !terms.entries.contains_key(iri)) {
-        return Err(not_found());
-    }
     let mut charge = read.output_charge()?;
     let mut output = html::HtmlWriter::new(read.st.limits.max_result_bytes, &mut charge);
     docs::render(&mut output, &read.control, title, terms, focus, download)?;

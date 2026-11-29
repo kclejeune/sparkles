@@ -157,6 +157,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         header::HeaderName::from_static(changes::SPARKLES_CHANGES_NEXT),
         header::HeaderName::from_static(queries::SPARKLES_QUERY_VERSION),
         header::HeaderName::from_static(describe::SPARKLES_DESCRIBE_TRUNCATED),
+        header::HeaderName::from_static(crate::resources::export::WARNING_HEADER),
         header::CONTENT_LOCATION,
         header::VARY,
         header::LINK,
@@ -3717,6 +3718,7 @@ async fn gsp_on(
     }
     match method {
         Method::GET | Method::HEAD => {
+            use crate::resources::export::{self, DatasetCut, Versions};
             let quads = matches!(target, Target::Dataset);
             let fmt = rdf_format(&params, &headers, quads);
             let head = method == Method::HEAD;
@@ -3747,7 +3749,10 @@ async fn gsp_on(
             if hidden(&view, &target) && !target_is_guarded(&target) {
                 return Err(missing(&target));
             }
-            let (snap, what, resolved, view) = blocking({
+            let policy = export::requested_policy(st.license_policy, &headers);
+            let (cancel, _cancel_guard) = cancel_on_drop();
+            let (snap, what, resolved, view, warning) = blocking({
+                let st = st.clone();
                 let ds = ds.clone();
                 let read_view = view.clone();
                 move || {
@@ -3780,7 +3785,45 @@ async fn gsp_on(
                         Target::Union => Export::Union,
                         Target::Dataset => Export::Dataset,
                     };
-                    Ok((snap, what, resolved, view))
+                    let main = ds.main();
+                    let cut = DatasetCut {
+                        name: &ds.name,
+                        main: &main.as_deref().unwrap_or(&ds).store,
+                        selected: &ds.store,
+                        commit: snap.commit,
+                        versions: if resolved.as_ref().is_some_and(|r| r.historical) {
+                            Versions::Historical
+                        } else {
+                            Versions::Current
+                        },
+                    };
+                    let selected = match &what {
+                        Export::Graph(target) => {
+                            export::GraphSelection::Only(std::slice::from_ref(target))
+                        }
+                        Export::Union => export::GraphSelection::Named,
+                        Export::Dataset => export::GraphSelection::All,
+                    };
+                    let target_graphs =
+                        export::selection_graph_count(&snap, view.as_deref(), selected)?;
+                    let control = export::CheckControl {
+                        cancel: Some(&cancel),
+                        deadline: opts
+                            .deadline
+                            .or_else(|| opts.timeout.map(|t| std::time::Instant::now() + t)),
+                    };
+                    let mut includes = export::snapshot_coverage(&snap, view.as_deref(), selected);
+                    let catalog = export::read(&st.resources);
+                    let blocked = cut.blocked_with(
+                        &st.resources,
+                        catalog.as_deref(),
+                        &mut includes,
+                        target_graphs,
+                        control,
+                    )?;
+                    let warning = export::http(policy, blocked, "graph-store")?;
+                    drop(includes);
+                    Ok((snap, what, resolved, view, warning))
                 }
             })
             .await?;
@@ -3810,7 +3853,11 @@ async fn gsp_on(
                     response
                 }
             };
-            let resp = with_commit(conditional::with_etag(resp, &tag, negotiated), &ds, seq);
+            let mut resp = with_commit(conditional::with_etag(resp, &tag, negotiated), &ds, seq);
+            resp.headers_mut().append(
+                header::VARY,
+                header::HeaderValue::from_static(export::POLICY_HEADER),
+            );
             let resp = match (&resolved, datetime) {
                 (Some(r), Some(_)) => history::memento_headers(resp, r, &uri),
                 (None, _) => {
@@ -3823,7 +3870,7 @@ async fn gsp_on(
                 }
                 (Some(_), None) => history::history_headers(resp, resolved.as_ref(), &uri),
             };
-            Ok(report.attach(resp))
+            Ok(report.attach(warning.response(resp)))
         }
         // a CSV or TSV table, mapped into the graph (F19 §2.3)
         Method::PUT | Method::POST | Method::DELETE
@@ -5281,6 +5328,7 @@ impl<W: std::io::Write> std::io::Write for GuardedFile<W> {
 /// One per dataset at a time; `507` when the data directory's file system keeps less
 /// than `--min-free-disk-mb` free, and the task fails once writing would go below it.
 pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiResult {
+    use crate::resources::export::{self, DatasetCut, Versions};
     use sparkles::codec::{Codec, Level};
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
@@ -5289,20 +5337,48 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
         None => Codec::dump_default(),
     };
     let level = backup_level(codec, params.get("level"))?.map(Level);
-    // a past state: resolved (and checked readable) before the task starts
-    let at = match history::at_param(&params)? {
-        Some(a) => {
-            let ds = ds.clone();
-            Some(
-                blocking(move || {
-                    let (_, r) = ds.store.snapshot_at(&a, &Default::default())?;
-                    Ok(sparkles::history::At::Commit(r.commit.seq))
-                })
-                .await?,
-            )
+    let at = history::at_param(&params)?;
+    let (cancel, _cancel_guard) = cancel_on_drop();
+    let (snap, historical, warning) = blocking({
+        let st = st.clone();
+        let ds = ds.clone();
+        move || {
+            let opts = query_options(&st, &ds, &params);
+            let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
+            let main = ds.main();
+            let cut = DatasetCut {
+                name: &ds.name,
+                main: &main.as_deref().unwrap_or(&ds).store,
+                selected: &ds.store,
+                commit: snap.commit,
+                versions: if resolved.as_ref().is_some_and(|r| r.historical) {
+                    Versions::Historical
+                } else {
+                    Versions::Current
+                },
+            };
+            let control = export::CheckControl {
+                cancel: Some(&cancel),
+                deadline: opts
+                    .deadline
+                    .or_else(|| opts.timeout.map(|t| std::time::Instant::now() + t)),
+            };
+            let catalog = export::read(&st.resources);
+            let blocked = cut.blocked_with(
+                &st.resources,
+                catalog.as_deref(),
+                &mut export::snapshot_coverage(&snap, None, export::GraphSelection::All),
+                None,
+                control,
+            )?;
+            Ok((
+                snap,
+                at.is_some(),
+                export::http(st.license_policy, blocked, "backup-nquads")?,
+            ))
         }
-        None => None,
-    };
+    })
+    .await?;
     task_start_check(&st, Some("backup"), &name)?;
     let dir = st.data_dir.join("backups");
     let reserve = st.limits.min_free_disk_bytes;
@@ -5331,9 +5407,10 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
         let t = std::time::Instant::now();
         std::fs::create_dir_all(&dir)?;
         let ts = sparkles::builder::now_rfc3339().replace(':', "-");
-        let at_part = match &at {
-            Some(sparkles::history::At::Commit(n)) => format!("_commit-{n}"),
-            _ => String::new(),
+        let at_part = if historical {
+            format!("_commit-{}", snap.commit)
+        } else {
+            String::new()
         };
         let path = dir.join(format!("{}_{ts}{at_part}.nq{}", ds.name, codec.extension()));
         // written under a temporary name, so a failed backup leaves no partial file
@@ -5349,10 +5426,7 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
         };
         let written = (|| -> sparkles::Result<()> {
             let mut w = codec.writer(out, level, threads)?;
-            match &at {
-                Some(a) => ds.store.dump_nquads_at(a, &mut w)?,
-                None => ds.store.dump_nquads(&mut w)?,
-            };
+            sparkles::store::dump_snapshot(&snap.without_cache_fill(), &mut w)?;
             w.finish()?;
             Ok(())
         })();
@@ -5368,7 +5442,7 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
             t.elapsed().as_secs_f64()
         ))
     });
-    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    Ok(warning.response((StatusCode::ACCEPTED, Json(task)).into_response()))
 }
 
 #[cfg(feature = "reasoning")]

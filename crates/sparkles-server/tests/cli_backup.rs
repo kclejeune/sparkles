@@ -1485,6 +1485,84 @@ fn offline_policy_run_backs_up_selected_datasets_and_skips_unchanged() {
 }
 
 #[test]
+fn offline_policy_runs_apply_the_licence_gate_to_each_capture() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("catalog");
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        for dataset in ["first", "second"] {
+            catalog
+                .create(dataset, &Default::default())
+                .unwrap()
+                .update("INSERT DATA { <urn:s> <urn:p> 1 }")
+                .unwrap();
+        }
+    }
+    let config = h.join("backup.toml");
+    let repo = h.join("repo");
+    std::fs::write(&config, format!(
+        "version=1\n[repositories.local]\ntype='fs'\npath='{}'\n[policies.manual]\nrepository='local'\ndatasets=['*']\nschedule='every 1h'\nskip_unchanged=false\n",
+        repo.display(),
+    )).unwrap();
+    let license = |terms| {
+        let stamp = serde_json::json!({"by": "test", "at": "2026-01-01T00:00:00Z"});
+        let resources = ["first", "second"].map(|dataset| {
+            serde_json::json!({
+                "id": dataset, "kind": "dataset", "title": dataset, "dataset": dataset,
+                "license": terms, "created": stamp, "modified": stamp,
+            })
+        });
+        std::fs::write(
+            data.join("resources.json"),
+            serde_json::json!({"format": 1, "resources": resources}).to_string(),
+        )
+        .unwrap();
+    };
+    let run = |policy, exit| {
+        expect(
+            h,
+            &[
+                "backup",
+                "policy",
+                "run",
+                "manual",
+                "--data",
+                s(&data),
+                "--backup-config",
+                s(&config),
+                "--license-policy",
+                policy,
+                "--json",
+            ],
+            exit,
+        )
+    };
+    license("CC-BY-NC-4.0");
+    let refused = run("enforce", 1);
+    assert!(
+        json_of(&refused)["datasets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| {
+                d["result"] == "failed"
+                    && d["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("license-policy-refused")
+            })
+    );
+    let warned = run("warn", 0);
+    assert_eq!(stderr(&warned).matches("license-policy-warning").count(), 1);
+    assert_eq!(json_of(&warned)["result"], "ok");
+    license("CC0-1.0");
+    let allowed = run("enforce", 0);
+    assert_eq!(json_of(&allowed)["result"], "ok");
+    assert!(!stderr(&allowed).contains("license-policy-"));
+}
+
+#[test]
 fn offline_policy_run_rejects_missing_catalog_and_reports_backup_failures() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();

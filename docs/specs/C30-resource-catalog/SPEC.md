@@ -124,7 +124,8 @@ route.
 
 Obligations propagate through references. The obligations of a version are its own
 licence and, transitively, the licences of the versions it imports. Each graph of a
-dataset version adds the obligations of its source versions. The class of a graph is the
+dataset version adds the obligations of its source versions. The dataset's own
+obligations apply to every graph, including the default graph. The class of a graph is the
 most restrictive class among its obligations, in the order open, attribution,
 share-alike, restricted and unknown. `GET /$/resources/{id}/license` reports the
 obligations of a version for each graph, whether the data is redistributable and the
@@ -134,9 +135,38 @@ text, with each licence, its attribution, its URL and the graphs it covers.
 The gate is `serve --license-policy`, which is `warn` by default. Under `warn`, a version
 that is not redistributable gets the verdict `warn`. Only `enforce`, which the operator
 sets explicitly, gives the verdict `refuse`. A restricted resource without acceptance is
-always reported. The export and publication surfaces apply this verdict in item 525,
-since the dump, Graph Store downloads, shared backups, git export in item 460 and
-linked-data publication in item 461 each need their own refusal.
+always reported. Acceptance permits a restricted source to be loaded. Its
+redistribution verdict remains restricted. Open, attribution and share-alike records
+allow redistribution with their recorded obligations. Attribution text is optional
+in the catalog and, when supplied, appears in the administrator's NOTICE.
+
+The gate covers Graph Store downloads, N-Quads dumps, repository backup creation,
+Git export and canonical tree writes, hosted IRI negotiation, and ontology and resource
+HTML documentation and static export. HTTP responses in warn mode carry
+`Sparkles-License-Warning: license-policy-warning`. Enforce mode answers
+`403` with code `license-policy-refused`. The response gives no catalog identifiers.
+Offline commands accept the same two policies and write one warning to standard error.
+A Graph Store client can request enforcement with `Sparkles-License-Policy: enforce`.
+Backup policy runs apply the verdict to each dataset they capture.
+
+Read routes apply permissions before checking the data they can send. They combine
+matching catalog declarations with pins from the latest verified whole-graph source
+replacement at the selected snapshot. A later load of another graph leaves those pins
+in force. A fork uses its ancestor cut from main, and a branch that merges or replays
+after its fork checks retained main manifests through main's head. At a merge or replay,
+any graph with a retained source manifest at or before the break has unknown provenance
+until a new verified replacement settles it. Read routes need a verified manifest to
+attribute source terms to a graph. If pruning or in-memory commit-ring eviction removes the commit annotation, the gate
+can still apply catalog declarations, and item 1391 tracks retaining source provenance
+past pruning. If a retained manifest sidecar is unreadable before the selected graphs are
+settled, the server logs a warning and fails closed on unresolved visible data instead of
+falling back to an older manifest. Per-commit Git exports check the selected range.
+Repository backup creation also checks older source manifests because a backup can
+carry earlier data and source records.
+
+Catalog search and the OLS4 JSON discovery routes follow item 1470. Offline
+repository-to-repository copies follow item 1471. Those copies currently check neither
+catalog declarations nor Phase 2 manifests retained inside a backup.
 
 ### Description in DCAT 3, PROV-O, SPDX, VANN and VoID
 
@@ -209,9 +239,11 @@ format test writes a file of format 2 and checks that every route refuses it and
 the file is unchanged. The OpenAPI description, the generated client types and
 `api-compat.py --check-manifest` cover the new routes.
 
-The phase meets the third acceptance gate for the verdict. Licence verdicts warn by
-default and refuse only under `--license-policy enforce`, and the surfaces that act on
-the verdict are item 525. The first two gates need the source store and stay open.
+The phase meets the third acceptance gate for the verdict. Item 525 adds router and
+CLI coverage for warning, refusal and permissive data. The tests also check that a
+graph outside the authorized response cannot affect the verdict, and that an earlier
+source remains relevant on a fork and in an exported history. The first two gates
+need the source store and stay open.
 
 ## Phase 2: verified source loads and vocabulary policies
 
@@ -336,13 +368,17 @@ The model, the licences, the propagation of obligations, the NOTICE, the DCAT
 description, the vocabulary header read and the prefix install follow the plan above.
 The header read runs through `CallerContext::read_options`, so it meets the server's
 query timeout and budgets. The install writes through the prefixes settings kind. The
-catalog reads its file on each request under one lock, which keeps it current after an
-operator edits the file and costs one parse of at most 16 MiB per request. That is
-small for an administrative catalog of at most 4,096 resources.
+administrative routes read the file under one lock and parse at most 16 MiB per
+request. Export checks on Unix reuse one parsed catalog while the file's identity
+and timestamps match, so they also pick up operator edits. Commit catalogs index the
+sequence numbers of retained merges, cherry-picks and reverts in memory, adding one
+sequence number per break. Replays are found through the merge records the store
+already keeps in memory.
 
 A version of a dataset resource can record its graphs and their sources by hand.
-Phase 2 can also load that record as a recipe and record its provenance automatically. The licence gate reports its
-verdict, and the export and publication routes apply it under item 525. The Croissant
+Phase 2 can also load that record as a recipe and record its provenance automatically.
+Item 525 applies the licence verdict to dumps, downloads, repository backup creation,
+Git export and linked-data documents. The Croissant
 export is item 526. Only server administrators read the catalog, and a filtered read
 for dataset administrators belongs to the dataset manager phase.
 
