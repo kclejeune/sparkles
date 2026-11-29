@@ -899,6 +899,7 @@ impl Principal {
             name: self.identity(),
             admin: self.can(ds, Level::Admin),
             owner,
+            trusted: false,
         }
     }
 

@@ -23,9 +23,18 @@ password = "{upd}"
 dataset = "wiki"
 level = "write"
 endpoints = ["update"]
+
+[[users]]
+name = "devw"
+password = "{devw}"
+[[users.grants]]
+dataset = "wiki"
+level = "write"
+branches = ["dev"]
 "#,
             dave = h("dave-pw"),
             upd = h("upd-pw"),
+            devw = h("devw-pw"),
         ),
         rate_limits,
         ..Default::default()
@@ -420,6 +429,28 @@ async fn naming_an_owner_without_the_query_changes_nothing() {
         "{}",
         r.text()
     );
+    // a private body on a free name creates nothing for the owner named either
+    let private = r#"{"query": "ASK { ?s ?p ?o }", "visibility": "private"}"#;
+    for extra in [&[("if-none-match", "*")][..], &[][..]] {
+        let r = put(
+            &s.app,
+            "/$/queries/wiki/free?owner=user:bob",
+            "carol",
+            private,
+            extra,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    }
+    let r = get_as(
+        &s.app,
+        "/$/queries/wiki/free?owner=user:bob",
+        Some(&b("carol")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    let r = get_as(&s.app, "/$/queries/wiki/free", Some(&b("bob"))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
 
 /// Define `flip` as a stored update at version 1 and a query at version 2, or the reverse.
@@ -503,4 +534,76 @@ async fn a_blank_owner_header_is_ignored_at_admission() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = call(&s.app, "POST", "/wiki/queries/mark", &headers, ITEM).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text());
+}
+
+/// Branch `dev` of `wiki`, whose catalog has the stored update `tick` and the stored query
+/// `flip`, while main's `flip` is a stored update and main has no `tick`.
+fn branch_catalog(s: &AuthServer) {
+    let main = s.state.get("wiki").unwrap();
+    main.store
+        .create_branch("dev", &Default::default())
+        .unwrap();
+    let def = |j: &str| -> sparkles::stored::Definition { serde_json::from_str(j).unwrap() };
+    let query = r#"{"query": "SELECT * WHERE { ?s ?p ?o FILTER(?s = ?item) }", "parameters": { "item": { "type": "iri" } }}"#;
+    main.dataset
+        .queries()
+        .put("flip", def(MARK), Default::default())
+        .unwrap();
+    let dev = s.state.branch_dataset(&main, "dev").unwrap();
+    dev.dataset
+        .queries()
+        .put("flip", def(query), Default::default())
+        .unwrap();
+    dev.dataset
+        .queries()
+        .put("tick", def(MARK), Default::default())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_branch_run_is_admitted_from_the_branch_catalog() {
+    let form = "application/x-www-form-urlencoded";
+    let s = server_with(vec!["update@wiki=1/min"]);
+    branch_catalog(&s);
+    // a branch query whose name is an update on main is a query, which the update
+    // limit does not count
+    for _ in 0..3 {
+        let r = post(
+            &s.app,
+            &format!("/wiki@dev/queries/flip?{ITEM}"),
+            "bob",
+            form,
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    // a branch update that main does not have runs, and is charged as an update
+    let before = head(&s.state, "wiki");
+    let r = post(&s.app, "/wiki@dev/queries/tick", "bob", form, ITEM).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(head(&s.state, "wiki"), before, "main is untouched");
+    let r = post(&s.app, "/wiki@dev/queries/tick", "bob", form, ITEM).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text());
+}
+
+#[tokio::test]
+async fn a_caller_granted_only_the_branch_runs_its_update() {
+    let form = "application/x-www-form-urlencoded";
+    let s = server();
+    branch_catalog(&s);
+    let r = post(&s.app, "/wiki@dev/queries/tick", "devw", form, ITEM).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = post(
+        &s.app,
+        &format!("/wiki@dev/queries/flip?{ITEM}"),
+        "devw",
+        form,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // main is outside the grant
+    let r = post(&s.app, "/wiki/queries/flip", "devw", form, ITEM).await;
+    assert!(r.status.is_client_error(), "{}: {}", r.status, r.text());
 }

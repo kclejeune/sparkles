@@ -1359,7 +1359,8 @@ pub async fn middleware(State(st): State<Arc<AppState>>, mut req: Request, next:
 }
 
 /// Mark a `POST /{ds}/queries/{name}` with the kind of the definition that `p` resolves
-/// for the version in its URI and the owner it names, so that the rate limiter and the
+/// in the catalog of the branch the request chose, for the version in its URI and the
+/// owner it names, so that the rate limiter and the
 /// memory admission behind this layer charge a stored update as an update and the run
 /// refuses a definition of the other kind ([`crate::ratelimit::StoredRun`]). A name
 /// that resolves to nothing is marked as a query.
@@ -1384,10 +1385,11 @@ fn mark_stored_run(st: &AppState, p: &Principal, req: &mut Request) {
     let (ds, name) = (decode(ds.trim_start_matches('/')), decode(name));
     let ds = super::split_branch(&ds).0.to_string();
     let (version, owner) = crate::http::queries::run_target(req.uri(), req.headers());
-    let writes = st.get(&ds).is_some_and(|open| {
+    // the catalog of the branch the request chose, which the run reads
+    let writes = crate::http::selected_dataset(st, &ds).is_some_and(|open| {
         open.dataset
             .queries()
-            .get_visible(&name, version, p.viewer(&ds, owner.as_deref()))
+            .get_visible(&name, version, p.viewer(&open.name, owner.as_deref()))
             .is_some_and(|s| s.definition.kind == sparkles::stored::DefKind::Update)
     });
     req.extensions_mut()

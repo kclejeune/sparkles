@@ -427,7 +427,8 @@ parameters ([C11](C11-mcp-server.md#outcome)).
   policy, USING graphs, the update timeout, the guard, `dryRun`, branch selection, the
   commit message and author, and the receipt. HTTP adds `ifHead` and `message`
   parameters, and refuses request parameters in a JSON body. The auth layer resolves the
-  definition once, from the URI's `version` and the trimmed owner header, and the run
+  definition once, in the catalog of the request's branch, from the URI's `version` and
+  the trimmed owner header, and the run
   reads its body under the limit of that kind and refuses a definition of the other kind
   with `409`, which a form `version` or a redefinition during admission can name. MCP
   carries the admitted kind of a stored tool into the call and refuses the same mismatch.
@@ -464,9 +465,11 @@ parameters ([C11](C11-mcp-server.md#outcome)).
   through the `query` endpoint keeps private queries, at most 200 per owner, counted on
   every move into the owner's set. Admins name another owner with `?owner=` or the
   `Sparkles-Query-Owner` header, keep the owner when they edit, and publish a private
-  query with its history. A write that names an owner without a private query of that
-  name answers `404` and changes nothing. Each version is filtered by its own visibility, so readers of a
-  published query see none of its private versions. MCP tools, `similar_queries` and
+  query with its history. A write over HTTP that names another owner without a private
+  query of that name answers `404` and changes nothing, for a private body as for a
+  dataset one. Only the trusted caller of the library API, the CLI and the bindings
+  creates a private query for the owner it names. Each version is filtered by its own
+  visibility, so readers of a published query see none of its private versions. MCP tools, `similar_queries` and
   resource subscriptions use the caller's own view, so another owner's query is never a
   tool, a ranked example or a change notification, even for an admin.
 - **Format 2.** `queries.json` gains the `kind`, `owner`, `visibility`, `list`,

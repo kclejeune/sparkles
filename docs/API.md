@@ -3981,8 +3981,9 @@ from `[A-Za-z0-9_-]` and starts with a letter or digit.
 `If-Match: "v<N>"` on a `PUT` stores only over version N, and `If-None-Match: *` stores
 only when the caller has no query of the name, otherwise the answer is `412`. The
 management routes take `?owner=NAME` to reach the private query of another owner, which
-only an admin may name. A write that names an owner without a private query of that name
-answers `404` and changes nothing.
+only an admin may name. A write that names another owner without a private query of that
+name answers `404` and changes nothing, whatever the visibility of its body, so an admin
+cannot create a private query for another owner.
 
 Each version records `version`, `parent`, `created`, `author` (the caller's name),
 `message`, `datasetCommit` (the dataset's head when it was saved) and `digest`, a hex
@@ -4019,8 +4020,8 @@ N is the head, and answers `412` otherwise. `message` sets the commit message, a
 `profile`, `rules`, `inputs`, `vocabularies`, `geoDefaultGeometry`, `maxInferred` or
 `threads`, in addition to the names reserved for queries. A run is charged to the
 `update` rate-limit class and reads its body under `--max-update-body-mb`. The server
-resolves the definition from the URI's `version` and the owner header before it charges
-the run, so a form body's `version` that names a definition of the other kind answers
+resolves the definition in the catalog of the request's branch, from the URI's `version`
+and the owner header, before it charges the run, so a form body's `version` that names a definition of the other kind answers
 `409`, and so does a redefinition of the other kind while the request waits.
 
 **Private definitions.** A definition with `visibility: "private"` belongs to the caller

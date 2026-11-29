@@ -548,3 +548,27 @@ fn rename_response_uses_a_media_type_and_preserves_its_wire_members() {
     assert_eq!(schema["properties"]["name"]["type"], "string");
     assert_eq!(schema["properties"]["renamedFrom"]["type"], "string");
 }
+
+/// A stored update runs through the executor of `/{ds}/update`, so the stored POST run
+/// declares every query parameter that `/{ds}/update` declares.
+#[test]
+fn the_stored_post_run_takes_the_update_parameters() {
+    let doc = doc();
+    let names = |path: &str| -> BTreeSet<String> {
+        doc["paths"][path]["post"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| match p.get("$ref") {
+                Some(r) => resolve(&doc, r.as_str().unwrap()).unwrap(),
+                None => p,
+            })
+            .filter(|p| p["in"] == "query")
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let update = names("/{ds}/update");
+    let stored = names("/{ds}/queries/{name}");
+    let missing: Vec<_> = update.difference(&stored).collect();
+    assert!(missing.is_empty(), "the stored POST run lacks {missing:?}");
+}

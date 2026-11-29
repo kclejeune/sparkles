@@ -29958,6 +29958,14 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description A lower memory budget, in MiB. */
+                "memory-mb"?: components["parameters"]["memoryMb"];
+                /** @description A lower budget of intermediate rows. */
+                "max-rows"?: components["parameters"]["maxRows"];
+                /** @description A budget of the rows all operators produce. */
+                "max-rows-produced"?: components["parameters"]["maxRowsProduced"];
+                /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
+                "aggregate-errors"?: components["parameters"]["aggregateErrors"];
                 /** @description A stored update: `USING` graphs. */
                 "using-graph-uri"?: string[];
                 /** @description A stored update: `USING NAMED` graphs. */

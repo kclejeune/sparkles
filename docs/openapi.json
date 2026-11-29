@@ -66318,6 +66318,18 @@
             }
           },
           {
+            "$ref": "#/components/parameters/memoryMb"
+          },
+          {
+            "$ref": "#/components/parameters/maxRows"
+          },
+          {
+            "$ref": "#/components/parameters/maxRowsProduced"
+          },
+          {
+            "$ref": "#/components/parameters/aggregateErrors"
+          },
+          {
             "description": "A stored update: `USING` graphs.",
             "in": "query",
             "name": "using-graph-uri",

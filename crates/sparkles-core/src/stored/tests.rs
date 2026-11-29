@@ -261,6 +261,7 @@ fn versions_and_persistence() {
                 name: Some("ann"),
                 admin: true,
                 owner: None,
+                trusted: false,
             },
         )
         .unwrap();
@@ -437,6 +438,7 @@ fn private_queries() {
         name: Some("root"),
         admin: true,
         owner: None,
+        trusted: false,
     };
     let mut priv_def = def(
         PEOPLE,
@@ -555,6 +557,7 @@ fn published_queries_keep_their_private_past() {
         name: Some("root"),
         admin: true,
         owner: None,
+        trusted: false,
     };
     let mut d = def(PEOPLE, json!({ "min": { "type": "integer" } }));
     d.visibility = Visibility::Private;
@@ -612,6 +615,7 @@ fn per_owner_cap_counts_every_move() {
         name: Some("alice"),
         admin: true,
         owner: None,
+        trusted: false,
     };
     let mut shared = d.clone();
     shared.visibility = Visibility::Dataset;
@@ -636,6 +640,7 @@ fn naming_an_owner_without_the_query_changes_nothing() {
         name: Some("root"),
         admin: true,
         owner: None,
+        trusted: false,
     };
     let mut other = d.clone();
     other.description = Some("other".into());
@@ -672,6 +677,54 @@ fn naming_an_owner_without_the_query_changes_nothing() {
             .description,
         None
     );
+    // nor does a private body on a free name create bob's query, which only the trusted
+    // caller of the library API may do
+    let mut private = d.clone();
+    private.visibility = Visibility::Private;
+    for if_version in [Some(0), None] {
+        let e = c
+            .put(
+                "free",
+                private.clone(),
+                Change {
+                    if_version,
+                    ..Change::default()
+                },
+                admin.with_owner(Some("user:bob")),
+            )
+            .unwrap_err();
+        assert!(matches!(e, Error::NotFound(_)), "{e}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(FILE)).unwrap(),
+        before
+    );
+    assert_eq!(c.count_owned("user:bob"), 0);
+    // an admin names its own identity as the owner of a new private query
+    let carol = Viewer {
+        name: Some("user:carol"),
+        admin: true,
+        owner: None,
+        trusted: false,
+    };
+    c.put(
+        "mine",
+        private.clone(),
+        Change::default(),
+        carol.with_owner(Some("user:carol")),
+    )
+    .unwrap();
+    assert_eq!(c.count_owned("user:carol"), 1);
+    let saved = c
+        .put(
+            "free",
+            private,
+            Change::default(),
+            Viewer::TRUSTED.with_owner(Some("user:bob")),
+        )
+        .unwrap();
+    assert_eq!(saved.stored.definition.owner.as_deref(), Some("user:bob"));
+    assert_eq!(c.count_owned("user:bob"), 1);
 }
 
 #[test]
@@ -784,12 +837,13 @@ fn who() -> (Vec<(String, Vec<Term>)>, &'static str) {
 }
 
 /// The algebra of a parsed query or update, with the random names the parser gives
-/// aggregate results replaced, so that two parses of one text compare equal.
+/// aggregate results replaced, so that two parses of one text compare equal. A name is
+/// a random `u128` in hex without leading zeros, so it can be shorter than 32 digits.
 fn algebra(parsed: &impl std::fmt::Debug) -> String {
     format!("{parsed:?}")
         .split('"')
         .map(|part| {
-            if part.len() == 32 && part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if part.len() >= 16 && part.bytes().all(|b| b.is_ascii_hexdigit()) {
                 "_"
             } else {
                 part

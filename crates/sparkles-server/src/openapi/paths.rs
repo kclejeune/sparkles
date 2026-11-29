@@ -2851,8 +2851,10 @@ fn queries(p: &mut Paths) {
             .query("version", int(), "Run an older version.")
             .header("Sparkles-Query-Owner", s(), "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.");
         if m == POST {
-            // a stored update takes the parameters of every write, which include `timeout`
+            // a stored update takes the parameters of every write, which include `timeout`,
+            // and the budgets of `/{ds}/update`, which the shared executor reads
             o = write_params(o)
+                .params(&["memoryMb", "maxRows", "maxRowsProduced", "aggregateErrors"])
                 .query(
                     "using-graph-uri",
                     json!({ "type": "array", "items": { "type": "string" } }),

@@ -1089,6 +1089,20 @@ pub(crate) fn main_dataset(st: &AppState, name: &str) -> ApiResult<Arc<Dataset>>
     }
 }
 
+/// The dataset `name` on the branch the request chose, as [`dataset`] resolves it for
+/// the handler, without recording it as the request's serving source. `None` when it
+/// does not resolve, which the handler then reports. The auth layer resolves a stored
+/// run's definition through it, so that admission reads the catalog the run reads.
+pub(crate) fn selected_dataset(st: &AppState, name: &str) -> Option<Arc<Dataset>> {
+    let crate::state::Lookup::Open(ds) = st.lookup(name) else {
+        return None;
+    };
+    match branches::current() {
+        Some(b) if b != sparkles::branch::MAIN => st.branch_dataset(&ds, &b).ok(),
+        _ => Some(ds),
+    }
+}
+
 pub(crate) fn dataset(st: &AppState, name: &str) -> ApiResult<Arc<Dataset>> {
     let ds = match st.lookup(name) {
         crate::state::Lookup::Open(ds) => ds,

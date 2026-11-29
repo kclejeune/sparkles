@@ -989,13 +989,18 @@ enum Slot {
 }
 
 /// Who asks the catalog: its identity (`None` for the anonymous and the local caller,
-/// which cannot own private queries), whether it administers the dataset, and the owner
-/// whose private queries it names (only its own, unless it is an admin).
+/// which cannot own private queries), whether it administers the dataset, the owner
+/// whose private queries it names (only its own, unless it is an admin), and whether it
+/// is the trusted caller of the library API.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Viewer<'a> {
     pub name: Option<&'a str>,
     pub admin: bool,
     pub owner: Option<&'a str>,
+    /// Only the trusted caller creates a private definition for an owner it names.
+    /// Another caller names an owner only to reach that owner's existing definitions,
+    /// so a write naming an owner without one is [`Error::NotFound`].
+    pub trusted: bool,
 }
 
 impl<'a> Viewer<'a> {
@@ -1005,6 +1010,7 @@ impl<'a> Viewer<'a> {
         name: None,
         admin: true,
         owner: None,
+        trusted: true,
     };
 
     /// A caller that is not an admin.
@@ -1013,6 +1019,7 @@ impl<'a> Viewer<'a> {
             name: Some(name),
             admin: false,
             owner: None,
+            trusted: false,
         }
     }
 
@@ -1385,6 +1392,15 @@ impl Catalog {
                 Slot::Dataset
             }
             (None, Visibility::Private) => {
+                // only the trusted caller creates a definition for another owner it names
+                if let Some(o) = v.owner
+                    && !v.trusted
+                    && v.name != Some(o)
+                {
+                    return Err(Error::NotFound(format!(
+                        "owner '{o}' has no private query '{name}'"
+                    )));
+                }
                 let owner = v.owner.or(v.name).map(str::to_string).ok_or_else(|| {
                     invalid("a private definition requires an authenticated principal")
                 })?;
