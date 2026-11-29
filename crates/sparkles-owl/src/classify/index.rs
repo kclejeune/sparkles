@@ -606,6 +606,18 @@ impl Interner {
         self.dt_run.as_ref().map_or(0, |r| r.static_bytes())
     }
 
+    /// Like [`Interner::dt_run_static_bytes`], polling `tick` across component keys,
+    /// datatype definitions and definition range nodes.
+    pub fn dt_run_static_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<usize, E> {
+        match &self.dt_run {
+            Some(r) => r.static_bytes_poll(tick),
+            None => Ok(0),
+        }
+    }
+
     /// O(1) bytes of the mutable `dt_run` conversion memo table.
     pub fn dt_run_memo_bytes(&self) -> usize {
         self.dt_run.as_ref().map_or(0, |r| r.memo_bytes())
@@ -807,6 +819,84 @@ impl Interner {
             0
         };
         nodes.checked_add(map)
+    }
+
+    /// Peak additional storage (covering both physical reallocation overlap and the
+    /// `NODE_BYTES` core-memory model) when inserting one new generic node.
+    pub(super) fn new_node_growth(&self) -> Option<usize> {
+        use super::dl_clause::{next_hash_table_bytes, next_vec_cap, vec_grow_bound};
+        let nodes = if self.nodes.len() == self.nodes.capacity() {
+            let phys = vec_grow_bound(&self.nodes)?;
+            let next = next_vec_cap(self.nodes.capacity(), std::mem::size_of::<Node>())?;
+            let model = next
+                .saturating_sub(self.nodes.capacity())
+                .checked_mul(NODE_BYTES)?;
+            phys.max(model)
+        } else {
+            0
+        };
+        let map = if self.map.len() == self.map.capacity() {
+            next_hash_table_bytes(self.map.capacity(), std::mem::size_of::<(Node, Ex)>())?
+        } else {
+            0
+        };
+        nodes.checked_add(map)
+    }
+
+    /// Peak additional storage to intern `node` (0 when already present in `self.map`).
+    pub(super) fn node_growth_checked(&self, node: &Node) -> Option<usize> {
+        if self.map.contains_key(node) {
+            return Some(0);
+        }
+        self.new_node_growth()
+    }
+
+    /// Peak additional storage for the next [`Interner::fresh_class`] call, including
+    /// active-scope vector growth when the scope allocates a new slot.
+    pub(super) fn fresh_class_growth(&self) -> Option<usize> {
+        if let Some((scope, at)) = self.scope {
+            if let Some(&n) = self.scopes.get(&scope).and_then(|(made, _)| made.get(at)) {
+                return self.node_growth_checked(&Node::Fresh(n));
+            }
+            let made_grow = self
+                .scopes
+                .get(&scope)
+                .map_or(Some(4 * std::mem::size_of::<u32>()), |(made, _)| {
+                    super::dl_clause::vec_grow_bound(made)
+                })?;
+            let scope_grow = made_grow.checked_add(std::mem::size_of::<u32>())?;
+            return scope_grow.checked_add(self.new_node_growth()?);
+        }
+        self.new_node_growth()
+    }
+
+    /// Peak additional storage for [`Interner::scope_axiom`] and [`Interner::begin_scope`]
+    /// on `k` (0 when `k` already owns a scope entry in this interner).
+    pub(super) fn scope_axiom_growth(&self, k: &AxiomKind) -> Option<usize> {
+        use super::dl_clause::next_hash_table_bytes;
+        if self.scope_axioms.contains_key(k) {
+            return Some(0);
+        }
+        let entry = super::held_bytes_of(k)
+            .checked_add(16)?
+            .checked_add(SCOPE_BYTES)?;
+        let ax_map = if self.scope_axioms.len() == self.scope_axioms.capacity() {
+            next_hash_table_bytes(
+                self.scope_axioms.capacity(),
+                std::mem::size_of::<(AxiomKind, (u32, u32))>(),
+            )?
+        } else {
+            0
+        };
+        let sc_map = if self.scopes.len() == self.scopes.capacity() {
+            next_hash_table_bytes(
+                self.scopes.capacity(),
+                std::mem::size_of::<(Scope, (Vec<u32>, u32))>(),
+            )?
+        } else {
+            0
+        };
+        entry.checked_add(ax_map)?.checked_add(sc_map)
     }
 
     /// The bytes of the new buffers that [`Interner::reserve_nodes`] makes for `n` more
@@ -1939,11 +2029,78 @@ pub fn is_anonymous(i: &NamedIndividual) -> bool {
 
 /// Whether the axiom holds an individual outside its annotations, named or anonymous
 /// (roadmap item 1281).
+#[cfg(test)]
 pub fn holds_individual(ax: &AxiomKind) -> bool {
     crate::model::Signature::names_individual(ax)
         || crate::profiles::individuals(ax)
             .iter()
             .any(|i| matches!(i, Individual::Anonymous(_)))
+}
+
+/// Whether the axiom holds an individual outside its annotations, named or anonymous
+/// (roadmap item 1281), calling `tick` on the axiom and on every class expression visited
+/// without allocating a signature set or individual list.
+pub fn holds_individual_poll<E>(
+    ax: &AxiomKind,
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    fn ce<E>(c: &ClassExpression, tick: &mut impl FnMut() -> Result<(), E>) -> Result<bool, E> {
+        tick()?;
+        use ClassExpression as C;
+        match c {
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                for c in cs {
+                    if ce(c, tick)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            C::ObjectComplementOf(f)
+            | C::ObjectSomeValuesFrom(_, f)
+            | C::ObjectAllValuesFrom(_, f)
+            | C::ObjectMinCardinality(_, _, Some(f))
+            | C::ObjectMaxCardinality(_, _, Some(f))
+            | C::ObjectExactCardinality(_, _, Some(f)) => ce(f, tick),
+            C::ObjectOneOf(is) => Ok(!is.is_empty()),
+            C::ObjectHasValue(..) => Ok(true),
+            _ => Ok(false),
+        }
+    }
+    tick()?;
+    use AxiomKind as K;
+    match ax {
+        K::Declaration(Entity::NamedIndividual(_)) => Ok(true),
+        K::SubClassOf(a, b) => Ok(ce(a, tick)? || ce(b, tick)?),
+        K::EquivalentClasses(cs) => {
+            for c in cs {
+                if ce(c, tick)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
+            for c in cs.as_slice() {
+                if ce(c, tick)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        K::ObjectPropertyDomain(_, c)
+        | K::ObjectPropertyRange(_, c)
+        | K::DataPropertyDomain(_, c)
+        | K::HasKey(c, _, _) => ce(c, tick),
+        K::ClassAssertion(..)
+        | K::ObjectPropertyAssertion(..)
+        | K::NegativeObjectPropertyAssertion(..)
+        | K::DataPropertyAssertion(..)
+        | K::NegativeDataPropertyAssertion(..) => Ok(true),
+        K::SameIndividual(is) => Ok(!is.is_empty()),
+        K::DifferentIndividuals(is) => Ok(!is.is_empty()),
+        _ => Ok(false),
+    }
 }
 
 /// Interns the classes of an axiom's signature, in the order of the classes and once

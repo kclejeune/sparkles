@@ -8187,6 +8187,10 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
             }
         }
     }
+    if dx.root.is_none() && !holder_ne(ix, d, &unit, &mut found, &mut found_guard) {
+        mark_interrupted(st);
+        return;
+    }
     if dx.root.is_some() {
         if !rooted_unit(ix, me, st, d, &mut found, &mut found_guard) {
             mark_interrupted(st);
@@ -8359,17 +8363,38 @@ fn rooted_hyper<S: Sink>(
             return false;
         }
     }
-    if let Some(es) = dx.ne_of.get(&d) {
-        for (i, &a) in es.iter().enumerate() {
-            for &b in &es[i + 1..] {
-                if let Made::Lit(n) = Lit::ne(Term::Fun(a), Term::Fun(b)) {
-                    let Some(bytes) = side_parts_bytes(prem, &[], &[], None, Some(n)) else {
-                        guard.speculative_overflow();
-                        return false;
-                    };
-                    if !found.push_admitted(bytes, || with_exact(prem, n), guard) {
-                        return false;
-                    }
+    holder_ne(ix, d, prem, found, guard)
+}
+
+/// Hyper of a minimum's holder `d` on a premise of `d(x)`: `M(x) → f_i(x) ≉ f_j(x)` for
+/// each pair of its witnesses. A rooted run has these holders, and so does a run without
+/// the root that counts a loop (item 1555), where the witnesses of one holder differ while
+/// either may be the holder itself and two holders may share one. Each pair is a read of
+/// a meter, so that a holder of 64 witnesses meets a check of the bounds.
+pub(super) fn holder_ne<S: Sink>(
+    ix: &Index,
+    d: Ex,
+    prem: &Side,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> bool {
+    let Some(es) = dix(ix).ne_of.get(&d) else {
+        return true;
+    };
+    found.rule = "holderne";
+    let meter = Meter::checks();
+    for (i, &a) in es.iter().enumerate() {
+        for &b in &es[i + 1..] {
+            if !meter.read(1, &*guard) {
+                return false;
+            }
+            if let Made::Lit(n) = Lit::ne(Term::Fun(a), Term::Fun(b)) {
+                let Some(bytes) = side_parts_bytes(prem, &[], &[], None, Some(n)) else {
+                    guard.speculative_overflow();
+                    return false;
+                };
+                if !found.push_admitted(bytes, || with_exact(prem, n), guard) {
+                    return false;
                 }
             }
         }
@@ -9753,6 +9778,11 @@ fn process<S: Sink>(
             }
             X => {
                 let d = l.atom();
+                // a rooted run's holders are in `rooted_max`
+                if !rooted && !holder_ne(ix, d, &prem, &mut found, &mut found_guard) {
+                    mark_interrupted(st);
+                    return;
+                }
                 let h = ix.head(d);
                 found.rule = "unfold";
                 match h.node {

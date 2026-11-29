@@ -1117,6 +1117,7 @@ pub(super) struct PairBudget<'a> {
     ax: &'a Axioms,
     ax_bytes: Option<usize>,
     dt_static_bytes: Option<usize>,
+    fixed_bytes: usize,
     accum_bytes: usize,
     /// the build's budget, which admits the checks too, with its floor, the caller's
     /// limit and its pool grant, and holds the accumulated bytes while they live
@@ -1130,6 +1131,7 @@ impl<'a> PairBudget<'a> {
             ax,
             ax_bytes: None,
             dt_static_bytes: None,
+            fixed_bytes: 0,
             accum_bytes: 0,
             pool: None,
         }
@@ -1155,6 +1157,13 @@ impl<'a> PairBudget<'a> {
         self.limit.is_some() || self.pool.is_some()
     }
 
+    pub(super) fn set_fixed(&mut self, bytes: usize) {
+        if self.is_bounded() {
+            self.fixed_bytes = bytes;
+            self.hold();
+        }
+    }
+
     pub(super) fn add_accum(&mut self, bytes: usize) {
         if self.is_bounded() {
             self.accum_bytes = self.accum_bytes.saturating_add(bytes);
@@ -1171,8 +1180,25 @@ impl<'a> PairBudget<'a> {
 
     fn hold(&self) {
         if let Some(b) = &self.pool {
-            b.hold_pairs(self.accum_bytes);
+            b.hold_pairs(self.fixed_bytes.saturating_add(self.accum_bytes));
         }
+    }
+
+    pub(super) fn init_baseline_poll(
+        &mut self,
+        it: &Interner,
+        tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<(), Halt> {
+        if !self.is_bounded() {
+            return Ok(());
+        }
+        if self.limit.is_some() && self.ax_bytes.is_none() {
+            self.ax_bytes = Some(self.ax.bytes_poll(tick)?);
+        }
+        if self.dt_static_bytes.is_none() {
+            self.dt_static_bytes = Some(it.dt_run_static_bytes_poll(&mut || tick(1))?);
+        }
+        Ok(())
     }
 
     pub(super) fn check(&mut self, it: &Interner, extra_bytes: usize) -> Result<(), Halt> {
@@ -1184,16 +1210,20 @@ impl<'a> PairBudget<'a> {
             .get_or_insert_with(|| it.dt_run_static_bytes());
         let it_bytes = it
             .core_bytes()
-            .saturating_add(dt_static)
-            .saturating_add(it.dt_run_memo_bytes());
+            .checked_add(dt_static)
+            .and_then(|t| t.checked_add(it.dt_run_memo_bytes()))
+            .ok_or(Halt::Memory(usize::MAX))?;
         if let Some(limit) = self.limit {
             let ax_bytes = *self.ax_bytes.get_or_insert_with(|| self.ax.bytes());
             let total = it_bytes
-                .saturating_add(ax_bytes)
-                .saturating_add(self.accum_bytes)
-                .saturating_add(extra_bytes);
-            if total > limit {
-                return Err(Halt::Memory(total));
+                .checked_add(ax_bytes)
+                .and_then(|t| t.checked_add(self.fixed_bytes))
+                .and_then(|t| t.checked_add(self.accum_bytes))
+                .and_then(|t| t.checked_add(extra_bytes));
+            match total {
+                Some(total) if total <= limit => {}
+                Some(total) => return Err(Halt::Memory(total)),
+                None => return Err(Halt::Memory(usize::MAX)),
             }
         }
         if let Some(b) = &self.pool
@@ -1208,8 +1238,9 @@ impl<'a> PairBudget<'a> {
             // the baseline the build would give the interner and the axioms now, which
             // counts once what a conversion transferred into it, beside the held bytes
             let live = it_bytes
-                .saturating_add(it.canon_bytes())
-                .saturating_add(outside);
+                .checked_add(it.canon_bytes())
+                .and_then(|t| t.checked_add(outside))
+                .ok_or(Halt::Memory(usize::MAX))?;
             b.refresh_base(live).map_err(|e| memory(e, live))?;
             // charged and released at once, so the build's peak and the pool's grant
             // keep the bytes, which the held bytes count once they are made

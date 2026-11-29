@@ -96,9 +96,26 @@ The disjunctive and rooted rules count the current element as its own neighbour 
 self restriction, a reflexive property or an equality gives it a loop on a counted role.
 A maximum then merges the element with a successor, its predecessor or a named
 individual, and the rooted rules count a named individual and its successor terms the
-same way. Such runs keep their self and reflexive axioms instead of falling back. A run
-without the rooted option keeps the earlier fallback when it counts a loop and also has a
-minimum of two or more, even on an unrelated property, which item 1555 follows.
+same way. Such runs keep their self and reflexive axioms instead of falling back.
+
+### Witness terms of each holder beside counted loops
+
+A run without the rooted option that counts a loop and has a minimum of two or more gives
+each minimum a holder whose witness terms differ under it, as a rooted run does, in place
+of witness classes disjoint everywhere (roadmap items 1555 and 1607). A holder can then be
+one of its own witnesses, and the run keeps its self and reflexive axioms. That chosen
+holder-conditional encoding disables number-order rewrites. The fixtures sriq-019 and
+sriq-033 (item 1607) take every axiom with counting and give HermiT's taxonomy, and 23
+more fixtures of item 603 leave fewer axioms out than before. A run that passes its bound
+with these witnesses retries without holder-conditional witnesses before dropping
+counting. When OWL 2 EL took no self or reflexive axiom, that retry uses globally disjoint
+witness classes, leaves self and reflexive axioms outside OWL 2 EL out and reported, and
+retries on one thread when `Limits::dl_steps` is false on multiple threads. When OWL 2 EL
+already took a self or reflexive axiom, disjunctive normalization declines the
+disjoint-witness route and the classifier falls back to the Horn rules while keeping that
+EL axiom. In approximate development measurements on a Boat worker, `sriq-010` takes that
+retry and gives the earlier answer after about 385 ms instead of about 10 ms, which item
+1670 follows.
 
 ### Data attempts in Tier D take more constructs and keep their contexts (items 1387 and 1388)
 
