@@ -32,6 +32,21 @@ thread_local! {
     /// kept state grew.
     pub(super) static GROWTH: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
+    /// The kept runs on this thread that read the changed expressions from their index
+    /// patch in place of a comparison of two indexes (roadmap item 1365).
+    pub(super) static PATCHED_INVALIDATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The builds on this thread that handed the last index back untouched to a run
+    /// that reads the changes from the patch, and the runs that took what their build
+    /// left, after it ended or stopped (roadmap item 1365).
+    pub(super) static HANDBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The polls of the tracked OWL 2 EL invalidation on this thread (roadmap item 1365).
+    pub(super) static EL_INVALIDATE_POLLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(super) static HANDBACKS_TAKEN: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The kept runs on this thread that patched their index in place (roadmap item 1365).
+    pub(super) static INDEX_PATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The memory stops of patched runs that went back to the fresh retry instead of a
     /// partial answer.
     pub(super) static PARTIAL_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -39,7 +54,7 @@ thread_local! {
     /// normalized axioms, and their bytes, which the assembly counts beside it.
     pub(super) static ASSEMBLY: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
-    /// The class occurrences that [`each_class`] has visited on this thread, counted
+    /// The class and individual occurrences that [`each_entity`] has visited on this thread, counted
     /// before it polls, so that a test sees where the walk stopped.
     pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The largest bound that the normalization of an edit admitted for one axiom.
@@ -53,6 +68,14 @@ thread_local! {
     /// it with `Some(Premise::default())`.
     pub(super) static PREMISE: std::cell::Cell<Option<Premise>> =
         const { std::cell::Cell::new(None) };
+    /// Set by a test to make the states that runs keep on this thread take their
+    /// individual counts as out of step with the held axioms, as a base whose met
+    /// individuals differ from those its axioms name does.
+    pub(super) static INEXACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by a test to make runs on this thread read every axiom, as a run whose scan
+    /// for interchangeable class assertions the budget refuses does.
+    pub(super) static NO_INTERCHANGE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// What [`PREMISE`] records of a normalization of premises.
@@ -195,12 +218,26 @@ pub(super) struct RetainedNorm {
     rest_bytes: usize,
     /// for each class id, how many held axioms name the class in their signature
     mentions: Vec<u32>,
-    /// the individuals the normalization met, which no class axiom changes
-    met_individuals: Vec<bool>,
+    /// for each individual id, how often the held axioms other than declarations name
+    /// the named individual, which makes the normalization meet it, and for an anonymous
+    /// individual, which no edit that patches names, 1 when the normalization met it
+    /// (roadmap item 1365)
+    individuals: Vec<u32>,
+    /// whether those counts follow the held axioms, which a run whose normalization met
+    /// other individuals than its axioms' signatures name does not have, and then
+    /// `individuals` holds the met flags and an edit that names an individual
+    /// normalizes every axiom
+    individuals_exact: bool,
+    /// whether the run that kept the state read a list without the class assertions
+    /// that another one stands for (roadmap item 1281), which a patch over the list
+    /// of a later run needs to match, since an edit that patches names no anonymous
+    /// individual and so leaves the same assertions out (roadmap item 1365)
+    pub(super) filtered: bool,
 }
 
-/// Whether the normalized delta holds only what a class axiom gives: inclusions,
-/// disjointness sets and declared classes.
+/// Whether the normalized delta holds only what a class axiom or an assertion about
+/// named individuals gives: inclusions, disjointness sets, declared classes and the
+/// individuals of assertions (roadmap item 1365).
 pub(super) fn class_only(ax: &Axioms) -> bool {
     ax.role_subs.is_empty()
         && ax.chains.is_empty()
@@ -211,36 +248,57 @@ pub(super) fn class_only(ax: &Axioms) -> bool {
         && ax.dt_ranges.is_empty()
         && ax.dt_disjoint.is_empty()
         && ax.keys.is_empty()
-        && ax.individuals.is_empty()
         && ax.horn.is_none()
         && ax.dl.is_none()
 }
 
-/// Calls `f` with the class id of each class that the signature of `k` names, once for
-/// each occurrence, without the top and bottom classes, which the interner never marks
-/// as met. `Ok(false)` when the interner lacks one of them. The walk allocates nothing
-/// and polls every [`POLL_STEP`] occurrences, and it returns at a failed poll or a
-/// missing class, so that a wide axiom does not run past a deadline or a cancellation.
+/// [`each_entity`] without individuals, which tests of the walk call.
+#[cfg(test)]
 pub(super) fn each_class(
     k: &AxiomKind,
     it: &Interner,
     limits: &Limits,
     f: &mut impl FnMut(u32),
 ) -> Result<bool, Error> {
+    each_entity(k, it, limits, f, None)
+}
+
+/// Calls `f` with the class id of each class that the signature of `k` names, once for
+/// each occurrence, without the top and bottom classes, which the interner never marks
+/// as met, and `ind`, when given, with the individual id of each named individual that
+/// the signature names, once for each occurrence, through the interner's canonical map
+/// as its normalization reads it, except in a declaration, which the normalization does
+/// not meet (roadmap item 1365). `Ok(false)` when the interner lacks one of them. The
+/// walk allocates nothing and polls every [`POLL_STEP`] occurrences, and it returns at
+/// a failed poll or a missing name, so that a wide axiom does not run past a deadline
+/// or a cancellation.
+pub(super) fn each_entity(
+    k: &AxiomKind,
+    it: &Interner,
+    limits: &Limits,
+    f: &mut impl FnMut(u32),
+    mut ind: Option<&mut dyn FnMut(u32)>,
+) -> Result<bool, Error> {
+    let declaration = matches!(k, AxiomKind::Declaration(_));
     enum Stop {
         Missing,
         Halt(Error),
     }
-    let mut seen = 0usize;
+    // the occurrences visited, shared by the walks of classes and individuals
+    let seen = std::cell::Cell::new(0usize);
+    let tick = || {
+        #[cfg(test)]
+        VISITS.with(|v| v.set(v.get() + 1));
+        seen.set(seen.get() + 1);
+        if seen.get().is_multiple_of(POLL_STEP) {
+            poll(limits).map_err(Stop::Halt)?;
+        }
+        Ok(())
+    };
     let walk = crate::model::Signature::try_visit_classes_and_individuals(
         k,
         &mut |c| {
-            #[cfg(test)]
-            VISITS.with(|v| v.set(v.get() + 1));
-            seen += 1;
-            if seen.is_multiple_of(POLL_STEP) {
-                poll(limits).map_err(Stop::Halt)?;
-            }
+            tick()?;
             match c.as_str() {
                 vocab::OWL_THING | vocab::OWL_NOTHING => Ok(()),
                 _ => match it.classes.get(c) {
@@ -252,7 +310,20 @@ pub(super) fn each_class(
                 },
             }
         },
-        &mut |_| Ok(()),
+        &mut |n| {
+            let Some(g) = ind.as_mut().filter(|_| !declaration) else {
+                return Ok(());
+            };
+            tick()?;
+            let n = it.canon.as_ref().and_then(|m| m.get(n)).unwrap_or(n);
+            match it.individuals.get(n) {
+                Some(id) => {
+                    g(id);
+                    Ok(())
+                }
+                None => Err(Stop::Missing),
+            }
+        },
     );
     match walk {
         Ok(()) => Ok(true),
@@ -593,10 +664,11 @@ impl RetainedNorm {
     /// An upper estimate of the most bytes [`RetainedNorm::retain`] holds at once for
     /// the state and its scratch, from the normalized axioms `ax`, the run's
     /// disjointness sets, the number of the run's axioms that the check for repeats
-    /// reads, 0 when it does not run, and the interner's classes and individuals. The
+    /// reads, 0 when it does not run, and the interner's classes and individuals, whose
+    /// counts take 4 bytes each (roadmap item 1365). The
     /// table of seen axioms and the per-class stamps are freed before the table of
     /// inclusions and the copies are made, so only the larger of the two phases counts
-    /// beside the mention counts.
+    /// beside the class and individual counts.
     pub fn retain_estimate(
         ax: &Axioms,
         disjoint: &[Vec<Ex>],
@@ -623,10 +695,10 @@ impl RetainedNorm {
                     .map(|d| d.len().saturating_mul(4))
                     .fold(0usize, usize::saturating_add),
             )
-            .saturating_add(ax.classes.len().saturating_mul(4))
-            .saturating_add(individuals);
+            .saturating_add(ax.classes.len().saturating_mul(4));
         classes
             .saturating_mul(4)
+            .saturating_add(individuals.saturating_mul(4))
             .saturating_add(seen.saturating_add(stamps).max(subs.saturating_add(copies)))
             .saturating_add(256)
     }
@@ -658,6 +730,9 @@ impl RetainedNorm {
         // counts a class once however often it names it
         let mut stamps = vec![0u32; classes];
         let mut ordinal = 0u32;
+        // how often the held axioms name each individual, and whether every count fits
+        let mut individuals = vec![0u32; it.individuals.len()];
+        let mut exact = true;
         for (i, &k) in axioms.iter().enumerate() {
             if i.is_multiple_of(POLL_STEP) {
                 poll(limits)?;
@@ -672,19 +747,57 @@ impl RetainedNorm {
                 return Ok(None);
             };
             ordinal = next;
-            let named = each_class(k, it, limits, &mut |id| {
-                let id = id as usize;
-                if stamps[id] != ordinal {
-                    stamps[id] = ordinal;
-                    mentions[id] += 1;
-                }
-            })?;
+            let named = each_entity(
+                k,
+                it,
+                limits,
+                &mut |id| {
+                    let id = id as usize;
+                    if stamps[id] != ordinal {
+                        stamps[id] = ordinal;
+                        mentions[id] += 1;
+                    }
+                },
+                Some(&mut |id| match individuals.get_mut(id as usize) {
+                    Some(c) => match c.checked_add(1) {
+                        Some(n) => *c = n,
+                        None => exact = false,
+                    },
+                    None => exact = false,
+                }),
+            )?;
             if !named {
                 return Ok(None);
             }
         }
         drop(seen);
         drop(stamps);
+        // the named individuals the counts name are those the normalization met, or the
+        // state keeps the met flags and refuses edits that name an individual; an
+        // anonymous individual, which the walk does not name, keeps its flag
+        for (id, c) in individuals.iter_mut().enumerate() {
+            if id.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            let met = it.met_individuals.get(id).copied().unwrap_or(false);
+            if super::index::is_anonymous(&it.individuals[id]) {
+                *c = u32::from(met);
+            } else if met != (*c > 0) {
+                exact = false;
+            }
+        }
+        #[cfg(test)]
+        if INEXACT.with(|c| c.get()) {
+            exact = false;
+        }
+        if !exact {
+            for (id, c) in individuals.iter_mut().enumerate() {
+                if id.is_multiple_of(POLL_STEP) {
+                    poll(limits)?;
+                }
+                *c = u32::from(it.met_individuals.get(id).copied().unwrap_or(false));
+            }
+        }
         // the classes the counts name are exactly those the normalization met
         let n = it.met.len().max(mentions.len());
         for id in 0..n {
@@ -746,18 +859,26 @@ impl RetainedNorm {
             rest,
             rest_bytes,
             mentions,
-            met_individuals: it.met_individuals.clone(),
+            individuals,
+            individuals_exact: exact,
+            filtered: false,
         }))
     }
 
     /// An upper bound of the bytes that [`RetainedNorm::apply`] allocates for the edit
     /// whose removed axioms normalize to `gone` and whose added axioms normalize to `new`,
-    /// over an interner with `classes` classes: the growth of the
-    /// table of inclusions, of the lists of disjointness sets, declared classes and
-    /// mention counts, the copied sets, and the scratch of the removal and of the stamps
-    /// that count the classes of the edit's axioms. The caller admits it before the patch
-    /// allocates.
-    pub fn apply_bound(&self, gone: &Axioms, new: &Axioms, classes: usize) -> usize {
+    /// over an interner with `classes` classes and `individuals` individuals: the growth
+    /// of the table of inclusions, of the lists of disjointness sets, declared classes,
+    /// individuals of assertions, mention counts and individual counts, the copied sets,
+    /// and the scratch of the removal and of the stamps that count the classes of the
+    /// edit's axioms. The caller admits it before the patch allocates.
+    pub fn apply_bound(
+        &self,
+        gone: &Axioms,
+        new: &Axioms,
+        classes: usize,
+        individuals: usize,
+    ) -> usize {
         let subs = self.subs.grow_bound(new.subs.len()).unwrap_or(usize::MAX);
         let disjoint = vec_growth(
             self.disjoint.len(),
@@ -783,21 +904,39 @@ impl RetainedNorm {
             classes.saturating_sub(self.mentions.len()),
             4,
         );
+        // the individuals of assertions and their counts (roadmap item 1365)
+        let asserted = vec_growth(
+            self.rest.individuals.len(),
+            self.rest.individuals.capacity(),
+            new.individuals.len(),
+            4,
+        );
+        let counts = vec_growth(
+            self.individuals.len(),
+            self.individuals.capacity(),
+            individuals.saturating_sub(self.individuals.len()),
+            4,
+        );
         let removal = remove_scratch::<Vec<Ex>>(gone.disjoint.len())
-            .max(remove_scratch::<Ex>(gone.classes.len()));
+            .max(remove_scratch::<Ex>(gone.classes.len()))
+            .max(remove_scratch::<Ex>(gone.individuals.len()));
         // the stamps that count each class of an edit's axiom once
         let stamps = classes.saturating_mul(4);
         subs.saturating_add(disjoint)
             .saturating_add(declared)
             .saturating_add(mentions)
+            .saturating_add(asserted)
+            .saturating_add(counts)
             .saturating_add(removal)
             .saturating_add(stamps)
     }
 
     /// Takes the normalization `gone` of the removed axioms `removed` out of the
-    /// state and adds the normalization `new` of the added axioms `added`. `false`
-    /// when the state does not hold what the edit removes, or the interner lacks a
-    /// class of the edit, after which the state is dropped. The work is linear in the
+    /// state and adds the normalization `new` of the added axioms `added`, and gives
+    /// whether an axiom of the edit names an individual. `None` when the state does not
+    /// hold what the edit removes, the interner lacks a class or an individual of the
+    /// edit, or the edit names an individual and the state's individual counts do not
+    /// follow its axioms, after which the state is dropped. The work is linear in the
     /// edit, and in the kept disjointness sets and declared classes after the first one
     /// the edit removes. What it allocates is bounded by [`RetainedNorm::apply_bound`].
     pub fn apply(
@@ -808,8 +947,9 @@ impl RetainedNorm {
         added: &[&AxiomKind],
         it: &Interner,
         limits: &Limits,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<bool>, Error> {
         debug_assert!(class_only(gone) && class_only(new));
+        let mut named = false;
         for (i, pair) in gone.subs.iter().enumerate() {
             if i.is_multiple_of(POLL_STEP) {
                 poll(limits)?;
@@ -819,14 +959,16 @@ impl RetainedNorm {
                 Some(_) => {
                     self.subs.remove(pair);
                 }
-                None => return Ok(false),
+                None => return Ok(None),
             }
             self.sub_count -= 1;
         }
+        let asserted_cap = self.rest.individuals.capacity();
         if !remove_last(&mut self.disjoint, &gone.disjoint, limits)?
             || !remove_last(&mut self.declared, &gone.classes, limits)?
+            || !remove_last(&mut self.rest.individuals, &gone.individuals, limits)?
         {
-            return Ok(false);
+            return Ok(None);
         }
         for d in &gone.disjoint {
             self.disjoint_elems -= d.len();
@@ -841,23 +983,37 @@ impl RetainedNorm {
                 continue;
             }
             let Some(next) = ordinal.checked_add(1) else {
-                return Ok(false);
+                return Ok(None);
             };
             ordinal = next;
-            let mut held = true;
-            let named = each_class(k, it, limits, &mut |id| {
-                let id = id as usize;
-                if stamps[id] == ordinal {
-                    return;
-                }
-                stamps[id] = ordinal;
-                match self.mentions.get_mut(id) {
-                    Some(c) if *c > 0 => *c -= 1,
-                    _ => held = false,
-                }
-            })?;
-            if !named || !held {
-                return Ok(false);
+            let (mut held, mut ind_held) = (true, true);
+            let exact = self.individuals_exact;
+            let counts = &mut self.individuals;
+            let found = each_entity(
+                k,
+                it,
+                limits,
+                &mut |id| {
+                    let id = id as usize;
+                    if stamps[id] == ordinal {
+                        return;
+                    }
+                    stamps[id] = ordinal;
+                    match self.mentions.get_mut(id) {
+                        Some(c) if *c > 0 => *c -= 1,
+                        _ => held = false,
+                    }
+                },
+                Some(&mut |id| {
+                    named = true;
+                    match counts.get_mut(id as usize) {
+                        Some(c) if exact && *c > 0 => *c -= 1,
+                        _ => ind_held = false,
+                    }
+                }),
+            )?;
+            if !found || !held || !ind_held {
+                return Ok(None);
             }
         }
         for (i, &pair) in new.subs.iter().enumerate() {
@@ -883,32 +1039,59 @@ impl RetainedNorm {
         if self.mentions.len() < it.classes.len() {
             self.mentions.resize(it.classes.len(), 0);
         }
+        if self.individuals.len() < it.individuals.len() {
+            self.individuals.resize(it.individuals.len(), 0);
+        }
+        self.rest.individuals.extend_from_slice(&new.individuals);
+        // the bytes of the individuals of assertions follow their list
+        self.rest_bytes = self
+            .rest_bytes
+            .saturating_sub(asserted_cap.saturating_mul(4))
+            .saturating_add(self.rest.individuals.capacity().saturating_mul(4));
         for &k in added {
             poll(limits)?;
             if !super::logical(k) {
                 continue;
             }
             let Some(next) = ordinal.checked_add(1) else {
-                return Ok(false);
+                return Ok(None);
             };
             ordinal = next;
-            let mut held = true;
-            let named = each_class(k, it, limits, &mut |id| {
-                let id = id as usize;
-                if stamps[id] == ordinal {
-                    return;
-                }
-                stamps[id] = ordinal;
-                match self.mentions.get_mut(id) {
-                    Some(c) => *c += 1,
-                    None => held = false,
-                }
-            })?;
-            if !named || !held {
-                return Ok(false);
+            let (mut held, mut ind_held) = (true, true);
+            let exact = self.individuals_exact;
+            let counts = &mut self.individuals;
+            let found = each_entity(
+                k,
+                it,
+                limits,
+                &mut |id| {
+                    let id = id as usize;
+                    if stamps[id] == ordinal {
+                        return;
+                    }
+                    stamps[id] = ordinal;
+                    match self.mentions.get_mut(id) {
+                        Some(c) => *c += 1,
+                        None => held = false,
+                    }
+                },
+                Some(&mut |id| {
+                    named = true;
+                    match counts
+                        .get_mut(id as usize)
+                        .filter(|_| exact)
+                        .and_then(|c| c.checked_add(1).map(|n| (c, n)))
+                    {
+                        Some((c, n)) => *c = n,
+                        None => ind_held = false,
+                    }
+                }),
+            )?;
+            if !found || !held || !ind_held {
+                return Ok(None);
             }
         }
-        Ok(true)
+        Ok(Some(named))
     }
 
     /// An upper estimate of the bytes of the [`Axioms`] that
@@ -968,8 +1151,23 @@ impl RetainedNorm {
                 it.mark_met(id as u32);
             }
         }
-        it.met_individuals.clone_from(&self.met_individuals);
+        // the individuals that the held axioms name, which the interner's flags may not
+        // reach when the edit interned one
+        if it.met_individuals.len() < self.individuals.len() {
+            it.met_individuals.resize(self.individuals.len(), false);
+        }
+        for (id, &c) in self.individuals.iter().enumerate() {
+            if id.is_multiple_of(POLL_STEP) {
+                poll(limits)?;
+            }
+            it.met_individuals[id] = c > 0;
+        }
         Ok(ax)
+    }
+
+    /// Whether the held axioms give the inclusion `pair`.
+    pub fn has_sub(&self, pair: (Ex, Ex)) -> bool {
+        self.subs.contains_key(&pair)
     }
 
     /// The bytes the state holds, in constant time.
@@ -981,13 +1179,20 @@ impl RetainedNorm {
             .saturating_add(self.declared.capacity().saturating_mul(4))
             .saturating_add(self.rest_bytes)
             .saturating_add(self.mentions.capacity().saturating_mul(4))
-            .saturating_add(self.met_individuals.capacity())
+            .saturating_add(self.individuals.capacity().saturating_mul(4))
     }
 
     /// The per-class mention counts, for tests that compare them with a fresh run.
     #[cfg(test)]
     pub fn mentions(&self) -> &[u32] {
         &self.mentions
+    }
+
+    /// The per-individual counts and whether they follow the held axioms, for tests
+    /// that compare them with a fresh run.
+    #[cfg(test)]
+    pub fn individual_counts(&self) -> (&[u32], bool) {
+        (&self.individuals, self.individuals_exact)
     }
 
     /// The table of inclusions, for tests of its byte count.

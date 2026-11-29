@@ -118,6 +118,19 @@ axioms out. ore_ont_8273 and ore_ont_15993 make counting attempts that pass the 
 bound and give their earlier answers in about 539 ms and 199 ms. Classification without
 counting gives the same answers as before.
 
+### Kept classification with assertions (item 590)
+
+Datasets now retain unrestricted classifications with `assertions: true` alongside
+terminology-only runs across four independent `(assertions, el_only)` slots under the
+shared 1 GiB retention cap with LRU eviction. Assertion-inclusive slots track exact
+streamed assertion multiplicities under memory admission, compute assertion deltas from
+the commit log with automatic full-scan fallback, reuse cached terminologies across
+assertion-only commits, and pass guaranteed-distinct axiom slices to `Saturation` so
+incremental EL normalization and index patching skip the O(N) duplicate scan. EL
+DL-query instance retrieval reuses the kept assertions slot,
+`GET /$/ontology/{ds}/classification` accepts an `assertions` selector, and durable and
+automatic `classify` jobs support `assertions` in their payload and checkpoint.
+
 ### Universal restriction lookup on ordinary edges
 
 The disjunctive OWL classifier skips processed clause holders that cannot
@@ -750,6 +763,43 @@ graphs, with definitions, hierarchy, usage, examples and a standalone HTML expor
 Catalog search adds lexical and character trigram vector ranking, ontology facets and
 autocomplete. An OLS4 REST subset serves search, ontology metadata and asserted hierarchy
 under the caller's query grants. This completes roadmap item 461.
+
+### Incremental EL index (item 1365)
+
+A kept OWL 2 EL run whose edit holds only class axioms now patches its index in place
+instead of building the whole index again. The index of a run that keeps its normalized
+axioms counts how often each expression occurs negatively and positively, and an edit
+moves those counts. An expression that starts or stops occurring gains or loses the rules
+that a build gives it, the told subsumers follow the inclusions that appear or vanish,
+and the disjointness table is grouped again when a set changes. An edit that adds a role
+or that the counts do not cover builds the index as before. On the 52,668-axiom synthetic
+EL ontology on a Boat worker, the kept index stage fell from 6.6 to 5.4 ms with one
+thread and from 5.8 to 3.7 ms with four, the kept edit fell from 18.1 to 16.6 ms with one
+thread and from 12.9 to 10.8 ms with four, and every run matched a fresh classifier. These
+are approximate Boat timings. The
+counts add 8 bytes for each interned expression, and with the room that the index's lists
+keep for later patches they add 258 KB or 0.60% of the kept memory on that ontology. The patch
+admits each list and array it allocates on the run's memory budget before allocating it,
+and it polls for cancellation and the deadline by the entries it reads, so a head with a
+long list stops in time. A kept run over a base with individuals, keys or data, which
+compared the last index with the new one, now patches the index for an edit of class
+axioms and invalidates its contexts by the expressions that the patch changed.
+
+Edits of assertions about named individuals now patch the kept normalized axioms and the
+index as well. These are class and property assertions, equal and different individuals,
+negative property assertions and class axioms with nominals. The kept state counts how
+often the held axioms name each individual, which takes 4 bytes for each individual where
+a flag took 1, and the index patch gives the individuals that an edit leaves unmet to the
+invalidation. A run over an ontology whose class assertions of anonymous individuals stand
+for one another, which reads a list without the redundant ones, now keeps and patches its
+state for these edits. On the synthetic EL ontology with 5,000 individuals and 8,000
+assertions added, on a Boat worker, a kept run after an assertion edit fell from 50.5 to
+22.5 ms with one thread and from 56.5 to 20.3 ms with four, its index stage fell from 33.2
+to 13.9 ms, and every run matched a fresh classifier. These are approximate Boat timings.
+Assertions over a role with a range, edits that name an individual beside negative self
+restrictions when the first individual comes or the last one goes, and edits that name keys,
+data, datatypes or anonymous individuals still build the whole index and compare it with the
+last one, which the rest of item 1365 follows.
 
 ### Incremental EL normalization (item 1254)
 

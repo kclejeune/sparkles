@@ -7,9 +7,9 @@
 //! saturation reads the ontology's axioms in place with the defining axiom beside them,
 //! saturates again only what the axiom and any change since its last run reach, and
 //! gives the answer from its saturated contexts without building a taxonomy. The next run
-//! over it lets the axiom go, so the ontology's own classification is not repeated. The class answers read the terminology, as the kept
-//! classification does, and the instances come from a classification with the
-//! assertions, which the dataset does not keep. Outside OWL 2 EL the query is answered
+//! over it lets the axiom go, so the ontology's own classification is not repeated. The
+//! class answers read the terminology, and the instances read the terminology with the
+//! assertions through the dataset's kept assertion saturation. Outside OWL 2 EL the query is answered
 //! under the OWL 2 RL rules by demand reasoning, which derives only what the query's
 //! patterns need, over a copy in memory of the ontology with the defining axiom. Every
 //! answer says which reasoning gave it and what it may be missing, as a classification
@@ -286,7 +286,7 @@ pub struct AdmittedDlQueryAnswer(Arc<DlQueryBacking>);
 
 struct DlQueryBacking {
     value: DlQueryAnswer,
-    _memory: [Option<Memory>; 2],
+    _memory: [Option<Memory>; 3],
 }
 
 impl AdmittedDlQueryAnswer {
@@ -771,54 +771,60 @@ impl Ontologies {
                         axioms: &[&AxiomKind],
                         changes: Option<Changes<'_>>,
                         par: Par,
-                        reused_credit: u64|
+                        reused_credit: u64,
+                        call_opts: &QueryOptions,
+                        call_work: &Working|
          -> Result<(bool, Description, Vec<Excluded>, u64)> {
-            let staged = work.lock().bytes();
+            let staged = call_work.lock().bytes();
             let r = saturate(
                 s,
                 axioms,
                 changes,
                 par,
                 q.el_only,
-                opts,
-                &work,
+                call_opts,
+                call_work,
                 reused_credit,
             )?;
-            work.lock().shrink_to(
+            call_work.lock().shrink_to(
                 staged.saturating_add((r.stats.memory as u64).saturating_sub(reused_credit)),
             );
-            work.lock().grow(s.description_memory() as u64)?;
+            call_work.lock().grow(s.description_memory() as u64)?;
             let d = s.describe(&qc).ok_or_else(|| {
                 Error::invalid("the classifier holds no saturation of the query class")
             })?;
             Ok((
                 r.consistent,
                 d,
-                copy_excluded(s, &work)?,
+                copy_excluded(s, call_work)?,
                 r.stats.memory.saturating_add(s.cached_description_bytes()) as u64,
             ))
         };
+        let keep = self.can_keep(o, opts)
+            && opts.graphs.is_none()
+            && o.snapshot.cacheable
+            && self.may_replace_kept(&o.snapshot);
+        let mut inst_memory: Option<crate::reasoning::memory::Memory> = None;
         if q.answers.classes() {
-            let keep = self.can_keep(o, opts)
-                && opts.graphs.is_none()
-                && o.snapshot.cacheable
-                && self.may_replace_kept(&o.snapshot);
             // the kept saturation reads the defining axiom beside the ontology's, and
             // the next run over it lets the axiom go. A pinned run that the head passed
             // while it waited for the flight runs on its own.
             let kept = if keep {
-                self.with_kept_flight(o, req, q.el_only, opts, "dlQuery", |e| {
+                self.with_kept_flight(o, req, false, q.el_only, opts, "dlQuery", |flight| {
                     // the threads come first: a wait that ends at the deadline leaves the
                     // kept state as it was
                     let par = admit(q.threads, opts)?;
                     let pool = self.ds.pool();
+                    let e = flight.entry();
                     e.bind_work(pool, opts, &work);
                     let reused_credit = e.reused_credit();
                     e.stage_input(o, 1, &work)?;
                     stage_assertion(&work, ax)?;
+                    flight.begin_mutation();
+                    let e = flight.entry();
                     let (c, d, ex, memory) =
                         e.run_over(o, vec![ax.kind.clone()], |s, axioms, changes| {
-                            describe(s, axioms, changes, par, reused_credit)
+                            describe(s, axioms, changes, par, reused_credit, opts, &work)
                         })?;
                     let keep = super::kept::retain_dl(e, memory as usize)
                         && e.reconcile(
@@ -842,7 +848,8 @@ impl Ontologies {
                     let mut axioms = logical_axioms(&o.ontology);
                     axioms.push(&ax.kind);
                     let par = admit(q.threads, opts)?;
-                    let (c, d, ex, _) = describe(&mut Saturation::new(), &axioms, None, par, 0)?;
+                    let (c, d, ex, _) =
+                        describe(&mut Saturation::new(), &axioms, None, par, 0, opts, &work)?;
                     (c, d, ex)
                 }
             };
@@ -878,56 +885,142 @@ impl Ontologies {
             work.lock().shrink_to(retained as u64);
         }
         if q.answers.instances {
-            // the assertions take part in this classification only, which the dataset
-            // does not keep
-            let mut assertions: Vec<Axiom> = Vec::new();
-            o.assertions_with_memory(opts, Some(&work), |a, _, _| {
-                if let Some(a) = a {
-                    stage_assertion(&work, &a)?;
-                    assertions.push(a);
-                }
-                Ok(true)
-            })?;
-            // an individual that only a declaration names is an instance of owl:Thing,
-            // which gives it a context of its own
-            stage_axioms(&work, o.ontology.axioms.len() * 2 + assertions.len() + 1)?;
-            let declared: Vec<Axiom> = o
-                .ontology
-                .entities(EntityKind::NamedIndividual)
-                .into_iter()
-                .filter_map(|e| match e {
-                    sparkles_owl::Entity::NamedIndividual(i) => {
-                        Some(Axiom::class_assertion(Class::thing(), Individual::Named(i)))
+            // An individual that only a declaration names is an instance of owl:Thing,
+            // which gives it a context of its own.
+            let inst_opts = QueryOptions {
+                max_memory_bytes: opts
+                    .max_memory_bytes
+                    .map(|limit| limit.saturating_sub(retained as u64)),
+                ..opts.clone()
+            };
+            let inst_work = working(&inst_opts, o);
+            let declared_kinds = |call_work: &Working| -> Result<Vec<AxiomKind>> {
+                let mut extra = Vec::new();
+                for ent in o.ontology.entities(EntityKind::NamedIndividual) {
+                    if let sparkles_owl::Entity::NamedIndividual(i) = ent {
+                        let decl_ax = Axiom::class_assertion(Class::thing(), Individual::Named(i));
+                        stage_assertion(call_work, &decl_ax)?;
+                        extra.push(decl_ax.kind);
                     }
-                    _ => None,
-                })
-                .collect();
-            let mut axioms = logical_axioms(&o.ontology);
-            axioms.extend(
-                assertions
-                    .iter()
-                    .chain(&declared)
-                    .map(|a| &a.kind)
-                    .filter(|k| sparkles_owl::classify::logical(k)),
-            );
-            axioms.push(&ax.kind);
-            let par = admit(q.threads, opts)?;
-            let (consistent, d, excluded, _) =
-                describe(&mut Saturation::new(), &axioms, None, par, 0)?;
+                }
+                stage_assertion(call_work, ax)?;
+                extra.push(ax.kind.clone());
+                Ok(extra)
+            };
+            let kept = if keep {
+                self.with_kept_flight(o, req, true, q.el_only, &inst_opts, "dlQuery", |flight| {
+                    let par = admit(q.threads, &inst_opts)?;
+                    let pool = self.ds.pool();
+                    let e = flight.entry();
+                    e.bind_work(pool, &inst_opts, &inst_work);
+                    let reused_credit = e.reused_credit();
+                    let prepared = self.prepare_assertions(e, o, &inst_opts, &inst_work)?;
+                    let extra = declared_kinds(&inst_work)?;
+                    e.stage_input_assertions(o, &prepared, extra.len(), &inst_work)?;
+                    flight.begin_mutation();
+                    let e = flight.entry();
+                    let (c, d, ex, memory) = e.run_over_assertions(
+                        o,
+                        prepared,
+                        extra,
+                        &inst_opts,
+                        |s, axioms, changes| {
+                            describe(
+                                s,
+                                axioms,
+                                changes,
+                                par,
+                                reused_credit,
+                                &inst_opts,
+                                &inst_work,
+                            )
+                        },
+                    )?;
+                    let keep = super::kept::retain_dl(e, memory as usize)
+                        && e.reconcile(
+                            pool,
+                            &inst_opts,
+                            &inst_work,
+                            memory + super::kept::entry_aux_bytes(e) as u64,
+                        );
+                    Ok(((c, d, ex), keep))
+                })?
+            } else {
+                None
+            };
+            let (consistent, d, excluded) = match kept {
+                Some(k) => {
+                    if !q.answers.classes() {
+                        answer.incremental = true;
+                    }
+                    k
+                }
+                None => {
+                    let mut assertions: Vec<Axiom> = Vec::new();
+                    o.assertions_with_memory(&inst_opts, Some(&inst_work), |a, _, _| {
+                        if let Some(a) = a {
+                            stage_assertion(&inst_work, &a)?;
+                            assertions.push(a);
+                        }
+                        Ok(true)
+                    })?;
+                    let extra = declared_kinds(&inst_work)?;
+                    stage_axioms(
+                        &inst_work,
+                        o.ontology.axioms.len() + assertions.len() + extra.len(),
+                    )?;
+                    let mut axioms = logical_axioms(&o.ontology);
+                    axioms.extend(
+                        assertions
+                            .iter()
+                            .map(|a| &a.kind)
+                            .chain(extra.iter())
+                            .filter(|k| sparkles_owl::classify::logical(k)),
+                    );
+                    let par = admit(q.threads, &inst_opts)?;
+                    let (c, d, ex, _) = describe(
+                        &mut Saturation::new(),
+                        &axioms,
+                        None,
+                        par,
+                        0,
+                        &inst_opts,
+                        &inst_work,
+                    )?;
+                    (c, d, ex)
+                }
+            };
+            // Discard unused class vectors while `inst_work` still covers the full
+            // description, then split the live output credit directly into the answer
+            // backing without releasing and reacquiring from the pool.
+            let sparkles_owl::classify::Description {
+                satisfiable,
+                equivalents,
+                superclasses,
+                direct_superclasses,
+                subclasses,
+                direct_subclasses,
+                instances,
+            } = d;
+            drop((
+                equivalents,
+                superclasses,
+                direct_superclasses,
+                subclasses,
+                direct_subclasses,
+            ));
             answer.consistent = Some(consistent);
             if answer.satisfiable.is_none() {
-                answer.satisfiable = Some(d.satisfiable);
+                answer.satisfiable = Some(satisfiable);
             }
-            let added = d
-                .instances
+            let added = instances
                 .iter()
                 .map(|i| 64 + i.as_str().len())
                 .sum::<usize>()
                 + sparkles_owl::classify::excluded_copy_bytes(&excluded) * 3
                 + 256;
-            work.lock().grow(added as u64)?;
-            retained += added;
-            answer.instances = Some(d.instances.into_iter().map(Individual::Named).collect());
+            inst_memory = Some(inst_work.lock().split(added as u64)?);
+            answer.instances = Some(instances.into_iter().map(Individual::Named).collect());
             answer.reasoning.instances_complete = Some(excluded.is_empty());
             for g in gaps_of(&excluded) {
                 if !answer.reasoning.gaps.contains(&g) {
@@ -937,11 +1030,14 @@ impl Ontologies {
             if !q.answers.classes() {
                 answer.reasoning.complete = excluded.is_empty();
             }
+            drop(excluded);
+            drop(inst_work);
         }
         Ok(DlQueryBacking {
             value: answer,
             _memory: [
                 Some(work.lock().split(retained as u64)?),
+                inst_memory,
                 Some(expression_memory),
             ],
         })
@@ -1197,7 +1293,7 @@ fn rl(
     };
     Ok(DlQueryBacking {
         value,
-        _memory: [Some(work.lock().split(retained)?), None],
+        _memory: [Some(work.lock().split(retained)?), None, None],
     })
 }
 

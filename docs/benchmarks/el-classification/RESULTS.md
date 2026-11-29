@@ -161,6 +161,40 @@ twice their baseline time (`ore_ont_10409` and `ore_ont_1685`), all returning
 byte-identical taxonomies and unchanged coverage. Roadmap items 1665 and 1666 track
 recovery and quiet Intel confirmation for the counting default of item 896.
 
+## Kept classification with assertions
+
+The item 590 development comparison runs the release `kept_assertions_bench`
+example (`crates` tree `d0ce0022f087e56993462ac3054344ec8aec0af9`) with Rust
+1.99.1 and Boxington 1.29.1 on Boat worker `bx_z8s55a5v` (AMD Ryzen 9 9950X,
+Linux 6.8.0-117-generic). The input is the 60,668-axiom synthetic EL+ABox
+ontology (`bench_abox.ofn`, SHA-256
+`f2a5f4566b580f0cffdcd8efc66883074ae8ef2f53dbc27fec2e35c621dcae2b`, 52,668
+TBox axioms, 5,000 `ClassAssertion` axioms, 3,000 `ObjectPropertyAssertion`
+axioms, and 112,665 triples loaded into a persistent `Dataset`). Each
+configuration runs 11 rounds of a 2-assertion insert, an EL DL-query instance
+retrieval against `:C1`, and the matching 2-assertion delete, checking exact
+consistency, completeness, exclusion, reduced-taxonomy axiom, and DL-query
+instance parity against a fresh `no_cache: true` run on all 33 checks per
+configuration (99 of 99 checks passed). Because each delete immediately
+follows a DL query that temporarily inserted query-class and
+declared-individual axioms into the saturation, delete times include removing
+that DL-query overlay while insert times measure a direct assertion edit.
+The classifier estimate column reports each configuration's final insertion
+round `classification.stats.memory` in MiB (bytes divided by 1,048,576) for
+kept and fresh runs. The maximum kept-insertion `classification.stats.peak_memory`
+across the 11 rounds was 27.96 MiB on one thread and 56.18 MiB on four threads.
+These figures reflect classifier statistics only and do not include the facade's
+retained `KeptAssertions` map, auxiliary slot and publication bytes, whole-request
+peak, or process resident memory.
+These are approximate Boat development measurements pending confirmation on
+the benchmark host.
+
+| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh classifier estimate (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Default | 1 | 37.33 (`idx=19.22`, `sat=0.19`, `tax=3.67`) | 355.87 (9.53×) | 106.13 | 326.41 (3.08×) | 138.18 / 368.77 (2.67×) | 26.49 / 22.41 |
+| Default | 4 | 24.43 (`idx=14.32`, `sat=0.26`, `tax=3.42`) | 331.49 (13.57×) | 85.04 | 324.01 (3.81×) | 98.16 / 362.23 (3.69×) | 29.82 / 23.64 |
+| EL-only | 1 | 36.81 (`idx=15.57`, `sat=0.17`, `tax=3.91`) | 356.87 (9.69×) | 103.60 | 322.01 (3.11×) | 119.31 / 338.71 (2.84×) | 26.49 / 22.41 |
+
 ## Rooted maximal literal selection
 
 The item 1524 development comparison uses the release `el_classify` example
@@ -3445,7 +3479,52 @@ from 22.4 to 8.9 ms with one thread and from 18.3 to 8.5 ms with four. The kept 
 one thread, and with four it took more than the base's time in every round, from 1.004 to
 1.29. Both runs leave the `atlas` check of item 1365 open.
 
+### Incremental EL index and assertion edits (item 1365)
+
+Manual report from three A/Bs on Boat worker `bx_z8s55a5v`, cataloged in the
+[incremental index record](runs/2026-11-29-el-incr-index-boat/record.json). The base
+binary in every run was built from commit `e45808db`. The Stage 1 run built commit
+`cb52c6e0` over the 52,668-axiom synthetic EL ontology of item 1254. The Stage 2b and 2e
+runs built the working tree matching commit `c351c8ed` (crates tree `d615ed7d`) and ran
+both the 52,668-axiom ontology and a second file that adds 5,000 named individuals, 5,000
+class assertions and 3,000 object property assertions over a role without a range. Boat
+timings are approximate, and the `atlas` check of a fresh run beside a kept classifier
+stays open under roadmap item 1365.
+
+Each process made 10 edits with seed 7 and checked every kept run against a fresh
+classifier, and all 24 processes in each run passed that check with 20 of 20 kept runs
+incremental. Three rounds ran the arms in the order base, tip, tip, base with one and four
+threads.
+
+| Run | Threads | Kept edit, base | Kept edit, tip | Kept index stage, base | Kept index stage, tip |
+|---|---:|---:|---:|---:|---:|
+| Stage 1 (`cb52c6e0`, TBox) | 1 | 18.1 ms | 16.6 ms | 6.6 ms | 5.4 ms |
+| Stage 1 (`cb52c6e0`, TBox) | 4 | 12.9 ms | 10.8 ms | 5.8 ms | 3.7 ms |
+| Stage 2b/2e (`c351c8ed`, TBox) | 1 | 26.9 ms | 22.2 ms | 10.7 ms | 6.1 ms |
+| Stage 2b/2e (`c351c8ed`, TBox) | 4 | 19.0 ms | 18.2 ms | 9.0 ms | 6.9 ms |
+| Stage 2b/2e (`c351c8ed`, ABox) | 1 | 50.5 ms | 22.5 ms | 33.2 ms | 13.9 ms |
+| Stage 2b/2e (`c351c8ed`, ABox) | 4 | 56.5 ms | 20.3 ms | 31.2 ms | 12.7 ms |
+
+In the Stage 1 run at `cb52c6e0`, the kept edit took 0.83 to 0.96 of the base's time per
+round with one thread and 0.81 to 0.85 with four. Kept memory grew by 258,099 bytes,
+0.60% with one thread and 0.56% with four, and a fresh classifier run beside the kept one
+took 0.90 to 1.05 of the base's time.
+
+The worker ran slower during the `c351c8ed` session. On the ontology without assertions,
+the kept edit took 0.67 to 0.89 of the base's time per round with one thread and 0.87 to
+0.98 with four, and a fresh run took 0.72 to 0.96 and 0.98 to 1.09. On the ontology with
+8,000 assertions, assertion edits took 0.38 to 0.53 of the base's time per round with one
+thread and 0.31 to 0.44 with four, kept memory grew by 364,620 bytes (0.78% with one
+thread and 0.72% with four), and a fresh run beside the kept classifier took 1.03 to 1.30
+of the base's time with one thread, above it in every round, and 0.82 to 1.13 with four.
+That one-thread fresh-run reading is recorded in roadmap item 1365 for the `atlas` check.
+
 ## Records
+
+The [incremental index record](runs/2026-11-29-el-incr-index-boat/record.json) holds the
+raw logs of the Stage 1 TBox run and of the Stage 2b and 2e TBox and ABox runs, the build
+log, the runner, input-generator and summary scripts, and the digests of the binaries and
+inputs.
 
 The [incremental normalization record](runs/2026-11-28-el-incr-norm-boat/record.json)
 holds the raw logs of both runs of three A/B rounds and of the first-edit runs, the scripts

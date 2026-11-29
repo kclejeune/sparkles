@@ -730,8 +730,198 @@ commit. A second run on the same worker at commit `f6afc3bb`, which holds the la
 measured the kept edit at 0.60 to 0.82 of the base's time with one thread and 0.65 to
 0.71 with four, and a state of 1,075,505 bytes, while the worker ran slower overall. In that
 run a fresh classifier run took 0.97 to 1.23 of the base's time with one thread and more
-than the base's time in every round with four, from 1.004 to 1.29. Item 1365 also patches
-the index and takes edits of assertions, which item 590 now waits for.
+than the base's time in every round with four, from 1.004 to 1.29.
+
+Item 1365 patches the index of such a run in place. A run that may keep its normalized
+axioms now builds its index with occurrence counts beside the tables. For each expression
+they count its negative and its positive occurrences, by the inclusions, disjointness sets,
+keys and role ranges that name it at the top and by the expressions above it that occur
+in the same polarity, and they count the told pairs that come from elsewhere than an
+inclusion. The next kept run hands the last index to its build instead of dropping it,
+and an edit that the normalized axioms patch moves the counts. An expression whose count
+passes between zero and one registers or drops what a build gives it, which is its
+conjunctions and negative existential restrictions as a negative expression, and its
+successor and, over an empty role, the bottom class as a positive one. The inclusions
+that appear or vanish among the held axioms change the told subsumers. A head whose list
+changes writes the new list in place when it fits and at the end of the array otherwise,
+and a later patch lays an array out again once more than half of it is out of use. The
+disjointness table is grouped again when the edit changes a set, since every set after a
+removed one takes a lower number. An index without counts, an edit that adds a role or a
+data value, an index with rules of the Horn tier, Tier D, the datatype checker, the top
+chain or a universal role, and a changed expression other than a class, an intersection
+or an existential restriction with a filler that is not an individual build the index
+as before. The counts add 8 bytes for each interned expression to the kept state, and the
+last index stays live through the next build instead of being dropped before it. Runs that cannot keep their normalized
+axioms build no counts, and a run that sheds the normalized axioms sheds the counts.
+
+The oracle of item 1254 also compares the index of each patched run with a build over the
+same axioms and interner. The two have the same heads, the same lists of told subsumers,
+conjunctions and existential restrictions, the same disjointness sets for each member, the
+same other tables, counts and logical size, and the build interns nothing new. The
+sequences cover an inclusion that two axioms give, an expression in both polarities,
+ranged and empty roles, a disjointness set removed from the middle, an edit that adds a
+role, compaction, and a seeded randomized sequence of class edits at one and two threads.
+Further sequences run over bases with a data restriction, with self restrictions and with a
+reflexive role that has a range, and a randomized sequence runs over a base large enough to
+normalize in chunks at two and four threads. A cancellation at a poll inside the patch stops
+the run without counting it as a patch, and a memory budget that refuses the patch's first
+admission makes the kept run start again as a fresh run with the same answer. The edits
+after either are checked against the build.
+
+The patch admits what it allocates on the build's budget before it allocates it, and the
+admitted bytes are released when the patch ends, after which the run counts the index as it
+counts a built one. A list that grows admits its next buffer first, and an array laid out
+again is admitted at its new size while the old one is still live. The patch polls by its
+work, which counts each entry of a head's list that it reads, so a head with a long list
+polls while it is copied. A head's new list is a merge of its sorted list with its sorted
+changes, and the disjointness table is grouped again with polls over the heads and the
+members. The patch's interning of the conjunction of a filler and a role's range is still
+counted after it, as the interner's other growth during an edit is.
+A list that does not fit lays its array out again in the order of the heads with room for
+an eighth of the live entries, since the arrays of a build have no spare room and the first
+spilled list would otherwise double the whole array. On the 52,668-axiom synthetic
+ontology on Boat worker `bx_z8s55a5v`, in three rounds of alternating runs of `e45808db`
+and `cb52c6e0`, which has the admission and polling above, every run passed the check
+against a fresh classifier. The kept index stage fell from 6.6 to 5.4 ms with one thread
+and from 5.8 to 3.7 ms with four, and the kept edit fell from 18.1 to 16.6 ms and from 12.9
+to 10.8 ms, at 0.83 to 0.96 of the base's time per round with one thread and 0.81 to 0.85
+with four. The counts and the room in the arrays add 258,099 bytes, 0.60% of the kept
+memory with one thread. A fresh classifier run took 0.90 to 1.05 of the base's time, within
+the worker's spread. These timings are approximate Boat timings. The kept index stage still
+passes over every axiom to check the profile and to look for datatype checker components,
+and edits that name individuals, keys or data, which item 590 waits for, still build the
+whole index. Item 1365 follows both.
+
+A kept run over a base with individuals, keys or data tracks its contexts by comparing the
+last index with the new one. When its edit holds only class axioms that the normalized
+axioms patch, and its index has no top role and no rules that the patch does not cover,
+the run now patches the index as well. The patch gives the expressions of the last index
+whose successor, told subsumers, conjunctions, negative existential restrictions or
+disjointness sets it changed, and the run marks those for the invalidation instead of
+comparing two indexes. Such an edit changes no individual, key, universal restriction or
+checker component, so the rest of the comparison's summary of the last index stays empty.
+The run admits the list, the marks and the invalidation's scratch on its memory budget
+before it allocates them. A build that does not patch, because the edit interns a role or
+an expression that the patch does not cover, hands the last index back as it was, and the
+run compares the two indexes as before. A patch that misses after it has changed the index
+leaves neither, and the run starts again as a fresh run.
+
+Tests check that the list holds every expression that a comparison of a copy of the index
+before the patch with the index after it finds, and only those when the edit changes no
+disjointness set. They run fixed sequences beside class and property assertions, equal and
+different individuals, a nominal, an object key and a data key at one and four threads,
+and a randomized sequence of class edits beside random assertions and keys at one and four
+threads, each checked against a fresh run and a counted build. A stop after the patch, a
+miss inside it and an edit that the patch does not cover are checked too. A sweep of memory
+caps and of a refusing pool below the kept run's peak finds caps that the build's budget
+refuses inside the patch, after which the run answers as a fresh run does.
+
+Item 1365 then extends the patch to edits of assertions about named individuals. These are
+class and object property assertions, `SameIndividual`, `DifferentIndividuals`, negative
+object property assertions, declarations of individuals and class axioms with nominals.
+The kept state counts how often the held axioms other than declarations name each named
+individual, where it held one flag for each individual, so the state takes 4 bytes for each
+individual in place of 1, which is the memory this path trades for speed. The individuals
+of assertions are removed from the state by count. The index patch reads the individuals
+that the normalization meets after the edit, sets the index's individuals from them, and
+gives those it no longer meets, which the run passes to the invalidation with the changed
+expressions. That read polls and admits what it allocates as the rest of the patch does.
+An assertion over a role with a range, and an `ObjectHasValue` class assertion over one,
+gives an existential restriction the individual as its successor and tells the individual
+the range, which the counts do not follow, so the build hands the last index back and the
+run compares the two indexes. So does an edit that names an individual over an index with
+negative self restrictions when the first individual comes or the last one goes. A base
+whose met individuals differ from those its axioms name keeps its state for class edits and
+normalizes every axiom for an edit that names an individual. Edits that name anonymous
+individuals, keys, data properties, datatypes or top and bottom properties normalize every
+axiom and compare as before.
+
+A run over an ontology whose lone class assertions of anonymous individuals stand for one
+another reads a list without the redundant ones (item 1281), and such a run kept nothing to
+patch. It now keeps its normalized axioms and patches them and its index for the edits
+above, since those name no anonymous individual and so leave the same assertions out. The
+state records whether its run read such a list, and a run patches it only when its own list
+leaves assertions out in the same way, which a run whose scan the budget refuses does not.
+
+Tests run fixed and seeded randomized sequences of assertion edits beside the base with
+keys and data at one and four threads, the first individual coming and the last one going,
+the handbacks over a ranged role and beside negative self restrictions, and edits beside
+lone anonymous assertions, including edits of those assertions, which normalize every
+axiom. Each kept run is compared with a fresh run on its taxonomy, its consistency and
+the satisfiability and instances of every class, and with the oracle's normalization and
+counted build. A stop at a poll and a refused admission inside the read of the met
+individuals start again with a fresh run's answer, and the bound of what the state
+allocates covers an edit of 900 assertions over 900 new individuals. On the synthetic
+ontology with 5,000 individuals, one class assertion each and 3,000 property assertions
+over a role without a range added, on Boat worker `bx_z8s55a5v` in three rounds of
+alternating runs of `e45808db` and `c351c8ed` with edits of assertions, every run passed
+the check against a fresh classifier. The kept edit fell from 50.5 to 22.5 ms with one
+thread and from 56.5 to 20.3 ms with four, at 0.38 to 0.53 and 0.31 to 0.44 of the base's
+time per round, and the kept index stage fell from 33.2 to 13.9 ms and from 31.2 to 12.7
+ms. The kept memory grew by 364,620 bytes, 0.78% with one thread. A fresh classifier run
+beside the kept one took 1.03 to 1.30 of the base's time with one thread and 0.82 to 1.13
+with four. On the same worker in the same session the class-axiom edits of the ontology
+without assertions measured 0.67 to 0.89 of the base's time with one thread and 0.87 to
+0.98 with four, and a fresh run 0.72 to 0.96 and 0.98 to 1.09. These are approximate Boat
+timings, and the check on `atlas` of a fresh run beside a kept classifier stays with item
+1365.
+
+### Kept classification with assertions (item 590)
+
+Datasets now retain unrestricted assertion-inclusive classifications alongside
+terminology-only runs by expanding `KeptCache` to four independent slots indexed by
+`(assertions, el_only)` under the shared 1 GiB retention cap. When installing a newly
+classified slot pushes total retained bytes across all slots above the cap, other slots
+evict in least-recently-used order so no combination over-retains or starves active reads.
+An assertion-inclusive slot stores a memory-admitted multiplicity map (`KeptAssertions`)
+counting logical streamed assertion quads alongside the commit, generation, resolved graph
+IDs, `Inner` snapshot, `rdf:type` ID and unmapped assertion triples. On a subsequent
+commit, `Ontologies::prepare_assertions` first calls `Store::changed_ids_metered` to
+compute the exact assertion delta from the commit log, mapping removed quads with the
+previous ontology and added quads with the new ontology, and falls back to a full
+assertion scan whenever graph scopes, generations, `terminological`/`mains`/`class_nodes`
+tables, ontology or reification nodes, predicate typings, or unmapped assertion triples
+change, or when the log diff exceeds its row budget. `Ontologies::open_at` also checks the
+commit log against the previous cached terminology and reuses the `Arc<SharedOntology>`
+and `Arc<Inner>` in O(Δ) when every changed quad lies outside `read_store`'s terminology
+and reification selection. `CacheEntry::run_over_assertions` constructs a deduplicated
+axiom list and sets `Saturation::set_distinct_axioms(true)` around saturation calls so
+item 1365's in-place EL normalization and index patching skip the O(N) duplicate scan.
+Every memory allocation in preparation and staging is pre-admitted on the request grant
+before mutating the slot, so admission refusal, cancellation or deadline expiration before
+mutation preserves the prior kept entry and publication, and `KeptAssertions` bytes count
+against the slot's retention cap while remaining excluded from `Saturation`'s reused
+credit. EL DL-query instance retrieval reuses the `(true, el_only)` kept slot,
+`GET /$/ontology/{ds}/classification` accepts an `assertions` boolean selector, and
+durable and automatic `classify` jobs accept `assertions` in their payload and record it
+in their checkpoint.
+
+In approximate development measurements on Boat worker `bx_z8s55a5v` using the release
+`kept_assertions_bench` example (`crates` tree `d0ce0022`, Rust 1.99.1, Boxington 1.29.1;
+see the [EL classification benchmark report](../../benchmarks/el-classification/RESULTS.md#kept-classification-with-assertions))
+against the 60,668-axiom synthetic EL+ABox ontology (`bench_abox.ofn`, SHA-256
+`f2a5f4566b580f0cffdcd8efc66883074ae8ef2f53dbc27fec2e35c621dcae2b`, 52,668 TBox axioms,
+5,000 `ClassAssertion`, 3,000 `ObjectPropertyAssertion`, 112,665 triples loaded into a
+persistent `Dataset`, 11 rounds with 33 of 33 consistency, completeness, exclusion,
+taxonomy-axiom and DL-query instance parity checks passing per configuration), kept
+2-assertion edits and interleaved DL-query instance retrievals measured:
+
+| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh classifier estimate (MiB) |
+|---|---|---|---|---|---|---|---|
+| Default | 1 | 37.33 (`idx=19.22`, `sat=0.19`, `tax=3.67`) | 355.87 (9.53×) | 106.13 | 326.41 (3.08×) | 138.18 / 368.77 (2.67×) | 26.49 / 22.41 |
+| Default | 4 | 24.43 (`idx=14.32`, `sat=0.26`, `tax=3.42`) | 331.49 (13.57×) | 85.04 | 324.01 (3.81×) | 98.16 / 362.23 (3.69×) | 29.82 / 23.64 |
+| EL-only | 1 | 36.81 (`idx=15.57`, `sat=0.17`, `tax=3.91`) | 356.87 (9.69×) | 103.60 | 322.01 (3.11×) | 119.31 / 338.71 (2.84×) | 26.49 / 22.41 |
+
+The classifier estimate column reports the final insertion round's
+`classification.stats.memory` in MiB (bytes divided by 1,048,576). On one thread, the
+kept classifier estimate is 4.08 MiB (+18.2%) above the fresh classifier estimate for
+the retained normalization and index-patch state, and the maximum kept-insertion
+`classification.stats.peak_memory` across the 11 rounds is 27.96 MiB on one thread and
+56.18 MiB on four threads. These figures cover classifier statistics only and exclude the
+facade's separate `KeptAssertions` map, slot and publication auxiliary bytes,
+whole-request peak, and process resident memory; total kept-slot footprint was not
+separately recorded in this run. These are approximate Boat development measurements on
+`bx_z8s55a5v`, and confirmation on the benchmark host remains queued.
 
 Item 1277 charges the modules' pass of [completeness for the whole
 ontology](#completeness-for-the-whole-ontology) to the classifier's memory budget and the
@@ -3213,8 +3403,11 @@ cache. A run past the memory budget answers `507` with `budget: "memory"`.
 ontology. `POST /$/ontology/{ds}/classify`, the `classify` operation of the shared JSON
 surface, `sparkles ontology classify` and the Python, Node.js and JVM bindings run it. An
 inferred read is refused, since a classification reads the asserted axioms. The dataset
-keeps its last classification of an ontology for callers who read every graph, without
-assertions, keyed by the graphs, imports and mode. A compatible classification at the
+keeps its last classification of an ontology for callers who read every graph across four
+independent `(assertions, el_only)` slots keyed by the graphs, imports and mode.
+`GET /$/ontology/{ds}/classification` accepts `assertions` and `elOnly` (both default to
+`false`), while `GET /$/ontology/{ds}/axioms?classification=kept` refuses
+`assertions=true`. A compatible classification at the
 same commit answers from the retained result. At a later commit eligible EL additions
 and removals, including edits involving individuals, nominals, keys, merges, universal
 roles and conditional worlds, reuse unaffected contexts and worlds, as do edits of class
@@ -3223,12 +3416,16 @@ while the other Horn and disjunctive runs rebuild after edits. Item 753 covers i
 native DL maintenance under item 603, and item 664 delivered the EL individual, merge, key
 and world invalidation tracking. One kept classification
 runs at a time, and a second caller waits for it under
-its own deadline. The dataset keeps the saturation and the ontology it read, whose axioms
-the open ontology shares, and at the next commit it passes the saturation the axioms
-that differ between the two. The threads are taken before that, so a run that times out
-while it waits for them leaves the kept state as it was. The kept state is dropped after
-a run whose estimated size passes one gigabyte, and it costs memory while the dataset is
-open, about 74 MB estimated for GO.
+its own deadline. The dataset keeps the saturation, the ontology it read (whose axioms
+the open ontology shares) and, for `assertions: true` slots, the memory-admitted
+streamed assertion multiplicity map, and at the next commit it passes the saturation the
+axioms that differ between the two using commit-log assertion deltas with a full-scan
+fallback when mapping context or unmapped triples change. The threads and preparation
+memory are admitted before mutation, so a run that refuses or times out before mutation
+leaves the prior kept slot (including an incompatible key's entry and publication) as it
+was. The kept state is dropped after a run whose estimated size passes one gigabyte,
+evicting least-recently-used slots across the four slots when combined retained bytes pass
+that cap, and it costs memory while the dataset is open, about 74 MB estimated for GO.
 
 The kept publication records the bound store/branch identity, snapshot family, commit,
 ordered normalized graphs, imports and mapping mode, with actual producer flags and

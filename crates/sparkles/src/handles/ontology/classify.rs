@@ -48,7 +48,7 @@ use crate::sparql::QueryOptions;
 use crate::store::Snapshot;
 use crate::{Budget, BudgetKind};
 use oxrdf::{Literal, NamedNode, Term, Triple};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::algo::Control;
 use sparkles_core::algo::pool::Par;
 use sparkles_owl::classify::{
@@ -57,7 +57,8 @@ use sparkles_owl::classify::{
 use sparkles_owl::read::Mode;
 use sparkles_owl::transform::Dropped;
 use sparkles_owl::{
-    AnnotationProperty, AnnotationValue, Axiom, AxiomKind, ClassExpression, Entity, vocab,
+    AnnotationProperty, AnnotationValue, Axiom, AxiomKind, ClassExpression, Entity, EntityKind,
+    vocab,
 };
 use sparkles_reasoner::inputs::{GraphRef, ImportMode};
 use std::cell::RefCell;
@@ -77,10 +78,8 @@ const PROV: &str = "http://www.w3.org/ns/prov#";
 pub struct ClassifyRequest {
     /// classify with the assertions the store holds, which the default does and which can
     /// make the ontology inconsistent. False classifies the terminology alone, and any
-    /// assertion with logical content then counts as left out. The dataset keeps a run
-    /// with the assertions only when none of them has logical content and every one maps
-    /// to an axiom, since its answer is then the run of the terminology alone, which the
-    /// dataset keeps and the answer reports as its source.
+    /// assertion with logical content then counts as left out. The dataset keeps
+    /// assertion-inclusive classifications separately from terminology-only runs.
     pub assertions: bool,
     /// the worker threads asked for (0: the most one call of the algorithm pool may
     /// take); the algorithm pool admits them
@@ -305,15 +304,112 @@ fn result_controls(opts: &QueryOptions, complete: bool) -> QueryOptions {
     }
 }
 
+/// The streamed assertions of a kept `assertions: true` classification, held beside
+/// [`CacheEntry::ontology`] so that a later commit can patch only the edited assertions
+/// via `Store::changed_ids_metered` (or diff against a full scan when needed).
+pub(super) struct KeptAssertions {
+    /// the commit whose assertions are held
+    commit: u64,
+    /// the generation name of `commit`, so a same-generation log diff knows its ids match
+    generation: String,
+    /// the resolved graphs (`o.graphs`) read at `commit`
+    graphs: Vec<GraphRef>,
+    /// the open read's inner filtering tables at `commit` (shares its `MemoryLease` with
+    /// `CacheEntry::ontology`)
+    inner: Arc<super::Inner>,
+    /// the store id of `rdf:type` at `commit`, if interned
+    rdf_type: Option<crate::id::Id>,
+    /// logical assertion `AxiomKind`s streamed from the store, counted by how many quads
+    /// across `graphs` map to each `AxiomKind` (handling multi-graph duplicates and
+    /// symmetric `owl:sameAs` / `owl:differentFrom` triples)
+    axioms: FxHashMap<AxiomKind, u32>,
+    /// allocated hashbrown backing capacity of `axioms` (preserved across deletions that
+    /// leave tombstones and reduce `axioms.capacity()`, updated on reserve or shrink)
+    table_capacity: usize,
+    /// sum of `axiom_copy_bytes(k)` across every key currently in `axioms`
+    key_bytes: usize,
+    /// the unmapped assertion triples from the store at `commit`
+    unmapped: Unmapped,
+}
+
+impl KeptAssertions {
+    fn owned_bytes(&self) -> usize {
+        let graphs_bytes = self
+            .graphs
+            .capacity()
+            .saturating_mul(size_of::<GraphRef>())
+            .saturating_add(
+                self.graphs
+                    .iter()
+                    .map(|g| match g {
+                        GraphRef::Default => 0,
+                        GraphRef::Named(s) => s.capacity(),
+                    })
+                    .sum::<usize>(),
+            );
+        let table_bytes =
+            sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(self.table_capacity);
+        size_of::<Self>()
+            .saturating_add(self.generation.capacity())
+            .saturating_add(graphs_bytes)
+            .saturating_add(table_bytes)
+            .saturating_add(self.key_bytes)
+            .saturating_add(unmapped_bytes(&self.unmapped))
+    }
+}
+
+/// Prepared assertion state for a kept `assertions: true` flight, constructed before
+/// `CacheEntry` is mutated so that cancellation, deadline or memory refusal during
+/// assertion reading or diffing preserves the previous proven kept entry.
+pub(super) enum PreparedAssertions {
+    /// Apply `net` quad-count deltas in place to the existing [`KeptAssertions`].
+    /// Unmapped assertion triples are unchanged from `e.assertions_state`.
+    Patch {
+        net: FxHashMap<AxiomKind, i64>,
+        new_keys: usize,
+        same_terminology: bool,
+    },
+    /// Replace the existing [`KeptAssertions`] with a freshly scanned one.
+    Replace(KeptAssertions),
+}
+
+impl PreparedAssertions {
+    pub(super) fn unmapped<'a>(&'a self, prev: Option<&'a KeptAssertions>) -> &'a Unmapped {
+        match self {
+            PreparedAssertions::Patch { .. } => {
+                &prev
+                    .expect("Patch requires existing KeptAssertions")
+                    .unmapped
+            }
+            PreparedAssertions::Replace(a) => &a.unmapped,
+        }
+    }
+
+    /// Estimated assertion count after applying this update, for staging pointer vectors.
+    fn next_len(&self, prev: Option<&KeptAssertions>) -> usize {
+        match self {
+            PreparedAssertions::Patch { net, .. } => {
+                let base = prev.map_or(0, |a| a.axioms.len());
+                let added = net.values().filter(|&&d| d > 0).count();
+                base.saturating_add(added)
+            }
+            PreparedAssertions::Replace(a) => a.axioms.len(),
+        }
+    }
+}
+
 /// The classification the dataset keeps: the saturated contexts and the open ontology
 /// they were saturated from, whose axioms the saturation reads in place rather than
 /// copying them.
 pub struct CacheEntry {
     pub(super) key: InputKey,
+    pub(super) assertions: bool,
     pub(super) el_only: bool,
     pub(super) retained_bytes: usize,
     pub(super) mutated: bool,
     ontology: Option<Arc<super::SharedOntology>>,
+    /// the streamed assertions of an `assertions: true` slot, kept beside `ontology`
+    assertions_state: Option<KeptAssertions>,
     /// the axioms beyond the ontology's that the saturation last read, such as a DL
     /// query's defining axiom, which the next run removes unless it reads them again
     extra: Vec<AxiomKind>,
@@ -325,18 +421,44 @@ pub struct CacheEntry {
 }
 
 impl CacheEntry {
-    pub(super) fn new(key: InputKey, el_only: bool) -> Self {
+    pub(super) fn new(key: InputKey, assertions: bool, el_only: bool) -> Self {
         Self {
             key,
+            assertions,
             el_only,
             retained_bytes: 0,
             mutated: false,
             ontology: None,
+            assertions_state: None,
             extra: Vec::new(),
             saturation: Saturation::new(),
             result: None,
             memory: None,
         }
+    }
+    /// The estimated bytes of the kept streamed assertions, 0 when none are kept.
+    pub(super) fn assertions_bytes(&self) -> usize {
+        self.assertions_state
+            .as_ref()
+            .map_or(0, KeptAssertions::owned_bytes)
+    }
+    /// The estimated bytes of kept extra axioms (such as DL query definitions).
+    pub(super) fn extra_bytes(&self) -> usize {
+        if self.extra.capacity() == 0 {
+            return 0;
+        }
+        self.extra
+            .capacity()
+            .saturating_mul(size_of::<AxiomKind>())
+            .saturating_add(
+                self.extra
+                    .iter()
+                    .map(|k| {
+                        sparkles_owl::classify::axiom_copy_bytes(k)
+                            .saturating_sub(size_of::<AxiomKind>())
+                    })
+                    .sum::<usize>(),
+            )
     }
     /// The estimated bytes of the kept taxonomy, 0 when none is kept.
     pub(super) fn taxonomy_memory(&self) -> usize {
@@ -380,7 +502,7 @@ impl CacheEntry {
         true
     }
 
-    fn credit(&self) -> u64 {
+    pub(super) fn credit(&self) -> u64 {
         self.memory.as_ref().map_or(0, |memory| memory.bytes())
     }
 
@@ -459,6 +581,60 @@ impl CacheEntry {
         )
     }
 
+    /// Stage reference vectors and delta scratch for an `assertions: true` kept run.
+    pub(super) fn stage_input_assertions(
+        &self,
+        o: &Opened,
+        prepared: &PreparedAssertions,
+        extra: usize,
+        work: &Working,
+    ) -> Result<()> {
+        let same_tbox = matches!(
+            prepared,
+            PreparedAssertions::Patch {
+                same_terminology: true,
+                ..
+            }
+        ) && self.extra.is_empty()
+            && extra == 0;
+        let assertion_ptrs = prepared.next_len(self.assertions_state.as_ref());
+        let ptr_bytes = o
+            .ontology
+            .axioms
+            .len()
+            .saturating_add(assertion_ptrs)
+            .saturating_add(extra)
+            .saturating_mul(16);
+        let diff_count = if same_tbox {
+            match prepared {
+                PreparedAssertions::Patch { net, .. } => net.len(),
+                PreparedAssertions::Replace(_) => 0,
+            }
+        } else {
+            o.ontology
+                .axioms
+                .len()
+                .saturating_add(self.ontology.as_ref().map_or(0, |old| old.axioms.len()))
+                .saturating_add(self.extra.len())
+                .saturating_add(extra)
+        };
+        let replace_assertion_diff = if matches!(prepared, PreparedAssertions::Replace(_)) {
+            self.assertions_state
+                .as_ref()
+                .map_or(0, |a| a.axioms.len())
+                .saturating_add(assertion_ptrs)
+                .saturating_mul(24)
+        } else {
+            0
+        };
+        work.lock().grow(
+            128usize
+                .saturating_add(ptr_bytes)
+                .saturating_add(diff_count.saturating_mul(96))
+                .saturating_add(replace_assertion_diff) as u64,
+        )
+    }
+
     /// Runs `go` on the kept saturation over the logical axioms of `o` and `extra`, with
     /// the changes since the axioms it last read, so that it saturates again only what
     /// they reach. The saturation holds the new axioms afterwards whether the run ends
@@ -474,7 +650,15 @@ impl CacheEntry {
         let before_extra = std::mem::take(&mut self.extra);
         let out = {
             let mut axioms = logical_axioms(&o.ontology);
-            axioms.extend(extra.iter().filter(|k| logical(k)));
+            axioms.dedup();
+            if !extra.is_empty() {
+                let mut seen_extra: FxHashSet<&AxiomKind> = FxHashSet::default();
+                for k in &extra {
+                    if logical(k) && seen_extra.insert(k) && !term_contains_kind(&o.ontology, k) {
+                        axioms.push(k);
+                    }
+                }
+            }
             let (added, removed): (Vec<&AxiomKind>, Vec<&AxiomKind>) = match &before {
                 Some(b) => {
                     let now: FxHashSet<&AxiomKind> = axioms.iter().copied().collect();
@@ -491,12 +675,389 @@ impl CacheEntry {
                 added: &added,
                 removed: &removed,
             });
-            go(&mut self.saturation, &axioms, changes)
+            let sat = DistinctGuard::new(&mut self.saturation);
+            go(sat.sat, &axioms, changes)
         };
         self.ontology = Some(o.ontology.clone());
         self.extra = extra;
         out
     }
+
+    /// Runs `go` on the kept saturation over the distinct logical axioms of `o`, the
+    /// prepared streamed assertions, and `extra`, computing exact `Changes` against the
+    /// previous kept state without re-hashing unchanged assertions.
+    pub(super) fn run_over_assertions<R>(
+        &mut self,
+        o: &Opened,
+        prepared: PreparedAssertions,
+        extra: Vec<AxiomKind>,
+        opts: &QueryOptions,
+        go: impl FnOnce(&mut Saturation, &[&AxiomKind], Option<Changes<'_>>) -> Result<R>,
+    ) -> Result<R> {
+        self.mutated = true;
+        let before_ont = self.ontology.take();
+        let before_extra = std::mem::take(&mut self.extra);
+        let had_before = before_ont.is_some();
+
+        // Update `self.assertions_state` and retain either the previous map (for Replace
+        // diffing) or the exact assertion presence transitions (for Patch diffing).
+        let (before_assertions, a_added_owned, a_removed_owned, same_terminology) = match prepared {
+            PreparedAssertions::Patch {
+                net,
+                new_keys,
+                same_terminology,
+            } => {
+                let state = self
+                    .assertions_state
+                    .as_mut()
+                    .expect("Patch requires existing KeptAssertions");
+                if new_keys > 0 {
+                    // Reserve full target capacity up front so crossing multiple growth
+                    // thresholds performs a single resize without intermediate tables.
+                    state.axioms.reserve(new_keys);
+                    state.table_capacity = state.table_capacity.max(state.axioms.capacity());
+                }
+                let mut a_added: Vec<AxiomKind> = Vec::new();
+                let mut a_removed: Vec<AxiomKind> = Vec::new();
+                for (i, (k, delta)) in net.into_iter().enumerate() {
+                    if i.is_multiple_of(4096) {
+                        check(opts)?;
+                    }
+                    if delta > 0 {
+                        let add = delta as u32;
+                        if let Some(c) = state.axioms.get_mut(&k) {
+                            *c = c.saturating_add(add);
+                        } else {
+                            let kb = sparkles_owl::classify::axiom_copy_bytes(&k);
+                            state.key_bytes = state.key_bytes.saturating_add(kb);
+                            a_added.push(k.clone());
+                            #[cfg(test)]
+                            let cap_before = state.axioms.capacity();
+                            state.axioms.insert(k, add);
+                            #[cfg(test)]
+                            if state.axioms.capacity() != cap_before {
+                                RETAINED_PATCH_LOOP_RESIZES.with(|c| c.set(c.get() + 1));
+                            }
+                        }
+                    } else if delta < 0 {
+                        let sub = (-delta) as u32;
+                        if let Some(c) = state.axioms.get_mut(&k) {
+                            if *c <= sub {
+                                let kb = sparkles_owl::classify::axiom_copy_bytes(&k);
+                                state.key_bytes = state.key_bytes.saturating_sub(kb);
+                                state.axioms.remove(&k);
+                                a_removed.push(k);
+                            } else {
+                                *c -= sub;
+                            }
+                        }
+                    }
+                }
+                if state.table_capacity > 64
+                    && state.axioms.len().saturating_mul(4) < state.table_capacity
+                {
+                    state.axioms.shrink_to_fit();
+                    state.table_capacity = state.axioms.capacity();
+                }
+                state.commit = o.snapshot.commit;
+                state.generation.clear();
+                state.generation.push_str(&o.snapshot.generation.name);
+                state.graphs = o.graphs.clone();
+                state.inner = o.inner.clone();
+                state.rdf_type = o.snapshot.lookup_iri(vocab::RDF_TYPE);
+                (None, a_added, a_removed, same_terminology)
+            }
+            PreparedAssertions::Replace(new_state) => {
+                let prev = self.assertions_state.replace(new_state);
+                (prev, Vec::new(), Vec::new(), false)
+            }
+        };
+
+        let out = {
+            let now_assertions = &self
+                .assertions_state
+                .as_ref()
+                .expect("assertions state installed")
+                .axioms;
+            // Collect distinct logical terminology axioms (`o.ontology.axioms` is sorted
+            // with `kind` first, so adjacent dedup is O(N) with zero hashing).
+            let mut axioms = logical_axioms(&o.ontology);
+            axioms.dedup();
+            // Only terminology axioms whose variant can also come from `map_assertion`
+            // (typically annotated assertions) can collide with `now_assertions`.
+            let mut term_assertions: FxHashSet<&AxiomKind> = FxHashSet::default();
+            for (i, &k) in axioms.iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    check(opts)?;
+                }
+                if is_streamable_assertion(k) {
+                    term_assertions.insert(k);
+                }
+            }
+            axioms.reserve(now_assertions.len().saturating_add(extra.len()));
+            for (i, k) in now_assertions.keys().enumerate() {
+                if i.is_multiple_of(4096) {
+                    check(opts)?;
+                }
+                if term_assertions.is_empty() || !term_assertions.contains(k) {
+                    axioms.push(k);
+                }
+            }
+            if !extra.is_empty() {
+                let mut seen_extra: FxHashSet<&AxiomKind> = FxHashSet::default();
+                for (i, k) in extra.iter().enumerate() {
+                    if i.is_multiple_of(4096) {
+                        check(opts)?;
+                    }
+                    if logical(k)
+                        && seen_extra.insert(k)
+                        && !now_assertions.contains_key(k)
+                        && !term_contains_kind(&o.ontology, k)
+                    {
+                        axioms.push(k);
+                    }
+                }
+            }
+
+            let (added, removed): (Vec<&AxiomKind>, Vec<&AxiomKind>) = if !had_before {
+                (Vec::new(), Vec::new())
+            } else if same_terminology && before_extra.is_empty() && extra.is_empty() {
+                // Fast path: terminology and extra are identical; only `a_added_owned` and
+                // `a_removed_owned` can change the logical axiom set.
+                let added: Vec<&AxiomKind> = a_added_owned
+                    .iter()
+                    .filter(|k| term_assertions.is_empty() || !term_assertions.contains(*k))
+                    .collect();
+                let removed: Vec<&AxiomKind> = a_removed_owned
+                    .iter()
+                    .filter(|k| term_assertions.is_empty() || !term_assertions.contains(*k))
+                    .collect();
+                (added, removed)
+            } else {
+                // General path: diff terminology + extra, combine with assertion delta.
+                let b = before_ont.as_ref().expect("had_before");
+                let mut now_t: FxHashSet<&AxiomKind> =
+                    logical_axioms(&o.ontology).into_iter().collect();
+                now_t.extend(extra.iter().filter(|k| logical(k)));
+                let mut then_t: FxHashSet<&AxiomKind> = logical_axioms(b).into_iter().collect();
+                then_t.extend(before_extra.iter().filter(|k| logical(k)));
+
+                let a_added_set: FxHashSet<&AxiomKind> = a_added_owned.iter().collect();
+                let a_removed_set: FxHashSet<&AxiomKind> = a_removed_owned.iter().collect();
+                let in_then_a = |k: &AxiomKind| -> bool {
+                    match &before_assertions {
+                        Some(prev) => prev.axioms.contains_key(k),
+                        None => {
+                            // Patch mode: `k` was in `prev_a` iff it is in `now_a` and not
+                            // in `a_added`, OR it is in `a_removed`.
+                            if a_removed_set.contains(k) {
+                                true
+                            } else if a_added_set.contains(k) {
+                                false
+                            } else {
+                                now_assertions.contains_key(k)
+                            }
+                        }
+                    }
+                };
+
+                let mut added_set: FxHashSet<&AxiomKind> = FxHashSet::default();
+                let mut removed_set: FxHashSet<&AxiomKind> = FxHashSet::default();
+
+                // Terminology + extra changes
+                for (i, &k) in now_t.iter().enumerate() {
+                    if i.is_multiple_of(4096) {
+                        check(opts)?;
+                    }
+                    if !then_t.contains(k) && !in_then_a(k) {
+                        added_set.insert(k);
+                    }
+                }
+                for (i, &k) in then_t.iter().enumerate() {
+                    if i.is_multiple_of(4096) {
+                        check(opts)?;
+                    }
+                    if !now_t.contains(k) && !now_assertions.contains_key(k) {
+                        removed_set.insert(k);
+                    }
+                }
+
+                // Streamed assertion changes
+                match &before_assertions {
+                    Some(prev) => {
+                        for (i, k) in now_assertions.keys().enumerate() {
+                            if i.is_multiple_of(4096) {
+                                check(opts)?;
+                            }
+                            if !prev.axioms.contains_key(k) && !then_t.contains(k) {
+                                added_set.insert(k);
+                            }
+                        }
+                        for (i, k) in prev.axioms.keys().enumerate() {
+                            if i.is_multiple_of(4096) {
+                                check(opts)?;
+                            }
+                            if !now_assertions.contains_key(k) && !now_t.contains(k) {
+                                removed_set.insert(k);
+                            }
+                        }
+                    }
+                    None => {
+                        for k in &a_added_owned {
+                            if !then_t.contains(k) {
+                                added_set.insert(k);
+                            }
+                        }
+                        for k in &a_removed_owned {
+                            if !now_t.contains(k) {
+                                removed_set.insert(k);
+                            }
+                        }
+                    }
+                }
+
+                (
+                    added_set.into_iter().collect(),
+                    removed_set.into_iter().collect(),
+                )
+            };
+
+            let changes = had_before.then_some(Changes {
+                added: &added,
+                removed: &removed,
+            });
+            let sat = DistinctGuard::new(&mut self.saturation);
+            go(sat.sat, &axioms, changes)
+        };
+        drop(before_assertions);
+        self.ontology = Some(o.ontology.clone());
+        self.extra = extra;
+        out
+    }
+}
+
+/// RAII guard marking a [`Saturation`] as receiving distinct logical axioms for one call.
+struct DistinctGuard<'a> {
+    sat: &'a mut Saturation,
+}
+
+impl<'a> DistinctGuard<'a> {
+    fn new(sat: &'a mut Saturation) -> Self {
+        sat.set_distinct_axioms(true);
+        Self { sat }
+    }
+}
+
+impl Drop for DistinctGuard<'_> {
+    fn drop(&mut self) {
+        self.sat.set_distinct_axioms(false);
+    }
+}
+
+/// Whether `k` is a logical axiom kind that `Ontology::map_assertion` can produce.
+fn is_streamable_assertion(k: &AxiomKind) -> bool {
+    matches!(
+        k,
+        AxiomKind::ClassAssertion(..)
+            | AxiomKind::ObjectPropertyAssertion(..)
+            | AxiomKind::DataPropertyAssertion(..)
+            | AxiomKind::SameIndividual(..)
+            | AxiomKind::DifferentIndividuals(..)
+    )
+}
+
+/// Whether `o` holds any axiom (annotated or plain) whose logical kind equals `k`.
+fn term_contains_kind(o: &sparkles_owl::read::Ontology, k: &AxiomKind) -> bool {
+    o.axioms
+        .range(Axiom::new(k.clone())..)
+        .next()
+        .is_some_and(|(a, _)| a.kind == *k)
+}
+
+/// Whether two `FxHashSet`s hold the exact same elements, polling `opts` periodically.
+fn same_set<T: Eq + std::hash::Hash>(
+    a: &FxHashSet<T>,
+    b: &FxHashSet<T>,
+    opts: &QueryOptions,
+) -> Result<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (i, x) in a.iter().enumerate() {
+        if i.is_multiple_of(4096) {
+            check(opts)?;
+        }
+        if !b.contains(x) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether two `Typing` maps produce identical `map_assertion` results on every unchanged
+/// triple in `o`'s graphs.
+///
+/// Any change to `Class`, `Datatype`, `ObjectProperty`, `DataProperty`, or
+/// `AnnotationProperty` kinds requires a full assertion scan. A change affecting only
+/// `NamedIndividual` kinds is compatible as long as none of those IRIs is used as a
+/// predicate anywhere in `o.snapshot` (O(log N) per changed individual).
+fn typing_compatible_for_assertions(
+    prev: &sparkles_owl::read::Typing,
+    now: &sparkles_owl::read::Typing,
+    o: &Opened,
+    opts: &QueryOptions,
+) -> Result<bool> {
+    if prev.mode != now.mode {
+        return Ok(false);
+    }
+    let only_named_individual_diff =
+        |a: sparkles_owl::read::Kinds, b: sparkles_owl::read::Kinds| -> bool {
+            EntityKind::ALL
+                .into_iter()
+                .filter(|&k| k != EntityKind::NamedIndividual)
+                .all(|k| a.has(k) == b.has(k))
+        };
+    let mut changed_individuals: FxHashSet<&str> = FxHashSet::default();
+    let mut checked = 0usize;
+    let keys = prev
+        .declared
+        .keys()
+        .chain(now.declared.keys())
+        .chain(prev.inferred.keys())
+        .chain(now.inferred.keys());
+    for iri in keys {
+        checked += 1;
+        if checked.is_multiple_of(4096) {
+            check(opts)?;
+        }
+        let pk = prev.kinds(iri);
+        let nk = now.kinds(iri);
+        if pk == nk {
+            continue;
+        }
+        if !only_named_individual_diff(pk, nk) {
+            return Ok(false);
+        }
+        changed_individuals.insert(iri.as_str());
+        if changed_individuals.len() > 1024 {
+            return Ok(false);
+        }
+    }
+    for iri in changed_individuals {
+        check(opts)?;
+        let Some(pid) = o.snapshot.lookup_iri(iri) else {
+            continue;
+        };
+        let mut used_as_predicate = false;
+        o.snapshot.scan(crate::index::Perm::Pso, &[pid.0], |_| {
+            used_as_predicate = true;
+            Ok(false)
+        })?;
+        if used_as_predicate {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The logical axioms of an ontology, in its order.
@@ -588,33 +1149,15 @@ impl Ontologies {
             && !c.skip_coverage
             && c.target.is_none()
             && (self.ds.pool().is_some() || (opts.pool.is_none() && opts.grant.is_none()))
-            && self.idle_kept_publication_exists(req, &snap, c.el_only, c.assertions);
+            && self.idle_kept_publication_exists(req, &snap, c.assertions, c.el_only);
         let o = if idle_kept_possible {
             self.open_at_allow_warm_after_stop(&snap, req, &opts)?
         } else {
             self.open_at(&snap, req, &opts)?
         };
         // a run that skips the modules' pass answers differently, so it is not kept
-        let keepable =
+        let shared =
             self.can_keep(&o, &opts) && opts.graphs.is_none() && snap.cacheable && !c.skip_coverage;
-        // The run the caller asked for, whose flag the write's check of later commits
-        // reads. A run with assertions that add nothing answers as the kept run of the
-        // terminology alone.
-        let asked = c;
-        let terminology;
-        let c = if c.assertions
-            && keepable
-            && self.assertions_add_nothing(req, &o, c.el_only, &opts)?
-        {
-            terminology = ClassifyRequest {
-                assertions: false,
-                ..c.clone()
-            };
-            &terminology
-        } else {
-            c
-        };
-        let shared = keepable && !c.assertions;
         // a pinned read of an older commit reuses that commit's kept result, and on a
         // miss classifies without replacing the head's
         let keep = shared && self.may_replace_kept(&snap);
@@ -626,7 +1169,7 @@ impl Ontologies {
             None
         };
         let held = if shared && kept.is_none() {
-            self.kept_publication_at(req, &o, c.el_only)
+            self.kept_publication_at(req, &o, c.assertions, c.el_only)
         } else {
             None
         };
@@ -728,7 +1271,7 @@ impl Ontologies {
                 .state()
                 .classify_cache
                 .lock()
-                .slot(c.el_only)
+                .slot(c.assertions, c.el_only)
                 .publication
                 .as_ref()
                 .is_some_and(|p| p.id == publication.id);
@@ -751,41 +1294,9 @@ impl Ontologies {
                 ..opts
             };
             classified.written =
-                Some(self.write_taxonomy(req, &classified, target, asked, &write_opts)?);
+                Some(self.write_taxonomy(req, &classified, target, c, &write_opts)?);
         }
         Ok(classified)
-    }
-
-    /// Whether the assertions of `o` add nothing to its terminology: none has logical
-    /// content and every one maps to an axiom. A run with the assertions then reads the
-    /// same logical axioms and the same unmapped triples as the run of the terminology
-    /// alone, which reads every assertion and finds nothing to count as left out, so the
-    /// two answer alike. The kept run of the terminology at this commit, when there is
-    /// one, read every assertion up to the first that has logical content or maps to no
-    /// axiom, and answers without a read of its own.
-    pub(super) fn assertions_add_nothing(
-        &self,
-        req: &OntologyRequest,
-        o: &Opened,
-        el_only: bool,
-        opts: &QueryOptions,
-    ) -> Result<bool> {
-        if let Some(p) = self.kept_publication_at(req, o, el_only)
-            && !p.classification.stats.coverage_stopped
-        {
-            return Ok(p.assertions_add_nothing);
-        }
-        // A read of the assertions maps no declaration, so every logical axiom it gives
-        // is one the run with the assertions classifies. The read decodes each triple
-        // under the request's memory budget, as the run's own read does.
-        check(opts)?;
-        let work = working(opts, o);
-        let mut clean = true;
-        o.assertions_with_memory(opts, Some(&work), |ax, t, _| {
-            clean = classified(ax, t).is_some_and(|ax| !logical(&ax.kind));
-            Ok(clean)
-        })?;
-        Ok(clean)
     }
 
     /// Whether a run at `snap` may replace the dataset's kept classification state. A
@@ -795,15 +1306,15 @@ impl Ontologies {
         self.pinned.is_none() || snap.commit == self.ds.store().snapshot().commit
     }
 
-    /// Whether an idle kept publication already matches `req`, `snap`, `el_only`, and
-    /// `assertions` without waiting on an active flight. Used only to scope the legacy
+    /// Whether an idle kept publication already matches `req`, `snap`, `assertions`, and
+    /// `el_only` without waiting on an active flight. Used only to scope the legacy
     /// warm-cache reuse exception to the idle kept-classification path.
     fn idle_kept_publication_exists(
         &self,
         req: &OntologyRequest,
         snap: &Snapshot,
-        el_only: bool,
         assertions: bool,
+        el_only: bool,
     ) -> bool {
         let key = InputKey::of(self, req, snap);
         let state = self.ds.state();
@@ -813,14 +1324,14 @@ impl Ontologies {
         state
             .classify_cache
             .lock()
-            .slot(el_only)
+            .slot(assertions, el_only)
             .publication
             .as_ref()
             .is_some_and(|p| {
                 p.source.input == key
                     && p.source.commit == snap.commit
+                    && p.source.assertions == assertions
                     && p.source.el_only == el_only
-                    && (!assertions || p.assertions_add_nothing)
             })
     }
 
@@ -830,21 +1341,504 @@ impl Ontologies {
         &self,
         req: &OntologyRequest,
         o: &Opened,
+        assertions: bool,
         el_only: bool,
     ) -> Option<Arc<KeptClassification>> {
         let key = InputKey::of(self, req, &o.snapshot);
-        let p = self
-            .ds
-            .state()
-            .classify_cache
-            .lock()
-            .slot(el_only)
-            .publication
-            .clone()?;
-        (p.source.input == key
+        let mut cache = self.ds.state().classify_cache.lock();
+        let p = cache.slot(assertions, el_only).publication.clone()?;
+        if p.source.input == key
             && p.source.commit == o.snapshot.commit
-            && p.source.el_only == el_only)
-            .then_some(p)
+            && p.source.assertions == assertions
+            && p.source.el_only == el_only
+        {
+            cache.touch(assertions, el_only);
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    /// Prepare the streamed assertions for an `assertions: true` kept flight before
+    /// `e` is mutated, trying an incremental commit-log diff first and falling back
+    /// cleanly to a full assertion scan whenever the log or mapping context cannot be
+    /// reused.
+    pub(super) fn prepare_assertions(
+        &self,
+        e: &CacheEntry,
+        o: &Opened,
+        opts: &QueryOptions,
+        work: &Working,
+    ) -> Result<PreparedAssertions> {
+        if let Some(patch) = self.try_diff_assertions(e, o, opts, work)? {
+            #[cfg(test)]
+            ASSERTION_DIFF_HITS.with(|c| c.set(c.get() + 1));
+            return Ok(patch);
+        }
+        #[cfg(test)]
+        ASSERTION_SCAN_HITS.with(|c| c.set(c.get() + 1));
+        self.scan_assertions(o, opts, work)
+            .map(PreparedAssertions::Replace)
+    }
+
+    /// Try to compute the exact assertion delta from `e`'s previous commit to `o`'s
+    /// snapshot via `Store::changed_ids_metered`. Returns `Ok(None)` when a full scan
+    /// is needed; propagates cancellation, deadline and memory-budget errors.
+    fn try_diff_assertions(
+        &self,
+        e: &CacheEntry,
+        o: &Opened,
+        opts: &QueryOptions,
+        work: &Working,
+    ) -> Result<Option<PreparedAssertions>> {
+        let (Some(prev_ont), Some(prev)) = (&e.ontology, &e.assertions_state) else {
+            return Ok(None);
+        };
+        if prev_ont.mode != o.ontology.mode
+            || prev.graphs != o.graphs
+            || prev.inner.graph_ids != o.inner.graph_ids
+            || prev.generation != o.snapshot.generation.name
+            || prev.commit > o.snapshot.commit
+        {
+            return Ok(None);
+        }
+        let now_rdf_type = o.snapshot.lookup_iri(vocab::RDF_TYPE);
+        if prev.rdf_type != now_rdf_type {
+            return Ok(None);
+        }
+        let same_terminology = if Arc::ptr_eq(&prev.inner, &o.inner) {
+            true
+        } else {
+            if !same_set(&prev.inner.terminological, &o.inner.terminological, opts)?
+                || !same_set(&prev.inner.mains, &o.inner.mains, opts)?
+                || !same_set(&prev.inner.class_nodes, &o.inner.class_nodes, opts)?
+            {
+                return Ok(None);
+            }
+            prev.inner.quads.len() == o.inner.quads.len() && {
+                let mut eq = true;
+                for (i, (a, b)) in prev.inner.quads.iter().zip(&o.inner.quads).enumerate() {
+                    if i.is_multiple_of(4096) {
+                        check(opts)?;
+                    }
+                    if a != b {
+                        eq = false;
+                        break;
+                    }
+                }
+                eq
+            }
+        };
+        if !same_terminology
+            && (!same_set(&prev_ont.ontology_nodes, &o.ontology.ontology_nodes, opts)?
+                || !same_set(
+                    &prev_ont.reification_nodes,
+                    &o.ontology.reification_nodes,
+                    opts,
+                )?
+                || !typing_compatible_for_assertions(
+                    &prev_ont.typing,
+                    &o.ontology.typing,
+                    o,
+                    opts,
+                )?)
+        {
+            return Ok(None);
+        }
+        if prev.commit == o.snapshot.commit {
+            return Ok(Some(PreparedAssertions::Patch {
+                net: FxHashMap::default(),
+                new_keys: 0,
+                same_terminology,
+            }));
+        }
+        let graph_ids: Vec<crate::id::Id> = o.inner.graph_ids.iter().flatten().copied().collect();
+        let max_quads = (prev.axioms.len().saturating_add(4096) as u64).min(super::DIFF_MAX_QUADS);
+        let diff_opts = crate::store::DiffOptions {
+            max_quads,
+            cancel: opts.cancel.clone(),
+            cancellation: opts.cancellation.clone(),
+            deadline: opts.deadline,
+            graphs: None,
+            ..Default::default()
+        };
+        let diff_base = work.lock().bytes();
+        let reset_work = || {
+            work.lock().shrink_to(diff_base);
+        };
+        let admit_diff = |bytes: u64| -> Result<()> { work.lock().grow(bytes) };
+        let release_diff = |bytes: u64| {
+            let mut held = work.lock();
+            let target = held.bytes().saturating_sub(bytes);
+            held.shrink_to(target);
+        };
+        let id_changes = match self.ds.store().changed_ids_metered(
+            prev.commit,
+            &o.snapshot,
+            &graph_ids,
+            &diff_opts,
+            Some(&admit_diff),
+            &release_diff,
+        ) {
+            Ok(Some(changes)) => changes,
+            Ok(None) => {
+                reset_work();
+                return Ok(None);
+            }
+            Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows => {
+                reset_work();
+                return Ok(None);
+            }
+            Err(e) => {
+                reset_work();
+                return Err(e);
+            }
+        };
+        let vec_bytes = (id_changes
+            .capacity()
+            .saturating_mul(size_of::<crate::store::IdChange>())) as u64;
+        let mut net: FxHashMap<AxiomKind, i64> = FxHashMap::default();
+        let mut net_table_bytes = 0usize;
+        let mut fallback = false;
+        for (i, (quad, added)) in id_changes.iter().enumerate() {
+            if i.is_multiple_of(1024)
+                && let Err(e) = check(opts)
+            {
+                drop((net, id_changes));
+                reset_work();
+                return Err(e);
+            }
+            // Check whether `quad` is an assertion triple under the shared filtering tables.
+            if o.inner.terminological.contains(&quad[1]) || o.inner.mains.contains(quad) {
+                continue;
+            }
+            let triple_before = work.lock().bytes();
+            let triple = {
+                let mut held = work.lock();
+                match super::triple_of_admitted(&o.snapshot, quad, opts, &mut held) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        drop(held);
+                        drop((net, id_changes));
+                        reset_work();
+                        return Err(e);
+                    }
+                }
+            };
+            let Some(t) = triple else {
+                work.lock().shrink_to(triple_before);
+                fallback = true;
+                break;
+            };
+            let skip_type = Some(quad[1]) == now_rdf_type
+                && match &t.object {
+                    Term::BlankNode(_) => o.inner.class_nodes.contains(&quad[2]),
+                    _ => sparkles_owl::read::is_terminological(&t, &|_| false),
+                };
+            if skip_type {
+                drop(t);
+                work.lock().shrink_to(triple_before);
+                continue;
+            }
+            let triple_charge = work.lock().bytes().saturating_sub(triple_before);
+            // Admit mapping scratch alongside the still-live decoded triple before
+            // `map_assertion` clones terms or literals into an owned axiom.
+            let map_scratch = 512 + sparkles_owl::read::triple_payload(&t) as u64 * 2;
+            let scratch_res = work.lock().grow(map_scratch);
+            if let Err(e) = scratch_res {
+                drop((t, net, id_changes));
+                reset_work();
+                return Err(e);
+            }
+            // Map added triples against `o.ontology` and removed triples against `prev_ont`.
+            let mapped = if *added {
+                o.ontology.map_assertion(&t)
+            } else {
+                prev_ont.map_assertion(&t)
+            };
+            // Drop `t` and release only the decoder credit; `map_scratch` keeps the
+            // mapped axiom charged through lookup and transfer into `net`.
+            drop(t);
+            release_diff(triple_charge);
+            match mapped {
+                Some(ax) if logical(&ax.kind) => {
+                    let delta = if *added { 1i64 } else { -1i64 };
+                    if let Some(entry) = net.get_mut(&ax.kind) {
+                        *entry = entry.saturating_add(delta);
+                        drop(ax);
+                        release_diff(map_scratch);
+                    } else {
+                        let kb = sparkles_owl::classify::axiom_copy_bytes(&ax.kind);
+                        let resizing = net.len() == net.capacity();
+                        let next_table = if resizing {
+                            let next_cap =
+                                sparkles_budget::sizes::table_grown(net.capacity(), net.len(), 1);
+                            sparkles_budget::sizes::table_bytes_for::<(AxiomKind, i64)>(next_cap)
+                        } else {
+                            0
+                        };
+                        // Keep `map_scratch` credited until `ax.kind` is transferred into `net`,
+                        // topping up when `kb + next_table` exceeds `map_scratch` so key credit
+                        // never drops during transfer. Bind the result before matching so the
+                        // mutex guard drops before `reset_work`.
+                        let need = (kb as u64).saturating_add(next_table as u64);
+                        if need > map_scratch {
+                            let grow_res = work.lock().grow(need - map_scratch);
+                            if let Err(e) = grow_res {
+                                drop((ax, net, id_changes));
+                                reset_work();
+                                return Err(e);
+                            }
+                        }
+                        net.insert(ax.kind, delta);
+                        if map_scratch > need {
+                            release_diff(map_scratch - need);
+                        }
+                        if resizing {
+                            let old_table = net_table_bytes;
+                            let actual_table = sparkles_budget::sizes::table_bytes_for::<(
+                                AxiomKind,
+                                i64,
+                            )>(net.capacity());
+                            net_table_bytes = actual_table;
+                            if actual_table > next_table {
+                                let extra_res =
+                                    work.lock().grow((actual_table - next_table) as u64);
+                                if let Err(e) = extra_res {
+                                    drop((net, id_changes));
+                                    reset_work();
+                                    return Err(e);
+                                }
+                                release_diff(old_table as u64);
+                            } else {
+                                release_diff(
+                                    old_table.saturating_add(next_table - actual_table) as u64
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(ax) => {
+                    // Non-logical assertion (e.g. AnnotationAssertion): ignored by classifier.
+                    drop(ax);
+                    release_diff(map_scratch);
+                }
+                None => {
+                    // Any edit touching an unmapped assertion triple falls back to a full scan
+                    // so `Unmapped` (count, order and truncation) matches a fresh run verbatim.
+                    release_diff(map_scratch);
+                    fallback = true;
+                    break;
+                }
+            }
+        }
+        drop(id_changes);
+        release_diff(vec_bytes);
+        if fallback {
+            drop(net);
+            reset_work();
+            return Ok(None);
+        }
+        net.retain(|_, d| *d != 0);
+        // Validate every count transition and pre-admit worst-case growth (including full
+        // overlapping table backings during resize or shrink_to_fit) of `prev.axioms`
+        // before returning, so applying the patch in `run_over_assertions` cannot underflow,
+        // overflow, or exceed the memory budget.
+        let mut new_keys = 0usize;
+        let mut removed_keys = 0usize;
+        let mut new_key_bytes = 0usize;
+        for (i, (k, &delta)) in net.iter().enumerate() {
+            if i.is_multiple_of(4096)
+                && let Err(e) = check(opts)
+            {
+                drop(net);
+                reset_work();
+                return Err(e);
+            }
+            if delta > 0 {
+                let Ok(add) = u32::try_from(delta) else {
+                    drop(net);
+                    reset_work();
+                    return Ok(None);
+                };
+                if let Some(&existing) = prev.axioms.get(k) {
+                    if existing.checked_add(add).is_none() {
+                        drop(net);
+                        reset_work();
+                        return Ok(None);
+                    }
+                } else {
+                    new_keys = new_keys.saturating_add(1);
+                    new_key_bytes =
+                        new_key_bytes.saturating_add(sparkles_owl::classify::axiom_copy_bytes(k));
+                }
+            } else {
+                let Ok(sub) = u32::try_from(-delta) else {
+                    drop(net);
+                    reset_work();
+                    return Ok(None);
+                };
+                match prev.axioms.get(k) {
+                    Some(&existing) if existing >= sub => {
+                        if existing == sub {
+                            removed_keys = removed_keys.saturating_add(1);
+                        }
+                    }
+                    _ => {
+                        drop(net);
+                        reset_work();
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let old_cap = prev.table_capacity;
+        let old_bytes = sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(old_cap);
+        let mut transient_table = 0usize;
+        let mut cap_after = old_cap;
+        let mut cap_after_bytes = old_bytes;
+        if new_keys > 0 {
+            let target_len = prev.axioms.len().saturating_add(new_keys);
+            // Hashbrown clears tombstones in place when `target_len <= old_cap / 2`.
+            // Otherwise a reserve that exceeds reported `axioms.capacity()` allocates a
+            // new table sized from the actual allocated `old_cap` (which may be larger
+            // than reported `axioms.capacity()` after deletions left tombstones).
+            if target_len > prev.axioms.capacity() && target_len > old_cap / 2 {
+                let grown_cap = sparkles_budget::sizes::table_capacity(
+                    target_len.max(old_cap.saturating_add(1)),
+                );
+                let grown_bytes =
+                    sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(grown_cap);
+                // The cache lease covers `old_bytes`; admit `grown_bytes` on `work` while
+                // both backings coexist during the upfront `reserve(new_keys)`.
+                transient_table = grown_bytes;
+                cap_after = grown_cap;
+                cap_after_bytes = grown_bytes;
+            }
+        }
+        let final_len = prev
+            .axioms
+            .len()
+            .saturating_add(new_keys)
+            .saturating_sub(removed_keys);
+        if cap_after > 64 && final_len.saturating_mul(4) < cap_after {
+            let shrunk_cap = sparkles_budget::sizes::table_capacity(final_len);
+            let shrink_table =
+                sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(shrunk_cap);
+            // During `shrink_to_fit`, `cap_after_bytes` and `shrink_table` coexist while
+            // the cache lease only covers `old_bytes`.
+            let shrink_above_old = cap_after_bytes
+                .saturating_add(shrink_table)
+                .saturating_sub(old_bytes);
+            transient_table = transient_table.max(shrink_above_old);
+        }
+        let growth = new_key_bytes.saturating_add(transient_table);
+        if growth > 0 {
+            // Bind the result before matching so the mutex guard drops before `reset_work`.
+            let grow_res = work.lock().grow(growth as u64);
+            if let Err(e) = grow_res {
+                drop(net);
+                reset_work();
+                return Err(e);
+            }
+        }
+        Ok(Some(PreparedAssertions::Patch {
+            net,
+            new_keys,
+            same_terminology,
+        }))
+    }
+
+    /// Stream every assertion triple of `o` into a fresh [`KeptAssertions`], pre-admitting
+    /// every key and hash-table growth on `work`.
+    fn scan_assertions(
+        &self,
+        o: &Opened,
+        opts: &QueryOptions,
+        work: &Working,
+    ) -> Result<KeptAssertions> {
+        let mut axioms: FxHashMap<AxiomKind, u32> = FxHashMap::default();
+        let mut key_bytes = 0usize;
+        let mut table_bytes = 0usize;
+        let mut unmapped = Unmapped::default();
+        let base_overhead = size_of::<KeptAssertions>()
+            .saturating_add(o.snapshot.generation.name.len())
+            .saturating_add(
+                o.graphs
+                    .iter()
+                    .map(|g| size_of::<GraphRef>() + g.as_str().len())
+                    .sum::<usize>(),
+            );
+        work.lock().grow(base_overhead as u64)?;
+        o.assertions_with_memory(opts, Some(work), |ax, t, _| {
+            match ax {
+                Some(ax) if logical(&ax.kind) => {
+                    if let Some(count) = axioms.get_mut(&ax.kind) {
+                        *count = count
+                            .checked_add(1)
+                            .ok_or_else(|| Error::invalid("too many duplicate assertion quads"))?;
+                    } else {
+                        let kb = sparkles_owl::classify::axiom_copy_bytes(&ax.kind);
+                        let resizing = axioms.len() == axioms.capacity();
+                        let next_table = if resizing {
+                            let next_cap = sparkles_budget::sizes::table_grown(
+                                axioms.capacity(),
+                                axioms.len(),
+                                1,
+                            );
+                            sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(next_cap)
+                        } else {
+                            0
+                        };
+                        // Admit the full new table backing while the old backing is live.
+                        let need = kb.saturating_add(next_table);
+                        work.lock().grow(need as u64)?;
+                        axioms.insert(ax.kind, 1);
+                        key_bytes = key_bytes.saturating_add(kb);
+                        if resizing {
+                            let old_table = table_bytes;
+                            let actual_table = sparkles_budget::sizes::table_bytes_for::<(
+                                AxiomKind,
+                                u32,
+                            )>(axioms.capacity());
+                            table_bytes = actual_table;
+                            if actual_table > next_table {
+                                work.lock().grow((actual_table - next_table) as u64)?;
+                                let mut held = work.lock();
+                                let target = held.bytes().saturating_sub(old_table as u64);
+                                held.shrink_to(target);
+                            } else {
+                                let release =
+                                    old_table.saturating_add(next_table - actual_table) as u64;
+                                let mut held = work.lock();
+                                let target = held.bytes().saturating_sub(release);
+                                held.shrink_to(target);
+                            }
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if unmapped.triples.len() < sparkles_owl::classify::UNMAPPED_LISTED {
+                        work.lock().grow(triple_copy_bytes(t))?;
+                    }
+                    unmapped.push(t);
+                }
+            }
+            Ok(true)
+        })?;
+        let table_capacity = axioms.capacity();
+        Ok(KeptAssertions {
+            commit: o.snapshot.commit,
+            generation: o.snapshot.generation.name.clone(),
+            graphs: o.graphs.clone(),
+            inner: o.inner.clone(),
+            rdf_type: o.snapshot.lookup_iri(vocab::RDF_TYPE),
+            axioms,
+            table_capacity,
+            key_bytes,
+            unmapped,
+        })
     }
 
     /// A classification through the dataset's kept classifier, or `None` when the
@@ -862,169 +1856,205 @@ impl Ontologies {
         let key = InputKey::of(self, req, &o.snapshot);
         let state = self.ds.state();
         if let Some(_idle) = state.classify_flight.try_lock() {
-            let cached = state
-                .classify_cache
-                .lock()
-                .slot(c.el_only)
-                .publication
-                .clone();
+            let mut cache = state.classify_cache.lock();
+            let cached = cache.slot(c.assertions, c.el_only).publication.clone();
             if let Some(p) = cached.filter(|p| {
                 p.source.input == key
                     && p.source.commit == o.snapshot.commit
+                    && p.source.assertions == c.assertions
                     && p.source.el_only == c.el_only
             }) {
+                cache.touch(c.assertions, c.el_only);
                 return Ok(Some((p, true)));
             }
         }
         let work = working(opts, o);
-        self.with_kept_flight(o, req, c.el_only, opts, "classify", |e| {
-            if let Some(p) = &e.result
-                && p.source.commit == o.snapshot.commit
-                && p.source.el_only == c.el_only
-            {
-                return Ok(((p.clone(), true), true));
-            }
-            // Admission precedes mutation, so a refused admission preserves a proven
-            // old entry/publication. Later errors conservatively discard both.
-            let pool = state.pool.as_ref();
-            e.bind_work(pool, opts, &work);
-            let reused_credit = e.reused_credit();
-            let par = admit(c.threads, opts)?;
-            let seen = RefCell::new(None);
-            let refused = RefCell::new(None);
-            let none = Unmapped::default();
-            let rules = o.ontology.rule_triples(opts)?;
-            stage_unmapped(o, rules, &none, &work)?;
-            let mut dropped = dropped_assertions(o, opts, &seen, &work, &refused);
-            let unmapped = || {
-                let listed = rules.sample.iter().map(|i| &o.ontology.triples[*i]);
-                classified_unmapped(&o.ontology, rules.count, listed, &none, &seen)
-            };
-            e.stage_input(o, 0, &work)?;
-            let answer = e.run_over(o, Vec::new(), |s, axioms, changes| {
-                run(
-                    s,
-                    axioms,
-                    changes,
-                    par,
-                    opts,
-                    c,
-                    Some(&mut dropped),
-                    &unmapped,
-                    &work,
-                    reused_credit,
-                )
-            });
-            if let Some(error) = refused.borrow_mut().take() {
-                return Err(error);
-            }
-            let (out, witness) = answer?;
-            #[cfg(test)]
-            let out = if FORCE_PARTIAL.with(|f| f.replace(false)) {
-                let mut partial = out;
-                partial.complete = false;
-                partial.complete_for_taken = false;
-                partial.consistency = sparkles_owl::classify::Consistency::Unknown;
-                partial.incomplete = partial.taxonomy.classes().cloned().collect();
-                partial
-            } else {
-                out
-            };
-            #[cfg(test)]
-            let out = if FORCE_COVERAGE_STOP.with(|f| f.replace(false)) {
-                // the caller's stop that the pass acknowledged
-                if let Some(c) = &opts.cancel {
-                    c.store(true, Ordering::Relaxed);
+        self.with_kept_flight(
+            o,
+            req,
+            c.assertions,
+            c.el_only,
+            opts,
+            "classify",
+            |flight| {
+                let e = flight.entry();
+                if let Some(p) = &e.result
+                    && p.source.commit == o.snapshot.commit
+                    && p.source.assertions == c.assertions
+                    && p.source.el_only == c.el_only
+                {
+                    return Ok(((p.clone(), true), true));
                 }
-                let mut stopped = out;
-                stopped.complete = false;
-                stopped.stats.coverage_stopped = true;
-                stopped.consistency = sparkles_owl::classify::Consistency::Unknown;
-                stopped.incomplete = stopped.taxonomy.classes().cloned().collect();
-                stopped
-            } else {
-                out
-            };
-            let saturation_bytes = out
-                .stats
-                .memory
-                .saturating_sub(out.stats.taxonomy_memory)
-                .saturating_sub(out.incomplete_bytes()) as u64;
-            let used_reuse = saturation_bytes.min(reused_credit);
-            let witness_bytes = witness.as_ref().map_or(0, |w| {
-                sparkles_owl::classify::excluded_slice_copy_bytes(std::slice::from_ref(w))
-            });
-            work.lock().shrink_to(
-                (out.stats.memory + witness_bytes + unmapped_bytes(&out.unmapped)) as u64
-                    - used_reuse,
-            );
-            let has_not_read = witness.is_some();
-            let mut excluded = copy_excluded(&e.saturation, &work)?;
-            excluded.extend(witness);
-            debug_assert_eq!(
-                has_not_read,
-                excluded.iter().any(|e| matches!(
-                    &e.gap,
-                    sparkles_owl::classify::Gap::Outside { rule, .. }
-                        if rule == sparkles_owl::classify::NOT_READ
-                ))
-            );
-            let assertions_add_nothing = !c.assertions
-                && out.complete_for_taken
-                && !out.stats.coverage_stopped
-                && !has_not_read
-                && seen.borrow().is_none();
-            let mut p = KeptClassification::capture(self, req, c, o, (out, excluded), opts, &work)?;
-            p.assertions_add_nothing = assertions_add_nothing;
-            let retained_bytes = classification_retained_bytes(e, &p);
-            let keep = p.classification.complete_for_taken && retained_bytes <= retention_cap();
-            // A modules' pass that the deadline, a cancellation or the memory budget
-            // stopped answers by timing or by the request's budget, so the next request
-            // takes the pass again over the kept saturation.
-            let publish = keep && !p.classification.stats.coverage_stopped;
-            // Mutable saturation and immutable taxonomy must both have cache credit.
-            // A refusal leaves the answer under its request credit.
-            let keep = if keep {
-                e.retained_bytes = if publish {
-                    retained_bytes
+                // Admission precedes mutation, so a refused admission preserves a proven
+                // old entry/publication. Later errors conservatively discard both.
+                let pool = state.pool.as_ref();
+                e.bind_work(pool, opts, &work);
+                let reused_credit = e.reused_credit();
+                let par = admit(c.threads, opts)?;
+                let rules = o.ontology.rule_triples(opts)?;
+                let (out, witness) = if c.assertions {
+                    let prepared = self.prepare_assertions(e, o, opts, &work)?;
+                    let unread = {
+                        let unread_ref = prepared.unmapped(e.assertions_state.as_ref());
+                        stage_unmapped(o, rules, unread_ref, &work)?;
+                        work.lock().grow(unmapped_bytes(unread_ref) as u64)?;
+                        unread_ref.clone()
+                    };
+                    e.stage_input_assertions(o, &prepared, 0, &work)?;
+                    flight.begin_mutation();
+                    let e = flight.entry();
+                    let seen = RefCell::new(None);
+                    let unmapped = || {
+                        let listed = rules.sample.iter().map(|i| &o.ontology.triples[*i]);
+                        classified_unmapped(&o.ontology, rules.count, listed, &unread, &seen)
+                    };
+                    e.run_over_assertions(o, prepared, Vec::new(), opts, |s, axioms, changes| {
+                        run(
+                            s,
+                            axioms,
+                            changes,
+                            par,
+                            opts,
+                            c,
+                            None,
+                            &unmapped,
+                            &work,
+                            reused_credit,
+                        )
+                    })?
                 } else {
-                    retained_bytes - p.classification.stats.taxonomy_memory - p.auxiliary_bytes
+                    let seen = RefCell::new(None);
+                    let refused = RefCell::new(None);
+                    let none = Unmapped::default();
+                    stage_unmapped(o, rules, &none, &work)?;
+                    let mut dropped = dropped_assertions(o, opts, &seen, &work, &refused);
+                    let unmapped = || {
+                        let listed = rules.sample.iter().map(|i| &o.ontology.triples[*i]);
+                        classified_unmapped(&o.ontology, rules.count, listed, &none, &seen)
+                    };
+                    e.stage_input(o, 0, &work)?;
+                    flight.begin_mutation();
+                    let e = flight.entry();
+                    let answer = e.run_over(o, Vec::new(), |s, axioms, changes| {
+                        run(
+                            s,
+                            axioms,
+                            changes,
+                            par,
+                            opts,
+                            c,
+                            Some(&mut dropped),
+                            &unmapped,
+                            &work,
+                            reused_credit,
+                        )
+                    });
+                    if let Some(error) = refused.borrow_mut().take() {
+                        return Err(error);
+                    }
+                    answer?
                 };
-                let publication_bytes = if publish {
-                    p.classification.stats.taxonomy_memory + p.auxiliary_bytes
+                let e = flight.entry();
+                #[cfg(test)]
+                let out = if FORCE_PARTIAL.with(|f| f.replace(false)) {
+                    let mut partial = out;
+                    partial.complete = false;
+                    partial.complete_for_taken = false;
+                    partial.consistency = sparkles_owl::classify::Consistency::Unknown;
+                    partial.incomplete = partial.taxonomy.classes().cloned().collect();
+                    partial
                 } else {
-                    0
+                    out
                 };
-                e.reconcile(
-                    pool,
-                    opts,
-                    &work,
-                    (e.retained_bytes - publication_bytes) as u64,
-                ) && (!publish || p.admit_retention(opts, pool))
-            } else {
-                false
-            };
-            let p = p.seal();
-            e.result = (keep && publish).then(|| p.clone());
-            Ok(((p, false), keep))
-        })
+                #[cfg(test)]
+                let out = if FORCE_COVERAGE_STOP.with(|f| f.replace(false)) {
+                    // the caller's stop that the pass acknowledged
+                    if let Some(c) = &opts.cancel {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                    let mut stopped = out;
+                    stopped.complete = false;
+                    stopped.stats.coverage_stopped = true;
+                    stopped.consistency = sparkles_owl::classify::Consistency::Unknown;
+                    stopped.incomplete = stopped.taxonomy.classes().cloned().collect();
+                    stopped
+                } else {
+                    out
+                };
+                let saturation_bytes =
+                    out.stats
+                        .memory
+                        .saturating_sub(out.stats.taxonomy_memory)
+                        .saturating_sub(out.incomplete_bytes()) as u64;
+                let witness_bytes = witness.as_ref().map_or(0, |w| {
+                    sparkles_owl::classify::excluded_slice_copy_bytes(std::slice::from_ref(w))
+                });
+                let target_entry_bytes =
+                    saturation_bytes.saturating_add(super::kept::entry_aux_bytes(e) as u64);
+                let live_work = (out.stats.taxonomy_memory
+                    + out.incomplete_bytes()
+                    + witness_bytes
+                    + unmapped_bytes(&out.unmapped)) as u64
+                    + target_entry_bytes.saturating_sub(e.credit());
+                work.lock().shrink_to(live_work);
+                let mut excluded = copy_excluded(&e.saturation, &work)?;
+                excluded.extend(witness);
+                let mut p =
+                    KeptClassification::capture(self, req, c, o, (out, excluded), opts, &work)?;
+                let retained_bytes = classification_retained_bytes(e, &p);
+                let keep = p.classification.complete_for_taken && retained_bytes <= retention_cap();
+                // A modules' pass that the deadline, a cancellation or the memory budget
+                // stopped answers by timing or by the request's budget, so the next request
+                // takes the pass again over the kept saturation.
+                let publish = keep && !p.classification.stats.coverage_stopped;
+                // Mutable saturation and immutable taxonomy must both have cache credit.
+                // A refusal leaves the answer under its request credit.
+                let keep = if keep {
+                    e.retained_bytes = if publish {
+                        retained_bytes
+                    } else {
+                        retained_bytes - p.classification.stats.taxonomy_memory - p.auxiliary_bytes
+                    };
+                    let publication_bytes = if publish {
+                        p.classification.stats.taxonomy_memory + p.auxiliary_bytes
+                    } else {
+                        0
+                    };
+                    e.reconcile(
+                        pool,
+                        opts,
+                        &work,
+                        (e.retained_bytes - publication_bytes) as u64,
+                    ) && (!publish || p.admit_retention(opts, pool))
+                } else {
+                    false
+                };
+                let p = p.seal();
+                e.result = (keep && publish).then(|| p.clone());
+                Ok(((p, false), keep))
+            },
+        )
     }
 
     /// [`with_kept_flight`](Self::with_kept_flight) through a handle with no pin, whose
     /// flight always runs.
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn with_kept<T>(
         &self,
         o: &Opened,
         req: &OntologyRequest,
+        assertions: bool,
         el_only: bool,
         opts: &QueryOptions,
         kind: &'static str,
         f: impl FnOnce(&mut CacheEntry) -> Result<(T, bool)>,
     ) -> Result<T> {
         assert!(self.pinned.is_none());
-        self.with_kept_flight(o, req, el_only, opts, kind, f)
-            .map(|out| out.expect("an unpinned flight always runs"))
+        self.with_kept_flight(o, req, assertions, el_only, opts, kind, |flight| {
+            f(flight.entry())
+        })
+        .map(|out| out.expect("an unpinned flight always runs"))
     }
 
     /// One owned computing flight. Readers never take this lock or construct an
@@ -1033,14 +2063,16 @@ impl Ontologies {
     /// handle checks once it holds the flight that its pin is still the head, since a
     /// newer commit can be classified while it waits, and answers `None` without
     /// touching the kept state when it is not.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn with_kept_flight<T>(
         &self,
         o: &Opened,
         req: &OntologyRequest,
+        assertions: bool,
         el_only: bool,
         opts: &QueryOptions,
         kind: &'static str,
-        f: impl FnOnce(&mut CacheEntry) -> Result<(T, bool)>,
+        f: impl FnOnce(&mut KeptFlight<'_>) -> Result<(T, bool)>,
     ) -> Result<Option<T>> {
         sparkles_core::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
             check(opts)?;
@@ -1070,15 +2102,23 @@ impl Ontologies {
                 drop(lock);
                 return Ok(None);
             }
-            let mut flight = KeptFlight::begin(state, lock, key, el_only, o.snapshot.commit, kind);
-            match f(flight.entry()) {
+            let mut flight = KeptFlight::begin(
+                state,
+                lock,
+                key,
+                assertions,
+                el_only,
+                o.snapshot.commit,
+                kind,
+            );
+            match f(&mut flight) {
                 Ok((out, keep)) => {
                     flight.finish(keep);
                     Ok(Some(out))
                 }
                 Err(err) => {
                     let preserve = !flight.entry().mutated;
-                    flight.finish(preserve);
+                    flight.finish_err(preserve);
                     Err(err)
                 }
             }
@@ -1152,20 +2192,20 @@ impl Ontologies {
         let activity = format!("urn:uuid:{}", uuid::Uuid::new_v4());
         let mut hook = |txn: &mut crate::store::WriteTxn<'_>, head: &Arc<Snapshot>| -> Result<()> {
             if head.commit != read_commit && c.assertions {
-                // the assertions read are not kept to compare, so any commit refuses
+                // `write_taxonomy` does not compare assertions in the write hook, so any commit refuses
                 return Err(Error::Conflict(
                     "the dataset changed after the classification with its assertions: classify again".into(),
                 ));
             }
             if head.commit != read_commit {
-                let now = self.open_at(head, &classified_req, opts)?;
+                let now = self.open_at_in_txn(head, &classified_req, opts)?;
                 if kinds_of(&now) != read_kinds {
                     return Err(Error::Conflict(
                         "the ontology changed after it was classified: classify again".into(),
                     ));
                 }
             }
-            let t = self.open_at(head, &treq, opts)?;
+            let t = self.open_at_in_txn(head, &treq, opts)?;
             for ax in t.ontology.axiom_set() {
                 if let AxiomKind::Declaration(Entity::ObjectProperty(p)) = &ax.kind
                     && p.as_str().starts_with(PROV)
@@ -1283,6 +2323,8 @@ thread_local! {
     /// Runs once on this thread just before the next kept flight takes its lock.
     #[allow(clippy::type_complexity)]
     pub(super) static BEFORE_FLIGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    #[allow(clippy::type_complexity)]
+    pub(super) static BEFORE_ADMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(super) static REFUSE_ADMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Makes the next kept classification on this thread answer as one whose modules'
     /// pass the deadline stopped.
@@ -1295,11 +2337,21 @@ thread_local! {
     /// this thread, so tests can assert that stopped classify requests visit zero
     /// unmapped triples before rejecting reuse.
     pub(super) static UNMAPPED_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Counts how often `prepare_assertions` used the incremental commit-log diff path.
+    pub(super) static ASSERTION_DIFF_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Counts how often `prepare_assertions` fell back to a full assertion scan.
+    pub(super) static ASSERTION_SCAN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Counts capacity changes inside the retained-map patch insertion loop.
+    pub(super) static RETAINED_PATCH_LOOP_RESIZES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The threads of a classification, from the algorithm pool. A caller takes them before
 /// it changes any kept state, since the wait can end at the deadline or a cancellation.
 pub(super) fn admit(threads: usize, opts: &QueryOptions) -> Result<Par> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_ADMIT.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
     #[cfg(test)]
     if REFUSE_ADMISSION.with(|r| r.replace(false)) {
         return Err(Error::Timeout);
@@ -2234,7 +3286,7 @@ fn retained_saturation_shrinks_to_its_current_size() {
     let ontology = dataset.ontology();
     let request = OntologyRequest::default();
     let snapshot = dataset.store().snapshot();
-    let mut entry = CacheEntry::new(InputKey::of(&ontology, &request, &snapshot), false);
+    let mut entry = CacheEntry::new(InputKey::of(&ontology, &request, &snapshot), false, false);
     let pool =
         sparkles_core::sparql::pool::QueryPool::with_retained_capacity(8 << 20, 4 << 20).unwrap();
     entry.retained_bytes = 1 << 20;

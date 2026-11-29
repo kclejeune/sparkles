@@ -2267,10 +2267,8 @@ mod classification {
         assert!(!again.retained && !again.reused);
     }
 
-    /// A default run over assertions that add nothing to the terminology, such as labels
-    /// and comments, answers as the run of the terminology alone, which the dataset keeps
-    /// and reuses and which the answer names as its source. A commit that adds an
-    /// assertion with logical content makes the next default run read the assertions.
+    /// A default run (`assertions: true`) is kept in its own assertions slot independently
+    /// of the terminology-only slot, both before and after logical assertions are inserted.
     #[test]
     fn a_default_run_whose_assertions_add_nothing_is_kept() {
         let ds = dataset(&format!(
@@ -2283,10 +2281,11 @@ mod classification {
             .unwrap();
         assert!(first.classification.complete, "{:?}", first.excluded);
         assert!(first.retained && !first.reused);
-        assert!(!first.publication.metadata().assertions);
+        assert!(first.publication.metadata().assertions);
         let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
-        assert!(tbox.reused && tbox.retained);
-        assert_eq!(tbox.publication.id, first.publication.id);
+        assert!(!tbox.reused && tbox.retained);
+        assert!(!tbox.publication.metadata().assertions);
+        assert_ne!(tbox.publication.id, first.publication.id);
         let again = h
             .classify(&req, &ClassifyRequest::default(), &opts())
             .unwrap();
@@ -2298,16 +2297,17 @@ mod classification {
             .classify(&req, &ClassifyRequest::default(), &opts())
             .unwrap();
         assert!(after.classification.complete, "{:?}", after.excluded);
-        assert!(!after.retained && !after.reused);
+        assert!(after.retained && !after.reused);
         assert!(after.publication.metadata().assertions);
-        // the kept run of the terminology at this commit read that assertion too
+        // the kept run of the terminology at this commit keeps its own slot
         let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
         assert!(!tbox.classification.complete && tbox.retained);
         let last = h
             .classify(&req, &ClassifyRequest::default(), &opts())
             .unwrap();
-        assert!(last.classification.complete && !last.retained);
+        assert!(last.classification.complete && last.retained && last.reused);
         assert!(last.publication.metadata().assertions);
+        assert_eq!(last.publication.id, after.publication.id);
     }
 
     /// A default run that writes its taxonomy refuses a commit between the

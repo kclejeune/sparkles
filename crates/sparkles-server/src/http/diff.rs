@@ -276,6 +276,7 @@ pub(super) async fn diff(
         graph,
         max_quads: memory_cap.unwrap_or(rows),
         cancel: opts.cancel.clone().or(Some(cancel)),
+        cancellation: opts.cancellation.clone(),
         deadline: opts.timeout.map(|t| std::time::Instant::now() + t),
         graphs: view.clone(),
         terms: None,

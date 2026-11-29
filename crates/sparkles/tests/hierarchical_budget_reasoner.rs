@@ -681,6 +681,7 @@ fn classifier_and_rl_dl_query_respect_pool_without_explicit_grant() {
             &classify,
             &QueryOptions {
                 grant: Some(grant.clone()),
+                no_cache: true,
                 ..Default::default()
             },
         )
@@ -698,13 +699,17 @@ fn classifier_and_rl_dl_query_respect_pool_without_explicit_grant() {
         .ontology()
         .classify(&req, &Default::default(), &Default::default())
         .unwrap();
+    let kept_abox = ds
+        .ontology()
+        .classify(&req, &classify, &Default::default())
+        .unwrap();
     assert!(pool.granted() > 0);
     drop(ds);
     assert!(
         pool.granted() > 0,
         "the published taxonomy outlives its dataset"
     );
-    drop(kept);
+    drop((kept, kept_abox));
     assert_eq!(pool.granted(), 0);
 }
 
