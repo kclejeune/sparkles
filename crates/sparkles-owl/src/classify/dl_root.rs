@@ -729,7 +729,7 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
                 }
             }
         }
-        for &t in ix.told_of(top_h) {
+        for &t in &dx.top_emit {
             let Some(l) = atom_admitted(ix, out, t, u) else {
                 ds(st).store.interrupted = true;
                 return;
@@ -740,6 +740,12 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
         }
         for &(p, k) in ix.conj_of(top_h) {
             if p == TOP {
+                if dx.is_top_pure_univ(k) {
+                    if !poll_init(st, out) {
+                        return;
+                    }
+                    continue;
+                }
                 let Some(l) = atom_admitted(ix, out, k, u) else {
                     ds(st).store.interrupted = true;
                     return;
@@ -1477,7 +1483,7 @@ fn univ_to_const<S: Sink>(
                 out: &mut Guard<'_, S>|
      -> bool {
         for_each_all(ix, b, |t, c| {
-            if dx.sub(ix, s, t) {
+            if dx.sub(ix, s, t) && !dx.is_top_pure_univ(c) {
                 let Some(made) = lit_admitted(ix, out, XLit::Atom(c, RTerm::C(u))) else {
                     return false;
                 };
@@ -1562,7 +1568,7 @@ pub(super) fn univ_from_x<S: Sink>(
                 continue;
             };
             if !for_each_all(ix, d, |t, b| {
-                if dx.sub(ix, s, t) {
+                if dx.sub(ix, s, t) && !dx.is_top_pure_univ(b) {
                     let Some(made) = lit_admitted(ix, out, XLit::Atom(b, RTerm::C(u))) else {
                         return false;
                     };
@@ -2509,7 +2515,19 @@ fn hyper_at<S: Sink>(
             }
         }
     }
+    let mut skips = 0usize;
     for &t in ix.told_of(h) {
+        if dx.is_top_pure_univ(t) {
+            skips += 1;
+            if skips >= 64 {
+                skips = 0;
+                if !out.go_on() {
+                    mark_interrupted(st);
+                    return false;
+                }
+            }
+            continue;
+        }
         let Some(lt) = atom_admitted(ix, out, t, u) else {
             mark_interrupted(st);
             return false;
@@ -2841,6 +2859,9 @@ fn hyper_roles<S: Sink>(
                     }
                     if !for_each_all(ix, d, |a, b| {
                         if dx.sub(ix, t, a) {
+                            if matches!(f, RTerm::C(_)) && dx.is_top_pure_univ(b) {
+                                return true;
+                            }
                             let Some(made) = lit_admitted(ix, out, XLit::Atom(b, f)) else {
                                 return false;
                             };
@@ -2932,6 +2953,9 @@ fn on_role<S: Sink>(
      -> bool {
         for_each_all(ix, b, |t, c| {
             if dx.sub(ix, s, t) {
+                if matches!(f, RTerm::C(_)) && dx.is_top_pure_univ(c) {
+                    return true;
+                }
                 let Some(made) = lit_admitted(ix, out, XLit::Atom(c, f)) else {
                     return false;
                 };
@@ -2958,6 +2982,39 @@ fn on_role<S: Sink>(
     };
     if !over(TOP, &[], &[], None, true, found, out) {
         return false;
+    }
+    if !dx.top_alls.is_empty() {
+        let meter = Meter::checks();
+        for &(t, c) in &dx.top_alls {
+            if !meter.read(1, &*out) {
+                return false;
+            }
+            if dx.sub(ix, s, t) {
+                if matches!(f, RTerm::C(_)) && dx.is_top_pure_univ(c) {
+                    continue;
+                }
+                let Some(made) = lit_admitted(ix, out, XLit::Atom(c, f)) else {
+                    return false;
+                };
+                if let Made::Lit(m) = made
+                    && !put_with_fact_parts_admitted(
+                        ix,
+                        st,
+                        out,
+                        found,
+                        ground,
+                        true,
+                        prem,
+                        &[],
+                        &[],
+                        None,
+                        Some(m),
+                    )
+                {
+                    return false;
+                }
+            }
+        }
     }
     let Some(x) = dl(st) else { return true };
     if let Some(r) = x.root.as_deref() {
@@ -19386,6 +19443,217 @@ Ontology(<http://example.org/g6>
                 assert_eq!(dl(&st).unwrap().store.clauses.len(), stored);
                 assert_eq!(run.table.len(), iso.table.len() - usize::from(mode == 0));
             });
+        }
+    }
+
+    #[test]
+    fn pure_top_universals_skip_per_constant_seeding_and_preserve_range_and_transitive_entailments()
+    {
+        use std::fmt::Write as _;
+
+        // 30 named individuals and 20 ObjectPropertyRange axioms (which normalize to
+        // `⊤ ⊑ ∀r_i.R_i`), plus a transitive property range `⊤ ⊑ ∀t.Tgt` (which generates a
+        // `Node::Fresh` automaton state reachable from `⊤`). Pure top-universals stay out of
+        // per-constant root seeding while `on_role` still applies `dx.top_alls` on every
+        // constant role atom and transitive chain.
+        let mut src = String::from(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:Seed ObjectUnionOf(:P :Q))
+                TransitiveObjectProperty(:t)
+                ObjectPropertyRange(:t :Tgt)
+                ObjectPropertyAssertion(:t :i0 :i1)
+                ObjectPropertyAssertion(:t :i1 :i2)
+                ObjectPropertyAssertion(:r0 :i0 :i3)
+                SubClassOf(:Src ObjectSomeValuesFrom(:r1 :Fill))
+                ClassAssertion(:Src :i4)
+                EquivalentClasses(:TgtCheck ObjectOneOf(:i2))
+                EquivalentClasses(:R0Check ObjectOneOf(:i3))
+                SubClassOf(ObjectSomeValuesFrom(:r1 :R1) :HasR1)
+            ",
+        );
+        for k in 0..20 {
+            writeln!(
+                src,
+                "SubClassOf(owl:Thing ObjectAllValuesFrom(:r{k} :R{k}))"
+            )
+            .unwrap();
+        }
+        for i in 0..30 {
+            writeln!(src, "ClassAssertion(:Seed :i{i})").unwrap();
+        }
+        src.push(')');
+        let doc = crate::ofn_read::parse(&src).unwrap();
+
+        // Check DlIx tables and byte accounting directly.
+        let mut it = super::super::index::Interner::new();
+        let mut ax = super::super::index::Axioms::default();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        for kind in &kinds {
+            super::super::index::normalize(kind, &mut it, &mut ax);
+        }
+        let (_, dl_ax) = super::super::dl_norm::normalize(
+            &kinds,
+            &mut it,
+            &mut ax,
+            None,
+            &|| false,
+            super::super::dl_norm::Allowed {
+                rooted: true,
+                counting: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        ax.dl = Some(Box::new(dl_ax));
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let dx = dix(&ix);
+        assert!(
+            dx.top_pure_univ.len() >= 21,
+            "expected at least 21 pure top universals (20 ranges + transitive), got {}",
+            dx.top_pure_univ.len()
+        );
+        assert!(
+            dx.top_alls.len() >= 21,
+            "expected top_alls to hold all pure top universals, got {}",
+            dx.top_alls.len()
+        );
+        assert!(
+            dx.top_emit.iter().all(|&e| !dx.is_top_pure_univ(e)),
+            "top_emit must exclude pure top universals"
+        );
+        let polled = dx.bytes_poll(&mut |_| Ok::<(), ()>(())).unwrap();
+        assert!(polled >= dx.logical_bytes());
+
+        // Classify end-to-end and verify exact entailments + reduced root work.
+        let limits = super::super::Limits {
+            threads: 1,
+            rooted: true,
+            rooted_decline: false,
+            ..super::super::Limits::default()
+        };
+        let mut k = super::super::Classifier::of(&doc.axioms);
+        let res = k.classify(&limits).unwrap();
+        assert!(res.complete);
+        assert_eq!(k.excluded().len(), 0);
+        let cls = |n: &str| crate::model::Class::new(format!("http://ex.org/{n}"));
+        assert!(
+            res.taxonomy.is_subclass(&cls("TgtCheck"), &cls("Tgt")),
+            "transitive top range must propagate to :i2"
+        );
+        assert!(
+            res.taxonomy.is_subclass(&cls("R0Check"), &cls("R0")),
+            "direct top range must propagate to :i3"
+        );
+        assert!(
+            res.taxonomy.is_subclass(&cls("Src"), &cls("HasR1")),
+            "top range must apply on existential successor too"
+        );
+
+        // Also check `ObjectPropertyRange(:bad owl:Nothing)` still detects inconsistency.
+        let bad_doc = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:A ObjectUnionOf(:B :C))
+                ObjectPropertyRange(:bad owl:Nothing)
+                ObjectPropertyAssertion(:bad :a :b)
+            )",
+        )
+        .unwrap();
+        let mut kb = super::super::Classifier::of(&bad_doc.axioms);
+        let bad_res = kb.classify(&limits).unwrap();
+        assert!(bad_res.complete);
+        assert!(
+            !bad_res.consistent,
+            "top range owl:Nothing must trigger inconsistency"
+        );
+    }
+
+    #[test]
+    fn non_pure_top_universals_stay_emitted_for_counting_and_disjunctions() {
+        // When a `Forall` reachable from `owl:Thing` also appears as the body of a
+        // disjunctive clause or as a qualified at-most filler, `is_pure` must reject it so
+        // it remains in `top_emit` and preserves exact entailments.
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                ObjectPropertyRange(:r :B)
+                SubClassOf(ObjectAllValuesFrom(:r :B) ObjectUnionOf(:X :Y))
+                SubClassOf(:X :Goal)
+                SubClassOf(:Y :Goal)
+                EquivalentClasses(:ICheck ObjectOneOf(:a))
+                ClassAssertion(:A :a)
+            )",
+        )
+        .unwrap();
+        let limits = super::super::Limits {
+            threads: 1,
+            rooted: true,
+            rooted_decline: false,
+            ..super::super::Limits::default()
+        };
+        let mut k = super::super::Classifier::of(&doc.axioms);
+        let res = k.classify(&limits).unwrap();
+        assert!(res.complete);
+        let cls = |n: &str| crate::model::Class::new(format!("http://ex.org/{n}"));
+        assert!(
+            res.taxonomy.is_subclass(&cls("ICheck"), &cls("Goal")),
+            "non-pure top universal must remain emitted so disjunctive consequence fires on :a"
+        );
+    }
+
+    #[test]
+    fn on_role_top_alls_polls_bounds_and_stops_cleanly() {
+        // An ontology with 1,500 pure top-universals exercises `Meter::checks()` inside
+        // `on_role`'s `dx.top_alls` loop and stops cleanly once `go_on()` returns false.
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let nb = s.ind("b");
+        let r0 = s.role("r0");
+        let c0 = s.class("C0");
+        for i in 0..2500 {
+            let ri = s.role(&format!("p{i}"));
+            let ci = s.class(&format!("T{i}"));
+            let u = s.all(ri, ci);
+            s.sub(TOP, u);
+        }
+        let _ = (r0, c0);
+        let (ix, _) = probe_ix(s);
+        let dx = dix(&ix);
+        assert_eq!(dx.top_alls.len(), 2500);
+        let RTerm::C(ua) = c(na, &ix) else {
+            unreachable!()
+        };
+        let RTerm::C(ub) = c(nb, &ix) else {
+            unreachable!()
+        };
+        for refuse in [false, true] {
+            let run = DlRun::new(false, Default::default());
+            let mut out = Stops::new(&run);
+            out.refuse = refuse;
+            out.after = 1;
+            let st = State {
+                init: true,
+                ..State::default()
+            };
+            let _ = super::super::dl_rules::meter_probe::take_gap();
+            let mut g = Guard::new(&mut out);
+            let mut found = Found::default();
+            let ok = on_role(
+                &ix,
+                &st,
+                &mut g,
+                r0,
+                ua,
+                RTerm::C(ub),
+                &unit(),
+                &mut found,
+                false,
+            );
+            drop(found);
+            drop(g);
+            let gap = super::super::dl_rules::meter_probe::take_gap();
+            assert!(gap <= METER_CHECK, "refuse={refuse}: gap={gap}");
+            assert_eq!(ok, !refuse, "refuse={refuse}");
+            assert!(out.polls.get() >= 1, "refuse={refuse}");
         }
     }
 }

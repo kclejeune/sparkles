@@ -153,6 +153,18 @@ pub struct DlIx {
     /// item 1450: the rows that count by a self-count atom, as the atom and the row's
     /// position, at-most restrictions first and then lazy clauses, sorted by atom
     self_rows: Vec<(Ex, u32)>,
+    /// item 1284: in a rooted run, pure universal expressions (`Forall` or automaton `Fresh`)
+    /// reachable from `TOP` via `told_of` whose only active rules are universal propagations.
+    /// Omitted from per-constant `init` seeding and `hyper_at` `told_of` expansion; their
+    /// `(role, filler)` propagations are carried in [`DlIx::top_alls`], sorted by id.
+    pub(super) top_pure_univ: Vec<Ex>,
+    /// item 1284: in a rooted run, the non-pure-universal targets reached from `TOP` directly
+    /// or through [`DlIx::top_pure_univ`] that `init` emits per constant, sorted by id.
+    pub(super) top_emit: Vec<Ex>,
+    /// item 1284: in a rooted run, the `(role, filler)` universal propagations contributed by
+    /// [`DlIx::top_pure_univ`] (deduplicated and excluding those already on `TOP`), fired by
+    /// `on_role` whenever a constant has a matching role atom.
+    pub(super) top_alls: Vec<(Role, Ex)>,
 }
 
 impl DlIx {
@@ -388,7 +400,90 @@ impl DlIx {
         if d.counting {
             d.carry = d.carried(ix, &roles);
         }
+        if d.root.is_some() {
+            let is_pure = |d: &DlIx, e: Ex| -> bool {
+                let h = ix.head(e);
+                matches!(h.node, Node::Forall(..) | Node::Fresh(_))
+                    && ix.conj_of(h).is_empty()
+                    && ix.disjoint_of(h).is_empty()
+                    && ix
+                        .exist_of(h)
+                        .iter()
+                        .all(|&(s, _)| ix.roles.inv(s).is_some())
+                    && !d.by_body.contains_key(&e)
+                    && !d.witnesses.contains_key(&e)
+                    && !d.atmost.contains_key(&e)
+                    && !d.lazy_by_guard.contains_key(&e)
+                    && !d.ne_of.contains_key(&e)
+                    && !d.quals_of.contains_key(&e)
+                    && !d.self_quals.iter().any(|&(_, b, _)| b == e)
+                    && d.self_atoms.binary_search(&e).is_err()
+                    && !d.is_least(e)
+                    && !d.is_low(e)
+                    && !d.hyp.contains_key(&e)
+                    && !d.of_hyp.contains_key(&e)
+                    && d.root != Some(e)
+            };
+            let mut visited = FxHashSet::default();
+            visited.insert(TOP);
+            let mut queue = Vec::new();
+            let mut pure_univ = Vec::new();
+            let mut emit = Vec::new();
+            for &t in ix.told_of(ix.head(TOP)) {
+                if visited.insert(t) {
+                    if is_pure(&d, t) {
+                        pure_univ.push(t);
+                        queue.push(t);
+                    } else {
+                        emit.push(t);
+                    }
+                }
+            }
+            let mut qi = 0;
+            while qi < queue.len() {
+                let e = queue[qi];
+                qi += 1;
+                for &t in ix.told_of(ix.head(e)) {
+                    if visited.insert(t) {
+                        if is_pure(&d, t) {
+                            pure_univ.push(t);
+                            queue.push(t);
+                        } else {
+                            emit.push(t);
+                        }
+                    }
+                }
+            }
+            pure_univ.sort_unstable();
+            emit.sort_unstable();
+            let mut direct_top = Vec::new();
+            for_each_all(ix, TOP, |t, c| {
+                direct_top.push((t, c));
+                true
+            });
+            direct_top.sort_unstable();
+            let mut top_alls = Vec::new();
+            for &e in &pure_univ {
+                for_each_all(ix, e, |t, c| {
+                    if c != TOP && direct_top.binary_search(&(t, c)).is_err() {
+                        top_alls.push((t, c));
+                    }
+                    true
+                });
+            }
+            top_alls.sort_unstable();
+            top_alls.dedup();
+            d.top_pure_univ = pure_univ;
+            d.top_emit = emit;
+            d.top_alls = top_alls;
+        }
         d
+    }
+
+    /// Whether `e` is a pure top-universal omitted from per-constant rooted seeding (item 1284).
+    #[inline]
+    pub(super) fn is_top_pure_univ(&self, e: Ex) -> bool {
+        self.top_pure_univ.binary_search(&e).is_ok()
     }
 
     /// Whether every table of the run that a kept context reads is keyed by an
@@ -571,7 +666,10 @@ impl DlIx {
             + table_bytes(self.blockers.capacity(), 24)
             + table_bytes(self.skip_weaken.capacity(), 24)
             + table_bytes(self.witnesses.capacity(), 8)
-            + self.least.capacity();
+            + self.least.capacity()
+            + self.top_pure_univ.capacity() * 4
+            + self.top_emit.capacity() * 4
+            + self.top_alls.capacity() * 8;
         for (b, h) in &self.clauses {
             tick(1)?;
             total += 40 + (b.len() + h.len()) * 4;
@@ -660,6 +758,9 @@ impl DlIx {
             + self.irreflexive.len()
             + self.carry.len()
             + self.consts.len() * 8
+            + self.top_pure_univ.len() * 4
+            + self.top_emit.len() * 4
+            + self.top_alls.len() * 8
             + table_bytes(self.ne_of.len(), 32)
             + self.ne_of.values().map(|v| v.len() * 4).sum::<usize>()
             + table_bytes(self.blockers.len(), 24)
@@ -2885,6 +2986,41 @@ fn for_each_partner_x_read<S: Sink + ?Sized>(
         }
     }
     true
+}
+
+/// Whether `Lit::x(a)` survives `derive`'s head filtering (not `BOTTOM`, not denied in a
+/// test context, and not stripped by `dx.order` disjointness with an existing unit).
+#[inline]
+fn head_x_kept(ix: &Index, dx: &DlIx, st: &State, a: Ex) -> bool {
+    a != BOTTOM
+        && !dl(st).is_some_and(|x| x.neg.binary_search(&a).is_ok())
+        && !(dx.order
+            && ix
+                .disjoint_of(ix.head(a))
+                .iter()
+                .any(|set| st.disj.get(set).is_some_and(|&m| m != a)))
+}
+
+/// Whether `Lit::x(a)` is already satisfied in `st` so `derive` discards any clause
+/// carrying it in its head (preserving test-context `x.neg` denials).
+#[inline]
+fn head_x_holds(st: &State, a: Ex) -> bool {
+    (a == TOP || st.subs.contains(&a)) && !dl(st).is_some_and(|x| x.neg.binary_search(&a).is_ok())
+}
+
+/// Whether every literal of a live stored clause `(body, head)` survives `derive`'s
+/// simplification unchanged, so any conclusion whose unsimplified body and head are
+/// supersets of `(body, head)` (and carries no `dx.counting` `NE` rewrite) is guaranteed
+/// to be discarded or subsumed by it.
+#[inline]
+fn premise_stable(ix: &Index, dx: &DlIx, st: &State, body: &[Lit], head: &[Lit]) -> bool {
+    !body
+        .iter()
+        .any(|l| l.kind() == X && (l.atom() == TOP || st.subs.contains(&l.atom())))
+        && !head.iter().any(|&l| {
+            (dx.counting && matches!(l.kind(), EQ | NE))
+                || (l.kind() == X && !head_x_kept(ix, dx, st, l.atom()))
+        })
 }
 
 /// Whether the literal over `f_e(x)` holds: e is a unit, and the literal is a role above
@@ -6838,7 +6974,16 @@ fn hyper_clause<S: Sink>(
     guard: &mut Guard<'_, S>,
 ) -> bool {
     found.rule = "hyper";
-    let (body, head) = &dix(ix).clauses[id as usize];
+    let dx = dix(ix);
+    let (body, head) = &dx.clauses[id as usize];
+    if dx.root.is_some()
+        && head.iter().any(|&h| {
+            head_x_holds(st, h)
+                || (head_x_kept(ix, dx, st, h) && prem.0.binary_search(&Lit::x(h)).is_ok())
+        })
+    {
+        return true;
+    }
     let empty_side = unit();
     let Some(mut lists_bytes) = body.len().checked_mul(std::mem::size_of::<Vec<Side>>()) else {
         guard.speculative_overflow();
@@ -6969,11 +7114,15 @@ fn univ_over<S: Sink>(
             && dx.carries(t)
             && roles.sub(r, t)
         {
-            let Some(bytes) = side_parts_bytes(prem, &[], &[], None, Some(Lit::f(f, x))) else {
+            let add = Lit::f(f, x);
+            if dx.root.is_some() && (x == TOP || holds_succ(ix, dx, st, add)) {
+                continue;
+            }
+            let Some(bytes) = side_parts_bytes(prem, &[], &[], None, Some(add)) else {
                 guard.speculative_overflow();
                 return false;
             };
-            if !found.push_admitted(bytes, || with_exact(prem, Lit::f(f, x)), guard) {
+            if !found.push_admitted(bytes, || with_exact(prem, add), guard) {
                 return false;
             }
         }
@@ -6995,18 +7144,22 @@ fn univ_over<S: Sink>(
         alls(ix, b, &mut ps);
         for &(t, c) in &ps {
             if roles.sub(r, t) {
+                let add = Lit::f(f, c);
+                if dx.root.is_some() && (c == TOP || holds_succ(ix, dx, st, add)) {
+                    continue;
+                }
                 // the inference is local to the context, so a selected holder takes part
                 for i in d.store.with_x(b) {
                     let cl = &d.store.clauses[i as usize].c;
                     let w = Some(Lit::x(b));
-                    let add = Some(Lit::f(f, c));
-                    let Some(bytes) = side_parts_bytes(prem, cl.body(), cl.head(), w, add) else {
+                    let Some(bytes) = side_parts_bytes(prem, cl.body(), cl.head(), w, Some(add))
+                    else {
                         guard.speculative_overflow();
                         return false;
                     };
                     if !found.push_admitted(
                         bytes,
-                        || merge_parts(prem, cl.body(), cl.head(), w, add),
+                        || merge_parts(prem, cl.body(), cl.head(), w, Some(add)),
                         guard,
                     ) {
                         return false;
@@ -8194,10 +8347,30 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
     let h = ix.head(d);
     if dl(st).is_some() {
         // the stored clauses meet d in conjunctions and disjointness
+        let rooted = dx.root.is_some();
         for &(p, k) in ix.conj_of(h) {
+            if rooted && head_x_holds(st, k) {
+                continue;
+            }
+            let k_kept = rooted && head_x_kept(ix, dx, st, k);
+            let k_lit = Lit::x(k);
+            let mut skips = 0usize;
             if !st.subs.contains(&p)
                 && !for_each_partner_x(st, p, |pb, ph, without| {
-                    let add = Some(Lit::x(k));
+                    if rooted
+                        && ((k_kept && pb.binary_search(&k_lit).is_ok())
+                            || (without.is_some() && p == k && premise_stable(ix, dx, st, pb, ph)))
+                    {
+                        skips += 1;
+                        if skips >= 64 {
+                            skips = 0;
+                            if !found_guard.go_on() {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    let add = Some(k_lit);
                     let Some(bytes) = side_parts_bytes(&unit, pb, ph, without, add) else {
                         found_guard.speculative_overflow();
                         return false;
@@ -8271,17 +8444,22 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
     alls(ix, d, &mut ps);
     for &(t, c) in &ps {
         // over the successors
-        for (e, prems) in partners_rf(ix, st, t, false) {
-            for p in prems {
+        if !(dx.root.is_some() && c == TOP) {
+            for (e, prems) in partners_rf(ix, st, t, false) {
                 let add = Lit::f(e, c);
-                let Some(bytes) = side_parts_bytes(&p, &[], &[], None, Some(add)) else {
-                    found_guard.speculative_overflow();
-                    mark_interrupted(st);
-                    return;
-                };
-                if !found.push_admitted(bytes, || with_exact(&p, add), &mut found_guard) {
-                    mark_interrupted(st);
-                    return;
+                if dx.root.is_some() && holds_succ(ix, dx, st, add) {
+                    continue;
+                }
+                for p in prems {
+                    let Some(bytes) = side_parts_bytes(&p, &[], &[], None, Some(add)) else {
+                        found_guard.speculative_overflow();
+                        mark_interrupted(st);
+                        return;
+                    };
+                    if !found.push_admitted(bytes, || with_exact(&p, add), &mut found_guard) {
+                        mark_interrupted(st);
+                        return;
+                    }
                 }
             }
         }
@@ -9373,7 +9551,26 @@ fn pred<S: Sink>(
         let mut head_len = 0usize;
         for &l in c.head() {
             match l.kind() {
-                Y | RY => head_len += 1,
+                Y => {
+                    if dx.root.is_some() {
+                        let a = l.atom();
+                        if head_x_holds(st, a)
+                            || fixed.is_some_and(|(_, side)| {
+                                head_x_kept(ix, dx, st, a)
+                                    && side.0.binary_search(&Lit::x(a)).is_ok()
+                            })
+                        {
+                            return true;
+                        }
+                    }
+                    head_len += 1;
+                }
+                RY => {
+                    if dx.root.is_some() && holds_succ(ix, dx, st, Lit::rl(f, l.atom())) {
+                        return true;
+                    }
+                    head_len += 1;
+                }
                 XL if dx.root.is_some() => match map_xl(lits, l) {
                     Ok(None) => head_len += 1,
                     Ok(Some(XLit::Ne(a, b))) if a == b => {}
@@ -9390,6 +9587,15 @@ fn pred<S: Sink>(
     let Some(base_bytes) = side_exact_bytes(ground_len, head_len) else {
         guard.speculative_overflow();
         return false;
+    };
+    let partner_taut = |c: &Clause, pb: &[Lit]| -> bool {
+        dx.root.is_some()
+            && !pb.is_empty()
+            && c.head().iter().any(|&hl| {
+                hl.kind() == Y
+                    && head_x_kept(ix, dx, st, hl.atom())
+                    && pb.binary_search(&Lit::x(hl.atom())).is_ok()
+            })
     };
     let for_each_need = |c: &Clause, cb: &mut dyn FnMut(usize, Lit) -> bool| {
         let mut idx = 0usize;
@@ -9433,6 +9639,8 @@ fn pred<S: Sink>(
             let mut max_list_len = 0usize;
             let mut empty_pos = false;
             let mut overflow = false;
+            let mut stopped = false;
+            let mut skips = 0usize;
             for_each_need(c, &mut |j, n| {
                 let mut count = 0usize;
                 let mut sides_bytes = 0usize;
@@ -9447,6 +9655,17 @@ fn pred<S: Sink>(
                     sides_bytes = b;
                 } else {
                     let mut acc = |pb: &[Lit], ph: &[Lit], without: Option<Lit>| -> bool {
+                        if partner_taut(c, pb) {
+                            skips += 1;
+                            if skips >= 64 {
+                                skips = 0;
+                                if !guard.go_on() {
+                                    stopped = true;
+                                    return false;
+                                }
+                            }
+                            return true;
+                        }
                         let Some(sb) = side_parts_bytes(&empty_side, pb, ph, without, None)
                             .and_then(|b| sides_bytes.checked_add(b))
                         else {
@@ -9469,7 +9688,7 @@ fn pred<S: Sink>(
                             for_each_partner_succ(ix, dx, st, n, &mut acc);
                         }
                     }
-                    if overflow {
+                    if overflow || stopped {
                         return false;
                     }
                 }
@@ -9492,6 +9711,9 @@ fn pred<S: Sink>(
                 lists_bytes = pos_bytes;
                 true
             });
+            if stopped {
+                return false;
+            }
             if overflow {
                 guard.speculative_overflow();
                 return false;
@@ -9588,7 +9810,10 @@ fn pred<S: Sink>(
                 } else {
                     let count = counts.get(j).copied().unwrap_or_else(|| {
                         let mut count = 0usize;
-                        let mut count_cb = |_: &[Lit], _: &[Lit], _: Option<Lit>| {
+                        let mut count_cb = |pb: &[Lit], _: &[Lit], _: Option<Lit>| {
+                            if partner_taut(c, pb) {
+                                return true;
+                            }
                             count += 1;
                             true
                         };
@@ -9604,6 +9829,9 @@ fn pred<S: Sink>(
                     });
                     let mut v = Vec::with_capacity(count);
                     let mut push_cb = |pb: &[Lit], ph: &[Lit], without: Option<Lit>| {
+                        if partner_taut(c, pb) {
+                            return true;
+                        }
                         v.push(merge_parts(&empty_side, pb, ph, without, None));
                         true
                     };
@@ -9971,9 +10199,15 @@ fn process<S: Sink>(
                 found.rule = "all";
                 alls(ix, d, &mut ps);
                 for &(t, x) in &ps {
+                    if x == TOP {
+                        continue;
+                    }
                     for (e, qs) in partners_rf(ix, st, t, false) {
+                        let add = Lit::f(e, x);
+                        if holds_succ(ix, dx, st, add) {
+                            continue;
+                        }
                         for q in qs {
-                            let add = Lit::f(e, x);
                             let Some(bytes) = side_parts_bytes(&prem, &q.0, &q.1, None, Some(add))
                             else {
                                 found_guard.speculative_overflow();
@@ -10004,6 +10238,14 @@ fn process<S: Sink>(
                 match h.node {
                     Node::Conj(a, b) => {
                         for lit in [Lit::x(a), Lit::x(b)] {
+                            let atom = lit.atom();
+                            if rooted
+                                && (head_x_holds(st, atom)
+                                    || (head_x_kept(ix, dx, st, atom)
+                                        && prem.0.binary_search(&lit).is_ok()))
+                            {
+                                continue;
+                            }
                             let Some(bytes) = side_parts_bytes(&prem, &[], &[], None, Some(lit))
                             else {
                                 found_guard.speculative_overflow();
@@ -10049,6 +10291,12 @@ fn process<S: Sink>(
                             }
                         } else {
                             for lit in [Lit::rl(d, r), Lit::f(d, h.succ)] {
+                                if rooted
+                                    && ((lit.kind() == F && lit.atom() == TOP)
+                                        || holds_succ(ix, dx, st, lit))
+                                {
+                                    continue;
+                                }
                                 let Some(bytes) =
                                     side_parts_bytes(&prem, &[], &[], None, Some(lit))
                                 else {
@@ -10088,6 +10336,13 @@ fn process<S: Sink>(
                 for &t in ix.told_of(h) {
                     if Some(t) != skip && !dx.skips_weaken(d, t) {
                         let lit = Lit::x(t);
+                        if rooted
+                            && (head_x_holds(st, t)
+                                || (head_x_kept(ix, dx, st, t)
+                                    && prem.0.binary_search(&lit).is_ok()))
+                        {
+                            continue;
+                        }
                         let Some(bytes) = side_parts_bytes(&prem, &[], &[], None, Some(lit)) else {
                             found_guard.speculative_overflow();
                             mark_interrupted(st);
@@ -10100,10 +10355,42 @@ fn process<S: Sink>(
                         }
                     }
                 }
+                let c_stable = rooted && premise_stable(ix, dx, st, c.body(), c.head());
+                let prem_has_ne = rooted && dx.counting && prem.1.iter().any(|l| l.kind() == NE);
+                let d_lit = Lit::x(d);
                 found.rule = "conj";
                 for &(p, k) in ix.conj_of(h) {
+                    let k_lit = Lit::x(k);
+                    let k_kept = rooted && head_x_kept(ix, dx, st, k);
+                    if rooted
+                        && (head_x_holds(st, k) || (k_kept && prem.0.binary_search(&k_lit).is_ok()))
+                    {
+                        continue;
+                    }
+                    let p_in_prem = rooted && (p == k || prem.1.binary_search(&Lit::x(p)).is_ok());
+                    let mut skips = 0usize;
                     if !for_each_partner_x(st, p, |pb, ph, without| {
-                        let add = Some(Lit::x(k));
+                        if rooted {
+                            let skip_taut = k_kept && pb.binary_search(&k_lit).is_ok();
+                            let skip_part = without.is_some()
+                                && p_in_prem
+                                && !prem_has_ne
+                                && premise_stable(ix, dx, st, pb, ph);
+                            let skip_self = c_stable
+                                && (k == d || (p != d && ph.binary_search(&d_lit).is_ok()))
+                                && (!dx.counting || !ph.iter().any(|l| l.kind() == NE));
+                            if skip_taut || skip_part || skip_self {
+                                skips += 1;
+                                if skips >= 64 {
+                                    skips = 0;
+                                    if !found_guard.go_on() {
+                                        return false;
+                                    }
+                                }
+                                return true;
+                            }
+                        }
+                        let add = Some(k_lit);
                         let Some(bytes) = side_parts_bytes(&prem, pb, ph, without, add) else {
                             found_guard.speculative_overflow();
                             return false;
@@ -10121,20 +10408,39 @@ fn process<S: Sink>(
                 found.rule = "disj";
                 for &set in ix.disjoint_of(h) {
                     for &m in &dx.sets[set as usize] {
-                        if m != d
-                            && !for_each_partner_x(st, m, |pb, ph, without| {
-                                let Some(bytes) = side_parts_bytes(&prem, pb, ph, without, None)
-                                else {
-                                    found_guard.speculative_overflow();
-                                    return false;
-                                };
-                                found.push_admitted(
-                                    bytes,
-                                    || merge_parts(&prem, pb, ph, without, None),
-                                    &mut found_guard,
-                                )
-                            })
-                        {
+                        if m == d {
+                            continue;
+                        }
+                        let m_in_prem = rooted && prem.1.binary_search(&Lit::x(m)).is_ok();
+                        let mut skips = 0usize;
+                        if !for_each_partner_x(st, m, |pb, ph, without| {
+                            if rooted && without.is_some() {
+                                let skip_part =
+                                    m_in_prem && !prem_has_ne && premise_stable(ix, dx, st, pb, ph);
+                                let skip_self = c_stable
+                                    && ph.binary_search(&d_lit).is_ok()
+                                    && (!dx.counting || !ph.iter().any(|l| l.kind() == NE));
+                                if skip_part || skip_self {
+                                    skips += 1;
+                                    if skips >= 64 {
+                                        skips = 0;
+                                        if !found_guard.go_on() {
+                                            return false;
+                                        }
+                                    }
+                                    return true;
+                                }
+                            }
+                            let Some(bytes) = side_parts_bytes(&prem, pb, ph, without, None) else {
+                                found_guard.speculative_overflow();
+                                return false;
+                            };
+                            found.push_admitted(
+                                bytes,
+                                || merge_parts(&prem, pb, ph, without, None),
+                                &mut found_guard,
+                            )
+                        }) {
                             mark_interrupted(st);
                             return;
                         }
@@ -10178,22 +10484,28 @@ fn process<S: Sink>(
                             return;
                         }
                     }
-                    for (e, qs) in partners_rf(ix, st, t, false) {
-                        for q in qs {
+                    if !(rooted && x == TOP) {
+                        for (e, qs) in partners_rf(ix, st, t, false) {
                             let add = Lit::f(e, x);
-                            let Some(bytes) = side_parts_bytes(&prem, &q.0, &q.1, None, Some(add))
-                            else {
-                                found_guard.speculative_overflow();
-                                mark_interrupted(st);
-                                return;
-                            };
-                            if !found.push_admitted(
-                                bytes,
-                                || merge_with_exact(&prem, &q, add),
-                                &mut found_guard,
-                            ) {
-                                mark_interrupted(st);
-                                return;
+                            if rooted && holds_succ(ix, dx, st, add) {
+                                continue;
+                            }
+                            for q in qs {
+                                let Some(bytes) =
+                                    side_parts_bytes(&prem, &q.0, &q.1, None, Some(add))
+                                else {
+                                    found_guard.speculative_overflow();
+                                    mark_interrupted(st);
+                                    return;
+                                };
+                                if !found.push_admitted(
+                                    bytes,
+                                    || merge_with_exact(&prem, &q, add),
+                                    &mut found_guard,
+                                ) {
+                                    mark_interrupted(st);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -12933,6 +13245,263 @@ mod tests {
         let refused =
             has_pending_candidate(&ix, &ctx, x, &tested, &mut |bytes| bytes < expected_scratch);
         assert!(refused, "budget below 8-bucket layout must refuse");
+    }
+
+    #[test]
+    fn covering_disjoint_elides_self_and_partner_subsumed_disj_conclusions() {
+        // Under rooted Condition C2, named classes over x are pairwise incomparable, so a
+        // covering union of pairwise disjoint classes makes every class in the union maximal
+        // simultaneously. Fix 1 elides self- and partner-subsumed Disj/Conj resolutions while
+        // preserving exact subsumption and unsatisfiability results.
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:U ObjectUnionOf(:A :B :C :D :E :F :G :H))
+                DisjointClasses(:A :B :C :D :E :F :G :H)
+                SubClassOf(:Sub :U)
+                SubClassOf(:Sub ObjectComplementOf(:A))
+                SubClassOf(:Sub ObjectComplementOf(:B))
+                SubClassOf(:Sub ObjectComplementOf(:C))
+                SubClassOf(:Sub ObjectComplementOf(:D))
+                SubClassOf(:Sub ObjectComplementOf(:E))
+                SubClassOf(:Sub ObjectComplementOf(:F))
+                SubClassOf(:Sub ObjectComplementOf(:G))
+                SubClassOf(:Bad :Sub)
+                SubClassOf(:Bad :A)
+                ClassAssertion(:U :u)
+            )",
+        )
+        .unwrap();
+        let limits = super::super::Limits {
+            threads: 1,
+            rooted: true,
+            rooted_decline: false,
+            dl_attempt_work: Some(4_096),
+            ..super::super::Limits::default()
+        };
+        let mut k = super::super::Classifier::of(&doc.axioms);
+        let res = k.classify(&limits).unwrap();
+        assert!(
+            res.complete,
+            "covering-disjoint rooted run should finish well under bound"
+        );
+        assert_eq!(k.excluded().len(), 0);
+        let c = |n: &str| crate::model::Class::new(format!("http://ex.org/{n}"));
+        assert!(res.taxonomy.is_subclass(&c("Sub"), &c("H")));
+        assert!(!res.taxonomy.is_subclass(&c("Sub"), &c("G")));
+        assert!(res.taxonomy.is_unsatisfiable(&c("Bad")));
+        assert!(
+            res.stats.dl_work < 1_024,
+            "expected low rooted work without self-resolution blowup, got {}",
+            res.stats.dl_work
+        );
+    }
+
+    #[test]
+    fn premise_stable_and_head_x_guards_respect_subs_neg_order_and_counting() {
+        use super::super::dl_norm::{Allowed, normalize};
+        use super::super::index::{Axioms, Interner};
+        use crate::model::Class;
+
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                DisjointClasses(:A :B)
+                SubClassOf(:C ObjectUnionOf(:A :B))
+                SubClassOf(:C ObjectSomeValuesFrom(:r :A))
+                SubClassOf(:C ObjectSomeValuesFrom(:r :B))
+            )",
+        )
+        .unwrap();
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        for kind in &kinds {
+            super::super::index::normalize(kind, &mut it, &mut ax);
+        }
+        let (_, mut dl_ax) = normalize(
+            &kinds,
+            &mut it,
+            &mut ax,
+            None,
+            &|| false,
+            Allowed::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let [a, b, c] = ["A", "B", "C"].map(|n| {
+            it.class_ex(&Class::new(format!("http://ex.org/{n}")))
+                .unwrap()
+        });
+        let r = it
+            .object_role_id(&crate::model::ObjectProperty::new("http://ex.org/r"))
+            .unwrap();
+        let fa = it.get(&Node::Exist(r, a)).unwrap();
+        let fb = it.get(&Node::Exist(r, b)).unwrap();
+
+        dl_ax.order = true;
+        dl_ax.counting = true;
+        ax.dl = Some(Box::new(dl_ax));
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let dx = dix(&ix);
+
+        let mut st = State::default();
+        assert!(head_x_kept(&ix, dx, &st, a));
+        assert!(!head_x_kept(&ix, dx, &st, BOTTOM));
+        assert!(!head_x_holds(&st, a));
+        assert!(head_x_holds(&st, TOP));
+
+        // A unit in `st.subs` makes `head_x_holds` true and makes any clause with that atom
+        // in its body unstable (since `derive` strips `st.subs` atoms from the body).
+        st.subs.insert(c);
+        assert!(head_x_holds(&st, c));
+        assert!(!premise_stable(&ix, dx, &st, &[Lit::x(c)], &[Lit::x(a)]));
+        assert!(premise_stable(&ix, dx, &st, &[Lit::x(b)], &[Lit::x(a)]));
+
+        // A test-context denial (`x.neg`) strips `a` before `holds` or tautology checks.
+        ds(&mut st).neg.push(a);
+        ds(&mut st).neg.sort_unstable();
+        st.subs.insert(a);
+        assert!(!head_x_kept(&ix, dx, &st, a));
+        assert!(!head_x_holds(&st, a));
+        assert!(!premise_stable(&ix, dx, &st, &[], &[Lit::x(a)]));
+        ds(&mut st).neg.clear();
+        st.subs = Default::default();
+        st.subs.insert(c);
+
+        // With `dx.order`, a unit in `st.disj` strips disjoint `X` literals from the head.
+        let set = ix.disjoint_of(ix.head(a))[0];
+        st.disj.insert(set, b);
+        assert!(!head_x_kept(&ix, dx, &st, a));
+        assert!(!premise_stable(&ix, dx, &st, &[], &[Lit::x(a)]));
+        st.disj.clear();
+        assert!(head_x_kept(&ix, dx, &st, a));
+
+        // With `dx.counting`, an `EQ` or `NE` literal in the head can be simplified by `derive`.
+        let Made::Lit(eq) = Lit::eq(Term::Fun(fa), Term::Fun(fb)) else {
+            unreachable!()
+        };
+        let Made::Lit(ne) = Lit::ne(Term::Fun(fa), Term::Fun(fb)) else {
+            unreachable!()
+        };
+        assert!(!premise_stable(&ix, dx, &st, &[], &[Lit::x(a), eq]));
+        assert!(!premise_stable(&ix, dx, &st, &[], &[Lit::x(a), ne]));
+    }
+
+    #[test]
+    fn pred_elides_body_head_tautologies_but_keeps_test_denials_and_real_partners() {
+        use super::super::dl_norm::{Allowed, normalize};
+        use super::super::index::{Axioms, Interner};
+        use crate::model::{Class, ObjectProperty};
+
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:A ObjectUnionOf(:B :C))
+                SubClassOf(:A ObjectSomeValuesFrom(:r :B))
+            )",
+        )
+        .unwrap();
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        for kind in &kinds {
+            super::super::index::normalize(kind, &mut it, &mut ax);
+        }
+        let (_, mut dl_ax) = normalize(
+            &kinds,
+            &mut it,
+            &mut ax,
+            None,
+            &|| false,
+            Allowed::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let [a, b, c] = ["A", "B", "C"].map(|n| {
+            it.class_ex(&Class::new(format!("http://ex.org/{n}")))
+                .unwrap()
+        });
+        let r = it
+            .object_role_id(&ObjectProperty::new("http://ex.org/r"))
+            .unwrap();
+        let f = it.get(&Node::Exist(r, b)).unwrap();
+        dl_ax.root = Some(it.fresh_class());
+        ax.dl = Some(Box::new(dl_ax));
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+
+        let run = DlRun::new(false, Default::default());
+        // Successor clause `[B(x)] -> [A(y)]`: lifts to `[...] -> [A(x)]` via `F(f, B)`.
+        let cid = run
+            .table
+            .push(Clause::new(vec![Lit::x(b)], vec![Lit::y(a)]));
+
+        let mut st = State::default();
+        // Store only a tautological partner `[A(x)] -> [B(f(x))]`.
+        let store = &mut ds(&mut st).store;
+        assert!(
+            store
+                .add(Clause::new(vec![Lit::x(a)], vec![Lit::f(f, b)]))
+                .is_some()
+        );
+        let mut max = Vec::new();
+        while store.next(&ix, None, &mut max).is_some() {}
+
+        struct RunSink<'a>(&'a DlRun);
+        impl Sink for RunSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.0
+            }
+        }
+
+        // 1. With only `[A(x)] -> [B(f(x))]`, Pred elides the `[A(x)] -> [A(x)]` tautology.
+        {
+            let mut out = RunSink(&run);
+            let mut guard = Guard::new(&mut out);
+            let mut found = Found::default();
+            assert!(pred(&ix, &st, f, cid, None, &mut found, &mut guard));
+            assert!(found.prods.is_empty());
+            assert!(found.one.is_empty());
+        }
+
+        // 2. When `A` is denied in a test context (`x.neg`), `[A(x)] -> [A(x)]` simplifies to
+        // `[A(x)] -> []`, so Pred MUST NOT elide it.
+        ds(&mut st).neg.push(a);
+        {
+            let mut out = RunSink(&run);
+            let mut guard = Guard::new(&mut out);
+            let mut found = Found::default();
+            assert!(pred(&ix, &st, f, cid, None, &mut found, &mut guard));
+            assert_eq!(found.prods.len(), 1);
+            assert_eq!(found.prods[0].0[0].len(), 1);
+        }
+        ds(&mut st).neg.clear();
+
+        // 3. Adding a non-tautological partner `[C(x)] -> [B(f(x))]` yields only that partner.
+        let store = &mut ds(&mut st).store;
+        assert!(
+            store
+                .add(Clause::new(vec![Lit::x(c)], vec![Lit::f(f, b)]))
+                .is_some()
+        );
+        while store.next(&ix, None, &mut max).is_some() {}
+        {
+            let mut out = RunSink(&run);
+            let mut guard = Guard::new(&mut out);
+            let mut found = Found::default();
+            assert!(pred(&ix, &st, f, cid, None, &mut found, &mut guard));
+            assert_eq!(found.prods.len(), 1);
+            assert_eq!(found.prods[0].0[0], vec![(vec![Lit::x(c)], vec![])]);
+        }
+
+        // 4. Once `A` holds as a unit in `st.subs`, Pred skips the entire clause in Pass 0.
+        st.subs.insert(a);
+        {
+            let mut out = RunSink(&run);
+            let mut guard = Guard::new(&mut out);
+            let mut found = Found::default();
+            assert!(pred(&ix, &st, f, cid, None, &mut found, &mut guard));
+            assert!(found.prods.is_empty());
+        }
     }
 }
 

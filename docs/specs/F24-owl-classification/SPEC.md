@@ -124,7 +124,7 @@ describes.
 Items 1606 and 950 measure [the cost of the completing counting run](#counting-cost-on-ore_ont_6485)
 and the step driver on the development file `ore_ont_6485`.
 
-Item 1284 checks the [rooted work bound on development files](#the-rooted-work-bound-on-development-files).
+Item 1284 delivers three rooted redundancy reductions in [the rooted work bound on development files](#the-rooted-work-bound-on-development-files): self- and partner-subsumed `Disj` and `Conj` elision, pure top-universal indexing that avoids per-constant root seeding, and rooted elision of held-head and body-head tautologies before conclusion admission. Unrooted runs stay unchanged, ordinary Horn coverage is preserved, and sealed ORE 2015 DL final-set verification runs at item 603 Phase 8. Remaining development bottlenecks move to items 1705 and 1706 beside items 1283, 1410 and 1666.
 Item 1410 records the [shared root atom experiment](#the-shared-root-atom-experiment).
 The equality cut preserves the conclusions of the implemented calculus and polls
 for stops while scanning redundant partners. It remains opt-in while routing
@@ -8657,6 +8657,62 @@ events are Hyper at constants outside the root and deliveries from the
 root. The ablated `ore_ont_13545` spends much of its trace on disjointness
 and rewrites from successor terms to constants, outside the shape covered
 by the cut. Item 1410 follows the repeated use of root units across contexts.
+
+Item 1284 adds three rooted-only redundancy reductions that preserve the
+saturated clause store and leave unrooted runs unchanged.
+
+1. **Self- and partner-subsumed `Disj` and `Conj` elision.** Under rooted
+   Condition C2, named classes over `x` are pairwise incomparable, so a
+   covering disjunction over disjoint classes makes every disjunct maximal at
+   once and triggers quadratic self- and partner-subsumed `Disj` and `Conj`
+   resolutions. Before admitting a resolution conclusion between live stored
+   clauses `c` and `p`, `dl_rules::process` checks whether either premise's
+   body and head are already subsets of the unsimplified conclusion and every
+   literal of that premise survives `derive`'s simplification unchanged
+   (`premise_stable`: no `TOP` or `st.subs` atom in its body, no `x.neg`
+   denial or `dx.order` disjointness-stripped `X` literal in its head, no
+   `EQ`/`NE` literal under counting, and no `NE` rewrite literal in the other
+   premise's head under counting). Any elided conclusion would be discarded or
+   subsumed by that live premise inside `derive`.
+2. **Pure top-universal indexing for constants.** `DlIx::new` collects the
+   `Node::Forall` and `Node::Fresh` expressions reachable from `owl:Thing` via
+   `told_of` that appear in no `conj_of`, `disjoint_of`, `by_body`,
+   `witnesses`, `atmost`, `lazy_by_guard`, `ne_of`, `quals_of`, `self_quals`,
+   `self_atoms`, `least`, `low`, `hyp`, `of_hyp` or `root` role and whose
+   `exist_of` roles all have inverses (`top_pure_univ`). Their transitive
+   non-pure `told_of` targets form `top_emit`, and their universal pairs
+   `(role, filler)` outside `owl:Thing`'s direct universals form `top_alls`,
+   both accounted for in `DlIx::bytes_poll` and `DlIx::logical_bytes`.
+   `dl_root::init` emits `top_emit` instead of seeding every pure
+   top-universal at every constant, `hyper_at`, `hyper_roles`, `univ_to_const`,
+   `univ_from_x` and `on_role` skip emitting pure top-universals over plain
+   constants (`RTerm::C`), and `on_role` applies `dx.top_alls` directly to
+   every role atom at a constant under a cooperatively polled `Meter::checks`.
+   Non-constant terms (`x`, `y`, `f_e(x)`, `f_e(u)`) and non-pure universals
+   remain untouched.
+3. **Rooted tautology and held-head elision before admission.** In rooted runs,
+   `hyper_clause`, `unfold`, `told`, `conj`, `univ_over`, `all`, `sub` and
+   `pred` skip conclusions whose added head literal already holds in `st.subs`
+   or `holds_succ` (guarded against `x.neg` denials in test contexts) or also
+   appears in the conclusion's body while surviving `derive`'s head filtering
+   (`head_x_kept`). Every skipped loop polls `go_on` cooperatively.
+
+On Boat worker `bx_pf8y6tj5` against base `99691a71`, ordinary-route runs keep
+identical Horn coverage and byte-identical taxonomies on all Horn-covered
+files, while `ore_ont_15803` falls from 3,778,885 to 381,444 conclusions
+(−89.9%, HermiT 0/0 on one thread and four eager threads), `ore_ont_5857`
+falls from 510,055 to 328,683 (−35.6%, HermiT 0/0), and `ore_ont_5184` with
+shared switches falls from 430,437 to 300,452 (−30.2%, HermiT 0/0). On the
+uncounted diagnostic route, `ore_ont_10006` (432,512 stock / 412,093 shared)
+and ablated `ore_ont_5502` (232,574 stock / 210,248 shared) now finish below
+524,288 conclusions even without opt-in switches and match HermiT exactly,
+`ore_ont_1673` finishes under the per-class bound in stock one-thread
+(4,679,658) and shared one- and four-thread eager runs (2,182,847 and
+2,176,928, HermiT 0/0), and `ore_ont_16462` drops from 4,434,826 to 2,444,024
+conclusions (HermiT 0/0). The [development results](../../benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
+record the full table. Remaining unsealed diagnostic gaps move to items 1705
+and 1706 alongside items 1283, 1410 and 1666, and the sealed ORE 2015 DL final
+set stays deferred to item 603's Phase 8 acceptance gate.
 
 #### The shared root atom experiment
 

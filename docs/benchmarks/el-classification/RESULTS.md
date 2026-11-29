@@ -481,6 +481,81 @@ The separate `ore_ont_7192` probe reaches a 120-second external deadline
 with either switch setting. It returns no taxonomy or internal-bound
 status.
 
+## Rooted redundancy elision and pure top-universals on development files
+
+This Boat census is approximate development evidence for item 1284 and not a
+benchmark-host timing result. Release builds of `el_classify` ran on Boat
+worker `bx_pf8y6tj5` comparing base `99691a71` with the rooted reductions of
+item 1284. Unrooted runs stay unchanged. The inputs are the 12 unsealed ORE
+2015 DL development cases from the `b47b582b` census, item 1282's six ablated
+and six original top-property files, three controls and `ore_ont_15803`. The
+sealed ORE 2015 DL final set stays untouched until item 603's Phase 8 gate.
+HermiT 1.4.5.519 checks the named signature and mutual entailment of subclass
+and equivalence edges.
+
+On the ordinary route (`--rooted`, default counting and assertions on), every
+Horn-covered file retains identical Horn coverage (`dlWork = 0`) and
+byte-identical taxonomies across one thread and four eager threads. Every file
+that enters rooted Tier D derives fewer conclusions with byte-identical
+taxonomies and zero HermiT discrepancies.
+
+| File | Route and configuration | Base conclusions | Change conclusions | Change | Left-out axioms | HermiT missing / extra |
+|---|---|---:|---:|---:|---:|---|
+| `ore_ont_15803` | Ordinary, 1 thread and 4 eager | 3,778,885 | 381,444 | −89.9% | 0 | 0 / 0 |
+| `ore_ont_15803` | Ordinary, shared switches, 1 thread | 3,752,506 | 355,065 | −90.5% | 0 | 0 / 0 |
+| `ore_ont_5857` | Ordinary, 1 thread and 4 eager | 510,055 | 328,683 | −35.6% | 0 | 0 / 0 |
+| `ore_ont_5184` | Ordinary, shared switches, 1 thread | 430,437 | 300,452 | −30.2% | 1 | 0 / 0 |
+| `ore_ont_10362` | Ordinary, 1 thread | 46,460 | 45,278 | −2.5% | 0 | 0 / 0 |
+
+On `ore_ont_15803`, pure top-universal indexing removes the per-constant
+seeding of top-level universal restrictions and lowers rooted work from
+3,778,885 to 381,444 conclusions, below the fixed 524,288 bound as well as the
+per-class bound. On `ore_ont_5184` with shared switches, stored clauses also
+fall from 308,922 to 156,444. Sixteen of the 18 development and ablated files
+still decline counting rooted saturation at the Nom rule of item 1283 and keep
+their Horn answers on the ordinary route.
+
+A separate diagnostic build bypasses item 1286's Horn share under
+`--rooted --no-counting` to expose rooted saturation on those files. Shared
+runs enable `SPARKLES_ROOTED_SHARED_FACTS`, `SPARKLES_ROOTED_MERGE`,
+`SPARKLES_ROOTED_EQ_SPLIT` and `SPARKLES_ROOTED_EQ_KNOWN`.
+
+| File | Bound and configuration | Base conclusions | Change conclusions | Left-out axioms | HermiT missing / extra |
+|---|---|---:|---:|---:|---|
+| `ore_ont_10006` | 524,288, stock, 1 thread | Work bound | 432,512 | 2 | 0 / 0 |
+| `ore_ont_10006` | 524,288, shared, 1 thread | Work bound | 412,093 | 2 | 0 / 0 |
+| `ore_ont_10006` | 524,288, shared, 4 eager | Work bound | 412,118 | 2 | 0 / 0 |
+| `ore_ont_5502` (ablated) | 524,288, stock, 1 thread | Work bound | 232,574 | 1 | 0 / 0 |
+| `ore_ont_5502` (ablated) | 524,288, shared, 1 thread | Work bound | 210,248 | 1 | 0 / 0 |
+| `ore_ont_5502` (ablated) | 524,288, shared, 4 eager | Work bound | 222,162 | 1 | 0 / 0 |
+| `ore_ont_1673` | Per-class, stock, 1 thread | Work bound | 4,679,658 | 2 | 0 / 0 |
+| `ore_ont_1673` | Per-class, shared, 1 thread | 4,205,252 | 2,182,847 | 2 | 0 / 0 |
+| `ore_ont_1673` | Per-class, shared, 4 eager | Work bound | 2,176,928 | 2 | 0 / 0 |
+| `ore_ont_16462` | Per-class, shared, 1 thread | 4,434,826 | 2,444,024 | 2 | 0 / 0 |
+| `ore_ont_16535` | 524,288, shared, 1 thread | 518,679 | 450,511 | 4 | 1 / 0 |
+| `ore_ont_5184` | 524,288, shared, 1 thread | 430,437 | 300,452 | 1 | 0 / 0 |
+| `ore_ont_15516` (ablated) | 524,288, shared, 1 thread | 53,342 | 48,907 | 15 | 0 / 0 |
+| `ore_ont_10362` | 524,288, stock, 1 thread | 3,273 | 2,532 | 1 | 0 / 0 |
+| `ore_ont_3250` | 524,288, shared, 1 thread | 1,546 | 1,344 | 15 | 17 / 0 |
+
+`ore_ont_10006` and ablated `ore_ont_5502` now finish below 524,288
+conclusions even with all opt-in rooted switches off and match HermiT's exact
+taxonomies. `ore_ont_1673` now finishes under the per-class bound in stock
+one-thread and shared four-thread eager runs as well as shared one-thread runs,
+matching HermiT in each. Every checked HermiT comparison across all modes
+records zero extra edges. On `ore_ont_16535` and `ore_ont_3250`, the remaining
+missing edges come from the uncounted counting axioms left out on the uncounted
+diagnostic route.
+
+The remaining diagnostic failures divide into tracked follow-ups. Item 1410
+tracks `ore_ont_12698` and `ore_ont_9540`, and item 1666 tracks unrooted
+`ore_ont_15993`, which has no individuals after ablation. Item 1705 tracks the
+incomparable named-class cross-products on `ore_ont_5359` and ablated
+`ore_ont_13545` and `ore_ont_9890`. Item 1706 tracks the assertion-heavy and
+universal-heavy work and memory bounds on `ore_ont_1199`, `ore_ont_8480`,
+`ore_ont_13928`, `ore_ont_7914` and ablated `ore_ont_9654`, on all five of
+which HermiT itself times out or exhausts heap memory.
+
 ## Factored object keys in rooted classification
 
 The pair arm used base `dcdf472673` and the factored arm used prototype tree
