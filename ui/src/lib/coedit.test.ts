@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { render } from 'svelte/server';
 import { ApiError } from './api';
+import OntoFrame from './components/OntoFrame.svelte';
 import {
   canEditFrame,
   classifyRemoteEntityUpdate,
@@ -97,12 +99,77 @@ describe('canEditFrame and frameMountKey (deleted-entity and kind-change draft r
     frameMissing: false,
   };
 
+  it('blocks brand-new edits on a fresh or discarded missing frame', () => {
+    expect(
+      canEditFrame({
+        ...baseGuard,
+        frameError: 'The ontology neither declares nor uses this IRI.',
+        frameMissing: true,
+      }),
+    ).toBe(false);
+    // Even if keptDraft were true without a strictly older mergeBase (e.g. current commit), refuse.
+    expect(
+      canEditFrame({
+        ...baseGuard,
+        frameError: 'The ontology neither declares nor uses this IRI.',
+        frameMissing: true,
+        keptDraft: true,
+        mergeBase: 2,
+      }),
+    ).toBe(false);
+    // Discarded draft (keptDraft: false) stays blocked even with an older base.
+    expect(
+      canEditFrame({
+        ...baseGuard,
+        frameError: 'The ontology neither declares nor uses this IRI.',
+        frameMissing: true,
+        keptDraft: false,
+        mergeBase: 1,
+      }),
+    ).toBe(false);
+  });
+
+  it('renders a fresh missing OntoFrame as read-only without edit controls', () => {
+    const html = render(OntoFrame, {
+      props: {
+        kind: 'Class',
+        entityMissing: true,
+        iri: 'http://ex.org/DoesNotExist',
+        items: [],
+        name: (iri: string) => iri,
+        prefixes: {},
+        options: () => [],
+        annotationProperties: [],
+        readonly: false,
+        source: 'src-2',
+        commit: 2,
+        names: () => [],
+        parse: async () => ({
+          ok: false as const,
+          problem: {
+            error: 'unused',
+            reason: 'syntax' as const,
+            start: 0,
+            end: 0,
+            candidates: [],
+          },
+        }),
+        onedit: () => false,
+        onopen: () => {},
+      },
+    }).body;
+    expect(html).not.toContain('Add annotation');
+    expect(html).not.toContain('Add an axiom');
+  });
+
   it('allows Preview for a kept draft after remote entity deletion (frameMissing: true)', () => {
     expect(
       canEditFrame({
         ...baseGuard,
         frameError: 'The ontology neither declares nor uses this IRI.',
         frameMissing: true,
+        keptDraft: true,
+        mergeBase: 1,
       }),
     ).toBe(true);
   });
@@ -154,13 +221,16 @@ describe('canEditFrame and frameMountKey (deleted-entity and kind-change draft r
     expect(drafting).toBe(true);
     expect(retainedRows).toHaveLength(1);
 
-    // Parent accepts on remote entity deletion (frameMissing: true): opens OntoPreview with pre-deletion base, then clears inline form.
+    // Parent accepts on remote entity deletion (frameMissing: true) when recovering a kept draft
+    // from a strictly older commit: opens OntoPreview with pre-deletion base, then clears inline form.
     let previewBase: number | null = null;
     const accepted = commitAnnotationSave(() => {
       const ok = canEditFrame({
         ...baseGuard,
         frameError: 'The ontology neither declares nor uses this IRI.',
         frameMissing: true,
+        keptDraft: true,
+        mergeBase: 1,
       });
       if (!ok) return false;
       previewBase =

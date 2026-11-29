@@ -1229,7 +1229,13 @@
     previewPin = { ...origin, op: session.previewOp!, frameContext: fromFrame, coedit };
     return true;
   };
-  const editFrame = (op: Op, label: string, origin: string, mergeBase?: number | null): boolean => {
+  const editFrame = (
+    op: Op,
+    label: string,
+    origin: string,
+    mergeBase?: number | null,
+    keptDraft = false,
+  ): boolean => {
     if (
       !canEditFrame({
         readonly,
@@ -1241,6 +1247,8 @@
         selected,
         frameError,
         frameMissing,
+        mergeBase: mergeBase ?? null,
+        keptDraft,
       })
     ) {
       toasts.push(

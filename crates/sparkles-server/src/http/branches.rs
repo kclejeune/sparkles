@@ -998,12 +998,20 @@ pub(crate) async fn patch_branch(
         whole(&p, &name, new)?;
     }
     let d = ds.clone();
+    let st_ren = st.clone();
     let (b, r) = (branch.clone(), rename.clone());
     let info = blocking(move || {
         // a rename and a cleared mark take the lock the scratch-branch expiry deletes under
         let _marks = crate::assist::SCRATCH_MARKS.lock();
         let b = match &r {
-            Some(new) => d.dataset.rename_branch(&b, new)?.name,
+            Some(new) => {
+                let renamed = d.dataset.rename_branch(&b, new)?.name;
+                // Publish the renamed handle immediately beside the committed rename so a
+                // cancelled request or a failing subsequent metadata update cannot leave
+                // the server's branch map stale.
+                st_ren.renamed_branch(&d, &b, &renamed);
+                renamed
+            }
             None => b,
         };
         if let Some(on) = protected {
@@ -1022,9 +1030,6 @@ pub(crate) async fn patch_branch(
     let Some(new) = rename else {
         return Ok(Json(j).into_response());
     };
-    st.renamed_branch(&ds, &branch, &new);
-    #[cfg(feature = "ontology")]
-    st.coedit.note_branch_renamed(info.id);
     // grants name branches in the configuration, which a rename leaves as written
     let changing = grants_changing(&st, &name, &branch, &new);
     if !changing.is_empty() {

@@ -2343,6 +2343,139 @@ branches = ["feat"]
     }
 
     #[tokio::test]
+    async fn branch_rename_back_with_cancelled_patch_closes_suspended_stream() {
+        use crate::http::algo::probe::{CURRENT, Gate, Probe, Release};
+
+        let pw = hash_password_with("p", 8, 1, 1).unwrap();
+        let toml = format!(
+            r#"
+version = 1
+
+[[users]]
+name = "admin"
+password = "{pw}"
+datasets = {{ ont = "admin" }}
+
+[[users]]
+name = "feat_reader"
+password = "{pw}"
+[[users.grants]]
+dataset = "ont"
+level = "read"
+branches = ["feat"]
+"#
+        );
+        let (s, _) = auth_server(&toml, DATA, oxrdfio::RdfFormat::Turtle);
+        s.state
+            .get("ont")
+            .unwrap()
+            .dataset
+            .create_branch("feat", &sparkles::branch::BranchOptions::default())
+            .unwrap();
+
+        let entity = "http://ex.org/Professor";
+        let enc_entity = "http%3A%2F%2Fex.org%2FProfessor";
+
+        let mut feat_sse = open_sse(
+            &s.app,
+            &format!("/$/ontology/ont/coedit/stream?entity={enc_entity}&branch=feat"),
+            &basic("feat_reader"),
+        )
+        .await;
+        let snap = next_sse_chunk(&mut feat_sse).await.expect("feat snap");
+        assert!(snap.contains("\"branch\":\"feat\""), "{snap}");
+
+        // Suspend the stream in rx.recv() before the rename-and-rename-back sequence.
+        let mut pending_next = Box::pin(next_sse_chunk(&mut feat_sse));
+        assert!(
+            futures_util::poll!(&mut pending_next).is_pending(),
+            "stream must be suspended in rx.recv() before cancelled rename-back"
+        );
+
+        async fn cancelled_patch_rename(app: &Router, from: &str, to: &str) {
+            let gate = Arc::new(Gate::default());
+            let release = Release(gate.clone());
+            let probe = Probe {
+                blocking: Some(gate.clone()),
+                ..Default::default()
+            };
+            let app = app.clone();
+            let uri = format!("/$/branches/ont/{from}");
+            let body = json!({ "name": to }).to_string();
+            let entered = gate.entered.notified();
+            tokio::pin!(entered);
+            let handle = tokio::spawn(CURRENT.scope(probe, async move {
+                let req = Request::builder()
+                    .method("PATCH")
+                    .uri(uri)
+                    .header("authorization", basic("admin"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                let _ = app.oneshot(req).await;
+            }));
+            entered.await;
+            // Cancel the PATCH request future before its blocking worker returns so the
+            // handler's continuation after `blocking(...).await` never executes.
+            handle.abort();
+            let _ = handle.await;
+            // Release the blocking worker and wait until it commits the rename.
+            drop(release);
+        }
+
+        // Rename `feat` -> `secret` with the initiating PATCH future cancelled mid-flight.
+        cancelled_patch_rename(&s.app, "feat", "secret").await;
+
+        // Produce presence and an axiom commit while the branch is named `secret`.
+        let (st, jp) = send(
+            &s.app,
+            "POST",
+            "/$/ontology/ont/coedit/presence?branch=secret",
+            &[
+                ("authorization", &basic("admin")),
+                ("content-type", "application/json"),
+            ],
+            &json!({ "entity": entity, "sessionId": "adm1", "mode": "editing" }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{jp}");
+
+        let (st, ra) = send(
+            &s.app,
+            "POST",
+            "/$/ontology/ont/axioms?branch=secret",
+            &[
+                ("authorization", &basic("admin")),
+                ("content-type", "application/json"),
+            ],
+            &json!({
+                "add": [{
+                    "type": "AnnotationAssertion",
+                    "property": "http://www.w3.org/2000/01/rdf-schema#comment",
+                    "subject": entity,
+                    "value": { "@value": "secret-during-rename-back", "@language": "en" }
+                }],
+                "entity": entity,
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ra}");
+
+        // Rename `secret` -> `feat` back to the original name, again cancelling the PATCH future.
+        cancelled_patch_rename(&s.app, "secret", "feat").await;
+
+        // The suspended stream must observe the monotonic rename generation fence, emit
+        // access-changed, leak no events queued while named `secret`, and close.
+        let ev = pending_next.await.expect("access-changed");
+        assert!(ev.contains("event: error"), "{ev}");
+        assert!(ev.contains("access-changed"), "{ev}");
+        assert!(!ev.contains("adm1"), "{ev}");
+        assert!(!ev.contains("secret-during-rename-back"), "{ev}");
+        assert!(next_sse_chunk(&mut feat_sse).await.is_none());
+    }
+
+    #[tokio::test]
     async fn foreign_principal_cannot_hijack_stream_binding() {
         let pw = hash_password_with("p", 8, 1, 1).unwrap();
         let toml = format!(
@@ -2631,4 +2764,112 @@ fn post_diff_filtering_and_merge_index_respect_cancellation() {
         Ok(_) => panic!("cancelled index_remote_added must fail"),
         Err(_) => panic!("expected Error::Cancelled from index_remote_added"),
     }
+}
+
+#[test]
+fn single_large_axiom_mentions_respects_cancellation_in_push_capped() {
+    use sparkles::owl::{Class, ClassExpression};
+
+    let target = "http://ex.org/Target";
+    let huge = Axiom::disjoint_classes(
+        (0..500).map(|i| ClassExpression::Class(Class::new(format!("http://ex.org/Bulk{i}")))),
+    );
+    let r = Renderer::default();
+    let limits = CoeditLimits::default();
+    let mut polls = 0usize;
+    let res = build_delta_checked(
+        std::iter::once(&huge),
+        std::iter::empty(),
+        Some(target),
+        &r,
+        &limits,
+        &mut || {
+            polls += 1;
+            polls >= 3
+        },
+    );
+    assert!(
+        res.is_none(),
+        "cancellation must interrupt a single large axiom walk inside push_capped (polls={polls})"
+    );
+    assert_eq!(
+        polls, 3,
+        "walk must stop as soon as cancellation triggers instead of scanning the full axiom"
+    );
+}
+
+#[test]
+fn merge_planner_inner_scans_and_diff_collection_respect_cancellation() {
+    use sparkles::owl::{Class, ClassExpression, Entity};
+
+    // 1. `collect_axioms_polled` stops mid-diff collection instead of copying/draining everything.
+    let raw: Vec<Axiom> = (0..100)
+        .map(|i| {
+            Axiom::new(AxiomKind::Declaration(Entity::Class(Class::new(format!(
+                "http://ex.org/Diff{i}"
+            )))))
+        })
+        .collect();
+    let mut collect_polls = 0usize;
+    let res = collect_axioms_polled(raw, |a| a, &mut || {
+        collect_polls += 1;
+        if collect_polls >= 4 {
+            Err(MergePlanError::Store(Error::Cancelled))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(res, Err(MergePlanError::Store(Error::Cancelled))));
+    assert_eq!(collect_polls, 4);
+
+    // 2. `remote_added_conflicts` polls inside the inner scan over matching remote additions.
+    let shared_kind = AxiomKind::Declaration(Entity::Class(Class::new("http://ex.org/Shared")));
+    let local_ax = Axiom::new(shared_kind.clone());
+    let matching_remote: Vec<Axiom> = (0..50).map(|_| Axiom::new(shared_kind.clone())).collect();
+    let mut by_kind: HashMap<&AxiomKind, Vec<&Axiom>> = HashMap::new();
+    by_kind.insert(&shared_kind, matching_remote.iter().collect());
+    let mut inner_add_polls = 0usize;
+    let res = remote_added_conflicts(&by_kind, std::slice::from_ref(&local_ax), &mut || {
+        inner_add_polls += 1;
+        if inner_add_polls >= 5 {
+            Err(MergePlanError::Store(Error::Cancelled))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(res, Err(MergePlanError::Store(Error::Cancelled))));
+    assert_eq!(
+        inner_add_polls, 5,
+        "cancellation must interrupt inside the matching remote-additions scan"
+    );
+
+    // 3. `remote_removed_declaration_conflicts` polls inside both the inner local-additions
+    //    scan and inside a single large local axiom's `try_mentions` walk.
+    let removed_decl = Axiom::new(AxiomKind::Declaration(Entity::Class(Class::new(
+        "http://ex.org/Removed",
+    ))));
+    let huge_local = Axiom::disjoint_classes(
+        (0..500).map(|i| ClassExpression::Class(Class::new(format!("http://ex.org/Local{i}")))),
+    );
+    let empty_redeclared: HashSet<&str> = HashSet::new();
+    let mut inner_rem_polls = 0usize;
+    let res = remote_removed_declaration_conflicts(
+        std::slice::from_ref(&removed_decl),
+        std::slice::from_ref(&huge_local),
+        &empty_redeclared,
+        None,
+        &mut || {
+            inner_rem_polls += 1;
+            if inner_rem_polls >= 5 {
+                Err(MergePlanError::Store(Error::Cancelled))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(matches!(res, Err(MergePlanError::Store(Error::Cancelled))));
+    assert_eq!(
+        inner_rem_polls, 5,
+        "cancellation must interrupt inside the local-additions / large-axiom mention scan"
+    );
 }

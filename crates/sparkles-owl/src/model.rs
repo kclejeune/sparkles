@@ -1029,22 +1029,337 @@ impl Axiom {
     /// The IRIs the axiom mentions in any position, annotations and their values
     /// included.
     pub fn mentions(&self, iri: &str) -> bool {
-        fn value(v: &AnnotationValue, iri: &str) -> bool {
-            matches!(v, AnnotationValue::Iri(v) if v.as_str() == iri)
+        self.try_mentions::<std::convert::Infallible>(iri, &mut || Ok(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Like [`Axiom::mentions`], walking the axiom without allocating a signature set and
+    /// invoking `check` at each visited element so callers can stop a large-axiom scan early.
+    pub fn try_mentions<E>(
+        &self,
+        iri: &str,
+        check: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        struct MentionFinder<'a, F> {
+            iri: &'a str,
+            check: F,
         }
-        fn annotation(a: &Annotation, iri: &str) -> bool {
-            value(&a.value, iri) || a.annotations.iter().any(|n| annotation(n, iri))
-        }
-        self.signature().iter().any(|e| e.iri().as_str() == iri)
-            || self.annotations.iter().any(|a| annotation(a, iri))
-            || match &self.kind {
-                AxiomKind::AnnotationAssertion(_, s, v) => {
-                    matches!(s, AnnotationSubject::Iri(s) if s.as_str() == iri) || value(v, iri)
-                }
-                AxiomKind::AnnotationPropertyDomain(_, d)
-                | AxiomKind::AnnotationPropertyRange(_, d) => d.as_str() == iri,
-                _ => false,
+
+        impl<E, F: FnMut() -> Result<(), E>> MentionFinder<'_, F> {
+            fn iri(&mut self, s: &str) -> Result<bool, E> {
+                (self.check)()?;
+                Ok(s == self.iri)
             }
+
+            fn class(&mut self, c: &Class) -> Result<bool, E> {
+                self.iri(c.as_str())
+            }
+
+            fn ope(&mut self, p: &ObjectPropertyExpression) -> Result<bool, E> {
+                self.iri(p.named().as_str())
+            }
+
+            fn dp(&mut self, p: &DataProperty) -> Result<bool, E> {
+                self.iri(p.as_str())
+            }
+
+            fn ind(&mut self, i: &Individual) -> Result<bool, E> {
+                (self.check)()?;
+                Ok(matches!(i, Individual::Named(n) if n.as_str() == self.iri))
+            }
+
+            fn lit(&mut self, l: &Literal) -> Result<bool, E> {
+                (self.check)()?;
+                Ok(l.language().is_none()
+                    && l.datatype() != vocab::XSD_STRING
+                    && l.datatype() == self.iri)
+            }
+
+            fn ann_value(&mut self, v: &AnnotationValue) -> Result<bool, E> {
+                match v {
+                    AnnotationValue::Iri(u) => self.iri(u.as_str()),
+                    AnnotationValue::Literal(l) => self.lit(l),
+                    AnnotationValue::Anonymous(_) => {
+                        (self.check)()?;
+                        Ok(false)
+                    }
+                }
+            }
+
+            fn annotation(&mut self, a: &Annotation) -> Result<bool, E> {
+                if self.iri(a.property.as_str())? || self.ann_value(&a.value)? {
+                    return Ok(true);
+                }
+                for nested in &a.annotations {
+                    if self.annotation(nested)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+
+            fn ce(&mut self, c: &ClassExpression) -> Result<bool, E> {
+                use ClassExpression as C;
+                match c {
+                    C::Class(c) => self.class(c),
+                    C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                        for c in cs {
+                            if self.ce(c)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    C::ObjectComplementOf(c) => self.ce(c),
+                    C::ObjectOneOf(is) => {
+                        for i in is {
+                            if self.ind(i)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    C::ObjectSomeValuesFrom(p, c) | C::ObjectAllValuesFrom(p, c) => {
+                        Ok(self.ope(p)? || self.ce(c)?)
+                    }
+                    C::ObjectHasValue(p, i) => Ok(self.ope(p)? || self.ind(i)?),
+                    C::ObjectHasSelf(p) => self.ope(p),
+                    C::ObjectMinCardinality(_, p, c)
+                    | C::ObjectMaxCardinality(_, p, c)
+                    | C::ObjectExactCardinality(_, p, c) => {
+                        if self.ope(p)? {
+                            return Ok(true);
+                        }
+                        match c {
+                            Some(c) => self.ce(c),
+                            None => Ok(false),
+                        }
+                    }
+                    C::DataSomeValuesFrom(ps, r) | C::DataAllValuesFrom(ps, r) => {
+                        for p in ps {
+                            if self.dp(p)? {
+                                return Ok(true);
+                            }
+                        }
+                        self.dr(r)
+                    }
+                    C::DataHasValue(p, l) => Ok(self.dp(p)? || self.lit(l)?),
+                    C::DataMinCardinality(_, p, r)
+                    | C::DataMaxCardinality(_, p, r)
+                    | C::DataExactCardinality(_, p, r) => {
+                        if self.dp(p)? {
+                            return Ok(true);
+                        }
+                        match r {
+                            Some(r) => self.dr(r),
+                            None => Ok(false),
+                        }
+                    }
+                }
+            }
+
+            fn dr(&mut self, r: &DataRange) -> Result<bool, E> {
+                match r {
+                    DataRange::Datatype(d) => self.iri(d.as_str()),
+                    DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
+                        for r in rs {
+                            if self.dr(r)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    DataRange::ComplementOf(r) => self.dr(r),
+                    DataRange::OneOf(ls) => {
+                        for l in ls {
+                            if self.lit(l)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    DataRange::DatatypeRestriction(d, fs) => {
+                        if self.iri(d.as_str())? {
+                            return Ok(true);
+                        }
+                        for f in fs {
+                            if self.lit(&f.value)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                }
+            }
+
+            fn axiom(&mut self, k: &AxiomKind) -> Result<bool, E> {
+                use AxiomKind as K;
+                match k {
+                    K::Declaration(e) => self.iri(e.iri().as_str()),
+                    K::SubClassOf(a, b) => Ok(self.ce(a)? || self.ce(b)?),
+                    K::EquivalentClasses(cs) => {
+                        for c in cs {
+                            if self.ce(c)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    K::DisjointClasses(cs) => {
+                        for c in cs {
+                            if self.ce(c)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    K::DisjointUnion(c, cs) => {
+                        if self.class(c)? {
+                            return Ok(true);
+                        }
+                        for c in cs {
+                            if self.ce(c)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    K::SubObjectPropertyOf(sub, sup) => {
+                        let sub_hit = match sub {
+                            SubObjectPropertyExpression::Expression(p) => self.ope(p)?,
+                            SubObjectPropertyExpression::Chain(ps) => {
+                                let mut hit = false;
+                                for p in ps {
+                                    if self.ope(p)? {
+                                        hit = true;
+                                        break;
+                                    }
+                                }
+                                hit
+                            }
+                        };
+                        Ok(sub_hit || self.ope(sup)?)
+                    }
+                    K::EquivalentObjectProperties(ps) => {
+                        for p in ps {
+                            if self.ope(p)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    K::DisjointObjectProperties(ps) => {
+                        for p in ps {
+                            if self.ope(p)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    K::InverseObjectProperties(a, b) => Ok(self.ope(a)? || self.ope(b)?),
+                    K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
+                        Ok(self.ope(p)? || self.ce(c)?)
+                    }
+                    K::FunctionalObjectProperty(p)
+                    | K::InverseFunctionalObjectProperty(p)
+                    | K::ReflexiveObjectProperty(p)
+                    | K::IrreflexiveObjectProperty(p)
+                    | K::SymmetricObjectProperty(p)
+                    | K::AsymmetricObjectProperty(p)
+                    | K::TransitiveObjectProperty(p) => self.ope(p),
+                    K::SubDataPropertyOf(a, b) => Ok(self.dp(a)? || self.dp(b)?),
+                    K::EquivalentDataProperties(ps) => {
+                        for p in ps {
+                            if self.dp(p)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    K::DisjointDataProperties(ps) => {
+                        for p in ps {
+                            if self.dp(p)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    K::DataPropertyDomain(p, c) => Ok(self.dp(p)? || self.ce(c)?),
+                    K::DataPropertyRange(p, r) => Ok(self.dp(p)? || self.dr(r)?),
+                    K::FunctionalDataProperty(p) => self.dp(p),
+                    K::DatatypeDefinition(d, r) => Ok(self.iri(d.as_str())? || self.dr(r)?),
+                    K::HasKey(c, ops, dps) => {
+                        if self.ce(c)? {
+                            return Ok(true);
+                        }
+                        for p in ops {
+                            if self.ope(p)? {
+                                return Ok(true);
+                            }
+                        }
+                        for p in dps {
+                            if self.dp(p)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    K::SameIndividual(is) => {
+                        for i in is {
+                            if self.ind(i)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    K::DifferentIndividuals(is) => {
+                        for i in is {
+                            if self.ind(i)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    K::ClassAssertion(c, i) => Ok(self.ce(c)? || self.ind(i)?),
+                    K::ObjectPropertyAssertion(p, a, b)
+                    | K::NegativeObjectPropertyAssertion(p, a, b) => {
+                        Ok(self.ope(p)? || self.ind(a)? || self.ind(b)?)
+                    }
+                    K::DataPropertyAssertion(p, a, l)
+                    | K::NegativeDataPropertyAssertion(p, a, l) => {
+                        Ok(self.dp(p)? || self.ind(a)? || self.lit(l)?)
+                    }
+                    K::AnnotationAssertion(p, s, v) => {
+                        if self.iri(p.as_str())? {
+                            return Ok(true);
+                        }
+                        if let AnnotationSubject::Iri(s) = s
+                            && self.iri(s.as_str())?
+                        {
+                            return Ok(true);
+                        }
+                        self.ann_value(v)
+                    }
+                    K::SubAnnotationPropertyOf(a, b) => {
+                        Ok(self.iri(a.as_str())? || self.iri(b.as_str())?)
+                    }
+                    K::AnnotationPropertyDomain(p, d) | K::AnnotationPropertyRange(p, d) => {
+                        Ok(self.iri(p.as_str())? || self.iri(d.as_str())?)
+                    }
+                }
+            }
+        }
+
+        let mut finder = MentionFinder { iri, check };
+        if finder.axiom(&self.kind)? {
+            return Ok(true);
+        }
+        for a in &self.annotations {
+            if finder.annotation(a)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The axioms the reverse mapping reads from this axiom's triples: an equivalence
@@ -1960,5 +2275,53 @@ mod tests {
             ms.has_duplicates(),
             ms.as_slice().windows(2).any(|w| w[0] == w[1])
         );
+    }
+
+    #[test]
+    fn try_mentions_matches_all_positions_and_stops_on_cancellation() {
+        let ann_prop = AnnotationProperty::new("http://ex.org/annProp");
+        let nested_prop = AnnotationProperty::new("http://ex.org/nestedProp");
+        let nested_val = Iri::new("http://ex.org/nestedVal").unwrap();
+        let dt = "http://ex.org/CustomDt";
+        let ax = Axiom::new(AxiomKind::AnnotationAssertion(
+            ann_prop.clone(),
+            AnnotationSubject::Iri(Iri::new("http://ex.org/subj").unwrap()),
+            AnnotationValue::Literal(Literal::typed("42", dt)),
+        ))
+        .annotated(Annotation {
+            property: nested_prop.clone(),
+            value: AnnotationValue::Iri(nested_val.clone()),
+            annotations: Default::default(),
+        });
+        for hit in [
+            "http://ex.org/annProp",
+            "http://ex.org/subj",
+            dt,
+            "http://ex.org/nestedProp",
+            "http://ex.org/nestedVal",
+        ] {
+            assert!(ax.mentions(hit), "expected mentions({hit}) to be true");
+        }
+        assert!(!ax.mentions("http://ex.org/absent"));
+
+        // Plain/xsd:string literals do not register xsd:string in signature/mentions.
+        let plain = Axiom::new(AxiomKind::AnnotationAssertion(
+            ann_prop,
+            AnnotationSubject::Iri(Iri::new("http://ex.org/subj").unwrap()),
+            AnnotationValue::Literal(Literal::simple("hello")),
+        ));
+        assert!(!plain.mentions(vocab::XSD_STRING));
+
+        // Large n-ary axiom stops immediately when `check` returns Err.
+        let huge = Axiom::disjoint_classes(
+            (0..500).map(|i| ClassExpression::Class(Class::new(format!("http://ex.org/C{i}")))),
+        );
+        let mut checks = 0usize;
+        let stopped = huge.try_mentions("http://ex.org/Missing", &mut || {
+            checks += 1;
+            if checks >= 3 { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(stopped, Err(()));
+        assert_eq!(checks, 3);
     }
 }

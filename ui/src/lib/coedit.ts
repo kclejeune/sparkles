@@ -108,6 +108,10 @@ export interface FrameEditGuardInput {
   selected: string | null;
   frameError: string | null;
   frameMissing: boolean;
+  /** Pre-deletion commit of a kept draft, when recovering across a remote entity deletion. */
+  mergeBase?: number | null;
+  /** True only when the frame is submitting a draft explicitly kept across a remote conflict. */
+  keptDraft?: boolean;
 }
 
 export interface CoeditRoomHandle {
@@ -416,19 +420,28 @@ export function commitAnnotationSave(
 
 /**
  * Decide whether the Workbench frame dispatcher may open `OntoPreview` for a frame edit.
- * A missing-entity 404 (`frameMissing: true`) is allowed through so a draft kept via
- * "Keep my draft" after a remote entity deletion reaches `OntoPreview` and the server's
- * structured `409 coedit-conflict` (`entity-removed-remotely`) flow; transport or server
- * load failures (`frameError` with `!frameMissing`) still block dispatch.
+ * A missing-entity 404 (`frameMissing: true`) is allowed through ONLY when recovering a
+ * draft kept across a remote deletion (`keptDraft: true` with a strictly older `mergeBase`),
+ * so the dry run reaches the server's structured `409 coedit-conflict` (`entity-removed-remotely`)
+ * flow. Freshly opened or discarded missing frames, as well as transport/server load failures
+ * (`frameError`), stay blocked.
  */
 export function canEditFrame(state: FrameEditGuardInput): boolean {
-  const loadError = state.frameError !== null && !state.frameMissing;
+  const deletedDraftRecovery =
+    state.frameMissing &&
+    Boolean(state.keptDraft) &&
+    state.mergeBase != null &&
+    state.frameCommit != null &&
+    state.mergeBase < state.frameCommit;
+  const blockedByError = state.frameError !== null && !deletedDraftRecovery;
+  const blockedByMissing = state.frameMissing && !deletedDraftRecovery;
   return !(
     state.readonly ||
     state.origin !== state.frameSource ||
     state.frameCommit !== state.summaryCommit ||
     state.frameFor !== state.selected ||
-    loadError
+    blockedByError ||
+    blockedByMissing
   );
 }
 

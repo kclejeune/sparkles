@@ -601,6 +601,8 @@ pub struct BranchSet {
     merges: parking_lot::RwLock<HashMap<uuid::Uuid, Vec<MergeRec>>>,
     /// listed branches whose directory is missing or unreadable
     broken: Mutex<HashSet<uuid::Uuid>>,
+    /// monotonic per-branch rename counters updated under `table` at each rename commit point
+    rename_epochs: parking_lot::RwLock<HashMap<uuid::Uuid, u64>>,
     /// a branch released its holds: upstream stores may collect
     pub(crate) unlinked: AtomicBool,
     /// the dataset's own store's current state, whose generation a linked branch shares
@@ -700,6 +702,7 @@ impl BranchSet {
             opening: Mutex::new(()),
             merges: Default::default(),
             broken: Default::default(),
+            rename_epochs: Default::default(),
             unlinked: AtomicBool::new(false),
             main_current: Default::default(),
             me: super::lifecycle::WeakLink::new(me.clone()),
@@ -805,6 +808,7 @@ impl BranchSet {
             opening: Mutex::new(()),
             merges: Default::default(),
             broken: Mutex::new(broken),
+            rename_epochs: Default::default(),
             unlinked: AtomicBool::new(false),
             main_current: Mutex::new(Weak::new()),
             me: super::lifecycle::WeakLink::new(me.clone()),
@@ -1469,6 +1473,26 @@ impl Store {
             Some(_) => self.branching.name.read().clone(),
             None => MAIN.to_string(),
         }
+    }
+
+    /// The current committed name and monotonic rename epoch of this store's branch,
+    /// read atomically from the branch table. Returns `None` if this branch is no longer
+    /// listed (deleted or retired) or if its owning dataset was closed. For `main`, returns
+    /// `Some(("main", 0))`.
+    pub fn branch_identity(&self) -> Option<(String, u64)> {
+        if self.branching.ident.is_none() {
+            return Some((MAIN.to_string(), 0));
+        }
+        let set = self.branching.set()?;
+        let t = set.table.lock();
+        let entry = t.by_id(self.dataset_id)?;
+        let epoch = set
+            .rename_epochs
+            .read()
+            .get(&self.dataset_id)
+            .copied()
+            .unwrap_or(0);
+        Some((entry.name.clone(), epoch))
     }
 
     /// The id of this store's branch: the dataset id for `main`.
@@ -3107,6 +3131,9 @@ impl Store {
             // the commit point
             set.save(&next)?;
             *t = next;
+            let mut epochs = set.rename_epochs.write();
+            let epoch = epochs.entry(id).or_insert(0);
+            *epoch = epoch.wrapping_add(1);
             id
         };
         self.failpoint("branch-rename-committed");

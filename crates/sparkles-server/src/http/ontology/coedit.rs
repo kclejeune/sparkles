@@ -282,15 +282,7 @@ struct HubInner {
     streams_by_principal: HashMap<String, usize>,
     /// the newest stream generation bound to each `(room, principal_id, session_id)`
     bindings: HashMap<(RoomKey, String, String), u64>,
-    /// rename generation for branches that currently have active rooms
-    branch_rename_gen: HashMap<uuid::Uuid, u64>,
     next_gen: u64,
-}
-
-fn cleanup_branch_rename_gen(inner: &mut HubInner, branch_id: uuid::Uuid) {
-    if !inner.rooms.keys().any(|k| k.branch_id == branch_id) {
-        inner.branch_rename_gen.remove(&branch_id);
-    }
 }
 
 fn count_up(map: &mut HashMap<String, usize>, key: &str) {
@@ -339,25 +331,6 @@ impl CoeditHub {
         *self.limits.write() = limits;
     }
 
-    /// Record that branch `branch_id` was renamed so any stream open on that branch
-    /// observes the change even if the branch is renamed back to its old name.
-    pub(crate) fn note_branch_renamed(&self, branch_id: uuid::Uuid) {
-        let mut inner = self.inner.lock();
-        if inner.rooms.keys().any(|k| k.branch_id == branch_id) {
-            let entry = inner.branch_rename_gen.entry(branch_id).or_insert(0);
-            *entry = entry.wrapping_add(1);
-        }
-    }
-
-    fn branch_rename_gen(&self, branch_id: uuid::Uuid) -> u64 {
-        self.inner
-            .lock()
-            .branch_rename_gen
-            .get(&branch_id)
-            .copied()
-            .unwrap_or(0)
-    }
-
     /// Prune expired sessions across all rooms and drop empty rooms with no active streams.
     fn prune_all(inner: &mut HubInner, ttl: Duration, now: Instant) {
         let keys: Vec<RoomKey> = inner.rooms.keys().cloned().collect();
@@ -386,7 +359,6 @@ impl CoeditHub {
         }
         if room.editors.is_empty() && room.active_streams == 0 {
             inner.rooms.remove(key);
-            cleanup_branch_rename_gen(inner, key.branch_id);
             false
         } else {
             true
@@ -571,7 +543,6 @@ impl CoeditHub {
         };
         if room.editors.is_empty() && room.active_streams == 0 {
             inner.rooms.remove(key);
-            cleanup_branch_rename_gen(inner, key.branch_id);
         }
         Ok((removed, editors))
     }
@@ -873,7 +844,6 @@ impl Drop for StreamGuard {
         }
         if room.editors.is_empty() && room.active_streams == 0 {
             inner.rooms.remove(&self.key);
-            cleanup_branch_rename_gen(inner, self.key.branch_id);
         }
     }
 }
@@ -1029,10 +999,19 @@ fn push_capped<'a>(
         if (scanned & 63) == 1 && check_stop() {
             return false;
         }
-        if let Some(iri) = entity
-            && !ax.mentions(iri)
-        {
-            continue;
+        if let Some(iri) = entity {
+            match ax.try_mentions(iri, &mut || {
+                if check_stop() {
+                    Err(DeltaStop::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(DeltaStop::Cancelled) => return false,
+                Err(DeltaStop::Truncated) => unreachable!(),
+            }
         }
         if check_stop() {
             return false;
@@ -1128,8 +1107,8 @@ fn graph_term(graph: &GraphRef) -> ApiResult<Option<oxrdf::Term>> {
 }
 
 /// Verify that `p` can read `graph` on `ds` through `Endpoint::Query`, qualifying `p`
-/// against the store's current branch name so a racing branch rename cannot reuse stale
-/// branch grants.
+/// against the branch table's current committed branch name and capturing its monotonic
+/// rename epoch atomically so a racing branch rename cannot reuse stale branch grants.
 fn check_graph_read(
     p: &Principal,
     ds: &Dataset,
@@ -1137,9 +1116,16 @@ fn check_graph_read(
 ) -> ApiResult<(
     Principal,
     String,
+    u64,
     Option<Arc<sparkles::access::GraphAccess>>,
 )> {
-    let branch_name = ds.store.branch_name();
+    let Some((branch_name, branch_rename_gen)) = ds.store.branch_identity() else {
+        return Err(err_code(
+            StatusCode::NOT_FOUND,
+            "no-such-branch",
+            "branch no longer exists",
+        ));
+    };
     let p = p.clone().on_branch(Some(&branch_name));
     if p.kind != Kind::Local && !p.can_at(&ds.name, Endpoint::Query, Level::Read) {
         return Err(err_code(
@@ -1159,7 +1145,7 @@ fn check_graph_read(
             "caller does not have read access to the requested graph",
         ));
     }
-    Ok((p, branch_name, view))
+    Ok((p, branch_name, branch_rename_gen, view))
 }
 
 /// Verify that `p` can write to `graph` on `ds` through `Endpoint::Update`.
@@ -1230,7 +1216,7 @@ pub(in crate::http) async fn presence_get(
     let params = Params::from_query(&uri);
     let entity = query_entity(&params)?;
     let graph = query_graph(&params)?;
-    let (_, branch_name, _) = check_graph_read(&p, &ds, &graph)?;
+    let (_, branch_name, _, _) = check_graph_read(&p, &ds, &graph)?;
     let key = RoomKey::new(&ds, &graph, &entity);
     let (editors, ttl_seconds) = st.coedit.list(&key);
     Ok(Json(json!({
@@ -1289,7 +1275,7 @@ pub(in crate::http) async fn presence_post(
         Some(_) => return Err(bad("mode must be viewing or editing")),
     };
 
-    let (p, branch_name, _) = check_graph_read(&p, &ds, &graph)?;
+    let (p, branch_name, _, _) = check_graph_read(&p, &ds, &graph)?;
     if mode == PresenceMode::Editing {
         check_graph_write(&st, &p, &ds, &graph)?;
     }
@@ -1335,7 +1321,7 @@ pub(in crate::http) async fn presence_delete(
             .ok_or_else(|| bad("sessionId names the session to remove"))?,
     )?;
     let graph = query_graph(&params)?;
-    let (p, _, _) = check_graph_read(&p, &ds, &graph)?;
+    let (p, _, _, _) = check_graph_read(&p, &ds, &graph)?;
     let key = RoomKey::new(&ds, &graph, &entity);
     let principal_id = principal_identity(&p);
     let is_admin = p.kind == Kind::Local || p.level(&ds.name) == Some(Level::Admin);
@@ -1407,11 +1393,15 @@ impl CoeditStream {
         }
         // A branch rename changes which branch-scoped grants apply and invalidates the
         // branch name carried by this stream; deletion or recreation changes the branch
-        // table entry. Fail closed with `access-changed` so callers reconnect and
-        // re-authorize under the current branch name.
-        if self.ds.store.branch_name() != self.branch_name
+        // table entry. Checking the branch table's committed `(name, rename_epoch)` closes
+        // rename-and-rename-back races even when the initiating request is cancelled.
+        let Some((live_name, live_gen)) = self.ds.store.branch_identity() else {
+            return false;
+        };
+        if live_name != self.branch_name
+            || live_gen != self.branch_rename_gen
+            || self.ds.store.branch_name() != self.branch_name
             || self.ds.branch_name() != self.branch_name
-            || self.st.coedit.branch_rename_gen(self.key.branch_id) != self.branch_rename_gen
         {
             return false;
         }
@@ -1615,8 +1605,14 @@ impl CoeditStream {
                 .diff(&req, &At::Commit(from), &At::Commit(to), true, &opts)
                 .ok()?;
             let r = Renderer::new(ds.store.prefixes());
-            let mut check_stop =
-                || cancel_post.load(Ordering::Relaxed) || Instant::now() >= deadline;
+            let mut check_ticks = 0usize;
+            let mut check_stop = || {
+                if cancel_post.load(Ordering::Relaxed) {
+                    return true;
+                }
+                check_ticks = check_ticks.wrapping_add(1);
+                (check_ticks & 63) == 1 && Instant::now() >= deadline
+            };
             let (delta, _) = build_delta_checked(
                 d.added.iter().map(|c| &c.axiom),
                 d.removed.iter().map(|c| &c.axiom),
@@ -1668,7 +1664,7 @@ pub(in crate::http) async fn stream(
         None | Some("") => None,
         Some(s) => Some(validate_session_id(s)?),
     };
-    let (p, branch_name, view) = check_graph_read(&p, &ds, &graph)?;
+    let (p, branch_name, branch_rename_gen, view) = check_graph_read(&p, &ds, &graph)?;
     let restricted = view.as_ref().is_some_and(|v| !v.reads_everything());
     let (managed_gen, evidence_key) = if restricted {
         ds.store.snapshot().evidence_visibility_stamp()
@@ -1680,7 +1676,6 @@ pub(in crate::http) async fn stream(
     let (guard, rx, editors, ttl_seconds) =
         st.coedit
             .subscribe(key.clone(), principal_identity(&p), bound_session)?;
-    let branch_rename_gen = st.coedit.branch_rename_gen(key.branch_id);
     let head = ds.store.snapshot().commit;
     let dataset_name = ds.name.clone();
     let initial = Event::default().event("presence").data(
@@ -1878,6 +1873,89 @@ fn index_remote_added<'a>(
     Ok(by_kind)
 }
 
+fn collect_axioms_polled<T>(
+    items: impl IntoIterator<Item = T>,
+    mut extract: impl FnMut(T) -> Axiom,
+    check: &mut impl FnMut() -> std::result::Result<(), MergePlanError>,
+) -> std::result::Result<Vec<Axiom>, MergePlanError> {
+    let iter = items.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut out = Vec::with_capacity(lower);
+    for item in iter {
+        check()?;
+        out.push(extract(item));
+    }
+    Ok(out)
+}
+
+/// Find local additions whose axiom core was added concurrently with different annotations,
+/// polling `check` in both the outer loop and the inner scan over matching remote additions.
+fn remote_added_conflicts<'a>(
+    by_kind: &HashMap<&'a AxiomKind, Vec<&'a Axiom>>,
+    local_add: &'a [Axiom],
+    check: &mut impl FnMut() -> std::result::Result<(), MergePlanError>,
+) -> std::result::Result<Vec<&'a Axiom>, MergePlanError> {
+    let mut out = Vec::new();
+    for ax in local_add {
+        check()?;
+        if let Some(rems) = by_kind.get(&ax.kind) {
+            for rem in rems {
+                check()?;
+                if rem.annotations != ax.annotations {
+                    out.push(ax);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Find remotely removed entity declarations touched by the local edit (without being
+/// re-declared), polling `check` across the outer scan, inner local-addition scan, and
+/// inside each local axiom's `try_mentions` walk.
+fn remote_removed_declaration_conflicts<'a>(
+    remote_removed: &'a [Axiom],
+    local_add: &[Axiom],
+    local_redeclared: &HashSet<&str>,
+    entity_hint: Option<&str>,
+    check: &mut impl FnMut() -> std::result::Result<(), MergePlanError>,
+) -> std::result::Result<Vec<(&'a Axiom, &'a str)>, MergePlanError> {
+    let mut out = Vec::new();
+    for rem in remote_removed {
+        check()?;
+        if let AxiomKind::Declaration(e) = &rem.kind {
+            let iri = e.iri().as_str();
+            if local_redeclared.contains(iri) {
+                continue;
+            }
+            let mut touched = entity_hint == Some(iri);
+            if !touched {
+                for ax in local_add {
+                    check()?;
+                    if ax.try_mentions(iri, check)? {
+                        touched = true;
+                        break;
+                    }
+                }
+            }
+            if touched {
+                out.push((rem, iri));
+            }
+        }
+    }
+    Ok(out)
+}
+
+enum ShownDiff {
+    None,
+    SameAsDetect,
+    Separate {
+        added: Vec<Axiom>,
+        removed: Vec<Axiom>,
+    },
+}
+
 /// Plan a concurrent axiom-level merge before the writer lock is taken.
 ///
 /// Reads the published head (`checked_head`) and compares `base_commit` with it over the
@@ -1955,31 +2033,39 @@ pub(super) fn plan_concurrent_merge(
     };
     let at_base = open_at(base_commit).map_err(unavailable)?;
     let at_head = open_at(head_commit).map_err(MergePlanError::Store)?;
+    let mut poll_ticks = 0usize;
+    let mut poll_step = || -> std::result::Result<(), MergePlanError> {
+        if detect
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(MergePlanError::Store(Error::Cancelled));
+        }
+        poll_ticks = poll_ticks.wrapping_add(1);
+        if (poll_ticks & 63) == 1 && detect.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(MergePlanError::Store(Error::Timeout));
+        }
+        Ok(())
+    };
     poll(detect)?;
     let diff = diff_with(detect).map_err(unavailable)?;
-    let remote_added: Vec<Axiom> = diff.added.into_iter().map(|c| c.axiom).collect();
-    let remote_removed: Vec<Axiom> = diff.removed.into_iter().map(|c| c.axiom).collect();
+    let remote_added = collect_axioms_polled(diff.added, |c| c.axiom, &mut poll_step)?;
+    let remote_removed = collect_axioms_polled(diff.removed, |c| c.axiom, &mut poll_step)?;
     poll(detect)?;
 
-    // what the caller's diff view shows of the remote change
-    let shown: Option<(Vec<Axiom>, Vec<Axiom>)> = match show {
-        None => None,
-        Some(o) if same_view(o, detect) => Some((remote_added.clone(), remote_removed.clone())),
+    // What the caller's diff view shows of the remote change. The same-view path borrows
+    // the detect diff directly and avoids cloning both remote axiom lists.
+    let shown = match show {
+        None => ShownDiff::None,
+        Some(o) if same_view(o, detect) => ShownDiff::SameAsDetect,
         Some(o) => {
             let d = diff_with(o).map_err(unavailable)?;
-            Some((
-                d.added.into_iter().map(|c| c.axiom).collect(),
-                d.removed.into_iter().map(|c| c.axiom).collect(),
-            ))
+            let added = collect_axioms_polled(d.added, |c| c.axiom, &mut poll_step)?;
+            let removed = collect_axioms_polled(d.removed, |c| c.axiom, &mut poll_step)?;
+            ShownDiff::Separate { added, removed }
         }
     };
-    let mut visible: HashSet<&Axiom> = HashSet::new();
-    if let Some((a, r)) = &shown {
-        for ax in a.iter().chain(r.iter()) {
-            poll(detect)?;
-            visible.insert(ax);
-        }
-    }
 
     let r = Renderer::new(ds.store.prefixes());
     let render = |ax: &Axiom| {
@@ -1990,34 +2076,38 @@ pub(super) fn plan_concurrent_merge(
     };
     let mut conflicts: Vec<MergeConflict> = Vec::new();
 
-    // 1. Local removal of an axiom that was present at the base and is gone at the head.
-    //    An axiom absent at both stays an ordinary `absent` outcome of the write.
-    for ax in &edit.remove {
-        poll(detect)?;
-        let was = at_base.contains_axiom(ax).map_err(MergePlanError::Store)?;
-        let is = at_head.contains_axiom(ax).map_err(MergePlanError::Store)?;
-        if was && !is {
-            let (axiom, ofn) = render(ax);
-            conflicts.push(MergeConflict {
-                kind: "axiom-removed-remotely",
-                message: format!(
-                    "a concurrent commit removed or modified this axiom: {}",
-                    ofn.as_deref().unwrap_or_default()
-                ),
-                axiom,
-                ofn,
-            });
+    {
+        let mut visible_removed: HashSet<&Axiom> = HashSet::new();
+        if let ShownDiff::Separate { removed, .. } = &shown {
+            for ax in removed {
+                poll_step()?;
+                visible_removed.insert(ax);
+            }
         }
-    }
 
-    // 2. Local addition whose axiom core a concurrent commit added with other annotations.
-    let by_kind = index_remote_added(&remote_added, detect)?;
-    for ax in &edit.add {
-        poll(detect)?;
-        if by_kind
-            .get(&ax.kind)
-            .is_some_and(|rems| rems.iter().any(|rem| rem.annotations != ax.annotations))
-        {
+        // 1. Local removal of an axiom that was present at the base and is gone at the head.
+        //    An axiom absent at both stays an ordinary `absent` outcome of the write.
+        for ax in &edit.remove {
+            poll(detect)?;
+            let was = at_base.contains_axiom(ax).map_err(MergePlanError::Store)?;
+            let is = at_head.contains_axiom(ax).map_err(MergePlanError::Store)?;
+            if was && !is {
+                let (axiom, ofn) = render(ax);
+                conflicts.push(MergeConflict {
+                    kind: "axiom-removed-remotely",
+                    message: format!(
+                        "a concurrent commit removed or modified this axiom: {}",
+                        ofn.as_deref().unwrap_or_default()
+                    ),
+                    axiom,
+                    ofn,
+                });
+            }
+        }
+
+        // 2. Local addition whose axiom core a concurrent commit added with other annotations.
+        let by_kind = index_remote_added(&remote_added, detect)?;
+        for ax in remote_added_conflicts(&by_kind, &edit.add, &mut poll_step)? {
             let (axiom, ofn) = render(ax);
             conflicts.push(MergeConflict {
                 kind: "axiom-modified-remotely",
@@ -2029,35 +2119,35 @@ pub(super) fn plan_concurrent_merge(
                 ofn,
             });
         }
-    }
 
-    // 3. Remote removal of an entity declaration while the local edit adds axioms about
-    //    it, unless the local edit declares it again.
-    let mut local_redeclared: HashSet<&str> = HashSet::new();
-    for ax in &edit.add {
-        poll(detect)?;
-        if let AxiomKind::Declaration(e) = &ax.kind {
-            local_redeclared.insert(e.iri().as_str());
-        }
-    }
-    for rem in &remote_removed {
-        poll(detect)?;
-        if let AxiomKind::Declaration(e) = &rem.kind {
-            let iri = e.iri().as_str();
-            let touched = entity_hint == Some(iri) || edit.add.iter().any(|ax| ax.mentions(iri));
-            if touched && !local_redeclared.contains(iri) {
-                let (axiom, ofn) = if visible.contains(rem) {
-                    render(rem)
-                } else {
-                    (None, None)
-                };
-                conflicts.push(MergeConflict {
-                    kind: "entity-removed-remotely",
-                    axiom,
-                    ofn,
-                    message: format!("entity <{iri}> was removed by a concurrent commit"),
-                });
+        // 3. Remote removal of an entity declaration while the local edit adds axioms about
+        //    it, unless the local edit declares it again.
+        let mut local_redeclared: HashSet<&str> = HashSet::new();
+        for ax in &edit.add {
+            poll_step()?;
+            if let AxiomKind::Declaration(e) = &ax.kind {
+                local_redeclared.insert(e.iri().as_str());
             }
+        }
+        for (rem, iri) in remote_removed_declaration_conflicts(
+            &remote_removed,
+            &edit.add,
+            &local_redeclared,
+            entity_hint,
+            &mut poll_step,
+        )? {
+            let can_show = match &shown {
+                ShownDiff::None => false,
+                ShownDiff::SameAsDetect => true,
+                ShownDiff::Separate { .. } => visible_removed.contains(rem),
+            };
+            let (axiom, ofn) = if can_show { render(rem) } else { (None, None) };
+            conflicts.push(MergeConflict {
+                kind: "entity-removed-remotely",
+                axiom,
+                ofn,
+                message: format!("entity <{iri}> was removed by a concurrent commit"),
+            });
         }
     }
 
@@ -2068,8 +2158,12 @@ pub(super) fn plan_concurrent_merge(
     let mut pick = |axioms: Vec<Axiom>| -> std::result::Result<Vec<Axiom>, MergePlanError> {
         let mut out: Vec<Axiom> = Vec::new();
         for a in axioms {
-            poll(detect)?;
-            if entity_hint.is_none_or(|iri| a.mentions(iri)) {
+            poll_step()?;
+            let mentions = match entity_hint {
+                None => true,
+                Some(iri) => a.try_mentions(iri, &mut poll_step)?,
+            };
+            if mentions {
                 if out.len() >= max_axioms {
                     truncated = true;
                     break;
@@ -2079,7 +2173,11 @@ pub(super) fn plan_concurrent_merge(
         }
         Ok(out)
     };
-    let (shown_added, shown_removed) = shown.unwrap_or_default();
+    let (shown_added, shown_removed) = match shown {
+        ShownDiff::None => (Vec::new(), Vec::new()),
+        ShownDiff::SameAsDetect => (remote_added, remote_removed),
+        ShownDiff::Separate { added, removed } => (added, removed),
+    };
     let remote_added = pick(shown_added)?;
     let remote_removed = pick(shown_removed)?;
 

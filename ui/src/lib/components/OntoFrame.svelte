@@ -84,7 +84,13 @@
       as: ParseAs,
     ) => Promise<{ ok: true; parsed: Parsed } | { ok: false; problem: ManchesterProblem }>;
     /** Return `false` if the parent rejected the edit so the frame keeps its open draft. */
-    onedit: (op: Op, label: string, source: string, mergeBase?: number | null) => boolean | void;
+    onedit: (
+      op: Op,
+      label: string,
+      source: string,
+      mergeBase?: number | null,
+      keptDraft?: boolean,
+    ) => boolean | void;
     onopen: (iri: string) => void;
     /** Notify parent when local unsaved draft state changes (for co-editing presence). */
     ondraftchange?: (drafting: boolean) => void;
@@ -111,7 +117,12 @@
     kindChanged: boolean;
   } | null>(null);
   const frame = $derived(buildFrame(acceptedKind, iri, acceptedItems));
-  const readonly = $derived(parentReadonly || remoteConflict !== null || source !== acceptedSource);
+  const readonly = $derived(
+    parentReadonly ||
+      remoteConflict !== null ||
+      source !== acceptedSource ||
+      (entityMissing && !retainedDraft),
+  );
   const label = $derived(name(iri));
   const chars = $derived(characteristicsOf(iri, acceptedItems));
   /** The axiom rows whose annotations are open, by section and row. */
@@ -229,9 +240,10 @@
   }
   function rebaseDraftOnLatest() {
     const nextItems = retainDraftRows(acceptedItems, items, activeDraftOfns);
+    const hasOlderBase = acceptedCommit != null && commit != null && acceptedCommit < commit;
     retainedDraft =
       nextItems.length > items.length ||
-      entityMissing ||
+      (entityMissing && hasOlderBase) ||
       acceptedKind !== kind ||
       acceptedCommit !== commit;
     acceptedItems = nextItems;
@@ -258,7 +270,7 @@
   }
   function dispatch(op: Op, title: string, origin = acceptedSource): boolean {
     if (!alive || readonly || origin !== source || origin !== acceptedSource) return false;
-    return onedit(op, title, origin, acceptedCommit) !== false;
+    return onedit(op, title, origin, acceptedCommit, retainedDraft) !== false;
   }
 
   const show = (x: unknown) => manchester(x, name, prefixes);

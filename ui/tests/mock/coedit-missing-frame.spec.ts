@@ -1,0 +1,152 @@
+import { expect, test } from '@playwright/test';
+
+const UNI = 'http://example.org/uni#';
+test.describe.configure({ timeout: 60_000 });
+
+test('a directly opened missing entity frame is read-only and blocks new edits', async ({
+  page,
+  request,
+}) => {
+  const branch = 'coedit-missing-fresh';
+  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  await page.goto(
+    `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'DoesNotExist')}`,
+  );
+  await expect(page.getByText('The ontology neither declares nor uses this IRI.')).toBeVisible();
+  const frame = page.locator('.frame[data-iri]');
+  await expect(frame).toHaveAttribute('data-iri', UNI + 'DoesNotExist');
+  await expect(frame.getByRole('button', { name: 'Add annotation', exact: true })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: 'Add', exact: true })).toHaveCount(0);
+});
+
+test('discarding a draft after remote entity deletion leaves the missing frame read-only', async ({
+  page,
+  request,
+}) => {
+  const branch = 'coedit-missing-discard';
+  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  await page.goto(
+    `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
+  );
+  const frame = page.locator('.frame[data-iri]');
+  await expect(frame).toContainText('Employee');
+  await expect(page.getByText('Following changes')).toBeVisible();
+
+  await frame.getByRole('button', { name: 'Add annotation', exact: true }).first().click();
+  const form = frame.getByRole('form', { name: /^Annotation of / });
+  await form.getByRole('combobox', { name: 'Property', exact: true }).fill('rdfs:comment');
+  await form.getByRole('textbox', { name: 'Value', exact: true }).fill('Discard after deletion');
+
+  const posts: string[] = [];
+  page.on('request', (r) => {
+    if (r.method() === 'POST' && /\/axioms(?:\?|$)/.test(r.url())) posts.push(r.url());
+  });
+
+  const del = await request.delete(
+    `/$/ontology/uni/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
+  );
+  expect(del.ok(), await del.text()).toBe(true);
+
+  await expect(frame.locator('[data-coedit-conflict]')).toContainText(
+    'another editor removed this entity while you have an unsaved draft',
+  );
+  await frame.getByRole('button', { name: 'Accept remote and discard draft', exact: true }).click();
+  await expect(form).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: 'Add annotation', exact: true })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: 'Add', exact: true })).toHaveCount(0);
+  expect(posts).toEqual([]);
+});
+
+test('keeping a draft across remote entity deletion reaches OntoPreview conflict flow then locks the missing frame', async ({
+  page,
+  request,
+}) => {
+  const branch = 'coedit-missing-keep';
+  expect((await request.post('/$/branches/uni', { data: { name: branch } })).ok()).toBe(true);
+  const beforeSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const preDeleteCommit: number = beforeSummary.commit;
+
+  await page.goto(
+    `/ui/workbench/ontology?ds=uni&branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
+  );
+  const frame = page.locator('.frame[data-iri]');
+  await expect(frame).toContainText('Employee');
+  await expect(page.getByText('Following changes')).toBeVisible();
+
+  await frame.getByRole('button', { name: 'Add annotation', exact: true }).first().click();
+  const form = frame.getByRole('form', { name: /^Annotation of / });
+  await form.getByRole('combobox', { name: 'Property', exact: true }).fill('rdfs:comment');
+  await form
+    .getByRole('textbox', { name: 'Value', exact: true })
+    .fill('Recover across remote deletion');
+
+  const del = await request.delete(
+    `/$/ontology/uni/entity?branch=${branch}&iri=${encodeURIComponent(UNI + 'Professor')}`,
+  );
+  expect(del.ok(), await del.text()).toBe(true);
+  const afterSummary = await (await request.get(`/$/ontology/uni?branch=${branch}`)).json();
+  const postDeleteCommit: number = afterSummary.commit;
+  expect(postDeleteCommit).toBeGreaterThan(preDeleteCommit);
+
+  const conflictBox = frame.locator('[data-coedit-conflict]');
+  await expect(conflictBox).toContainText(
+    'another editor removed this entity while you have an unsaved draft',
+  );
+
+  const seenRequests: {
+    url: string;
+    body: { merge?: boolean; ifHead?: number; entity?: string };
+  }[] = [];
+  await page.route('**/$/ontology/uni/axioms?*', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const url = route.request().url();
+    const body = route.request().postDataJSON() as {
+      merge?: boolean;
+      ifHead?: number;
+      entity?: string;
+    };
+    seenRequests.push({ url, body });
+    await route.fulfill({
+      status: 409,
+      contentType: 'application/json',
+      json: {
+        error: `concurrent edit conflict between commit ${preDeleteCommit} and commit ${postDeleteCommit}`,
+        code: 'coedit-conflict',
+        baseCommit: preDeleteCommit,
+        headCommit: postDeleteCommit,
+        conflicts: [
+          {
+            kind: 'entity-removed-remotely',
+            message: `entity <${UNI}Professor> was removed by a concurrent commit`,
+          },
+        ],
+        remoteAdded: [],
+        remoteRemoved: [],
+        remoteTruncated: false,
+      },
+    });
+  });
+
+  await frame
+    .getByRole('button', { name: `Keep my draft on commit ${postDeleteCommit}`, exact: true })
+    .click();
+  await expect(conflictBox).toHaveCount(0);
+  await form.getByRole('button', { name: 'Preview', exact: true }).click();
+
+  await expect.poll(() => seenRequests.length).toBe(1);
+  const reqUrl = new URL(seenRequests[0].url);
+  expect(reqUrl.searchParams.get('dryRun')).toBe('true');
+  expect(seenRequests[0].body.merge).toBe(true);
+  expect(seenRequests[0].body.ifHead).toBe(preDeleteCommit);
+  expect(seenRequests[0].body.entity).toBe(UNI + 'Professor');
+
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText(`entity <${UNI}Professor> was removed by a concurrent commit`);
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  // After the kept draft is submitted and cleared, the missing frame must stay read-only.
+  await expect(frame.getByRole('button', { name: 'Add annotation', exact: true })).toHaveCount(0);
+  await expect(frame.getByRole('button', { name: 'Add', exact: true })).toHaveCount(0);
+});
