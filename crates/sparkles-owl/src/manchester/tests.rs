@@ -1007,3 +1007,106 @@ fn lookahead_uses_borrowed_prefix_components_across_hash_boundaries() {
     );
     assert!(used_big >= dt_long.len());
 }
+
+#[test]
+fn parse_with_stops_during_lex_parse_and_before_return() {
+    let mut v = Vocabulary::new([("ex", "http://ex.org/")]);
+    for i in 0..80 {
+        let iri = format!("http://ex.org/ns{i}/Dup");
+        v.add_entity(Entity::Class(Class::new(&iri)));
+        v.add_label(&iri, &format!("Label {i}"));
+    }
+    v.add_entity(Entity::Class(Class::new("http://ex.org/A")));
+
+    // 1) Stop during lexing of a long token stream
+    let long_expr = (0..120).map(|_| "A").collect::<Vec<_>>().join(" and ");
+    let mut lex_checks = 0usize;
+    let err = parse_with(
+        &long_expr,
+        What::ClassExpression,
+        &v,
+        || {
+            lex_checks += 1;
+            if lex_checks == 2 {
+                Err("stopped-in-lex")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-lex");
+
+    // 2) Stop during ambiguity candidate materialization (never masks stop behind parse error)
+    let mut amb_checks = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || {
+            amb_checks += 1;
+            // After lex checks (2) + whole (1) + resolve (1), trip during candidate loop
+            if amb_checks >= 5 {
+                Err("stopped-in-ambiguity")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-ambiguity");
+
+    // 3) Memory admission refusal during ambiguity candidate materialization
+    let mut admitted = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || Ok(()),
+        |bytes| {
+            admitted += bytes;
+            if admitted > 1024 {
+                Err("memory-exceeded")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "memory-exceeded");
+
+    // 4) Stop check right before returning success
+    let mut final_checks = 0usize;
+    let mut total_checks = 0usize;
+    parse_with(
+        "A",
+        What::ClassExpression,
+        &v,
+        || {
+            total_checks += 1;
+            Ok::<(), ()>(())
+        },
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(total_checks >= 4);
+    let err = parse_with(
+        "A",
+        What::ClassExpression,
+        &v,
+        || {
+            final_checks += 1;
+            if final_checks == total_checks {
+                Err("stopped-before-return")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-before-return");
+}

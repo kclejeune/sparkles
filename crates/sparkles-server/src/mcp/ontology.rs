@@ -94,14 +94,15 @@ fn expand_iri(s: &str, prefix_map: &BTreeMap<String, String>) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
-/// The ontology the shared read arguments name, including the dataset's configured
-/// import map and matching vocabulary-resource targets (spec U12, import resolution).
+/// The ontology the shared read arguments name, optionally including the dataset's
+/// configured import map and matching vocabulary-resource targets (spec U12).
 fn ontology_request(
     st: &crate::state::AppState,
     ds: &std::sync::Arc<crate::state::Dataset>,
     graph: &Option<Value>,
     imports: Option<bool>,
     mode: Option<&str>,
+    include_import_targets: bool,
 ) -> Result<OntologyRequest, ToolError> {
     let mut req = OntologyRequest::default();
     match graph {
@@ -132,7 +133,9 @@ fn ontology_request(
         req.mode = owl::Mode::parse(m)
             .ok_or_else(|| ToolError::bad_argument("mode: lenient or strict"))?;
     }
-    req.import_targets = crate::http::ontology::import_targets(st, ds);
+    if include_import_targets {
+        req.import_targets = crate::http::ontology::import_targets(st, ds);
+    }
     Ok(req)
 }
 
@@ -141,13 +144,41 @@ fn request(
     st: &crate::state::AppState,
     ds: &std::sync::Arc<crate::state::Dataset>,
     a: &Args,
+    include_import_targets: bool,
 ) -> Result<OntologyRequest, ToolError> {
-    ontology_request(st, ds, &a.graph, a.imports, a.mode.as_deref())
+    ontology_request(
+        st,
+        ds,
+        &a.graph,
+        a.imports,
+        a.mode.as_deref(),
+        include_import_targets,
+    )
 }
 
-/// Cap a `ManchesterFailure` tool error (text + structured metadata) to `max_bytes`
-/// while preserving `reason`, UTF-16 `start`/`end` offsets, and as many `candidates`
-/// as fit.
+/// Truncate `s` on a UTF-8 character boundary so its JSON-encoded string bytes (excluding
+/// quotes) are at most `max_json_bytes`.
+fn truncate_for_json_bytes(s: &str, max_json_bytes: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let escaped_len = match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        if used.saturating_add(escaped_len) > max_json_bytes {
+            break;
+        }
+        used += escaped_len;
+        out.push(ch);
+    }
+    out
+}
+
+/// Cap a `ManchesterFailure` tool error (JSON-encoded text + structured metadata) to
+/// `max_bytes` while preserving `reason`, UTF-16 `start`/`end` offsets, and as many
+/// `candidates` as fit.
 fn bounded_manchester_error(
     f: &onto::dl_query::ManchesterFailure,
     raw_message: &str,
@@ -155,10 +186,12 @@ fn bounded_manchester_error(
 ) -> ToolError {
     let full = f.json();
     let full_err = ToolError::new("invalid-manchester", 400, raw_message).data(full.clone());
-    let fits = |err: &ToolError| {
+    let encoded_size = |err: &ToolError| {
+        let text_len = serde_json::to_vec(&err.text()).map_or(usize::MAX, |v| v.len());
         let meta_len = serde_json::to_vec(&err.meta()).map_or(usize::MAX, |v| v.len());
-        err.text().len().saturating_add(meta_len) <= max_bytes
+        text_len.saturating_add(meta_len)
     };
+    let fits = |err: &ToolError| encoded_size(err) <= max_bytes;
     if fits(&full_err) {
         return full_err;
     }
@@ -172,23 +205,9 @@ fn bounded_manchester_error(
         .unwrap_or("syntax");
     let start = full.get("start").and_then(Value::as_u64).unwrap_or(0);
     let end = full.get("end").and_then(Value::as_u64).unwrap_or(start);
-    let short_msg = if total_candidates > 0 {
-        format!("ambiguous Manchester name ({total_candidates} candidates) at {start}..{end}")
-    } else {
-        let limit = max_bytes / 6;
-        if raw_message.len() <= limit {
-            raw_message.to_string()
-        } else {
-            let mut cut = limit;
-            while cut > 0 && !raw_message.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            format!("{}…", &raw_message[..cut])
-        }
-    };
-    let make = |cands: Vec<Value>, truncated: bool| {
+    let make_with_msg = |msg: &str, cands: Vec<Value>, truncated: bool| {
         let mut d = json!({
-            "error": short_msg,
+            "error": msg,
             "code": "invalid-manchester",
             "reason": reason,
             "start": start,
@@ -201,25 +220,70 @@ fn bounded_manchester_error(
                 d["candidatesTruncated"] = json!(true);
             }
         }
-        ToolError::new("invalid-manchester", 400, short_msg.clone()).data(d)
+        ToolError::new("invalid-manchester", 400, msg).data(d)
     };
-    if let Some(all) = full.get("candidates").and_then(Value::as_array) {
-        let mut kept = Vec::new();
-        for c in all {
-            kept.push(c.clone());
-            let truncated = kept.len() < total_candidates;
-            if !fits(&make(kept.clone(), truncated)) {
-                kept.pop();
-                break;
+    let fixed_msg = if total_candidates > 0 {
+        if reason == "kind" {
+            format!(
+                "wrong Manchester entity kind ({total_candidates} candidates) at {start}..{end}"
+            )
+        } else {
+            format!("ambiguous Manchester name ({total_candidates} candidates) at {start}..{end}")
+        }
+    } else {
+        format!("invalid Manchester {reason} at {start}..{end}")
+    };
+    let short_msg = if total_candidates > 0 {
+        fixed_msg.clone()
+    } else {
+        // Measure the fixed overhead with an empty message; the message appears twice
+        // (once in `err.text()` and once in `data.error`), so each copy gets half of
+        // the remaining JSON-encoded byte budget (minus room for `…`).
+        let base_len = encoded_size(&make_with_msg("", Vec::new(), false));
+        let per_copy = max_bytes.saturating_sub(base_len) / 2;
+        if per_copy <= 3 {
+            fixed_msg.clone()
+        } else {
+            let truncated = truncate_for_json_bytes(raw_message, per_copy.saturating_sub(3));
+            let candidate_msg = if truncated.len() < raw_message.len() {
+                format!("{truncated}…")
+            } else {
+                truncated
+            };
+            if fits(&make_with_msg(&candidate_msg, Vec::new(), false)) {
+                candidate_msg
+            } else {
+                fixed_msg.clone()
             }
         }
+    };
+    if let Some(all) = full.get("candidates").and_then(Value::as_array) {
+        // Size candidates incrementally against the truncated base envelope so we do not
+        // re-clone and re-serialize the prefix on every candidate.
+        let base_truncated = encoded_size(&make_with_msg(&short_msg, Vec::new(), true));
+        let mut used = base_truncated;
+        let mut kept = Vec::new();
+        for c in all {
+            let c_len = serde_json::to_vec(c).map_or(usize::MAX, |v| v.len());
+            let extra = c_len.saturating_add(usize::from(!kept.is_empty()));
+            if used.saturating_add(extra) > max_bytes {
+                break;
+            }
+            used = used.saturating_add(extra);
+            kept.push(c.clone());
+        }
         let truncated = kept.len() < total_candidates;
-        let candidate_err = make(kept, truncated);
+        let candidate_err = make_with_msg(&short_msg, kept, truncated);
         if fits(&candidate_err) {
             return candidate_err;
         }
     }
-    make(Vec::new(), total_candidates > 0)
+    let fallback = make_with_msg(&short_msg, Vec::new(), total_candidates > 0);
+    if fits(&fallback) {
+        fallback
+    } else {
+        make_with_msg(&fixed_msg, Vec::new(), total_candidates > 0)
+    }
 }
 
 /// Map ontology handle errors to structured MCP tool errors, preserving bounded
@@ -416,15 +480,17 @@ impl Tools<'_> {
         let a: Args = parse(args)?;
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
-        let req = request(&self.server.state, &ds, &a)?;
+        let editing = a.add.as_ref().is_some_and(|v| !v.is_empty())
+            || a.remove.as_ref().is_some_and(|v| !v.is_empty());
+        // Preserve existing axiom-edit semantics: configured import maps resolve on
+        // read-only listings, not on `ontology_axioms` edits.
+        let req = request(&self.server.state, &ds, &a, !editing)?;
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let renderer = Renderer::new(prefix_map.clone());
         let deadline = self.call.arrived + timeout;
-        let editing = a.add.as_ref().is_some_and(|v| !v.is_empty())
-            || a.remove.as_ref().is_some_and(|v| !v.is_empty());
         if !editing {
             if a.target.is_some()
                 || a.declare.is_some()
@@ -785,6 +851,7 @@ impl Tools<'_> {
             &a.graph,
             a.imports,
             a.mode.as_deref(),
+            true,
         )?;
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
@@ -913,8 +980,27 @@ impl Tools<'_> {
 
         let t0 = Instant::now();
         let elapsed = || (t0.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0;
+        // Pre-reserve compact write-receipt headroom in the request's retained budget
+        // before committing a taxonomy write, so a request whose memory limit or control
+        // state cannot even deliver a compact receipt refuses before mutating head.
+        let receipt_reserve = if writes && !dry_run {
+            if let Some(prep) = &self.call.preparation {
+                let budget = sparkles::sparql::output::NativeBudget::from_preparation(prep)
+                    .map_err(|e| ctx.engine(e))?;
+                let reserve = budget
+                    .reserve(super::retained::COMPACT_CLASSIFY_RECEIPT_RESERVE)
+                    .map_err(|e| ctx.engine(e))?;
+                budget.check().map_err(|e| ctx.engine(e))?;
+                Some((budget, reserve))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let out = match ds.dataset.ontology().classify(&req, &c, &opts) {
             Err(sparkles::Error::DryRun(preview)) => {
+                drop(receipt_reserve);
                 let out = preview_json(
                     &ds.name,
                     &preview,
@@ -927,17 +1013,32 @@ impl Tools<'_> {
                 return Ok(Outcome::Structured(out));
             }
             Err(sparkles::Error::Rejected(_)) if restricted => {
+                drop(receipt_reserve);
                 return Err(ToolError::new(
                     "validation-failed",
                     422,
                     "the taxonomy write does not conform to the dataset's validation guard; nothing was written",
                 ));
             }
-            Err(e) => return Err(ontology_tool_error(e, &ctx, max_bytes)),
-            Ok(out) => out,
+            Err(e) => {
+                drop(receipt_reserve);
+                return Err(ontology_tool_error(e, &ctx, max_bytes));
+            }
+            Ok(out) => {
+                drop(receipt_reserve);
+                out
+            }
         };
-        let mut body = classify_body(&ds.name, &out, &req, &renderer, &q)
-            .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
+        let mut body = match classify_body(&ds.name, &out, &req, &renderer, &q) {
+            Ok(body) => body,
+            Err(_) if out.written.as_ref().is_some_and(|w| w.receipt.committed) => {
+                let w = out.written.as_ref().expect("checked");
+                return Ok(Outcome::Structured(compact_classify_write_receipt(
+                    &ds.name, &out, w, &req,
+                )));
+            }
+            Err(e) => return Err(ontology_tool_error(e, &ctx, max_bytes)),
+        };
         if let Some(w) = &out.written {
             if let Some(written_obj) = body.get_mut("written").and_then(Value::as_object_mut) {
                 written_obj.insert("commit".into(), json!(w.receipt.commit.seq));
@@ -961,6 +1062,7 @@ impl Tools<'_> {
             &a.graph,
             a.imports,
             a.mode.as_deref(),
+            true,
         )?;
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
@@ -1014,8 +1116,17 @@ impl Tools<'_> {
         let (q, parsed_vocab) =
             onto::wire::dl_expression_with_vocabulary(&handle, &opened, &wire, q, &pv, &opts)
                 .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
+        let dl_opts = match &parsed_vocab {
+            Some(v) => sparkles::sparql::QueryOptions {
+                max_memory_bytes: opts
+                    .max_memory_bytes
+                    .map(|limit| limit.saturating_sub(v.admitted_bytes())),
+                ..opts.clone()
+            },
+            None => opts.clone(),
+        };
         let out = handle
-            .dl_query_opened_admitted(opened, &req, &q, &opts)
+            .dl_query_opened_admitted(opened, &req, &q, &dl_opts)
             .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?;
         let vocab = match parsed_vocab {
             Some(v) => v,
@@ -1024,6 +1135,8 @@ impl Tools<'_> {
                 .map_err(|e| ontology_tool_error(e, &ctx, max_bytes))?,
         };
         let body = onto::wire::dl_query_body(&ds.name, &out, &req, &renderer, &vocab, limit);
+        drop(vocab);
+        drop(out);
         evidence_bytes(&body, max_bytes, &ctx)?;
         Ok(Outcome::Structured(body))
     }
@@ -1038,6 +1151,7 @@ impl Tools<'_> {
             &a.graph,
             a.imports,
             a.mode.as_deref(),
+            true,
         )?;
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);

@@ -1284,3 +1284,328 @@ fn warm_cache_memory_budget_timeout_and_cancellation() {
     .unwrap_err();
     assert_eq!(mem_err.code.as_ref(), "budget-memory", "{mem_err:?}");
 }
+
+#[test]
+fn classify_write_precommit_refusal_and_postcommit_transport_fallback() {
+    let cfg = McpConfig {
+        allow_update: true,
+        ..McpConfig::default()
+    };
+    let server = writable_with(cfg.clone(), EL_ONTO);
+    let ds = server.state.get("t").unwrap();
+    let head_before = ds.dataset.head_commit().seq;
+
+    // 1) Pre-commit refusal when request Preparation cannot hold even the compact receipt
+    //    must fail before mutating dataset head.
+    let tiny_prep =
+        sparkles::access::Preparation::new(sparkles::task::Control::none(), 512).unwrap();
+    let precommit_call = Call {
+        arrived: std::time::Instant::now(),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        request_id: "precommit-refusal".into(),
+        principal: crate::auth::Principal::local(),
+        headers: None,
+        held: None,
+        grant: None,
+        preparation: Some(tiny_prep),
+    };
+    let pre_err = super::super::tools::run(
+        &server,
+        "ontology_classify",
+        json!({"target": "http://ex.org/inferred"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        &precommit_call,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(pre_err.code.as_ref(), "budget-memory", "{pre_err:?}");
+    assert_eq!(
+        ds.dataset.head_commit().seq,
+        head_before,
+        "pre-commit budget refusal must leave dataset head unchanged"
+    );
+
+    // 2) Perform a real committed taxonomy write, then verify both adapter-level and
+    //    transport-level (`into_frame_or_error`) fallback preserve `written.commit` when
+    //    post-commit admission or deadline fails.
+    let committed = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_classify",
+        json!({"target": "http://ex.org/inferred", "nodes": true}),
+    )
+    .unwrap();
+    let actual_head = ds.dataset.head_commit().seq;
+    assert!(actual_head > head_before);
+    assert_eq!(committed["written"]["committed"], true);
+    assert_eq!(committed["written"]["commit"], actual_head);
+
+    let cls_schema = super::super::ontology::classify_tool_def(&cfg)
+        .output
+        .unwrap();
+    check_schema(&committed, &cls_schema, "classify.committed");
+
+    let compact = super::super::retained::bounded_committed_classify_receipt(&committed)
+        .expect("committed write yields compact receipt");
+    check_schema(&compact, &cls_schema, "classify.compact");
+    assert_eq!(compact["written"]["committed"], true);
+    assert_eq!(compact["written"]["commit"], actual_head);
+    assert_eq!(compact["truncated"], true);
+
+    // Transport-level fallback: admit into a Preparation, then cancel/expire control
+    // before `into_frame_or_error` encodes the wire frame -> must emit a success
+    // `CallToolResult` with the compact committed receipt, never an error frame.
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let prep = sparkles::access::Preparation::new(
+        sparkles::task::Control::with_cancel(cancel.clone()),
+        4 << 20,
+    )
+    .unwrap();
+    let retained = super::super::retained::RetainedCallResult::from_structured_ref_with_fallback(
+        &committed,
+        &prep,
+        true,
+        Some(compact.clone()),
+    )
+    .unwrap();
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let staged = super::super::retained::StagedResponse::Tool {
+        id: rmcp::model::RequestId::Number(1),
+        result: retained,
+    };
+    let frame = staged.into_frame_or_error(super::super::retained::Framing::Json, 30.0);
+    let wire: Value = serde_json::from_slice(&frame).unwrap();
+    assert_ne!(
+        wire["result"]["isError"],
+        Value::Bool(true),
+        "committed write must never become an error frame: {wire}"
+    );
+    assert_eq!(
+        wire["result"]["structuredContent"]["written"]["committed"],
+        true
+    );
+    assert_eq!(
+        wire["result"]["structuredContent"]["written"]["commit"],
+        actual_head
+    );
+    assert_eq!(wire["result"]["structuredContent"]["truncated"], true);
+}
+
+#[test]
+fn manchester_error_escaped_control_chars_and_kind_candidates_bounded() {
+    let long_label = "L".repeat(2048);
+    let ttl = format!(
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         ex:partOf a owl:ObjectProperty ; rdfs:label \"{long_label}\" .\n"
+    );
+    let server = writable_with(
+        McpConfig {
+            max_bytes: 1024,
+            ..McpConfig::default()
+        },
+        &ttl,
+    );
+
+    // 1) Quoted unknown name with 220 U+0001 control chars + quotes + newlines (6x JSON expansion)
+    let ctrl_name = format!("{}\"\n\\\\", "\u{0001}".repeat(220));
+    let query = format!("'{ctrl_name}'");
+    let err = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": query}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code.as_ref(), "invalid-manchester");
+    let encoded_total = serde_json::to_vec(&err.text()).unwrap().len()
+        + serde_json::to_vec(&err.meta()).unwrap().len();
+    assert!(
+        encoded_total <= 1024,
+        "JSON-escaped Manchester error exceeded max_bytes: {encoded_total}"
+    );
+    let meta = err.meta();
+    assert_eq!(meta["data"]["reason"], "unknown");
+    assert_eq!(meta["data"]["start"], 0);
+    assert!(meta["data"]["end"].as_u64().unwrap() > 0);
+
+    // 2) Wrong-kind diagnostic with a large candidate label preserves reason="kind" and
+    //    uses a kind-specific message (not "ambiguous Manchester name") within max_bytes.
+    let kind_err = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "ex:partOf", "as": "classExpression"}),
+    )
+    .unwrap_err();
+    assert_eq!(kind_err.code.as_ref(), "invalid-manchester");
+    let kind_total = serde_json::to_vec(&kind_err.text()).unwrap().len()
+        + serde_json::to_vec(&kind_err.meta()).unwrap().len();
+    assert!(
+        kind_total <= 1024,
+        "kind Manchester error exceeded max_bytes: {kind_total}"
+    );
+    let kmeta = kind_err.meta();
+    assert_eq!(kmeta["data"]["reason"], "kind");
+    assert!(
+        !kind_err.text().contains("ambiguous Manchester name"),
+        "kind error must not say ambiguous: {}",
+        kind_err.text()
+    );
+    assert_eq!(kmeta["data"]["candidateCount"], 1);
+    assert_eq!(kmeta["data"]["candidatesTruncated"], true);
+}
+
+#[test]
+fn ontology_axioms_edit_ignores_import_map_while_listing_resolves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = McpConfig {
+        allow_update: true,
+        ..McpConfig::default()
+    };
+    let mut st = AppState::new(dir.path(), StoreOptions::default(), cfg.max_timeout).unwrap();
+    st.read_only = false;
+    let st = Arc::new(st);
+    let ds = st.attach("t", DbType::Mem, None).unwrap();
+    ds.store.set_prefix("ex", "http://ex.org/").unwrap();
+    ds.dataset
+        .update(
+            "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             PREFIX ex: <http://ex.org/>
+             INSERT DATA {
+               <http://ex.org/main> a owl:Ontology ;
+                 owl:imports <http://remote.example/upper.owl> .
+               ex:A a owl:Class ; rdfs:subClassOf ex:B .
+               ex:B a owl:Class .
+               GRAPH <urn:g:mapped> {
+                 <http://remote.example/upper.owl> a owl:Ontology .
+                 ex:B a owl:Class ; rdfs:subClassOf ex:Upper .
+                 ex:Upper a owl:Class .
+               }
+             }",
+        )
+        .unwrap();
+    crate::assist::write_file(
+        &st,
+        &ds,
+        "ontology-imports.json",
+        &json!({
+            "map": {
+                "http://remote.example/upper.owl": { "graph": "urn:g:mapped", "source": "manual" }
+            }
+        }),
+    )
+    .unwrap();
+    let server = McpServer::new(st, cfg);
+
+    // Listing resolves the configured import map and sees ex:B SubClassOf ex:Upper
+    let listed = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_axioms",
+        json!({"type": "SubClassOf"}),
+    )
+    .unwrap();
+    assert!(
+        listed.to_string().contains("Upper"),
+        "listing should resolve import map: {listed}"
+    );
+
+    // Combined edit does NOT pull the mapped import graph into the edit scope:
+    // removing the mapped-graph axiom reports it absent and leaves urn:g:mapped untouched,
+    // while adding ex:C SubClassOf ex:A commits cleanly.
+    let head_before = ds.dataset.head_commit().seq;
+    let edited = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_axioms",
+        json!({
+            "add": ["SubClassOf(ex:C ex:A)"],
+            "remove": ["SubClassOf(ex:B ex:Upper)"],
+            "provenance": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(edited["committed"], true, "{edited}");
+    assert_eq!(edited["added"], 2, "{edited}");
+    assert_eq!(edited["removed"], 0, "{edited}");
+    assert_eq!(edited["absent"].as_array().unwrap().len(), 1, "{edited}");
+    assert!(ds.dataset.head_commit().seq > head_before);
+    // Mapped graph still holds ex:B rdfs:subClassOf ex:Upper
+    let mapped_still = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_axioms",
+        json!({"graph": "urn:g:mapped", "imports": false, "type": "SubClassOf"}),
+    )
+    .unwrap();
+    assert!(
+        mapped_still.to_string().contains("Upper"),
+        "mapped graph must remain untouched: {mapped_still}"
+    );
+}
+
+#[test]
+fn ontology_parse_budget_and_non_main_branch_budget() {
+    let server = writable_with(
+        McpConfig {
+            max_bytes: 120,
+            ..McpConfig::default()
+        },
+        EL_ONTO,
+    );
+    let err = call_as(
+        &server,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "partOf some Cell"}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code.as_ref(), "budget-result-bytes", "{err:?}");
+
+    // Non-main branch: `ontology_response_budget` accounts for `"branch":"..."` injection
+    let full_server = writable_with(McpConfig::default(), EL_ONTO);
+    let sample = call_as(
+        &full_server,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "Cell"}),
+    )
+    .unwrap();
+    let sample_len = serde_json::to_vec(&sample).unwrap().len();
+    // Exact limit equal to main-branch body length: on a non-main branch, injecting
+    // `,"branch":"feature-branch"` would push it over `max_bytes`, so the budget check
+    // must refuse it rather than emit an oversized branched response.
+    let branch_server = McpServer::new(
+        full_server.state.clone(),
+        McpConfig {
+            max_bytes: sample_len,
+            ..McpConfig::default()
+        },
+    );
+    let ds = branch_server.state.get("t").unwrap();
+    ds.dataset
+        .create_branch(
+            "feature-branch",
+            &sparkles::branch::BranchOptions::default(),
+        )
+        .unwrap();
+    let mut principal = crate::auth::Principal::local();
+    principal.branch = Some("feature-branch".into());
+    let branch_err = call_as(
+        &branch_server,
+        principal,
+        "ontology_parse",
+        json!({"text": "Cell"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        branch_err.code.as_ref(),
+        "budget-result-bytes",
+        "{branch_err:?}"
+    );
+}

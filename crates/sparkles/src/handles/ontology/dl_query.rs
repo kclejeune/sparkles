@@ -303,6 +303,37 @@ impl std::ops::Deref for AdmittedDlQueryAnswer {
     }
 }
 
+/// A Manchester [`Vocabulary`] that retains its request memory credit until dropped.
+pub struct AdmittedVocabulary {
+    vocabulary: Vocabulary,
+    _memory: Memory,
+}
+
+impl AdmittedVocabulary {
+    /// The underlying Manchester vocabulary.
+    pub fn vocabulary(&self) -> &Vocabulary {
+        &self.vocabulary
+    }
+
+    /// Release the memory credit and take ownership of the vocabulary.
+    pub fn into_inner(self) -> Vocabulary {
+        self.vocabulary
+    }
+
+    /// Bytes currently charged to this vocabulary's memory budget.
+    pub fn admitted_bytes(&self) -> u64 {
+        self._memory.bytes()
+    }
+}
+
+impl std::ops::Deref for AdmittedVocabulary {
+    type Target = Vocabulary;
+
+    fn deref(&self) -> &Vocabulary {
+        &self.vocabulary
+    }
+}
+
 /// The query's defining axiom.
 fn defining(e: &ClassExpression) -> Axiom {
     Axiom::equivalent_classes([Class::new(QUERY_CLASS).into(), e.clone()])
@@ -365,9 +396,18 @@ impl Ontologies {
     }
 
     /// Build [`vocabulary`](Self::vocabulary) under `opts`'s memory budget, deadline and
-    /// cancellation token.
-    pub fn vocabulary_admitted(&self, o: &Opened, opts: &QueryOptions) -> Result<Vocabulary> {
-        self.vocabulary_with_memory(o, opts).map(|(v, _)| v)
+    /// cancellation token, holding the memory credit until the returned
+    /// [`AdmittedVocabulary`] drops.
+    pub fn vocabulary_admitted(
+        &self,
+        o: &Opened,
+        opts: &QueryOptions,
+    ) -> Result<AdmittedVocabulary> {
+        let (vocabulary, _memory) = self.vocabulary_with_memory(o, opts)?;
+        Ok(AdmittedVocabulary {
+            vocabulary,
+            _memory,
+        })
     }
 
     fn vocabulary_with_memory(
@@ -376,7 +416,7 @@ impl Ontologies {
         opts: &QueryOptions,
     ) -> Result<(Vocabulary, Memory)> {
         check(opts)?;
-        let mut mem = Memory::query(opts);
+        let mut mem = Memory::query_after(opts, o.request_bytes);
         let v = Vocabulary::try_of_ontology(
             &o.ontology,
             self.ds.prefixes(),
@@ -410,24 +450,40 @@ impl Ontologies {
     }
 
     /// Like [`parse_manchester`](Self::parse_manchester), returning the admitted
-    /// [`Vocabulary`] built for parsing so callers can reuse it for rendering without
-    /// rebuilding the vocabulary a second time.
+    /// [`AdmittedVocabulary`] built for parsing so callers can reuse it for rendering
+    /// while keeping its memory credit held until rendering finishes.
     pub fn parse_manchester_with_vocabulary(
         &self,
         o: &Opened,
         text: &str,
         what: What,
         opts: &QueryOptions,
-    ) -> Result<(Parsed, Vocabulary)> {
+    ) -> Result<(Parsed, AdmittedVocabulary)> {
         let (mut v, mut mem) = self.vocabulary_with_memory(o, opts)?;
-        mem.grow((text.len().saturating_mul(8).saturating_add(256)) as u64)?;
         let mut tries = 0;
         loop {
             check(opts)?;
-            let e = match manchester::parse(text, what, &v) {
-                Ok(p) => return Ok((p, v)),
+            let base_bytes = mem.bytes();
+            let e = match manchester::parse_with(
+                text,
+                what,
+                &v,
+                || check(opts),
+                |bytes| mem.grow(bytes as u64),
+            )? {
+                Ok(p) => {
+                    return Ok((
+                        p,
+                        AdmittedVocabulary {
+                            vocabulary: v,
+                            _memory: mem,
+                        },
+                    ));
+                }
                 Err(e) => e,
             };
+            // Release transient parse-attempt bytes before checking retry or returning error.
+            mem.shrink_to(base_bytes);
             // an unknown name, or a known one of another kind, such as an individual
             // punned with a class
             let retry = matches!(

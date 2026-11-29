@@ -139,13 +139,15 @@ the ontology read selectors (`graph`, `imports`, `mode`), `assertions`, `elOnly`
 returns the classification JSON of `POST /$/ontology/{ds}/classify` under the caller's graph
 visibility, memory budget, deadline, cancellation and result byte cap. When MCP updates are
 enabled, `ontology_classify` also accepts `target`, `message`, `dryRun`, `changes` and
-`ifHead` to preview or commit the inferred taxonomy to a named graph, returns the new head
-commit sequence in `written.commit` (falling back to a compact `truncated: true` receipt if
-the full body exceeds `--mcp-max-bytes` so a completed commit never reports a budget error),
-enforces read-only server, `--allow-update`, dataset write and `Update` endpoint grants, and
-registers calls with a non-empty `target` as writes for MCP admission and OAuth scope checks.
-Without `--allow-update`, the tool schema omits the write arguments and marks the tool
-read-only. `ontology_classify` belongs to the `admin` MCP tool profile only.
+`ifHead` to preview or commit the inferred taxonomy to a named graph and returns the new head
+commit sequence in `written.commit`. It reserves compact write-receipt headroom before
+committing, and if the full response exceeds `--mcp-max-bytes` or hits post-commit admission
+or deadline limits, it falls back to a compact `truncated: true` receipt so a completed commit
+never reports a budget or timeout error. It enforces read-only server, `--allow-update`,
+dataset write and `Update` endpoint grants, and registers calls with a non-empty `target` as
+writes for MCP admission and OAuth scope checks. Without `--allow-update`, the tool schema
+omits the write arguments and marks the tool read-only. `ontology_classify` belongs to the
+`admin` MCP tool profile only.
 
 Item 867 enables at-least restrictions above one beside individuals in the Horn rules,
 using Kazakov's Lemma 2 unfolding into fresh, pairwise disjoint subclasses of the filler

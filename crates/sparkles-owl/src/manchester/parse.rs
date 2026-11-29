@@ -65,7 +65,12 @@ const BOUNDED_DIAGNOSTIC_MAX_BYTES: usize = 512;
 /// Maximum bytes copied from a single name, IRI, or ontology label in bounded diagnostics.
 const BOUNDED_SNIPPET_BYTES: usize = 64;
 
-pub struct Parser<'v> {
+pub(super) trait Control {
+    fn check(&mut self) -> bool;
+    fn admit(&mut self, bytes: usize) -> bool;
+}
+
+pub struct Parser<'v, 'c> {
     toks: Vec<(Tok, Span)>,
     pos: usize,
     /// the end of the tokens this parser reads, which an axiom sets to read one side
@@ -76,15 +81,22 @@ pub struct Parser<'v> {
     paren_depth: usize,
     budget: Option<ByteBudget>,
     max_error_bytes: Option<usize>,
+    ctrl: Option<&'c mut dyn Control>,
 }
 
-impl<'v> Parser<'v> {
-    pub fn new(text: &str, v: &'v Vocabulary) -> Result<Parser<'v>, Error> {
+impl<'v> Parser<'v, 'v> {
+    pub fn new(text: &str, v: &'v Vocabulary) -> Result<Parser<'v, 'v>, Error> {
         let toks = lex::tokens(text)?;
         Ok(Self::from_tokens(toks, text.len(), v))
     }
+}
 
-    pub(super) fn from_tokens(toks: Vec<(Tok, Span)>, len: usize, v: &'v Vocabulary) -> Parser<'v> {
+impl<'v, 'c> Parser<'v, 'c> {
+    pub(super) fn from_tokens(
+        toks: Vec<(Tok, Span)>,
+        len: usize,
+        v: &'v Vocabulary,
+    ) -> Parser<'v, 'c> {
         Parser {
             end: toks.len(),
             toks,
@@ -95,7 +107,13 @@ impl<'v> Parser<'v> {
             paren_depth: 0,
             budget: None,
             max_error_bytes: None,
+            ctrl: None,
         }
+    }
+
+    pub(super) fn with_control(mut self, ctrl: &'c mut dyn Control) -> Self {
+        self.ctrl = Some(ctrl);
+        self
     }
 
     pub fn with_budget(mut self, max_bytes: usize) -> Self {
@@ -104,13 +122,33 @@ impl<'v> Parser<'v> {
         self
     }
 
+    fn poll(&mut self) -> Result<(), Error> {
+        if let Some(ctrl) = self.ctrl.as_deref_mut()
+            && !ctrl.check()
+        {
+            return Err(Error::syntax(self.here(), ""));
+        }
+        Ok(())
+    }
+
+    fn admit_bytes(&mut self, bytes: usize) -> Result<(), Error> {
+        if let Some(ctrl) = self.ctrl.as_deref_mut()
+            && !ctrl.admit(bytes)
+        {
+            return Err(Error::syntax(self.here(), ""));
+        }
+        Ok(())
+    }
+
     /// Reads with `f` and checks that nothing is left.
     pub fn whole<T>(mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        self.poll()?;
         if self.end == 0 {
             return Err(Error::syntax(Span::new(0, self.len), "the text is empty"));
         }
         let out = f(&mut self)?;
         self.done()?;
+        self.poll()?;
         Ok(out)
     }
 
@@ -300,6 +338,7 @@ impl<'v> Parser<'v> {
     }
 
     fn nest(&mut self) -> Result<(), Error> {
+        self.poll()?;
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(Error::syntax(
@@ -311,6 +350,7 @@ impl<'v> Parser<'v> {
     }
 
     fn nest_paren(&mut self) -> Result<(), Error> {
+        self.poll()?;
         self.paren_depth += 1;
         if self.paren_depth > MAX_SYNTAX_DEPTH {
             return Err(Error::syntax(
@@ -354,6 +394,7 @@ impl<'v> Parser<'v> {
         want: &[K],
         what: &str,
     ) -> Result<Vec<Entity>, Error> {
+        self.poll()?;
         let found = match self.v.lookup_bounded(n, want, &mut self.budget) {
             Ok(f) => f,
             Err(()) => {
@@ -365,6 +406,11 @@ impl<'v> Parser<'v> {
         };
         match found {
             Found::Entities(es) => {
+                let resolved_bytes: usize = es
+                    .iter()
+                    .map(|e| e.iri().as_str().len().saturating_add(64))
+                    .sum();
+                self.admit_bytes(resolved_bytes)?;
                 let iris: BTreeSet<&str> = es.iter().map(|e| e.iri().as_str()).collect();
                 if iris.len() > 1 {
                     if let Some(max_bytes) = self.max_error_bytes {
@@ -380,18 +426,30 @@ impl<'v> Parser<'v> {
                     let mut cands = es.clone();
                     cands.dedup_by(|a, b| a.iri() == b.iri());
                     let r = crate::ofn::Renderer::new(self.v.prefixes().iter().cloned());
-                    let list: Vec<String> = cands
-                        .iter()
-                        .map(|e| {
-                            let mut s =
-                                format!("{} ({}", r.iri(e.iri().as_str()), kind_word(e.kind()));
-                            if let Some(l) = self.v.label(e.iri().as_str()) {
-                                s.push_str(&format!(", labelled '{l}'"));
-                            }
-                            s.push(')');
-                            s
-                        })
-                        .collect();
+                    let mut list: Vec<String> = Vec::with_capacity(cands.len());
+                    let mut candidates: Vec<super::Candidate> = Vec::with_capacity(cands.len());
+                    for (idx, e) in cands.iter().enumerate() {
+                        if idx & 31 == 0 {
+                            self.poll()?;
+                        }
+                        let label = self.v.label(e.iri().as_str());
+                        let cand_bytes = e
+                            .iri()
+                            .as_str()
+                            .len()
+                            .saturating_mul(2)
+                            .saturating_add(label.map_or(0, |l| l.len().saturating_mul(2)))
+                            .saturating_add(96);
+                        self.admit_bytes(cand_bytes)?;
+                        let mut s = format!("{} ({}", r.iri(e.iri().as_str()), kind_word(e.kind()));
+                        if let Some(l) = label {
+                            s.push_str(&format!(", labelled '{l}'"));
+                        }
+                        s.push(')');
+                        list.push(s);
+                        candidates.push(self.v.candidate(e));
+                    }
+                    self.poll()?;
                     return Err(Error {
                         kind: ErrorKind::Ambiguous,
                         message: format!(
@@ -401,7 +459,7 @@ impl<'v> Parser<'v> {
                             list.join(", ")
                         ),
                         span,
-                        candidates: cands.iter().map(|e| self.v.candidate(e)).collect(),
+                        candidates,
                     });
                 }
                 Ok(es)
@@ -433,6 +491,22 @@ impl<'v> Parser<'v> {
                             candidates: Vec::new(),
                         });
                     }
+                    let mut candidates = Vec::with_capacity(others.len());
+                    for (idx, e) in others.iter().enumerate() {
+                        if idx & 31 == 0 {
+                            self.poll()?;
+                        }
+                        let label = self.v.label(e.iri().as_str());
+                        let cand_bytes = e
+                            .iri()
+                            .as_str()
+                            .len()
+                            .saturating_add(label.map_or(0, str::len))
+                            .saturating_add(64);
+                        self.admit_bytes(cand_bytes)?;
+                        candidates.push(self.v.candidate(e));
+                    }
+                    self.poll()?;
                     let kinds: Vec<&str> = others.iter().map(|e| kind_word(e.kind())).collect();
                     return Err(Error {
                         kind: ErrorKind::Kind,
@@ -443,13 +517,15 @@ impl<'v> Parser<'v> {
                             join_or(&kinds),
                         ),
                         span,
-                        candidates: others.iter().map(|e| self.v.candidate(e)).collect(),
+                        candidates,
                     });
                 }
                 match iri {
-                    Some(iri) => self
-                        .parse_iri_checked(span, &iri)
-                        .map(|i| vec![Entity::of_kind(want[0], i)]),
+                    Some(iri) => {
+                        self.admit_bytes(iri.len().saturating_add(64))?;
+                        self.parse_iri_checked(span, &iri)
+                            .map(|i| vec![Entity::of_kind(want[0], i)])
+                    }
                     None => {
                         let message = if let Some(max_bytes) = self.max_error_bytes {
                             let mut msg = String::with_capacity(max_bytes.min(160));

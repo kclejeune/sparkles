@@ -980,3 +980,82 @@ fn rl_query_owns_class_lists_and_gaps_until_the_answer_drops() {
     drop(opened);
     assert_eq!(grant.used(), 0);
 }
+
+#[test]
+fn admitted_vocabulary_holds_credit_and_overlaps_dl_query() {
+    let mut axioms = String::from("Declaration(ObjectProperty(:partOf))\n");
+    for i in 0..40 {
+        axioms.push_str(&format!(
+            "Declaration(Class(:C{i:02})) SubClassOf(:C{i:02} ObjectSomeValuesFrom(:partOf :C00))\n"
+        ));
+    }
+    let ds = dataset(&axioms);
+    let pool = sparkles_core::sparql::pool::QueryPool::new(128 << 20);
+    let grant = Arc::new(pool.empty_grant());
+    let opts = QueryOptions {
+        grant: Some(grant.clone()),
+        no_cache: true,
+        ..Default::default()
+    };
+    let handle = ds.ontology();
+    let req = OntologyRequest::default();
+    let opened = handle.open(&req, &opts).unwrap();
+    let opened_bytes = grant.used();
+    assert!(opened_bytes > 0);
+
+    // Parse Manchester and verify AdmittedVocabulary keeps its credit live on the grant
+    let (parsed, vocab) = handle
+        .parse_manchester_with_vocabulary(&opened, "partOf some C00", What::ClassExpression, &opts)
+        .unwrap();
+    let vocab_bytes = vocab.admitted_bytes();
+    assert!(vocab_bytes > 0);
+    assert!(
+        grant.used() >= opened_bytes + vocab_bytes,
+        "AdmittedVocabulary must hold its credit while live: used={}, opened={}, vocab={}",
+        grant.used(),
+        opened_bytes,
+        vocab_bytes
+    );
+
+    let expr = match parsed {
+        Parsed::ClassExpression(c) => c,
+        _ => unreachable!(),
+    };
+    let q = DlQueryRequest::new(expr);
+
+    // Local max_memory_bytes overlap: a cap just above vocab_bytes + opened.request_bytes
+    // succeeds for vocabulary alone, but fails when DL query runs with vocab still held.
+    let combined_limit = opened.request_bytes + vocab_bytes + 512;
+    let tight_dl_opts = QueryOptions {
+        max_memory_bytes: Some(combined_limit.saturating_sub(vocab_bytes)),
+        no_cache: true,
+        ..Default::default()
+    };
+    let opened_for_tight = handle
+        .open(
+            &req,
+            &QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let overlap_err = handle
+        .dl_query_opened_admitted(opened_for_tight, &req, &q, &tight_dl_opts)
+        .err()
+        .expect("overlapping vocab + DL query must fail under tight combined cap");
+    assert!(
+        matches!(overlap_err, Error::BudgetExceeded(_)),
+        "{overlap_err:?}"
+    );
+
+    // Run DL query while holding vocab on the shared grant, then drop in order and verify 0 leak
+    let answer = handle
+        .dl_query_opened_admitted(opened, &req, &q, &opts)
+        .unwrap();
+    assert!(grant.used() > vocab_bytes);
+    drop(vocab);
+    assert!(grant.used() > 0);
+    drop(answer);
+    assert_eq!(grant.used(), 0);
+}

@@ -1158,5 +1158,78 @@ pub fn parse(text: &str, what: What, v: &Vocabulary) -> Result<Parsed, Error> {
     })
 }
 
+/// Read `text` as `what` with periodic stop checks (`check`) and incremental memory
+/// admission (`admit`) across lexing, parsing, and ambiguity/kind candidate materialization.
+///
+/// Returns `Err(E)` when `check` or `admit` stops the parse, `Ok(Err(Error))` for a
+/// Manchester syntax/resolution error, or `Ok(Ok(Parsed))` on success.
+pub fn parse_with<E>(
+    text: &str,
+    what: What,
+    v: &Vocabulary,
+    mut check: impl FnMut() -> Result<(), E>,
+    mut admit: impl FnMut(usize) -> Result<(), E>,
+) -> Result<Result<Parsed, Error>, E> {
+    let toks = match lex::tokens_with(text, &mut check, &mut admit)? {
+        Ok(toks) => toks,
+        Err(e) => {
+            check()?;
+            return Ok(Err(e));
+        }
+    };
+    struct Ctrl<'a, C, A, E> {
+        check: &'a mut C,
+        admit: &'a mut A,
+        err: Option<E>,
+    }
+    impl<C, A, E> parse::Control for Ctrl<'_, C, A, E>
+    where
+        C: FnMut() -> Result<(), E>,
+        A: FnMut(usize) -> Result<(), E>,
+    {
+        fn check(&mut self) -> bool {
+            if self.err.is_some() {
+                return false;
+            }
+            if let Err(e) = (self.check)() {
+                self.err = Some(e);
+                return false;
+            }
+            true
+        }
+
+        fn admit(&mut self, bytes: usize) -> bool {
+            if self.err.is_some() {
+                return false;
+            }
+            if let Err(e) = (self.admit)(bytes) {
+                self.err = Some(e);
+                return false;
+            }
+            true
+        }
+    }
+    let mut ctrl = Ctrl {
+        check: &mut check,
+        admit: &mut admit,
+        err: None,
+    };
+    let parser = parse::Parser::from_tokens(toks, text.len(), v).with_control(&mut ctrl);
+    let res = match what {
+        What::ClassExpression => parser
+            .whole(|p| p.description())
+            .map(Parsed::ClassExpression),
+        What::DataRange => parser.whole(|p| p.data_range()).map(Parsed::DataRange),
+        What::Individual => parser.whole(|p| p.individual()).map(Parsed::Individual),
+        What::Literal => parser.whole(|p| p.literal()).map(Parsed::Literal),
+        What::Axiom => parser.whole(|p| p.axiom()).map(Parsed::Axiom),
+    };
+    if let Some(e) = ctrl.err.take() {
+        return Err(e);
+    }
+    check()?;
+    Ok(res)
+}
+
 #[cfg(test)]
 mod tests;

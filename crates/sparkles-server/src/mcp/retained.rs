@@ -384,6 +384,124 @@ pub(super) fn bounded_why_empty_summary(value: &Value) -> Option<Value> {
     Some(summary)
 }
 
+/// Memory headroom reserved before committing an `ontology_classify` taxonomy write so a
+/// request whose memory ceiling cannot hold even a compact receipt refuses before commit.
+pub(super) const COMPACT_CLASSIFY_RECEIPT_RESERVE: u64 = 2048;
+
+const MAX_COMPACT_CLASSIFY_RECEIPT_BYTES: usize = 2048;
+
+/// Build a strictly bounded (<= 2 KiB serialized) committed-write receipt for
+/// `ontology_classify` when a taxonomy write has already committed (`written.committed == true`)
+/// so post-commit adapter or transport admission failures never replace a committed write
+/// with a budget or timeout error.
+pub(super) fn bounded_committed_classify_receipt(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let written = obj.get("written")?.as_object()?;
+    if written.get("committed") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let dataset = obj
+        .get("dataset")
+        .and_then(Value::as_str)
+        .map(|s| truncate_json_str_bytes(s, 128))
+        .unwrap_or("");
+    let commit = obj.get("commit").and_then(Value::as_u64).unwrap_or(0);
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|s| truncate_json_str_bytes(s, 32))
+        .unwrap_or("lenient");
+    let consistent = obj
+        .get("consistent")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let consistency = obj
+        .get("consistency")
+        .and_then(Value::as_str)
+        .map(|s| truncate_json_str_bytes(s, 32))
+        .unwrap_or("consistent");
+    let complete = obj
+        .get("complete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let complete_for_taken = obj
+        .get("completeForTaken")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let partial = obj
+        .get("partial")
+        .and_then(Value::as_bool)
+        .unwrap_or(!complete_for_taken);
+    let tier = obj
+        .get("tier")
+        .and_then(Value::as_str)
+        .map(|s| truncate_json_str_bytes(s, 32))
+        .unwrap_or("el");
+    let classes = obj.get("classes").and_then(Value::as_u64).unwrap_or(0);
+    let node_count = obj.get("nodeCount").and_then(Value::as_u64).unwrap_or(0);
+    let unsat_count = obj
+        .get("unsatisfiableCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let incomplete_count = obj
+        .get("incompleteCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let excluded_count = obj
+        .get("excludedCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let written_commit = written
+        .get("commit")
+        .and_then(Value::as_u64)
+        .unwrap_or(commit);
+    let added = written.get("added").and_then(Value::as_u64).unwrap_or(0);
+    let present = written.get("present").and_then(Value::as_u64).unwrap_or(0);
+    let removed = written.get("removed").and_then(Value::as_u64).unwrap_or(0);
+    let inserted = written.get("inserted").and_then(Value::as_u64).unwrap_or(0);
+    let deleted = written.get("deleted").and_then(Value::as_u64).unwrap_or(0);
+    let kept = written.get("kept").and_then(Value::as_u64).unwrap_or(0);
+    let mut receipt = serde_json::json!({
+        "dataset": dataset,
+        "commit": commit,
+        "mode": mode,
+        "consistent": consistent,
+        "consistency": consistency,
+        "complete": complete,
+        "completeForTaken": complete_for_taken,
+        "partial": partial,
+        "tier": tier,
+        "classes": classes,
+        "nodeCount": node_count,
+        "unsatisfiableCount": unsat_count,
+        "incompleteCount": incomplete_count,
+        "excludedCount": excluded_count,
+        "truncated": true,
+        "written": {
+            "committed": true,
+            "commit": written_commit,
+            "added": added,
+            "present": present,
+            "removed": removed,
+            "absent": [],
+            "declared": [],
+            "addedAxioms": [],
+            "removedAxioms": [],
+            "axiomsTruncated": true,
+            "inserted": inserted,
+            "deleted": deleted,
+            "kept": kept,
+        },
+    });
+    if let Some(branch) = obj.get("branch").and_then(Value::as_str) {
+        receipt["branch"] = Value::String(truncate_json_str_bytes(branch, 128).to_string());
+    }
+    debug_assert!(
+        serde_json::to_vec(&receipt).is_ok_and(|b| b.len() <= MAX_COMPACT_CLASSIFY_RECEIPT_BYTES)
+    );
+    Some(receipt)
+}
+
 enum RetainedCallKind {
     Text(OwnedText),
     JsonText(OwnedJson),
@@ -399,6 +517,7 @@ struct RetainedCallInner {
     modern: bool,
     budget: NativeBudget,
     preparation: Preparation,
+    committed_fallback: Option<Box<Value>>,
     _credit: NativeReservation,
 }
 
@@ -476,6 +595,7 @@ impl RetainedCallResult {
                 modern,
                 budget,
                 preparation: preparation.clone(),
+                committed_fallback: None,
                 _credit: credit,
             }),
         })
@@ -487,6 +607,18 @@ impl RetainedCallResult {
         preparation: &Preparation,
         modern: bool,
     ) -> Result<Self> {
+        Self::from_structured_ref_with_fallback(value, preparation, modern, None)
+    }
+
+    /// Like [`Self::from_structured_ref`], attaching a tiny pre-built committed-write
+    /// receipt that transport framing falls back to if encoding the full result hits a
+    /// memory, timeout or cancellation limit after the commit has already succeeded.
+    pub(super) fn from_structured_ref_with_fallback(
+        value: &Value,
+        preparation: &Preparation,
+        modern: bool,
+        committed_fallback: Option<Value>,
+    ) -> Result<Self> {
         let budget = NativeBudget::from_preparation(preparation)?;
         let kind = RetainedCallKind::Structured(budget.json(value)?);
         let credit = budget.reserve(arc_bytes::<RetainedCallInner>()?)?;
@@ -497,6 +629,7 @@ impl RetainedCallResult {
                 modern,
                 budget,
                 preparation: preparation.clone(),
+                committed_fallback: committed_fallback.map(Box::new),
                 _credit: credit,
             }),
         })
@@ -748,15 +881,16 @@ impl Serialize for RetainedResourceResult {
     }
 }
 
-/// Wire shape for a completed `GetTaskResult` whose `result` borrows a `RetainedCallResult`.
+/// Wire shape for a completed `GetTaskResult` whose `result` borrows a `RetainedCallResult`
+/// or a compact committed fallback `CallToolResult`.
 /// Matches `rmcp::model::GetTaskResult` verbatim, including outer `"resultType": "complete"`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CompletedTaskWire<'a> {
+struct CompletedTaskWire<'a, R: Serialize> {
     result_type: ResultType,
     #[serde(flatten)]
     task: &'a Task,
-    result: &'a RetainedCallResult,
+    result: &'a R,
 }
 
 #[derive(Serialize)]
@@ -901,12 +1035,57 @@ impl StagedResponse {
                 let id = self.id().clone();
                 let modern = self.modern();
                 let is_tool = matches!(self, Self::Tool { .. });
+                let committed_fallback = match &self {
+                    Self::Tool { result, .. } | Self::TaskCompleted { result, .. } => {
+                        result.inner.committed_fallback.as_deref().cloned()
+                    }
+                    Self::Resource { .. } => None,
+                };
+                let task_for_fallback = match &self {
+                    Self::TaskCompleted { task, .. } if committed_fallback.is_some() => {
+                        Some(task.as_ref().clone())
+                    }
+                    _ => None,
+                };
                 let trim_prep =
                     matches!(self, Self::TaskCompleted { .. }).then(|| self.trim_preparation());
-                // Release all retained payload credit before building the tiny error frame.
+                // Release all retained payload credit before building the tiny fallback or error frame.
                 drop(self);
                 if let Some(prep) = trim_prep {
                     prep.trim_grant();
+                }
+                if let Some(compact) = committed_fallback {
+                    let mut result = CallToolResult::structured(compact);
+                    if modern {
+                        let meta = result.meta.get_or_insert_with(MetaObject::default);
+                        if let Ok(v) = serde_json::to_value(implementation()) {
+                            meta.insert(SERVER_INFO.to_string(), v);
+                        }
+                    } else {
+                        result.result_type = None;
+                    }
+                    if let Some(task) = task_for_fallback {
+                        return encode_uncredited_framing(
+                            &JsonRpcEnvelope {
+                                jsonrpc: "2.0",
+                                id: &id,
+                                result: CompletedTaskWire {
+                                    result_type: ResultType::COMPLETE,
+                                    task: &task,
+                                    result: &result,
+                                },
+                            },
+                            framing,
+                        );
+                    }
+                    return encode_uncredited_framing(
+                        &JsonRpcEnvelope {
+                            jsonrpc: "2.0",
+                            id: &id,
+                            result,
+                        },
+                        framing,
+                    );
                 }
                 let req_id = id.to_string();
                 let tool_err = ErrorContext {

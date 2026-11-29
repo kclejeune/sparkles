@@ -763,7 +763,16 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     &handle, &opened, &wire, q, &prefixes, &opts,
                 )
                 .map_err(|e| format_manchester_cli_err(e, &format))?;
-                let out = handle.dl_query_opened_admitted(opened, &req, &q, &opts)?;
+                let dl_opts = match &parsed_vocab {
+                    Some(v) => sparkles::sparql::QueryOptions {
+                        max_memory_bytes: opts
+                            .max_memory_bytes
+                            .map(|limit| limit.saturating_sub(v.admitted_bytes())),
+                        ..opts.clone()
+                    },
+                    None => opts.clone(),
+                };
+                let out = handle.dl_query_opened_admitted(opened, &req, &q, &dl_opts)?;
                 let vocab = match parsed_vocab {
                     Some(v) => v,
                     None => handle.vocabulary_admitted(&out.opened, &opts)?,

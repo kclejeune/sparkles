@@ -17,7 +17,7 @@ use super::errors::{ERROR_META, ErrorContext, ToolError};
 use super::notify::{Change, Watch};
 use super::retained::{
     CancelHook, Framing, ResponseSlot, RetainedCallResult, RetainedResourceResult, StagedResponse,
-    bounded_why_empty_summary, placeholder_task_result,
+    bounded_committed_classify_receipt, bounded_why_empty_summary, placeholder_task_result,
 };
 use super::tasks::{TaskOutcome, TaskSnapshot};
 use super::{Call, McpServer, Outcome, UnknownTool};
@@ -847,6 +847,32 @@ impl ServerHandler for Adapter {
                                     ))
                                 } else {
                                     drop(v);
+                                    TaskOutcome::Fallback(fallback_result(
+                                        Err(err_ctx.engine(err)),
+                                        modern,
+                                    ))
+                                }
+                            }
+                        }
+                    } else if name == "ontology_classify"
+                        && let Ok(Outcome::Structured(v)) = outcome
+                    {
+                        let fallback = bounded_committed_classify_receipt(&v);
+                        match RetainedCallResult::from_structured_ref_with_fallback(
+                            &v,
+                            prep,
+                            modern,
+                            fallback.clone(),
+                        ) {
+                            Ok(retained) => TaskOutcome::Retained(retained),
+                            Err(err) => {
+                                drop(v);
+                                if let Some(compact) = fallback {
+                                    TaskOutcome::Fallback(fallback_result(
+                                        Ok(Outcome::Structured(compact)),
+                                        modern,
+                                    ))
+                                } else {
                                     TaskOutcome::Fallback(fallback_result(
                                         Err(err_ctx.engine(err)),
                                         modern,

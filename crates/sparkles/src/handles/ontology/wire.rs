@@ -2115,7 +2115,8 @@ pub fn dl_expression(
 }
 
 /// Like [`dl_expression`], also returning the admitted Manchester vocabulary when
-/// Manchester parsing built one so callers can reuse it for rendering.
+/// Manchester parsing built one so callers can reuse it for rendering while holding its
+/// memory credit.
 pub fn dl_expression_with_vocabulary(
     handle: &super::Ontologies,
     o: &Opened,
@@ -2123,7 +2124,7 @@ pub fn dl_expression_with_vocabulary(
     mut q: DlQueryRequest,
     prefixes: &[(String, String)],
     opts: &QueryOptions,
-) -> Result<(DlQueryRequest, Option<sparkles_owl::manchester::Vocabulary>)> {
+) -> Result<(DlQueryRequest, Option<super::dl_query::AdmittedVocabulary>)> {
     let syntax = string(a, "syntax")?.unwrap_or("manchester");
     let mut vocab = None;
     q.expression = match (a.get("expression"), syntax) {
