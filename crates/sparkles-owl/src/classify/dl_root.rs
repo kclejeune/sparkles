@@ -106,6 +106,9 @@ pub struct RootSt {
     /// cached constants-only successor clauses that arrived before any eligible edge and
     /// have not yet been delivered, by successor
     pub(super) pred_pending: FxHashMap<Ex, Vec<u32>>,
+    /// in the root, auxiliary constants of the Nom rule whose `owl:Thing` consequences
+    /// have already been seeded
+    seeded_aux: FxHashSet<u32>,
 }
 
 /// What a context keeps for row 1231's marker repair (PLAN v3.1's rule M), in the run's
@@ -485,6 +488,7 @@ impl RootSt {
             + hash_table_bytes(self.succ_set.capacity(), std::mem::size_of::<(Ex, u32)>())
             + map_vec_bytes(&self.by_succ)
             + map_vec_bytes(&self.pred_pending)
+            + hash_table_bytes(self.seeded_aux.capacity(), std::mem::size_of::<u32>())
     }
 
     /// Pre-admits and inserts `v` into `set`. Returns `Some(true)` when inserted,
@@ -632,32 +636,16 @@ fn atom_admitted<S: Sink>(ix: &Index, out: &mut S, a: Ex, u: u32) -> Option<Lit>
     }
 }
 
-/// Starts the root: `⊤ → N_u(u)` for every constant u, and what the ontology's clauses with
-/// the body `owl:Thing` give u, streamed directly through [`derive`] with pre-admission of
-/// `Lits` and `Store` growth so large constants-times-TOP inputs never accumulate an
-/// unbounded `Found` collection before checking bounds.
-pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+/// Seeds the `owl:Thing`-bodied consequences (inequalities, subsumptions, conjunctions, and
+/// empty/`owl:Thing`-bodied clauses) at constant `u` in the root context. Returns `false` if
+/// the root derived the empty clause or the run stopped/hit its budget.
+fn seed_top<S: Sink>(ix: &Index, st: &mut State, u: u32, out: &mut S) -> bool {
     const INIT_POLL: usize = 256;
-    st.init = true;
-    let Some(x) = ds_admit(st, out) else {
-        return;
-    };
-    if root_admit(x, out).is_none() {
-        x.store.interrupted = true;
-        return;
-    }
-    if out.dl().mrepair & MREPAIR_ON != 0 {
-        let Some(mut m) = mrep_admit(x, out) else {
-            x.store.interrupted = true;
-            return;
-        };
-        m.reached = true;
-    }
     let dx = dix(ix);
     let top_h = ix.head(TOP);
     let trace = super::dl_rules::tracing();
     let poll_init = |st: &mut State, out: &mut S| -> bool {
-        st.dl_choices += 1;
+        st.dl_choices = st.dl_choices.saturating_add(1);
         if st.dl_choices as usize >= INIT_POLL {
             st.dl_choices = 0;
             if !out.go_on() {
@@ -698,6 +686,189 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
         }
         poll_init(st, out)
     };
+    if let Some(es) = dx.ne_of.get(&TOP) {
+        for (i, &a) in es.iter().enumerate() {
+            for &b in &es[i + 1..] {
+                let Some(m) = lit_admitted(ix, out, XLit::Ne(RTerm::Fc(a, u), RTerm::Fc(b, u)))
+                else {
+                    ds(st).store.interrupted = true;
+                    return false;
+                };
+                if let Made::Lit(l) = m
+                    && !emit(st, vec![l], "hyperc", out)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    for &t in ix.told_of(top_h) {
+        let Some(l) = atom_admitted(ix, out, t, u) else {
+            ds(st).store.interrupted = true;
+            return false;
+        };
+        if !emit(st, vec![l], "hyperc", out) {
+            return false;
+        }
+    }
+    for &(p, k) in ix.conj_of(top_h) {
+        if p == TOP {
+            let Some(l) = atom_admitted(ix, out, k, u) else {
+                ds(st).store.interrupted = true;
+                return false;
+            };
+            if !emit(st, vec![l], "hyperc", out) {
+                return false;
+            }
+        } else if !poll_init(st, out) {
+            return false;
+        }
+    }
+    if let Some(ids) = dx.by_body.get(&TOP) {
+        for &cl in ids {
+            let (body, head) = &dx.clauses[cl as usize];
+            // Only empty/`TOP`-only bodies fire unconditionally at every constant.
+            if !body.iter().all(|&a| a == TOP) {
+                if !poll_init(st, out) {
+                    return false;
+                }
+                continue;
+            }
+            let Some(head_bytes) = head.len().checked_mul(std::mem::size_of::<Lit>()) else {
+                out.speculative_overflow();
+                ds(st).store.interrupted = true;
+                return false;
+            };
+            let mut head_guard = DlGuard::new(out);
+            if head_bytes > 0 && !head_guard.admit_add(head_bytes) {
+                ds(st).store.interrupted = true;
+                return false;
+            }
+            let mut lits = Vec::with_capacity(head.len());
+            for &a in head.iter() {
+                let Some(l) = atom_admitted(ix, &mut head_guard, a, u) else {
+                    ds(st).store.interrupted = true;
+                    return false;
+                };
+                lits.push(l);
+                st.dl_choices = st.dl_choices.saturating_add(1);
+                if st.dl_choices as usize >= INIT_POLL {
+                    st.dl_choices = 0;
+                    if !head_guard.go_on() {
+                        ds(st).store.interrupted = true;
+                        return false;
+                    }
+                }
+            }
+            if st.bottom {
+                return false;
+            }
+            if head_guard.stopped() {
+                ds(st).store.interrupted = true;
+                return false;
+            }
+            if trace {
+                let dl_lits = &head_guard.dl().lits;
+                eprintln!(
+                    "TR R hyperc [] -> {}",
+                    super::dl_rules::tr(ix, dl_lits, &lits)
+                );
+            }
+            let consumed = derive_covered(
+                ix,
+                st,
+                (Vec::new(), lits),
+                head_guard.bytes(),
+                &mut head_guard,
+            );
+            if consumed {
+                let _ = head_guard.take();
+            }
+            drop(head_guard);
+            if ended(st, out) {
+                return false;
+            }
+            if out.stopped() {
+                ds(st).store.interrupted = true;
+                return false;
+            }
+            if !poll_init(st, out) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// When an auxiliary constant of the Nom rule first reaches the root, seeds its
+/// `owl:Thing` consequences once so functional, inverse-functional, and global axioms
+/// hold of auxiliary constants as they do of original constants.
+fn seed_aux<S: Sink>(ix: &Index, st: &mut State, u: u32, out: &mut S) -> bool {
+    let dx = dix(ix);
+    let Some(nom) = dx.nom.as_deref() else {
+        return true;
+    };
+    if u < nom.first()
+        || st.bottom
+        || out
+            .dl()
+            .root_empty
+            .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return true;
+    }
+    if out.stopped() {
+        mark_interrupted(st);
+        return false;
+    }
+    let Some(x) = ds_admit(st, out) else {
+        return false;
+    };
+    let Some(r) = root_admit(x, out) else {
+        x.store.interrupted = true;
+        return false;
+    };
+    match RootSt::ins_admit(&mut r.seeded_aux, u, out) {
+        Some(true) => {}
+        Some(false) => return true,
+        None => {
+            x.store.interrupted = true;
+            return false;
+        }
+    }
+    seed_top(ix, st, u, out)
+}
+
+/// Starts the root: `⊤ → N_u(u)` for every constant u, and what the ontology's clauses with
+/// the body `owl:Thing` give u, streamed directly through [`derive`] with pre-admission of
+/// `Lits` and `Store` growth so large constants-times-TOP inputs never accumulate an
+/// unbounded `Found` collection before checking bounds.
+pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+    const INIT_POLL: usize = 256;
+    st.init = true;
+    let Some(x) = ds_admit(st, out) else {
+        return;
+    };
+    if root_admit(x, out).is_none() {
+        x.store.interrupted = true;
+        return;
+    }
+    if out.dl().mrepair & MREPAIR_ON != 0 {
+        let Some(mut m) = mrep_admit(x, out) else {
+            x.store.interrupted = true;
+            return;
+        };
+        m.reached = true;
+    }
+    let dx = dix(ix);
+    let trace = super::dl_rules::tracing();
+    let ended = |st: &State, out: &S| {
+        st.bottom
+            || out
+                .dl()
+                .root_empty
+                .load(std::sync::atomic::Ordering::Relaxed)
+    };
     for &(u, n) in &dx.consts {
         if ended(st, out) {
             break;
@@ -710,119 +881,28 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
             ds(st).store.interrupted = true;
             return;
         };
-        if !emit(st, vec![nu], "init", out) {
+        if trace {
+            let lits = &out.dl().lits;
+            eprintln!("TR R init [] -> {}", super::dl_rules::tr(ix, lits, &[nu]));
+        }
+        derive(ix, st, (Vec::new(), vec![nu]), out);
+        if ended(st, out) {
             return;
         }
-        if let Some(es) = dx.ne_of.get(&TOP) {
-            for (i, &a) in es.iter().enumerate() {
-                for &b in &es[i + 1..] {
-                    let Some(m) = lit_admitted(ix, out, XLit::Ne(RTerm::Fc(a, u), RTerm::Fc(b, u)))
-                    else {
-                        ds(st).store.interrupted = true;
-                        return;
-                    };
-                    if let Made::Lit(l) = m
-                        && !emit(st, vec![l], "hyperc", out)
-                    {
-                        return;
-                    }
-                }
-            }
+        if out.stopped() {
+            ds(st).store.interrupted = true;
+            return;
         }
-        for &t in ix.told_of(top_h) {
-            let Some(l) = atom_admitted(ix, out, t, u) else {
+        st.dl_choices = st.dl_choices.saturating_add(1);
+        if st.dl_choices as usize >= INIT_POLL {
+            st.dl_choices = 0;
+            if !out.go_on() {
                 ds(st).store.interrupted = true;
                 return;
-            };
-            if !emit(st, vec![l], "hyperc", out) {
-                return;
             }
         }
-        for &(p, k) in ix.conj_of(top_h) {
-            if p == TOP {
-                let Some(l) = atom_admitted(ix, out, k, u) else {
-                    ds(st).store.interrupted = true;
-                    return;
-                };
-                if !emit(st, vec![l], "hyperc", out) {
-                    return;
-                }
-            } else if !poll_init(st, out) {
-                return;
-            }
-        }
-        if let Some(ids) = dx.by_body.get(&TOP) {
-            for &cl in ids {
-                let (body, head) = &dx.clauses[cl as usize];
-                // During init no clause has been processed yet, so only `TOP` has a partner.
-                if !body.iter().all(|&a| a == TOP) {
-                    if !poll_init(st, out) {
-                        return;
-                    }
-                    continue;
-                }
-                let Some(head_bytes) = head.len().checked_mul(std::mem::size_of::<Lit>()) else {
-                    out.speculative_overflow();
-                    ds(st).store.interrupted = true;
-                    return;
-                };
-                let mut head_guard = DlGuard::new(out);
-                if head_bytes > 0 && !head_guard.admit_add(head_bytes) {
-                    ds(st).store.interrupted = true;
-                    return;
-                }
-                let mut lits = Vec::with_capacity(head.len());
-                for &a in head.iter() {
-                    let Some(l) = atom_admitted(ix, &mut head_guard, a, u) else {
-                        ds(st).store.interrupted = true;
-                        return;
-                    };
-                    lits.push(l);
-                    st.dl_choices += 1;
-                    if st.dl_choices as usize >= INIT_POLL {
-                        st.dl_choices = 0;
-                        if !head_guard.go_on() {
-                            ds(st).store.interrupted = true;
-                            return;
-                        }
-                    }
-                }
-                if st.bottom {
-                    return;
-                }
-                if head_guard.stopped() {
-                    ds(st).store.interrupted = true;
-                    return;
-                }
-                if trace {
-                    let dl_lits = &head_guard.dl().lits;
-                    eprintln!(
-                        "TR R hyperc [] -> {}",
-                        super::dl_rules::tr(ix, dl_lits, &lits)
-                    );
-                }
-                let consumed = derive_covered(
-                    ix,
-                    st,
-                    (Vec::new(), lits),
-                    head_guard.bytes(),
-                    &mut head_guard,
-                );
-                if consumed {
-                    let _ = head_guard.take();
-                }
-                drop(head_guard);
-                if ended(st, out) {
-                    return;
-                }
-                if out.stopped() {
-                    ds(st).store.interrupted = true;
-                    return;
-                }
-                if !poll_init(st, out) {
-                    return;
-                }
-            }
+        if !seed_top(ix, st, u, out) {
+            return;
         }
     }
 }
@@ -838,6 +918,7 @@ pub fn init<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
 pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) -> usize {
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
+    let aux = dx.nom.as_deref().map_or(u32::MAX, |n| n.first());
     let mut n = 0;
     // the activation applied the root's own conclusions before its flush, the empty clause
     // of an earlier derivation among them
@@ -914,9 +995,9 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
             break;
         }
         if max_guard.dl().merge_enabled()
-            && const_eq(&max_guard, &x.store.clauses[id as usize].c, inv).is_some()
+            && const_eq(&max_guard, &x.store.clauses[id as usize].c, inv, aux).is_some()
         {
-            if !harvest_and_halt_merge(x, inv, &mut max_guard) {
+            if !harvest_and_halt_merge(x, inv, aux, &mut max_guard) {
                 x.store.interrupted = true;
             }
             break;
@@ -987,6 +1068,41 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
         }
         n += 1;
         let c = x.store.clauses[id as usize].c.clone();
+        if aux != u32::MAX {
+            let meter = Meter::checks();
+            let mut ok = true;
+            for &l in c.body().iter().chain(max.iter()) {
+                if !meter.read(1, &max_guard) {
+                    mark_interrupted(st);
+                    ok = false;
+                    break;
+                }
+                let (ts, tn) = terms_of(max_guard.dl().lits.view(l, inv));
+                for &t in &ts[..tn] {
+                    if let RTerm::C(u) | RTerm::Fc(_, u) = t
+                        && u >= aux
+                        && !seed_aux(ix, st, u, &mut max_guard)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok
+                || st.bottom
+                || max_guard
+                    .dl()
+                    .root_empty
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                drop(c);
+                max_guard.release_to(max.capacity() * std::mem::size_of::<Lit>());
+                break;
+            }
+        }
         process(ix, st, &c, &max, &mut max_guard);
         if max_guard.stopped() {
             mark_interrupted(st);
@@ -1020,6 +1136,7 @@ fn const_eq<S: Sink>(
     out: &S,
     c: &Clause,
     inv: impl Fn(Role) -> Option<Role> + Copy,
+    aux: u32,
 ) -> Option<(u32, u32)> {
     if !c.body().is_empty() || c.head().len() != 1 {
         return None;
@@ -1027,7 +1144,8 @@ fn const_eq<S: Sink>(
     let XLit::Eq(RTerm::C(u), RTerm::C(v)) = out.dl().lits.view(c.head()[0], inv) else {
         return None;
     };
-    if u == v {
+    // an auxiliary constant of the Nom rule names no individual to merge
+    if u == v || u >= aux || v >= aux {
         return None;
     }
     if let Some(skip) = out.dl().merge_skip
@@ -1049,6 +1167,7 @@ fn const_eq<S: Sink>(
 fn harvest_and_halt_merge<S: Sink>(
     x: &mut DlSt,
     inv: impl Fn(Role) -> Option<Role> + Copy,
+    aux: u32,
     out: &mut S,
 ) -> bool {
     let mut count = 0usize;
@@ -1057,7 +1176,7 @@ fn harvest_and_halt_merge<S: Sink>(
         if !scan.read(1, out) {
             return false;
         }
-        if !s.dead && const_eq(out, &s.c, inv).is_some() {
+        if !s.dead && const_eq(out, &s.c, inv, aux).is_some() {
             count += 1;
         }
     }
@@ -1080,7 +1199,7 @@ fn harvest_and_halt_merge<S: Sink>(
             return false;
         }
         if !s.dead
-            && let Some(p) = const_eq(&pair_guard, &s.c, inv)
+            && let Some(p) = const_eq(&pair_guard, &s.c, inv, aux)
         {
             debug_assert!(pairs.len() < count);
             pairs.push(p);
@@ -1399,6 +1518,13 @@ fn at_consts<S: Sink>(
 ) -> bool {
     let dx = dix(ix);
     if dx.counting && count::enabled() && !count::on_max(ix, st, v, prem, gbody, found, out) {
+        return false;
+    }
+    if dx.counting
+        && count::enabled()
+        && !dx.is_root(me)
+        && !count::nom(ix, st, v, prem, found, out)
+    {
         return false;
     }
     let (ts, n) = terms_of(v);
@@ -3400,9 +3526,31 @@ pub fn rfact<S: Sink>(ix: &Index, st: &mut State, cid: u32, out: &mut S) -> bool
     }
     let c = out.dl().table.get(cid);
     debug_assert!(c.body().is_empty(), "a promoted fact has no body");
-    // The sender normalized the clause before promotion. The root already holds it
-    // if a live root clause subsumes it, so there is no conclusion to construct.
+    // The sender normalized the clause before promotion. Seed `owl:Thing` consequences
+    // for any new auxiliary constants of the Nom rule before checking subsumption.
     let meter = Meter::checks();
+    if let Some(nom) = dix(ix).nom.as_deref() {
+        let aux = nom.first();
+        let inv = inv_of(ix, dix(ix));
+        let len = out.dl().table.get(cid).head().len();
+        for k in 0..len {
+            if !meter.read(1, &*out) {
+                mark_interrupted(st);
+                return true;
+            }
+            let l = out.dl().table.get(cid).head()[k];
+            let (ts, n) = terms_of(out.dl().lits.view(l, inv));
+            for &t in &ts[..n] {
+                if let RTerm::C(u) | RTerm::Fc(_, u) = t
+                    && u >= aux
+                    && !seed_aux(ix, st, u, out)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let c = out.dl().table.get(cid);
     if let Some(x) = dl(st) {
         let mut sig = 0;
         let scanned = meter.scan(c.head(), out, |l| {
@@ -3452,8 +3600,18 @@ pub fn rfact<S: Sink>(ix: &Index, st: &mut State, cid: u32, out: &mut S) -> bool
 
 /// The context v registers with the root for the constant u, which a maximal literal of
 /// one of its clauses or a ground literal in one of its bodies mentions.
+#[cfg(test)]
 pub fn redge<S: Sink>(st: &mut State, v: Ex, u: u32, out: &mut S) -> bool {
     register(st, v, vec![u], out)
+}
+
+/// [`redge`], seeding `owl:Thing` consequences at a new auxiliary constant of the Nom rule.
+pub fn redge_at<S: Sink>(ix: &Index, st: &mut State, v: Ex, u: u32, out: &mut S) -> bool {
+    if !register(st, v, vec![u], out) {
+        return false;
+    }
+    seed_aux(ix, st, u, out);
+    true
 }
 
 /// The root registers v for the constants `us`, and v gets the root's facts over the new
@@ -18434,37 +18592,57 @@ Ontology(<http://example.org/g6>
 
         // Genuine unconditional unit constant equality -> accepted.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_uv]), inv),
+            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_uv]), inv, u32::MAX),
             Some((1, 2))
         );
         // Disjunctive equality -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_uv, atom_c]), inv),
+            const_eq(
+                &probe,
+                &Clause::new(Vec::new(), vec![eq_uv, atom_c]),
+                inv,
+                u32::MAX
+            ),
             None
         );
         // Conditional equality (non-empty body) -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(vec![atom_c], vec![eq_uv]), inv),
+            const_eq(
+                &probe,
+                &Clause::new(vec![atom_c], vec![eq_uv]),
+                inv,
+                u32::MAX
+            ),
             None
         );
         // Inequality -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![ne_uv]), inv),
+            const_eq(&probe, &Clause::new(Vec::new(), vec![ne_uv]), inv, u32::MAX),
             None
         );
         // Function term equality -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_fn]), inv),
+            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_fn]), inv, u32::MAX),
             None
         );
         // Variable equality -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_var]), inv),
+            const_eq(
+                &probe,
+                &Clause::new(Vec::new(), vec![eq_var]),
+                inv,
+                u32::MAX
+            ),
             None
         );
         // Skipped constant -> rejected.
         assert_eq!(
-            const_eq(&probe, &Clause::new(Vec::new(), vec![eq_skip]), inv),
+            const_eq(
+                &probe,
+                &Clause::new(Vec::new(), vec![eq_skip]),
+                inv,
+                u32::MAX
+            ),
             None
         );
     }
@@ -18585,7 +18763,12 @@ Ontology(<http://example.org/g6>
             committed_kept: 0,
             committed_released: 0,
         };
-        assert!(!harvest_and_halt_merge(&mut x, inv, &mut s_refuse));
+        assert!(!harvest_and_halt_merge(
+            &mut x,
+            inv,
+            u32::MAX,
+            &mut s_refuse
+        ));
         assert_eq!(s_refuse.admitted_total, 0);
         assert_eq!(s_refuse.committed_kept, 0);
         assert!(run.take_merged().is_none());
@@ -18601,7 +18784,7 @@ Ontology(<http://example.org/g6>
             committed_kept: 0,
             committed_released: 0,
         };
-        assert!(!harvest_and_halt_merge(&mut x, inv, &mut s_race));
+        assert!(!harvest_and_halt_merge(&mut x, inv, u32::MAX, &mut s_race));
         let want_bytes = 2 * std::mem::size_of::<(u32, u32)>();
         assert_eq!(s_race.admitted_total, want_bytes);
         assert_eq!(s_race.committed_kept, 0);
@@ -18618,7 +18801,7 @@ Ontology(<http://example.org/g6>
             committed_kept: 0,
             committed_released: 0,
         };
-        assert!(harvest_and_halt_merge(&mut x, inv, &mut s_win));
+        assert!(harvest_and_halt_merge(&mut x, inv, u32::MAX, &mut s_win));
         assert!(
             s_win.go_on_calls.get() >= 4,
             "both passes must poll via Scan plus once before publication"
@@ -19329,5 +19512,365 @@ Ontology(<http://example.org/g6>
                 assert_eq!(run.table.len(), iso.table.len() - usize::from(mode == 0));
             });
         }
+    }
+
+    #[test]
+    fn nom_edge_buffer_growth_admits_moving_reallocation_peak() {
+        // Five matching processed edges S(o, x) force `edges` in `count::nom` to grow from
+        // capacity 4 to 8. A moving reallocation briefly holds 4 + 8 = 12 pivots (96 bytes),
+        // so a memory cap between 8 pivots (64 bytes) and 11 pivots (88 bytes) must reject
+        // the growth, while a cap of 12 pivots (96 bytes) admits it and sees peak >= 96.
+        struct CapSink<'a> {
+            run: &'a DlRun,
+            cap: usize,
+            held: usize,
+            peak: usize,
+            refused: bool,
+        }
+        impl Sink for CapSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn reserve_data(&mut self, bytes: usize) -> bool {
+                if self.held.saturating_add(bytes) > self.cap {
+                    self.refused = true;
+                    return false;
+                }
+                self.held += bytes;
+                self.peak = self.peak.max(self.held);
+                true
+            }
+            fn release_data(&mut self, bytes: usize) {
+                self.held -= bytes;
+            }
+            fn stopped(&self) -> bool {
+                self.refused
+            }
+            fn go_on(&self) -> bool {
+                !self.refused
+            }
+        }
+
+        let mut s = Sig::new();
+        let no = s.ind("o");
+        let guard = s.class("G");
+        let r = s.role("r");
+        let ds_cls: Vec<Ex> = (0..5).map(|k| s.class(&format!("D{k}"))).collect();
+        s.dl.counting = true;
+        // n = 13 (> AT_MOST_WIDEST) exits `nom_emit` immediately without allocating a product,
+        // so the budget probe observes `edges`'s own growth peak in isolation.
+        s.dl.atmost.push((guard, 13, r, TOP));
+        let (ix, _) = probe_ix(s);
+        let inv = inv_of(&ix, dix(&ix));
+        let o = c(no, &ix);
+        let run = DlRun::new(false, Default::default());
+        let l_role = match run.lits.lit(XLit::Role(r, o, RTerm::X), inv) {
+            Made::Lit(l) => l,
+            _ => unreachable!(),
+        };
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        let mut probe = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        let ord = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: super::super::dl_clause::ground_total(),
+        };
+        for &d_cls in &ds_cls {
+            let ld = Lit::x(d_cls);
+            assert!(
+                ds(&mut st)
+                    .store
+                    .add(Clause::new(Vec::new(), vec![l_role, ld]))
+                    .is_some()
+            );
+        }
+        let mut maxima = Vec::new();
+        while let Some(id) = ds(&mut st).store.next(&ix, Some(&ord), &mut maxima) {
+            index_consts(&ix, ds(&mut st), &maxima, id, &mut probe);
+        }
+
+        let pivot = std::mem::size_of::<(u32, Lit)>();
+        let prem: Side = (Vec::new(), Vec::new());
+
+        // Cap at 11 pivots: enough for 8 pivots (64 B) but below 4 + 8 = 12 pivots (96 B).
+        let mut tight = CapSink {
+            run: &run,
+            cap: 11 * pivot,
+            held: 0,
+            peak: 0,
+            refused: false,
+        };
+        let mut found = Found::default();
+        let mut g = Guard::new(&mut tight);
+        let ok = count::nom(&ix, &st, XLit::Atom(guard, o), &prem, &mut found, &mut g);
+        drop(g);
+        assert!(!ok, "5th edge must not fit below 12-pivot overlap peak");
+        assert!(
+            tight.refused,
+            "edge-buffer growth must be refused by budget"
+        );
+        assert_eq!(tight.held, 0, "guard must release all scratch on refusal");
+
+        // Uncapped probe must observe at least the 12-pivot overlap peak.
+        let mut loose = CapSink {
+            run: &run,
+            cap: usize::MAX,
+            held: 0,
+            peak: 0,
+            refused: false,
+        };
+        let mut found = Found::default();
+        let mut g = Guard::new(&mut loose);
+        assert!(count::nom(
+            &ix,
+            &st,
+            XLit::Atom(guard, o),
+            &prem,
+            &mut found,
+            &mut g
+        ));
+        drop(g);
+        assert!(
+            loose.peak >= 12 * pivot,
+            "expected overlap peak >= {} bytes, saw {}",
+            12 * pivot,
+            loose.peak
+        );
+    }
+
+    #[test]
+    fn nom_partner_pruning_charges_work_and_stops_when_cancelled() {
+        // 256 pairwise-incomparable partner clauses S(o, x) ∨ D_k(x) force quadratic pruning
+        // (~32,640 comparisons = >= 2,040 work units at 16 reads/unit).
+        // Edge collection (<= 1 + 256 + 512), eq creation (1), sizing (256 * 3), side copies
+        // (256 * 5), base copy (1), and pruning's `look` pass (256 * 2) total at most 3,331
+        // reads (<= 209 work units). Setting the cap 250 units above that upper bound
+        // completes copying in full and can only trip inside `prune_with`'s quadratic
+        // comparison loop.
+        use super::super::dl_rules::WORK_READS;
+
+        struct WorkCapSink<'a> {
+            run: &'a DlRun,
+            work_cap: usize,
+            work: usize,
+            held: usize,
+            stopped: bool,
+        }
+        impl Sink for WorkCapSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+                if self.work >= self.work_cap {
+                    self.stopped = true;
+                }
+            }
+            fn go_on(&self) -> bool {
+                !self.stopped
+            }
+            fn stopped(&self) -> bool {
+                self.stopped
+            }
+            fn reserve_data(&mut self, bytes: usize) -> bool {
+                self.held += bytes;
+                true
+            }
+            fn release_data(&mut self, bytes: usize) {
+                self.held -= bytes;
+            }
+        }
+
+        let n_partners = 256usize;
+        let mut s = Sig::new();
+        let no = s.ind("o");
+        let guard = s.class("G");
+        let r = s.role("r");
+        let ds_cls: Vec<Ex> = (0..n_partners).map(|k| s.class(&format!("P{k}"))).collect();
+        s.dl.counting = true;
+        s.dl.atmost.push((guard, 1, r, TOP));
+        let (ix, _) = probe_ix(s);
+        let inv = inv_of(&ix, dix(&ix));
+        let o = c(no, &ix);
+        let run = DlRun::new(false, Default::default());
+        let l_role = match run.lits.lit(XLit::Role(r, o, RTerm::X), inv) {
+            Made::Lit(l) => l,
+            _ => unreachable!(),
+        };
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        let mut probe = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        let ord = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: super::super::dl_clause::ground_total(),
+        };
+        for &d_cls in &ds_cls {
+            let ld = Lit::x(d_cls);
+            assert!(
+                ds(&mut st)
+                    .store
+                    .add(Clause::new(Vec::new(), vec![l_role, ld]))
+                    .is_some()
+            );
+        }
+        let mut maxima = Vec::new();
+        while let Some(id) = ds(&mut st).store.next(&ix, Some(&ord), &mut maxima) {
+            index_consts(&ix, ds(&mut st), &maxima, id, &mut probe);
+        }
+
+        // Upper bound on all reads before pairwise pruning comparisons (edge collection +
+        // sizing + side copies + base copy + `look` signature/order scan).
+        let pre_comparison_reads_upper =
+            1 + n_partners * 3 + 1 + n_partners * 3 + n_partners * 5 + 1 + n_partners * 2;
+        let pre_comparison_work_upper = pre_comparison_reads_upper.div_ceil(WORK_READS);
+        let comparison_pairs = n_partners * (n_partners - 1) / 2;
+        let min_comparison_work = comparison_pairs / WORK_READS;
+
+        let prem: Side = (Vec::new(), Vec::new());
+
+        // Uncapped run must complete and charge at least the quadratic comparison work.
+        let mut uncapped = WorkCapSink {
+            run: &run,
+            work_cap: usize::MAX,
+            work: 0,
+            held: 0,
+            stopped: false,
+        };
+        let mut uncapped_found = Found::default();
+        let mut g_uncapped = Guard::new(&mut uncapped);
+        let ok_uncapped = count::nom(
+            &ix,
+            &st,
+            XLit::Atom(guard, o),
+            &prem,
+            &mut uncapped_found,
+            &mut g_uncapped,
+        );
+        drop(g_uncapped);
+        assert!(ok_uncapped, "uncapped Nom partner pruning must complete");
+        assert!(!uncapped.stopped);
+        assert!(
+            uncapped.work >= min_comparison_work,
+            "uncapped Nom pruning must charge quadratic comparison work (>= {min_comparison_work}, saw {})",
+            uncapped.work
+        );
+
+        // Capped run strictly above the full copy + `look` work upper bound and well below
+        // full quadratic pruning must stop inside `prune_with`'s pairwise comparisons.
+        let work_cap = pre_comparison_work_upper + 250;
+        assert!(
+            work_cap < uncapped.work,
+            "cap ({work_cap}) must sit below uncapped pruning work ({})",
+            uncapped.work
+        );
+        let mut sink = WorkCapSink {
+            run: &run,
+            work_cap,
+            work: 0,
+            held: 0,
+            stopped: false,
+        };
+        let mut found = Found::default();
+        let mut g = Guard::new(&mut sink);
+        let ok = count::nom(&ix, &st, XLit::Atom(guard, o), &prem, &mut found, &mut g);
+        drop(g);
+        assert!(
+            !ok,
+            "high-fanout Nom partner pruning must stop when work cap trips during comparisons (work={})",
+            sink.work
+        );
+        assert!(sink.stopped, "sink work cap must have tripped");
+        assert_eq!(
+            sink.work, work_cap,
+            "refusal must occur promptly at comparison work cap {work_cap}, saw {}",
+            sink.work
+        );
+        assert!(
+            sink.work > pre_comparison_work_upper && sink.work < uncapped.work,
+            "refusal (work={}) must happen after copying (<= {pre_comparison_work_upper}) and before full pruning ({})",
+            sink.work,
+            uncapped.work
+        );
+        assert_eq!(sink.held, 0, "all scratch must be released on stop");
+    }
+
+    #[test]
+    fn root_flush_seeds_aux_constant_introduced_without_redge_or_rfact() {
+        // An auxiliary constant `u >= nom.first()` can enter the root's clause store via
+        // `PredC` / `root_pred` without any context ever sending `REdge(_, u)` or `RFact`.
+        // `dl_root::flush` must call `seed_aux` for `u` when the clause is processed so that
+        // `owl:Thing` consequences (such as `TOP ⊑ M`) are derived at `u` in the root.
+        let mut s = Sig::new();
+        let _no = s.ind("o");
+        let m = s.class("M");
+        let a = s.class("A");
+        let r = s.role("r");
+        s.sub(TOP, m);
+        s.dl.counting = true;
+        s.dl.atmost.push((TOP, 1, r, TOP));
+        let (ix, _) = probe_ix(s);
+        let aux = dix(&ix).nom.as_deref().expect("NomIx").first();
+        assert!(aux > 0);
+        let inv = inv_of(&ix, dix(&ix));
+        let run = DlRun::new(false, Default::default());
+        let la = match run.lits.lit(XLit::Atom(a, RTerm::C(aux)), inv) {
+            Made::Lit(l) => l,
+            _ => unreachable!(),
+        };
+        let lm = match run.lits.lit(XLit::Atom(m, RTerm::C(aux)), inv) {
+            Made::Lit(l) => l,
+            _ => unreachable!(),
+        };
+        let mut st = State {
+            init: true,
+            ..State::default()
+        };
+        assert!(
+            ds(&mut st)
+                .store
+                .add(Clause::new(Vec::new(), vec![la]))
+                .is_some()
+        );
+        let mut out = Probe {
+            run: &run,
+            sent: Vec::new(),
+            mine: Vec::new(),
+        };
+        let popped = flush(&ix, &mut st, &mut out, 16);
+        assert!(popped >= 1);
+        let x = dl(&st).expect("root dl state");
+        assert!(
+            x.root
+                .as_deref()
+                .is_some_and(|r| r.seeded_aux.contains(&aux)),
+            "dl_root::flush must record auxiliary constant {aux} in seeded_aux"
+        );
+        assert!(
+            x.store
+                .clauses
+                .iter()
+                .any(|e| !e.dead && e.c.body().is_empty() && e.c.head() == [lm]),
+            "dl_root::flush must seed owl:Thing consequence M({aux}) into the root store"
+        );
     }
 }

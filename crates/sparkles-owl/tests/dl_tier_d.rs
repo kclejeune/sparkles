@@ -1680,9 +1680,10 @@ fn a_cardinality_in_a_negative_position_over_a_transitive_role_is_left_out() {
 
 #[test]
 fn a_rooted_run_keeps_its_translation_of_a_cardinality_in_a_negative_position() {
-    // a nominal, an inverse and an at-most restriction together need the Nom rule, which
-    // is not built, so a rooted run leaves the disjunctive axioms out whatever form the
-    // cardinality in a negative position takes (item 728)
+    // a nominal, an inverse and an at-most restriction together need the Nom rule. In a
+    // rooted run with counting, both a minimum and an exact cardinality in a negative
+    // position translate through an at-most restriction, which the Nom rule now takes
+    // (item 1283). Both runs take every axiom and stay sound
     for card in ["ObjectExactCardinality(2 :r)", "ObjectMinCardinality(2 :r)"] {
         let ax = axioms(&format!(
             "ClassAssertion(:X :a)
@@ -1696,10 +1697,7 @@ fn a_rooted_run_keeps_its_translation_of_a_cardinality_in_a_negative_position() 
                 ..counting()
             })
             .unwrap();
-        assert!(
-            !k.excluded().is_empty(),
-            "{card}: the rooted run took the at-most restriction beside a nominal and an inverse"
-        );
+        assert!(k.excluded().is_empty(), "{card}: {:?}", k.excluded());
         assert!(!out.taxonomy.is_subclass(&c("B"), &c("D")));
     }
 }
