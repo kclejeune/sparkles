@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Object-key encoding per key
+
+Rooted classification chooses the reduction of each object key. Keys keep the pair
+encoding while all keys' pair encodings fit the axiom limit, and otherwise move to the
+factored encoding in order of the inclusions they save. Sparse keys with 64 and 96 names,
+which the pair limit refused, now finish with HermiT's taxonomy. The factored encoding
+uses a named enumeration that bounds the key class, for `n + s(m + 1)` inclusions over
+`s` subjects, `n` names and `m` properties. A key with several such bounds takes the one
+with the fewest subjects. Once admitted, neither the bound nor the encoding depends on
+axiom order, and the memory that the bound selection asks for does not either.
+`SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored encoding and
+`SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding. See the
+[comparison](docs/benchmarks/el-classification/RESULTS.md#object-key-encoding-per-key).
+
 ### Counting by default in OWL 2 DL classification
 
 OWL 2 DL classification counts by default (roadmap item 896). `Limits::default()` sets
@@ -27,8 +41,8 @@ within twice that time. Seventeen of them read 1.01 to 1.66 times in both rounds
 counting attempt, which item 1608 records. The maintainer waived the Intel confirmation
 before the change, and items 1605 and 1606 follow the confirmation on `atlas` and the cost
 of ore_ont_6485. Two generated
-fixtures with self restrictions beside counting give a weaker but sound answer, which the
-maintainer accepted and items 1450 and 1607 follow, and
+fixtures with self restrictions beside counting gave a weaker but sound answer until item
+1555 resolved item 1607, and
 an ontology whose disjunctive rules count no longer keeps its contexts across edits
 (item 953). `el_classify` and
 `incremental_classify` take `--no-counting`.
