@@ -463,6 +463,19 @@ automatic submission is tried again after a growing delay.
 `jobs.json` stays at format 1 and may define the `classify` kind, which earlier releases
 refuse. The automatic classification is kept in `ontology-classify.json`, format 1.
 
+### Atlas timing of the streamed response hand-off (item 534)
+
+A pool-routed cursor opens and serializes in one blocking task, and an eligible
+`execution=auto` cursor drains in place before it hands off to a streaming producer. On
+`atlas` at 1.05M triples with 12 threads, dcdf4726 against 5369883f saved 61 to 89 µs of
+streamed wall time on the nine queries under 1 ms, and a streamed answer took 0.08 to
+0.20 ms more than an eager one on them, against 0.17 to 0.29 ms before. Every cell of the
+run failed the same-binary spread diagnostic, so item 534 stays open for a valid
+comparison of fbe62c12 against 5369883f. Item 1680 investigates the slower observations in
+the other modes across the range, and the
+[synthetic results](docs/benchmarks/synthetic/RESULTS.md#streamed-response-hand-off-on-atlas)
+give every ratio.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in
