@@ -1550,12 +1550,16 @@ impl Ontologies {
                 reset_work();
                 return Err(e);
             }
-            // Map added triples against `o.ontology` and removed triples against `prev_ont`.
-            let mapped = if *added {
-                o.ontology.map_assertion(&t)
-            } else {
-                prev_ont.map_assertion(&t)
-            };
+            // Map added triples against `o.ontology` and removed triples against `prev_ont`,
+            // keeping SWRL rule triples unmapped (item 1302).
+            let mapped = classified(
+                if *added {
+                    o.ontology.map_assertion(&t)
+                } else {
+                    prev_ont.map_assertion(&t)
+                },
+                &t,
+            );
             // Drop `t` and release only the decoder credit; `map_scratch` keeps the
             // mapped axiom charged through lookup and transfer into `net`.
             drop(t);
@@ -1771,7 +1775,7 @@ impl Ontologies {
             );
         work.lock().grow(base_overhead as u64)?;
         o.assertions_with_memory(opts, Some(work), |ax, t, _| {
-            match ax {
+            match classified(ax, t) {
                 Some(ax) if logical(&ax.kind) => {
                     if let Some(count) = axioms.get_mut(&ax.kind) {
                         *count = count

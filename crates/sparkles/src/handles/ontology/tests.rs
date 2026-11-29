@@ -2233,8 +2233,9 @@ mod classification {
 
     /// The default classifies the whole ontology, the terminology with the assertions the
     /// store holds (item 1279). A store with an assertion that has logical content
-    /// answers with it, and the run is not kept, while `assertions: false` reads the
-    /// terminology alone and counts the assertion as left out.
+    /// answers with it and keeps that run in the `assertions: true` slot (item 590),
+    /// while `assertions: false` reads the terminology alone in its own slot and counts
+    /// the assertion as left out.
     #[test]
     fn the_default_classifies_with_the_assertions() {
         use sparkles_owl::classify::{Consistency, Gap, NOT_READ};
@@ -2249,7 +2250,7 @@ mod classification {
             .unwrap();
         assert_eq!(all.classification.consistency, Consistency::Inconsistent);
         assert!(all.excluded.is_empty(), "{:?}", all.excluded);
-        assert!(!all.retained && !all.reused);
+        assert!(all.retained && !all.reused);
         assert!(all.publication.metadata().assertions);
         let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
         assert!(tbox.classification.consistent);
@@ -2258,13 +2259,14 @@ mod classification {
             &tbox.excluded[..],
             [e] if matches!(&e.gap, Gap::Outside { rule, .. } if rule == NOT_READ)
         ));
-        // the kept run of the terminology found the assertion, so the default reads the
-        // assertions again and keeps nothing
+        // the kept assertions slot stays independent of the terminology slot and answers
+        // the repeated default request directly
         let again = h
             .classify(&req, &ClassifyRequest::default(), &opts())
             .unwrap();
         assert_eq!(again.classification.consistency, Consistency::Inconsistent);
-        assert!(!again.retained && !again.reused);
+        assert!(again.retained && again.reused);
+        assert_eq!(again.publication.id, all.publication.id);
     }
 
     /// A default run (`assertions: true`) is kept in its own assertions slot independently
@@ -2497,24 +2499,33 @@ mod classification {
         .unwrap();
         let h = ds.ontology();
         let req = OntologyRequest::default();
-        // The store has no assertions, so the default runs as the kept run of the
-        // terminology, which the next two reuse. The repeat of the default reuses it only
-        // when the count of the terminology that decides whether the assertions add
-        // nothing includes the rule's triple, as the kept run's answer does.
+        // Terminology and assertions keep independent slots (item 590); both see the
+        // SWRL rule triple as unmapped and reuse their own kept publication on repeat.
         let first = h
             .classify(&req, &ClassifyRequest::default(), &opts())
             .unwrap();
         incomplete(&first.classification, "default");
         assert!(first.retained && !first.reused);
-        for (what, c) in [
-            ("terminology", terminology()),
-            ("default after the kept run", ClassifyRequest::default()),
-        ] {
-            let out = h.classify(&req, &c, &opts()).unwrap();
-            incomplete(&out.classification, what);
-            assert!(out.retained && out.reused, "{what}");
-            assert_eq!(out.publication.id, first.publication.id, "{what}");
-        }
+        let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
+        incomplete(&tbox.classification, "terminology");
+        assert!(tbox.retained && !tbox.reused, "terminology");
+        assert_ne!(tbox.publication.id, first.publication.id, "terminology");
+        let tbox_again = h.classify(&req, &terminology(), &opts()).unwrap();
+        incomplete(&tbox_again.classification, "terminology repeat");
+        assert!(
+            tbox_again.retained && tbox_again.reused,
+            "terminology repeat"
+        );
+        assert_eq!(tbox_again.publication.id, tbox.publication.id);
+        let again = h
+            .classify(&req, &ClassifyRequest::default(), &opts())
+            .unwrap();
+        incomplete(&again.classification, "default after the kept run");
+        assert!(again.retained && again.reused, "default after the kept run");
+        assert_eq!(
+            again.publication.id, first.publication.id,
+            "default after the kept run"
+        );
         let Err(err) = h.classify(&req, &strict, &opts()) else {
             panic!("a strict classification of the store answered");
         };
@@ -2978,9 +2989,8 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
     }
 
     /// An assertion triple that maps to no axiom, here a class assertion of a blank node
-    /// that no triple describes, makes a default run read the assertions, both when it
-    /// scans them for want of a kept run and when the kept run of the terminology at its
-    /// commit decides, and the answer is incomplete and not kept.
+    /// that no triple describes, leaves a default run incomplete and records the unmapped
+    /// triple, keeping the `assertions: true` slot independent of the terminology slot.
     #[test]
     fn an_unmapped_assertion_makes_the_default_run_read_the_assertions() {
         let ds = dataset(&format!("{ONTO} :x a [] ."));
@@ -2989,7 +2999,7 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
         let cold = h
             .classify(&req, &ClassifyRequest::default(), &opts())
             .unwrap();
-        assert!(!cold.retained && !cold.reused);
+        assert!(cold.retained && !cold.reused);
         assert!(cold.publication.metadata().assertions);
         assert!(!cold.classification.complete && cold.classification.stats.unmapped > 0);
         let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
@@ -2997,8 +3007,9 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
         let kept = h
             .classify(&req, &ClassifyRequest::default(), &opts())
             .unwrap();
-        assert!(!kept.retained && !kept.reused);
+        assert!(kept.retained && kept.reused);
         assert!(kept.publication.metadata().assertions);
+        assert_eq!(kept.publication.id, cold.publication.id);
         assert_ne!(kept.publication.id, tbox.publication.id);
         assert!(!kept.classification.complete && kept.classification.stats.unmapped > 0);
     }
@@ -3268,9 +3279,9 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
                 )
                 .unwrap();
             let k = &c.classification;
-            // the assertions add nothing, so the default run is the kept run of the
-            // terminology that the first pass of the loop made
-            assert_eq!(c.reused, assertions, "assertions {assertions}");
+            // terminology and assertions keep independent slots (item 590), so each
+            // updates at the new commit and reuses on a repeat call
+            assert!(!c.reused && c.retained, "assertions {assertions}");
             assert!(
                 k.stats.unmapped > 0,
                 "assertions {assertions}: {:?}",
