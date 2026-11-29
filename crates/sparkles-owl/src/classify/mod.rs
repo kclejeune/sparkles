@@ -4332,6 +4332,13 @@ enum LateRestart {
     },
 }
 
+// the bytes live before and after the probe's view of the attempt's definitions, which
+// a test reads with the counting allocator on (roadmap item 1388)
+#[cfg(test)]
+thread_local! {
+    static DEFS_VIEW: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
 /// How a pass of [`Saturation::run`] treats the data of an unrooted run without counting
 /// whose axioms outside OWL 2 EL Tier D would take but for its data properties (roadmap
 /// item 768, F24 "The disjunctive rules").
@@ -8928,9 +8935,21 @@ impl Saturation {
         // checker, and the definition when the attempt's components, which it finds from
         // every axiom and puts on the checker, are not empty and read that definition
         // (roadmap item 1388). A probe without a checker component of its own builds them
-        // as the attempt would, only when a definition asks.
-        let attempt_defs = if self.dl_data == DataMode::Probe
+        // as the attempt would, only when a definition asks and the probe can ask for an
+        // attempt, and keeps only the definitions that match, so the components and their
+        // copies of the definitions are gone before their charge is released.
+        #[cfg(test)]
+        let probe_on = !self.dl_data_no_probe;
+        #[cfg(not(test))]
+        let probe_on = true;
+        let attempt_takes: Vec<&AxiomKind> = if self.dl_data == DataMode::Probe
+            && probe_on
+            && limits.tierd_data
+            && reduction.is_none()
+            && !rooted
+            && !limits.counting
             && !limits.el_only
+            && !self.skip_dl
             && self.interner.dt_run.is_none()
             && candidates.iter().any(|k| {
                 matches!(k, AxiomKind::DatatypeDefinition(d, _)
@@ -8942,20 +8961,40 @@ impl Saturation {
                 .budget
                 .clone()
                 .expect("build installs a numeric budget");
+            #[cfg(test)]
+            let live_before = numeric::tests::sample().live;
             // a refusal of the components' memory asks for no attempt, as the probe would
             // have answered without them
-            match dt_comps(axioms, axioms, &budget, limits) {
+            let takes = match dt_comps(axioms, axioms, &budget, limits) {
                 Ok((comps, defs, guard)) => {
-                    let found = (!comps.is_empty()).then_some(defs);
+                    let takes = if comps.is_empty() {
+                        Vec::new()
+                    } else {
+                        candidates
+                            .iter()
+                            .copied()
+                            .filter(|k| match k {
+                                AxiomKind::DatatypeDefinition(d, r) => {
+                                    !crate::vocab::is_reserved(d.as_str())
+                                        && defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
+                                }
+                                _ => false,
+                            })
+                            .collect()
+                    };
+                    drop(defs);
                     drop(comps);
                     drop(guard);
-                    found
+                    takes
                 }
-                Err(Error::Memory { .. }) => None,
+                Err(Error::Memory { .. }) => Vec::new(),
                 Err(e) => return Err(e),
-            }
+            };
+            #[cfg(test)]
+            DEFS_VIEW.with(|v| v.set(Some((live_before, numeric::tests::sample().live))));
+            takes
         } else {
-            None
+            Vec::new()
         };
         let data_candidates = self.dl_data == DataMode::Probe
             && candidates.iter().any(|k| {
@@ -8967,16 +9006,14 @@ impl Saturation {
                             .all(|d| *d != DataProperty::top() && *d != DataProperty::bottom()),
                         // the definition is the one the checker reads, as the attempt's
                         // normalization asks
-                        AxiomKind::DatatypeDefinition(d, r) => {
-                            let defs = match &self.interner.dt_run {
-                                Some(run) => (!run.comps.is_empty()).then_some(&run.defs),
-                                None => attempt_defs.as_ref(),
-                            };
-                            !crate::vocab::is_reserved(d.as_str())
-                                && defs.is_some_and(|defs| {
-                                    defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
-                                })
-                        }
+                        AxiomKind::DatatypeDefinition(d, r) => match &self.interner.dt_run {
+                            Some(run) => {
+                                !run.comps.is_empty()
+                                    && !crate::vocab::is_reserved(d.as_str())
+                                    && run.defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
+                            }
+                            None => attempt_takes.contains(k),
+                        },
                         _ => true,
                     }
             });
@@ -8987,10 +9024,6 @@ impl Saturation {
                 reduction.is_some()
             );
         }
-        #[cfg(test)]
-        let probe_on = !self.dl_data_no_probe;
-        #[cfg(not(test))]
-        let probe_on = true;
         if self.dl_data == DataMode::Probe
             && (!tier_d || data_candidates)
             && probe_on

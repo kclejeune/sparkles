@@ -1739,3 +1739,70 @@ fn the_largest_data_cardinality_is_taken_in_negative_positions() {
         assert!(!holds(&a, c, "A"), "{c}: {a:?}");
     }
 }
+
+/// The probe's view of the attempt's definitions is gone before its charge is released,
+/// so a large definition that a later report copies is not live twice, and a run whose
+/// probe cannot ask for an attempt builds no such view, under the caller's limit and the
+/// pool's grant alone (roadmap item 1388).
+#[test]
+fn the_probe_holds_no_copy_of_the_definitions() {
+    use super::numeric::tests::measure;
+    let mut values = String::from("DataOneOf(");
+    for i in 0..20_000 {
+        values.push_str(&format!(" \"{i}\"^^xsd:integer"));
+    }
+    values.push(')');
+    let def = format!("DatatypeDefinition(:big {values})");
+    let body = format!(
+        "{def}\nSubClassOf(:K ObjectMinCardinality(0 :r DataSomeValuesFrom(:d xsd:integer)))\n{UNION}"
+    );
+    // the definition's range as the definitions hold it
+    let copy = super::dtcheck::range::data_range_bytes(match &axioms(&def)[0] {
+        AxiomKind::DatatypeDefinition(_, r) => r,
+        _ => unreachable!(),
+    });
+    assert!(copy > 1 << 20, "{copy}");
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    for (name, tierd_data, counting, view) in [
+        ("the probe", true, false, true),
+        ("no data attempts", false, false, false),
+        ("counting", true, true, false),
+    ] {
+        for pool in [false, true] {
+            let cap = 1usize << 30;
+            let granted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let g = granted.clone();
+            let mut l = Limits {
+                threads: 1,
+                tierd_data,
+                counting,
+                ..Limits::default()
+            };
+            if pool {
+                l.charge = Some(std::sync::Arc::new(move |n| {
+                    g.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n <= cap
+                }));
+            } else {
+                l.max_memory = Some(cap);
+            }
+            super::DEFS_VIEW.with(|v| v.set(None));
+            let mut sat = fresh(Opts::default());
+            let (res, _) = measure(|| sat.saturate(&all, None, &l));
+            res.unwrap();
+            let seen = super::DEFS_VIEW.with(|v| v.take());
+            if view {
+                let (before, after) = seen.expect("the probe builds the view");
+                assert!(
+                    after < before + copy / 2,
+                    "{name}, pool {pool}: {} bytes stay live after the view, for a copy of {copy}",
+                    after.saturating_sub(before)
+                );
+                assert!(sat.dl_data_last, "{name}: {:?}", sat.dl_data_why);
+            } else {
+                assert!(seen.is_none(), "{name}, pool {pool}: the view was built");
+                assert!(!sat.dl_data_last, "{name}");
+            }
+        }
+    }
+}
