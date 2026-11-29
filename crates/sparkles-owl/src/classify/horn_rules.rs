@@ -241,6 +241,7 @@ fn subset(a: &[Ex], b: &[Ex]) -> bool {
 /// of `n'`: every rule that reads the second derives from the first what it would derive
 /// from the second, or more. A successor that a new one dominates leaves `live`, and one
 /// that a successor in `live` dominates when it comes goes to `dominated` at once.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
 fn sync<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     if !dominates(ix) {
         return;
@@ -462,6 +463,7 @@ fn send_core<S: Sink>(ix: &Index, to: Ex, n: Ex, out: &mut S) {
 
 /// A successor by `r` in `n`, which the context links to unless `sent` says the EL rule
 /// of an existential restriction did. The answer says whether the successor was new.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
 pub fn succ<S: Sink>(
     ix: &Index,
     me: Ex,
@@ -666,6 +668,7 @@ fn send_named<S: Sink>(a: Ex, core: &[Ex], sends: &mut Sends, out: &mut S) {
 /// universal the context holds by then, so that universals that come one after another
 /// create no context for each conjunction on the way. The answer is whether it sent a
 /// conclusion to the context.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
 pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
     let Some(x) = st.extra.as_mut() else {
         return false;

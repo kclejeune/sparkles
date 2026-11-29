@@ -843,6 +843,7 @@ impl Interner {
         self.map.shrink_to_fit();
     }
 
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     pub fn node(&mut self, n: Node) -> Ex {
         let slot = match n {
             Node::Class(id) => Some((&mut self.class_nodes, id)),
@@ -910,6 +911,7 @@ impl Interner {
         }
     }
 
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     pub fn class(&mut self, c: &Class) -> Ex {
         match c.as_str() {
             vocab::OWL_THING => return TOP,
@@ -2375,6 +2377,7 @@ pub const DT_KEY: &str = "a key over a data property that the datatype checker t
 /// its consequences, why. An expression the classifier cannot represent is an error
 /// with the reason, and the axiom that holds it is left out: no stand-in for it is sound
 /// on both sides of a subsumption.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
 pub fn class_expression(
     c: &ClassExpression,
     it: &mut Interner,
@@ -3484,12 +3487,15 @@ impl Index {
     ///
     /// The property closure can grow with the square of the properties, so it stops with
     /// the bytes it reached when they pass `limit`, and when `stop` asks it to.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
+    #[inline(never)]
     pub fn build(
         ax: &Axioms,
         it: &mut Interner,
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Index, Halt> {
+        super::saturate::pin_page_layout();
         let mut ix = Index {
             roles: roles(ax, it, limit, stop)?,
             ..Index::default()

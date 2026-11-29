@@ -162,6 +162,7 @@ const SMALL: usize = 16;
 
 impl<T: Copy + Eq + std::hash::Hash> Small<T> {
     /// Adds a member, and says whether it is new.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     #[inline]
     pub fn insert(&mut self, x: T) -> bool {
         match &mut self.set {
@@ -290,6 +291,7 @@ impl Default for Subs {
 
 impl Subs {
     /// Adds a member, and says whether it is new.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     #[inline]
     pub fn insert(&mut self, x: Ex) -> bool {
         match self {
@@ -360,11 +362,34 @@ impl Subs {
     }
 }
 
-/// Whether a list holds `x`, comparing eight members at a time without a branch, which
-/// the compiler can do in vector registers.
+/// Raises the alignment of the caller's section to a 4 KiB page boundary, matching the
+/// 64-set indexing of the decoded-instruction and L1 instruction caches on x86-64 so that
+/// hot EL and Horn classification functions placed in a dedicated section keep fixed
+/// addresses modulo 4096 and modulo 64 across unrelated changes elsewhere in the crate
+/// (roadmap item 722).
+///
+/// The directive emits no instruction unless one byte of padding is due at that point.
+/// Its callers are non-inlined anchors in a dedicated `.text.sparkles_*` section.
+#[inline(always)]
+pub(crate) fn pin_page_layout() {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    // SAFETY: the template holds only an assembler directive, which reads and writes no
+    // register or memory, and the padding it may emit on x86-64 is a one-byte no-op.
+    unsafe {
+        std::arch::asm!(".p2align 12, , 1", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Whether a list holds `x`, comparing four members at a time without a branch, which
+/// the compiler can do in 128-bit vector registers. Four matches [`SUBS_LIST`] of 12, so
+/// lists of 4 to 12 members take vector comparisons instead of falling through to a
+/// branchy scalar loop on 4 to 7 members (roadmap item 722).
 #[inline]
 fn has(list: &[Ex], x: Ex) -> bool {
-    let (chunks, rest) = list.as_chunks::<8>();
+    let (chunks, rest) = list.as_chunks::<4>();
     for c in chunks {
         if c.iter().fold(false, |a, &y| a | (y == x)) {
             return true;
@@ -2804,6 +2829,7 @@ impl Sink for Out<'_, '_> {
         true
     }
 
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     #[inline]
     fn send(&mut self, to: Ex, c: Concl) {
         if to == self.me {
@@ -2941,6 +2967,7 @@ impl Out<'_, '_> {
     /// at a time. An outbox writes them once and gives each destination a run that
     /// points at them, a run without one takes each to-do list's lock once, and a run in
     /// steps keeps a message for each destination in its own list (roadmap item 889).
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     fn send_all(&mut self, dests: &[Ex], msgs: &[Concl]) {
         if msgs.is_empty() {
             return;
@@ -3399,6 +3426,7 @@ impl<'a> Run<'a> {
     /// Delivers a worker's outbox: the messages grouped by destination, each
     /// destination's to-do list taken once, and the contexts they activate added to the
     /// worker's queue.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     fn deliver(&self, outbox: &mut Outbox, mine: &mut VecDeque<Ex>) {
         if outbox.is_empty() {
             return;
@@ -3483,6 +3511,7 @@ impl<'a> Run<'a> {
     /// target, so that the outbox groups them without sorting each message (roadmap item
     /// 818). Says whether the run goes on, after the checks of the bounds a long flush
     /// makes, and leaves the marks at the lists' ends.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
     fn flush_links(&self, st: &State, out: &mut Out<'_, '_>, tally: &mut Tally) -> bool {
         if !out.pending {
             return true;
@@ -3889,7 +3918,24 @@ impl<'a> Run<'a> {
     /// before it takes more roots. A context that many others send to, such as a class
     /// that fills many existential restrictions, then takes the conclusions of a round
     /// in one activation rather than one at a time.
-    fn worker<R: Rules>(&self, mut others: Option<&dyn Fn()>) {
+    fn worker<R: Rules>(&self, others: Option<&dyn Fn()>) {
+        R::run_worker(self, others);
+    }
+
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
+    #[inline(never)]
+    fn worker_sat<R: Rules>(&self, others: Option<&dyn Fn()>) {
+        pin_page_layout();
+        self.worker_body::<R>(others);
+    }
+
+    #[inline(never)]
+    fn worker_disj<R: Rules>(&self, others: Option<&dyn Fn()>) {
+        self.worker_body::<R>(others);
+    }
+
+    #[inline(always)]
+    fn worker_body<R: Rules>(&self, mut others: Option<&dyn Fn()>) {
         // dropped last, after what the worker holds
         let _halt = HaltOnPanic::new(self);
         #[cfg(test)]
@@ -5140,13 +5186,17 @@ pub fn plain(ix: &Index) -> bool {
 
 /// The rules a saturation runs, as constants that the compiler folds, so that each set
 /// is its own instantiation of [`apply_rules`] and a rule left out costs no check.
-trait Rules {
+trait Rules: Sized {
     /// the rules of individuals and functional data roles, which [`plain`] leaves out
     const FULL: bool;
     /// the rules of Tier H (roadmap item 603)
     const HORN: bool = false;
     /// the rules of Tier D (roadmap item 603)
     const DISJ: bool = false;
+    /// Dispatches the worker into the EL/Horn hot section or the ordinary text section.
+    fn run_worker(run: &Run<'_>, others: Option<&dyn Fn()>) {
+        run.worker_sat::<Self>(others);
+    }
 }
 
 /// The rules of Tier D over an index that [`plain`] accepts: the EL rules without those
@@ -5156,6 +5206,9 @@ struct Disj;
 impl Rules for Disj {
     const FULL: bool = false;
     const DISJ: bool = true;
+    fn run_worker(run: &Run<'_>, others: Option<&dyn Fn()>) {
+        run.worker_disj::<Self>(others);
+    }
 }
 
 /// Rooted Tier D does not use the ordinary nominal bookkeeping. This fixture
@@ -5168,6 +5221,9 @@ struct DisjWithIndividuals;
 impl Rules for DisjWithIndividuals {
     const FULL: bool = true;
     const DISJ: bool = true;
+    fn run_worker(run: &Run<'_>, others: Option<&dyn Fn()>) {
+        run.worker_disj::<Self>(others);
+    }
 }
 
 /// The rules of Tier H over an index that [`plain`] accepts: the EL rules without those
@@ -10740,6 +10796,32 @@ mod linear_chain_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `has` matches every present member and rejects absent ones across every length
+    /// around the four-element vector chunk boundary and `SUBS_LIST`.
+    #[test]
+    fn subs_has_all_chunk_boundaries() {
+        for len in 0..=20u32 {
+            let list: Vec<Ex> = (0..len).map(|i| 100 + i * 3).collect();
+            for &x in &list {
+                assert!(has(&list, x), "len={len} missing {x}");
+            }
+            for absent in [0, 99, 101, 102, 100 + len * 3, u32::MAX] {
+                assert!(!has(&list, absent), "len={len} false hit {absent}");
+            }
+        }
+        let mut subs = Subs::default();
+        for i in 0..=(SUBS_LIST as u32 + 4) {
+            let x = 50 + i * 2;
+            assert!(!subs.contains(&x));
+            assert!(subs.insert(x));
+            assert!(!subs.insert(x));
+            for j in 0..=i {
+                assert!(subs.contains(&(50 + j * 2)));
+            }
+            assert!(!subs.contains(&(51 + i * 2)));
         }
     }
 }
