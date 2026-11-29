@@ -614,7 +614,16 @@ impl Interner {
     /// The bytes the interner takes, roughly: each expression with its entry in the
     /// table, the names with their IRIs, and a chunk's intersections.
     pub fn bytes(&self) -> usize {
-        self.core_bytes() + self.dt_run.as_ref().map_or(0, |r| r.bytes()) + self.canon_bytes()
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Like [`Interner::bytes`], polling `tick` across any retained `dt_run` component and
+    /// definition tables.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        Ok(self.core_bytes()
+            + self.dt_run.as_ref().map_or(Ok(0), |r| r.bytes_poll(tick))?
+            + self.canon_bytes())
     }
 
     /// Whether a chunk met data ranges or literals, whose ids its merge does not map, so

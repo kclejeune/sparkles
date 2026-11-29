@@ -3681,7 +3681,7 @@ impl ElDeps {
         for w in self.world_deps.values() {
             tick(1)?;
             total = total.saturating_add(
-                w.bytes()
+                w.bytes_poll(tick)?
                     .saturating_sub(std::mem::size_of::<world::WorldDep>()),
             );
         }
@@ -17028,7 +17028,7 @@ impl Saturation {
         } else {
             base.saturating_add(
                 self.interner
-                    .bytes()
+                    .bytes_poll(tick)?
                     .saturating_sub(self.interner.canon_bytes()),
             )
             .saturating_add(self.merge.uf_bytes())
@@ -17051,7 +17051,7 @@ impl Saturation {
         // data values, scopes), deduplicating `canon` via `canon_live_bytes()`.
         let mut total = self
             .interner
-            .bytes()
+            .bytes_poll(tick)?
             .saturating_sub(self.interner.canon_bytes())
             + ix.numeric_ledger
                 .as_ref()

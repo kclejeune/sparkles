@@ -2148,16 +2148,27 @@ pub struct WorldDep {
 impl WorldDep {
     /// Heap payload bytes owned by this dependency record (excluding inline `size_of::<WorldDep>()`).
     pub fn heap_bytes(&self) -> usize {
-        self.used_contexts
+        self.heap_bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Cooperatively polled variant of [`WorldDep::heap_bytes`], ticking `tick` for each
+    /// watched key.
+    pub fn heap_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let mut watched_bytes = 0usize;
+        for key in &self.watched_keys {
+            tick(1)?;
+            watched_bytes = watched_bytes.saturating_add(key.bytes());
+        }
+        Ok(self
+            .used_contexts
             .capacity()
             .saturating_add(self.used_exprs.capacity())
             .saturating_mul(std::mem::size_of::<Ex>())
-            .saturating_add(
-                self.watched_keys
-                    .iter()
-                    .map(super::index::Key::bytes)
-                    .sum::<usize>(),
-            )
+            .saturating_add(watched_bytes)
             .saturating_add(
                 self.watched_keys
                     .capacity()
@@ -2173,11 +2184,17 @@ impl WorldDep {
                 self.dt_sticky
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(u32, u8)>()),
-            )
+            ))
     }
 
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         std::mem::size_of::<WorldDep>().saturating_add(self.heap_bytes())
+    }
+
+    /// Retained heap and inline bytes of `self`, ticking `tick` for each watched key.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        Ok(std::mem::size_of::<WorldDep>().saturating_add(self.heap_bytes_poll(tick)?))
     }
 }
 

@@ -253,7 +253,7 @@ impl DtIx {
             )
             .saturating_add(self.refire.bytes_poll(tick)?)
             .saturating_add(self.sticky.lock().capacity())
-            .saturating_add(self.comps.bytes())
+            .saturating_add(self.comps.bytes_poll(&mut || tick(1))?)
             .saturating_add(self.ranges.lock().bytes());
         cache_bytes = total.saturating_add(cache_bytes);
         Ok(cache_bytes)

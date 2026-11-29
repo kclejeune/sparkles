@@ -12131,3 +12131,485 @@ fn rooted_parallel_retained_pure_el_worker_admission_polls_cancellation() {
         "expected PlanDone(PollErr) on cancellation during worker admission; trace={trace:?}"
     );
 }
+
+/// Helper for Round 5 P2 fail-first tests: runs a parallel rooted incremental edit over a
+/// retained `Saturation` and cancels on the first poll after the initial `PlanStart` poll,
+/// asserting that cancellation fires during `pre_plan_live_bytes_poll` before worker
+/// admission charges the pool or spawns workers.
+fn assert_parallel_worker_admission_cancels_before_grant(
+    sat: &mut Saturation,
+    base_refs: &[&AxiomKind],
+    label: &str,
+) {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+
+    let pad_target = MIN_AXIOMS + 64;
+    let pad_needed = pad_target.saturating_sub(base_refs.len());
+    let mut pad_body = String::from("SubClassOf(:Fresh :B)\n");
+    for _ in 0..pad_needed {
+        pad_body.push_str("Declaration(Class(:A))\n");
+    }
+    let added = axioms(&pad_body);
+    let added_refs: Vec<&AxiomKind> = added.iter().map(|a| &a.kind).collect();
+    let mut edited_refs = base_refs.to_vec();
+    edited_refs.extend_from_slice(&added_refs);
+    assert!(
+        edited_refs.len() > MIN_AXIOMS,
+        "{label}: edited axiom count {} must exceed MIN_AXIOMS ({MIN_AXIOMS}) to enter parallel worker admission",
+        edited_refs.len()
+    );
+    let changes = Changes {
+        added: &added_refs,
+        removed: &[],
+    };
+
+    let plan_started = Arc::new(AtomicBool::new(false));
+    let polls_after_plan_start = Arc::new(AtomicUsize::new(0));
+    let charges_after_plan_start = Arc::new(AtomicUsize::new(0));
+    let phases: Arc<parking_lot::Mutex<Vec<MergePhase>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+    let started_probe = plan_started.clone();
+    let phases_probe = phases.clone();
+    let started_cancel = plan_started.clone();
+    let polls_cancel = polls_after_plan_start.clone();
+    let started_charge = plan_started.clone();
+    let charges_cb = charges_after_plan_start.clone();
+
+    let res = with_merge_probe(
+        move |phase| {
+            if phase == (MergePhase::PlanStart { restarts: 0 }) {
+                started_probe.store(true, Ordering::SeqCst);
+            }
+            phases_probe.lock().push(phase);
+        },
+        || {
+            sat.classify(
+                &edited_refs,
+                Some(changes),
+                &Limits {
+                    threads: 4,
+                    rooted: true,
+                    cancelled: Some(Arc::new(move || {
+                        if started_cancel.load(Ordering::SeqCst) {
+                            polls_cancel.fetch_add(1, Ordering::SeqCst) >= 1
+                        } else {
+                            false
+                        }
+                    })),
+                    charge: Some(Arc::new(move |_bytes| {
+                        if started_charge.load(Ordering::SeqCst) {
+                            charges_cb.fetch_add(1, Ordering::SeqCst);
+                        }
+                        true
+                    })),
+                    ..Limits::default()
+                },
+            )
+        },
+    );
+
+    assert!(
+        matches!(res, Err(Error::Cancelled)),
+        "{label}: cancellation during retained-state parallel worker admission must return Error::Cancelled, got {res:?}"
+    );
+    assert_eq!(
+        charges_after_plan_start.load(Ordering::SeqCst),
+        0,
+        "{label}: cancellation must fire during pre_plan_live_bytes_poll before worker admission charges the pool"
+    );
+    let trace = phases.lock().clone();
+    assert!(
+        trace.contains(&MergePhase::PlanDone {
+            restarts: 0,
+            outcome: PlanKind::PollErr,
+        }),
+        "{label}: expected PlanDone(PollErr) on cancellation during worker admission; trace={trace:?}"
+    );
+}
+
+/// Item 823 Round 5 P2: a retained datatype index whose `comps` map records hundreds of
+/// non-checker data properties (activated by one `rdf:langString` range) must tick the
+/// shared `pre_plan_live_bytes_poll` counter through `Comps::bytes_poll` and cancel before
+/// any parallel worker grant.
+#[test]
+fn rooted_parallel_retained_nested_dt_comps_polls_cancellation() {
+    use std::fmt::Write;
+
+    let mut body = String::from("SubClassOf(:A :B)\nDataPropertyRange(:p_trig rdf:langString)\n");
+    let extra_props = 400usize;
+    for i in 0..extra_props {
+        let _ = writeln!(&mut body, "SubDataPropertyOf(:p{i:04} :p_hub)");
+    }
+    let base = axioms(&body);
+    let base_refs: Vec<&AxiomKind> = base.iter().map(|a| &a.kind).collect();
+
+    let mut sat = Saturation::default();
+    let initial = sat
+        .classify(
+            &base_refs,
+            None,
+            &Limits {
+                threads: 4,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .expect("initial classification with retained DtIx must succeed");
+    assert!(initial.consistent);
+    let dt = sat
+        .index
+        .as_ref()
+        .and_then(|ix| ix.dt.as_deref())
+        .expect("rdf:langString range must activate and retain DtIx");
+    assert!(
+        sat.ctx.len() < 100,
+        "fixture should stay small outside DtIx.comps; got {} contexts",
+        sat.ctx.len()
+    );
+
+    let mut dt_ticks = 0usize;
+    let dt_polled = dt
+        .bytes_poll(&mut |w| {
+            dt_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("DtIx::bytes_poll must succeed");
+    let dt_unpolled = dt.bytes();
+
+    let exact_live = sat.pre_plan_live_bytes(0);
+    let mut total_ticks = 0usize;
+    let polled_live = sat
+        .pre_plan_live_bytes_with_tick(0, &mut |w| {
+            total_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("pre_plan_live_bytes_with_tick must succeed");
+    let mut stop_ticks = 0usize;
+    let stopped = sat.pre_plan_live_bytes_with_tick(0, &mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+
+    assert_parallel_worker_admission_cancels_before_grant(&mut sat, &base_refs, "DtIx.comps");
+
+    assert_eq!(dt_polled, dt_unpolled);
+    assert!(
+        dt_ticks > extra_props,
+        "DtIx::bytes_poll must tick across comps entries (expected > {extra_props}, got {dt_ticks})",
+    );
+    assert_eq!(polled_live, exact_live);
+    assert!(
+        total_ticks >= RANGE_POLL_STEP,
+        "expected >= {RANGE_POLL_STEP} shared ticks with DtIx.comps included, got {total_ticks}"
+    );
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+}
+
+/// Item 823 Round 5 P2: a retained `ElDeps` entry whose `WorldDep::watched_keys` holds
+/// many keys must tick the shared `pre_plan_live_bytes_poll` counter through
+/// `WorldDep::bytes_poll` and cancel before any parallel worker grant.
+#[test]
+fn rooted_parallel_retained_nested_world_dep_polls_cancellation() {
+    let base = axioms("SubClassOf(:A :B)");
+    let base_refs: Vec<&AxiomKind> = base.iter().map(|a| &a.kind).collect();
+
+    let mut sat = Saturation::default();
+    let initial = sat
+        .classify(
+            &base_refs,
+            None,
+            &Limits {
+                threads: 4,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .expect("initial classification must succeed");
+    assert!(initial.consistent);
+
+    let key_count = RANGE_POLL_STEP + 512;
+    let dep = world::WorldDep {
+        watched_keys: (0..key_count as u32)
+            .map(|i| index::Key {
+                class: i,
+                objects: vec![i],
+                data: Vec::new(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut world_dep_ticks = 0usize;
+    let world_dep_polled = dep
+        .bytes_poll(&mut |w| {
+            world_dep_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("WorldDep::bytes_poll must succeed");
+    assert_eq!(world_dep_polled, dep.bytes());
+    assert_eq!(world_dep_ticks, key_count);
+    sat.el_deps.phase2_ran = true;
+    sat.el_deps.world_deps.insert(0, dep);
+
+    let mut deps_ticks = 0usize;
+    let deps_polled = sat
+        .el_deps
+        .bytes_poll(&mut |w| {
+            deps_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("ElDeps::bytes_poll must succeed");
+    let deps_unpolled = sat.el_deps.bytes();
+
+    let exact_live = sat.pre_plan_live_bytes(0);
+    let polled_live = sat
+        .pre_plan_live_bytes_with_tick(0, &mut |_| Ok::<(), Error>(()))
+        .unwrap();
+    let mut stop_ticks = 0usize;
+    let stopped = sat.pre_plan_live_bytes_with_tick(0, &mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+
+    assert_parallel_worker_admission_cancels_before_grant(
+        &mut sat,
+        &base_refs,
+        "WorldDep.watched_keys",
+    );
+
+    assert_eq!(deps_polled, deps_unpolled);
+    assert!(
+        deps_ticks >= key_count,
+        "ElDeps::bytes_poll must tick across WorldDep.watched_keys (expected >= {key_count}, got {deps_ticks})"
+    );
+    assert_eq!(polled_live, exact_live);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+}
+
+/// Item 823 Round 5 P2: retained Tier D context state (`DlSt::pred_in` and
+/// `DlSt::promoted`) must tick the shared `pre_plan_live_bytes_poll` counter through
+/// `Extra::bytes_poll` -> `DlSt::bytes_poll` and cancel before any parallel worker grant.
+#[test]
+fn rooted_parallel_retained_nested_dl_st_polls_cancellation() {
+    let base = axioms("SubClassOf(:A :B)");
+    let base_refs: Vec<&AxiomKind> = base.iter().map(|a| &a.kind).collect();
+
+    let mut sat = Saturation::default();
+    let initial = sat
+        .classify(
+            &base_refs,
+            None,
+            &Limits {
+                threads: 4,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .expect("initial classification must succeed");
+    assert!(initial.consistent);
+
+    let entries = RANGE_POLL_STEP + 64;
+    let mut dl_st = dl_rules::DlSt::default();
+    for i in 0..entries as u32 {
+        dl_st.pred_in.insert(i, vec![i]);
+        dl_st.promoted.insert(vec![Lit::x(i)].into_boxed_slice());
+    }
+
+    let ctx_slot = sat
+        .ctx
+        .iter()
+        .find_map(|c| c.get())
+        .expect("retained classification must hold at least one initialized context");
+    let (st_polled, st_unpolled, st_ticks) = {
+        let mut st = ctx_slot.st.lock();
+        st.extra().dl = Some(Box::new(dl_st));
+        let mut st_ticks = 0usize;
+        let st_polled = st
+            .bytes_poll(&mut |w| {
+                st_ticks += w;
+                Ok::<(), Error>(())
+            })
+            .expect("State::bytes_poll must succeed");
+        (st_polled, st.bytes(), st_ticks)
+    };
+
+    let exact_live = sat.pre_plan_live_bytes(0);
+    let polled_live = sat
+        .pre_plan_live_bytes_with_tick(0, &mut |_| Ok::<(), Error>(()))
+        .unwrap();
+    let mut stop_ticks = 0usize;
+    let stopped = sat.pre_plan_live_bytes_with_tick(0, &mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+
+    assert_parallel_worker_admission_cancels_before_grant(&mut sat, &base_refs, "DlSt");
+
+    assert_eq!(st_polled, st_unpolled);
+    assert!(
+        st_ticks >= 2 * entries,
+        "State::bytes_poll must tick across DlSt.pred_in and DlSt.promoted (expected >= {}, got {st_ticks})",
+        2 * entries
+    );
+    assert_eq!(polled_live, exact_live);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+}
+
+/// Item 823 Round 5 P2: retained Tier D index lazy-head and guard tables (`DlIx::lazy`
+/// and `DlIx::lazy_by_guard`) must tick the shared `pre_plan_live_bytes_poll` counter
+/// through `DlIx::bytes_poll` and cancel before any parallel worker grant.
+#[test]
+fn rooted_parallel_retained_nested_dl_ix_lazy_polls_cancellation() {
+    let base = axioms("SubClassOf(:A :B)\nSubObjectPropertyOf(:r :s)");
+    let base_refs: Vec<&AxiomKind> = base.iter().map(|a| &a.kind).collect();
+
+    let mut sat = Saturation::default();
+    let initial = sat
+        .classify(
+            &base_refs,
+            None,
+            &Limits {
+                threads: 4,
+                rooted: true,
+                ..Limits::default()
+            },
+        )
+        .expect("initial classification must succeed");
+    assert!(initial.consistent);
+
+    let entries = RANGE_POLL_STEP + 64;
+    let mut dl_ax = dl_norm::DlAx {
+        counting: true,
+        ..Default::default()
+    };
+    for i in 0..entries as u32 {
+        dl_ax
+            .lazy
+            .push((Some(i + 10), 1, 0, index::TOP, vec![i + 20]));
+    }
+    let dl_ix = {
+        let ix = sat.index.as_ref().expect("retained index");
+        dl_rules::DlIx::new(&dl_ax, &[], ix, sat.ctx.len())
+    };
+    let mut dl_ticks = 0usize;
+    let dl_polled = dl_ix
+        .bytes_poll(&mut |w| {
+            dl_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("DlIx::bytes_poll must succeed");
+    let dl_unpolled = dl_ix
+        .bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+        .unwrap();
+
+    sat.index.as_mut().expect("retained index").dl = Some(Box::new(dl_ix));
+
+    let exact_live = sat.pre_plan_live_bytes(0);
+    let polled_live = sat
+        .pre_plan_live_bytes_with_tick(0, &mut |_| Ok::<(), Error>(()))
+        .unwrap();
+    let mut stop_ticks = 0usize;
+    let stopped = sat.pre_plan_live_bytes_with_tick(0, &mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+
+    assert_parallel_worker_admission_cancels_before_grant(
+        &mut sat,
+        &base_refs,
+        "DlIx.lazy+lazy_by_guard",
+    );
+
+    assert_eq!(dl_polled, dl_unpolled);
+    assert!(
+        dl_ticks >= 2 * entries,
+        "DlIx::bytes_poll must tick across lazy and lazy_by_guard (expected >= {}, got {dl_ticks})",
+        2 * entries
+    );
+    assert_eq!(polled_live, exact_live);
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+}
+
+/// Audit coverage: when an `Interner` still holds a `DtRun` with many data-property
+/// components, `Interner::bytes_poll` must thread `tick` through `DtRun::bytes_poll`
+/// while preserving byte-count parity with `Interner::bytes`.
+#[test]
+fn interner_bytes_poll_ticks_across_dt_run_and_matches_bytes() {
+    use std::fmt::Write;
+
+    let mut body = String::from("DataPropertyRange(:p_trig rdf:langString)\n");
+    let extra_props = RANGE_POLL_STEP + 64;
+    for i in 0..extra_props {
+        let _ = writeln!(&mut body, "SubDataPropertyOf(:p{i:04} :p_hub)");
+    }
+    let ax = axioms(&body);
+    let refs: Vec<&AxiomKind> = ax.iter().map(|a| &a.kind).collect();
+
+    let defs = super::dtcheck::range::Defs::default();
+    let comps = super::dtcheck::comp::Comps::of(&refs, &defs, &|| false)
+        .expect("Comps::of must build component map");
+    let mut it = Interner::new();
+    it.dt_run = Some(Box::new(super::dtcheck::atoms::DtRun {
+        comps,
+        defs,
+        stop: super::dtcheck::atoms::Stop::default(),
+        budget: None,
+        stopped: None,
+    }));
+
+    let dt_run = it.dt_run.as_deref().expect("retained dt_run");
+    let mut run_ticks = 0usize;
+    let run_polled = dt_run
+        .bytes_poll(&mut |w| {
+            run_ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("DtRun::bytes_poll must succeed");
+    assert_eq!(run_polled, dt_run.bytes());
+    assert!(run_ticks > extra_props);
+
+    let mut ticks = 0usize;
+    let polled = it
+        .bytes_poll(&mut |w| {
+            ticks += w;
+            Ok::<(), Error>(())
+        })
+        .expect("Interner::bytes_poll must succeed");
+    assert_eq!(polled, it.bytes());
+    assert!(
+        ticks > extra_props,
+        "Interner::bytes_poll must tick across DtRun comps (expected > {extra_props}, got {ticks})",
+    );
+
+    let mut stop_ticks = 0usize;
+    let stopped = it.bytes_poll(&mut |w| {
+        stop_ticks += w;
+        if stop_ticks >= RANGE_POLL_STEP {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert_eq!(stop_ticks, RANGE_POLL_STEP);
+}

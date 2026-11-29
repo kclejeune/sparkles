@@ -462,7 +462,7 @@ impl Extra {
             + self.links.capacity() * 8
             + self.groups.capacity() * std::mem::size_of::<Group>()
             + self.horn.bytes()
-            + self.dl.as_ref().map_or(0, |d| d.bytes())
+            + self.dl.as_ref().map_or(Ok(0), |d| d.bytes_poll(tick))?
             + self.dt.capacity() * std::mem::size_of::<super::dt_sat::DtSt>();
         for g in &self.groups {
             tick(1)?;

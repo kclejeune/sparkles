@@ -38,7 +38,7 @@
 
 use super::dl_clause::{
     Clause, EQ, F, Lit, Lits, Made, NE, RL, RTerm, RY, Store, Table, Term, X, XL, XLit, Y,
-    admit_lit, hash_table_bytes, map_vec_bytes, map_vec_push, map_vec_push_bound,
+    admit_lit, hash_table_bytes, map_vec_bytes_poll, map_vec_push, map_vec_push_bound,
     next_hash_table_bytes, next_vec_cap, set_insert_bound, set_insert_delta, vec_grow_bound,
     vec_push_delta,
 };
@@ -823,21 +823,11 @@ impl DlIx {
             + table_bytes(self.atmost.capacity(), 12)
             + self.atmosts.capacity() * 12
             + self.lazy.capacity() * std::mem::size_of::<LazyIx>()
-            + self
-                .lazy
-                .iter()
-                .map(|(_, _, _, h)| h.len() * 4)
-                .sum::<usize>()
             + table_bytes(self.lazy_by_guard.capacity(), 32)
             + table_bytes(self.self_of.capacity(), 8)
             + self.self_quals.capacity() * 12
             + self.self_atoms.capacity() * 4
             + self.self_rows.capacity() * 8
-            + self
-                .lazy_by_guard
-                .values()
-                .map(|v| v.capacity() * 4)
-                .sum::<usize>()
             + self
                 .counting_rules
                 .as_deref()
@@ -852,6 +842,14 @@ impl DlIx {
             + table_bytes(self.skip_weaken.capacity(), 24)
             + table_bytes(self.witnesses.capacity(), 8)
             + self.least.capacity();
+        for (_, _, _, h) in &self.lazy {
+            tick(1)?;
+            total += h.len() * 4;
+        }
+        for v in self.lazy_by_guard.values() {
+            tick(1)?;
+            total += v.capacity() * 4;
+        }
         for (b, h) in &self.clauses {
             tick(1)?;
             total += 40 + (b.len() + h.len()) * 4;
@@ -2312,10 +2310,18 @@ impl DlSt {
         self.scan_reads
     }
 
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
-        std::mem::size_of::<DlSt>()
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Retained heap and inline bytes of `self`, ticking `tick` across predecessor,
+    /// promoted-head, and rooted-state tables.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = std::mem::size_of::<DlSt>()
             + self.store.bytes()
-            + map_vec_bytes(&self.pred_in)
+            + map_vec_bytes_poll(&self.pred_in, tick)?
             + hash_table_bytes(self.pred_seen.capacity(), std::mem::size_of::<(Ex, u32)>())
             + self.dpreds.capacity() * std::mem::size_of::<(Ex, Ex)>()
             + self.edges.capacity() * std::mem::size_of::<(Ex, Ex)>()
@@ -2326,14 +2332,16 @@ impl DlSt {
                 std::mem::size_of::<((Role, Ex), u32)>(),
             )
             + hash_table_bytes(self.promoted.capacity(), std::mem::size_of::<Box<[Lit]>>())
-            + self
-                .promoted
-                .iter()
-                .map(|h| h.len() * std::mem::size_of::<Lit>())
-                .sum::<usize>()
             + self.neg.capacity() * std::mem::size_of::<Ex>()
-            + self.root.as_ref().map_or(0, |r| r.bytes())
-            + self.pending.capacity() * std::mem::size_of::<Ex>()
+            + self.pending.capacity() * std::mem::size_of::<Ex>();
+        for h in &self.promoted {
+            tick(1)?;
+            total += h.len() * std::mem::size_of::<Lit>();
+        }
+        if let Some(r) = &self.root {
+            total += r.bytes_poll(tick)?;
+        }
+        Ok(total)
     }
 
     /// Whether the context has no clause waiting for the rules and no minimum waiting to
