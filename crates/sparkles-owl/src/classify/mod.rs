@@ -8366,10 +8366,37 @@ impl Saturation {
         })
     }
 
+    /// The bytes the build's baseline holds for the interner, the axioms and the chain
+    /// ranges, as its refreshes count them.
+    fn pair_live(
+        &self,
+        ax: &Axioms,
+        chain_ranges_bytes: usize,
+        limits: &Limits,
+    ) -> Result<(usize, usize), Error> {
+        let outside = ax
+            .bytes()
+            .checked_add(chain_ranges_bytes)
+            .ok_or(Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used: usize::MAX,
+            })?;
+        let live = self
+            .interner
+            .bytes()
+            .checked_add(outside)
+            .ok_or(Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used: usize::MAX,
+            })?;
+        Ok((live, outside))
+    }
+
     /// Brings the build's baseline up to what the interner and the axioms hold before a
     /// normalization outside OWL 2 EL, whose pairs of disjoint properties its checks
-    /// admit beside it, when the caller's limit or its pool can refuse them.
-    fn refresh_pair_base(
+    /// admit beside it and hold while they live, when the caller's limit or its pool can
+    /// refuse them.
+    fn begin_pairs(
         &self,
         ax: &Axioms,
         chain_ranges_bytes: usize,
@@ -8384,18 +8411,32 @@ impl Saturation {
         else {
             return Ok(());
         };
-        let live = self
-            .interner
-            .bytes()
-            .checked_add(ax.bytes())
-            .and_then(|n| n.checked_add(chain_ranges_bytes))
-            .ok_or(Error::Memory {
-                limit: limits.max_memory.unwrap_or(usize::MAX),
-                used: usize::MAX,
-            })?;
+        let (live, outside) = self.pair_live(ax, chain_ranges_bytes, limits)?;
         b.refresh_base(live)?;
-        b.set_pair_mark(horn::PairBudget::interner_bytes(&self.interner, None));
+        b.begin_pairs(outside);
         Ok(())
+    }
+
+    /// Ends that normalization: what it kept is in the axioms or dropped, so the bytes it
+    /// held give way to a baseline over the interner and the axioms.
+    fn end_pairs(
+        &self,
+        ax: &Axioms,
+        chain_ranges_bytes: usize,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        let Some(b) = self
+            .interner
+            .ranges
+            .budget
+            .as_ref()
+            .filter(|b| b.may_refuse())
+        else {
+            return Ok(());
+        };
+        b.end_pairs();
+        let (live, _) = self.pair_live(ax, chain_ranges_bytes, limits)?;
+        b.refresh_base(live)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8884,8 +8925,38 @@ impl Saturation {
         // A property disjointness or a datatype definition outside OWL 2 EL counts when the
         // attempt can take it: the disjointness when it names neither the top nor the
         // bottom data property, since the attempt puts every other data property on the
-        // checker, and the definition when the run has a checker component, which the
-        // components find from every axiom (roadmap item 1388).
+        // checker, and the definition when the attempt's components, which it finds from
+        // every axiom and puts on the checker, are not empty and read that definition
+        // (roadmap item 1388). A probe without a checker component of its own builds them
+        // as the attempt would, only when a definition asks.
+        let attempt_defs = if self.dl_data == DataMode::Probe
+            && !limits.el_only
+            && self.interner.dt_run.is_none()
+            && candidates.iter().any(|k| {
+                matches!(k, AxiomKind::DatatypeDefinition(d, _)
+                    if !crate::vocab::is_reserved(d.as_str()))
+            }) {
+            let budget = self
+                .interner
+                .ranges
+                .budget
+                .clone()
+                .expect("build installs a numeric budget");
+            // a refusal of the components' memory asks for no attempt, as the probe would
+            // have answered without them
+            match dt_comps(axioms, axioms, &budget, limits) {
+                Ok((comps, defs, guard)) => {
+                    let found = (!comps.is_empty()).then_some(defs);
+                    drop(comps);
+                    drop(guard);
+                    found
+                }
+                Err(Error::Memory { .. }) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
         let data_candidates = self.dl_data == DataMode::Probe
             && candidates.iter().any(|k| {
                 !dl_norm::may_accept(k)
@@ -8894,16 +8965,16 @@ impl Saturation {
                         AxiomKind::DisjointDataProperties(ps) => ps
                             .iter()
                             .all(|d| *d != DataProperty::top() && *d != DataProperty::bottom()),
-                        // the run's components come from every axiom, so a property
-                        // that only an axiom outside OWL 2 EL names has one, and the
-                        // definition is the one the checker reads, as the attempt's
+                        // the definition is the one the checker reads, as the attempt's
                         // normalization asks
                         AxiomKind::DatatypeDefinition(d, r) => {
+                            let defs = match &self.interner.dt_run {
+                                Some(run) => (!run.comps.is_empty()).then_some(&run.defs),
+                                None => attempt_defs.as_ref(),
+                            };
                             !crate::vocab::is_reserved(d.as_str())
-                                && self.interner.dt_run.as_ref().is_some_and(|run| {
-                                    !run.comps.is_empty()
-                                        && run.defs.map().get(d).map(std::sync::Arc::as_ref)
-                                            == Some(r)
+                                && defs.is_some_and(|defs| {
+                                    defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
                                 })
                         }
                         _ => true,
@@ -9027,8 +9098,8 @@ impl Saturation {
         }
         if tier_d && !horn_keeps_share {
             self.dl_tried = true;
-            self.refresh_pair_base(&ax, chain_ranges_bytes, limits)?;
-            if let Some((flags, d)) = dl_norm::normalize(
+            self.begin_pairs(&ax, chain_ranges_bytes, limits)?;
+            let normalized = dl_norm::normalize(
                 &candidates,
                 &mut self.interner,
                 &mut ax,
@@ -9041,9 +9112,11 @@ impl Saturation {
                     automata: limits.dl_automata_level(),
                     data: data_attempt,
                 },
-            )
-            .map_err(halt)?
-            {
+            );
+            let ended = self.end_pairs(&ax, chain_ranges_bytes, limits);
+            let normalized = normalized.map_err(halt)?;
+            ended?;
+            if let Some((flags, d)) = normalized {
                 if data_attempt && let Some(i) = flags.iter().position(|t| !*t) {
                     self.decline_data(format!(
                         "Tier D leaves out axiom {i} of the {} outside OWL 2 EL",
@@ -9081,14 +9154,16 @@ impl Saturation {
         if !dl_taken && !candidates.is_empty() && !limits.el_only {
             self.horn_tried = true;
             // a Tier D normalization that took nothing may have interned into the interner
-            self.refresh_pair_base(&ax, chain_ranges_bytes, limits)?;
-            let flags = match horn::normalize(
+            self.begin_pairs(&ax, chain_ranges_bytes, limits)?;
+            let normalized = horn::normalize(
                 &candidates,
                 &mut self.interner,
                 &mut ax,
                 limits.max_memory,
                 &stop,
-            ) {
+            );
+            let ended = self.end_pairs(&ax, chain_ranges_bytes, limits);
+            let flags = match normalized {
                 Ok(flags) => flags,
                 Err(index::Halt::Stopped) => {
                     self.interner.check_dt_stop(limits)?;
@@ -9096,6 +9171,7 @@ impl Saturation {
                 }
                 Err(h) => return Err(halt(h)),
             };
+            ended?;
             self.interner.ranges.check()?;
             taken.extend(
                 candidates

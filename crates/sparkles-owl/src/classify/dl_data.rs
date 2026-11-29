@@ -3379,7 +3379,7 @@ mod tests {
 
     /// A component with many properties and few atoms holds tables linear in its
     /// properties and a graph over the properties of its atoms and those above them,
-    /// whatever its disjoint pairs. The tables take about 1.25 MiB for one atom here, where a table over
+    /// whatever its disjoint pairs. The tables take about 1.5 MiB for one atom here, where a table over
     /// every pair of properties would hold 128 MiB (roadmap item 1388).
     #[test]
     fn a_component_with_many_properties_and_few_atoms_holds_little() {

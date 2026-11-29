@@ -246,11 +246,14 @@ its range, as the Horn tier takes both. The normalization admits a disjointness'
 before it reserves them, against the caller's memory limit and through the build's budget
 with its floor and the pool's grant, both alone and as they join the pairs of earlier
 axioms. While a list of pairs grows, the old list, the new one and the incoming pairs are
-charged in full, since all three are live at once. The Horn normalization admits its pairs
-the same way. Either axiom asks for the attempt when no data restriction does, a
+charged in full, since all three are live at once. The lists the normalization keeps stay
+held in the build's budget until it ends, so a later admission, such as a range
+conversion's, sees them, and a check brings the build's baseline up to the interner and the
+axioms, so growth that a conversion already transferred into it is counted once. The Horn
+normalization admits its pairs the same way. Either axiom asks for the attempt when no data restriction does, a
 disjointness when none of its properties is the top or bottom data property and a
-definition when the run has a checker component, which the components find from every
-axiom. The successor of a cardinality is a 64-bit
+definition when the components that the attempt finds from every axiom are not empty
+and read that definition. The successor of a cardinality is a 64-bit
 count, so the largest cardinality, 4,294,967,295, is taken on the left. Data assertions still decline the attempt, since
 they hold individuals, and a data restriction over several properties is outside the
 checker's atoms. The clause enumeration no longer visits every set of a component's
@@ -276,7 +279,7 @@ check when it has more heads than the cap or when the square of its element coun
 64 times the cap, and it declines later when a check meets a checker bound or a value
 space that the checker does not count. The graph of links numbers only the properties of
 the elements and those above them, and it reads the disjoint pairs from lists of
-partners, so a component of 32,768 properties with one atom holds about 1.25 MiB of
+partners, so a component of 32,768 properties with one atom holds about 1.5 MiB of
 tables, where a table over every pair of properties would hold 128 MiB. The scan of the
 emitted clauses for one inside a set, the scan of the disjoint partners and the scan of
 the words of two rows of properties count each entry, partner or word toward one interval

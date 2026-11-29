@@ -2308,6 +2308,8 @@ fn normalize_within(
         {
             return Ok(None);
         }
+        // the retry starts from nothing, and this pass's lists are gone
+        budget.set_accum(0);
         return normalize_within(axioms, it, ax, limit, stop, allowed, relations, false);
     }
     let roles = it.roles.len() as Role;

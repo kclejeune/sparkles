@@ -1506,6 +1506,53 @@ fn the_pairs_of_a_data_property_disjointness_are_admitted_before_they_are_reserv
         group("q", two)
     );
     let buf = two * (two - 1) / 2 * pair;
+    // the pairs and a range of 60,000 values, whose admission while the pairs live sees
+    // them, so the run is refused at the cap rather than at the Tier D attempt's later
+    // need; the range itself holds more than the build admits for it (roadmap item 1598),
+    // so the bytes live are not bounded by the cap here
+    let mut values = String::from("DataOneOf(");
+    for i in 0..60_000 {
+        values.push_str(&format!(" \"{i}\"^^xsd:integer"));
+    }
+    values.push(')');
+    let ranged = format!("{single}\nDataPropertyRange(:p1 {values})");
+    let held = one * (one - 1) / 2 * pair + (3 << 20);
+    for pool in [false, true] {
+        let ax = axioms(&ranged);
+        let all: Vec<&AxiomKind> = ax.iter().collect();
+        let granted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g = granted.clone();
+        let l = if pool {
+            Limits {
+                threads: 1,
+                charge: Some(std::sync::Arc::new(move |n| {
+                    g.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n <= held
+                })),
+                ..Limits::default()
+            }
+        } else {
+            Limits {
+                threads: 1,
+                max_memory: Some(held),
+                ..Limits::default()
+            }
+        };
+        let mut sat = fresh(Opts::default());
+        match sat.saturate(&all, None, &l) {
+            Ok(out) => {
+                assert!(out.stats.dl_over_budget, "pool {pool}");
+                assert!(
+                    out.stats.peak_memory <= held + (64 << 10),
+                    "pool {pool}: refused at {} under the cap of {held}",
+                    out.stats.peak_memory
+                );
+            }
+            Err(Error::Memory { used, .. }) => {
+                assert!(used <= held + (64 << 10), "pool {pool}: {used}");
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
     for (body, cap, pool) in [
         // one buffer of every pair, under a cap of half of it, as the caller's limit and
         // as the pool's grant
@@ -1560,16 +1607,22 @@ fn the_pairs_of_a_data_property_disjointness_are_admitted_before_they_are_reserv
 
 /// A datatype definition outside OWL 2 EL asks for the attempt when the only property of
 /// its component is one that only an axiom outside OWL 2 EL names, and that Tier D takes
-/// without the attempt (roadmap item 1388).
+/// without the attempt, whether the probe's components put it on the checker or only the
+/// attempt's do (roadmap item 1388).
 #[test]
 fn a_definition_alone_asks_for_the_attempt() {
-    let body = format!(
-        "DatatypeDefinition(:small DatatypeRestriction(xsd:integer xsd:maxInclusive \"3\"^^xsd:integer))\n\
-         SubClassOf(:K ObjectMinCardinality(0 :r DataMinCardinality(1 :d xsd:integer)))\n{UNION}"
-    );
-    let (sat, a, _) = run(&body, Opts::default());
-    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
-    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    for filler in [
+        "DataMinCardinality(1 :d xsd:integer)",
+        "DataSomeValuesFrom(:d xsd:integer)",
+    ] {
+        let body = format!(
+            "DatatypeDefinition(:small DatatypeRestriction(xsd:integer xsd:maxInclusive \"3\"^^xsd:integer))\n\
+             SubClassOf(:K ObjectMinCardinality(0 :r {filler}))\n{UNION}"
+        );
+        let (sat, a, _) = run(&body, Opts::default());
+        assert!(sat.dl_data_last, "{filler}: {:?}", sat.dl_data_why);
+        assert!(a.excluded.is_empty(), "{filler}: {:?}", a.excluded);
+    }
 }
 
 /// A component decline keeps the pass without the attempt across successive edits neutral
