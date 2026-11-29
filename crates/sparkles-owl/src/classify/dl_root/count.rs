@@ -766,6 +766,30 @@ struct EdgeRef {
     dom: bool,
 }
 
+fn for_range_combos(len: usize, choose_k: usize, cb: &mut dyn FnMut(&[usize]) -> bool) -> bool {
+    if choose_k > len {
+        return true;
+    }
+    let mut idx = [0usize; AT_MOST_WIDEST];
+    let idx = &mut idx[..choose_k];
+    for (i, p) in idx.iter_mut().enumerate() {
+        *p = i;
+    }
+    loop {
+        if !cb(idx) {
+            return false;
+        }
+        let Some(j) = (0..choose_k).rev().find(|&j| idx[j] < len - choose_k + j) else {
+            break;
+        };
+        idx[j] += 1;
+        for i in j + 1..choose_k {
+            idx[i] = idx[i - 1] + 1;
+        }
+    }
+    true
+}
+
 fn for_combos(pool: &[usize], choose_k: usize, cb: &mut dyn FnMut(&[usize]) -> bool) -> bool {
     if choose_k > pool.len() {
         return true;
@@ -971,15 +995,25 @@ impl Maximum {
                 return true;
             }
         }
+        let need_dom_tags = allow_gbody && !fixed_local && !given.dom;
         let total = refs_count.checked_add(holder_count);
-        let Some(scratch) = total
+        let Some(base_scratch) = total
             .and_then(|n| n.checked_mul(size_of::<EdgeRef>()))
             .and_then(|b| {
                 b.checked_add(refs_count.checked_add(1)?.checked_mul(size_of::<usize>())?)
             })
-            .and_then(|b| b.checked_add(refs_count.checked_mul(size_of::<u8>())?))
-            .and_then(|b| b.checked_add(refs_count.checked_mul(size_of::<usize>())?))
         else {
+            out.speculative_overflow();
+            return false;
+        };
+        let Some(scratch) = (if need_dom_tags {
+            refs_count
+                .checked_mul(size_of::<u8>())
+                .and_then(|u| base_scratch.checked_add(u))
+                .and_then(|b| b.checked_add(refs_count.checked_mul(size_of::<usize>())?))
+        } else {
+            Some(base_scratch)
+        }) else {
             out.speculative_overflow();
             return false;
         };
@@ -990,7 +1024,6 @@ impl Maximum {
         if !out.ensure_admitted(need) {
             return false;
         }
-        let need_dom_tags = allow_gbody && !fixed_local && !given.dom;
         let mut refs = Vec::with_capacity(refs_count + holder_count);
         if !scan(found, out, &mut |found, out, t, p| {
             if eligible(p.0) {
@@ -1088,15 +1121,20 @@ impl Maximum {
             holders_has_clean |= !d.store.clauses[e.pivot.0 as usize].gbody;
             holders_has_dom |= e.dom;
         }
-        let base_open = fixed_local || given.dom || holders_has_dom;
+        let all_subsets_open = !need_dom_tags || holders_has_dom;
         let can_uncut = !given.gbody && (fixed.is_none() || holders_has_clean);
-        let mut bucket = Vec::with_capacity(refs_count);
-        let mut group_order = Vec::with_capacity(refs_count);
+        let mut bucket = if all_subsets_open {
+            Vec::new()
+        } else {
+            Vec::with_capacity(refs_count)
+        };
+        let mut group_order = if all_subsets_open {
+            Vec::new()
+        } else {
+            Vec::with_capacity(refs_count)
+        };
         let (mut n_u, mut n_c, mut n_g) = (0usize, 0usize, 0usize);
-        let subsets = if base_open {
-            for g in 0..groups {
-                group_order.push(g);
-            }
+        let subsets = if all_subsets_open {
             choose(groups, k)
         } else {
             for g in 0..groups {
@@ -1182,10 +1220,8 @@ impl Maximum {
                 out,
             )
         };
-        if base_open {
-            if !for_combos(&group_order[..groups], k, &mut |chosen| {
-                run_subset(chosen, found, out)
-            }) {
+        if all_subsets_open {
+            if !for_range_combos(groups, k, &mut |chosen| run_subset(chosen, found, out)) {
                 return false;
             }
         } else {
