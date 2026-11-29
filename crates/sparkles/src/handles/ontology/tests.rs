@@ -3373,3 +3373,42 @@ fn classification_counts_by_default() {
             .is_subclass(&Class::new(ex("B")), &Class::nothing())
     );
 }
+
+/// The default of rooted classification (roadmap item 823): a classification through the
+/// handle takes individuals and unions together into the rooted run and answers in full.
+#[test]
+fn classification_is_rooted_by_default() {
+    if std::env::var_os("SPARKLES_ROOTED").is_some_and(|v| v == "0") {
+        return;
+    }
+    let ds = dataset(
+        ":o a owl:Ontology .
+        :K a owl:Class . :S a owl:Class . :D1 a owl:Class . :D2 a owl:Class . :Ans a owl:Class .
+        :r a owl:ObjectProperty ; rdfs:subPropertyOf :s .
+        :s a owl:ObjectProperty .
+        :a a owl:NamedIndividual , :K .
+        :K rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :S ] .
+        :S rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :D1 :D2 ) ] .
+        :D1 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :s ] ; owl:allValuesFrom :Ans ] .
+        :D2 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty [ owl:inverseOf :s ] ; owl:allValuesFrom :Ans ] .",
+    );
+    let answer = ds
+        .ontology()
+        .classify(
+            &OntologyRequest::default(),
+            &classify::ClassifyRequest {
+                assertions: true,
+                ..classify::ClassifyRequest::default()
+            },
+            &opts(),
+        )
+        .unwrap();
+    assert!(answer.excluded.is_empty(), "{:?}", answer.excluded);
+    assert!(answer.classification.complete);
+    assert!(
+        answer
+            .classification
+            .taxonomy
+            .is_subclass(&Class::new(ex("K")), &Class::new(ex("Ans")))
+    );
+}

@@ -1156,6 +1156,8 @@ fn checker_growth_survives_found_row_commit_and_discard() {
         let probe = Probe::with_fixture(fault, Fixture::Datatype);
         let limits = Limits {
             el_only: false,
+            rooted: false,
+            tierd_data: false,
             ..observed_limits(&probe, 1)
         };
         let mut sat = Saturation::new();

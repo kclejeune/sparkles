@@ -2214,7 +2214,8 @@ fn normalize_within(
     // normalization, and those the axioms outside it hold, anonymous ones among them
     let rooted = allowed.rooted
         && (!it.individuals.is_empty() || axioms.iter().any(|k| super::index::holds_individual(k)));
-    let counting = allowed.counting && any_counts(axioms.iter().copied(), rooted, allowed.data, stop)?;
+    let counting =
+        allowed.counting && any_counts(axioms.iter().copied(), rooted, allowed.data, stop)?;
     let order = allowed.order && counting && !rooted;
     // every object property has its inverse
     let named: Vec<ObjectProperty> = it

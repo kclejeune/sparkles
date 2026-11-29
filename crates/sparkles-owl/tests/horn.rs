@@ -474,12 +474,12 @@ fn negations_move_to_their_side() {
 
 #[test]
 fn axioms_the_horn_rules_cannot_take_stay_left_out() {
-    // a data property keeps Tier D out, so the Horn rules take what they can
+    // the top data property keeps Tier D out, so the Horn rules take what they can
     let (out, ex) = run("SubClassOf(:A ObjectAllValuesFrom(:r :B))
          SubClassOf(:A ObjectUnionOf(:B :C))
          SubClassOf(ObjectAllValuesFrom(:r :B) :D)
          SubClassOf(:A ObjectMaxCardinality(2 :r :B))
-         SubClassOf(:E DataSomeValuesFrom(:d owl:real))");
+         SubClassOf(:E DataSomeValuesFrom(owl:topDataProperty owl:real))");
     assert_eq!(ex.len(), 3, "{ex:#?}");
     assert_eq!(out.stats.outside_el.taken, 1);
     assert_eq!(out.stats.tier, Tier::Disjunctive);

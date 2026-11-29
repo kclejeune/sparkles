@@ -21,6 +21,7 @@ use std::sync::Arc;
 fn without_counting() -> Limits {
     Limits {
         counting: false,
+        rooted: false,
         ..Limits::default()
     }
 }

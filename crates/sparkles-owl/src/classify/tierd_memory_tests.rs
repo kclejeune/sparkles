@@ -9989,6 +9989,7 @@ fn split_round4_split_handoff_keeps_exclusions_live() {
     let refs: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
     let lim = Limits {
         threads: 1,
+        counting: false,
         rooted: true,
         rooted_merge: true,
         rooted_eq_split: true,
@@ -10069,6 +10070,7 @@ fn split_round4_public_split_abort_leaves_empty_interner() {
                         &Limits {
                             cancelled: Some(Arc::new(move || c_cb.load(Ordering::Acquire))),
                             threads: 1,
+                            counting: false,
                             rooted: true,
                             rooted_merge: true,
                             rooted_eq_split: true,
@@ -10113,6 +10115,7 @@ fn split_round4_merge_handoff_keeps_exclusions_live() {
     let refs: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
     let lim = Limits {
         threads: 1,
+        counting: false,
         rooted: true,
         rooted_merge: true,
         rooted_eq_split: true,
@@ -10242,6 +10245,7 @@ fn split_round6_reduced_merge_does_not_copy_unchanged_exclusions() {
     let cap = 2 * IRI_BYTES + IRI_BYTES / 4;
     let limits = Limits {
         threads: 1,
+        counting: false,
         rooted: true,
         rooted_merge: true,
         rooted_eq_split: true,
@@ -10516,6 +10520,7 @@ fn split_round5_retained_exclusions_reduce_taxonomy_headroom() {
     let mut sat = Saturation::new();
     let limits = Limits {
         threads: 1,
+        counting: false,
         rooted: true,
         rooted_merge: true,
         rooted_eq_split: true,

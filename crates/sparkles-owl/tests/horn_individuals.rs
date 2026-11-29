@@ -328,14 +328,29 @@ fn an_at_least_restriction_above_one_with_nominal_filler_makes_the_class_unsatis
 }
 
 #[test]
-fn the_disjunctive_rules_keep_refusing_individuals_by_default() {
-    // a union needs case analysis; with an individual the Horn rules take the rest
-    let (out, ex) = run("SubClassOf(:A ObjectUnionOf(:B :C))
+fn the_disjunctive_rules_refuse_individuals_when_unrooted_and_take_them_by_default() {
+    let body = "SubClassOf(:A ObjectUnionOf(:B :C))
          SubClassOf(:A ObjectAllValuesFrom(:r :D))
-         ClassAssertion(:A :a)");
+         ClassAssertion(:A :a)";
+    // without the rooted rules, the union is left out while the Horn rules take the rest
+    let ax = axioms(body);
+    let mut k = Classifier::of(&ax);
+    let out = k
+        .classify(&Limits {
+            rooted: false,
+            ..Limits::default()
+        })
+        .unwrap();
+    let ex = k.excluded();
     assert_eq!(ex.len(), 1, "{ex:#?}");
     assert_eq!(out.stats.tier, Tier::Disjunctive);
     assert_eq!(out.stats.outside_el.taken, 1);
+    // by default (roadmap item 823), unless SPARKLES_ROOTED=0, the rooted run takes both
+    let (out, ex) = run(body);
+    let rooted = Limits::default().rooted;
+    assert_eq!(ex.len(), usize::from(!rooted), "{ex:#?}");
+    assert_eq!(out.stats.tier, Tier::Disjunctive);
+    assert_eq!(out.stats.outside_el.taken, if rooted { 2 } else { 1 });
 }
 
 #[test]

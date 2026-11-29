@@ -894,21 +894,21 @@ pub struct Limits {
     /// `SPARKLES_COUNTING=0` turns the default off for diagnostics.
     pub counting: bool,
     /// whether Tier D takes an ontology with individuals or nominals through the root of a
-    /// rooted run (F24, "Nominals in the disjunctive rules"), which is off by default. A
-    /// rooted run takes nominals, class and property assertions, equalities and
-    /// inequalities of individuals and negative assertions into the case analysis, and its
-    /// run without counting has a bound of [`dl_work`](Limits::dl_work) conclusions, past
+    /// rooted run (F24, "Nominals in the disjunctive rules"), which is on by default
+    /// (roadmap item 823). A rooted run takes nominals, class and property assertions,
+    /// equalities and inequalities of individuals and negative assertions into the case
+    /// analysis, and its run has a bound of [`dl_work`](Limits::dl_work) conclusions, past
     /// which the run starts again without the rooted rules and reports the axioms outside
-    /// OWL 2 EL as it does by default, with [`Stats::dl_rooted_over`] set. Every answer
-    /// of a rooted run is entailed, and its completeness is not proved: F24 records the
-    /// calculus's departures from the published rules and the fixtures it finishes.
-    /// A rooted run takes keys over object properties and the universal object property
-    /// by rewriting them into class axioms over fresh names, and a run of the rewritten
-    /// axioms always starts from nothing. It refuses an ontology with keys over data
-    /// properties, the top data property or a functional data property, and one whose keys
-    /// or universal property the rewriting declines, which take the default paths. The
-    /// option changes nothing for an ontology without individuals, nominals or the
-    /// universal object property.
+    /// OWL 2 EL, with [`Stats::dl_rooted_over`] set. Every answer of a rooted run is
+    /// entailed; F24 records the calculus's departures from the published rules and the
+    /// fixtures it finishes. A rooted run takes keys over object properties and the
+    /// universal object property by rewriting them into class axioms over fresh names, and
+    /// a run of the rewritten axioms always starts from nothing. It refuses an ontology
+    /// with keys over data properties, the top data property or a functional data property,
+    /// and one whose keys or universal property the rewriting declines, which take the
+    /// non-rooted paths. The option changes nothing for an ontology without individuals,
+    /// nominals or the universal object property. False turns the rooted run off, and
+    /// `SPARKLES_ROOTED=0` turns the default off for diagnostics.
     pub rooted: bool,
     /// whether a rooted run withdraws an answer that can miss an entailment of a
     /// conditional ground fact (roadmap item 1231), which is off by default and changes
@@ -1025,7 +1025,7 @@ impl Default for Limits {
             dl_attempt_work: None,
             dl_attempt_width: None,
             counting: counting_on(),
-            rooted: false,
+            rooted: rooted_on(),
             rooted_decline: false,
             rooted_marker_repair: true,
             rooted_merge: rooted_merge_switch(),
@@ -4578,6 +4578,13 @@ fn counting_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("SPARKLES_COUNTING").is_none_or(|v| v != "0"))
 }
 
+/// Whether [`Limits::default`] takes the rooted run (roadmap item 823), `SPARKLES_ROOTED=0`
+/// turning the default off for diagnostics.
+fn rooted_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED").is_none_or(|v| v != "0"))
+}
+
 /// Whether runs may try Tier D with their data on the checker, `SPARKLES_TIERD_DATA=0`
 /// turning it off for comparisons.
 fn tierd_data_on() -> bool {
@@ -8108,7 +8115,7 @@ impl Saturation {
         }
         self.dl_worked.store(false, Ordering::Relaxed);
         self.rooted_declined = false;
-        let attempt = if limits.el_only || limits.rooted {
+        let attempt = if limits.el_only {
             AttemptProvenance::Ineligible
         } else {
             AttemptProvenance::OriginalDefault
@@ -23460,10 +23467,12 @@ mod tests {
             strict: true,
             ..Limits::default()
         };
+        let unrooted = Limits {
+            rooted: false,
+            ..Limits::default()
+        };
         let baseline = Saturation::new().classify(&kinds, None, &rooted).unwrap();
-        let plain_baseline = Saturation::new()
-            .classify(&kinds, None, &Limits::default())
-            .unwrap();
+        let plain_baseline = Saturation::new().classify(&kinds, None, &unrooted).unwrap();
 
         // 1. Cancellation raised right inside the original range scan stops the run.
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -23510,7 +23519,7 @@ mod tests {
             }
         }
         // Unrooted restart resets the reduced interner cleanly.
-        let after_unrooted = sat.classify(&kinds, None, &Limits::default()).unwrap();
+        let after_unrooted = sat.classify(&kinds, None, &unrooted).unwrap();
         assert_eq!(after_unrooted.taxonomy, plain_baseline.taxonomy);
         assert_eq!(
             after_unrooted.stats.outside_el,
@@ -29573,6 +29582,7 @@ mod tests {
         let axioms: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
         let deferred = Limits {
             threads: 1,
+            rooted: false,
             cover_later: true,
             ..Limits::default()
         };
@@ -30231,6 +30241,7 @@ mod tests {
                 .axioms;
         let lim_split = Limits {
             threads: 1,
+            counting: false,
             rooted: true,
             rooted_merge: true,
             rooted_eq_split: true,

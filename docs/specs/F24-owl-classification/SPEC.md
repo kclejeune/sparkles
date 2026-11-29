@@ -77,6 +77,38 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+Item 823 turns rooted classification on by default. `Limits::default()` sets `rooted` to
+`true` unless `SPARKLES_ROOTED=0` is set in the environment, `el_classify` and
+`incremental_classify` take `--no-rooted`, and `rooted: false` stays available for
+differential comparison until item 1430 consolidates the switches. Default rooted runs keep
+`AttemptProvenance::OriginalDefault` rather than `Ineligible` so item 663's named-domain
+top-property projection stays active on the default path when no disjunctive rewrite runs.
+
+On Boat worker `bx_azx7qhs7`, four-thread release `el_classify` runs across all 206 readable
+unsealed ORE 2015 DL development files (`ore_ont_9881` fails to parse in both arms; 120 files
+name individuals, nominals, keys or value restrictions) show five files becoming complete
+under the default (`ore_ont_10321`, `ore_ont_10362`, `ore_ont_15803`, `ore_ont_5857` and
+`ore_ont_9904`), zero files losing completeness, and two files (`ore_ont_3250` and
+`ore_ont_10006`) taking more axioms soundly without completing. Across all 96
+HermiT 1.4.5.519-completed development files with individuals or changed answers, Sparkles
+produces zero taxonomy differences (49 of 49 complete files match HermiT exactly, with zero
+unsound extra pairs or extra unsatisfiable classes across all 96); `ore_ont_15803` times out
+in HermiT at 120 s on Boat and matches its previously recorded HermiT taxonomy and the
+unrooted output byte for byte while completing all 398,583 classes. Across 3,040 fresh
+generated fixtures (250 per family across 12 families plus 40 hand cases, seed `8232026`),
+all 3,019 HermiT-completed cases show zero taxonomy differences (2,554 of 2,554 complete
+cases exact match, zero unsound extra pairs across all 3,019), alongside all `shoi`, nominal,
+`dl_nom`, `dl_root`, `dl603`, `dl712`, `dl897`, `dl1324`, `dl_repair_bounds` and
+`horn_ranges` test suites. All 361 EL runs (298 `ore-el` files, 59 EL-tier development files,
+`go.ofn` and `chebi_lite.ofn` at one and four threads) produce byte-for-byte identical
+taxonomies. Approximate Boat ABBA EL timings show ratios spanning 1.0 (`go.ofn` 0.976x on
+four threads and 1.056x on one; `chebi_lite.ofn` 0.955x on four threads and 1.021x on one),
+with quiet Intel confirmation queued on `atlas` under item 1690. Four-thread development
+screens also record slowdowns on files whose rooted attempt fails and falls back, including
+`ore_ont_16462` (623 ms to 10.1 s), `ore_ont_1673` (1.05 s to 8.96 s), `ore_ont_10754`
+(21.1 ms to 805 ms, peak estimate 16 MiB to 724 MiB) and `ore_ont_15288` (74.0 ms to
+1.26 s), which item 1691 tracks.
+
 Item 1283 builds the journal's Nom rule for the at-most restrictions of a rooted run with
 counting, as [the Nom rule](#the-nom-rule) describes, and lifts the refusal of a nominal,
 an inverse property and an at-most restriction or a functional property that meet in such a
@@ -7218,11 +7250,11 @@ classes of an unfolding are numbered by its automaton's states.
 ### Nominals in the disjunctive rules
 
 This section is the design of item 603's sixth phase, which extends the disjunctive rules
-to nominals. The rules it describes are built, apart from keys and the universal property,
-which item 805 builds. They run when `Limits::rooted` asks for them, and it is off by
-default, because the completeness of the calculus as item 804 departed from the journal's
-rules is not proved. Two of the 50 `shoi` fixtures of the phase's gate pass the work
-bound of a rooted run without item 1061's merging and item 1075's equality split. Without the option the disjunctive rules
+to nominals. The rules it describes are built, including keys and the universal property of
+item 805, and run by default since item 823 (`Limits::rooted` defaults to `true`, with
+`rooted: false` and `SPARKLES_ROOTED=0` as explicit opt-outs until item 1430), while the
+completeness proof for item 804's departures remains open under item 1220. Two of the 50 `shoi` fixtures of the phase's gate pass the work
+bound of a rooted run without item 1061's merging and item 1075's equality split. With `rooted: false` the disjunctive rules
 refuse ontologies with individuals and nominals as the section above says, and every run
 takes the paths it took before these rules existed. The option changes nothing for an
 ontology without individuals, nominals or the universal object property. The measurements of the journal's rules are at the end of

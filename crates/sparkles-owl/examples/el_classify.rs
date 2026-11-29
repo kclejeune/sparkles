@@ -2,7 +2,7 @@
 //! reference reasoner and the measurements of `docs/benchmarks/el-classification`.
 //!
 //! ```text
-//! el_classify [--threads N] [--counting|--no-counting] [--no-number-order] [--rooted] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--no-dl-steps] [--ofn-out FILE] [--taxonomy FILE] [--repeat N] [--heap] [--owned] INPUT
+//! el_classify [--threads N] [--counting|--no-counting] [--no-number-order] [--rooted|--no-rooted] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--no-dl-steps] [--ofn-out FILE] [--taxonomy FILE] [--repeat N] [--heap] [--owned] INPUT
 //! ```
 //!
 //! INPUT is functional-style syntax (`.ofn`, or any file that starts with `Prefix(` or
@@ -93,7 +93,7 @@ fn main() {
     let mut dl_attempt_width: Option<usize> = None;
     let mut counting = sparkles_owl::classify::Limits::default().counting;
     let mut number_order = true;
-    let mut rooted = false;
+    let mut rooted = sparkles_owl::classify::Limits::default().rooted;
     let mut dl_steps = true;
     let mut input = None;
     while let Some(a) = args.next() {
@@ -111,6 +111,7 @@ fn main() {
             "--number-order" => number_order = true,
             "--no-number-order" => number_order = false,
             "--rooted" => rooted = true,
+            "--no-rooted" => rooted = false,
             "--dl-steps" => dl_steps = true,
             "--no-dl-steps" => dl_steps = false,
             "--dl-work" => dl_work = args.next().and_then(|v| v.parse().ok()),
@@ -123,7 +124,7 @@ fn main() {
     }
     let Some(input) = input else {
         eprintln!(
-            "usage: el_classify [--threads N] [--counting|--no-counting] [--no-number-order] [--rooted] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--no-dl-steps] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] INPUT"
+            "usage: el_classify [--threads N] [--counting|--no-counting] [--no-number-order] [--rooted|--no-rooted] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--no-dl-steps] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] INPUT"
         );
         std::process::exit(2);
     };

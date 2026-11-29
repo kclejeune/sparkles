@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Rooted classification by default in OWL 2 DL
+
+OWL 2 DL classification runs rooted by default (roadmap item 823). `Limits::default()` sets
+`rooted`, and the library, HTTP server, CLI and bindings take that default. Ontologies with
+individuals, nominals, assertions, object-property keys or the universal object property now
+enter the rooted disjunctive rules automatically instead of leaving those axioms out, falling
+back when an attempt exceeds the rooted conclusion bound. Setting `rooted: false` or
+`SPARKLES_ROOTED=0` restores unrooted classification for differential comparison until item
+1430 consolidates the switches, and `el_classify` and `incremental_classify` accept
+`--no-rooted`. Default rooted runs keep `AttemptProvenance::OriginalDefault`, preserving
+named-domain top-property projection (item 663) on the default path. On Boat worker
+`bx_azx7qhs7` across the 206 readable unsealed ORE 2015 DL development files, five files
+(`ore_ont_10321`, `ore_ont_10362`, `ore_ont_15803`, `ore_ont_5857` and `ore_ont_9904`) become
+complete, zero lose completeness, and all 96 HermiT 1.4.5.519-completed files with individuals
+or changed answers show zero taxonomy differences. Across 3,040 fresh generated fixtures (seed
+`8232026`), all 3,019 HermiT-completed cases show zero taxonomy differences (2,554 complete
+exact matches). All 361 EL runs across `ore-el`, development EL files, `go.ofn` and
+`chebi_lite.ofn` produce byte-for-byte identical taxonomies. Items 1690 and 1691 track quiet
+Intel timing confirmation on `atlas` and the cost of failed rooted attempts and rooted setup
+on development files.
+
 ### The Nom rule in rooted classification
 
 A rooted run with counting takes ontologies in which a nominal, an inverse property and an

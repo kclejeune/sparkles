@@ -1945,7 +1945,7 @@ fn the_probe_holds_no_copy_of_the_definitions() {
     for (name, tierd_data, counting, view) in [
         ("the probe", true, false, true),
         ("no data attempts", false, false, false),
-        ("counting", true, true, false),
+        ("counting", true, true, true),
     ] {
         for pool in [false, true] {
             let cap = 1usize << 30;
@@ -2009,6 +2009,7 @@ fn the_probe_keeps_nothing_per_matching_definition() {
         let g = granted.clone();
         let mut l = Limits {
             threads: 1,
+            rooted: false,
             ..Limits::default()
         };
         if pool {

@@ -723,6 +723,7 @@ fn the_fixtures_with_minimums_keep_their_answers_with_the_order() {
                     threads,
                     expansion,
                     counting: true,
+                    rooted: false,
                     number_order: order,
                     ..Limits::default()
                 })

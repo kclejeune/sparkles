@@ -395,7 +395,12 @@ fn a_rooted_run_past_its_bound_answers_without_the_rooted_rules() {
                 SubClassOf(ObjectSomeValuesFrom(:r :B) :D)";
     let ax = axioms(body);
     let mut plain = Classifier::of(&ax);
-    let want = plain.classify(&Limits::default()).unwrap();
+    let want = plain
+        .classify(&Limits {
+            rooted: false,
+            ..Limits::default()
+        })
+        .unwrap();
     assert!(!want.taxonomy.is_subclass(&c("A"), &c("D")));
     let left = plain.excluded().len();
     assert!(left > 0, "the EL path leaves the disjunctive axioms out");
@@ -3761,7 +3766,13 @@ fn ineligible_lower_tier_rewrites_still_fall_back_to_original_axioms() {
         let mut k = Classifier::of(&ax);
         let out = k.classify(&rooted_limits()).unwrap();
         let mut plain = Classifier::of(&ax);
-        let default = plain.classify(&Limits::default()).unwrap();
+        let default = plain
+            .classify(&Limits {
+                rooted: false,
+                counting: false,
+                ..Limits::default()
+            })
+            .unwrap();
         assert!(!out.complete, "{label}: must stay incomplete");
         assert_eq!(out.taxonomy, default.taxonomy, "{label}: taxonomy");
         assert_eq!(out.consistency, default.consistency, "{label}: consistency");
