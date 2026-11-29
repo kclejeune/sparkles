@@ -2597,4 +2597,232 @@ mod tests {
         );
         assert_eq!(tight_live.get(), 0);
     }
+
+    #[test]
+    fn changed_ids_metered_keeps_imported_creation_commit_charged_during_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_root = dir.path().join("origin");
+        let opts = StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        };
+        drop(Store::open(&origin_root, opts.clone()).unwrap());
+        let prep = crate::access::Preparation::new(crate::task::Control::none(), 64 << 20).unwrap();
+        crate::migrate::activate_configuration_history(&origin_root, false, &prep).unwrap();
+
+        let origin = Store::open(&origin_root, opts.clone()).unwrap();
+        let settings = crate::evidence::Settings {
+            enabled: true,
+            source_records: vec!["urn:origin:src:0".to_owned()],
+            proposals: vec!["urn:origin:prop:0".to_owned()],
+            ..Default::default()
+        };
+        let canonical = settings.canonical(&crate::task::Control::none()).unwrap();
+        origin
+            .enable_managed(
+                crate::managed::OwnerKind::Evidence,
+                crate::managed::OwnerEntry::for_settings(
+                    1,
+                    settings.managed_graphs(),
+                    canonical.bytes(),
+                ),
+                canonical.bytes(),
+            )
+            .unwrap();
+        crate::sparql::update::update(
+            &origin,
+            "INSERT DATA { <urn:origin:1> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        // Clone origin so the intermediate source has a format-2 destination origin
+        // with a creation_commit pin on its gen-0001 creation root.
+        let clone_root = dir.path().join("clone");
+        origin.clone_to(&clone_root, &Default::default()).unwrap();
+        drop(origin);
+
+        let clone = Store::open(&clone_root, opts.clone()).unwrap();
+        crate::sparql::update::update(
+            &clone,
+            "INSERT DATA { <urn:clone:1> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        crate::sparql::update::update(
+            &clone,
+            "INSERT DATA { <urn:clone:2> <urn:p> 3 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let clone_seq = clone.head_commit().seq;
+        let clone_id = clone.dataset_id();
+        let cap = clone.backup_capture("b-diff-clone-origin").unwrap();
+        drop(clone);
+
+        let dst_root = dir.path().join("dst");
+        cap.write_to(&dst_root).unwrap();
+        crate::store::configuration_history::reidentify_activated_dir(
+            &dst_root,
+            uuid::Uuid::new_v4(),
+            commit::ForkedFrom {
+                id: clone_id,
+                seq: clone_seq,
+            },
+            &crate::task::Control::none(),
+        )
+        .unwrap();
+
+        let dst = Store::open(&dst_root, opts).unwrap();
+        dst.set_retention(crate::history::Retention {
+            keep_commits: Some(100),
+            keep_age_ms: None,
+            max_bytes: None,
+        })
+        .unwrap();
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:1> <urn:p> 10 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let target_commit = dst.snapshot().commit;
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:2> <urn:p> 11 }",
+            &Default::default(),
+        )
+        .unwrap();
+        dst.compact().unwrap();
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:3> <urn:p> 12 }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let (retained_snap, _) = dst
+            .snapshot_at(&At::Commit(target_commit), &Default::default())
+            .unwrap();
+        assert_ne!(
+            commit::generation_number(&retained_snap.generation.name),
+            commit::generation_number(&dst.snapshot().generation.name),
+            "retained_snap must belong to a retained imported generation"
+        );
+
+        let live = std::cell::Cell::new(0u64);
+        // (is_admit, bytes, live_before, live_after)
+        let events = std::cell::RefCell::new(Vec::<(bool, u64, u64, u64)>::new());
+        let admit = |bytes: u64| {
+            let before = live.get();
+            let after = before.saturating_add(bytes);
+            live.set(after);
+            events.borrow_mut().push((true, bytes, before, after));
+            Ok(())
+        };
+        let release = |bytes: u64| {
+            let before = live.get();
+            let after = before.saturating_sub(bytes);
+            live.set(after);
+            events.borrow_mut().push((false, bytes, before, after));
+        };
+        let changes = dst
+            .changed_ids_metered(
+                clone_seq - 1,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&admit),
+                &release,
+            )
+            .expect("retained imported generation with format-2 clone source must authenticate")
+            .expect("retained open imported generation should serve changed_ids_metered");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            live.get(),
+            (changes.capacity() * size_of::<IdChange>()) as u64
+        );
+
+        let trace = events.borrow();
+        let digest_idx = trace
+            .iter()
+            .position(|&(is_admit, bytes, _, _)| is_admit && bytes == (16 << 10))
+            .expect("format-2 clone source must reach creation_origin 16 KiB digest admission");
+        let parse_idx = trace[..digest_idx]
+            .iter()
+            .rposition(|&(is_admit, _, _, _)| is_admit)
+            .expect("commit decode must admit parse scratch before creation_origin digest");
+        assert!(
+            trace[parse_idx].1 > (16 << 10),
+            "expected commit decode parse scratch > 16 KiB, got {}",
+            trace[parse_idx].1
+        );
+
+        let live_before_parse = trace[parse_idx].2;
+        let live_before_digest = trace[digest_idx].2;
+        let min_commit_charge = size_of::<commit::RetainedGenerationCommit>() as u64;
+        let retained_during_digest = live_before_digest.saturating_sub(live_before_parse);
+        assert!(
+            retained_during_digest >= min_commit_charge,
+            "decoded creation commit must stay charged during creation_origin digest admission \
+             (live_before_parse={live_before_parse}, live_before_digest={live_before_digest}, \
+             min_commit_charge={min_commit_charge})"
+        );
+
+        // Digest temporary buffer drops first, then the decoded commit's credit is released.
+        assert_eq!(
+            trace.get(digest_idx + 1).map(|&(a, b, _, _)| (a, b)),
+            Some((false, 16 << 10)),
+            "expected 16 KiB digest temporary release immediately after digest admission"
+        );
+        assert_eq!(
+            trace
+                .get(digest_idx + 2)
+                .map(|&(a, b, _, after)| (a, b, after)),
+            Some((false, retained_during_digest, live_before_parse)),
+            "expected decoded creation commit credit release only after creation_origin returns"
+        );
+
+        // A shared-budget caller with only live_before_parse + 16 KiB available at digest
+        // admission must see BudgetExceeded rather than reusing the live commit's credit.
+        let digest_admit_ordinal = trace[..=digest_idx].iter().filter(|e| e.0).count();
+        let tight_limit = live_before_parse.saturating_add(16 << 10);
+        let tight_live = std::cell::Cell::new(0u64);
+        let tight_admits = std::cell::Cell::new(0usize);
+        let tight_admit = |bytes: u64| {
+            let ordinal = tight_admits.get() + 1;
+            tight_admits.set(ordinal);
+            let next = tight_live.get().saturating_add(bytes);
+            if ordinal == digest_admit_ordinal {
+                assert_eq!(bytes, 16 << 10);
+                if next > tight_limit {
+                    return Err(Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit: tight_limit,
+                        requested: next,
+                    }));
+                }
+            }
+            tight_live.set(next);
+            Ok(())
+        };
+        let tight_release = |bytes: u64| tight_live.set(tight_live.get().saturating_sub(bytes));
+        let err = dst
+            .changed_ids_metered(
+                clone_seq - 1,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&tight_admit),
+                &tight_release,
+            )
+            .expect_err(
+                "shared budget excluding live creation commit must refuse digest admission",
+            );
+        assert!(
+            matches!(err, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded when digest admission exceeds shared budget, got {err:?}"
+        );
+        assert_eq!(tight_live.get(), 0);
+    }
 }

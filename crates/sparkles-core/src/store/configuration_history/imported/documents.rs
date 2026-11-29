@@ -368,8 +368,9 @@ pub(super) fn source_header(
                     &commit_bytes.value,
                     &mut budget,
                 )?;
+                // Keep `control` live past `creation_origin` so `actual` drops before
+                // its retained decoder credit returns to `preparation`.
                 let actual = physical.value;
-                drop(control);
                 origin = publication.creation_origin(&actual, preparation)?;
             }
         }
