@@ -3429,12 +3429,12 @@ mod tests {
             heads: &heads,
             body: &body,
         };
-        assert_eq!(
-            clauses(&mut r, &component, &free()),
-            Outcome::Declined(Declined::Cap)
-        );
-        let Some(Outcome::Clauses(ground)) = ground_clauses(&mut r, &component, |_| true, &free())
-        else {
+        // the enumeration over connected sets of atoms (roadmap item 1388) takes the 32
+        // atoms of one property too, and it gives the ground checker's clauses
+        let enumerated = clauses(&mut r, &component, &free());
+        let ground = ground_clauses(&mut r, &component, |_| true, &free());
+        assert_eq!(ground.as_ref(), Some(&enumerated));
+        let Some(Outcome::Clauses(ground)) = ground else {
             panic!("ground checker declined");
         };
         assert_eq!(ground.len(), 32 * 31 / 2);
