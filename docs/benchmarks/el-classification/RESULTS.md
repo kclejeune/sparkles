@@ -2311,8 +2311,25 @@ order kept, left out, left out, kept in the odd rounds and the reverse in the ev
 per-round ratios of the median times, left out against kept, of 0.859 to 1.123 on GO,
 0.918 to 1.001 on `ore_ont_14817` and 0.954 to 1.043 on `ore_ont_9663`, with medians of
 0.940, 0.983 and 1.005. No file is below 1 in every round, so the worker shows no change
-in time, and the comparison on an Intel host is owed. The median peak resident sets differ
-by under 1%.
+in time. The median peak resident sets differ by under 1%.
+
+The same comparison ran on the benchmark host `forge`, an Intel Core i5-13500, with the
+release build of `el_classify` from the `crates` tree 317adae1, built on the Boat worker
+with the same toolchain. It ran under the host's benchmark and build locks with nothing
+beside it, and each process was pinned to CPU 2, a thread of a performance core. The runs
+used one thread and `--dl-attempt-work 1`, five classifications per process on GO and three
+on the Uberon files, and the same order of rounds. Each sample had to show the Horn rules'
+answer and the conclusion count of its side before the next one started. The ratios are
+below 1 in every round on all three files, so the change is kept.
+
+| Ontology | Median, kept | Median, left out | Ratios by round | Median ratio |
+|---|---:|---:|---:|---:|
+| GO | 317.7 ms | 316.1 ms | 0.992 to 0.999 | 0.995 |
+| `ore_ont_14817` | 2,279.3 ms | 2,257.1 ms | 0.988 to 0.997 | 0.990 |
+| `ore_ont_9663` | 5,540.3 ms | 5,497.2 ms | 0.983 to 0.995 | 0.992 |
+
+The medians are those of the ten processes on each side. The median peak resident sets are
+1.7% smaller on GO and 0.3% and 0.2% smaller on the two Uberon files.
 
 The taxonomies of the two sides are equal on the 205 of the 207 development files of the
 ORE 2015 DL sample that both classify, on one thread with the attempt bounded at 1 and a

@@ -2120,8 +2120,10 @@ unfolded restriction of GO, ore_ont_14817 and ore_ont_9663 does, 691, 1,129 and 
 them. On one thread on Boat worker `bx_hdzfcc8d` the three runs derive 4.1%, 7.7% and 7.1%
 fewer conclusions and take 0.39%, 1.14% and 0.70% fewer instructions per classification
 than the same binary with every entry kept. Five paired rounds on the worker are not below
-1 in every round on any of the three files, so the worker shows no change in time, and the
-comparison on an Intel host is owed. The
+1 in every round on any of the three files, so the worker shows no change in time. On the
+benchmark host, an Intel Core i5-13500, five paired rounds on one performance core are below
+1 in every round on all three files, with median ratios of 0.995, 0.990 and 0.992, so the
+change is kept. The
 taxonomies are the same on the three files on one, four and eight threads, on the 205 ORE
 2015 DL development files that
 both sides classify and on the 3,537 generated Horn ontologies of the range universals,

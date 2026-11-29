@@ -12,7 +12,8 @@ into a final state, as F24 argues. Every unfolded restriction of GO, `ore_ont_14
 `ore_ont_9663` leaves the table, and on one thread the runs derive 4.1%, 7.7% and 7.1%
 fewer conclusions and take 0.39%, 1.14% and 0.70% fewer instructions per classification on
 a Boat worker, with the same taxonomies. The worker's paired rounds do not resolve a change
-in time, and the comparison on an Intel host is owed. The taxonomies are also equal on the 205 ORE
+in time. On the benchmark host, an Intel Core i5-13500, five paired rounds are faster in
+every round on all three files, with median ratios of 0.995, 0.990 and 0.992. The taxonomies are also equal on the 205 ORE
 2015 DL development files that both sides classify and on 3,537 generated Horn
 ontologies. `SPARKLES_HORN_UNFOLDED=keep` keeps the entries for a comparison. A count on the same files showed that letting a
 conjunction context read its largest member's conclusions would save at most 1.2% of the
