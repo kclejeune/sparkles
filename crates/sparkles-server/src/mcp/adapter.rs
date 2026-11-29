@@ -464,7 +464,7 @@ impl ServerHandler for Adapter {
                     let cancel = Arc::new(AtomicBool::new(ctx.ct.is_cancelled()));
                     let mut control = sparkles::task::Control::with_cancel(cancel.clone());
                     control.deadline = Instant::now().checked_add(self.server.cfg().max_timeout);
-                    let frame_budget = match result.fresh_frame_budget(control) {
+                    let frame_budget = match result.fresh_frame_budget(control.clone()) {
                         Ok(fb) => fb,
                         Err(error) => {
                             if let Some(fb) = result.committed_fallback() {
@@ -473,7 +473,7 @@ impl ServerHandler for Adapter {
                                     task: Box::new(task.clone()),
                                     receipt: fb.receipt.clone(),
                                     modern: result.modern(),
-                                    budget: result.budget().clone(),
+                                    control,
                                     reserve: fb.reserve.clone(),
                                     trim_on_drop: result.preparation().clone(),
                                 });
@@ -808,6 +808,10 @@ impl ServerHandler for Adapter {
                 .is_some_and(|c| c.elicitation.is_some());
         let asked: Arc<std::sync::Mutex<Option<rmcp::model::InputRequiredResult>>> = Arc::default();
         let ask_slot = asked.clone();
+        let encoded_id_bytes = serde_json::to_vec(&ctx.id).map_or_else(
+            |_| req_id_str.len().saturating_mul(6).saturating_add(2),
+            |v| v.len(),
+        );
         // The call runs on its own task, so that it can outlive this request as a task
         // of the tasks extension. Until then, dropping this future stops it.
         let mut stop = StopOnDrop(Some(cancel.clone()));
@@ -830,8 +834,8 @@ impl ServerHandler for Adapter {
                 && args.get("dryRun") != Some(&Value::Bool(true));
             let mut compact_pre = None;
             if classify_write && let Some(prep) = prep.as_ref() {
-                let reserve_bytes = COMPACT_CLASSIFY_RECEIPT_RESERVE
-                    .saturating_add((req_id_str.len() as u64).saturating_mul(2));
+                let reserve_bytes =
+                    COMPACT_CLASSIFY_RECEIPT_RESERVE.saturating_add(encoded_id_bytes as u64);
                 let pre =
                     sparkles::sparql::output::NativeBudget::from_preparation(prep).and_then(|b| {
                         let r = b.reserve(reserve_bytes)?;

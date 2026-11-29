@@ -1456,16 +1456,34 @@ impl<'v, 'c> Parser<'v, 'c> {
                     _ => unreachable!("peeked"),
                 }
             }
-            Some(Tok::Name(n)) => {
-                let n = n.clone();
-                let es = self.resolve(&n, span, &K::ALL, "an IRI")?;
-                self.bump();
-                return Ok(es[0].iri().clone());
+            Some(Tok::Name(_)) => {
+                let pos = self.pos;
+                let Tok::Name(n) = std::mem::replace(&mut self.toks[pos].0, Tok::Comma) else {
+                    unreachable!("peeked name");
+                };
+                let res = self.resolve(&n, span, &K::ALL, "an IRI");
+                self.toks[pos].0 = Tok::Name(n);
+                let es = res?;
+                self.pos += 1;
+                return Ok(Self::entity_into_iri(
+                    es.into_iter().next().expect("resolved"),
+                ));
             }
             _ => return Err(self.expected("an IRI")),
         };
-        self.bump();
+        self.pos += 1;
         self.parse_iri_checked(span, &iri)
+    }
+
+    fn entity_into_iri(entity: Entity) -> Iri {
+        match entity {
+            Entity::Class(e) => e.0,
+            Entity::Datatype(e) => e.0,
+            Entity::ObjectProperty(e) => e.0,
+            Entity::DataProperty(e) => e.0,
+            Entity::AnnotationProperty(e) => e.0,
+            Entity::NamedIndividual(e) => e.0,
+        }
     }
 
     /// An axiom without a keyword between its sides: a characteristic such as

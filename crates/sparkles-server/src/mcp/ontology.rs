@@ -205,6 +205,24 @@ fn json_escaped_pair_capped(s: &str, max_total: usize) -> Option<(usize, usize)>
     Some((once, twice))
 }
 
+/// Exact JSON-escaped byte length of `s` (excluding surrounding quotes), returning `None`
+/// early if it exceeds `max_bytes` without allocating.
+fn json_escaped_once_capped(s: &str, max_bytes: usize) -> Option<usize> {
+    let mut once = 0usize;
+    for b in s.bytes() {
+        let step = match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+        once = once.saturating_add(step);
+        if once > max_bytes {
+            return None;
+        }
+    }
+    Some(once)
+}
+
 /// Exact combined byte contribution of a single borrowed `Candidate` across BOTH its
 /// plain JSON appearance in `ToolError::meta()` and its JSON-escaped appearance inside
 /// `ToolError::text()`, returning `None` early if it exceeds `max_total` without
@@ -280,18 +298,33 @@ fn bounded_manchester_error(
         }
         ToolError::new("invalid-manchester", 400, msg).data(d)
     };
-    // Budget-aware borrowed check BEFORE calling `f.json()`: accounts for the fixed
-    // envelope, all three occurrences of `raw_message` (top-level text, `data.error` in
-    // meta, and `data.error` escaped in text), and each candidate up to `MAX_CANDIDATE_SCAN`.
+    // Budget-aware borrowed check BEFORE calling `f.json()`: measure the exact full
+    // `f.json()` envelope with an empty candidate array (no `candidateCount`), then add
+    // the top-level `raw_message` (escaped once in `text`) and parser `f.error.message`
+    // (once in `meta`, double-escaped in `text`), plus each candidate up to
+    // `MAX_CANDIDATE_SCAN`.
     let base_empty = encoded_size(&make_with_msg("", Vec::new(), false));
+    let base_full_empty =
+        encoded_size(&ToolError::new("invalid-manchester", 400, "").data(json!({
+            "error": "",
+            "code": "invalid-manchester",
+            "reason": reason,
+            "start": start,
+            "end": end,
+            "candidates": [],
+        })));
     if total_candidates <= MAX_CANDIDATE_SCAN
-        && base_empty <= max_bytes
-        && let Some((msg_1, msg_2)) = json_escaped_pair_capped(raw_message, max_bytes - base_empty)
+        && base_full_empty <= max_bytes
+        && let Some(raw_1) = json_escaped_once_capped(raw_message, max_bytes - base_full_empty)
+        && let Some((parse_1, parse_2)) = json_escaped_pair_capped(
+            &f.error.message,
+            max_bytes.saturating_sub(base_full_empty.saturating_add(raw_1)),
+        )
     {
-        let mut full_est = base_empty
-            .saturating_add(msg_1)
-            .saturating_add(msg_1)
-            .saturating_add(msg_2);
+        let mut full_est = base_full_empty
+            .saturating_add(raw_1)
+            .saturating_add(parse_1)
+            .saturating_add(parse_2);
         let mut all_fit = full_est <= max_bytes;
         if all_fit {
             for (idx, cand) in f.error.candidates.iter().enumerate() {

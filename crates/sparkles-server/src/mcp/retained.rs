@@ -195,10 +195,60 @@ fn encode_with_framing<T: Serialize>(
     bytes_from_owned(bytes, budget, trim_on_drop)
 }
 
-/// Wire frame backed by a `NativeReservation` (either a fresh per-poll reservation or the
-/// one-shot pre-commit compact-receipt reservation). When a one-shot slot is supplied,
-/// dropping the frame returns the reservation to the slot so sequential polls reuse it
-/// while concurrent polls must obtain their own independent reservation.
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.checked_add(buf.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "encoded frame length overflow")
+        })?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_framed<T: Serialize, W: Write>(
+    writer: &mut W,
+    value: &T,
+    framing: Framing<'_>,
+) -> io::Result<()> {
+    match framing {
+        Framing::Json => {
+            serde_json::to_writer(&mut *writer, value).map_err(io::Error::other)?;
+        }
+        Framing::NdJson => {
+            serde_json::to_writer(&mut *writer, value).map_err(io::Error::other)?;
+            writer.write_all(b"\n")?;
+        }
+        Framing::Sse { event_id, retry } => {
+            writer.write_all(b"data: ")?;
+            serde_json::to_writer(
+                SseData {
+                    writer: &mut *writer,
+                    prev_cr: false,
+                },
+                value,
+            )
+            .map_err(io::Error::other)?;
+            writer.write_all(b"\n")?;
+            if let Some(id) = event_id {
+                writeln!(writer, "id: {id}")?;
+            }
+            if let Some(retry) = retry {
+                writeln!(writer, "retry: {}", retry.as_millis() as u64)?;
+            }
+            writer.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+/// Wire frame backed by an exclusive one-shot pre-commit `NativeReservation`.
+/// Dropping the frame frees the backing `Vec` storage FIRST before returning the
+/// reservation to the slot so no live buffer overlaps with a subsequent poll.
 struct ReservedFrame {
     bytes: Vec<u8>,
     reserve: Option<NativeReservation>,
@@ -214,6 +264,9 @@ impl AsRef<[u8]> for ReservedFrame {
 
 impl Drop for ReservedFrame {
     fn drop(&mut self) {
+        // Release physical Vec storage BEFORE returning credit to the slot so a
+        // subsequent poll can never overlap with this frame's allocation.
+        drop(std::mem::take(&mut self.bytes));
         if let Some(res) = self.reserve.take() {
             if let Some(slot) = self.return_slot.take().and_then(|w| w.upgrade()) {
                 let mut guard = slot.lock();
@@ -234,61 +287,98 @@ impl Drop for ReservedFrame {
 fn encode_reserved_framing<T: Serialize>(
     value: &T,
     framing: Framing<'_>,
-    budget: Option<&NativeBudget>,
+    fresh_budget: Option<&NativeBudget>,
     fallback_slot: Option<&Arc<Mutex<Option<NativeReservation>>>>,
     trim_on_drop: Option<Preparation>,
-) -> Bytes {
-    let mut out = Vec::new();
-    match framing {
-        Framing::Json => {
-            let _ = serde_json::to_writer(&mut out, value);
-        }
-        Framing::NdJson => {
-            let _ = serde_json::to_writer(&mut out, value);
-            out.push(b'\n');
-        }
-        Framing::Sse { event_id, retry } => {
-            out.extend_from_slice(b"data: ");
-            let _ = serde_json::to_writer(
-                SseData {
-                    writer: &mut out,
-                    prev_cr: false,
-                },
-                value,
-            );
-            out.push(b'\n');
-            if let Some(id) = event_id
-                && valid_event_id(id)
-            {
-                let _ = writeln!(&mut out, "id: {id}");
-            }
-            if let Some(retry) = retry {
-                let _ = writeln!(&mut out, "retry: {}", retry.as_millis() as u64);
-            }
-            out.push(b'\n');
+) -> Result<Bytes> {
+    if let Framing::Sse {
+        event_id: Some(id), ..
+    } = framing
+        && !valid_event_id(id)
+    {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid SSE event ID",
+        )));
+    }
+    // Prefer a fresh per-frame admission (with the current poll's control) so concurrent
+    // polls each hold independent capacity + owner credit via `encode_with_framing`.
+    let mut fresh_err = None;
+    if let Some(b) = fresh_budget {
+        match encode_with_framing(value, b, framing, trim_on_drop.clone()) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => fresh_err = Some(err),
         }
     }
-    let frame_bytes = out.len() as u64;
-    // Prefer a fresh per-frame reservation so concurrent polls each hold independent
-    // credit. Only fall back to taking exclusive ownership of the one-shot pre-commit
-    // reservation when fresh admission refuses (and return it to the slot on Drop).
-    let (reserve, return_slot) = if let Some(b) = budget
-        && let Ok(fresh) = b.reserve(frame_bytes)
-    {
-        (Some(fresh), None)
-    } else if let Some(slot) = fallback_slot {
-        let taken = slot.lock().take();
-        let weak = taken.as_ref().map(|_| Arc::downgrade(slot));
-        (taken, weak)
-    } else {
-        (None, None)
+    let reject = || {
+        fresh_err.unwrap_or_else(|| {
+            trim_on_drop
+                .as_ref()
+                .map_or_else(overflow, Preparation::exhausted)
+        })
     };
-    Bytes::from_owner(ReservedFrame {
+    let Some(slot) = fallback_slot else {
+        return Err(reject());
+    };
+    // Measure exact encoded length with zero heap allocation BEFORE taking credit or
+    // allocating the backing Vec, and include `BytesOwnerLayout<ReservedFrame>` metadata.
+    let mut counter = CountingWriter(0);
+    write_framed(&mut counter, value, framing).map_err(Error::Io)?;
+    let exact_len = counter.0;
+    let owner_metadata = u64::try_from(std::mem::size_of::<BytesOwnerLayout<ReservedFrame>>())
+        .map_err(|_| overflow())?;
+    let required = u64::try_from(exact_len)
+        .map_err(|_| overflow())?
+        .checked_add(owner_metadata)
+        .ok_or_else(overflow)?;
+    // Fail closed if the slot is currently occupied by another live frame OR if the
+    // pre-commit reservation is smaller than exact_len + owner_metadata.
+    let taken = {
+        let mut guard = slot.lock();
+        if guard.as_ref().is_some_and(|res| res.bytes() >= required) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    let Some(res) = taken else {
+        return Err(reject());
+    };
+    let restore_and_err = |res: NativeReservation, err: Error| -> Result<Bytes> {
+        let mut guard = slot.lock();
+        if guard.is_none() {
+            *guard = Some(res);
+        }
+        Err(err)
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(exact_len).is_err() {
+        return restore_and_err(res, reject());
+    }
+    let cap_plus_owner = u64::try_from(out.capacity())
+        .ok()
+        .and_then(|c| c.checked_add(owner_metadata));
+    if cap_plus_owner.is_none_or(|total| total > res.bytes()) {
+        drop(out);
+        return restore_and_err(res, reject());
+    }
+    if let Err(io_err) = write_framed(&mut out, value, framing) {
+        drop(out);
+        return restore_and_err(res, Error::Io(io_err));
+    }
+    let final_cap_plus_owner = u64::try_from(out.capacity())
+        .ok()
+        .and_then(|c| c.checked_add(owner_metadata));
+    if final_cap_plus_owner.is_none_or(|total| total > res.bytes()) {
+        drop(out);
+        return restore_and_err(res, reject());
+    }
+    Ok(Bytes::from_owner(ReservedFrame {
         bytes: out,
-        reserve,
-        return_slot,
+        reserve: Some(res),
+        return_slot: Some(Arc::downgrade(slot)),
         trim_on_drop,
-    })
+    }))
 }
 
 fn encode_uncredited_framing<T: Serialize>(value: &T, framing: Framing<'_>) -> Bytes {
@@ -1082,7 +1172,7 @@ pub(super) enum StagedResponse {
         task: Box<Task>,
         receipt: Value,
         modern: bool,
-        budget: NativeBudget,
+        control: Control,
         reserve: Option<Arc<Mutex<Option<NativeReservation>>>>,
         trim_on_drop: Preparation,
     },
@@ -1134,7 +1224,7 @@ impl StagedResponse {
                     && let Some(fb) = result.committed_fallback()
                 {
                     let call_res = result.to_call_tool_result();
-                    return Ok(encode_reserved_framing(
+                    return encode_reserved_framing(
                         &JsonRpcEnvelope {
                             jsonrpc: "2.0",
                             id,
@@ -1144,7 +1234,7 @@ impl StagedResponse {
                         Some(result.budget()),
                         fb.reserve.as_ref(),
                         Some(result.inner.preparation.clone()),
-                    ));
+                    );
                 }
                 encode_with_framing(
                     &JsonRpcEnvelope {
@@ -1182,7 +1272,7 @@ impl StagedResponse {
                 task,
                 receipt,
                 modern,
-                budget,
+                control,
                 reserve,
                 trim_on_drop,
             } => {
@@ -1195,7 +1285,11 @@ impl StagedResponse {
                 } else {
                     result.result_type = None;
                 }
-                Ok(encode_reserved_framing(
+                let fresh_budget = trim_on_drop
+                    .child_with_control(control.clone())
+                    .and_then(|child| NativeBudget::from_preparation(&child))
+                    .ok();
+                encode_reserved_framing(
                     &JsonRpcEnvelope {
                         jsonrpc: "2.0",
                         id,
@@ -1206,10 +1300,10 @@ impl StagedResponse {
                         },
                     },
                     framing,
-                    Some(budget),
+                    fresh_budget.as_ref(),
                     reserve.as_ref(),
                     Some(trim_on_drop.clone()),
-                ))
+                )
             }
             Self::Resource { id, result } => encode_with_framing(
                 &JsonRpcEnvelope {
@@ -1267,16 +1361,17 @@ impl StagedResponse {
                     _ => None,
                 };
                 let fallback_budget = match &self {
-                    Self::Tool { result, .. } | Self::TaskCompleted { result, .. }
-                        if committed_fallback.is_some() =>
-                    {
+                    Self::Tool { result, .. } if committed_fallback.is_some() => {
                         Some(result.budget().clone())
+                    }
+                    Self::TaskCompleted { frame_budget, .. } if committed_fallback.is_some() => {
+                        Some(frame_budget.budget.clone())
                     }
                     _ => None,
                 };
                 // Release all retained payload credit before building the tiny fallback or error frame.
                 drop(self);
-                if let Some(fb) = committed_fallback {
+                let err = if let Some(fb) = committed_fallback {
                     let mut result = CallToolResult::structured(fb.receipt);
                     if modern {
                         let meta = result.meta.get_or_insert_with(MetaObject::default);
@@ -1286,8 +1381,8 @@ impl StagedResponse {
                     } else {
                         result.result_type = None;
                     }
-                    if let Some(task) = task_for_fallback {
-                        return encode_reserved_framing(
+                    let encoded = if let Some(task) = task_for_fallback {
+                        encode_reserved_framing(
                             &JsonRpcEnvelope {
                                 jsonrpc: "2.0",
                                 id: &id,
@@ -1300,21 +1395,28 @@ impl StagedResponse {
                             framing,
                             fallback_budget.as_ref(),
                             fb.reserve.as_ref(),
-                            trim_prep,
-                        );
+                            trim_prep.clone(),
+                        )
+                    } else {
+                        encode_reserved_framing(
+                            &JsonRpcEnvelope {
+                                jsonrpc: "2.0",
+                                id: &id,
+                                result,
+                            },
+                            framing,
+                            fallback_budget.as_ref(),
+                            fb.reserve.as_ref(),
+                            trim_prep.clone(),
+                        )
+                    };
+                    match encoded {
+                        Ok(bytes) => return bytes,
+                        Err(fallback_err) => fallback_err,
                     }
-                    return encode_reserved_framing(
-                        &JsonRpcEnvelope {
-                            jsonrpc: "2.0",
-                            id: &id,
-                            result,
-                        },
-                        framing,
-                        fallback_budget.as_ref(),
-                        fb.reserve.as_ref(),
-                        trim_prep,
-                    );
-                }
+                } else {
+                    err
+                };
                 if let Some(prep) = trim_prep {
                     prep.trim_grant();
                 }

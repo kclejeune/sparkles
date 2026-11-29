@@ -1356,13 +1356,19 @@ async fn classify_write_precommit_refusal_and_postcommit_transport_fallback() {
         4 << 20,
     )
     .unwrap();
+    let pre_budget = sparkles::sparql::output::NativeBudget::from_preparation(&prep).unwrap();
+    let pre_reserve = Arc::new(parking_lot::Mutex::new(Some(
+        pre_budget
+            .reserve(super::super::retained::COMPACT_CLASSIFY_RECEIPT_RESERVE)
+            .unwrap(),
+    )));
     let retained = super::super::retained::RetainedCallResult::from_structured_ref_with_fallback(
         &committed,
         &prep,
         true,
         Some(super::super::retained::CommittedFallback {
             receipt: compact.clone(),
-            reserve: None,
+            reserve: Some(pre_reserve),
         }),
     )
     .unwrap();
@@ -1734,6 +1740,70 @@ async fn classify_write_task_poll_returns_compact_receipt_when_frame_budget_refu
     assert_eq!(structured["written"]["commit"], actual_head, "{reply}");
     assert_eq!(structured["truncated"], true, "{reply}");
 
+    // Directly exercise concurrent fallback polls while a live frame holds the one-shot
+    // reservation slot (fresh admission still blocked by `blockers`):
+    // 1) First staged `TaskFallback` takes exclusive ownership of the slot;
+    // 2) Concurrent `TaskFallback` while frame #1 is alive MUST fail closed (never emit
+    //    an uncredited receipt frame);
+    // 3) Dropping frame #1 releases the Vec buffer FIRST and restores the slot;
+    // 4) An undersized-slot request (huge request ID exceeding `res.bytes()`) fails closed
+    //    without taking the reservation from the slot;
+    // 5) A subsequent normal sequential poll reuses the returned reservation and succeeds.
+    assert!(
+        pre_reserve_slot.lock().is_some(),
+        "slot must be restored once the stdio response frame is written and dropped"
+    );
+    let make_fallback =
+        |req_id: rmcp::model::RequestId| super::super::retained::StagedResponse::TaskFallback {
+            id: req_id,
+            task: Box::new(rmcp::model::Task::new(
+                task_id.clone(),
+                rmcp::model::TaskStatus::Completed,
+                "2026-01-01T00:00:00Z".to_string(),
+                "2026-01-01T00:00:00Z".to_string(),
+            )),
+            receipt: compact.clone(),
+            modern: true,
+            control: sparkles::task::Control::none(),
+            reserve: Some(pre_reserve_slot.clone()),
+            trim_on_drop: prep.clone(),
+        };
+    let live_frame = make_fallback(rmcp::model::RequestId::Number(101))
+        .encode_frame(super::super::retained::Framing::Json)
+        .expect("first fallback frame must acquire the one-shot reservation");
+    assert!(
+        pre_reserve_slot.lock().is_none(),
+        "slot must be empty while live_frame owns the reservation"
+    );
+    let concurrent_err = make_fallback(rmcp::model::RequestId::Number(102))
+        .encode_frame(super::super::retained::Framing::Json);
+    assert!(
+        concurrent_err.is_err(),
+        "concurrent fallback poll while slot is occupied must fail closed rather than emit an uncredited frame"
+    );
+    drop(live_frame);
+    assert!(
+        pre_reserve_slot.lock().is_some(),
+        "dropping live_frame must return the reservation to the slot"
+    );
+    let oversized_id = rmcp::model::RequestId::String("x".repeat(8192).into());
+    let undersized_err =
+        make_fallback(oversized_id).encode_frame(super::super::retained::Framing::Json);
+    assert!(
+        undersized_err.is_err(),
+        "fallback poll whose encoded frame exceeds the slot reservation must fail closed"
+    );
+    assert!(
+        pre_reserve_slot.lock().is_some(),
+        "rejected undersized poll must leave the reservation intact in the slot"
+    );
+    let sequential_frame = make_fallback(rmcp::model::RequestId::Number(103))
+        .encode_frame(super::super::retained::Framing::Json)
+        .expect("sequential fallback poll must succeed once credit is returned");
+    assert!(!sequential_frame.is_empty());
+    drop(sequential_frame);
+    assert!(pre_reserve_slot.lock().is_some());
+
     drop(blockers);
     drop(cw);
     drop(lines);
@@ -1994,4 +2064,50 @@ fn bounded_ambiguity_skips_oversized_candidate_and_caps_long_iri_kind() {
         "exact 39-byte nested overhead must skip 201-byte candidate and retain 5-byte one: {bmeta}"
     );
     assert_eq!(bkept[0]["iri"], "http://ex.org/b/Dup");
+
+    // 4) Exact full-diagnostic precheck boundary (Sol Round-6 counterexample): declare
+    //    `<http://ex.org/p>` as an ObjectProperty with a 230-byte ASCII label and parse `p`
+    //    as a class expression at 1,024 bytes. The actual full `f.json()` diagnostic is
+    //    1,017 bytes (<= 1,024), so the precheck must keep the full diagnostic and its
+    //    candidate instead of overestimating and omitting it.
+    let label_230 = "x".repeat(230);
+    let ttl_full_fit = format!(
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         <http://ex.org/p> a owl:ObjectProperty ; rdfs:label \"{label_230}\" .\n"
+    );
+    let server_full_fit = writable_with(
+        McpConfig {
+            max_bytes: 1024,
+            ..McpConfig::default()
+        },
+        &ttl_full_fit,
+    );
+    let ferr = call_as(
+        &server_full_fit,
+        crate::auth::Principal::local(),
+        "ontology_parse",
+        json!({"text": "p"}),
+    )
+    .unwrap_err();
+    assert_eq!(ferr.code.as_ref(), "invalid-manchester");
+    let ftotal = serde_json::to_vec(&ferr.text()).unwrap().len()
+        + serde_json::to_vec(&ferr.meta()).unwrap().len();
+    assert!(
+        ftotal <= 1024,
+        "full-fit wrong-kind diagnostic exceeded 1024 bytes: {ftotal}"
+    );
+    let fmeta = ferr.meta();
+    assert_eq!(fmeta["data"]["reason"], "kind");
+    assert!(
+        fmeta["data"].get("candidatesTruncated").is_none(),
+        "full diagnostic fits in 1024 bytes and must not be truncated: {fmeta}"
+    );
+    let fkept = fmeta["data"]["candidates"].as_array().unwrap();
+    assert_eq!(
+        fkept.len(),
+        1,
+        "full-diagnostic precheck must keep the fitting 230-byte-label candidate: {fmeta}"
+    );
+    assert_eq!(fkept[0]["iri"], "http://ex.org/p");
 }

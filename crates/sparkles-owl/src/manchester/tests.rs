@@ -1319,4 +1319,45 @@ fn parse_with_counts_overlapping_iri_copies_and_polls_punned_lookahead() {
         wrong_kind_admitted >= 32_000,
         "wrong-kind prefixed lookup must admit expanded + Entity copy before allocation: {wrong_kind_admitted}"
     );
+
+    // 5) Name-resolved annotation IRI (`ap Domain 'Destination'` with a 16 KiB IRI behind
+    //    the short label): `Parser::iri` moves the resolved `NamedNode` out of `es` without
+    //    cloning the IRI string or the token, so a single admitted copy suffices.
+    let ap_iri = format!("{EX}ap");
+    let dest_iri = format!("{long_ns}Destination");
+    v.add_entity(Entity::AnnotationProperty(AnnotationProperty::new(&ap_iri)));
+    v.add_entity(Entity::Class(Class::new(&dest_iri)));
+    v.add_label(&dest_iri, "Destination");
+    let mut ann_admitted = 0usize;
+    let parsed = parse_with(
+        "ap Domain 'Destination'",
+        What::Axiom,
+        &v,
+        || Ok(()),
+        |bytes| {
+            ann_admitted += bytes;
+            // Tight enough to fail if a second 16 KiB IRI copy were allocated/admitted,
+            // while allowing the single admitted resolution of `Destination`.
+            if ann_admitted > 24_000 {
+                Err("ann-second-copy-exceeded")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .expect("annotation domain with moved IRI must fit within single-copy budget");
+    match parsed {
+        Ok(Parsed::Axiom(ax)) => match ax.kind {
+            AxiomKind::AnnotationPropertyDomain(p, dom) => {
+                assert_eq!(p.0.as_str(), ap_iri);
+                assert_eq!(dom.as_str(), dest_iri);
+            }
+            other => panic!("expected AnnotationPropertyDomain, got {other:?}"),
+        },
+        other => panic!("expected Parsed::Axiom, got {other:?}"),
+    }
+    assert!(
+        (16_000..=24_000).contains(&ann_admitted),
+        "annotation domain must admit one resolved IRI copy: {ann_admitted}"
+    );
 }
