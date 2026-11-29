@@ -2593,6 +2593,7 @@ fn durable_classify_job_preserves_item_589_with_incremental_horn_individuals() {
            :B a owl:Class .
            :K a owl:Class ; rdfs:subClassOf :L .
            :L a owl:Class .
+           :A owl:disjointWith :K .
            :a a :A .
          }",
     )
@@ -2632,14 +2633,24 @@ fn durable_classify_job_preserves_item_589_with_incremental_horn_individuals() {
     assert!(cp1.retained);
     assert_eq!(cp1.consistency, "consistent");
 
-    // Edit assertions and run durable job again: uses kept slot and publishes fresh parity.
-    ds.update("PREFIX : <http://ex.org/> INSERT DATA { :b a :K . }")
+    // The assertion edit makes the ontology inconsistent and changes the published taxonomy.
+    let collapsed = "ASK {
+        GRAPH <urn:inferred:horn-auto> {
+            <http://www.w3.org/2002/07/owl#Thing>
+                (<http://www.w3.org/2002/07/owl#equivalentClass>|
+                 ^<http://www.w3.org/2002/07/owl#equivalentClass>) ?class .
+        }
+    }";
+    assert!(!ds.ask(collapsed).unwrap());
+    ds.update(&format!("{P} INSERT DATA {{ :a a :K . }}"))
         .unwrap();
     let cp2 = run_once("k2", "incremental durable horn classify");
     assert!(cp2.assertions);
     assert!(cp2.complete);
     assert!(cp2.retained);
     assert!(cp2.commit > cp1.commit);
+    assert_eq!(cp2.consistency, "inconsistent");
+    assert!(ds.ask(collapsed).unwrap());
     let at_cp2 = OntologyRequest {
         at: Some(At::Commit(cp2.commit)),
         ..req()
@@ -2654,4 +2665,38 @@ fn durable_classify_job_preserves_item_589_with_incremental_horn_individuals() {
     );
     assert_eq!(kept.status, Status::Available);
     assert_eq!(kept.commit, cp2.commit);
+    let published = result_slot(&ds, true, false).unwrap();
+    assert_eq!(
+        published.classification.stats.tier,
+        sparkles_owl::classify::Tier::Horn
+    );
+    assert!(published.classification.stats.incremental);
+    let fresh = ds
+        .ontology()
+        .classify(
+            &at_cp2,
+            &ClassifyRequest {
+                assertions: true,
+                threads: 1,
+                ..Default::default()
+            },
+            &QueryOptions {
+                no_cache: true,
+                ..opts()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        published.classification.taxonomy,
+        fresh.classification.taxonomy
+    );
+    assert_eq!(
+        published.classification.consistency,
+        fresh.classification.consistency
+    );
+    assert_eq!(
+        published.classification.complete,
+        fresh.classification.complete
+    );
+    assert_eq!(published.excluded.as_ref(), fresh.excluded.as_ref());
 }

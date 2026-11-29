@@ -31,9 +31,8 @@ thread_local! {
     static NO_TIERD_DATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The limits of the run without counting, which keeps its contexts across edits. A run
-/// that counts starts again after every edit, so these tests set `counting: false`, which
-/// was the default before roadmap item 896.
+/// The limits of the uncounted incremental runs. Counting was off by default before
+/// roadmap item 896.
 fn limits(threads: usize) -> Limits {
     Limits {
         threads,
@@ -3512,6 +3511,115 @@ fn counting_cautious_and_eager_incremental_edits_match_fresh() {
             );
             assert!(!out.stats.incremental);
         }
+    }
+}
+
+#[test]
+fn counted_work_bound_uses_the_full_retry_only_when_the_kept_attempt_crosses_it() {
+    let base = axioms(
+        "SubClassOf(:A ObjectUnionOf(:B :C))
+         SubClassOf(:B ObjectSomeValuesFrom(:r :F1))
+         SubClassOf(:B ObjectSomeValuesFrom(:r :F2))
+         SubClassOf(:C ObjectSomeValuesFrom(:r :F1))
+         SubClassOf(:C ObjectSomeValuesFrom(:r :F2))
+         SubClassOf(:F1 :Q)
+         SubClassOf(:F2 :Q)
+         DisjointClasses(:F1 :F2)
+         SubClassOf(:H0 ObjectUnionOf(:H1 :H2))
+         SubClassOf(:H3 ObjectUnionOf(:H4 :H5))
+         SubClassOf(:H2 ObjectUnionOf(:H4 :H5))
+         SubClassOf(:H5 ObjectUnionOf(:H1 :H3))",
+    );
+    let maximum = axioms("SubClassOf(:A ObjectMaxCardinality(1 :r :Q))");
+    let base: Vec<_> = base.iter().chain(&maximum).cloned().collect();
+    let edit = axioms(
+        "SubClassOf(ObjectSomeValuesFrom(:r :H1) :H1)
+         SubClassOf(ObjectIntersectionOf(:H3 :H2) :H0)",
+    );
+    let edited: Vec<_> = base.iter().chain(&edit).collect();
+
+    for expansion in [Expansion::Cautious, Expansion::Eager] {
+        let limits = |bound| Limits {
+            threads: 1,
+            expansion,
+            dl_work: Some(bound),
+            ..Limits::default()
+        };
+        let unlimited = limits(usize::MAX);
+        let mut full = Classifier::of(edited.iter().copied());
+        let want = full.classify(&unlimited).unwrap();
+        let fresh_work = want.stats.dl_work;
+        assert!(!want.stats.dl_counting_over && want.complete);
+        assert!(full.excluded().is_empty());
+        assert!(want.taxonomy.is_unsatisfiable(&c("A")));
+
+        // Calibrate the same edit with and without work from a previous add/drop cycle.
+        let mut cal = Classifier::of(&base);
+        let first_work = cal.classify(&unlimited).unwrap().stats.dl_work;
+        cal.add(&edit);
+        let added = cal.classify(&unlimited).unwrap();
+        cal.remove(&edit);
+        let dropped = cal.classify(&unlimited).unwrap();
+        cal.add(&edit);
+        let added_again = cal.classify(&unlimited).unwrap();
+        assert!(
+            [&added, &dropped, &added_again]
+                .iter()
+                .all(|o| o.stats.incremental)
+        );
+        let carried = first_work + added.stats.dl_work;
+        let history = carried + dropped.stats.dl_work;
+        let after_history = history + added_again.stats.dl_work;
+        assert!(
+            carried < fresh_work,
+            "{expansion:?}: {carried} >= {fresh_work}"
+        );
+        let retry_bound = history.max(fresh_work);
+        assert!(
+            retry_bound < after_history,
+            "{expansion:?}: {retry_bound} >= {after_history}"
+        );
+
+        // A kept attempt that finishes may answer with counting when a fresh run falls
+        // back. The counted answer still agrees with a fresh run that has enough work.
+        let narrow = limits(fresh_work - 1);
+        let mut kept = Classifier::of(&base);
+        assert!(!kept.classify(&narrow).unwrap().stats.dl_counting_over);
+        kept.add(&edit);
+        let kept_counted = kept.classify(&narrow).unwrap();
+        assert!(kept_counted.stats.incremental && !kept_counted.stats.dl_counting_over);
+        assert_eq!(answer(&kept_counted), answer(&want));
+        assert_eq!(kept_counted.taxonomy, want.taxonomy);
+        assert!(kept.excluded().is_empty());
+        let mut fresh = Classifier::of(edited.iter().copied());
+        let fallback = fresh.classify(&narrow).unwrap();
+        assert!(fallback.stats.dl_counting_over && !fallback.stats.dl_attempt_over);
+        assert!(!fallback.complete && fallback.complete_for_taken);
+        let excluded = fresh.excluded();
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].axiom, maximum[0].kind);
+        assert!(!fallback.taxonomy.is_unsatisfiable(&c("A")));
+
+        // After the same edit has been added and removed once, carried work can cross a
+        // bound that a fresh run keeps. The full counted retry determines the answer.
+        let retry = limits(retry_bound);
+        let mut kept = Classifier::of(&base);
+        assert!(!kept.classify(&retry).unwrap().stats.dl_counting_over);
+        kept.add(&edit);
+        assert!(kept.classify(&retry).unwrap().stats.incremental);
+        kept.remove(&edit);
+        assert!(kept.classify(&retry).unwrap().stats.incremental);
+        kept.add(&edit);
+        let rebuilt = kept.classify(&retry).unwrap();
+        assert!(!rebuilt.stats.incremental && !rebuilt.stats.dl_counting_over);
+        assert_eq!(rebuilt.stats.dl_work, fresh_work);
+        let mut fresh = Classifier::of(edited.iter().copied());
+        let fresh_counted = fresh.classify(&retry).unwrap();
+        assert!(!fresh_counted.stats.dl_counting_over && fresh_counted.complete);
+        assert_eq!(answer(&rebuilt), answer(&fresh_counted));
+        assert_eq!(rebuilt.taxonomy, fresh_counted.taxonomy);
+        assert_eq!(kept.excluded(), fresh.excluded());
+        assert!(kept.excluded().is_empty());
     }
 }
 

@@ -869,7 +869,11 @@ pub struct Limits {
     /// on the width of a product on one thread and the driver without steps. It still
     /// shares the caller's deadline, sets [`Stats::dl_counting_over`] beside the flags of
     /// its own outcome, keeps the memory peak of the run that counted and keeps no
-    /// contexts for a later run. A rooted run that starts again keeps the rooted bound.
+    /// contexts for a later run. An unrooted counting run with kept contexts includes
+    /// work carried since the last full run. If it crosses the bound, it retries in full
+    /// with counting before falling back. A kept run can finish at a bound that a full
+    /// run crosses because the two schedules can derive different amounts of work.
+    /// A rooted run that starts again keeps the rooted bound.
     pub dl_work: Option<usize>,
     /// the most conclusions, kept or redundant, that a run of Tier D without counting and
     /// without the rooted rules derives before it ends and the Horn rules answer, which
@@ -8329,9 +8333,8 @@ impl Saturation {
             // again in full with the same rules before a lower tier takes over, so that
             // its answer is that of a run without the kept contexts (roadmap item 753).
             // That holds for a stop on the budget of exact numeric values too, which
-            // counts the kept state as well, and for the bound on derived conclusions of
-            // a run of Tier D that neither counts nor is rooted, which counts the
-            // conclusions of the runs that derived the kept contexts (roadmap item 990).
+            // counts the kept state as well, and for the work bounds of unrooted Tier D,
+            // which include work from the runs that derived the kept contexts.
             // Its charges draw first on what the pool admitted. Whether it passed a bound
             // on derived conclusions, or withdrew a rooted answer, is the new run's to say.
             self.reset_empty();
@@ -8358,10 +8361,9 @@ impl Saturation {
             && self.el_track_memory_stop.is_some()
             && !self.el_no_track
         {
-            // Optional EL tracking buffers were live when a Phase 1/2 saturation round
-            // stopped on memory. Retry once fresh with optional tracking disabled so
-            // optional metadata never prevents mandatory EL classification (strict or
-            // partial) from completing within budget.
+            // Optional EL or Horn tracking buffers were live when a Phase 1/2
+            // saturation round stopped on memory. Retry once fresh with optional
+            // tracking disabled to give mandatory classification the full budget.
             #[cfg(test)]
             el_test_hooks::hit_no_track_retry();
             self.reset_empty();
@@ -13994,7 +13996,7 @@ impl Saturation {
                     paid_memory: totals.paid,
                     ..bounds
                 };
-                let phase2_has_sheddable_el = !horn
+                let phase2_has_sheddable_el = (!horn || track_el)
                     && !disj
                     && !self.el_no_track
                     && (real_parent_bytes > 0
@@ -14036,6 +14038,10 @@ impl Saturation {
                     merged: totals.merged || more.merged,
                 };
                 if let Some(s) = stop {
+                    #[cfg(test)]
+                    if horn && track_el && matches!(s, Stop::Memory { .. }) {
+                        admission_test::hit(admission_test::Point::HornPhase2Memory);
+                    }
                     if phase2_has_sheddable_el && matches!(s, Stop::Memory { .. }) {
                         self.el_track_memory_stop =
                             Some(pre_round_peak.max(more.admitted_peak).max(more.paid));
@@ -17746,6 +17752,20 @@ impl Saturation {
             };
 
             let mut fwd_targets: Vec<Ex> = Vec::new();
+            let mut fwd_seen = Marks::new(if use_horn { slots } else { 0 });
+            #[cfg(test)]
+            let fwd_peak = std::cell::Cell::new(0);
+            let push_forward = |targets: &mut Vec<Ex>, seen: &mut Marks, target: Ex| {
+                if (target as usize) < slots && seen.insert(target) {
+                    #[cfg(test)]
+                    let prior = targets.capacity();
+                    push_capped(targets, target, slots);
+                    #[cfg(test)]
+                    if targets.capacity() != prior {
+                        fwd_peak.set(prior + targets.capacity());
+                    }
+                }
+            };
             loop {
                 let mut progressed = false;
                 while let Some(e) = queue.pop() {
@@ -17764,7 +17784,6 @@ impl Saturation {
                     let Some(c) = ctx_of(e) else {
                         continue;
                     };
-                    fwd_targets.clear();
                     {
                         let st = c.st.lock();
                         for (_, srcs) in &st.back {
@@ -17804,7 +17823,7 @@ impl Saturation {
                                 for &(_, n) in &x.horn.succ.list {
                                     tick(1)?;
                                     if !affected.contains(&n) {
-                                        push_capped(&mut fwd_targets, n, slots);
+                                        push_forward(&mut fwd_targets, &mut fwd_seen, n);
                                     }
                                 }
                             }
@@ -17815,7 +17834,7 @@ impl Saturation {
                                 let h = ix.head(s);
                                 if matches!(h.node, Node::Exist(..)) && !affected.contains(&h.succ)
                                 {
-                                    push_capped(&mut fwd_targets, h.succ, slots);
+                                    push_forward(&mut fwd_targets, &mut fwd_seen, h.succ);
                                 }
                             }
                         }
@@ -17823,7 +17842,18 @@ impl Saturation {
                     // Check Horn forward successors outside `c.st`'s lock so we never hold
                     // two context locks concurrently: a singular or nominal target may have
                     // emitted R7 co-predecessor `Same`/clash, R8 clash, or `send_named`.
-                    for &n in &fwd_targets {
+                    #[cfg(test)]
+                    if !fwd_targets.is_empty() {
+                        admission_test::hit(admission_test::Point::HornForwardScratch {
+                            real_broken: false,
+                            slots,
+                            len: fwd_targets.len(),
+                            capacity: fwd_targets.capacity(),
+                            peak_entries: fwd_peak.get(),
+                        });
+                    }
+                    for n in fwd_targets.drain(..) {
+                        fwd_seen.remove(n);
                         tick(1)?;
                         if affected.contains(&n) {
                             continue;
@@ -17859,7 +17889,6 @@ impl Saturation {
                     if !affected.contains(&e)
                         && let Some(c) = ctx_of(e)
                     {
-                        fwd_targets.clear();
                         {
                             let st = c.st.lock();
                             if st.init && st.real {
@@ -17875,7 +17904,7 @@ impl Saturation {
                                         for &(_, n) in &x.horn.succ.list {
                                             tick(1)?;
                                             if !affected.contains(&n) {
-                                                push_capped(&mut fwd_targets, n, slots);
+                                                push_forward(&mut fwd_targets, &mut fwd_seen, n);
                                             }
                                         }
                                     }
@@ -17885,13 +17914,24 @@ impl Saturation {
                                         if matches!(h.node, Node::Exist(..))
                                             && !affected.contains(&h.succ)
                                         {
-                                            push_capped(&mut fwd_targets, h.succ, slots);
+                                            push_forward(&mut fwd_targets, &mut fwd_seen, h.succ);
                                         }
                                     }
                                 }
                             }
                         }
-                        for &n in &fwd_targets {
+                        #[cfg(test)]
+                        if !fwd_targets.is_empty() {
+                            admission_test::hit(admission_test::Point::HornForwardScratch {
+                                real_broken: true,
+                                slots,
+                                len: fwd_targets.len(),
+                                capacity: fwd_targets.capacity(),
+                                peak_entries: fwd_peak.get(),
+                            });
+                        }
+                        for n in fwd_targets.drain(..) {
+                            fwd_seen.remove(n);
                             tick(1)?;
                             if affected.contains(&n) {
                                 continue;
@@ -19048,8 +19088,11 @@ fn el_invalidation_scratch_peak(
     let new_key_set_bytes =
         dl_clause::hash_table_grow_bound(0, 0, keys_len, std::mem::size_of::<&index::Key>())
             .unwrap_or(usize::MAX);
+    let words_bytes = slots
+        .div_ceil(64)
+        .saturating_mul(std::mem::size_of::<u64>());
     let fwd_bytes = if use_horn {
-        capped_vec_peak(slots, ex)
+        capped_vec_peak(slots, ex).saturating_add(words_bytes)
     } else {
         0
     };
@@ -19060,9 +19103,6 @@ fn el_invalidation_scratch_peak(
         .saturating_add(fwd_bytes)
         .saturating_add(el_old_diff_retained);
     let sets_live = dl_clause::hash_table_bytes(slots, ex).saturating_mul(2);
-    let words_bytes = slots
-        .div_ceil(64)
-        .saturating_mul(std::mem::size_of::<u64>());
     let post_closure_peak = sets_live
         .saturating_add(universals_bytes)
         .saturating_add(universals_len.saturating_mul(ex))
@@ -19123,6 +19163,10 @@ impl Marks {
         let new = self.0[w] & b == 0;
         self.0[w] |= b;
         new
+    }
+
+    fn remove(&mut self, e: Ex) {
+        self.0[e as usize / 64] &= !(1u64 << (e % 64));
     }
 
     #[inline]
@@ -33291,16 +33335,189 @@ Ontology(
     }
 
     #[test]
-    fn el_phase2_retained_metadata_shed_lets_required_marking_round_finish() {
-        // Regression for R3-2 (Sol r3 P2 #1 & Neon r3 P3-2 #1): on an incremental partial
-        // run with retained `el_deps` and `worlds`:
-        //  (A) when Phase 2 optional `KeyMergeDep` tracking refuses, shedding retained
-        //      `el_deps`/`worlds` in place frees enough headroom for the subsequent
-        //      required marking round to finish incrementally (`stats.incremental`,
-        //      `phase2_shed >= 1`, `complete`);
-        //  (B) when Phase 2's subsequent marking round itself hits `Stop::Memory` while
-        //      retained `el_deps`/`worlds` are held, the retry gate triggers `el_no_track`
-        //      (`no_track_retries >= 1`) and returns a complete answer instead of truncating.
+    fn counted_incremental_recovers_from_a_stop_inside_comparison() {
+        use admission_test::Point;
+        let base = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>) Ontology(
+             SubClassOf(:A ObjectUnionOf(:B :C))
+             SubClassOf(:A ObjectMaxCardinality(1 :r :Q))
+             SubClassOf(:B ObjectSomeValuesFrom(:r :Q))
+             SubClassOf(:C ObjectSomeValuesFrom(:r :Q)))",
+        )
+        .unwrap()
+        .axioms;
+        let edit = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>) Ontology(SubClassOf(:M ObjectUnionOf(:N :O)))",
+        )
+        .unwrap()
+        .axioms;
+        let normal = Limits {
+            threads: 1,
+            expansion: Expansion::Eager,
+            ..Limits::default()
+        };
+        let held = base.iter().chain(&edit);
+        let mut fresh = Classifier::of(held.clone());
+        let want = fresh.classify(&normal).unwrap();
+        assert_eq!(want.stats.tier, Tier::Disjunctive);
+        assert!(want.complete);
+
+        for stop_point in [
+            Point::DlTableCompared,
+            Point::DlClauseKeysBuilt,
+            Point::DlClauseDifferenceWalked,
+        ] {
+            let mut kept = Classifier::of(&base);
+            kept.classify(&normal).unwrap();
+            kept.add(&edit);
+            let deadline = Arc::new(admission_test::TestDeadline::future());
+            let once = Arc::new(AtomicBool::new(false));
+            let armed = once.clone();
+            let expire = deadline.clone();
+            let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+            let saw = reached.clone();
+            let timeout = stop_point == Point::DlClauseKeysBuilt;
+            let stopped = admission_test::with_point_hook(
+                move |point| {
+                    if point == stop_point {
+                        saw.set(true);
+                        if timeout {
+                            expire.expire();
+                        } else {
+                            armed.store(true, Ordering::Relaxed);
+                        }
+                    }
+                },
+                || {
+                    kept.classify(&Limits {
+                        deadline: timeout.then(|| deadline.instant()),
+                        cancelled: Some(Arc::new(move || once.swap(false, Ordering::Relaxed))),
+                        ..normal.clone()
+                    })
+                },
+            )
+            .unwrap_err();
+            assert!(reached.get(), "{stop_point:?} was not reached");
+            if timeout {
+                assert!(matches!(stopped, Error::Timeout), "{stopped:?}");
+            } else {
+                assert!(matches!(stopped, Error::Cancelled), "{stopped:?}");
+            }
+            let recovered = kept.classify(&normal).unwrap();
+            assert!(!recovered.stats.incremental, "{stop_point:?}");
+            assert_eq!(recovered.taxonomy, want.taxonomy);
+            assert_eq!(recovered.consistency, want.consistency);
+            assert_eq!(recovered.complete, want.complete);
+            assert_eq!(kept.excluded(), fresh.excluded());
+        }
+    }
+
+    #[test]
+    fn horn_affected_invalidation_bounds_forward_scratch() {
+        assert_horn_forward_scratch_is_bounded(false);
+    }
+
+    #[test]
+    fn horn_real_broken_invalidation_bounds_forward_scratch() {
+        assert_horn_forward_scratch_is_bounded(true);
+    }
+
+    fn assert_horn_forward_scratch_is_bounded(real_broken: bool) {
+        let mut ofn = String::from(
+            "Prefix(:=<http://ex.org/fanout#>) Ontology(
+             SubClassOf(:Inactive ObjectAllValuesFrom(:unused :Tag))
+             SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :Seed) :Broadcast)
+             ClassAssertion(:Seed :seed)
+             ClassAssertion(:Removed :source)
+             ClassAssertion(:Removed :unrelated)",
+        );
+        for i in 0..96 {
+            ofn.push_str(&format!("\nObjectPropertyAssertion(:r{i} :source :target)"));
+        }
+        ofn.push(')');
+        let axioms = crate::ofn_read::parse(&ofn).unwrap().axioms;
+        let all: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let mut edited = all.clone();
+        let removed = edited.remove(if real_broken { 4 } else { 3 });
+        let fresh = Saturation::new().classify(&edited, None, &limits).unwrap();
+        assert_eq!(fresh.stats.tier, Tier::Horn);
+
+        let mut sat = Saturation::new();
+        sat.classify(&all, None, &limits).unwrap();
+        assert!(sat.el_deps.phase2_ran);
+        {
+            let source = NamedIndividual::new("http://ex.org/fanout#source");
+            let id = sat.interner.individuals.get(&source).unwrap();
+            let ctx = sat.interner.get(&Node::Nominal(id)).unwrap();
+            let mut state = sat.ctx[ctx as usize].get().unwrap().st.lock();
+            assert!(state.real);
+            let horn = &mut state.extra.as_mut().unwrap().horn;
+            assert!(horn.succ.list.len() >= 96);
+            // Exercise the defensive real-broken walk with a missing parent record
+            // in the fan-out source. The edit only affects the unrelated individual.
+            if real_broken {
+                horn.real_parent = saturate::REAL_NONE;
+            }
+        }
+
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let captured = seen.clone();
+        let cap = fresh.stats.peak_memory * 2;
+        let out = admission_test::with_point_hook(
+            move |point| {
+                if let admission_test::Point::HornForwardScratch {
+                    real_broken: branch,
+                    len,
+                    capacity,
+                    peak_entries,
+                    slots,
+                } = point
+                    && branch == real_broken
+                {
+                    captured.set(
+                        captured
+                            .get()
+                            .max(Some((len, capacity, peak_entries, slots))),
+                    );
+                }
+            },
+            || {
+                sat.classify(
+                    &edited,
+                    Some(Changes {
+                        added: &[],
+                        removed: &[removed],
+                    }),
+                    &Limits {
+                        max_memory: Some(cap),
+                        ..limits.clone()
+                    },
+                )
+            },
+        )
+        .unwrap();
+        assert!(out.stats.incremental);
+        let (len, capacity, peak_entries, slots) =
+            seen.get().expect("fan-out must reach this walk");
+        assert!(
+            len <= 2,
+            "real_broken={real_broken}, len={len}, capacity={capacity}, slots={slots}"
+        );
+        assert!(capacity <= slots);
+        assert!(
+            peak_entries * std::mem::size_of::<Ex>()
+                <= capped_vec_peak(slots, std::mem::size_of::<Ex>())
+        );
+        assert!(out.stats.peak_memory <= cap);
+        assert_eq!(out.taxonomy, fresh.taxonomy);
+        assert_eq!(out.consistency, fresh.consistency);
+    }
+
+    fn phase2_retained_metadata_axioms(horn: bool) -> Vec<Axiom> {
         let mut ofn = String::from(
             "Prefix(:=<http://ex.org/p2retain#>) Ontology(\n\
              HasKey(:P (:r) ())\n\
@@ -33327,8 +33544,111 @@ Ontology(
         for i in 0..32 {
             ofn.push_str(&format!("SubClassOf(:M{i} :M{})\n", i + 1));
         }
+        if horn {
+            ofn.push_str("SubClassOf(:P ObjectAllValuesFrom(:r :HornTag))\n");
+        }
         ofn.push_str(")\n");
-        let base_ax = crate::ofn_read::parse(&ofn).unwrap().axioms;
+        crate::ofn_read::parse(&ofn).unwrap().axioms
+    }
+
+    #[test]
+    fn horn_phase2_retries_required_marking_without_tracking() {
+        let base = phase2_retained_metadata_axioms(true);
+        let held: Vec<_> = base.iter().map(|a| &a.kind).collect();
+        let edit = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/p2retain#>) Ontology(
+             SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :Seed) :M0))",
+        )
+        .unwrap()
+        .axioms;
+        let added = [&edit[0].kind];
+        let edited: Vec<_> = held.iter().copied().chain(added).collect();
+        let changes = Changes {
+            added: &added,
+            removed: &[],
+        };
+        let unrestricted = Limits {
+            threads: 1,
+            partial: true,
+            ..Limits::default()
+        };
+        let fresh = Saturation::new()
+            .classify(&edited, None, &unrestricted)
+            .unwrap();
+        assert_eq!(fresh.stats.tier, Tier::Horn);
+        assert!(fresh.complete);
+
+        let mut cal = Saturation::new();
+        cal.classify(&held, None, &unrestricted).unwrap();
+        assert!(cal.el_deps.phase2_ran && !cal.el_deps.key_merges.is_empty());
+        let wide = Limits {
+            max_memory: Some(usize::MAX),
+            ..unrestricted.clone()
+        };
+        let kept = cal.classify(&edited, Some(changes), &wide).unwrap();
+        assert!(kept.stats.incremental);
+        let plain =
+            el_test_hooks::with_force_no_track(|| Saturation::new().classify(&edited, None, &wide))
+                .unwrap();
+        let low = plain.stats.peak_memory;
+        let high = kept.stats.peak_memory.max(fresh.stats.peak_memory);
+        let step = (high.saturating_sub(low) / 128).max(16);
+        let mut marking_stop = None;
+        for cap in (low..high).step_by(step) {
+            let mut sat = Saturation::new();
+            sat.classify(&held, None, &unrestricted).unwrap();
+            let stopped = std::rc::Rc::new(std::cell::Cell::new(false));
+            let captured = stopped.clone();
+            let (out, counts) = admission_test::with_point_hook(
+                move |point| {
+                    if point == admission_test::Point::HornPhase2Memory {
+                        captured.set(true);
+                    }
+                },
+                || {
+                    el_test_hooks::with_counts(|| {
+                        sat.classify(
+                            &edited,
+                            Some(changes),
+                            &Limits {
+                                max_memory: Some(cap),
+                                ..unrestricted.clone()
+                            },
+                        )
+                    })
+                },
+            );
+            if stopped.get() {
+                marking_stop = Some((cap, counts.no_track_retries));
+                if counts.no_track_retries > 0 {
+                    let out = out.unwrap();
+                    assert_eq!(out.stats.tier, Tier::Horn);
+                    assert!(out.complete && out.incomplete.is_empty(), "cap {cap}");
+                    assert!(out.stats.peak_memory <= cap);
+                    assert!(sat.el_deps.is_empty());
+                    assert_eq!(out.taxonomy, fresh.taxonomy);
+                    assert_eq!(out.consistency, fresh.consistency);
+                    return;
+                }
+            }
+        }
+        panic!(
+            "no Horn Phase 2 tracking-disabled retry between {low} and {high}; last marking stop: {marking_stop:?}"
+        );
+    }
+
+    #[test]
+    fn el_phase2_retained_metadata_shed_lets_required_marking_round_finish() {
+        // Regression for R3-2 (Sol r3 P2 #1 & Neon r3 P3-2 #1): on an incremental partial
+        // run with retained `el_deps` and `worlds`:
+        //  (A) when Phase 2 optional `KeyMergeDep` tracking refuses, shedding retained
+        //      `el_deps`/`worlds` in place frees enough headroom for the subsequent
+        //      required marking round to finish incrementally (`stats.incremental`,
+        //      `phase2_shed >= 1`, `complete`);
+        //  (B) when Phase 2's subsequent marking round itself hits `Stop::Memory` while
+        //      retained `el_deps`/`worlds` are held, the retry gate triggers `el_no_track`
+        //      (`no_track_retries >= 1`) and returns a complete answer instead of truncating.
+        let base_ax = phase2_retained_metadata_axioms(false);
         let base_kinds: Vec<&AxiomKind> = base_ax.iter().map(|a| &a.kind).collect();
 
         let unrestricted = Limits {

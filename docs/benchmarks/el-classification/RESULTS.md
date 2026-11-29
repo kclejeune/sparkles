@@ -22,18 +22,19 @@ at-most and at-least restrictions), and `tierd_data_disj.ofn` (SHA-256
 `e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4`, 2,642
 axioms, 1,201 classes, 1,881 contexts, disjunctions, and datatype restrictions
 under default counting). Each configuration runs 10 seeded single-axiom
-removals and matching returns (`--edits 10 --seed 7 --check`), checking exact
-taxonomy and consistency parity against a fresh classifier on all 20 runs per
-configuration (240 of 240 checked runs matched). On `tierd_data_disj.ofn`, one
+removals and matching returns (`--edits 10 --seed 7 --check`). All 120 removals
+matched a fresh classifier's taxonomy and excluded axioms. All 120 returns
+matched the initial cold taxonomy. On `tierd_data_disj.ofn`, one
 sampled removal touched a data-restriction axiom and triggered a clean full
 fallback on removal and return, leaving 18 of 20 runs incremental. Classifier
 memory columns report `Stats::memory` and `Stats::peak_memory` in MiB (bytes
 divided by 1,048,576) after the cold run and across the kept edits, and
 process resident memory reports the first edit's `VmRSS` / `VmHWM` from
-`/proc/self/status`. These are approximate Boat development measurements
+`/proc/self/status`. Both timing ratios use the fresh removal median. These are
+approximate Boat development measurements
 pending confirmation on `atlas` (roadmap item 1725).
 
-| Workload and mode | Threads | Incremental | Cold (ms) | Fresh full median (ms) | Kept removal median (ms) | Kept return median (ms) | Kept / fresh saturation (ms) | Cold / kept retained (MiB) | Cold / kept peak (MiB) | First-edit RSS peak (MiB) |
+| Workload and mode | Threads | Incremental | Cold (ms) | Fresh removal median (ms) | Kept removal median (ms) | Kept return median (ms) | Kept / fresh removal saturation (ms) | Cold / kept retained (MiB) | Cold / kept peak (MiB) | First-edit RSS peak (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Horn + indiv/keys/univ/data, TBox | 1 | 20 / 20 | 2,681.01 | 2,258.80 | 88.16 (25.6×) | 85.83 (26.3×) | 29.88 / 2,226.54 | 147.70 / 147.70 | 294.22 / 294.22 | 296.36 |
 | Horn + indiv/keys/univ/data, TBox | 4 | 20 / 20 | 2,110.87 | 1,753.89 | 171.50 (10.2×) | 169.67 (10.3×) | 65.53 / 1,712.76 | 211.70 / 211.73 | 396.00 / 396.00 | 478.47 |
@@ -52,9 +53,11 @@ The median kept edit clears 4 contexts on TBox edits and 2 contexts on ABox
 edits of `horn_indiv_keys_univ_data.ofn`, 6 contexts on `counting_alchiq.ofn`,
 and 3 contexts on `tierd_data_disj.ofn`. Retained classifier memory stays
 within 0.4% of the cold run across all twelve configurations, and peak
-classifier memory matches the cold run on the Horn and counting workloads while
-rising from 5.14 MiB to 6.40 MiB (+24.5%) on `tierd_data_disj.ofn` where the
-old and new indexes overlap during comparison.
+classifier memory matches the cold run on the Horn workload. The counting
+workload's peak rises by 6,995 bytes with cautious expansion and 1,035 bytes
+with eager expansion at both thread counts. The peak rises from 5.14 MiB to
+6.40 MiB (+24.5%) on `tierd_data_disj.ofn` where the old and new indexes overlap
+during comparison.
 
 ## Per-holder witness inequalities beside counted loops
 

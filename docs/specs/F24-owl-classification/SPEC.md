@@ -9893,9 +9893,17 @@ already decides the outcome of a fresh run on several threads near the bound. A 
 the bound costs one run that starts again, so a long sequence of edits that each derive
 much starts again once in a while.
 
-`tests/dl_incremental.rs` compares each run of a kept classifier with a classifier that
-starts again, in subsumptions, taxonomy, unsatisfiable classes, consistency,
-completeness and the axioms left out, on 1, 4 and 8 threads. It covers fixed edits that
+Unrooted counting runs apply the same carried-work rule to `Limits::dl_work`, including
+the work charged for counting rules. A kept counted run that crosses the bound retries
+in full with counting. Only after the full retry crosses the bound does the uncounted
+fallback determine the answer and set `Stats::dl_counting_over`. A kept counted run that
+finishes within the bound returns the counted result. A fresh run over the same edit
+can cross the bound and report excluded counting axioms, lower completeness and a
+different taxonomy. Item 953 tracks equal fallback decisions across schedules.
+
+`tests/dl_incremental.rs` uses fresh classification as the oracle for subsumptions,
+taxonomy, unsatisfiable classes, consistency, completeness and the axioms left out on
+1, 4 and 8 threads. It covers fixed edits that
 take away the last support of a subsumption, of a test that held and of a clause that a
 successor sent back, Horn runs with individuals, assertion edits, keys, universal
 properties and data restrictions, unrooted counting runs under both `Cautious` and
@@ -9904,16 +9912,25 @@ expansion, clean rooted fallback without stale answers, random and seeded multi-
 oracle sequences across Horn-with-individuals and counting cautious/eager ontologies,
 removals and returns of axioms over the 640 fixtures of item 603 and the
 generated ontologies of item 897, the ORE files that `SPARKLES_ORE_DIR` names, a memory
-budget that only a kept run passes, with and without a large data value, cancellation and a deadline during a kept run (preserving prior kept state and recovering cleanly), and
-the bound on kept state. In `sparkles`, `handles::ontology::kept::assertions_tests`
-verifies dataset-level `assertions: true` coordination with item 590's `KeptAssertions`
-and item 589's durable `classify` jobs across Horn ontologies with individuals, keys,
-universal properties, data restrictions and eager counting runs. `tests/dl_attempt.rs` checks on one thread, whose order fixes
-the counts, that a kept run past the bound of item 990 starts again in full and answers
+budget that only a kept run passes, with and without a large data value, and the bound
+on kept state. On one thread it compares counted work around the bound with cautious and
+eager expansion. It checks the full retry when the carried count crosses the bound and
+the counted answer when the kept run finishes while a fresh run crosses it. It also
+checks refusals and recovery after cancellation, an expired deadline and a one-byte
+memory cap. Unit tests stop after checking Tier D rule tables, building clause keys and
+walking clause differences, and verify that the next run rebuilds with the fresh
+answer. In `sparkles`, `handles::ontology::kept::assertions_tests` covers assertion
+retention with Horn individuals, keys, universal properties and data restrictions,
+and with eager counting. A durable item 589 job test checks Horn reuse and fresh parity
+when an assertion edit changes the published taxonomy. `tests/dl_attempt.rs` checks on
+one thread, whose order fixes the counts, that a kept run past the bound of item 990 starts again in full and answers
 in full when a run that starts again keeps the bound, and that a kept and a fresh run
 over the ontology of the test give the same answer, with or without the Horn
-rules' fallback, at every bound from one conclusion to past what both derive. `examples/incremental_classify.rs` (including `--abox`, `--counting` and `--eager`) times kept runs after
-single-axiom edits against a classifier that starts again and checks their taxonomies.
+rules' fallback, at every bound from one conclusion to past what both derive.
+`examples/incremental_classify.rs` times kept runs after single-axiom edits against the
+fresh removal median, with options for `--abox`, `--counting` and `--eager`. It compares taxonomies and
+excluded axioms after removals against fresh classification and taxonomies after returns
+against the initial cold result.
 
 A kept run still normalizes every axiom and builds its index and its taxonomy again, so
 an edit saves the saturation of the kept contexts and not those steps, which item 955
@@ -9923,16 +9940,17 @@ for Horn-with-individuals runs, and the expressions, tests and
 clauses that nothing reaches until the run starts again.
 
 Approximate development measurements on Boat worker `bx_z8s55a5v` (`crates` tree
-`325f4dfd`, 240 of 240 parity checks exact across all 12 configurations) are
+`325f4dfd`, with 120 matching removals and 120 matching returns) are
 recorded in the [benchmark report](../../benchmarks/el-classification/RESULTS.md#incremental-native-dl-classification).
 On the 11,517-axiom Horn workload with 1,500 individuals, keys, universal
 properties and data restrictions, kept single-axiom edits run 24.3× to 26.7×
-faster than fresh full classification on one thread and 9.25× to 10.3× faster
+faster than the fresh removal median on one thread and 9.25× to 10.3× faster
 on four threads, with retained classifier memory within 0.02% of cold. On the
 unrooted counting ALCHIQ workload, kept edits run 2.16× to 5.74× faster across
-cautious and eager expansion on one and four threads, and on the `tierd_data`
-counting workload, tier-neutral edits run 1.84× to 2.85× faster while
-data-restriction edits fall back cleanly to full classification. Benchmark-host
+cautious and eager expansion on one and four threads. The classifier's peak grows
+by 6,995 bytes with cautious expansion and 1,035 bytes with eager expansion. The
+`tierd_data` counting workload runs 1.84× to 2.85× faster and rebuilds after the
+sampled data-restriction edit. Benchmark-host
 confirmation on `atlas` is tracked in roadmap item 1725. Earlier laptop
 development measurements on ORE 2015 DL files, Gene Ontology and ChEBI lite
 follow below.

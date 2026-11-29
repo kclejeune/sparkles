@@ -461,7 +461,7 @@ const SCOPE_BYTES: usize = 48;
 pub(super) const POLL_CHANGED: usize = 4096;
 
 #[inline]
-fn tick_changed(ticks: &mut usize, stop: &dyn Fn() -> bool) -> bool {
+pub(super) fn tick_changed(ticks: &mut usize, stop: &dyn Fn() -> bool) -> bool {
     *ticks += 1;
     if *ticks >= POLL_CHANGED {
         *ticks = 0;
@@ -471,7 +471,7 @@ fn tick_changed(ticks: &mut usize, stop: &dyn Fn() -> bool) -> bool {
     }
 }
 
-fn slice_eq_poll<T: PartialEq>(
+pub(super) fn slice_eq_poll<T: PartialEq>(
     a: &[T],
     b: &[T],
     ticks: &mut usize,
@@ -3569,7 +3569,7 @@ impl Index {
         drop(new_sets);
         poll()?;
         if let (Some(a), Some(b)) = (&old.dl, &self.dl) {
-            b.changed(a, &mut changed);
+            b.changed(a, &mut changed, poll)?;
         }
         Ok(changed)
     }

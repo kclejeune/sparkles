@@ -42,7 +42,7 @@ use super::dl_clause::{
     next_hash_table_bytes, next_vec_cap, set_insert_bound, set_insert_delta, vec_grow_bound,
     vec_push_delta,
 };
-use super::index::{BOTTOM, Ex, Index, Node, POLL_CHANGED, Role, TOP};
+use super::index::{BOTTOM, Ex, Index, Node, POLL_CHANGED, Role, TOP, slice_eq_poll, tick_changed};
 use super::saturate::{Concl, DlGuard, DynamicBudget, Guard, Sink, State, flatten, table_bytes};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::hash::BuildHasher;
@@ -434,138 +434,84 @@ impl DlIx {
             || !self.consts.is_empty()
             || !old.consts.is_empty()
             || self.self_loops != old.self_loops
-            || self.irreflexive != old.irreflexive
         {
             return Some(false);
+        }
+        let mut ticks = 0usize;
+        if !slice_eq_poll(&self.irreflexive, &old.irreflexive, &mut ticks, stop)? {
+            return Some(false);
+        }
+        #[cfg(test)]
+        super::admission_test::hit(super::admission_test::Point::DlTableCompared);
+        if stop() {
+            return None;
         }
         if !self.counting {
             return Some(self.keyed_by_expressions() && old.keyed_by_expressions());
         }
         if self.base != old.base
             || self.order != old.order
-            || self.quals.len() != old.quals.len()
-            || self.atmosts.len() != old.atmosts.len()
             || self.lazy.len() != old.lazy.len()
-            || self.rdis.len() != old.rdis.len()
-            || self.carry.len() != old.carry.len()
             || self.self_of.len() != old.self_of.len()
-            || self.self_quals.len() != old.self_quals.len()
-            || self.self_atoms.len() != old.self_atoms.len()
-            || self.self_rows.len() != old.self_rows.len()
             || self.ne_of.len() != old.ne_of.len()
             || self.blockers.len() != old.blockers.len()
             || self.skip_weaken.len() != old.skip_weaken.len()
             || self.witnesses.len() != old.witnesses.len()
+            || !slice_eq_poll(&self.quals, &old.quals, &mut ticks, stop)?
+            || !slice_eq_poll(&self.atmosts, &old.atmosts, &mut ticks, stop)?
+            || !slice_eq_poll(&self.rdis, &old.rdis, &mut ticks, stop)?
+            || !slice_eq_poll(&self.carry, &old.carry, &mut ticks, stop)?
+            || !slice_eq_poll(&self.self_quals, &old.self_quals, &mut ticks, stop)?
+            || !slice_eq_poll(&self.self_atoms, &old.self_atoms, &mut ticks, stop)?
+            || !slice_eq_poll(&self.self_rows, &old.self_rows, &mut ticks, stop)?
         {
             return Some(false);
         }
-        let mut ticks = 0usize;
-        let tick = |ticks: &mut usize| -> bool {
-            *ticks += 1;
-            if *ticks >= POLL_CHANGED {
-                *ticks = 0;
-                return stop();
-            }
-            false
-        };
-        for (a, b) in self.quals.iter().zip(&old.quals) {
-            if tick(&mut ticks) {
+        for ((ag, ab, ar, ah), (bg, bb, br, bh)) in self.lazy.iter().zip(&old.lazy) {
+            if tick_changed(&mut ticks, stop) {
                 return None;
             }
-            if a != b {
-                return Some(false);
-            }
-        }
-        for (a, b) in self.atmosts.iter().zip(&old.atmosts) {
-            if tick(&mut ticks) {
-                return None;
-            }
-            if a != b {
-                return Some(false);
-            }
-        }
-        for (a, b) in self.lazy.iter().zip(&old.lazy) {
-            if tick(&mut ticks) {
-                return None;
-            }
-            if a != b {
-                return Some(false);
-            }
-        }
-        for (a, b) in self.rdis.iter().zip(&old.rdis) {
-            if tick(&mut ticks) {
-                return None;
-            }
-            if a != b {
-                return Some(false);
-            }
-        }
-        for (a, b) in self.carry.iter().zip(&old.carry) {
-            if tick(&mut ticks) {
-                return None;
-            }
-            if a != b {
+            if (ag, ab, ar) != (bg, bb, br) || !slice_eq_poll(ah, bh, &mut ticks, stop)? {
                 return Some(false);
             }
         }
         for (k, v) in &self.self_of {
-            if tick(&mut ticks) {
+            if tick_changed(&mut ticks, stop) {
                 return None;
             }
             if old.self_of.get(k) != Some(v) {
                 return Some(false);
             }
         }
-        for (a, b) in self.self_quals.iter().zip(&old.self_quals) {
-            if tick(&mut ticks) {
-                return None;
-            }
-            if a != b {
-                return Some(false);
-            }
-        }
-        for (a, b) in self.self_atoms.iter().zip(&old.self_atoms) {
-            if tick(&mut ticks) {
-                return None;
-            }
-            if a != b {
-                return Some(false);
-            }
-        }
-        for (a, b) in self.self_rows.iter().zip(&old.self_rows) {
-            if tick(&mut ticks) {
-                return None;
-            }
-            if a != b {
-                return Some(false);
-            }
-        }
         for (k, v) in &self.ne_of {
-            if tick(&mut ticks) {
+            if tick_changed(&mut ticks, stop) {
                 return None;
             }
-            if old.ne_of.get(k) != Some(v) {
+            let Some(old) = old.ne_of.get(k) else {
+                return Some(false);
+            };
+            if !slice_eq_poll(v, old, &mut ticks, stop)? {
                 return Some(false);
             }
         }
-        for (k, v) in &self.blockers {
-            if tick(&mut ticks) {
-                return None;
-            }
-            if old.blockers.get(k) != Some(v) {
-                return Some(false);
-            }
-        }
-        for (k, v) in &self.skip_weaken {
-            if tick(&mut ticks) {
-                return None;
-            }
-            if old.skip_weaken.get(k) != Some(v) {
-                return Some(false);
+        for (table, old) in [
+            (&self.blockers, &old.blockers),
+            (&self.skip_weaken, &old.skip_weaken),
+        ] {
+            for (k, v) in table {
+                if tick_changed(&mut ticks, stop) {
+                    return None;
+                }
+                let Some(old) = old.get(k) else {
+                    return Some(false);
+                };
+                if !slice_eq_poll(v, old, &mut ticks, stop)? {
+                    return Some(false);
+                }
             }
         }
         for (k, v) in &self.witnesses {
-            if tick(&mut ticks) {
+            if tick_changed(&mut ticks, stop) {
                 return None;
             }
             if old.witnesses.get(k) != Some(v) {
@@ -603,33 +549,74 @@ impl DlIx {
     /// keys other rules here than in `old`: one in the body of a clause that only one of
     /// the two has, one with another hypothetical successor or successor core, and one
     /// that the order of atoms ranks differently.
-    pub fn changed(&self, old: &DlIx, changed: &mut [bool]) {
+    pub fn changed<E>(
+        &self,
+        old: &DlIx,
+        changed: &mut [bool],
+        poll: &impl Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
         type Key<'a> = (&'a [Ex], Vec<Ex>);
-        fn keys(d: &DlIx) -> FxHashSet<Key<'_>> {
+        fn keys<'a, E>(
+            d: &'a DlIx,
+            tick: &mut impl FnMut(usize) -> Result<(), E>,
+        ) -> Result<FxHashSet<Key<'a>>, E> {
             let mut set = FxHashSet::with_capacity_and_hasher(d.clauses.len(), Default::default());
-            for (b, h) in &d.clauses {
-                let mut h = h.to_vec();
-                h.sort_unstable();
-                h.dedup();
-                set.insert((&**b, h));
+            for (body, head) in &d.clauses {
+                tick(1)?;
+                let mut canonical = Vec::with_capacity(head.len());
+                for chunk in head.chunks(POLL_CHANGED) {
+                    canonical.extend_from_slice(chunk);
+                    tick(chunk.len())?;
+                }
+                canonical.sort_unstable();
+                canonical.dedup();
+                set.insert((&**body, canonical));
+                tick(body.len())?;
             }
-            set
+            Ok(set)
         }
-        let (a, b) = (keys(old), keys(self));
-        for (body, _) in a.symmetric_difference(&b) {
-            for &e in body.iter() {
-                if let Some(c) = changed.get_mut(e as usize) {
-                    *c = true;
+        let mut ticks = 0usize;
+        let mut tick = |work| {
+            ticks += work;
+            if ticks >= POLL_CHANGED {
+                ticks = 0;
+                poll()?;
+            }
+            Ok(())
+        };
+        let a = keys(old, &mut tick)?;
+        #[cfg(test)]
+        super::admission_test::hit(super::admission_test::Point::DlClauseKeysBuilt);
+        poll()?;
+        let b = keys(self, &mut tick)?;
+        for (from, other) in [(&a, &b), (&b, &a)] {
+            // Check common keys too: symmetric_difference can skip arbitrarily many
+            // equal clauses before yielding the next changed clause.
+            for key in from {
+                let (body, head) = key;
+                tick(1 + body.len() + head.len())?;
+                if !other.contains(key) {
+                    for &e in body.iter() {
+                        tick(1)?;
+                        if let Some(c) = changed.get_mut(e as usize) {
+                            *c = true;
+                        }
+                    }
                 }
             }
+            #[cfg(test)]
+            super::admission_test::hit(super::admission_test::Point::DlClauseDifferenceWalked);
+            poll()?;
         }
         for (e, c) in changed.iter_mut().enumerate() {
             let e = e as Ex;
+            tick(1)?;
             *c |= self.hyp.get(&e) != old.hyp.get(&e)
                 || self.cores.get(&e) != old.cores.get(&e)
                 || self.is_low(e) != old.is_low(e)
                 || self.is_least(e) != old.is_least(e);
         }
+        Ok(())
     }
 
     /// The roles whose literals can hold over a successor term, closed upwards. A term's
@@ -10728,6 +10715,62 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn dl_table_comparison_polls_inside_equal_rows() {
+        let wide = POLL_CHANGED * 2;
+        let mut tables = Vec::new();
+        tables.push(DlIx {
+            irreflexive: vec![false; wide],
+            ..DlIx::default()
+        });
+
+        let mut counting = DlIx {
+            counting: true,
+            ..DlIx::default()
+        };
+        counting
+            .lazy
+            .push((None, 1, 0, vec![TOP; wide].into_boxed_slice()));
+        tables.push(counting);
+        let mut counting = DlIx {
+            counting: true,
+            ..DlIx::default()
+        };
+        counting.ne_of.insert(TOP, vec![TOP; wide]);
+        tables.push(counting);
+        let mut counting = DlIx {
+            counting: true,
+            ..DlIx::default()
+        };
+        counting
+            .blockers
+            .insert(TOP, vec![TOP; wide].into_boxed_slice());
+        tables.push(counting);
+        let mut counting = DlIx {
+            counting: true,
+            ..DlIx::default()
+        };
+        counting
+            .skip_weaken
+            .insert(TOP, vec![TOP; wide].into_boxed_slice());
+        tables.push(counting);
+
+        let found: Vec<_> = tables
+            .iter()
+            .map(|ix| {
+                let polls = std::cell::Cell::new(0);
+                // Counted rows other than irreflexivity are scanned after the initial
+                // table poll. Refuse only at the next poll, inside that row.
+                ix.same_tables_with_stop(ix, &|| {
+                    let n = polls.get() + 1;
+                    polls.set(n);
+                    n == if ix.counting { 2 } else { 1 }
+                })
+            })
+            .collect();
+        assert_eq!(found, vec![None; tables.len()]);
     }
 
     #[test]
