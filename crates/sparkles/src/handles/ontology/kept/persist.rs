@@ -70,6 +70,18 @@ const POLL_EVERY: usize = 1024;
 /// Maximum nesting depth for RDF 1.2 triple terms in `Unmapped::triples`.
 const MAX_TERM_DEPTH: usize = 64;
 
+/// Maximum JSON nesting depth allowed when decoding persisted excluded OWL axioms.
+/// `serde_json` also enforces its default 128-level recursion limit (without the
+/// `unbounded_depth` feature), so an excluded axiom nested beyond 128 JSON levels degrades
+/// cleanly to a reload miss rather than risking stack overflow.
+const MAX_JSON_DEPTH: usize = 128;
+
+/// Chunk size for cooperative cancellation/deadline polling inside large strings and I/O.
+const IO_POLL_CHUNK: usize = 64 * 1024;
+
+/// Polling cadence inside the streaming JSON value visitor.
+const JSON_POLL_EVERY: usize = 256;
+
 /// Monotonic per-process temp-file suffix so concurrent writers never collide.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -143,6 +155,10 @@ pub(crate) enum LoadOutcome {
     /// A valid-version file exists, but it is pinned to another dataset, branch,
     /// generation or state at this commit.
     MismatchedPin,
+    /// A valid-version file exists for this store/generation, but its normalized
+    /// [`InputKey`] scope does not match the caller's request (stopped before decoding
+    /// heavy sections; retryable for a later matching request).
+    MismatchedScope(InputKey),
     /// Successfully decoded, verified and memory-admitted publication.
     Loaded(KeptClassification),
 }
@@ -177,15 +193,17 @@ struct HashingWriter<W: Write> {
     hash: Sha256,
     written: u64,
     max_bytes: u64,
+    cap_kind: BudgetKind,
 }
 
 impl<W: Write> HashingWriter<W> {
-    fn new(inner: W, max_bytes: u64) -> Self {
+    fn new(inner: W, max_bytes: u64, cap_kind: BudgetKind) -> Self {
         Self {
             inner,
             hash: Sha256::new(),
             written: 0,
             max_bytes,
+            cap_kind,
         }
     }
 
@@ -193,7 +211,7 @@ impl<W: Write> HashingWriter<W> {
         let next = self.written.saturating_add(bytes.len() as u64);
         if next > self.max_bytes {
             return Err(Error::BudgetExceeded(Budget {
-                kind: BudgetKind::Memory,
+                kind: self.cap_kind,
                 limit: self.max_bytes,
                 requested: next,
             }));
@@ -315,84 +333,223 @@ impl<W: Write> HashingWriter<W> {
     }
 }
 
-/// If `target` already exists and begins with our magic plus a format version this build
-/// does not read, refuse to overwrite it with [`Error::Unsupported`].
-fn ensure_target_overwritable(target: &Path) -> Result<()> {
-    let mut file = match open_regular_nonblock(target) {
-        Ok(Some(f)) => f,
-        Ok(None) => return Ok(()),
-        // Non-regular or unreadable target will fail on rename or is checked there.
-        Err(_) => return Ok(()),
-    };
-    let mut prefix = [0u8; 12];
-    if file.read_exact(&mut prefix).is_err() {
-        return Ok(());
-    }
-    if prefix[..8] != MAGIC {
-        return Ok(());
-    }
-    let version = u32::from_le_bytes(prefix[8..12].try_into().expect("4-byte version"));
-    KEPT_CLASSIFICATION.check(&target.display().to_string(), version, None)
+enum ExistingTarget {
+    /// Target does not exist or holds a readable corrupt/older/same-commit file that may
+    /// be replaced; carries the existing file size in bytes (0 if absent).
+    Overwritable(u64),
+    /// Target already holds a valid v1 publication for a strictly newer commit in the
+    /// same store and generation, so writing an older commit must be skipped.
+    NewerCommitPresent,
 }
 
-/// Atomically persist `publication` for `slot` under `root/kept-classification/`.
+/// Inspect `target` before writing a replacement.
 ///
-/// Writes to a sibling temporary file, syncs its data, renames atomically over the slot
-/// file, and syncs the directory. Refuses to overwrite a file of an unknown format version.
+/// - Fails closed on any I/O or non-regular-file error so an unreadable future-format
+///   file can never be overwritten via directory permissions alone.
+/// - Refuses any readable file carrying our magic plus an unsupported format version with
+///   [`Error::Unsupported`].
+/// - Detects when a valid readable v1 file in the same store and generation already
+///   persists a strictly newer commit (up to `head_commit`) so persistence stays monotonic.
+fn inspect_existing_target(
+    target: &Path,
+    publication: &KeptClassification,
+    head_commit: u64,
+) -> Result<ExistingTarget> {
+    let mut file = match open_regular_nonblock(target)? {
+        Some(f) => f,
+        None => return Ok(ExistingTarget::Overwritable(0)),
+    };
+    let existing_len = file.metadata()?.len();
+    let mut prefix = [0u8; 12];
+    match file.read_exact(&mut prefix) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            // Readable file shorter than the 12-byte magic+version prefix: corrupt/truncated.
+            return Ok(ExistingTarget::Overwritable(existing_len));
+        }
+        Err(e) => return Err(Error::Io(e)),
+    }
+    if prefix[..8] != MAGIC {
+        return Ok(ExistingTarget::Overwritable(existing_len));
+    }
+    let version = u32::from_le_bytes(prefix[8..12].try_into().expect("4-byte version"));
+    KEPT_CLASSIFICATION.check(&target.display().to_string(), version, None)?;
+
+    // Readable v1 file: check if it already persists a strictly newer commit in the same
+    // dataset, branch store and generation.
+    let mut rest_hdr = [0u8; HEADER_LEN - 12];
+    match file.read_exact(&mut rest_hdr) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            return Ok(ExistingTarget::Overwritable(existing_len));
+        }
+        Err(e) => return Err(Error::Io(e)),
+    }
+    let body_len = u64::from_le_bytes(rest_hdr[0..8].try_into().expect("8-byte length"));
+    if (HEADER_LEN as u64).checked_add(body_len) != Some(existing_len) {
+        return Ok(ExistingTarget::Overwritable(existing_len));
+    }
+    let mut r = HashingReader::new(StackBufReader::new(file.take(body_len)), body_len);
+    let _existing_id = match r.read_uuid() {
+        Ok(id) => id,
+        Err(Error::Corrupt(_)) => return Ok(ExistingTarget::Overwritable(existing_len)),
+        Err(e) => return Err(e),
+    };
+    let existing_family = match r.read_uuid() {
+        Ok(id) => id,
+        Err(Error::Corrupt(_)) => return Ok(ExistingTarget::Overwritable(existing_len)),
+        Err(e) => return Err(e),
+    };
+    let existing_store = match r.read_uuid() {
+        Ok(id) => id,
+        Err(Error::Corrupt(_)) => return Ok(ExistingTarget::Overwritable(existing_len)),
+        Err(e) => return Err(e),
+    };
+    let existing_commit = match r.read_u64() {
+        Ok(c) => c,
+        Err(Error::Corrupt(_)) => return Ok(ExistingTarget::Overwritable(existing_len)),
+        Err(e) => return Err(e),
+    };
+    let mut scratch_mem = crate::reasoning::memory::Memory::new(Some(4096), None);
+    let existing_gen = match r.read_string(&mut scratch_mem, &QueryOptions::default()) {
+        Ok(g) => g,
+        Err(Error::Corrupt(_) | Error::BudgetExceeded(_)) => {
+            return Ok(ExistingTarget::Overwritable(existing_len));
+        }
+        Err(e) => return Err(e),
+    };
+    if existing_family == publication.source.input.family_id
+        && existing_store == publication.source.input.bound_store_id
+        && existing_gen == publication.pin.generation
+        && existing_commit > publication.source.commit
+        && existing_commit <= head_commit
+    {
+        return Ok(ExistingTarget::NewerCommitPresent);
+    }
+    Ok(ExistingTarget::Overwritable(existing_len))
+}
+
+/// Atomically persist `publication` for `slot` under `store`'s root `kept-classification/`.
+///
+/// Fenced against branch deletion/retirement, budgeted against the store's disk quota and
+/// free-space reserve, monotonic per slot commit in a generation, and fail-closed against
+/// unreadable or unknown-version target files.
 pub(crate) fn write_slot(
-    root: &Path,
+    store: &crate::store::Store,
     slot: SlotKey,
     publication: &KeptClassification,
     opts: &QueryOptions,
 ) -> Result<()> {
     check(opts)?;
-    let dir = root.join(DIR);
-    let created_dir = !dir.exists();
-    std::fs::create_dir_all(&dir)?;
-    let target = dir.join(slot.file_name());
-    ensure_target_overwritable(&target)?;
+    let head_commit = store.snapshot().commit;
+    store.with_sidecar_write_fence(|root| {
+        let dir = root.join(DIR);
+        let target = dir.join(slot.file_name());
+        let mut old_target_bytes = if dir.exists() {
+            match inspect_existing_target(&target, publication, head_commit)? {
+                ExistingTarget::Overwritable(len) => len,
+                ExistingTarget::NewerCommitPresent => return Ok(()),
+            }
+        } else {
+            0
+        };
 
-    let tmp_name = format!(
-        ".{}.tmp-{}-{}",
-        slot.file_name(),
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let tmp = dir.join(tmp_name);
-    let mut guard = TempGuard::new(tmp.clone());
+        // Check dataset quota and free-space reserve before creating directories or temp files.
+        let disk_headroom = store.sidecar_write_headroom(root)?;
+        if let Some(avail) = disk_headroom
+            && avail < HEADER_LEN as u64
+        {
+            return Err(Error::BudgetExceeded(Budget {
+                kind: BudgetKind::DatasetBytes,
+                limit: store.quota().max_bytes.unwrap_or(avail),
+                requested: HEADER_LEN as u64,
+            }));
+        }
 
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    file.write_all(&[0u8; HEADER_LEN])?;
+        // Never call `create_dir_all`: only create the immediate `kept-classification`
+        // child directory when the store root itself exists.
+        let created_dir = match std::fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Re-inspect if the directory appeared concurrently.
+                if old_target_bytes == 0 {
+                    match inspect_existing_target(&target, publication, head_commit)? {
+                        ExistingTarget::Overwritable(len) => old_target_bytes = len,
+                        ExistingTarget::NewerCommitPresent => return Ok(()),
+                    }
+                }
+                false
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
 
-    let max_bytes = retention_cap() as u64;
-    let mut w = HashingWriter::new(BufWriter::with_capacity(64 * 1024, file), max_bytes);
+        let tmp_name = format!(
+            ".{}.tmp-{}-{}",
+            slot.file_name(),
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp = dir.join(tmp_name);
+        let mut guard = TempGuard::new(tmp.clone());
 
-    encode_body(&mut w, slot, publication, opts)?;
+        let write_result = (|| -> Result<()> {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(&[0u8; HEADER_LEN])?;
 
-    let body_len = w.written;
-    let digest: [u8; 32] = w.hash.finalize().into();
-    w.inner.flush()?;
-    let mut file = w
-        .inner
-        .into_inner()
-        .map_err(|e| Error::Io(e.into_error()))?;
+            let mem_cap = retention_cap() as u64;
+            let (max_bytes, cap_kind) = match disk_headroom {
+                Some(avail) if avail.saturating_sub(HEADER_LEN as u64) < mem_cap => (
+                    avail.saturating_sub(HEADER_LEN as u64),
+                    BudgetKind::DatasetBytes,
+                ),
+                _ => (mem_cap, BudgetKind::Memory),
+            };
+            let mut w = HashingWriter::new(
+                BufWriter::with_capacity(64 * 1024, file),
+                max_bytes,
+                cap_kind,
+            );
 
-    let mut header = [0u8; HEADER_LEN];
-    header[0..8].copy_from_slice(&MAGIC);
-    header[8..12].copy_from_slice(&VERSION.to_le_bytes());
-    header[12..20].copy_from_slice(&body_len.to_le_bytes());
-    header[20..52].copy_from_slice(&digest);
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&header)?;
-    file.sync_all()?;
-    drop(file);
+            encode_body(&mut w, slot, publication, opts)?;
 
-    std::fs::rename(&tmp, &target)?;
-    guard.disarm();
-    sync_dir(&dir)?;
-    if created_dir {
-        sync_dir(root)?;
-    }
+            let body_len = w.written;
+            let digest: [u8; 32] = w.hash.finalize().into();
+            w.inner.flush()?;
+            let mut file = w
+                .inner
+                .into_inner()
+                .map_err(|e| Error::Io(e.into_error()))?;
+
+            let mut header = [0u8; HEADER_LEN];
+            header[0..8].copy_from_slice(&MAGIC);
+            header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+            header[12..20].copy_from_slice(&body_len.to_le_bytes());
+            header[20..52].copy_from_slice(&digest);
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&header)?;
+            file.sync_all()?;
+            drop(file);
+
+            // Verify final post-replacement size fits dataset quota and free-space reserve.
+            store.check_sidecar_replace(&dir, old_target_bytes)?;
+
+            std::fs::rename(&tmp, &target)?;
+            guard.disarm();
+            sync_dir(&dir)?;
+            if created_dir {
+                sync_dir(root)?;
+            }
+            Ok(())
+        })();
+
+        // Drop guard first so any abandoned temp file is unlinked before invalidating quota.
+        drop(guard);
+        if created_dir && write_result.is_err() {
+            let _ = std::fs::remove_dir(&dir);
+        }
+        store.invalidate_quota();
+        write_result
+    })?;
     Ok(())
 }
 
@@ -546,6 +703,10 @@ fn encode_body<W: Write>(
                 w.write_str(message)?;
             }
             Gap::Partial(why) => {
+                debug_assert!(
+                    sparkles_owl::classify::known_partial_reason(why).is_some(),
+                    "unregistered Gap::Partial reason in persisted classification: {why}"
+                );
                 w.write_u8(1)?;
                 w.write_str(why)?;
             }
@@ -560,15 +721,24 @@ fn encode_body<W: Write>(
             check(opts)?;
         }
         w.write_varint(node.classes.len() as u64)?;
-        for c in &node.classes {
+        for (j, c) in node.classes.iter().enumerate() {
+            if j.is_multiple_of(POLL_EVERY) {
+                check(opts)?;
+            }
             w.write_str(c.as_str())?;
         }
         w.write_varint(node.parents.len() as u64)?;
-        for &parent in &node.parents {
+        for (j, &parent) in node.parents.iter().enumerate() {
+            if j.is_multiple_of(POLL_EVERY) {
+                check(opts)?;
+            }
             w.write_varint(parent as u64)?;
         }
         w.write_varint(node.children.len() as u64)?;
-        for &child in &node.children {
+        for (j, &child) in node.children.iter().enumerate() {
+            if j.is_multiple_of(POLL_EVERY) {
+                check(opts)?;
+            }
             w.write_varint(child as u64)?;
         }
     }
@@ -585,6 +755,227 @@ fn encode_body<W: Write>(
 }
 
 // ----------------------------------------------------------------------- reading -------
+
+/// Small zero-heap stack-buffered reader used for the short Section 1 prefix before
+/// verifying `InputKey` so mismatched scopes never allocate or charge a 64 KiB heap buffer.
+struct StackBufReader<R> {
+    inner: R,
+    buf: [u8; 4096],
+    pos: usize,
+    len: usize,
+}
+
+impl<R> StackBufReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: [0u8; 4096],
+            pos: 0,
+            len: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for StackBufReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.len {
+            let n = (self.len - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        if out.len() >= self.buf.len() {
+            return self.inner.read(out);
+        }
+        let n = self.inner.read(&mut self.buf)?;
+        self.pos = 0;
+        self.len = n;
+        let copy = n.min(out.len());
+        out[..copy].copy_from_slice(&self.buf[..copy]);
+        self.pos = copy;
+        Ok(copy)
+    }
+}
+
+/// Bounded streaming `Read` adapter over a length-prefixed JSON payload inside
+/// [`HashingReader`], updating the SHA-256 hash in place and polling cancellation/deadlines.
+struct LimitedHashingReader<'a, R: Read> {
+    inner: &'a mut HashingReader<R>,
+    left: usize,
+    opts: &'a QueryOptions,
+    since_poll: usize,
+    stop_err: &'a mut Option<Error>,
+}
+
+impl<R: Read> Read for LimitedHashingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            return Ok(0);
+        }
+        if self.since_poll >= IO_POLL_CHUNK {
+            self.since_poll = 0;
+            if let Err(err) = check(self.opts) {
+                *self.stop_err = Some(err);
+                return Err(io::Error::other("stopped"));
+            }
+        }
+        let take = buf.len().min(self.left).min(IO_POLL_CHUNK);
+        let n = self.inner.inner.read(&mut buf[..take])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "kept classification excluded axiom JSON truncated",
+            ));
+        }
+        self.inner.hash.update(&buf[..n]);
+        self.inner.remaining -= n as u64;
+        self.left -= n;
+        self.since_poll += n;
+        Ok(n)
+    }
+}
+
+/// Streaming `serde_json::Value` deserializer that admits every node, string, sequence slot
+/// and map entry to `mem` BEFORE allocating it, bounds nesting depth to [`MAX_JSON_DEPTH`],
+/// and polls `opts` cancellation/deadlines cooperatively.
+struct BudgetedValue<'a> {
+    mem: &'a mut crate::reasoning::memory::Memory,
+    opts: &'a QueryOptions,
+    steps: &'a mut usize,
+    depth: usize,
+    stop_err: &'a mut Option<Error>,
+}
+
+impl<'a> BudgetedValue<'a> {
+    fn tick<E: serde::de::Error>(&mut self) -> std::result::Result<(), E> {
+        if (*self.steps).is_multiple_of(JSON_POLL_EVERY)
+            && let Err(err) = check(self.opts)
+        {
+            *self.stop_err = Some(err);
+            return Err(E::custom("stopped"));
+        }
+        *self.steps += 1;
+        Ok(())
+    }
+
+    fn charge<E: serde::de::Error>(&mut self, bytes: u64) -> std::result::Result<(), E> {
+        if let Err(err) = self.mem.grow(bytes) {
+            *self.stop_err = Some(err);
+            return Err(E::custom("memory budget exceeded"));
+        }
+        Ok(())
+    }
+
+    fn enter<E: serde::de::Error>(&self) -> std::result::Result<usize, E> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(E::custom(
+                "excluded axiom JSON exceeds maximum nesting depth",
+            ));
+        }
+        Ok(self.depth + 1)
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BudgetedValue<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D>(mut self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.tick()?;
+        // Pre-admit the `serde_json::Value` slot (plus container slack) before deserializing.
+        self.charge((size_of::<serde_json::Value>() + 16) as u64)?;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BudgetedValue<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_str<E: serde::de::Error>(mut self, v: &str) -> std::result::Result<Self::Value, E> {
+        self.charge(v.len() as u64)?;
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(
+        mut self,
+        v: String,
+    ) -> std::result::Result<Self::Value, E> {
+        self.charge(v.len() as u64)?;
+        Ok(serde_json::Value::String(v))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let next_depth = self.enter()?;
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(BudgetedValue {
+            mem: self.mem,
+            opts: self.opts,
+            steps: self.steps,
+            depth: next_depth,
+            stop_err: self.stop_err,
+        })? {
+            out.push(elem);
+        }
+        Ok(serde_json::Value::Array(out))
+    }
+
+    fn visit_map<A>(mut self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let next_depth = self.enter()?;
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            self.tick()?;
+            // Pre-admit key string + BTreeMap/Map entry overhead before reading the value.
+            self.charge((size_of::<String>() + key.len() + 64) as u64)?;
+            let val = map.next_value_seed(BudgetedValue {
+                mem: self.mem,
+                opts: self.opts,
+                steps: self.steps,
+                depth: next_depth,
+                stop_err: self.stop_err,
+            })?;
+            out.insert(key, val);
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+}
 
 struct HashingReader<R: Read> {
     inner: R,
@@ -617,6 +1008,25 @@ impl<R: Read> HashingReader<R> {
         })?;
         self.hash.update(buf);
         self.remaining -= len;
+        Ok(())
+    }
+
+    fn read_exact_bytes_polled(&mut self, buf: &mut [u8], opts: &QueryOptions) -> Result<()> {
+        let len = buf.len() as u64;
+        if len > self.remaining {
+            return Err(Error::Corrupt(
+                "kept classification ended unexpectedly".into(),
+            ));
+        }
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            if offset > 0 {
+                check(opts)?;
+            }
+            let end = (offset + IO_POLL_CHUNK).min(buf.len());
+            self.read_exact_bytes(&mut buf[offset..end])?;
+            offset = end;
+        }
         Ok(())
     }
 
@@ -655,17 +1065,14 @@ impl<R: Read> HashingReader<R> {
         let mut shift = 0u32;
         loop {
             let b = self.read_u8()?;
-            let part = u64::from(b & 0x7f)
-                .checked_shl(shift)
-                .ok_or_else(|| Error::Corrupt("kept classification varint overflow".into()))?;
-            value |= part;
+            if shift == 63 && b > 1 {
+                return Err(Error::Corrupt("kept classification varint overflow".into()));
+            }
+            value |= u64::from(b & 0x7f) << shift;
             if b & 0x80 == 0 {
                 return Ok(value);
             }
             shift += 7;
-            if shift > 63 {
-                return Err(Error::Corrupt("kept classification varint too long".into()));
-            }
         }
     }
 
@@ -682,22 +1089,83 @@ impl<R: Read> HashingReader<R> {
         usize::try_from(n).map_err(|_| Error::Corrupt("kept classification count too large".into()))
     }
 
-    fn read_string(&mut self, mem: &mut crate::reasoning::memory::Memory) -> Result<String> {
+    fn read_string(
+        &mut self,
+        mem: &mut crate::reasoning::memory::Memory,
+        opts: &QueryOptions,
+    ) -> Result<String> {
         let len = self.read_count(1)?;
         mem.grow(len as u64)?;
         let mut buf = vec![0u8; len];
-        self.read_exact_bytes(&mut buf)?;
+        self.read_exact_bytes_polled(&mut buf, opts)?;
         String::from_utf8(buf)
             .map_err(|_| Error::Corrupt("kept classification contains invalid UTF-8".into()))
+    }
+
+    fn read_json_value(
+        &mut self,
+        mem: &mut crate::reasoning::memory::Memory,
+        opts: &QueryOptions,
+    ) -> Result<serde_json::Value> {
+        use serde::de::DeserializeSeed;
+        let len = self.read_count(1)?;
+        let mut stop_err: Option<Error> = None;
+        let mut steps = 0usize;
+        let mut left = len;
+        let parsed = {
+            let mut limited = LimitedHashingReader {
+                inner: self,
+                left,
+                opts,
+                since_poll: 0,
+                stop_err: &mut stop_err,
+            };
+            let mut de = serde_json::Deserializer::from_reader(&mut limited);
+            let res = {
+                // `LimitedHashingReader` borrows `stop_err`, so share a second local slot
+                // for the visitor and check both after deserialization finishes.
+                let mut visitor_err: Option<Error> = None;
+                let seed = BudgetedValue {
+                    mem,
+                    opts,
+                    steps: &mut steps,
+                    depth: 0,
+                    stop_err: &mut visitor_err,
+                };
+                let v = seed.deserialize(&mut de).and_then(|v| {
+                    de.end()?;
+                    Ok(v)
+                });
+                (v, visitor_err)
+            };
+            left = limited.left;
+            res
+        };
+        if let Some(err) = stop_err {
+            return Err(err);
+        }
+        if let Some(err) = parsed.1 {
+            return Err(err);
+        }
+        let val = parsed.0.map_err(|_| {
+            Error::Corrupt("kept classification excluded axiom is not valid JSON".into())
+        })?;
+        if left != 0 {
+            return Err(Error::Corrupt(
+                "kept classification excluded axiom JSON had unconsumed bytes".into(),
+            ));
+        }
+        Ok(val)
     }
 
     fn read_opt_string(
         &mut self,
         mem: &mut crate::reasoning::memory::Memory,
+        opts: &QueryOptions,
     ) -> Result<Option<String>> {
         match self.read_u8()? {
             0 => Ok(None),
-            1 => self.read_string(mem).map(Some),
+            1 => self.read_string(mem, opts).map(Some),
             _ => Err(Error::Corrupt(
                 "kept classification invalid optional string tag".into(),
             )),
@@ -717,7 +1185,7 @@ impl<R: Read> HashingReader<R> {
             if i.is_multiple_of(POLL_EVERY) {
                 check(opts)?;
             }
-            out.push(self.read_string(mem)?);
+            out.push(self.read_string(mem, opts)?);
         }
         Ok(out)
     }
@@ -725,6 +1193,7 @@ impl<R: Read> HashingReader<R> {
     fn read_triple(
         &mut self,
         mem: &mut crate::reasoning::memory::Memory,
+        opts: &QueryOptions,
         depth: usize,
     ) -> Result<Triple> {
         if depth > MAX_TERM_DEPTH {
@@ -734,13 +1203,13 @@ impl<R: Read> HashingReader<R> {
         }
         let subject = match self.read_u8()? {
             0 => {
-                let s = self.read_string(mem)?;
+                let s = self.read_string(mem, opts)?;
                 NamedOrBlankNode::NamedNode(NamedNode::new(s).map_err(|_| {
                     Error::Corrupt("kept classification invalid subject IRI".into())
                 })?)
             }
             1 => {
-                let s = self.read_string(mem)?;
+                let s = self.read_string(mem, opts)?;
                 NamedOrBlankNode::BlankNode(BlankNode::new(s).map_err(|_| {
                     Error::Corrupt("kept classification invalid subject blank node".into())
                 })?)
@@ -751,10 +1220,10 @@ impl<R: Read> HashingReader<R> {
                 ));
             }
         };
-        let pred_str = self.read_string(mem)?;
+        let pred_str = self.read_string(mem, opts)?;
         let predicate = NamedNode::new(pred_str)
             .map_err(|_| Error::Corrupt("kept classification invalid predicate IRI".into()))?;
-        let object = self.read_term(mem, depth)?;
+        let object = self.read_term(mem, opts, depth)?;
         mem.grow(256)?;
         Ok(Triple::new(subject, predicate, object))
     }
@@ -762,6 +1231,7 @@ impl<R: Read> HashingReader<R> {
     fn read_term(
         &mut self,
         mem: &mut crate::reasoning::memory::Memory,
+        opts: &QueryOptions,
         depth: usize,
     ) -> Result<Term> {
         if depth > MAX_TERM_DEPTH {
@@ -771,39 +1241,39 @@ impl<R: Read> HashingReader<R> {
         }
         match self.read_u8()? {
             0 => {
-                let s = self.read_string(mem)?;
+                let s = self.read_string(mem, opts)?;
                 Ok(Term::NamedNode(NamedNode::new(s).map_err(|_| {
                     Error::Corrupt("kept classification invalid object IRI".into())
                 })?))
             }
             1 => {
-                let s = self.read_string(mem)?;
+                let s = self.read_string(mem, opts)?;
                 Ok(Term::BlankNode(BlankNode::new(s).map_err(|_| {
                     Error::Corrupt("kept classification invalid object blank node".into())
                 })?))
             }
             2 => {
-                let val = self.read_string(mem)?;
+                let val = self.read_string(mem, opts)?;
                 Ok(Term::Literal(Literal::new_simple_literal(val)))
             }
             3 => {
-                let val = self.read_string(mem)?;
-                let lang = self.read_string(mem)?;
+                let val = self.read_string(mem, opts)?;
+                let lang = self.read_string(mem, opts)?;
                 let lit = Literal::new_language_tagged_literal(val, lang).map_err(|_| {
                     Error::Corrupt("kept classification invalid language tag".into())
                 })?;
                 Ok(Term::Literal(lit))
             }
             4 => {
-                let val = self.read_string(mem)?;
-                let dt = self.read_string(mem)?;
+                let val = self.read_string(mem, opts)?;
+                let dt = self.read_string(mem, opts)?;
                 let dt_node = NamedNode::new(dt).map_err(|_| {
                     Error::Corrupt("kept classification invalid datatype IRI".into())
                 })?;
                 Ok(Term::Literal(Literal::new_typed_literal(val, dt_node)))
             }
             5 => {
-                let tr = self.read_triple(mem, depth + 1)?;
+                let tr = self.read_triple(mem, opts, depth + 1)?;
                 Ok(Term::Triple(Box::new(tr)))
             }
             _ => Err(Error::Corrupt(
@@ -837,18 +1307,24 @@ fn checked_mul_u64(count: usize, unit: usize) -> Result<u64> {
 /// Read and verify the persisted kept classification for `slot` under `root`.
 ///
 /// - Returns `Ok(LoadOutcome::NotFound)` when no file exists.
+/// - Returns `Ok(LoadOutcome::MismatchedPin)` when the file is pinned to another dataset,
+///   branch, generation or state at this commit.
+/// - Returns `Ok(LoadOutcome::MismatchedScope(_))` before decoding heavy sections when
+///   the file's normalized [`InputKey`] differs from `expected_input`.
 /// - Returns `Err(Error::Unsupported(_))` when the file has a format version this build
 ///   does not read, without modifying or deleting the file.
 /// - Returns `Err(Error::Corrupt(_))` when the file is truncated, fails SHA-256, has
 ///   invalid structure or mismatches its slot flags, without modifying the file.
 /// - Returns `Err(Error::BudgetExceeded(_))` / pool refusal / `Error::Cancelled` /
 ///   `Error::Timeout` if memory limits or caller controls stop the reload.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_slot(
     root: &Path,
     slot: SlotKey,
     bound_store_id: Uuid,
     snap: &Snapshot,
     head_commit: u64,
+    expected_input: &InputKey,
     opts: &QueryOptions,
     pool: Option<&Arc<QueryPool>>,
 ) -> Result<LoadOutcome> {
@@ -916,23 +1392,32 @@ pub(crate) fn read_slot(
     let parent = opts
         .grant
         .as_ref()
-        .map(|g| g.memory_parent())
+        .map(|g| {
+            if pool.is_some_and(|p| {
+                p.domain_stats().retained_capacity == 0 && Arc::ptr_eq(g.pool(), p)
+            }) {
+                // Transfer work credit directly to the surviving cache lease on a
+                // work-only pool so reload does not require 2x pool capacity.
+                g.report_memory_parent()
+            } else {
+                g.memory_parent()
+            }
+        })
         .or_else(|| opts.pool.as_ref().map(|p| p.work_parent()))
         .or_else(|| pool.map(cache_parent));
     let mut mem = crate::reasoning::memory::Memory::new(reload_limit, parent);
     mem.grow(size_of::<KeptClassification>() as u64)?;
 
-    let mut r = HashingReader::new(
-        BufReader::with_capacity(64 * 1024, file.take(body_len)),
-        body_len,
-    );
+    // Read the small Section 1 prefix (through `InputKey`) via a zero-heap stack buffer
+    // so a mismatched scope never allocates or charges the 64 KiB heap read buffer.
+    let mut r = HashingReader::new(StackBufReader::new(file.take(body_len)), body_len);
 
     // Section 1: Pinning & Provenance
     let result_id = r.read_uuid()?;
     let family_id = r.read_uuid()?;
     let persisted_store_id = r.read_uuid()?;
     let commit = r.read_u64()?;
-    let generation = r.read_string(&mut mem)?;
+    let generation = r.read_string(&mut mem, opts)?;
     let quad_count = r.read_u64()?;
     let dvocab_len = r.read_u64()?;
 
@@ -1013,6 +1498,34 @@ pub(crate) fn read_slot(
     let import_targets = r.read_u64()?;
 
     let graphs = r.read_string_vec(&mut mem, opts)?;
+    let persisted_input = InputKey {
+        bound_store_id: persisted_store_id,
+        family_id,
+        graphs,
+        imports: imports_mode,
+        mode: read_mode,
+        import_targets,
+    };
+    // Compare normalized InputKey before allocating the 64 KiB read buffer or decoding
+    // heavy sections so a mismatched scope never consumes the caller's reload budget.
+    if persisted_input != *expected_input {
+        return Ok(LoadOutcome::MismatchedScope(persisted_input));
+    }
+
+    // Scope matched: admit the 64 KiB streaming read buffer before decoding the rest.
+    let read_buf_cap = (r.remaining as usize).min(64 * 1024);
+    mem.grow(read_buf_cap as u64)?;
+    let HashingReader {
+        inner,
+        hash,
+        remaining,
+    } = r;
+    let mut r = HashingReader {
+        inner: BufReader::with_capacity(read_buf_cap, inner),
+        hash,
+        remaining,
+    };
+
     let resolved = r.read_string_vec(&mut mem, opts)?;
     let requested = usize::try_from(r.read_varint()?)
         .map_err(|_| Error::Corrupt("kept classification requested count overflow".into()))?;
@@ -1029,9 +1542,9 @@ pub(crate) fn read_slot(
         if i.is_multiple_of(POLL_EVERY) {
             check(opts)?;
         }
-        let iri = r.read_string(&mut mem)?;
-        let location = r.read_opt_string(&mut mem)?;
-        let graph = r.read_opt_string(&mut mem)?;
+        let iri = r.read_string(&mut mem, opts)?;
+        let location = r.read_opt_string(&mut mem, opts)?;
+        let graph = r.read_opt_string(&mut mem, opts)?;
         imports.push(Import {
             iri,
             location,
@@ -1039,9 +1552,9 @@ pub(crate) fn read_slot(
         });
     }
     let warnings = r.read_string_vec(&mut mem, opts)?;
-    let input_fingerprint = r.read_string(&mut mem)?;
-    let source_fingerprint = r.read_string(&mut mem)?;
-    let content_fingerprint = r.read_string(&mut mem)?;
+    let input_fingerprint = r.read_string(&mut mem, opts)?;
+    let source_fingerprint = r.read_string(&mut mem, opts)?;
+    let content_fingerprint = r.read_string(&mut mem, opts)?;
     if input_fingerprint.is_empty()
         || source_fingerprint.is_empty()
         || content_fingerprint.is_empty()
@@ -1099,7 +1612,7 @@ pub(crate) fn read_slot(
     let mut unmapped_triples = Vec::with_capacity(unmapped_sample_len);
     for _ in 0..unmapped_sample_len {
         check(opts)?;
-        unmapped_triples.push(r.read_triple(&mut mem, 0)?);
+        unmapped_triples.push(r.read_triple(&mut mem, opts, 0)?);
     }
     let unmapped = Unmapped {
         count: unmapped_count,
@@ -1114,7 +1627,7 @@ pub(crate) fn read_slot(
         if i.is_multiple_of(POLL_EVERY) {
             check(opts)?;
         }
-        let iri = r.read_string(&mut mem)?;
+        let iri = r.read_string(&mut mem, opts)?;
         if iri.is_empty() {
             return Err(Error::Corrupt(
                 "kept classification incomplete class IRI is empty".into(),
@@ -1136,21 +1649,23 @@ pub(crate) fn read_slot(
         if i.is_multiple_of(POLL_EVERY) {
             check(opts)?;
         }
-        let json_str = r.read_string(&mut mem)?;
-        let val: serde_json::Value = serde_json::from_str(&json_str).map_err(|_| {
-            Error::Corrupt("kept classification excluded axiom is not valid JSON".into())
-        })?;
+        let base_mem = mem.bytes();
+        let val = r.read_json_value(&mut mem, opts)?;
+        // Pre-admit the typed `Axiom` allocation while `val` is still live.
+        let val_bytes = mem.bytes().saturating_sub(base_mem);
+        mem.grow(val_bytes)?;
         let ax = sparkles_owl::json::read_axiom(&val).map_err(|_| {
             Error::Corrupt("kept classification excluded axiom is not a valid OWL axiom".into())
         })?;
+        drop(val);
         let gap = match r.read_u8()? {
             0 => {
-                let rule = r.read_string(&mut mem)?;
-                let message = r.read_string(&mut mem)?;
+                let rule = r.read_string(&mut mem, opts)?;
+                let message = r.read_string(&mut mem, opts)?;
                 Gap::Outside { rule, message }
             }
             1 => {
-                let why = r.read_string(&mut mem)?;
+                let why = r.read_string(&mut mem, opts)?;
                 let static_why =
                     sparkles_owl::classify::known_partial_reason(&why).ok_or_else(|| {
                         Error::Corrupt("kept classification unknown partial-gap reason".into())
@@ -1167,9 +1682,11 @@ pub(crate) fn read_slot(
             axiom: ax.kind,
             gap,
         };
-        mem.grow(
-            sparkles_owl::classify::excluded_slice_copy_bytes(std::slice::from_ref(&entry)) as u64,
-        )?;
+        let entry_retained =
+            sparkles_owl::classify::excluded_slice_copy_bytes(std::slice::from_ref(&entry)) as u64;
+        let after_mem = base_mem.saturating_add(entry_retained);
+        mem.cover(after_mem)?;
+        mem.shrink_to(after_mem);
         excluded.push(entry);
     }
 
@@ -1189,8 +1706,11 @@ pub(crate) fn read_slot(
         let class_count = r.read_count(1)?;
         mem.grow(checked_mul_u64(class_count, size_of::<Class>())?)?;
         let mut classes = Vec::with_capacity(class_count);
-        for _ in 0..class_count {
-            let iri = r.read_string(&mut mem)?;
+        for j in 0..class_count {
+            if j.is_multiple_of(POLL_EVERY) {
+                check(opts)?;
+            }
+            let iri = r.read_string(&mut mem, opts)?;
             if iri.is_empty() {
                 return Err(Error::Corrupt(
                     "kept classification taxonomy class IRI is empty".into(),
@@ -1202,7 +1722,10 @@ pub(crate) fn read_slot(
         let parent_count = r.read_count(1)?;
         mem.grow(checked_mul_u64(parent_count, size_of::<usize>())?)?;
         let mut parents = Vec::with_capacity(parent_count);
-        for _ in 0..parent_count {
+        for j in 0..parent_count {
+            if j.is_multiple_of(POLL_EVERY) {
+                check(opts)?;
+            }
             let p = usize::try_from(r.read_varint()?)
                 .map_err(|_| Error::Corrupt("kept classification parent index overflow".into()))?;
             parents.push(p);
@@ -1211,7 +1734,10 @@ pub(crate) fn read_slot(
         let child_count = r.read_count(1)?;
         mem.grow(checked_mul_u64(child_count, size_of::<usize>())?)?;
         let mut children = Vec::with_capacity(child_count);
-        for _ in 0..child_count {
+        for j in 0..child_count {
+            if j.is_multiple_of(POLL_EVERY) {
+                check(opts)?;
+            }
             let c = usize::try_from(r.read_varint()?)
                 .map_err(|_| Error::Corrupt("kept classification child index overflow".into()))?;
             children.push(c);
@@ -1239,8 +1765,14 @@ pub(crate) fn read_slot(
     // Verify exact EOF and SHA-256 before trusting any decoded structure.
     r.finish_and_verify(&expected_sha256)?;
 
-    let taxonomy = Taxonomy::from_parts_checked(nodes, at, || check(opts))?
-        .map_err(|msg| Error::Corrupt(format!("{}: {msg}", path.display())))?;
+    let validate_base = mem.bytes();
+    let taxonomy = Taxonomy::from_parts_checked_budgeted(
+        nodes,
+        at,
+        || check(opts),
+        |scratch| mem.cover(validate_base.saturating_add(scratch as u64)),
+    )?
+    .map_err(|msg| Error::Corrupt(format!("{}: {msg}", path.display())))?;
 
     let taxonomy_memory = taxonomy.estimated_bytes();
     let stats = Stats {
@@ -1310,14 +1842,7 @@ pub(crate) fn read_slot(
         dvocab_len,
     };
     let source = Arc::new(Provenance {
-        input: InputKey {
-            bound_store_id: persisted_store_id,
-            family_id,
-            graphs,
-            imports: imports_mode,
-            mode: read_mode,
-            import_targets,
-        },
+        input: persisted_input,
         commit,
         assertions,
         el_only,

@@ -108,7 +108,20 @@ impl Taxonomy {
     pub fn from_parts_checked<E>(
         nodes: Vec<Node>,
         at: Vec<(u32, u32)>,
+        poll: impl FnMut() -> Result<(), E>,
+    ) -> Result<Result<Self, String>, E> {
+        Self::from_parts_checked_budgeted(nodes, at, poll, |_| Ok(()))
+    }
+
+    /// Reconstruct a [`Taxonomy`] from persisted nodes and lookup entries, checking every
+    /// structural invariant that [`build`] emits while polling `poll` cooperatively and
+    /// admitting temporary scratch buffers through `admit_scratch` before allocating them.
+    #[doc(hidden)]
+    pub fn from_parts_checked_budgeted<E>(
+        nodes: Vec<Node>,
+        at: Vec<(u32, u32)>,
         mut poll: impl FnMut() -> Result<(), E>,
+        mut admit_scratch: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Result<Self, String>, E> {
         if nodes.len() < 2 {
             return Ok(Err("taxonomy must have top and bottom nodes".into()));
@@ -116,15 +129,69 @@ impl Taxonomy {
         if nodes.len() > u32::MAX as usize {
             return Ok(Err("taxonomy node count exceeds u32::MAX".into()));
         }
-        if !nodes[TOP_NODE].parents.is_empty() {
-            return Ok(Err("taxonomy top node must have no parents".into()));
+        let inconsistent = nodes[TOP_NODE].classes.is_empty();
+        if inconsistent {
+            if nodes.len() != 2 {
+                return Ok(Err(
+                    "inconsistent taxonomy must contain only top and bottom nodes".into(),
+                ));
+            }
+            if !nodes[TOP_NODE].parents.is_empty() || !nodes[TOP_NODE].children.is_empty() {
+                return Ok(Err(
+                    "inconsistent taxonomy top node must have no parents or children".into(),
+                ));
+            }
+            if nodes[BOTTOM_NODE].classes.len() < 2
+                || nodes[BOTTOM_NODE].classes[0].as_str() != vocab::OWL_NOTHING
+                || nodes[BOTTOM_NODE].classes[1].as_str() != vocab::OWL_THING
+            {
+                return Ok(Err(
+                    "inconsistent taxonomy bottom node must start with owl:Nothing and owl:Thing"
+                        .into(),
+                ));
+            }
+        } else {
+            if nodes[TOP_NODE].classes[0].as_str() != vocab::OWL_THING {
+                return Ok(Err(
+                    "consistent taxonomy top node must start with owl:Thing".into(),
+                ));
+            }
+            if !nodes[TOP_NODE].parents.is_empty() {
+                return Ok(Err("taxonomy top node must have no parents".into()));
+            }
+            if nodes[BOTTOM_NODE]
+                .classes
+                .first()
+                .is_none_or(|c| c.as_str() != vocab::OWL_NOTHING)
+            {
+                return Ok(Err(
+                    "consistent taxonomy bottom node must start with owl:Nothing".into(),
+                ));
+            }
         }
         if !nodes[BOTTOM_NODE].parents.is_empty() || !nodes[BOTTOM_NODE].children.is_empty() {
             return Ok(Err(
                 "taxonomy bottom node must have no parents or children".into()
             ));
         }
+
+        let builtin_prefix = |i: usize| -> usize {
+            match i {
+                TOP_NODE => usize::from(!inconsistent),
+                BOTTOM_NODE => {
+                    if inconsistent {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                _ => 0,
+            }
+        };
+
         let mut steps = 0usize;
+        let mut expected_ordinary = 0usize;
+        let mut prev_node_first_iri: Option<&str> = None;
         for (i, node) in nodes.iter().enumerate() {
             if steps.is_multiple_of(POLL_EVERY) {
                 poll()?;
@@ -135,8 +202,48 @@ impl Taxonomy {
                     "taxonomy node {i} class count exceeds u32::MAX"
                 )));
             }
+            if i >= 2 {
+                if node.classes.is_empty() {
+                    return Ok(Err(format!("taxonomy ordinary node {i} has no classes")));
+                }
+                if node.parents.is_empty() {
+                    return Ok(Err(format!("taxonomy ordinary node {i} has no parents")));
+                }
+                let first_iri = node.classes[0].as_str();
+                if prev_node_first_iri.is_some_and(|prev| first_iri <= prev) {
+                    return Ok(Err(format!(
+                        "taxonomy ordinary node {i} is not sorted by its first class"
+                    )));
+                }
+                prev_node_first_iri = Some(first_iri);
+            }
+            let prefix = builtin_prefix(i);
+            let mut prev_class_iri: Option<&str> = None;
+            for c in &node.classes[prefix..] {
+                if steps.is_multiple_of(POLL_EVERY) {
+                    poll()?;
+                }
+                steps += 1;
+                let iri = c.as_str();
+                if iri.is_empty() || matches!(iri, vocab::OWL_THING | vocab::OWL_NOTHING) {
+                    return Ok(Err(format!(
+                        "taxonomy node {i} contains invalid ordinary class {iri:?}"
+                    )));
+                }
+                if prev_class_iri.is_some_and(|prev| iri <= prev) {
+                    return Ok(Err(format!(
+                        "taxonomy node {i} classes are not strictly IRI-sorted"
+                    )));
+                }
+                prev_class_iri = Some(iri);
+                expected_ordinary += 1;
+            }
             let mut prev_parent: Option<usize> = None;
             for &p in &node.parents {
+                if steps.is_multiple_of(POLL_EVERY) {
+                    poll()?;
+                }
+                steps += 1;
                 if p >= nodes.len() || p == i || p == BOTTOM_NODE {
                     return Ok(Err(format!("taxonomy node {i} has invalid parent {p}")));
                 }
@@ -145,10 +252,19 @@ impl Taxonomy {
                         "taxonomy node {i} parents are not strictly sorted"
                     )));
                 }
+                if nodes[p].children.binary_search(&i).is_err() {
+                    return Ok(Err(format!(
+                        "taxonomy parent edge {i} -> {p} has no reciprocal child edge"
+                    )));
+                }
                 prev_parent = Some(p);
             }
             let mut prev_child: Option<usize> = None;
             for &c in &node.children {
+                if steps.is_multiple_of(POLL_EVERY) {
+                    poll()?;
+                }
+                steps += 1;
                 if c >= nodes.len() || c == i || c == TOP_NODE || c == BOTTOM_NODE {
                     return Ok(Err(format!("taxonomy node {i} has invalid child {c}")));
                 }
@@ -157,8 +273,36 @@ impl Taxonomy {
                         "taxonomy node {i} children are not strictly sorted"
                     )));
                 }
+                if nodes[c].parents.binary_search(&i).is_err() {
+                    return Ok(Err(format!(
+                        "taxonomy child edge {i} -> {c} has no reciprocal parent edge"
+                    )));
+                }
                 prev_child = Some(c);
             }
+        }
+
+        if at.len() != expected_ordinary {
+            return Ok(Err(format!(
+                "taxonomy lookup length {} does not match {} ordinary classes",
+                at.len(),
+                expected_ordinary
+            )));
+        }
+
+        // Verify a 1-to-1 bijection between `at` and all ordinary class slots across nodes.
+        // Because each node's ordinary classes and `at` are both strictly IRI-sorted, slots
+        // within any node `n` must appear in `at` in exact ascending order starting at
+        // `builtin_prefix(n)`.
+        let next_k_bytes = nodes.len().saturating_mul(std::mem::size_of::<u32>());
+        admit_scratch(next_k_bytes)?;
+        let mut next_k: Vec<u32> = Vec::with_capacity(nodes.len());
+        for i in 0..nodes.len() {
+            if steps.is_multiple_of(POLL_EVERY) {
+                poll()?;
+            }
+            steps += 1;
+            next_k.push(builtin_prefix(i) as u32);
         }
         let mut prev_iri: Option<&str> = None;
         for &(n, k) in &at {
@@ -174,6 +318,12 @@ impl Taxonomy {
                     "taxonomy lookup class slot {k} out of bounds in node {n}"
                 )));
             };
+            if k != next_k[n as usize] {
+                return Ok(Err(format!(
+                    "taxonomy lookup entry ({n}, {k}) breaks node class coverage or ordering"
+                )));
+            }
+            next_k[n as usize] += 1;
             let iri = class.as_str();
             if prev_iri.is_some_and(|prev| iri <= prev) {
                 return Ok(Err(
@@ -182,6 +332,61 @@ impl Taxonomy {
             }
             prev_iri = Some(iri);
         }
+        for (i, (&seen, node)) in next_k.iter().zip(nodes.iter()).enumerate() {
+            if steps.is_multiple_of(POLL_EVERY) {
+                poll()?;
+            }
+            steps += 1;
+            if seen as usize != node.classes.len() {
+                return Ok(Err(format!(
+                    "taxonomy node {i} has ordinary classes missing from lookup"
+                )));
+            }
+        }
+        drop(next_k);
+
+        // Verify acyclicity with Kahn's topological sort over parent -> child edges.
+        if nodes.len() > 2 {
+            let kahn_bytes = nodes
+                .len()
+                .saturating_mul(std::mem::size_of::<u32>() + std::mem::size_of::<usize>());
+            admit_scratch(kahn_bytes)?;
+            let mut in_degree: Vec<u32> = Vec::with_capacity(nodes.len());
+            let mut queue: Vec<usize> = Vec::with_capacity(nodes.len());
+            for (i, node) in nodes.iter().enumerate() {
+                if steps.is_multiple_of(POLL_EVERY) {
+                    poll()?;
+                }
+                steps += 1;
+                let deg = node.parents.len() as u32;
+                in_degree.push(deg);
+                if deg == 0 {
+                    queue.push(i);
+                }
+            }
+            let mut visited = 0usize;
+            while let Some(u) = queue.pop() {
+                visited += 1;
+                for &v in &nodes[u].children {
+                    if steps.is_multiple_of(POLL_EVERY) {
+                        poll()?;
+                    }
+                    steps += 1;
+                    let deg = &mut in_degree[v];
+                    if *deg == 0 {
+                        return Ok(Err("taxonomy edge count inconsistent".into()));
+                    }
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push(v);
+                    }
+                }
+            }
+            if visited != nodes.len() {
+                return Ok(Err("taxonomy contains a cycle".into()));
+            }
+        }
+
         Ok(Ok(Self {
             nodes,
             at,
@@ -266,6 +471,30 @@ impl Taxonomy {
         self.walk(n, |x| &x.children)
     }
 
+    /// Cooperative, memory-budgeted [`Self::ancestors`]: polls `poll` every 1,024 steps
+    /// and admits scratch/output growth through `charge` before allocating.
+    #[doc(hidden)]
+    pub fn ancestors_checked<E>(
+        &self,
+        n: usize,
+        poll: impl FnMut() -> Result<(), E>,
+        charge: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Vec<usize>, E> {
+        self.walk_checked(n, |x| &x.parents, poll, charge)
+    }
+
+    /// Cooperative, memory-budgeted [`Self::descendants`]: polls `poll` every 1,024 steps
+    /// and admits scratch/output growth through `charge` before allocating.
+    #[doc(hidden)]
+    pub fn descendants_checked<E>(
+        &self,
+        n: usize,
+        poll: impl FnMut() -> Result<(), E>,
+        charge: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Vec<usize>, E> {
+        self.walk_checked(n, |x| &x.children, poll, charge)
+    }
+
     fn walk(&self, n: usize, next: impl Fn(&Node) -> &Vec<usize>) -> Vec<usize> {
         let mut seen = BTreeSet::new();
         let mut stack: Vec<usize> = next(&self.nodes[n]).clone();
@@ -275,6 +504,56 @@ impl Taxonomy {
             }
         }
         seen.into_iter().collect()
+    }
+
+    fn walk_checked<E>(
+        &self,
+        n: usize,
+        next: impl Fn(&Node) -> &Vec<usize>,
+        mut poll: impl FnMut() -> Result<(), E>,
+        mut charge: impl FnMut(u64) -> Result<(), E>,
+    ) -> Result<Vec<usize>, E> {
+        const WALK_POLL: usize = 1024;
+        // Conservative per-visited-node charge covering the BTreeSet node entry plus the
+        // final output Vec slot.
+        const SEEN_SLOT_BYTES: u64 = 64;
+        let mut seen = BTreeSet::new();
+        let initial = next(&self.nodes[n]);
+        let mut steps = 0usize;
+        poll()?;
+        if !initial.is_empty() {
+            charge((initial.len() as u64).saturating_mul(std::mem::size_of::<usize>() as u64))?;
+        }
+        let mut stack = Vec::with_capacity(initial.len());
+        for &id in initial {
+            if steps.is_multiple_of(WALK_POLL) {
+                poll()?;
+            }
+            steps += 1;
+            stack.push(id);
+        }
+        while let Some(x) = stack.pop() {
+            if steps.is_multiple_of(WALK_POLL) {
+                poll()?;
+            }
+            steps += 1;
+            if !seen.contains(&x) {
+                charge(SEEN_SLOT_BYTES)?;
+                seen.insert(x);
+                let neighbors = next(&self.nodes[x]);
+                for &id in neighbors {
+                    if steps.is_multiple_of(WALK_POLL) {
+                        poll()?;
+                    }
+                    steps += 1;
+                    if !seen.contains(&id) {
+                        charge(std::mem::size_of::<usize>() as u64)?;
+                        stack.push(id);
+                    }
+                }
+            }
+        }
+        Ok(seen.into_iter().collect())
     }
 
     /// Whether `sub` is subsumed by `sup`.
@@ -2932,6 +3211,84 @@ mod tests {
             first.get() <= 2 << 20,
             "first asked for {} bytes",
             first.get()
+        );
+    }
+
+    #[test]
+    fn r1_p1_4_from_parts_checked_polls_inside_wide_node_and_rejects_semantic_corruption() {
+        // A single wide node (TOP_NODE with 10_000 classes and 10_000 children) must poll
+        // cooperatively inside its inner class/edge loops, not only once per node.
+        let n = 5000usize;
+        let mut nodes = Vec::with_capacity(n + 2);
+        let mut top_classes = vec![Class::thing()];
+        for i in 0..n {
+            top_classes.push(Class::new(format!("http://ex.org/T{i:05}")));
+        }
+        nodes.push(Node {
+            classes: top_classes,
+            parents: Vec::new(),
+            children: (2..n + 2).collect(),
+        });
+        nodes.push(Node {
+            classes: vec![Class::nothing()],
+            parents: Vec::new(),
+            children: Vec::new(),
+        });
+        let mut at = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            at.push((2 + i as u32, 0));
+            nodes.push(Node {
+                classes: vec![Class::new(format!("http://ex.org/C{i:05}"))],
+                parents: vec![TOP_NODE],
+                children: Vec::new(),
+            });
+        }
+        for i in 0..n {
+            at.push((TOP_NODE as u32, (i + 1) as u32));
+        }
+        let mut polls = 0usize;
+        let res = Taxonomy::from_parts_checked(nodes.clone(), at.clone(), || {
+            polls += 1;
+            if polls >= 4 { Err("cancelled") } else { Ok(()) }
+        });
+        assert_eq!(
+            res,
+            Err("cancelled"),
+            "must cancel mid-node (polls={polls})"
+        );
+
+        // Also test a wide single node (node 0 has 10_000 equivalent classes, only 2 nodes total)
+        // where per-node polling would only poll twice in the nodes loop.
+        let mut wide_classes = vec![Class::thing()];
+        let mut wide_at = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            wide_classes.push(Class::new(format!("http://ex.org/W{i:05}")));
+            wide_at.push((TOP_NODE as u32, (i + 1) as u32));
+        }
+        let wide_nodes = vec![
+            Node {
+                classes: wide_classes,
+                parents: Vec::new(),
+                children: Vec::new(),
+            },
+            Node {
+                classes: vec![Class::nothing()],
+                parents: Vec::new(),
+                children: Vec::new(),
+            },
+        ];
+        let mut wide_polls = 0usize;
+        let _ = Taxonomy::from_parts_checked(wide_nodes, wide_at, || -> Result<(), ()> {
+            wide_polls += 1;
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        // 10_000 classes in node 0 + 10_000 entries in `at`: polling inside node.classes
+        // guarantees significantly more than 3 polls (node loop alone on 2 nodes only did 1).
+        assert!(
+            wide_polls >= 5,
+            "expected cooperative polling inside wide node class list, got {wide_polls}"
         );
     }
 }

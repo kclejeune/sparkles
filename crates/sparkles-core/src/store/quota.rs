@@ -153,6 +153,20 @@ impl Quota {
         }
     }
 
+    /// Force a fresh directory walk (bypassing the 1-second cache) and return current
+    /// quota-counted bytes including queued writes.
+    pub(crate) fn fresh_used(&self) -> u64 {
+        let Some(root) = &self.root else { return 0 };
+        let mut m = self.measured.lock();
+        let building = m.building_bytes();
+        m.physical_bytes = dir_size(root).saturating_sub(building);
+        m.at = Some(Instant::now());
+        self.measures.fetch_add(1, Ordering::Relaxed);
+        m.physical_bytes
+            .saturating_sub(m.padding)
+            .saturating_add(self.queued.load(Ordering::Relaxed))
+    }
+
     /// On-disk bytes of the directory, walked again when the last walk is older than
     /// a second.
     pub(crate) fn used(&self) -> u64 {
@@ -555,6 +569,56 @@ impl Store {
         let _w = self.guarded_writer();
         self.quota.set(max_bytes)?;
         Ok(self.quota.status())
+    }
+
+    /// Maximum additional bytes a derived sidecar temporary file may write under `dir`
+    /// while respecting both the dataset disk quota and the free-space reserve. Returns
+    /// `Ok(None)` when neither storage control is configured, or an error when no
+    /// headroom remains.
+    #[doc(hidden)]
+    pub fn sidecar_write_headroom(&self, dir: &Path) -> Result<Option<u64>> {
+        let mut cap: Option<u64> = None;
+        if let Some(limit) = self.quota.limit() {
+            let used = self.quota.fresh_used();
+            if used >= limit {
+                return Err(Quota::exceeded(limit, used));
+            }
+            let avail = limit - used;
+            cap = Some(cap.map_or(avail, |c| c.min(avail)));
+        }
+        if let Some(reserve) = self.opts.min_free_disk_bytes {
+            let unwritten = self.quota.unwritten();
+            crate::disk::check_reserve(dir, reserve, unwritten, false)?;
+            let free = crate::disk::free_bytes(dir)?;
+            let avail = free.saturating_sub(reserve.saturating_add(unwritten));
+            cap = Some(cap.map_or(avail, |c| c.min(avail)));
+        }
+        Ok(cap)
+    }
+
+    /// Verify before atomically renaming a derived sidecar temporary file over its target
+    /// (of size `old_target_bytes`) that the final directory usage remains within the
+    /// dataset quota and free-space reserve.
+    #[doc(hidden)]
+    pub fn check_sidecar_replace(&self, dir: &Path, old_target_bytes: u64) -> Result<()> {
+        if let Some(limit) = self.quota.limit() {
+            // `fresh_used` already counts the newly written temporary file on disk; once
+            // renamed, `old_target_bytes` is unlinked.
+            let projected = self.quota.fresh_used().saturating_sub(old_target_bytes);
+            if projected > limit {
+                return Err(Quota::exceeded(limit, projected));
+            }
+        }
+        if let Some(reserve) = self.opts.min_free_disk_bytes {
+            crate::disk::check_reserve(dir, reserve, self.quota.unwritten(), false)?;
+        }
+        Ok(())
+    }
+
+    /// Invalidate the cached directory-size measurement after a derived sidecar change.
+    #[doc(hidden)]
+    pub fn invalidate_quota(&self) {
+        self.quota.invalidate();
     }
 }
 

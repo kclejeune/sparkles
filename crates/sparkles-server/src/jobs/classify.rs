@@ -469,8 +469,13 @@ pub(crate) fn auto_tick(st: &AppState, pending: &mut HashMap<String, Pending>, n
     }
 }
 
+/// Prefix for the write-once submission checkpoint tagging which durable
+/// [`AutoSetting::activation`] submitted an automatic classification run.
+const AUTO_ACTIVATION_PREFIX: &str = "auto-activation:";
+
 /// Whether `head` is already covered on startup by a succeeded run of the current
-/// definition revision and payload whose persisted kept classification reloaded cleanly.
+/// durable setting activation, definition revision and payload whose persisted kept
+/// classification reloaded cleanly.
 fn already_classified_on_startup(
     st: &AppState,
     ds: &Dataset,
@@ -482,16 +487,22 @@ fn already_classified_on_startup(
     let Some(revision) = revision else {
         return false;
     };
+    let Some(activation) = s.activation.as_deref() else {
+        return false;
+    };
+    let expected_checkpoint = format!("{AUTO_ACTIVATION_PREFIX}{activation}");
     let Ok(payload) = ClassifyPayload::parse(&s.payload) else {
         return false;
     };
-    let Ok(runs) = ds.dataset.jobs().list(
+    let jobs = ds.dataset.jobs();
+    let worker = Caller::builtin();
+    let Ok(runs) = jobs.list(
         &ListFilter {
             state: Some(RunState::Succeeded),
             definition: Some(s.definition.clone()),
             limit: Some(1000),
         },
-        &Caller::builtin(),
+        &worker,
     ) else {
         return false;
     };
@@ -507,7 +518,11 @@ fn already_classified_on_startup(
             || r.publication.as_ref().is_some_and(|pub_| {
                 pub_.committed && pub_.commit == cp.commit + 1 && pub_.commit == head
             });
-        covers_head.then_some(cp.commit)
+        if !covers_head {
+            return None;
+        }
+        let run_activation = jobs.run_input_checkpoint(r.id, &worker).ok().flatten();
+        (run_activation.as_deref() == Some(expected_checkpoint.as_str())).then_some(cp.commit)
     }) else {
         return false;
     };
@@ -654,6 +669,10 @@ fn auto_dataset(
         &digest[digest.len().saturating_sub(16)..]
     );
     let submission = Submission {
+        checkpoint: s
+            .activation
+            .as_deref()
+            .map(|a| format!("{AUTO_ACTIVATION_PREFIX}{a}")),
         message: Some(format!(
             "jobs: automatic classification after commit {head}"
         )),

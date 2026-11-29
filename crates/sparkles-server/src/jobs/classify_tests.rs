@@ -1099,3 +1099,82 @@ async fn automatic_classification_reclassifies_after_restart_if_persisted_file_i
         "reclassification restored persisted file"
     );
 }
+
+#[tokio::test]
+async fn r1_p2_9_re_enabling_same_definition_and_payload_runs_again() {
+    let (_dir, st, app, ds) = served().await;
+    // Graphless definition so successful runs do not advance the RDF head commit.
+    put_definitions(&app, json!({"classify": {"kind": "classify"}})).await;
+    ontology(&ds, "");
+    let head = ds.store.head_commit().seq;
+    put_auto(&app, json!({"enabled": true, "debounceSeconds": 1})).await;
+
+    let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let t0 = Instant::now();
+    ticks(&st, &ds, &pending, t0, 0, 4, true).await;
+    assert_eq!(runs(&ds).len(), 1, "initial activation ran once");
+    assert_eq!(ds.store.head_commit().seq, head);
+
+    // Disable automatic classification and run a tick so the in-memory `Pending` entry clears.
+    let (s, j) = call(&app, "DELETE", "/$/ontology/d/auto", None).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    ticks(&st, &ds, &pending, t0, 10, 11, false).await;
+
+    // Re-enable the exact same graphless definition and payload with an unchanged head.
+    put_auto(&app, json!({"enabled": true, "debounceSeconds": 1})).await;
+    ticks(&st, &ds, &pending, t0, 20, 24, true).await;
+    assert_eq!(
+        runs(&ds).len(),
+        2,
+        "re-enabling automatic classification must start a new activation run"
+    );
+}
+
+#[tokio::test]
+async fn r1_p2_9_payload_returning_to_earlier_value_across_restart_runs_again() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let st = Arc::new(
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+        );
+        st.attach("d", DbType::Persistent, None).unwrap();
+        let app = router(st.clone());
+        put_definitions(&app, json!({"classify": {"kind": "classify"}})).await;
+        let ds = st.get("d").unwrap();
+        ontology(&ds, "");
+        put_auto(
+            &app,
+            json!({"enabled": true, "debounceSeconds": 1, "payload": {"elOnly": false}}),
+        )
+        .await;
+        let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        ticks(&st, &ds, &pending, Instant::now(), 0, 4, true).await;
+        assert_eq!(runs(&ds).len(), 1);
+
+        // Change payload away and back to the earlier value, minting a new durable activation,
+        // before restarting the server.
+        put_auto(
+            &app,
+            json!({"enabled": true, "debounceSeconds": 1, "payload": {"elOnly": true}}),
+        )
+        .await;
+        put_auto(
+            &app,
+            json!({"enabled": true, "debounceSeconds": 1, "payload": {"elOnly": false}}),
+        )
+        .await;
+    }
+
+    let st2 = Arc::new(
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+    );
+    st2.attach("d", DbType::Persistent, None).unwrap();
+    let ds2 = st2.get("d").unwrap();
+    let pending2 = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    ticks(&st2, &ds2, &pending2, Instant::now(), 0, 6, true).await;
+    assert_eq!(
+        runs(&ds2).len(),
+        2,
+        "returning to an earlier payload across a restart must trigger a run for the new activation"
+    );
+}

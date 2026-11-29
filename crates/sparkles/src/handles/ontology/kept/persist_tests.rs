@@ -486,7 +486,7 @@ fn unknown_newer_format_version_is_refused_without_modifying_file() {
 
     // Direct write_slot also refuses to overwrite an unknown-version file.
     let err_write = persist::write_slot(
-        dir.path(),
+        ds2.store(),
         persist::SlotKey::terminology(false),
         &pub_for_write,
         &QueryOptions::default(),
@@ -534,12 +534,14 @@ fn corrupt_and_truncated_persisted_files_fail_safely_and_recover() {
         std::fs::write(&p_default, &bytes).unwrap();
         let ds = Dataset::open(dir.path()).unwrap();
         let snap = ds.store().snapshot();
+        let expected = InputKey::of(&ds.ontology(), &req, &snap);
         let direct = persist::read_slot(
             dir.path(),
             persist::SlotKey::terminology(false),
             ds.store().branch_id(),
             &snap,
             snap.commit,
+            &expected,
             &QueryOptions::default(),
             None,
         );
@@ -961,4 +963,1333 @@ fn concurrent_reloads_and_store_check_hygiene() {
         );
     }
     assert_eq!(pool.domain_stats().retained_reserved, 0);
+}
+
+// ------------------------------------------------------------ Round 1 regression tests ----
+
+fn large_class_hierarchy_update(graph: Option<&str>, count: usize) -> String {
+    let mut body = String::new();
+    body.push_str(PREFIXES);
+    body.push_str("INSERT DATA { ");
+    if let Some(g) = graph {
+        body.push_str(&format!("GRAPH <{g}> {{ "));
+    }
+    body.push_str(":o a owl:Ontology . :Root a owl:Class . ");
+    for i in 0..count {
+        body.push_str(&format!(
+            ":Cls{i:04} a owl:Class ; rdfs:subClassOf :Root . "
+        ));
+    }
+    if graph.is_some() {
+        body.push_str("} ");
+    }
+    body.push('}');
+    body
+}
+
+fn wrap_spkclsf_v1(body: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(body).into();
+    let mut out = Vec::with_capacity(52 + body.len());
+    out.extend_from_slice(&persist::MAGIC);
+    out.extend_from_slice(&persist::VERSION.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    out.extend_from_slice(&digest);
+    out.extend_from_slice(body);
+    out
+}
+
+fn push_varint(buf: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        buf.push((v as u8 & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    buf.push(v as u8);
+}
+
+fn push_str(buf: &mut Vec<u8>, s: &str) {
+    push_varint(buf, s.len() as u64);
+    buf.extend_from_slice(s.as_bytes());
+}
+
+/// Build a syntactically valid `SPKCLSF` v1 body matching `ds`'s current snapshot for
+/// crafting checksum-valid semantic corruption and excluded-axiom test fixtures.
+fn craft_v1_body(
+    ds: &Dataset,
+    snap: &crate::store::Snapshot,
+    excluded_raw: &[(&str, u8, &str, &str)],
+    nodes: &[(&[&str], &[usize], &[usize])],
+    at: &[(u32, u32)],
+) -> Vec<u8> {
+    let mut b = Vec::new();
+    // Section 1: Pinning & Provenance
+    b.extend_from_slice(Uuid::new_v4().as_bytes()); // result_id
+    b.extend_from_slice(snap.dataset_id.as_bytes()); // family_id
+    b.extend_from_slice(ds.store().branch_id().as_bytes()); // bound_store_id
+    b.extend_from_slice(&snap.commit.to_le_bytes()); // commit
+    push_str(&mut b, &snap.generation.name); // generation
+    b.extend_from_slice(&snap.len().to_le_bytes()); // quad_count
+    b.extend_from_slice(&snap.dvocab_len.to_le_bytes()); // dvocab_len
+    // flags: consistent=1, complete=1, complete_for_taken=1
+    b.push((1 << 4) | (1 << 5) | (1 << 6));
+    b.push(1); // imports: dataset
+    b.push(0); // mode: lenient
+    b.push(0); // expansion: cautious
+    b.push(0); // consistency: Consistent
+    b.push(0); // tier: El
+    let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), snap);
+    b.extend_from_slice(&expected.import_targets.to_le_bytes()); // import_targets
+    push_varint(&mut b, 1); // graphs.len()
+    push_str(&mut b, "default");
+    push_varint(&mut b, 1); // resolved.len()
+    push_str(&mut b, "default");
+    push_varint(&mut b, 1); // requested
+    push_varint(&mut b, 0); // imports.len()
+    push_varint(&mut b, 0); // warnings.len()
+    push_str(&mut b, "sha256:in");
+    push_str(&mut b, "sha256:src");
+    push_str(&mut b, "sha256:content");
+
+    // Section 2: Stats
+    b.extend_from_slice(&0u16.to_le_bytes());
+    for _ in 0..15 {
+        push_varint(&mut b, 0);
+    }
+
+    // Section 3: Unmapped, incomplete, excluded
+    push_varint(&mut b, 0); // unmapped count
+    push_varint(&mut b, 0); // unmapped triples len
+    push_varint(&mut b, 0); // incomplete len
+    push_varint(&mut b, excluded_raw.len() as u64);
+    for &(json, tag, a, c) in excluded_raw {
+        push_str(&mut b, json);
+        b.push(tag);
+        if tag == 0 {
+            push_str(&mut b, a);
+            push_str(&mut b, c);
+        } else {
+            push_str(&mut b, a);
+        }
+    }
+
+    // Section 4: Taxonomy
+    push_varint(&mut b, nodes.len() as u64);
+    for &(classes, parents, children) in nodes {
+        push_varint(&mut b, classes.len() as u64);
+        for &c in classes {
+            push_str(&mut b, c);
+        }
+        push_varint(&mut b, parents.len() as u64);
+        for &p in parents {
+            push_varint(&mut b, p as u64);
+        }
+        push_varint(&mut b, children.len() as u64);
+        for &ch in children {
+            push_varint(&mut b, ch as u64);
+        }
+    }
+    push_varint(&mut b, at.len() as u64);
+    for &(n, k) in at {
+        b.extend_from_slice(&n.to_le_bytes());
+        b.extend_from_slice(&k.to_le_bytes());
+    }
+    b
+}
+
+#[test]
+fn r1_p1_1_reload_waiter_reenters_only_after_reload_lock_drops() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&large_class_hierarchy_update(None, 80)).unwrap();
+        ds.ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+    }
+
+    let pool = QueryPool::new(8 << 20);
+    let ds = Dataset::open_with(
+        dir.path(),
+        DatasetOptions {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let observed = Arc::new(AtomicUsize::new(0));
+    let ticket = pool.enter(
+        pool.capacity(),
+        Some(Arc::new({
+            let (ds, req, observed) = (ds.clone(), req.clone(), observed.clone());
+            move || {
+                let unlocked = ds.state().classify_reload[0].try_lock().is_some();
+                if observed
+                    .compare_exchange(
+                        0,
+                        if unlocked { 1 } else { 2 },
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                    && unlocked
+                    && ds
+                        .ontology()
+                        .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+                        .is_ok_and(|r| r.status == Status::Available)
+                {
+                    observed.store(3, Ordering::SeqCst);
+                }
+            }
+        })),
+    );
+    // Allow initial credit reservation on `pool` (via `work_parent`), then trip `max_memory_bytes`
+    // mid-decode so dropping credit wakes the pool waiter on the failure path.
+    let err = ds
+        .ontology()
+        .kept_classification(
+            &req,
+            &KeptQuery::default(),
+            &QueryOptions {
+                pool: Some(pool.clone()),
+                max_memory_bytes: Some(2048),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::BudgetExceeded(_)), "{err:?}");
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        3,
+        "queued pool waiter must run only after classify_reload[slot] has been released"
+    );
+    drop(ticket);
+}
+
+#[test]
+fn r1_p1_2_older_commit_and_delayed_request_never_replace_newer_persisted_publication() {
+    use crate::history::At;
+
+    // 1. Explicit `OntologyRequest.at = Some(At::Commit(old))` on an unpinned handle.
+    let dir1 = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    let (commit1, commit2, id2) = {
+        let ds = Dataset::open(dir1.path()).unwrap();
+        ds.update(&format!("{PREFIXES} INSERT DATA {{ :A a owl:Class . }}"))
+            .unwrap();
+        let c1 = ds
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+        let commit1 = c1.publication.source.commit;
+
+        ds.update(&format!(
+            "{PREFIXES} INSERT DATA {{ :B a owl:Class ; rdfs:subClassOf :A . }}"
+        ))
+        .unwrap();
+        let c2 = ds
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+        let commit2 = c2.publication.source.commit;
+        let id2 = c2.publication.id;
+        assert!(commit2 > commit1);
+
+        let old_req = OntologyRequest {
+            at: Some(At::Commit(commit1)),
+            ..Default::default()
+        };
+        let old_run = ds
+            .ontology()
+            .classify(
+                &old_req,
+                &ClassifyRequest {
+                    assertions: false,
+                    ..Default::default()
+                },
+                &QueryOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            !old_run.retained(),
+            "historical commit must not replace head"
+        );
+        assert_eq!(old_run.publication.source.commit, commit1);
+
+        let live = ds
+            .ontology()
+            .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+            .unwrap();
+        assert_eq!(live.status, Status::Available);
+        assert_eq!(live.result.unwrap().result_id, id2);
+        (commit1, commit2, id2)
+    };
+    {
+        let ds2 = Dataset::open(dir1.path()).unwrap();
+        let live = ds2
+            .ontology()
+            .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+            .unwrap();
+        assert_eq!(
+            live.status,
+            Status::Available,
+            "persisted head commit {commit2} must survive older-commit classify at {commit1}"
+        );
+        let meta = live.result.unwrap();
+        assert_eq!(meta.classified_commit, commit2);
+        assert_eq!(meta.result_id, id2);
+    }
+
+    // 2. Delayed ordinary request whose captured head is superseded before taking the flight.
+    let dir2 = tempfile::tempdir().unwrap();
+    let (commit_old, commit_new, id_new) = {
+        let ds = Dataset::open(dir2.path()).unwrap();
+        ds.update(&format!("{PREFIXES} INSERT DATA {{ :A a owl:Class . }}"))
+            .unwrap();
+        let commit_old = ds.store().snapshot().commit;
+        let newer_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (ds_hook, cell_hook) = (ds.clone(), newer_cell.clone());
+        super::super::classify::BEFORE_FLIGHT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                ds_hook
+                    .update(&format!(
+                        "{PREFIXES} INSERT DATA {{ :B a owl:Class ; rdfs:subClassOf :A . }}"
+                    ))
+                    .unwrap();
+                let c = ds_hook
+                    .ontology()
+                    .classify(
+                        &OntologyRequest::default(),
+                        &ClassifyRequest::default(),
+                        &QueryOptions::default(),
+                    )
+                    .unwrap();
+                *cell_hook.borrow_mut() = Some((c.publication.source.commit, c.publication.id));
+            }));
+        });
+        let delayed = ds
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+        let (commit_new, id_new) = newer_cell
+            .borrow()
+            .expect("hook committed and classified newer head");
+        assert!(commit_new > commit_old);
+        assert_eq!(delayed.publication.source.commit, commit_old);
+        assert!(
+            !delayed.retained(),
+            "superseded request must not replace head"
+        );
+        (commit_old, commit_new, id_new)
+    };
+    {
+        let ds2 = Dataset::open(dir2.path()).unwrap();
+        let live = ds2
+            .ontology()
+            .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+            .unwrap();
+        assert_eq!(
+            live.status,
+            Status::Available,
+            "persisted head {commit_new} must survive delayed request at {commit_old}"
+        );
+        let meta = live.result.unwrap();
+        assert_eq!(meta.classified_commit, commit_new);
+        assert_eq!(meta.result_id, id_new);
+    }
+}
+
+#[test]
+fn r1_p1_3_writer_preserves_unreadable_and_readable_future_version_files_through_classify() {
+    let req = OntologyRequest::default();
+    let mut raw_v99 = Vec::new();
+    raw_v99.extend_from_slice(&persist::MAGIC);
+    raw_v99.extend_from_slice(&99u32.to_le_bytes());
+    raw_v99.extend_from_slice(b"future-format-opaque-payload-1234567890");
+
+    // 1. Readable future-version file when a live publication already suppresses reload.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&format!("{PREFIXES} INSERT DATA {{ :A a owl:Class . }}"))
+            .unwrap();
+        ds.ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+        let slot_path = persist::SlotKey::terminology(false).path_in(dir.path());
+        std::fs::write(&slot_path, &raw_v99).unwrap();
+
+        // Advance commit and classify while the live publication suppresses reload.
+        ds.update(&format!("{PREFIXES} INSERT DATA {{ :B a owl:Class . }}"))
+            .unwrap();
+        let err = match ds.ontology().classify(
+            &req,
+            &ClassifyRequest::default(),
+            &QueryOptions::default(),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("write-time future format refusal must propagate Error::Unsupported"),
+        };
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "write-time future format refusal must propagate Error::Unsupported, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&slot_path).unwrap(),
+            raw_v99,
+            "existing future-version file must remain byte-for-byte intact"
+        );
+    }
+
+    // 2. Unreadable (mode 000) future-version file on Unix must fail closed and stay intact.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let slot_path = persist::SlotKey::terminology(false).path_in(dir.path());
+        {
+            let ds = Dataset::open(dir.path()).unwrap();
+            ds.update(&format!("{PREFIXES} INSERT DATA {{ :A a owl:Class . }}"))
+                .unwrap();
+            ds.ontology()
+                .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+                .unwrap();
+        }
+        std::fs::write(&slot_path, &raw_v99).unwrap();
+        std::fs::set_permissions(&slot_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let ds2 = Dataset::open(dir.path()).unwrap();
+        ds2.update(&format!("{PREFIXES} INSERT DATA {{ :B a owl:Class . }}"))
+            .unwrap();
+        let _ =
+            ds2.ontology()
+                .classify(&req, &ClassifyRequest::default(), &QueryOptions::default());
+
+        std::fs::set_permissions(&slot_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::read(&slot_path).unwrap(),
+            raw_v99,
+            "unreadable mode-000 future-version file must never be overwritten"
+        );
+    }
+}
+
+#[test]
+fn r1_p1_4_excluded_decoding_pre_admits_json_before_value_tree_expansion() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    ds.update(&format!("{PREFIXES} INSERT DATA {{ :A a owl:Class . }}"))
+        .unwrap();
+    let snap = ds.store().snapshot();
+
+    // A 12 KiB JSON array of 4,000 empty objects expands into >160 KiB of `serde_json::Value`
+    // nodes before `read_axiom` even rejects it as invalid OWL. With a 32 KiB limit, decoding
+    // must trip `Error::BudgetExceeded` before allocating the full `Value` tree (not `Corrupt`).
+    let mut big_json = String::with_capacity(13_000);
+    big_json.push('[');
+    for i in 0..4000 {
+        if i > 0 {
+            big_json.push(',');
+        }
+        big_json.push_str("{}");
+    }
+    big_json.push(']');
+
+    let body = craft_v1_body(
+        &ds,
+        &snap,
+        &[(&big_json, 0, "el", "outside")],
+        &[
+            (&[sparkles_owl::vocab::OWL_THING], &[], &[]),
+            (&[sparkles_owl::vocab::OWL_NOTHING], &[], &[]),
+        ],
+        &[],
+    );
+    let slot = persist::SlotKey::terminology(false);
+    let slot_path = slot.path_in(dir.path());
+    std::fs::create_dir_all(slot_path.parent().unwrap()).unwrap();
+    std::fs::write(&slot_path, wrap_spkclsf_v1(&body)).unwrap();
+
+    let tight = QueryOptions {
+        max_memory_bytes: Some(32 * 1024),
+        ..Default::default()
+    };
+    let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
+    let err = persist::read_slot(
+        dir.path(),
+        slot,
+        ds.store().branch_id(),
+        &snap,
+        snap.commit,
+        &expected,
+        &tight,
+        None,
+    )
+    .err()
+    .expect("must refuse oversized JSON value tree under tight budget");
+    assert!(
+        matches!(err, Error::BudgetExceeded(_)),
+        "expected BudgetExceeded from pre-admitted JSON decoding, got {err:?}"
+    );
+}
+
+#[test]
+fn r1_neon_p1_1_unpooled_dataset_releases_caller_grant_and_pool_after_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&sample_ontology_update()).unwrap();
+        ds.ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+    }
+
+    // 1. Caller `opts.grant` on an unpooled Dataset must not be pinned in `classify_cache`.
+    {
+        let ds = Dataset::open(dir.path()).unwrap();
+        let pool = QueryPool::new(16 << 20);
+        {
+            let grant = Arc::new(pool.try_grant(4 << 20).unwrap());
+            let r = ds
+                .ontology()
+                .kept_classification(
+                    &req,
+                    &KeptQuery::default(),
+                    &QueryOptions {
+                        grant: Some(grant),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(r.status, Status::Available);
+        }
+        assert_eq!(
+            pool.domain_stats().work_reserved,
+            0,
+            "unpooled Dataset cache must release caller PoolGrant after reload"
+        );
+        // Dataset still serves the cached publication.
+        assert_eq!(
+            ds.ontology()
+                .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+                .unwrap()
+                .status,
+            Status::Available
+        );
+    }
+
+    // 2. Caller `opts.pool` on an unpooled Dataset must also release all work credit.
+    {
+        let ds = Dataset::open(dir.path()).unwrap();
+        let pool = QueryPool::new(16 << 20);
+        let r = ds
+            .ontology()
+            .kept_classification(
+                &req,
+                &KeptQuery::default(),
+                &QueryOptions {
+                    pool: Some(pool.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.status, Status::Available);
+        assert_eq!(
+            pool.domain_stats().work_reserved,
+            0,
+            "unpooled Dataset cache must release caller QueryPool credit after reload"
+        );
+    }
+}
+
+#[test]
+fn r1_neon_p1_2_partial_gap_exclusions_round_trip_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    let (id1, excluded1) = {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&format!(
+            "{PREFIXES}
+             PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+             INSERT DATA {{
+               :o a owl:Ontology .
+               :d a owl:DatatypeProperty .
+               :t a rdfs:Datatype ; owl:equivalentClass xsd:integer , xsd:string .
+               :small a rdfs:Datatype ;
+                 owl:equivalentClass [
+                   a rdfs:Datatype ;
+                   owl:onDatatype xsd:integer ;
+                   owl:withRestrictions ( [ xsd:maxInclusive 5 ] )
+                 ] .
+               :A a owl:Class ;
+                 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom :t ] ;
+                 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom :small ] .
+             }}"
+        ))
+        .unwrap();
+        let c = ds
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+        assert!(c.retained());
+        assert!(
+            c.excluded.iter().any(|e| matches!(
+                e.gap,
+                sparkles_owl::classify::Gap::Partial(why)
+                    if why == "another definition of the same datatype supersedes this one"
+            )),
+            "expected duplicate DatatypeDefinition Gap::Partial exclusion, got {:?}",
+            c.excluded.as_slice()
+        );
+        let page = ds
+            .ontology()
+            .kept_classification(
+                &req,
+                &KeptQuery {
+                    part: Part::Excluded,
+                    ..Default::default()
+                },
+                &QueryOptions::default(),
+            )
+            .unwrap()
+            .page
+            .unwrap();
+        (c.publication.id, page)
+    };
+
+    let ds2 = Dataset::open(dir.path()).unwrap();
+    let read = ds2
+        .ontology()
+        .kept_classification(
+            &req,
+            &KeptQuery {
+                part: Part::Excluded,
+                ..Default::default()
+            },
+            &QueryOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        read.status,
+        Status::Available,
+        "persisted classification with Gap::Partial exclusion must reload cleanly"
+    );
+    assert_eq!(read.result.unwrap().result_id, id1);
+    assert_eq!(
+        serde_json::to_value(read.page.unwrap()).unwrap(),
+        serde_json::to_value(excluded1).unwrap()
+    );
+}
+
+#[test]
+fn r1_p2_5_work_only_pool_with_caller_grant_does_not_double_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    let retained_bytes = {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&large_class_hierarchy_update(None, 2500))
+            .unwrap();
+        let c = ds
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+        assert!(c.retained());
+        ds.state()
+            .classify_cache
+            .lock()
+            .slot(false)
+            .entry
+            .as_ref()
+            .unwrap()
+            .retained_bytes as u64
+    };
+    assert!(
+        retained_bytes >= 512 * 1024,
+        "test ontology should exceed 512 KiB (got {retained_bytes})"
+    );
+
+    // Work-only pool sized strictly between 1x and 2x of the persisted publication.
+    let cap = retained_bytes + (retained_bytes / 2);
+    assert!(cap < retained_bytes * 2);
+    let pool = QueryPool::new(cap);
+    {
+        let ds = Dataset::open_with(
+            dir.path(),
+            DatasetOptions {
+                pool: Some(pool.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        {
+            let grant = Arc::new(pool.try_grant(cap).unwrap());
+            let r = ds
+                .ontology()
+                .kept_classification(
+                    &req,
+                    &KeptQuery::default(),
+                    &QueryOptions {
+                        grant: Some(grant),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(r.status, Status::Available);
+        }
+        let after = pool.domain_stats().work_reserved;
+        assert!(
+            after > 0 && after <= cap,
+            "work-only pool must retain publication credit once (after={after}, cap={cap})"
+        );
+    }
+    assert_eq!(
+        pool.domain_stats().work_reserved,
+        0,
+        "dropping Dataset must release all transferred work credit"
+    );
+}
+
+#[test]
+fn r1_p2_6_mismatched_scope_does_not_consume_reload_budget_and_stays_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let req_a = OntologyRequest {
+        graphs: vec![GraphRef::Named("urn:graphA".into())],
+        ..Default::default()
+    };
+    let req_b = OntologyRequest {
+        graphs: vec![GraphRef::Named("urn:graphB".into())],
+        ..Default::default()
+    };
+    let id_a = {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&large_class_hierarchy_update(Some("urn:graphA"), 2000))
+            .unwrap();
+        ds.update(&format!(
+            "{PREFIXES} INSERT DATA {{ GRAPH <urn:graphB> {{ :X a owl:Class . :Y a owl:Class ; rdfs:subClassOf :X . }} }}"
+        ))
+        .unwrap();
+        ds.ontology()
+            .classify(
+                &req_a,
+                &ClassifyRequest::default(),
+                &QueryOptions::default(),
+            )
+            .unwrap()
+            .publication
+            .id
+    };
+
+    // Reopen and query graph B under a tight memory budget (way below graph A's ~500 KiB).
+    let ds2 = Dataset::open(dir.path()).unwrap();
+    let tight = QueryOptions {
+        max_memory_bytes: Some(32 * 1024),
+        ..Default::default()
+    };
+    let b_status = ds2
+        .ontology()
+        .kept_classification(&req_b, &KeptQuery::default(), &tight)
+        .unwrap();
+    assert_eq!(
+        b_status.status,
+        Status::Unavailable,
+        "mismatched scope B must not decode A or trip A's memory budget"
+    );
+
+    // Later request matching persisted scope A still reloads cleanly!
+    let a_status = ds2
+        .ontology()
+        .kept_classification(&req_a, &KeptQuery::default(), &QueryOptions::default())
+        .unwrap();
+    assert_eq!(a_status.status, Status::Available);
+    assert_eq!(a_status.result.unwrap().result_id, id_a);
+}
+
+#[test]
+fn r1_p2_7_dl_query_on_other_scope_does_not_suppress_reload_of_persisted_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let req_a = OntologyRequest {
+        graphs: vec![GraphRef::Named("urn:scopeA".into())],
+        ..Default::default()
+    };
+    let req_b = OntologyRequest {
+        graphs: vec![GraphRef::Named("urn:scopeB".into())],
+        ..Default::default()
+    };
+    let id_a = {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&format!(
+            "{PREFIXES} INSERT DATA {{
+              GRAPH <urn:scopeA> {{ :A a owl:Class . :A1 a owl:Class ; rdfs:subClassOf :A . }}
+              GRAPH <urn:scopeB> {{ :B a owl:Class . :B1 a owl:Class ; rdfs:subClassOf :B . }}
+            }}"
+        ))
+        .unwrap();
+        ds.ontology()
+            .classify(
+                &req_a,
+                &ClassifyRequest::default(),
+                &QueryOptions::default(),
+            )
+            .unwrap()
+            .publication
+            .id
+    };
+
+    let ds2 = Dataset::open(dir.path()).unwrap();
+    let h2 = ds2.ontology();
+    let loaded_a = h2
+        .kept_classification(&req_a, &KeptQuery::default(), &QueryOptions::default())
+        .unwrap();
+    assert_eq!(loaded_a.status, Status::Available);
+    assert_eq!(loaded_a.result.unwrap().result_id, id_a);
+
+    // Class-answer DL Query on scope B takes a new flight and evicts scope A from memory.
+    let mut dlq = DlQueryRequest::new(ClassExpression::Class(Class::new("http://ex.org/B1")));
+    dlq.reasoning = DlReasoning::El;
+    dlq.answers.instances = false;
+    let dl_b = h2.dl_query(&req_b, &dlq, &QueryOptions::default()).unwrap();
+    assert!(
+        dl_b.superclasses
+            .unwrap()
+            .contains(&Class::new("http://ex.org/B"))
+    );
+
+    // Reading scope A by its original resultId on the SAME open dataset must reload from disk.
+    let reloaded_a = h2
+        .kept_classification(
+            &req_a,
+            &KeptQuery {
+                result_id: Some(id_a),
+                ..Default::default()
+            },
+            &QueryOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        reloaded_a.status,
+        Status::Available,
+        "DL Query on scope B must not mark slot Loaded without a publication and hide scope A's file"
+    );
+    assert_eq!(reloaded_a.result.unwrap().result_id, id_a);
+}
+
+#[test]
+fn r1_p2_8_retained_branch_handle_does_not_recreate_deleted_branch_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    let ds = Dataset::open(dir.path()).unwrap();
+    ds.update(&sample_ontology_update()).unwrap();
+    ds.create_branch("exp", &crate::branch::BranchOptions::default())
+        .unwrap();
+    let br = ds.branch("exp").unwrap();
+    let br_root = br.store().root().unwrap().to_path_buf();
+    assert!(br_root.is_dir());
+
+    // Delete the branch while retaining the branch handle `br`.
+    ds.delete_branch("exp", true).unwrap();
+    assert!(!br_root.exists(), "branch directory was removed");
+
+    // Running classification through the retained branch handle must not recreate `br_root`.
+    let _ = br
+        .ontology()
+        .classify(&req, &ClassifyRequest::default(), &QueryOptions::default());
+    assert!(
+        !br_root.exists(),
+        "classification on a deleted branch's retained handle must not recreate {}",
+        br_root.display()
+    );
+}
+
+#[test]
+fn r1_p2_10_semantic_taxonomy_corruption_and_varint_tenth_byte_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    ds.update(&format!("{PREFIXES} INSERT DATA {{ :A a owl:Class . }}"))
+        .unwrap();
+    let snap = ds.store().snapshot();
+    let slot = persist::SlotKey::terminology(false);
+    let slot_path = slot.path_in(dir.path());
+    std::fs::create_dir_all(slot_path.parent().unwrap()).unwrap();
+
+    let thing = sparkles_owl::vocab::OWL_THING;
+    let nothing = sparkles_owl::vocab::OWL_NOTHING;
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "empty ordinary node",
+            craft_v1_body(
+                &ds,
+                &snap,
+                &[],
+                &[
+                    (&[thing], &[], &[2]),
+                    (&[nothing], &[], &[]),
+                    (&[], &[0], &[]),
+                ],
+                &[],
+            ),
+        ),
+        (
+            "empty bottom node",
+            craft_v1_body(
+                &ds,
+                &snap,
+                &[],
+                &[(&[thing], &[], &[]), (&[], &[], &[])],
+                &[],
+            ),
+        ),
+        (
+            "unsorted node.classes",
+            craft_v1_body(
+                &ds,
+                &snap,
+                &[],
+                &[
+                    (&[thing], &[], &[2]),
+                    (&[nothing], &[], &[]),
+                    (&["http://ex.org/Z", "http://ex.org/A"], &[0], &[]),
+                ],
+                &[(2, 1), (2, 0)],
+            ),
+        ),
+        (
+            "missing ordinary class in lookup",
+            craft_v1_body(
+                &ds,
+                &snap,
+                &[],
+                &[
+                    (&[thing], &[], &[2]),
+                    (&[nothing], &[], &[]),
+                    (&["http://ex.org/A"], &[0], &[]),
+                ],
+                &[],
+            ),
+        ),
+        (
+            "non-reciprocal parent/child edges",
+            craft_v1_body(
+                &ds,
+                &snap,
+                &[],
+                &[
+                    (&[thing], &[], &[]),
+                    (&[nothing], &[], &[]),
+                    (&["http://ex.org/A"], &[0], &[]),
+                ],
+                &[(2, 0)],
+            ),
+        ),
+        (
+            "multi-node cycle",
+            craft_v1_body(
+                &ds,
+                &snap,
+                &[],
+                &[
+                    (&[thing], &[], &[]),
+                    (&[nothing], &[], &[]),
+                    (&["http://ex.org/A"], &[3], &[3]),
+                    (&["http://ex.org/B"], &[2], &[2]),
+                ],
+                &[(2, 0), (3, 0)],
+            ),
+        ),
+    ];
+
+    let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
+    for (label, body) in cases {
+        std::fs::write(&slot_path, wrap_spkclsf_v1(&body)).unwrap();
+        let res = persist::read_slot(
+            dir.path(),
+            slot,
+            ds.store().branch_id(),
+            &snap,
+            snap.commit,
+            &expected,
+            &QueryOptions::default(),
+            None,
+        );
+        assert!(
+            matches!(res, Err(Error::Corrupt(_))),
+            "case '{label}': expected Error::Corrupt, got {}",
+            match res {
+                Ok(_) => "Ok(...)".to_string(),
+                Err(e) => format!("Err({e:?})"),
+            }
+        );
+    }
+
+    // 7. 10th-byte LEB128 varint overflow (bits above bit 63 set: 9x 0x80 followed by 0x02).
+    // Place it in the `generation` string length varint right after `commit` (offset 16+16+16+8 = 56).
+    let bad_varint_body = craft_v1_body(
+        &ds,
+        &snap,
+        &[],
+        &[(&[thing], &[], &[]), (&[nothing], &[], &[])],
+        &[],
+    );
+    // Replace the `requested` varint (or `generation` length) with 9x 0x80 + 0x02 (= 0 after <<63 truncation!).
+    // Truncating 0x02 << 63 yields 0u64 in unfixed read_varint, which passes `read_count(1)`!
+    let mut overflow_body = Vec::new();
+    overflow_body.extend_from_slice(&bad_varint_body[..56]);
+    overflow_body.extend_from_slice(&[0x80; 9]);
+    overflow_body.push(0x02); // 10th byte with bit 1 set -> overflows u64, truncates to 0 if unchecked!
+    // Skip original generation length + generation bytes so the rest stays valid if unchecked:
+    let gen_len = snap.generation.name.len();
+    // Wait: if generation becomes "", pin check returns MismatchedPin (Ok) instead of Corrupt!
+    overflow_body.extend_from_slice(&bad_varint_body[56 + 1 + gen_len..]);
+    std::fs::write(&slot_path, wrap_spkclsf_v1(&overflow_body)).unwrap();
+    let res = persist::read_slot(
+        dir.path(),
+        slot,
+        ds.store().branch_id(),
+        &snap,
+        snap.commit,
+        &expected,
+        &QueryOptions::default(),
+        None,
+    );
+    assert!(
+        matches!(res, Err(Error::Corrupt(_))),
+        "10th-byte varint overflow (0x02 << 63) must return Error::Corrupt, got {}",
+        match res {
+            Ok(_) => "Ok(...)".to_string(),
+            Err(e) => format!("Err({e:?})"),
+        }
+    );
+    let _ = bad_varint_body.len();
+}
+
+#[test]
+fn r1_p2_11_dl_query_kept_parity_selective_answers_and_budget() {
+    use crate::handles::ontology::dl_query::DlAnswers;
+
+    // 1. Parity against `no_cache: true` baseline across consistent (ordinary, Thing, Nothing,
+    //    unsatisfiable, EL-only with exclusions) and inconsistent ontologies.
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&sample_ontology_update()).unwrap();
+        ds.ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+        ds.ontology()
+            .classify(
+                &req,
+                &ClassifyRequest {
+                    el_only: true,
+                    ..Default::default()
+                },
+                &QueryOptions::default(),
+            )
+            .unwrap();
+    }
+    let ds2 = Dataset::open(dir.path()).unwrap();
+    let h2 = ds2.ontology();
+    let no_cache = QueryOptions {
+        no_cache: true,
+        ..Default::default()
+    };
+    for el_only in [false, true] {
+        for class_iri in [
+            "http://ex.org/Dog",
+            sparkles_owl::vocab::OWL_THING,
+            sparkles_owl::vocab::OWL_NOTHING,
+            "http://ex.org/Bad",
+        ] {
+            let mut q = DlQueryRequest::new(ClassExpression::Class(Class::new(class_iri)));
+            q.reasoning = DlReasoning::El;
+            q.el_only = el_only;
+            q.answers.instances = false;
+            let kept_ans = h2.dl_query(&req, &q, &QueryOptions::default()).unwrap();
+            let base_ans = h2.dl_query(&req, &q, &no_cache).unwrap();
+            assert_eq!(
+                kept_ans.consistent, base_ans.consistent,
+                "el={el_only} {class_iri}"
+            );
+            assert_eq!(
+                kept_ans.satisfiable, base_ans.satisfiable,
+                "el={el_only} {class_iri}"
+            );
+            assert_eq!(
+                kept_ans.equivalents, base_ans.equivalents,
+                "el={el_only} {class_iri}"
+            );
+            assert_eq!(
+                kept_ans.superclasses, base_ans.superclasses,
+                "el={el_only} {class_iri}"
+            );
+            assert_eq!(
+                kept_ans.direct_superclasses, base_ans.direct_superclasses,
+                "el={el_only} {class_iri}"
+            );
+            assert_eq!(
+                kept_ans.subclasses, base_ans.subclasses,
+                "el={el_only} {class_iri}"
+            );
+            assert_eq!(
+                kept_ans.direct_subclasses, base_ans.direct_subclasses,
+                "el={el_only} {class_iri}"
+            );
+            assert_eq!(
+                kept_ans.reasoning.complete, base_ans.reasoning.complete,
+                "el={el_only} {class_iri}"
+            );
+            assert_eq!(
+                kept_ans.reasoning.gaps, base_ans.reasoning.gaps,
+                "el={el_only} {class_iri}"
+            );
+        }
+    }
+
+    // Inconsistent ontology parity.
+    let dir_inc = tempfile::tempdir().unwrap();
+    {
+        let ds = Dataset::open(dir_inc.path()).unwrap();
+        ds.update(&format!(
+            "{PREFIXES} INSERT DATA {{
+              :o a owl:Ontology .
+              :A a owl:Class ; owl:equivalentClass owl:Thing ; rdfs:subClassOf owl:Nothing .
+            }}"
+        ))
+        .unwrap();
+        ds.ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+    }
+    {
+        let ds2 = Dataset::open(dir_inc.path()).unwrap();
+        let h2 = ds2.ontology();
+        let mut q = DlQueryRequest::new(ClassExpression::Class(Class::new("http://ex.org/A")));
+        q.reasoning = DlReasoning::El;
+        q.answers.instances = false;
+        let kept_ans = h2.dl_query(&req, &q, &QueryOptions::default()).unwrap();
+        let base_ans = h2.dl_query(&req, &q, &no_cache).unwrap();
+        assert_eq!(kept_ans.consistent, Some(false));
+        assert_eq!(kept_ans.consistent, base_ans.consistent);
+        assert_eq!(kept_ans.satisfiable, base_ans.satisfiable);
+        assert_eq!(kept_ans.equivalents, base_ans.equivalents);
+        assert_eq!(kept_ans.superclasses, base_ans.superclasses);
+        assert_eq!(kept_ans.subclasses, base_ans.subclasses);
+    }
+
+    // 2. Selective answers on a warm kept taxonomy must skip unrequested descendant walks.
+    let dir_big = tempfile::tempdir().unwrap();
+    let ds_big = Dataset::open(dir_big.path()).unwrap();
+    ds_big
+        .update(&large_class_hierarchy_update(None, 800))
+        .unwrap();
+    ds_big
+        .ontology()
+        .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+        .unwrap();
+
+    // Open ontology once so we test `dl_query_opened` directly under a tight memory budget
+    // that fits `direct_superclasses` (empty for owl:Thing!) but cannot fit 800 descendants.
+    let opened = ds_big
+        .ontology()
+        .open(&req, &QueryOptions::default())
+        .unwrap();
+    let mut q_direct = DlQueryRequest::new(ClassExpression::Class(Class::thing()));
+    q_direct.reasoning = DlReasoning::El;
+    q_direct.answers = DlAnswers {
+        equivalents: false,
+        superclasses: false,
+        direct_superclasses: true,
+        subclasses: false,
+        direct_subclasses: false,
+        instances: false,
+    };
+    let tight = QueryOptions {
+        max_memory_bytes: Some(16 * 1024),
+        ..Default::default()
+    };
+    let ans_direct = ds_big
+        .ontology()
+        .dl_query_opened(opened, &req, &q_direct, &tight)
+        .unwrap();
+    assert_eq!(ans_direct.direct_superclasses, Some(Vec::new()));
+
+    // Requesting all 800 subclasses under the same tight 16 KiB budget must fail with BudgetExceeded.
+    let opened2 = ds_big
+        .ontology()
+        .open(&req, &QueryOptions::default())
+        .unwrap();
+    let mut q_sub = DlQueryRequest::new(ClassExpression::Class(Class::thing()));
+    q_sub.reasoning = DlReasoning::El;
+    q_sub.answers = DlAnswers {
+        equivalents: false,
+        superclasses: false,
+        direct_superclasses: false,
+        subclasses: true,
+        direct_subclasses: false,
+        instances: false,
+    };
+    let err = match ds_big
+        .ontology()
+        .dl_query_opened(opened2, &req, &q_sub, &tight)
+    {
+        Err(e) => e,
+        Ok(_) => panic!("expected BudgetExceeded for 800 subclasses under 16 KiB budget"),
+    };
+    assert!(matches!(err, Error::BudgetExceeded(_)), "{err:?}");
+}
+
+#[test]
+fn r1_p2_12_sidecar_write_respects_dataset_quota_and_disk_reserve() {
+    let req = OntologyRequest::default();
+
+    // 1. Dataset quota with headroom for small RDF writes but not the ~35 KiB sidecar.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let ds = Dataset::open(dir.path()).unwrap();
+            ds.update(&large_class_hierarchy_update(None, 500)).unwrap();
+            // Create `quota.json` before reopening so background compaction/setup is settled.
+            ds.store().set_quota(Some(u64::MAX)).unwrap();
+        }
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.store().invalidate_quota();
+        let used_before = ds.store().quota().used_bytes;
+        let quota_limit = used_before + 8192;
+        ds.store().set_quota(Some(quota_limit)).unwrap();
+
+        let c = ds
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+        assert!(
+            c.retained(),
+            "classification still succeeds in memory when sidecar does not fit quota"
+        );
+        let slot_path = persist::SlotKey::terminology(false).path_in(dir.path());
+        assert!(
+            !slot_path.exists(),
+            "sidecar file must not be written when it exceeds dataset quota"
+        );
+        let used_after = ds.store().quota().used_bytes;
+        assert!(
+            used_after <= quota_limit,
+            "dataset disk usage must remain within quota (used_after={used_after}, quota_limit={quota_limit}, used_before={used_before})"
+        );
+        // Unrelated small RDF write still fits within the remaining quota headroom.
+        ds.update(&format!(
+            "{PREFIXES} INSERT DATA {{ :Extra a owl:Class . }}"
+        ))
+        .unwrap();
+    }
+
+    // 2. Free-space reserve refusal preserves the in-memory classification without writing sidecar.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open_with(
+            dir.path(),
+            DatasetOptions {
+                store: StoreOptions {
+                    min_free_disk_bytes: Some(u64::MAX / 2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Open without reserve first to load data, then reopen with reserve.
+        drop(ds);
+        {
+            let ds_init = Dataset::open(dir.path()).unwrap();
+            ds_init.update(&sample_ontology_update()).unwrap();
+        }
+        let ds = Dataset::open_with(
+            dir.path(),
+            DatasetOptions {
+                store: StoreOptions {
+                    min_free_disk_bytes: Some(u64::MAX / 2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c = ds
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+        assert!(c.retained());
+        assert!(
+            !persist::SlotKey::terminology(false)
+                .path_in(dir.path())
+                .exists(),
+            "sidecar file must not be written when min_free_disk_bytes reserve cannot be satisfied"
+        );
+    }
+}
+
+#[test]
+fn r1_neon_p2_1_classify_kept_enforces_snapshot_pin_uniformly() {
+    use crate::history::At;
+
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    let commit1 = {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&format!("{PREFIXES} INSERT DATA {{ :A a owl:Class . }}"))
+            .unwrap();
+        let c1 = ds
+            .ontology()
+            .classify(&req, &ClassifyRequest::default(), &QueryOptions::default())
+            .unwrap();
+        let commit1 = c1.publication.source.commit;
+        // Advance to commit 2 without classifying commit 2 so persisted file stays at commit 1.
+        ds.update(&format!("{PREFIXES} INSERT DATA {{ :B a owl:Class . }}"))
+            .unwrap();
+        commit1
+    };
+
+    // Tamper `quad_count` in the persisted commit-1 file (recomputing valid SHA-256).
+    let slot_path = persist::SlotKey::terminology(false).path_in(dir.path());
+    let raw = std::fs::read(&slot_path).unwrap();
+    let mut body = raw[52..].to_vec();
+    // Offset of generation length is 56 (16+16+16+8); skip varint + generation bytes to reach quad_count.
+    let gen_len = body[56] as usize;
+    let quad_count_off = 56 + 1 + gen_len;
+    let old_qc = u64::from_le_bytes(body[quad_count_off..quad_count_off + 8].try_into().unwrap());
+    body[quad_count_off..quad_count_off + 8].copy_from_slice(&(old_qc + 99).to_le_bytes());
+    std::fs::write(&slot_path, wrap_spkclsf_v1(&body)).unwrap();
+
+    // Reopen at head (commit 2): head read loads the commit-1 file (skipping quad_count check
+    // because commit 1 != head). Then `classify` at `At::Commit(commit1)` MUST reject the
+    // mismatched quad_count rather than reusing it!
+    let ds2 = Dataset::open(dir.path()).unwrap();
+    let head_read = ds2
+        .ontology()
+        .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
+        .unwrap();
+    assert_eq!(head_read.status, Status::Mismatch);
+    assert_eq!(head_read.stale_commit, Some(commit1));
+
+    let req_c1 = OntologyRequest {
+        at: Some(At::Commit(commit1)),
+        ..Default::default()
+    };
+    let c = ds2
+        .ontology()
+        .classify(
+            &req_c1,
+            &ClassifyRequest {
+                assertions: false,
+                ..Default::default()
+            },
+            &QueryOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        !c.reused,
+        "classify at At::Commit({commit1}) must enforce SnapshotPin quad_count and not reuse tampered publication"
+    );
 }

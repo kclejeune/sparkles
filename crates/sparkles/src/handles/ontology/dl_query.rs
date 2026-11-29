@@ -384,10 +384,12 @@ fn is_query_axiom(k: &AxiomKind) -> bool {
 
 /// Answer a named-class DL query directly from a kept classification's taxonomy without
 /// re-saturating (used when a kept publication is already in memory or reloaded after a
-/// restart).
+/// restart). Computes only the lists requested by `answers`, pre-admitting exclusions and
+/// polling/charging cooperatively inside ancestor and descendant traversals.
 fn describe_from_kept(
     p: &super::kept::KeptClassification,
     class: &Class,
+    answers: &DlAnswers,
     work: &Working,
     opts: &QueryOptions,
 ) -> Result<(bool, Description, Vec<Excluded>)> {
@@ -395,19 +397,42 @@ fn describe_from_kept(
     check(opts)?;
     let t = &p.classification.taxonomy;
     let node_id = t.node_of(class).expect("validated class presence");
-    let excluded: Vec<Excluded> = p
-        .excluded
-        .iter()
-        .filter(|e| {
-            !matches!(
-                &e.gap,
-                Gap::Outside { rule, .. } if rule == sparkles_owl::classify::NOT_READ
-            )
-        })
-        .cloned()
-        .collect();
-    work.lock()
-        .grow(sparkles_owl::classify::excluded_copy_bytes(&excluded) as u64)?;
+
+    let mut excluded_count = 0usize;
+    let mut excluded_bytes = 0usize;
+    for (i, e) in p.excluded.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            check(opts)?;
+        }
+        if matches!(
+            &e.gap,
+            Gap::Outside { rule, .. } if rule == sparkles_owl::classify::NOT_READ
+        ) {
+            continue;
+        }
+        excluded_count += 1;
+        excluded_bytes = excluded_bytes.saturating_add(
+            sparkles_owl::classify::excluded_slice_copy_bytes(std::slice::from_ref(e)),
+        );
+    }
+    let excluded_charge = excluded_count
+        .saturating_mul(std::mem::size_of::<Excluded>())
+        .saturating_add(excluded_bytes);
+    work.lock().grow(excluded_charge as u64)?;
+    let mut excluded = Vec::with_capacity(excluded_count);
+    for (i, e) in p.excluded.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            check(opts)?;
+        }
+        if matches!(
+            &e.gap,
+            Gap::Outside { rule, .. } if rule == sparkles_owl::classify::NOT_READ
+        ) {
+            continue;
+        }
+        excluded.push(e.clone());
+    }
+
     let collect_nodes = |ids: &[usize]| -> Result<Vec<Class>> {
         let mut out = Vec::new();
         let mut steps = 0usize;
@@ -426,7 +451,11 @@ fn describe_from_kept(
         Ok(out)
     };
     if !p.classification.consistent || node_id == BOTTOM_NODE {
-        let equivalents = collect_nodes(&[BOTTOM_NODE])?;
+        let equivalents = if answers.equivalents {
+            collect_nodes(&[BOTTOM_NODE])?
+        } else {
+            Vec::new()
+        };
         return Ok((
             p.classification.consistent,
             Description {
@@ -438,13 +467,65 @@ fn describe_from_kept(
         ));
     }
     let node = t.node(node_id);
-    let equivalents = collect_nodes(&[node_id])?;
-    let direct_superclasses = collect_nodes(&node.parents)?;
-    let ancestors = t.ancestors(node_id);
-    let superclasses = collect_nodes(&ancestors)?;
-    let direct_subclasses = collect_nodes(&node.children)?;
-    let descendants = t.descendants(node_id);
-    let subclasses = collect_nodes(&descendants)?;
+    let equivalents = if answers.equivalents {
+        collect_nodes(&[node_id])?
+    } else {
+        Vec::new()
+    };
+    let direct_superclasses = if answers.direct_superclasses {
+        collect_nodes(&node.parents)?
+    } else {
+        Vec::new()
+    };
+    let superclasses = if answers.superclasses {
+        let mut scratch = 0u64;
+        let ancestors = t.ancestors_checked(
+            node_id,
+            || check(opts),
+            |bytes| {
+                work.lock().grow(bytes)?;
+                scratch = scratch.saturating_add(bytes);
+                Ok(())
+            },
+        )?;
+        let res = collect_nodes(&ancestors);
+        drop(ancestors);
+        if scratch > 0 {
+            let mut w = work.lock();
+            let now = w.bytes();
+            w.shrink_to(now.saturating_sub(scratch));
+        }
+        res?
+    } else {
+        Vec::new()
+    };
+    let direct_subclasses = if answers.direct_subclasses {
+        collect_nodes(&node.children)?
+    } else {
+        Vec::new()
+    };
+    let subclasses = if answers.subclasses {
+        let mut scratch = 0u64;
+        let descendants = t.descendants_checked(
+            node_id,
+            || check(opts),
+            |bytes| {
+                work.lock().grow(bytes)?;
+                scratch = scratch.saturating_add(bytes);
+                Ok(())
+            },
+        )?;
+        let res = collect_nodes(&descendants);
+        drop(descendants);
+        if scratch > 0 {
+            let mut w = work.lock();
+            let now = w.bytes();
+            w.shrink_to(now.saturating_sub(scratch));
+        }
+        res?
+    } else {
+        Vec::new()
+    };
     Ok((
         true,
         Description {
@@ -879,9 +960,11 @@ impl Ontologies {
         if q.answers.classes() {
             let keepable = self.can_keep(o, opts) && opts.graphs.is_none() && o.snapshot.cacheable;
             if keepable {
+                let expected = super::kept::InputKey::of(self, req, &o.snapshot);
                 self.ensure_kept_loaded(
                     &o.snapshot,
                     super::kept::SlotKey::terminology(q.el_only),
+                    &expected,
                     opts,
                 )?;
             }
@@ -891,10 +974,11 @@ impl Ontologies {
                 && p.classification.complete_for_taken
                 && p.classification.taxonomy.node_of(class).is_some()
             {
-                Some(describe_from_kept(&p, class, &work, opts)?)
+                Some(describe_from_kept(&p, class, &q.answers, &work, opts)?)
             } else {
                 None
             };
+            let used_taxonomy = from_taxonomy.is_some();
             let keep = keepable && self.may_replace_kept(&o.snapshot);
             // the kept saturation reads the defining axiom beside the ontology's, and
             // the next run over it lets the axiom go. A pinned run that the head passed
@@ -955,7 +1039,13 @@ impl Ontologies {
             .flat_map(|classes| classes.iter())
             .map(|class| 48 + class.as_str().len())
             .sum::<usize>();
-            work.lock().grow(retained as u64)?;
+            if used_taxonomy {
+                // `describe_from_kept` already charged `excluded` and the returned class
+                // lists to `work`; cover the final retained total without double-charging.
+                work.lock().cover(retained as u64)?;
+            } else {
+                work.lock().grow(retained as u64)?;
+            }
             answer.reasoning.gaps = gaps_of(&excluded);
             answer.reasoning.complete = excluded.is_empty();
             let a = &q.answers;

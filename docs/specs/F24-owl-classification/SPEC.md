@@ -79,10 +79,12 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 Item 1495 persists kept classifications across restarts under
 `<store-root>/kept-classification/` using version 1 of the binary `SPKCLSF` format
-registered in `crates/sparkles-core/src/formats.rs` as `KEPT_CLASSIFICATION`. Each
-dataset store or branch keeps up to four independent slot files keyed by
-`(assertions, el_only)`: `terminology-default.bin`, `terminology-el-only.bin`,
-`assertions-default.bin` and `assertions-el-only.bin`. Writes stream through a SHA-256
+registered in `crates/sparkles-core/src/formats.rs` as `KEPT_CLASSIFICATION`. The format
+reserves four slot file names keyed by `(assertions, el_only)`: `terminology-default.bin`,
+`terminology-el-only.bin`, `assertions-default.bin` and `assertions-el-only.bin`. The
+current implementation publishes and reloads the two terminology slots (including default
+runs whose assertions add no logical content), while the two `assertions-*` slot names are
+reserved for roadmap item 590. Writes stream through a SHA-256
 hasher into a sibling temporary file, sync the file, atomically rename it into place and
 sync the directory, refusing to overwrite any existing file whose format version the
 reader does not recognize.

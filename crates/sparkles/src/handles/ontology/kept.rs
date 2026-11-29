@@ -404,6 +404,19 @@ impl KeptClassification {
         self.admit_retention_result(opts, pool).is_ok()
     }
 
+    /// Release any caller-owned memory lease before sealing into an unpooled dataset cache.
+    pub(super) fn clear_memory(&mut self) {
+        self.memory = None;
+    }
+
+    /// Whether this publication's pinned snapshot invariants (`quad_count` and `dvocab_len`
+    /// floor) are consistent with `snap` when both refer to the same commit.
+    pub(super) fn matches_snapshot(&self, snap: &Snapshot) -> bool {
+        self.pin.quad_count == snap.len()
+            && (self.pin.generation != snap.generation.name
+                || snap.dvocab_len >= self.pin.dvocab_len)
+    }
+
     pub(super) fn seal(mut self) -> Arc<Self> {
         let memory = self
             .memory
@@ -443,6 +456,9 @@ pub(super) enum DiskState {
     Absent,
     /// Checked against the named generation and found pinned to another generation.
     MismatchedGen(String),
+    /// Checked against the named generation and found to hold a different `InputKey`
+    /// scope (retryable when a later request asks for that persisted scope).
+    ScopeChecked { generation: String, input: InputKey },
     /// Loaded from disk or populated by a live classification in this process.
     Loaded,
 }
@@ -581,8 +597,10 @@ impl<'a> KeptFlight<'a> {
             let old_entry = std::mem::replace(&mut slot.entry, entry);
             let old_result = std::mem::replace(&mut slot.publication, publication);
             let old_active = slot.active.take();
-            if keep {
+            if slot.publication.is_some() {
                 slot.disk_state = DiskState::Loaded;
+            } else if matches!(slot.disk_state, DiskState::Loaded) {
+                slot.disk_state = DiskState::Unchecked;
             }
             (old_entry, old_result, old_active, other_retired)
         };
@@ -599,11 +617,13 @@ impl Drop for KeptFlight<'_> {
             let mut cache = self.state.classify_cache.lock();
             let slot = cache.slot_mut(self.el_only);
             if slot.active.as_ref().is_some_and(|a| a.token == self.token) {
-                (
-                    slot.entry.take(),
-                    slot.publication.take(),
-                    slot.active.take(),
-                )
+                let entry = slot.entry.take();
+                let publication = slot.publication.take();
+                let active = slot.active.take();
+                if matches!(slot.disk_state, DiskState::Loaded) {
+                    slot.disk_state = DiskState::Unchecked;
+                }
+                (entry, publication, active)
             } else {
                 (None, None, None)
             }
@@ -911,6 +931,7 @@ impl Ontologies {
         &self,
         snapshot: &Snapshot,
         slot_key: SlotKey,
+        expected_input: &InputKey,
         opts: &QueryOptions,
     ) -> Result<()> {
         if opts.graphs.is_some() || !snapshot.cacheable {
@@ -924,11 +945,19 @@ impl Ontologies {
                 false
             } else {
                 match &slot.disk_state {
-                    DiskState::Absent | DiskState::Loaded => false,
+                    DiskState::Absent => false,
                     DiskState::MismatchedGen(gen_name) if gen_name == &snapshot.generation.name => {
                         false
                     }
-                    DiskState::Unchecked | DiskState::MismatchedGen(_) => {
+                    DiskState::ScopeChecked { generation, input }
+                        if generation == &snapshot.generation.name && input != expected_input =>
+                    {
+                        false
+                    }
+                    DiskState::Unchecked
+                    | DiskState::Loaded
+                    | DiskState::MismatchedGen(_)
+                    | DiskState::ScopeChecked { .. } => {
                         if self.ds.store().root().is_none() {
                             slot.disk_state = DiskState::Absent;
                             false
@@ -945,40 +974,57 @@ impl Ontologies {
         let Some(root) = self.ds.store().root() else {
             return Ok(());
         };
-        let _reload = loop {
-            if let Some(g) = state.classify_reload[slot_key.index()]
-                .try_lock_for(std::time::Duration::from_millis(20))
-            {
-                break g;
-            }
+        // Acquire and drop `classify_reload[slot]` inside `with_deferred_release_wakes` so
+        // any pool wake triggered when dropping credit on an error or eviction runs only
+        // after the reload mutex is unlocked.
+        sparkles_core::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+            let _reload = loop {
+                if let Some(g) = state.classify_reload[slot_key.index()]
+                    .try_lock_for(std::time::Duration::from_millis(20))
+                {
+                    break g;
+                }
+                check(opts)?;
+            };
             check(opts)?;
-        };
-        check(opts)?;
-        // Double-check after acquiring the per-slot reload lock.
-        {
-            let cache = state.classify_cache.lock();
-            let slot = cache.slot_for(slot_key);
-            if slot.publication.is_some() || slot.active.is_some() {
-                return Ok(());
-            }
-            match &slot.disk_state {
-                DiskState::Absent | DiskState::Loaded => return Ok(()),
-                DiskState::MismatchedGen(gen_name) if gen_name == &snapshot.generation.name => {
+            // Double-check after acquiring the per-slot reload lock.
+            {
+                let cache = state.classify_cache.lock();
+                let slot = cache.slot_for(slot_key);
+                if slot.publication.is_some() || slot.active.is_some() {
                     return Ok(());
                 }
-                DiskState::Unchecked | DiskState::MismatchedGen(_) => {}
+                match &slot.disk_state {
+                    DiskState::Absent => return Ok(()),
+                    DiskState::MismatchedGen(gen_name) if gen_name == &snapshot.generation.name => {
+                        return Ok(());
+                    }
+                    DiskState::ScopeChecked { generation, input }
+                        if generation == &snapshot.generation.name && input != expected_input =>
+                    {
+                        return Ok(());
+                    }
+                    DiskState::Unchecked
+                    | DiskState::Loaded
+                    | DiskState::MismatchedGen(_)
+                    | DiskState::ScopeChecked { .. } => {}
+                }
             }
-        }
 
-        let pool = self.ds.pool();
-        let head_commit = self.ds.store().snapshot().commit;
-        sparkles_core::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+            let pool = self.ds.pool();
+            let head_commit = self.ds.store().snapshot().commit;
+            let same_work_only_grant = opts.grant.as_ref().filter(|g| {
+                pool.is_some_and(|p| {
+                    p.domain_stats().retained_capacity == 0 && Arc::ptr_eq(g.pool(), p)
+                })
+            });
             match persist::read_slot(
                 root,
                 slot_key,
                 self.ds.store().branch_id(),
                 snapshot,
                 head_commit,
+                expected_input,
                 opts,
                 pool,
             ) {
@@ -999,12 +1045,18 @@ impl Ontologies {
                     }
                     Ok(())
                 }
-                Ok(LoadOutcome::Loaded(mut p)) => {
-                    // When decoding charged a caller grant or work pool instead of the
-                    // dataset's cache parent directly, acquire independent cache credit.
-                    if opts.grant.is_some() || opts.pool.is_some() {
-                        p.admit_retention_result(opts, pool)?;
+                Ok(LoadOutcome::MismatchedScope(persisted_input)) => {
+                    let mut cache = state.classify_cache.lock();
+                    let slot = cache.slot_for_mut(slot_key);
+                    if slot.publication.is_none() && slot.active.is_none() {
+                        slot.disk_state = DiskState::ScopeChecked {
+                            generation: snapshot.generation.name.clone(),
+                            input: persisted_input,
+                        };
                     }
+                    Ok(())
+                }
+                Ok(LoadOutcome::Loaded(mut p)) => {
                     let mut entry = CacheEntry::new(p.source.input.clone(), p.source.el_only);
                     let entry_aux = entry_aux_bytes(&entry);
                     let pub_bytes = p
@@ -1020,7 +1072,23 @@ impl Ontologies {
                             requested: total as u64,
                         }));
                     }
-                    entry.admit_retention_bytes_result(pool, entry_aux as u64)?;
+                    if let Some(grant) = same_work_only_grant {
+                        // `read_slot` already charged `p` through `grant.report_memory_parent()`,
+                        // transferring work ownership without double-reserving the pool.
+                        entry.admit_retention_bytes_from_grant(grant, entry_aux as u64)?;
+                    } else {
+                        if opts.grant.is_some() || opts.pool.is_some() {
+                            if pool.is_some() {
+                                // Acquire independent dataset cache credit before returning caller credit.
+                                p.admit_retention_result(opts, pool)?;
+                            } else {
+                                // Unpooled dataset: decode already enforced the caller's budget;
+                                // release the caller lease so the cache never pins a PoolGrant.
+                                p.clear_memory();
+                            }
+                        }
+                        entry.admit_retention_bytes_result(pool, entry_aux as u64)?;
+                    }
                     entry.retained_bytes = total;
                     let sealed = p.seal();
                     entry.result = Some(sealed.clone());
@@ -1089,7 +1157,8 @@ impl Ontologies {
         if snapshot.commit != commit {
             return Ok(false);
         }
-        self.ensure_kept_loaded(&snapshot, SlotKey::terminology(el_only), &opts)?;
+        let expected = InputKey::of(self, &pinned_req, &snapshot);
+        self.ensure_kept_loaded(&snapshot, SlotKey::terminology(el_only), &expected, &opts)?;
         let (_, selected) = self.kept_select(&pinned_req, &snapshot, &opts, None, el_only);
         Ok(selected.is_some_and(|p| {
             p.source.commit == commit && (p.source.assertions || p.assertions_add_nothing)
@@ -1107,7 +1176,13 @@ impl Ontologies {
         query.validate_for(req, self.pinned.is_some())?;
         let (snapshot, opts) = self.state(req, opts)?;
         check(&opts)?;
-        self.ensure_kept_loaded(&snapshot, SlotKey::terminology(query.el_only), &opts)?;
+        let expected = InputKey::of(self, req, &snapshot);
+        self.ensure_kept_loaded(
+            &snapshot,
+            SlotKey::terminology(query.el_only),
+            &expected,
+            &opts,
+        )?;
         let (mut reply, selected) =
             self.kept_select(req, &snapshot, &opts, query.result_id, query.el_only);
         let Some(p) = selected else {
@@ -1149,10 +1224,7 @@ impl Ontologies {
         let publication = publication.filter(|p| {
             p.source.input == key
                 && p.source.el_only == el_only
-                && (p.source.commit != snapshot.commit
-                    || (p.pin.quad_count == snapshot.len()
-                        && (p.pin.generation != snapshot.generation.name
-                            || snapshot.dvocab_len >= p.pin.dvocab_len)))
+                && (p.source.commit != snapshot.commit || p.matches_snapshot(snapshot))
         });
         let active =
             active.filter(|a| a.key == key && a.el_only == el_only && a.commit == snapshot.commit);
@@ -1240,7 +1312,13 @@ impl Ontologies {
         opts: &QueryOptions,
     ) -> Result<KeptEntityRead> {
         check(opts)?;
-        self.ensure_kept_loaded(snapshot, SlotKey::terminology(query.el_only), opts)?;
+        let expected = InputKey::of(self, req, snapshot);
+        self.ensure_kept_loaded(
+            snapshot,
+            SlotKey::terminology(query.el_only),
+            &expected,
+            opts,
+        )?;
         let (mut read, selected) =
             self.kept_select(req, snapshot, opts, query.result_id, query.el_only);
         let mut answer = KeptEntityRead {
@@ -1289,7 +1367,13 @@ impl Ontologies {
         query.validate_for(req, self.pinned.is_some())?;
         let (snapshot, opts) = self.state(req, opts)?;
         check(&opts)?;
-        self.ensure_kept_loaded(&snapshot, SlotKey::terminology(query.el_only), &opts)?;
+        let expected = InputKey::of(self, req, &snapshot);
+        self.ensure_kept_loaded(
+            &snapshot,
+            SlotKey::terminology(query.el_only),
+            &expected,
+            &opts,
+        )?;
         let (read, selected) =
             self.kept_select(req, &snapshot, &opts, query.result_id, query.el_only);
         let mut answer = KeptAxioms {

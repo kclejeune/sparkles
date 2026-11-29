@@ -718,8 +718,9 @@ Every round of all three ontologies checked exact parity of the result identifie
 content fingerprint, inferred-axiom count and complete taxonomy between the cold run and
 the reloaded dataset, and all checks passed. Reloading a kept read skips RDF graph
 extraction and saturation and completes in 15.7 ms to 110.6 ms across 52k to 370k classes,
-including full SHA-256 integrity verification, memory-pool admission and structural taxonomy
-validation. A direct `classify` call after a restart still opens the ontology to populate
+including full SHA-256 integrity verification, local memory-budget admission checks and
+structural taxonomy validation (the benchmark opens each dataset with default unpooled
+options rather than a shared `QueryPool`). A direct `classify` call after a restart still opens the ontology to populate
 `Classified`, then reuses the reloaded taxonomy without running saturation, coverage or
 disk persistence. The [kept-classification restart record](runs/2026-11-29-kept-restart-atlas-1900f74c/record.json)
 holds the host metadata, binary and input hashes and every round's timings.

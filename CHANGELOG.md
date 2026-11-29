@@ -8,8 +8,11 @@ Persistent datasets now persist their kept OWL classifications across restarts u
 `<store-root>/kept-classification/` in version 1 of the `SPKCLSF` binary format
 (`kept-classification` in `crates/sparkles-core/src/formats.rs`, roadmap item 1495).
 Writes stream through a SHA-256 digest into a temporary file, sync and rename atomically
-into place, and refuse to overwrite files carrying an unknown format version. Each slot
-is keyed by `(assertions, el_only)` and pinned to dataset family UUID, bound store or
+into place, and refuse to overwrite files carrying an unknown format version. The format
+reserves four `(assertions, el_only)` slot names; the current implementation publishes and
+reloads the two terminology slots (including default runs whose assertions add no logical
+content), while the two `assertions-*` slots are reserved for roadmap item 590. Each slot
+is pinned to dataset family UUID, bound store or
 branch UUID, generation name, commit sequence, quad count, delta vocabulary length floor
 and normalized input scope. After a restart, kept reads, named-class DL queries and
 `classify` calls reload the persisted snapshot lazily under caller memory limits or the
