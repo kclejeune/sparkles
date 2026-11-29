@@ -226,6 +226,9 @@ pub struct DatasetState {
     /// held while a kept classification runs, so that one runs at a time
     #[cfg(feature = "ontology")]
     pub classify_flight: Mutex<()>,
+    /// serializes lazy disk reloads of each `(assertions, el_only)` persisted kept slot
+    #[cfg(feature = "ontology")]
+    pub(crate) classify_reload: [Mutex<()>; 4],
     /// the entity index of the ontology search, built at the first search and kept up
     /// to date from each commit's changes
     #[cfg(feature = "ontology")]
@@ -738,6 +741,8 @@ impl Dataset {
             classify_cache: Mutex::new(Default::default()),
             #[cfg(feature = "ontology")]
             classify_flight: Mutex::new(()),
+            #[cfg(feature = "ontology")]
+            classify_reload: std::array::from_fn(|_| Mutex::new(())),
             #[cfg(feature = "ontology")]
             entity_search: Default::default(),
             objects_cache: Mutex::new(ObjectsCache::default()),

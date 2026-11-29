@@ -380,6 +380,7 @@ fn retention_counts_auxiliary_bytes_once_and_taxonomy_eviction_releases_owners()
         let mut fake = KeptClassification {
             id: p.id,
             source: p.source.clone(),
+            pin: p.pin.clone(),
             classification: p.classification.clone(),
             excluded: p.excluded.clone(),
             content_fingerprint: p.content_fingerprint.clone(),

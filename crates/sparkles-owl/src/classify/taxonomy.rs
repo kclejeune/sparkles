@@ -55,6 +55,140 @@ impl Taxonomy {
         self.memory = memory;
     }
 
+    /// The sorted IRI lookup table `(node_index, class_index_in_node)` for persistence.
+    #[doc(hidden)]
+    pub fn lookup_entries(&self) -> &[(u32, u32)] {
+        &self.at
+    }
+
+    /// Estimated retained heap bytes of this taxonomy's nodes, class IRIs, links and
+    /// lookup table.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Taxonomy>()
+            .saturating_add(
+                self.nodes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Node>()),
+            )
+            .saturating_add(
+                self.at
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            );
+        for node in &self.nodes {
+            bytes = bytes
+                .saturating_add(
+                    node.classes
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Class>()),
+                )
+                .saturating_add(
+                    node.classes
+                        .iter()
+                        .map(|c| c.as_str().len())
+                        .fold(0usize, usize::saturating_add),
+                )
+                .saturating_add(
+                    node.parents
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<usize>()),
+                )
+                .saturating_add(
+                    node.children
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<usize>()),
+                );
+        }
+        bytes
+    }
+
+    /// Reconstruct a [`Taxonomy`] from persisted nodes and lookup entries, checking every
+    /// structural invariant that callers rely on while polling `poll` cooperatively.
+    #[doc(hidden)]
+    pub fn from_parts_checked<E>(
+        nodes: Vec<Node>,
+        at: Vec<(u32, u32)>,
+        mut poll: impl FnMut() -> Result<(), E>,
+    ) -> Result<Result<Self, String>, E> {
+        if nodes.len() < 2 {
+            return Ok(Err("taxonomy must have top and bottom nodes".into()));
+        }
+        if nodes.len() > u32::MAX as usize {
+            return Ok(Err("taxonomy node count exceeds u32::MAX".into()));
+        }
+        if !nodes[TOP_NODE].parents.is_empty() {
+            return Ok(Err("taxonomy top node must have no parents".into()));
+        }
+        if !nodes[BOTTOM_NODE].parents.is_empty() || !nodes[BOTTOM_NODE].children.is_empty() {
+            return Ok(Err(
+                "taxonomy bottom node must have no parents or children".into()
+            ));
+        }
+        let mut steps = 0usize;
+        for (i, node) in nodes.iter().enumerate() {
+            if steps.is_multiple_of(POLL_EVERY) {
+                poll()?;
+            }
+            steps += 1;
+            if node.classes.len() > u32::MAX as usize {
+                return Ok(Err(format!(
+                    "taxonomy node {i} class count exceeds u32::MAX"
+                )));
+            }
+            let mut prev_parent: Option<usize> = None;
+            for &p in &node.parents {
+                if p >= nodes.len() || p == i || p == BOTTOM_NODE {
+                    return Ok(Err(format!("taxonomy node {i} has invalid parent {p}")));
+                }
+                if prev_parent.is_some_and(|prev| p <= prev) {
+                    return Ok(Err(format!(
+                        "taxonomy node {i} parents are not strictly sorted"
+                    )));
+                }
+                prev_parent = Some(p);
+            }
+            let mut prev_child: Option<usize> = None;
+            for &c in &node.children {
+                if c >= nodes.len() || c == i || c == TOP_NODE || c == BOTTOM_NODE {
+                    return Ok(Err(format!("taxonomy node {i} has invalid child {c}")));
+                }
+                if prev_child.is_some_and(|prev| c <= prev) {
+                    return Ok(Err(format!(
+                        "taxonomy node {i} children are not strictly sorted"
+                    )));
+                }
+                prev_child = Some(c);
+            }
+        }
+        let mut prev_iri: Option<&str> = None;
+        for &(n, k) in &at {
+            if steps.is_multiple_of(POLL_EVERY) {
+                poll()?;
+            }
+            steps += 1;
+            let Some(node) = nodes.get(n as usize) else {
+                return Ok(Err(format!("taxonomy lookup node {n} out of bounds")));
+            };
+            let Some(class) = node.classes.get(k as usize) else {
+                return Ok(Err(format!(
+                    "taxonomy lookup class slot {k} out of bounds in node {n}"
+                )));
+            };
+            let iri = class.as_str();
+            if prev_iri.is_some_and(|prev| iri <= prev) {
+                return Ok(Err(
+                    "taxonomy lookup entries are not strictly IRI-sorted".into()
+                ));
+            }
+            prev_iri = Some(iri);
+        }
+        Ok(Ok(Self {
+            nodes,
+            at,
+            memory: None,
+        }))
+    }
+
     pub fn nodes(&self) -> &[Node] {
         &self.nodes
     }

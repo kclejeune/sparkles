@@ -61,6 +61,10 @@ use std::hash::{Hash, Hasher};
 
 /// The IRI prefix of the names that the reductions make up.
 pub const PREFIX: &str = "urn:sparkles:internal:";
+
+/// The [`Gap::Partial`] reason used when a key's bounding axiom was not fully used.
+pub(super) const KEY_BOUND_PARTIAL: &str =
+    "the axiom bounding this key's subjects was not fully used";
 const U_IRI: &str = "urn:sparkles:internal:u";
 const HUB_IRI: &str = "urn:sparkles:internal:hub";
 const KEY_LINK_IRI: &str = "urn:sparkles:internal:data-key-link";
@@ -203,8 +207,7 @@ impl Reduction {
                 }
                 let missing = first.contains_key(&bound)
                     || (!self.replaced[bound] && reported(axioms[bound]));
-                static GAP: Gap =
-                    Gap::Partial("the axiom bounding this key's subjects was not fully used");
+                static GAP: Gap = Gap::Partial(KEY_BOUND_PARTIAL);
                 missing.then_some((axioms[key], &GAP))
             });
             first

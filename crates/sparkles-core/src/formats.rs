@@ -514,6 +514,20 @@ pub const SERVICE_CACHE: FileKind = FileKind {
     reads: &[1],
 };
 
+/// The persisted kept OWL classification of a dataset or branch (spec F24, roadmap item 1495):
+/// one file per `(assertions, el_only)` slot under `kept-classification/` in the store's
+/// directory, pinned to the dataset, branch, generation, commit and input scope. A file of
+/// a version this build does not read is refused with [`Error::Unsupported`] and left
+/// untouched.
+pub const KEPT_CLASSIFICATION: FileKind = FileKind {
+    id: "kept-classification",
+    files: "kept-classification/*.bin",
+    marker: "the u32 after the `SPKCLSF\\0` magic; another version is refused and left untouched",
+    class: Class::Derived,
+    writes: 1,
+    reads: &[1],
+};
+
 /// The spill files of cursor operators that outgrow their memory budget. Only the
 /// process that wrote a file reads it, and a start removes what dead processes left.
 pub const SPILL: FileKind = FileKind {
@@ -761,6 +775,7 @@ pub const KINDS: &[&FileKind] = &[
     &INTERNAL_CIRCUIT_STATE,
     &PREWARM,
     &SERVICE_CACHE,
+    &KEPT_CLASSIFICATION,
     &SPILL,
     &BACKUP_LAYOUT,
     &BACKUP_BLOB,
@@ -1572,6 +1587,14 @@ mod tests {
         assert_eq!(VIEW_STATE.writes, crate::incr::persist::FORMAT);
         assert_eq!(VIEW_STATE.reads, crate::incr::persist::FORMATS);
         assert_eq!(PREWARM.writes, crate::store::prewarm::VERSION);
+        let kept = kind("kept-classification").expect("kept-classification must be registered");
+        assert_eq!(kept.writes, 1);
+        assert_eq!(kept.reads, [1]);
+        assert_eq!(kept.class, Class::Derived);
+        assert!(matches!(
+            kept.check("kept-classification/terminology-default.bin", 2, None),
+            Err(Error::Unsupported(ref msg)) if msg.contains("newer release")
+        ));
         assert_eq!(
             INTERNAL_CIRCUIT_STATE.writes,
             crate::incr::persist::INTERNAL_FORMAT

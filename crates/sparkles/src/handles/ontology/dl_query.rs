@@ -382,6 +382,84 @@ fn is_query_axiom(k: &AxiomKind) -> bool {
     Axiom::new(k.clone()).mentions(QUERY_CLASS)
 }
 
+/// Answer a named-class DL query directly from a kept classification's taxonomy without
+/// re-saturating (used when a kept publication is already in memory or reloaded after a
+/// restart).
+fn describe_from_kept(
+    p: &super::kept::KeptClassification,
+    class: &Class,
+    work: &Working,
+    opts: &QueryOptions,
+) -> Result<(bool, Description, Vec<Excluded>)> {
+    use sparkles_owl::classify::BOTTOM_NODE;
+    check(opts)?;
+    let t = &p.classification.taxonomy;
+    let node_id = t.node_of(class).expect("validated class presence");
+    let excluded: Vec<Excluded> = p
+        .excluded
+        .iter()
+        .filter(|e| {
+            !matches!(
+                &e.gap,
+                Gap::Outside { rule, .. } if rule == sparkles_owl::classify::NOT_READ
+            )
+        })
+        .cloned()
+        .collect();
+    work.lock()
+        .grow(sparkles_owl::classify::excluded_copy_bytes(&excluded) as u64)?;
+    let collect_nodes = |ids: &[usize]| -> Result<Vec<Class>> {
+        let mut out = Vec::new();
+        let mut steps = 0usize;
+        for &id in ids {
+            for c in &t.node(id).classes {
+                if steps.is_multiple_of(1024) {
+                    check(opts)?;
+                }
+                steps += 1;
+                work.lock().grow((48 + c.as_str().len()) as u64)?;
+                out.push(c.clone());
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    };
+    if !p.classification.consistent || node_id == BOTTOM_NODE {
+        let equivalents = collect_nodes(&[BOTTOM_NODE])?;
+        return Ok((
+            p.classification.consistent,
+            Description {
+                satisfiable: false,
+                equivalents,
+                ..Default::default()
+            },
+            excluded,
+        ));
+    }
+    let node = t.node(node_id);
+    let equivalents = collect_nodes(&[node_id])?;
+    let direct_superclasses = collect_nodes(&node.parents)?;
+    let ancestors = t.ancestors(node_id);
+    let superclasses = collect_nodes(&ancestors)?;
+    let direct_subclasses = collect_nodes(&node.children)?;
+    let descendants = t.descendants(node_id);
+    let subclasses = collect_nodes(&descendants)?;
+    Ok((
+        true,
+        Description {
+            satisfiable: true,
+            equivalents,
+            superclasses,
+            direct_superclasses,
+            subclasses,
+            direct_subclasses,
+            instances: Vec::new(),
+        },
+        excluded,
+    ))
+}
+
 /// The gaps of a classifier's report, with the query's own axiom reported as a gap of
 /// the expression.
 fn gaps_of(excluded: &[Excluded]) -> Vec<DlGap> {
@@ -799,14 +877,31 @@ impl Ontologies {
             ))
         };
         if q.answers.classes() {
-            let keep = self.can_keep(o, opts)
-                && opts.graphs.is_none()
-                && o.snapshot.cacheable
-                && self.may_replace_kept(&o.snapshot);
+            let keepable = self.can_keep(o, opts) && opts.graphs.is_none() && o.snapshot.cacheable;
+            if keepable {
+                self.ensure_kept_loaded(
+                    &o.snapshot,
+                    super::kept::SlotKey::terminology(q.el_only),
+                    opts,
+                )?;
+            }
+            let from_taxonomy = if keepable
+                && let ClassExpression::Class(class) = &q.expression
+                && let Some(p) = self.kept_publication_at(req, o, q.el_only)
+                && p.classification.complete_for_taken
+                && p.classification.taxonomy.node_of(class).is_some()
+            {
+                Some(describe_from_kept(&p, class, &work, opts)?)
+            } else {
+                None
+            };
+            let keep = keepable && self.may_replace_kept(&o.snapshot);
             // the kept saturation reads the defining axiom beside the ontology's, and
             // the next run over it lets the axiom go. A pinned run that the head passed
             // while it waited for the flight runs on its own.
-            let kept = if keep {
+            let kept = if let Some(hit) = from_taxonomy {
+                Some(hit)
+            } else if keep {
                 self.with_kept_flight(o, req, q.el_only, opts, "dlQuery", |e| {
                     // the threads come first: a wait that ends at the deadline leaves the
                     // kept state as it was

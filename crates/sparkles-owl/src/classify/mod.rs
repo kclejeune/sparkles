@@ -150,7 +150,7 @@ pub use dl::{OutsideEl, Tier};
 pub use dl_root::marker_test_mode;
 pub use index::Gap;
 pub use query::Description;
-pub use taxonomy::{Node as TaxonomyNode, Taxonomy};
+pub use taxonomy::{BOTTOM_NODE, Node as TaxonomyNode, TOP_NODE, Taxonomy};
 
 use crate::model::*;
 use crate::profiles;
@@ -2114,6 +2114,26 @@ impl Excluded {
             Gap::Partial(why) => format!("{ax} (used only in part: {why})"),
         }
     }
+}
+
+/// Resolve a persisted [`Gap::Partial`] reason text back to its static string constant,
+/// returning `None` if the text is not a known classifier partial-usage reason.
+#[doc(hidden)]
+pub fn known_partial_reason(text: &str) -> Option<&'static str> {
+    let candidates = [
+        index::TOP_CHAIN,
+        index::OPAQUE,
+        index::DT_TOP,
+        index::DT_KEY,
+        dtcheck::atoms::REFUSED,
+        dtcheck::atoms::STOPPED,
+        dt_sat::reason(dt_sat::COVER),
+        dt_sat::reason(dt_sat::BOUND),
+        dt_sat::reason(dt_sat::UNCOUNTED),
+        dt_sat::reason(dt_sat::STOPPED),
+        dl_reduce::KEY_BOUND_PARTIAL,
+    ];
+    candidates.into_iter().find(|&c| c == text)
 }
 
 /// One axiom the classifier holds: how many times it is added now and was at the start

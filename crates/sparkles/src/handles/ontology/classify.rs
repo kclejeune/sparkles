@@ -364,20 +364,26 @@ impl CacheEntry {
         self.admit_retention_bytes(pool, bytes)
     }
 
+    pub(super) fn admit_retention_bytes_result(
+        &mut self,
+        pool: Option<&Arc<sparkles_core::sparql::pool::QueryPool>>,
+        bytes: u64,
+    ) -> Result<()> {
+        let Some(pool) = pool else { return Ok(()) };
+        let held = self.memory.get_or_insert_with(|| {
+            crate::reasoning::memory::Memory::new(None, Some(super::kept::cache_parent(pool)))
+        });
+        held.cover(bytes)?;
+        held.shrink_to(bytes);
+        Ok(())
+    }
+
     fn admit_retention_bytes(
         &mut self,
         pool: Option<&Arc<sparkles_core::sparql::pool::QueryPool>>,
         bytes: u64,
     ) -> bool {
-        let Some(pool) = pool else { return true };
-        let held = self.memory.get_or_insert_with(|| {
-            crate::reasoning::memory::Memory::new(None, Some(super::kept::cache_parent(pool)))
-        });
-        if held.cover(bytes).is_err() {
-            return false;
-        }
-        held.shrink_to(bytes);
-        true
+        self.admit_retention_bytes_result(pool, bytes).is_ok()
     }
 
     fn credit(&self) -> u64 {
@@ -582,6 +588,9 @@ impl Ontologies {
         // Projection names read the already triple-masked snapshot, where policy
         // triples can be absent. Re-deciding there could widen the graph grant.
         opts.graphs = opts.graphs.as_ref().map(|access| access.bound(&snap));
+        if !opts.no_cache && opts.graphs.is_none() && snap.cacheable && !c.skip_coverage {
+            self.ensure_kept_loaded(&snap, super::kept::SlotKey::terminology(c.el_only), &opts)?;
+        }
         let idle_kept_possible = !opts.no_cache
             && opts.graphs.is_none()
             && snap.cacheable
@@ -826,7 +835,7 @@ impl Ontologies {
 
     /// The kept publication of exactly the opened inputs and commit, if the slot holds
     /// one, read without taking the flight.
-    fn kept_publication_at(
+    pub(super) fn kept_publication_at(
         &self,
         req: &OntologyRequest,
         o: &Opened,
@@ -843,7 +852,10 @@ impl Ontologies {
             .clone()?;
         (p.source.input == key
             && p.source.commit == o.snapshot.commit
-            && p.source.el_only == el_only)
+            && p.source.el_only == el_only
+            && p.pin.quad_count == o.snapshot.len()
+            && (p.pin.generation != o.snapshot.generation.name
+                || o.snapshot.dvocab_len >= p.pin.dvocab_len))
             .then_some(p)
     }
 
@@ -1005,7 +1017,18 @@ impl Ontologies {
                 false
             };
             let p = p.seal();
-            e.result = (keep && publish).then(|| p.clone());
+            let persisted = keep && publish;
+            e.result = persisted.then(|| p.clone());
+            if persisted && let Some(root) = self.ds.store().root() {
+                let slot = super::kept::SlotKey::new(p.source.assertions, p.source.el_only);
+                if let Err(err) = super::kept::persist::write_slot(root, slot, &p, opts) {
+                    tracing::warn!(
+                        slot = slot.file_name(),
+                        error = %err,
+                        "could not persist kept classification to disk"
+                    );
+                }
+            }
             Ok(((p, false), keep))
         })
     }

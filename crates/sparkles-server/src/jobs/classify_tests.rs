@@ -990,3 +990,112 @@ async fn an_older_current_run_behind_fenced_runs_holds_the_tick_back() {
             .any(|r| r.id == older && r.state == RunState::Queued)
     );
 }
+
+#[tokio::test]
+async fn automatic_classification_skips_redundant_run_after_restart_when_kept_reloads() {
+    for with_graph in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let def = if with_graph {
+            json!({"classify": {"kind": "classify", "graphs": [TAXONOMY]}})
+        } else {
+            json!({"classify": {"kind": "classify"}})
+        };
+        let classified_commit = {
+            let st = Arc::new(
+                AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30))
+                    .unwrap(),
+            );
+            st.attach("d", DbType::Persistent, None).unwrap();
+            let app = router(st.clone());
+            put_definitions(&app, def).await;
+            put_auto(&app, json!({"enabled": true, "debounceSeconds": 1})).await;
+            let ds = st.get("d").unwrap();
+            ontology(&ds, "");
+            let commit_before_run = ds.store.head_commit().seq;
+            let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+            ticks(&st, &ds, &pending, Instant::now(), 0, 4, true).await;
+            let all = runs(&ds);
+            assert_eq!(all.len(), 1, "initial automatic run completed");
+            assert_eq!(all[0].state, RunState::Succeeded);
+            commit_before_run
+        };
+
+        // Restart the server from the same directory with a fresh boot epoch and empty pending map.
+        let st2 = Arc::new(
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+        );
+        st2.attach("d", DbType::Persistent, None).unwrap();
+        let app2 = router(st2.clone());
+        let ds2 = st2.get("d").unwrap();
+        let pending2 = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        ticks(&st2, &ds2, &pending2, Instant::now(), 0, 20, true).await;
+        assert_eq!(
+            runs(&ds2).len(),
+            1,
+            "with_graph={with_graph}: restart must not submit a redundant automatic run"
+        );
+
+        // Kept classification HTTP read serves immediately without reclassifying.
+        let uri = if with_graph {
+            format!("/$/ontology/d/classification?at=commit:{classified_commit}")
+        } else {
+            "/$/ontology/d/classification".to_string()
+        };
+        let (s, j) = call(&app2, "GET", &uri, None).await;
+        assert_eq!(s, StatusCode::OK, "{j}");
+        assert_eq!(j["status"], "available", "{j}");
+
+        // A new data commit still triggers automatic classification normally.
+        ontology(&ds2, ":D a owl:Class ; rdfs:subClassOf :C .");
+        ticks(&st2, &ds2, &pending2, Instant::now(), 25, 30, true).await;
+        assert_eq!(
+            runs(&ds2).len(),
+            2,
+            "with_graph={with_graph}: new commit after restart triggers classification"
+        );
+    }
+}
+
+#[tokio::test]
+async fn automatic_classification_reclassifies_after_restart_if_persisted_file_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds_root = {
+        let st = Arc::new(
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+        );
+        st.attach("d", DbType::Persistent, None).unwrap();
+        let app = router(st.clone());
+        put_definitions(&app, json!({"classify": {"kind": "classify"}})).await;
+        put_auto(&app, json!({"enabled": true, "debounceSeconds": 1})).await;
+        let ds = st.get("d").unwrap();
+        ontology(&ds, "");
+        let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        ticks(&st, &ds, &pending, Instant::now(), 0, 4, true).await;
+        assert_eq!(runs(&ds).len(), 1);
+        ds.store.root().unwrap().to_path_buf()
+    };
+
+    // Remove the persisted kept classification before restart.
+    let kept_file = ds_root
+        .join("kept-classification")
+        .join("terminology-default.bin");
+    assert!(kept_file.is_file());
+    std::fs::remove_file(&kept_file).unwrap();
+
+    let st2 = Arc::new(
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+    );
+    st2.attach("d", DbType::Persistent, None).unwrap();
+    let ds2 = st2.get("d").unwrap();
+    let pending2 = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    ticks(&st2, &ds2, &pending2, Instant::now(), 0, 6, true).await;
+    assert_eq!(
+        runs(&ds2).len(),
+        2,
+        "missing persisted file must trigger automatic run to restore kept classification"
+    );
+    assert!(
+        kept_file.is_file(),
+        "reclassification restored persisted file"
+    );
+}

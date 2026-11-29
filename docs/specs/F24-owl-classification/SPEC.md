@@ -77,6 +77,45 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+Item 1495 persists kept classifications across restarts under
+`<store-root>/kept-classification/` using version 1 of the binary `SPKCLSF` format
+registered in `crates/sparkles-core/src/formats.rs` as `KEPT_CLASSIFICATION`. Each
+dataset store or branch keeps up to four independent slot files keyed by
+`(assertions, el_only)`: `terminology-default.bin`, `terminology-el-only.bin`,
+`assertions-default.bin` and `assertions-el-only.bin`. Writes stream through a SHA-256
+hasher into a sibling temporary file, sync the file, atomically rename it into place and
+sync the directory, refusing to overwrite any existing file whose format version the
+reader does not recognize.
+
+On restart, `Ontologies::ensure_kept_loaded` reloads the slot lazily under a per-slot
+serialization lock without holding the cache mutex across disk I/O, verifying the 52-byte
+envelope and format version before checking payload length or SHA-256 so unknown newer
+versions fail cleanly with `Error::Unsupported` without modifying the file. Every
+persisted snapshot is pinned to dataset family UUID, bound store or branch UUID,
+generation name, commit sequence, quad count, delta vocabulary length floor and the
+normalized `InputKey` and producer options. Reloads pre-admit allocations through the
+caller's limits or the dataset `QueryPool`, enforce the 1 GiB retention cap, poll
+cancellation and deadlines during streaming decode and validate the taxonomy's nodes,
+sorted edges and lookup table through `Taxonomy::from_parts_checked`. Corrupt or truncated
+files degrade to a cache miss without modifying disk, while a commit-mismatched file in
+the same generation reloads so reads report `Mismatch` with `staleCommit` at head and
+`Available` at the pinned commit. Named-class `dl_query` calls reuse the reloaded kept
+taxonomy directly without re-saturating, and the server's automatic classification loop
+inspects the latest succeeded durable run and `kept_covers_durable` at startup so a
+restart skips redundant reclassification when the persisted snapshot reloads cleanly.
+In-memory datasets never write to disk, and branch or dataset deletion removes the
+persisted files with the store directory.
+
+On `atlas` (13th Gen Intel Core i5-13500, 8 threads, 5 rounds, `crates/` tree `1900f74c`,
+binary SHA-256 `8a124ed0...`), reloading a persisted kept classification took 15.71 ms
+against 789.50 ms cold `classify` (215.74 ms pure classifier stages, 50.3x and 13.7x) on
+the Gene Ontology, 78.99 ms against 2,862.81 ms cold `classify` (625.61 ms stages, 36.2x
+and 7.9x) on ChEBI lite, and 110.62 ms against 4,526.21 ms cold `classify` (1,030.27 ms
+stages, 40.9x and 9.3x) on a deterministic 370,001-class SNOMED-scale OWL 2 EL ontology,
+with exact taxonomy, fingerprint and axiom-count parity in every round. SNOMED CT itself
+is not available to the project. See the
+[kept-classification reload measurements](../../benchmarks/el-classification/RESULTS.md#kept-classification-reload).
+
 Item 1325 checks the written arity of functional-style class unions and intersections
 independently of operand deduplication. A construct with fewer than two written operands
 is invalid. When the set has one distinct operand, the reader returns that
@@ -3431,7 +3470,7 @@ through `Classifier::saturate` and `Classifier::describe`, as
 [U12's DL Query outcome](../U12-ontology-workbench/SPEC.md#dl-query) describes.
 Durable and automatic classification was item 589, as
 [Durable and automatic classification](#durable-and-automatic-classification) describes,
-and a kept classification that survives a restart is item 1495. A kept classification with assertions is item 590,
+and item 1495 keeps that classification across a restart on disk. A kept classification with assertions is item 590,
 the comparison and measurements against ELK were item 591, the speed and memory work
 against ELK were items 602 and 592, and normalization on several threads, the
 saturation's scaling and the cost of item 587 on GO were items 644, 645 and 665.
@@ -3510,8 +3549,10 @@ activation, which classifies the head again, also when the setting returns to a 
 had before and when two changes come between the tick's passes. The server stops its runs when its drain starts, so each records a transient
 failure before the runtime ends, and the worker looks for runs with the claim's own rules
 of eligibility. The idempotency key
-also names the process's boot epoch, so the first automatic run after a restart
-classifies the head again and restores the kept classification. Each run stays in the
+also names the process's boot epoch, so if the persisted kept classification is missing,
+corrupt or stale after a restart, the first automatic run classifies the head again and
+restores it; when the persisted snapshot reloads cleanly and covers the latest succeeded
+durable run's commit, startup marks that commit done and skips a redundant run. Each run stays in the
 ledger as a terminal record, and item 934 covers the retention of terminal records. A caller who does not
 read every graph reads the setting without its payload and without the latest checkpoint.
 The classification reads a snapshot, so writers do not wait while a run classifies. The
@@ -3524,8 +3565,10 @@ publication. Item 1498 checks them again under the writer.
 
 A run of several hours holds the dataset's classification flight, so an interactive
 classification of the same mode waits for it under its own deadline and times out, while
-reads of the kept classification of an earlier commit go on. The kept classification
-lives in memory and a restart loses it. Item 1495 keeps it across a restart. The run uses the server's per-query
+reads of the kept classification of an earlier commit go on. Persistent datasets write
+the kept classification atomically to `<store-root>/kept-classification/` under a
+commit-pinned, versioned format (`SPKCLSF` version 1) so a restart reloads it lazily
+without reclassifying and refuses unknown newer format versions cleanly (item 1495). The run uses the server's per-query
 memory budget, and item 1496 gives durable runs a budget of their own.
 Library tests in `jobs/tests.rs` cover definition checks, payload and submitter checks, the
 claim fence, publication and replacement of the taxonomy, the kept classification of a

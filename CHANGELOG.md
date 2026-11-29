@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Kept classification across restarts
+
+Persistent datasets now persist their kept OWL classifications across restarts under
+`<store-root>/kept-classification/` in version 1 of the `SPKCLSF` binary format
+(`kept-classification` in `crates/sparkles-core/src/formats.rs`, roadmap item 1495).
+Writes stream through a SHA-256 digest into a temporary file, sync and rename atomically
+into place, and refuse to overwrite files carrying an unknown format version. Each slot
+is keyed by `(assertions, el_only)` and pinned to dataset family UUID, bound store or
+branch UUID, generation name, commit sequence, quad count, delta vocabulary length floor
+and normalized input scope. After a restart, kept reads, named-class DL queries and
+`classify` calls reload the persisted snapshot lazily under caller memory limits or the
+dataset `QueryPool` within the 1 GiB retention cap, checking cancellation and deadlines
+while decoding and validating the taxonomy structure. Unknown newer format versions are
+refused with `Error::Unsupported` without modifying disk, while corrupt files degrade to
+a cache miss and commit-mismatched snapshots preserve `Mismatch` (`staleCommit`) at head
+and `Available` at the pinned commit. On server startup, automatic classification checks
+whether the reloaded kept classification already covers the latest succeeded durable run
+and skips redundant reclassification. On `atlas` (8 threads, 5 rounds), kept reads reload
+in 15.71 ms on GO (50.3x faster than cold `classify`), 78.99 ms on ChEBI lite (36.2x) and
+110.62 ms on a 370,001-class SNOMED-scale synthetic EL ontology (40.9x) with exact
+taxonomy parity. See the
+[kept-classification reload measurements](docs/benchmarks/el-classification/RESULTS.md#kept-classification-reload).
+
 ### Object-key encoding per key
 
 Rooted classification chooses the reduction of each object key. Keys keep the pair

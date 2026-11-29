@@ -692,6 +692,38 @@ base and per-key arms on both worker counts, with merging and equality splitting
 gives HermiT's taxonomy after 3,778,885 conclusions and 303,372 stored clauses in the
 base, per-key and forced factored arms on both worker counts.
 
+## Kept classification reload after a restart
+
+<a id="kept-classification-reload"></a>
+
+A persistent dataset saves its kept classification to `<store-root>/kept-classification/`
+under version 1 of the binary `SPKCLSF` format so a restart reloads the kept taxonomy,
+provenance, excluded-axiom records and unmapped sample instead of classifying again.
+`crates/sparkles/examples/kept_restart_bench.rs` measured five rounds of cold
+classification against reload after reopening the dataset on `atlas` (13th Gen Intel Core
+i5-13500, 20 threads, 15,614 MiB RAM, Linux 7.3.3, built with `rustc 1.99.1` and `mbx 1.29.1`
+from `crates/` tree `1900f74c`, binary SHA-256 `8a124ed0...`), running on eight classifier
+threads under a 13 GiB memory scope with no swap and host load 0.06 before the first run.
+SNOMED CT is not available to the project, so the run measured the Gene Ontology release
+of 2026-07-26, ChEBI lite release 256 and a deterministic 370,001-class OWL 2 EL ontology
+matching SNOMED CT's class count.
+
+| Ontology | Classes | Quads | File size | Cold `classify` median | Cold classifier stages median | Reload kept read median | Reload `classify` median | Speedup vs cold `classify` | Speedup vs cold stages |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gene Ontology (`go.ofn`) | 51,986 | 267,499 | 3.11 MB | 789.50 ms | 215.74 ms | 15.71 ms | 517.35 ms | 50.3x | 13.7x |
+| ChEBI lite (`chebi_lite.ofn`) | 238,150 | 975,615 | 14.83 MB | 2,862.81 ms | 625.61 ms | 78.99 ms | 2,057.41 ms | 36.2x | 7.9x |
+| Synthetic SNOMED-scale EL | 370,001 | 1,405,968 | 18.05 MB | 4,526.21 ms | 1,030.27 ms | 110.62 ms | 3,140.41 ms | 40.9x | 9.3x |
+
+Every round of all three ontologies checked exact parity of the result identifier,
+content fingerprint, inferred-axiom count and complete taxonomy between the cold run and
+the reloaded dataset, and all checks passed. Reloading a kept read skips RDF graph
+extraction and saturation and completes in 15.7 ms to 110.6 ms across 52k to 370k classes,
+including full SHA-256 integrity verification, memory-pool admission and structural taxonomy
+validation. A direct `classify` call after a restart still opens the ontology to populate
+`Classified`, then reuses the reloaded taxonomy without running saturation, coverage or
+disk persistence. The [kept-classification restart record](runs/2026-11-29-kept-restart-atlas-1900f74c/record.json)
+holds the host metadata, binary and input hashes and every round's timings.
+
 ## Agreement
 
 <a id="agreement"></a>
