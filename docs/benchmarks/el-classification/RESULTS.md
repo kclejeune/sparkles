@@ -432,6 +432,45 @@ The change adds one counter to the store's term index and one flag to each
 stored clause. The flag fits in existing padding, so a stored clause stays
 at 64 bytes and the term index grows by 8 bytes per store.
 
+## Anchored conditional contradictions on ORE 2015 DL development files
+
+This Boat census and timing are development evidence for item 1525, not
+published benchmark-host results. Worker `bx_her43qgt` ran Rust 1.99.1 and
+Boxington 1.29.1 on one thread with the 524,288-conclusion cap. The census
+ran a release test build of the lane's source, whose code outside the tests
+is that of commit bc8f62b6, under both settings of
+`SPARKLES_DL_ANCHOR_CONTRADICTIONS` with a 20-second deadline. A run
+counts as finished when both settings answered within 18 seconds. The
+census sums the whole length of each empty-head list or bucket that a
+forward search reaches, which bounds the clauses inspected from above.
+
+| Pass | Finished runs | Index entries | List entries | Backward pass clauses |
+|---|---|---|---|---|
+| Ordinary, then counting and rooted on 18 files | 43 of 54 | 46,926 | 134,858 | 37,996 |
+| Rooted option on every file | 201 of 206 | 450,002 | 2,061,190 | 135,870 |
+
+Every finished run gave the same answer and work counts under both settings.
+In the deadline-stopped rooted run of ore_ont_9663 the index reached 979,422
+entries, the list 5,427,694, and the backward pass read 10,003,593 clauses.
+
+The release `el_classify` timings rotated the base at bbec62eb2 and one
+build of the same source under both settings, the index and the list,
+twelve times, with the switch set to a one-byte value in every
+arm so that the environment had the same size.
+
+| File | Configuration | Base ms | Index ms | List ms | Index to list median |
+|---|---|---|---|---|---|
+| ore_ont_12141 | ordinary | 64.7 | 66.4 | 67.9 | 0.99 |
+| ore_ont_6485 | counting | 51.2 | 52.4 | 53.4 | 0.97 |
+| ore_ont_541 | rooted option | 2,599.4 | 2,755.5 | 2,700.7 | 1.02 |
+| ore_ont_6952 | counting | 1,493.7 | 1,620.0 | 1,597.0 | 0.97 |
+
+Each file had rounds on both sides of 1, so the comparison leaves the
+difference unresolved. The taxonomies and answer fields were the same in
+every round. The tip's peak estimate on ore_ont_6952 is about 183 KB higher
+than the base's under both settings, 32 bytes for each of its 5,728 context
+stores.
+
 ## Agreement
 
 <a id="agreement"></a>

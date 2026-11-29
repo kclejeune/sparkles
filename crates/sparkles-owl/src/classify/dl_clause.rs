@@ -1639,6 +1639,143 @@ pub struct Stored {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Stored>() == 64);
 
+#[cfg(test)]
+thread_local! {
+    static ANCHOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`anchor_contradictions`] set to `on` on the current thread, for tests
+/// that compare the two arms in one binary.
+#[cfg(test)]
+pub(crate) fn with_anchor_contradictions<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ANCHOR_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ANCHOR_TEST.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether a store keeps each clause with an empty head and a nonempty body under one
+/// literal of its body, so that the search for a clause that subsumes a new one reads only
+/// the buckets of the new clause's body literals (item 1525).
+/// `SPARKLES_DL_ANCHOR_CONTRADICTIONS=0` keeps every clause with an empty head in one
+/// list that every search reads, for measurement. The answer of the search is the same
+/// either way, and a store that holds clauses from both settings still answers exactly,
+/// since the search reads both the list and the buckets.
+pub fn anchor_contradictions() -> bool {
+    #[cfg(test)]
+    if let Some(v) = ANCHOR_TEST.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("SPARKLES_DL_ANCHOR_CONTRADICTIONS").is_none_or(|v| v != "0")
+    })
+}
+
+/// The census of item 1525 for the tests: the stored clauses that the boolean search for
+/// a subsuming clause reads, and the checks of its answer against
+/// [`Store::subsumed_by_scan`] when a test turns the oracle on for its thread.
+#[cfg(test)]
+pub(crate) mod anchor_probe {
+    use std::cell::Cell;
+
+    /// What the searches and insertions of one observation did.
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub(crate) struct Census {
+        /// the entries of the list and buckets of clauses with an empty head that the
+        /// searches for a subsuming clause reached, whole buckets counted
+        pub read: usize,
+        /// the searches that a clause of a bucket of [`super::Store::by_anchor`] answered
+        pub anchored_hits: usize,
+        /// the answers that the oracle checked
+        pub checked: usize,
+        /// the clauses that the backward pass of insertions with an empty head read
+        pub back: usize,
+        /// the insertions with an empty head and a nonempty body
+        pub conditional: usize,
+        /// the insertions with an empty head and an empty body
+        pub genuine: usize,
+    }
+
+    thread_local! {
+        static CENSUS: Cell<Census> = const {
+            Cell::new(Census {
+                read: 0,
+                anchored_hits: 0,
+                checked: 0,
+                back: 0,
+                conditional: 0,
+                genuine: 0,
+            })
+        };
+        static ORACLE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn update(f: impl FnOnce(&mut Census)) {
+        CENSUS.with(|c| {
+            let mut v = c.get();
+            f(&mut v);
+            c.set(v);
+        });
+    }
+
+    pub(crate) fn read(n: usize) {
+        update(|c| c.read += n);
+    }
+
+    pub(crate) fn anchored_hit() {
+        update(|c| c.anchored_hits += 1);
+    }
+
+    pub(crate) fn checked() {
+        update(|c| c.checked += 1);
+    }
+
+    pub(crate) fn inserted_empty_head(body_len: usize, scanned: usize) {
+        update(|c| {
+            c.back += scanned;
+            if body_len == 0 {
+                c.genuine += 1;
+            } else {
+                c.conditional += 1;
+            }
+        });
+    }
+
+    pub(crate) fn oracle() -> bool {
+        ORACLE.with(Cell::get)
+    }
+
+    /// Runs `f` with the census at zero and the oracle as `oracle`, and answers its value
+    /// with the census. The thread's oracle and census are restored when `f` returns or
+    /// unwinds.
+    pub(crate) fn observe<R>(oracle: bool, f: impl FnOnce() -> R) -> (R, Census) {
+        struct Reset {
+            oracle: bool,
+            census: Census,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ORACLE.with(|c| c.set(self.oracle));
+                CENSUS.with(|c| c.set(self.census));
+            }
+        }
+        let reset = Reset {
+            oracle: ORACLE.with(|c| c.replace(oracle)),
+            census: CENSUS.with(|c| c.replace(Census::default())),
+        };
+        let r = f();
+        let seen = CENSUS.with(Cell::get);
+        drop(reset);
+        (r, seen)
+    }
+}
+
 /// A context's clause store, with the indexes the rules read.
 #[derive(Default)]
 pub struct Store {
@@ -1684,8 +1821,16 @@ pub struct Store {
     /// every clause by the last literal of its head, which is the most specific, for
     /// whether a new one is subsumed
     by_last: FxHashMap<Lit, Vec<u32>>,
-    /// the clauses with an empty head
+    /// the clauses with an empty head that [`Store::by_anchor`] does not hold: those with
+    /// an empty body too, and every clause with an empty head that a store inserted while
+    /// [`anchor_contradictions`] was off
     empty: Vec<u32>,
+    /// the clauses with an empty head and a nonempty body, each under one literal of its
+    /// body, its anchor ([`Store::anchor`]), for whether a new clause is subsumed (item
+    /// 1525). A clause `B → ⊥` subsumes a clause only when `B` is in that clause's body, so
+    /// its anchor is there too, and the search reads only the buckets of the new clause's
+    /// body literals
+    by_anchor: FxHashMap<Lit, Vec<u32>>,
     /// exact heap bytes owned by this store across `clauses`, `c.lits`, `queue`, `preds`,
     /// `empty`, all index maps and their inner vectors, `multi`, and `terms`
     owned_bytes: usize,
@@ -1715,6 +1860,7 @@ impl Clone for Store {
             by_lit: self.by_lit.clone(),
             by_last: self.by_last.clone(),
             empty: self.empty.clone(),
+            by_anchor: self.by_anchor.clone(),
             owned_bytes: 0,
             interrupted: self.interrupted,
         };
@@ -1748,6 +1894,7 @@ impl Store {
             + map_vec_bytes(&self.by_eq)
             + map_vec_bytes(&self.by_lit)
             + map_vec_bytes(&self.by_last)
+            + map_vec_bytes(&self.by_anchor)
             + hash_table_bytes(
                 self.multi.capacity(),
                 std::mem::size_of::<(u32, Box<[Lit]>)>(),
@@ -1798,24 +1945,136 @@ impl Store {
         !s.dead && s.c.body().is_empty() && s.c.head() == [l] && (!fact || s.fact)
     }
 
+    /// The anchor under which [`Store::by_anchor`] keeps a clause with an empty head and
+    /// the sorted body `body`, `None` when the clause goes to [`Store::empty`]: the body
+    /// literal whose bucket holds the fewest clauses, the greatest of those, so that the
+    /// buckets stay even. The choice reads only the store, so the bound that admits an
+    /// insertion and the insertion choose the same anchor.
+    fn anchor(&self, body: &[Lit]) -> Option<Lit> {
+        if body.is_empty() || !anchor_contradictions() {
+            return None;
+        }
+        let held = |l: &Lit| self.by_anchor.get(l).map_or(0, Vec::len);
+        let mut best = body[0];
+        let mut least = held(&best);
+        for l in &body[1..] {
+            let n = held(l);
+            if n <= least {
+                best = *l;
+                least = n;
+            }
+        }
+        Some(best)
+    }
+
     /// Whether a clause of the store that is not dead subsumes `(body, head)`, whose
-    /// signature is `sig`: a clause that does has its last head literal in `head`.
+    /// signature is `sig`: a clause that does has an empty head and an empty body, or an
+    /// empty head and its anchor in `body`, or its last head literal in `head`.
     fn subsumed_parts(&self, body: &[Lit], head: &[Lit], sig: u64) -> bool {
+        let found = self.subsumed_indexed(body, head, sig);
+        #[cfg(test)]
+        if anchor_probe::oracle() {
+            assert_eq!(
+                found,
+                self.subsumed_by_scan(body, head, sig),
+                "item 1525's search differs from the scan for {body:?} -> {head:?}"
+            );
+            anchor_probe::checked();
+        }
+        found
+    }
+
+    /// Asserts item 1525's layout: every clause with an empty head is in exactly one of
+    /// [`Store::empty`] and the buckets of [`Store::by_anchor`], a clause in a bucket has a
+    /// nonempty body that holds the bucket's literal, a clause with an empty body is in the
+    /// list, and the store's byte count is its scan's.
+    #[cfg(test)]
+    pub(super) fn check_anchor_layout(&self) {
+        let mut seen = vec![0u8; self.clauses.len()];
+        for &i in &self.empty {
+            assert!(
+                self.clauses[i as usize].c.head().is_empty(),
+                "{i} in the list"
+            );
+            seen[i as usize] += 1;
+        }
+        for (l, ids) in &self.by_anchor {
+            for &i in ids {
+                let c = &self.clauses[i as usize].c;
+                assert!(c.head().is_empty(), "{i} under {l:?} has a head");
+                assert!(c.body().contains(l), "{i} is under {l:?} outside its body");
+                seen[i as usize] += 1;
+            }
+        }
+        for (i, s) in self.clauses.iter().enumerate() {
+            let want = u8::from(s.c.head().is_empty());
+            assert_eq!(seen[i], want, "clause {i} is held {} times", seen[i]);
+            if s.c.head().is_empty() && s.c.body().is_empty() {
+                assert!(self.empty.contains(&(i as u32)), "the empty clause {i}");
+            }
+        }
+        assert_eq!(self.bytes(), self.scan_bytes());
+    }
+
+    /// The clauses that [`Store::by_anchor`] holds.
+    #[cfg(test)]
+    pub(super) fn anchored(&self) -> usize {
+        self.by_anchor.values().map(Vec::len).sum()
+    }
+
+    /// [`Store::subsumed_parts`] by the indexes.
+    fn subsumed_indexed(&self, body: &[Lit], head: &[Lit], sig: u64) -> bool {
         let check = |ids: &[u32]| {
             ids.iter().any(|&i| {
                 let s = &self.clauses[i as usize];
                 s.sig & !sig == 0 && !s.dead && subset(s.c.body(), body) && subset(s.c.head(), head)
             })
         };
+        #[cfg(test)]
+        anchor_probe::read(self.empty.len());
         if check(&self.empty) {
+            return true;
+        }
+        if !self.by_anchor.is_empty()
+            && body.iter().any(|l| {
+                self.by_anchor.get(l).is_some_and(|ids| {
+                    #[cfg(test)]
+                    anchor_probe::read(ids.len());
+                    let hit = check(ids);
+                    #[cfg(test)]
+                    if hit {
+                        anchor_probe::anchored_hit();
+                    }
+                    hit
+                })
+            })
+        {
             return true;
         }
         head.iter()
             .any(|l| self.by_last.get(l).is_some_and(|ids| check(ids)))
     }
 
+    /// The answer of [`Store::subsumed_parts`] by the scan that item 1525 replaced, every
+    /// clause with an empty head and then the buckets of `by_last`, as the oracle of the
+    /// tests.
+    #[cfg(test)]
+    pub(super) fn subsumed_by_scan(&self, body: &[Lit], head: &[Lit], sig: u64) -> bool {
+        let ok = |s: &Stored| {
+            s.sig & !sig == 0 && !s.dead && subset(s.c.body(), body) && subset(s.c.head(), head)
+        };
+        self.clauses.iter().any(|s| s.c.head().is_empty() && ok(s))
+            || head.iter().any(|l| {
+                self.by_last
+                    .get(l)
+                    .is_some_and(|ids| ids.iter().any(|&i| ok(&self.clauses[i as usize])))
+            })
+    }
+
     /// Whether a clause of the store that is not dead subsumes `c`, whose signature is
-    /// `sig`: a clause that does has its last head literal in `c`'s head.
+    /// `sig`, as [`Store::subsumed_parts`] searches for one: a clause that does has an
+    /// empty head and an empty body, or an empty head and its anchor in `c`'s body, or its
+    /// last head literal in `c`'s head.
     pub(super) fn subsumed(&self, c: &Clause, sig: u64) -> bool {
         self.subsumed_parts(c.body(), c.head(), sig)
     }
@@ -1824,6 +2083,29 @@ impl Store {
     /// of each candidate it reads and of each literal that a comparison steps over, for
     /// item 1280's meter, and `None` once read answers false.
     pub(super) fn subsumed_with(
+        &self,
+        body: &[Lit],
+        head: &[Lit],
+        sig: u64,
+        read: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<bool> {
+        let found = self.subsumed_with_indexed(body, head, sig, read);
+        #[cfg(test)]
+        if anchor_probe::oracle()
+            && let Some(f) = found
+        {
+            assert_eq!(
+                f,
+                self.subsumed_by_scan(body, head, sig),
+                "item 1525's metered search differs from the scan for {body:?} -> {head:?}"
+            );
+            anchor_probe::checked();
+        }
+        found
+    }
+
+    /// [`Store::subsumed_with`] by the indexes.
+    fn subsumed_with_indexed(
         &self,
         body: &[Lit],
         head: &[Lit],
@@ -1846,8 +2128,26 @@ impl Store {
             }
             Some(false)
         };
+        #[cfg(test)]
+        anchor_probe::read(self.empty.len());
         if check(&self.empty, read)? {
             return Some(true);
+        }
+        if !self.by_anchor.is_empty() {
+            for l in body {
+                if !read(1) {
+                    return None;
+                }
+                if let Some(ids) = self.by_anchor.get(l) {
+                    #[cfg(test)]
+                    anchor_probe::read(ids.len());
+                    if check(ids, read)? {
+                        #[cfg(test)]
+                        anchor_probe::anchored_hit();
+                        return Some(true);
+                    }
+                }
+            }
         }
         for l in head {
             if !read(1) {
@@ -1863,8 +2163,9 @@ impl Store {
     }
 
     /// Upper bound on peak index/container allocation (excluding the clause's own literal
-    /// slice) needed by [`Store::add_unchecked`] for a clause with head `head`.
-    fn add_index_growth_bound(&self, head: &[Lit]) -> Option<usize> {
+    /// slice) needed by [`Store::add_unchecked`] for a clause with the sorted body `body`
+    /// and head `head`.
+    fn add_index_growth_bound(&self, body: &[Lit], head: &[Lit]) -> Option<usize> {
         let mut bound = vec_grow_bound(&self.clauses)?;
         if self.queue.len() >= self.queue.capacity() {
             let q = next_vec_cap(
@@ -1875,7 +2176,10 @@ impl Store {
             bound = bound.checked_add(q)?;
         }
         match head.last() {
-            None => bound = bound.checked_add(vec_grow_bound(&self.empty)?)?,
+            None => match self.anchor(body) {
+                None => bound = bound.checked_add(vec_grow_bound(&self.empty)?)?,
+                Some(a) => bound = bound.checked_add(map_vec_push_bound(&self.by_anchor, &a)?)?,
+            },
             Some(l) => bound = bound.checked_add(map_vec_push_bound(&self.by_last, l)?)?,
         }
         let new_vec =
@@ -1921,7 +2225,7 @@ impl Store {
     /// [`Store::add_unchecked`] for `c`.
     fn add_growth_bound(&self, c: &Clause) -> Option<usize> {
         let payload = c.lits.len().checked_mul(std::mem::size_of::<Lit>())?;
-        payload.checked_add(self.add_index_growth_bound(c.head())?)
+        payload.checked_add(self.add_index_growth_bound(c.body(), c.head())?)
     }
 
     /// Inserts an unsubsumed clause `c` with signature `sig`, marking backward-subsumed
@@ -1946,6 +2250,8 @@ impl Store {
                 }
             }
             None => {
+                #[cfg(test)]
+                anchor_probe::inserted_empty_head(c.body().len(), self.clauses.len());
                 for s in &mut self.clauses {
                     if sig & !s.sig == 0 && !s.dead && c.subsumes(&s.c) {
                         s.dead = true;
@@ -1957,7 +2263,10 @@ impl Store {
         let id = self.clauses.len() as u32;
         let mut delta = c.lits.len() * std::mem::size_of::<Lit>();
         match c.head().last() {
-            None => delta += vec_push_delta(&mut self.empty, id),
+            None => match self.anchor(c.body()) {
+                None => delta += vec_push_delta(&mut self.empty, id),
+                Some(a) => delta += map_vec_push(&mut self.by_anchor, a, id),
+            },
             Some(&l) => {
                 // `holds_unit` reads only the last entry, so a live unit `→ l` never has a
                 // clause appended after it: the subsumption check before every insert
@@ -2104,7 +2413,7 @@ impl Store {
                 .checked_add(head.len())?
                 .checked_mul(std::mem::size_of::<Lit>())?;
             let build_alloc = Clause::build_alloc_bound(&body, &head)?;
-            let index_bound = self.add_index_growth_bound(&head)?;
+            let index_bound = self.add_index_growth_bound(&body, &head)?;
             let during_build = covered_payload.checked_add(build_alloc)?;
             let during_index = payload.checked_add(index_bound)?;
             let total = during_build.max(during_index);
@@ -2965,6 +3274,191 @@ mod tests {
         );
         assert!(s.add(Clause::new(vec![], vec![Lit::x(3)])).is_some());
         assert!(s.clauses[0].dead);
+    }
+
+    /// A clause from `bits`, over a small alphabet of literals of every kind that a body
+    /// or a head holds, so that random clauses meet.
+    fn small_clause(rng: &mut u64, body_max: usize, head_max: usize) -> Clause {
+        let mut next = || {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            *rng
+        };
+        let alphabet = [
+            Lit::x(1),
+            Lit::x(2),
+            Lit::x(3),
+            Lit::x(4),
+            Lit::y(1),
+            Lit::y(2),
+            Lit::ry(5),
+            Lit::f(7, 1),
+        ];
+        let mut pick = |max: usize| {
+            let n = (next() as usize) % (max + 1);
+            let mut v: Vec<Lit> = (0..n)
+                .map(|_| alphabet[(next() as usize) % alphabet.len()])
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let body = pick(body_max);
+        let head = pick(head_max);
+        Clause::new(body, head)
+    }
+
+    #[test]
+    fn a_conditional_contradiction_subsumes_only_through_its_body() {
+        with_anchor_contradictions(true, || {
+            let mut s = Store::default();
+            assert!(s.add(Clause::new(vec![Lit::x(1)], vec![])).is_some());
+            assert_eq!(s.anchored(), 1);
+            assert!(s.empty.is_empty());
+            // polarity: the anchor in a head does not satisfy the body
+            let unit = Clause::new(vec![], vec![Lit::x(1)]);
+            assert!(!s.subsumed(&unit, unit.sig()));
+            assert!(!s.subsumed_by_scan(unit.body(), unit.head(), unit.sig()));
+            let cond = Clause::new(vec![Lit::x(1), Lit::x(2)], vec![Lit::x(3)]);
+            let ((), seen) = anchor_probe::observe(true, || {
+                assert!(s.subsumed(&cond, cond.sig()));
+            });
+            assert_eq!(seen.anchored_hits, 1);
+            assert_eq!(seen.checked, 1);
+            // a clause with an empty body reads no bucket
+            let ((), seen) = anchor_probe::observe(true, || {
+                assert!(!s.subsumed(&unit, unit.sig()));
+            });
+            assert_eq!(seen.read, 0);
+            // a dead anchored clause no longer subsumes
+            s.clauses[0].dead = true;
+            assert!(!s.subsumed(&cond, cond.sig()));
+            assert!(!s.subsumed_by_scan(cond.body(), cond.head(), cond.sig()));
+            // the empty clause subsumes everything from the list
+            assert!(s.add(Clause::new(vec![], vec![])).is_some());
+            assert_eq!(s.empty, vec![1]);
+            assert!(s.subsumed(&unit, unit.sig()));
+            assert!(s.subsumed(&cond, cond.sig()));
+            s.check_anchor_layout();
+        });
+    }
+
+    #[test]
+    fn the_anchor_is_the_least_held_body_literal_and_the_greatest_on_ties() {
+        with_anchor_contradictions(true, || {
+            let mut s = Store::default();
+            let (a, b, c) = (Lit::x(1), Lit::x(2), Lit::x(3));
+            s.add(Clause::new(vec![a, b], vec![])).unwrap();
+            assert_eq!(s.by_anchor.get(&b).map(Vec::len), Some(1));
+            // a clause with a head takes no anchor
+            s.add(Clause::new(vec![a, c], vec![Lit::y(1)])).unwrap();
+            assert_eq!(s.anchored(), 1);
+            // a, c and y(2) hold none: the greatest, c
+            s.add(Clause::new(vec![Lit::y(2), a, c], vec![])).unwrap();
+            assert_eq!(s.by_anchor.get(&c).map(Vec::len), Some(1));
+            // b and c hold one, y(2) none, though it sorts below the atoms over x
+            assert!(Lit::y(2) < b);
+            s.add(Clause::new(vec![Lit::y(2), b, c], vec![])).unwrap();
+            assert_eq!(s.by_anchor.get(&Lit::y(2)).map(Vec::len), Some(1));
+            assert_eq!(s.anchored(), 3);
+            s.check_anchor_layout();
+        });
+    }
+
+    #[test]
+    fn the_metered_search_stops_inside_a_bucket() {
+        with_anchor_contradictions(true, || {
+            // the balanced choice spreads such clauses over their bodies, so the test
+            // builds one bucket of four by hand: only the last holds y(13)
+            let mut s = Store::default();
+            with_anchor_contradictions(false, || {
+                for k in 0..4u32 {
+                    s.add(Clause::new(vec![Lit::x(1), Lit::y(10 + k)], vec![]))
+                        .unwrap();
+                }
+            });
+            let ids = std::mem::take(&mut s.empty);
+            assert_eq!(ids.len(), 4);
+            s.by_anchor.insert(Lit::x(1), ids);
+            let body = [Lit::y(13), Lit::x(1)];
+            let sig = body.iter().fold(0, |g, l| g | l.sig_bit());
+            let mut left = usize::MAX;
+            let full = s.subsumed_with(&body, &[], sig, &mut |n| {
+                left -= n;
+                true
+            });
+            assert_eq!(full, Some(true));
+            let reads = usize::MAX - left;
+            for allowed in 0..reads {
+                let mut budget = allowed;
+                let cut = s.subsumed_with(&body, &[], sig, &mut |n| {
+                    if budget < n {
+                        return false;
+                    }
+                    budget -= n;
+                    true
+                });
+                assert_eq!(cut, None, "{allowed} of {reads} reads");
+            }
+        });
+    }
+
+    #[test]
+    fn the_anchored_search_answers_as_the_scan_under_random_insertions() {
+        for arms in [[true, true], [false, false], [true, false], [false, true]] {
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+            let mut total = anchor_probe::Census::default();
+            for round in 0..40 {
+                let mut s = Store::default();
+                let ((), seen) = anchor_probe::observe(true, || {
+                    for step in 0..120 {
+                        let on = arms[(step / 30) % 2];
+                        with_anchor_contradictions(on, || {
+                            let c = small_clause(&mut rng, 3, if step % 3 == 0 { 0 } else { 2 });
+                            let bound = s.add_growth_bound(&c).expect("a bound");
+                            let before = s.bytes();
+                            if let Some(delta) = s.add(c) {
+                                assert!(delta <= bound, "round {round}: {delta} over {bound}");
+                                assert_eq!(s.bytes(), before + delta);
+                            }
+                            s.check_anchor_layout();
+                            let q = small_clause(&mut rng, 4, 3);
+                            let qs = q.sig();
+                            let metered = s.subsumed_with(q.body(), q.head(), qs, &mut |_| true);
+                            assert_eq!(metered, Some(s.subsumed(&q, qs)));
+                        });
+                    }
+                });
+                assert!(seen.checked > 0);
+                total.conditional += seen.conditional;
+                total.anchored_hits += seen.anchored_hits;
+            }
+            // a store whose first insertions are not anchored meets few later
+            // contradictions that the earlier ones do not subsume
+            if arms[0] {
+                assert!(total.conditional > 0, "{arms:?}: {total:?}");
+                assert!(total.anchored_hits > 0, "{arms:?}: {total:?}");
+            } else if !arms[1] {
+                assert_eq!(total.anchored_hits, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_clone_keeps_the_anchors_and_their_bytes() {
+        with_anchor_contradictions(true, || {
+            let mut s = Store::default();
+            let mut rng = 7u64;
+            for _ in 0..200 {
+                let _ = s.add(small_clause(&mut rng, 3, 1));
+            }
+            assert!(s.anchored() > 0);
+            let copy = s.clone();
+            copy.check_anchor_layout();
+            assert_eq!(copy.anchored(), s.anchored());
+            assert_eq!(copy.bytes(), copy.scan_bytes());
+        });
     }
 
     #[test]

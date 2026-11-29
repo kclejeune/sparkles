@@ -126,6 +126,9 @@ Item 1410 records the [shared root atom experiment](#the-shared-root-atom-experi
 The equality cut preserves the conclusions of the implemented calculus and polls
 for stops while scanning redundant partners. It remains opt-in while routing
 and work-bound failures leave development taxonomies incomplete.
+Item 1525 keeps each context's
+[conditional contradictions under a body literal](#item-1525-anchored-conditional-contradictions),
+so that the search for a clause that subsumes a new one reads fewer of them.
 
 Item 1522 adds `SPARKLES_ROOTED_FACTORED_KEYS=1` for the factored reduction of
 object keys in a rooted run. For each key, a fresh class `N` marks the canonical
@@ -4187,6 +4190,113 @@ one thread on the benchmark host. Each rule set now has a worker of its own that
 its activation, and with `sparkles-owl` in one codegen unit GO classifies on one thread in
 0.99 of the time of the build before and ChEBI lite in 0.98, with the same taxonomies, as
 the [code layout results](../../benchmarks/el-classification/RESULTS.md#code-layout) give.
+
+#### Item 1525: anchored conditional contradictions
+
+Before a context stores a clause, it searches its store for a live clause that subsumes
+the new one. A clause with a nonempty head subsumes it only when its last head literal is
+in the new clause's head, so the store keeps those clauses by that literal. A clause with
+an empty head has no such literal. The store kept every one of them in a single list, and
+every search read the whole list, even for a new clause with an empty body, which no
+clause with a nonempty body subsumes.
+
+The store now keeps the clauses with an empty head in two parts. The clauses with an empty
+body as well, which subsume every clause, stay in the list. Each clause `B → ⊥` with a
+nonempty `B` goes under one literal of `B`, its anchor. Such a clause subsumes a new
+clause only when `B` is in the new clause's body, so its anchor is a literal of that
+body. The search reads the list, then the buckets of the new clause's body literals, then
+the buckets of its head literals as before. It reads body literals only, so a literal in
+the new clause's head never reaches a clause through its anchor. A new clause with an
+empty body reads no bucket. The signature test, the dead flag and the two subset tests
+decide each clause that the search reads, as they did, so the search gives the same
+answer as the list did. The anchor is the body literal whose bucket holds the fewest
+clauses, and the greatest such literal on a tie. The choice reads only the store, so the
+bound that admits an insertion and the insertion choose the same bucket.
+
+The memory budget admits the buckets as it admits the store's other indexes. Before an
+insertion it admits the growth of the bucket, a new key and a rehash of the map, the store
+counts the exact bytes that the insertion adds, and the store's independent byte scan and
+its copy include the map. A bucket costs a map entry and a vector beside the 4 bytes that
+the list held for each clause, and the least-loaded choice favours buckets of one clause,
+so the index takes more memory than the list for the speed of the search. Dead clauses
+stay in their bucket, as they stayed in the list, and the search skips them by their
+flag. The backward pass of an insertion with an empty head still reads every clause of
+the store.
+
+`SPARKLES_DL_ANCHOR_CONTRADICTIONS=0` keeps every clause with an empty head in the list
+again, for measurement. The search reads both parts whatever the switch says, so a store
+filled under both settings still answers exactly. With the switch off the map stays
+empty, the search skips it without a read, and the metered search of the rooted rules
+(item 1280) makes exactly the reads of the list. With the switch on, the metered search
+reads one per body literal that it looks up and one per clause of a bucket. In a default
+run those reads only set when the meter checks the bounds, since the meter charges no
+conclusions for them. Only the marker diagnostic of item 1231 charges such reads to the
+work bound, so its charges change with the search. The index spares the reads of
+clauses outside the buckets that a search reaches, but each body literal that it looks up
+is one more read. A store with one clause `A → ⊥`, searched for a clause `C, D → E`,
+charges two reads for two lookups that miss, where the list charged one read for the
+clause that its signature rules out.
+
+Each store also holds the map when it is empty, which adds 32 bytes to every context's
+store under both settings. On ore_ont_6952 with counting, whose run has 5,728 contexts,
+the classifier's peak estimate rose by about 183 KB, from 124.18 MB to 124.37 MB.
+
+The tests compare the index with the list. A unit test inserts random clauses into
+stores under both settings and under a mixture of them, and checks after every insertion
+that each clause with an empty head is in exactly one place, that the byte count equals
+the scan and that the admitted bound covers the growth. The answers of the boolean and
+metered searches must equal the list's after every insertion. Other unit tests cover
+polarity, the genuine empty clause, a dead anchored clause, a metered search that stops
+inside a bucket and an insertion that the budget refuses. The fixture test classifies
+the `dl603`, `dl1061`, `dl1220`, `dl897` and `dl_repair_bounds` fixtures on one thread,
+rooted and not, under both settings. Both settings give the same taxonomy, consistency,
+completeness and incomplete classes. They also give the same twelve work counters,
+including the stored clauses, the derived conclusions and the rooted counters, and the
+same fallback flags. In the run with the index, an oracle checks every search against
+the scan of all clauses with an empty head.
+
+A census on the ORE 2015 DL development files ran in two passes, under both settings,
+with one thread, the bound of 524,288 conclusions and a 20-second deadline. A run counts
+as finished below when both settings returned an answer within 18 seconds. The first
+pass ran each file ordinarily and stopped there for the 188 files whose run took and
+stored no Tier D clause, and one file did not parse. It ran the other 18 files also with
+counting and with the rooted option, 54 runs, and 43 of them finished. The second pass ran
+every file with the rooted option alone, and 201 of its 206 runs finished. The rooted run
+of ore_ont_16744 gave a complete answer under both settings after more than 18 seconds,
+so it is left out of the finished runs, and it reached no Tier D store. Every run gave the
+same answer and counts under both settings, or was stopped by the deadline under both.
+Few stores hold many clauses with an empty head.
+
+The census counts the entries of the list and the buckets that the searches reach,
+taking each list or bucket at its whole length when the search reaches it. A search that
+stops at an early hit inspects fewer clauses, so these totals bound the clauses that the
+searches inspect from above and are not counts of them, nor of the reads that the meter
+charges. In the 43 runs of the first pass that finished, the searches reached 46,926
+entries, where the list's searches reached 134,858. In the 201 runs of the second pass
+that finished, they reached 450,002, where the list's reached 2,061,190. Most of those
+entries come from ore_ont_541, whose Tier D attempt passes its work bound, after which the
+run classifies with the Horn rules. In the runs that finished, the lists and buckets that
+the searches reach are therefore 2.9 to 4.6 times shorter in total. The backward pass,
+which reads every stored clause, read 37,996 and 135,870 clauses in those runs, fewer than
+the entries that the anchored searches reached. The runs that the deadline stopped hold
+most of the entries. In the stopped run of ore_ont_9663 with the rooted option, the
+anchored searches reached 979,422 entries and the list's 5,427,694, while the backward pass
+read 10,003,593 clauses. Item 1565 follows the backward pass. The
+[development results](../../benchmarks/el-classification/RESULTS.md#anchored-conditional-contradictions-on-ore-2015-dl-development-files)
+record the census and the timings.
+
+Release timings on one Boat worker found no difference that the rotation's own rule
+separates from noise. Each arm carried the switch with a one-byte value, so that the size
+of the environment was the same in all of them. Each of ore_ont_12141 ordinarily,
+ore_ont_6485 with counting, ore_ont_541 rooted and ore_ont_6952 with counting ran twelve
+rotated rounds of the base, the index and the list. The median ratio of the index to the
+list was 0.99, 0.97, 1.02 and 0.97, and each file had rounds on both sides of 1. Four
+alternating rounds of ore_ont_9663 with the rooted option, whose Tier D attempt passes
+its work bound before the Horn rules classify it, took 11.4 and 11.5 seconds with the
+index and 12.5 and 10.7 seconds with the list, with the same taxonomy, conclusions and
+peak estimate. The comparison leaves the difference unresolved, and the timings of whole
+runs cannot separate the cost of the clauses that the index spares from the rest of the
+run.
 
 #### Item 728's clauses for counting over definitions
 
