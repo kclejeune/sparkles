@@ -2934,11 +2934,6 @@ impl Index {
             || a.clash.len() != b.clash.len()
             || old.selfs.len() != self.selfs.len()
             || old.horn.as_ref().map(|h| h.dominate) != self.horn.as_ref().map(|h| h.dominate)
-            || old
-                .horn
-                .as_ref()
-                .zip(self.horn.as_ref())
-                .is_some_and(|(o, h)| (0..n as Role).any(|r| o.counts_back(r) != h.counts_back(r)))
             || old.dt.is_some() != self.dt.is_some()
         {
             return Some(false);
@@ -4709,23 +4704,30 @@ fn horn_index(
     dead.dedup();
     dead.shrink_to_fit();
     // the roles whose links no at-most restriction counts from the successor's side,
-    // which R7 alone would read the realness of the predecessor through (item 1025)
-    let mut most: Vec<Role> = it
-        .nodes
-        .iter()
-        .filter_map(|n| match *n {
-            Node::AtMost1(s, _) => Some(s),
-            _ => None,
-        })
-        .collect();
-    most.sort_unstable();
-    most.dedup();
+    // which R7 alone would read the realness of the predecessor through (item 1025): a
+    // link by `r` is counted when the inverse of `r`, or a role above it, is the role of
+    // an at-most restriction, which a table of those roles answers as the links' table
+    // above does
+    let mut most_role: Vec<bool> = Vec::new();
+    for n in &it.nodes {
+        if let Node::AtMost1(s, _) = *n {
+            if most_role.len() <= s as usize {
+                most_role.resize(s as usize + 1, false);
+            }
+            most_role[s as usize] = true;
+        }
+    }
+    let is_most = |s: Role| most_role.get(s as usize).copied().unwrap_or(false);
     let roles = &ix.roles;
     let uncounted: Vec<bool> = (0..roles.sup.len().max(roles.inv.len()) as Role)
         .map(|r| {
-            !roles
-                .inv(r)
-                .is_some_and(|i| most.iter().any(|&s| roles.sub(i, s)))
+            !roles.inv(r).is_some_and(|i| {
+                is_most(i)
+                    || roles
+                        .sup
+                        .get(i as usize)
+                        .is_some_and(|v| v.iter().any(|&s| is_most(s)))
+            })
         })
         .collect();
     super::horn::HornIx {
