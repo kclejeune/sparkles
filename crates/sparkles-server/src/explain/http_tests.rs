@@ -368,6 +368,7 @@ fn call(p: Principal) -> Call {
         grant: None,
 
         preparation: None,
+        stored_writes: None,
     }
 }
 

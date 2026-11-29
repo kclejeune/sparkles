@@ -220,6 +220,19 @@ validation:
   into a fresh `String`. This avoids retaining `base_iri.len()` excess capacity in every
   parsed `NamedNode` when a query declares a long `BASE`.
 
+- **`SparqlParser::with_leading_values`.** Seeds the outermost WHERE group of a query,
+  and the WHERE group of each `DELETE`/`INSERT` operation of an update, with `VALUES`
+  blocks before its first triples, which is where a `VALUES` block written first in the
+  group goes. Sparkles binds a stored query's list parameters this way. The seed is a
+  rule argument (`WhereClause(seed)`, `GroupGraphPattern_seeded`,
+  `GroupGraphPatternSub(seed)`) that only the top-level query rules and `Modify` set, so
+  subqueries, nested groups and `EXISTS` patterns never get it, and a failed PEG
+  alternative cannot misplace it. A WHERE group that is one subquery, `CONSTRUCT WHERE`,
+  `DELETE WHERE` and `DESCRIBE` without WHERE join the blocks with their whole pattern.
+  The algebra cannot place the blocks after parsing, because a nested group is lowered
+  into the same `Join`, `LeftJoin`, `Minus` and `Extend` operators as its enclosing
+  group, and a `SELECT *` projection is fixed before then.
+
 Drop this copy once a spargebra release supplies the remaining fixes and extensions,
 with the nesting check retained in Sparkles callers if upstream does not provide it.
 

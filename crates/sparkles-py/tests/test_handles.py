@@ -155,6 +155,25 @@ def test_stored_query_parameters_and_versions() -> None:
             ds.queries.run("by-person")
 
 
+def test_stored_query_list_parameter() -> None:
+    with Dataset() as ds:
+        ds.load(DATA, "turtle")
+        query = "SELECT ?name WHERE {?person <http://ex.org/name> ?name}"
+        ds.queries.put("names", query, parameters={"person": {"type": "iri", "list": True}})
+        rows = list(ds.queries.run("names", {"person": ["http://ex.org/a"]}))
+        assert [r["name"].value for r in rows] == ["Ann"]
+        # an empty list is an empty VALUES block: no rows, never every row
+        assert list(ds.queries.run("names", {"person": []})) == []
+
+
+def test_query_list_binding() -> None:
+    with Dataset() as ds:
+        ds.load(DATA, "turtle")
+        query = "SELECT ?name WHERE {?person <http://ex.org/name> ?name}"
+        rows = list(ds.query(query, bindings={"person": [sparkles.NamedNode("http://ex.org/a")]}))
+        assert [r["name"].value for r in rows] == ["Ann"]
+
+
 def test_graph_algorithms_and_named_projections() -> None:
     with Dataset() as ds:
         ds.load(

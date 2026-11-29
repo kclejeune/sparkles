@@ -4120,10 +4120,10 @@ growing the write-ahead log.
 
 The design and its rationale are in [C16 Stored queries](specs/C16-stored-queries.md).
 
-A dataset can keep named SPARQL queries with typed parameters. Clients run them by name,
-and the MCP server offers each one as a tool. The definitions are kept in the database
-directory as `queries.json`, which backups and clones include. An in-memory dataset keeps
-them in memory.
+A dataset can keep named SPARQL queries and updates with typed parameters. Clients run
+them by name, and the MCP server offers each one as a tool. The definitions are kept in
+the database directory as `queries.json` (format 2), which backups and clones include. An
+in-memory dataset keeps them in memory.
 
 ```json
 {
@@ -4136,15 +4136,31 @@ them in memory.
 
 | Field | Meaning |
 |---|---|
-| `query` | One `SELECT`, `ASK`, `CONSTRUCT` or `DESCRIBE` query. It declares its own prefixes. Updates are refused. |
+| `query` | One SPARQL query (`SELECT`, `ASK`, `CONSTRUCT` or `DESCRIBE`) or, with `kind: "update"`, one SPARQL Update request. |
+| `kind` | `"query"` (default) or `"update"`. |
 | `description` | Shown in listings, in the UI and as the MCP tool's description. |
 | `parameters` | The parameters by variable name, without `?`. |
-| `results` | The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. |
-| `mcp` | `false` keeps the query out of the MCP tools. The default is `true`. |
+| `results` | The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. |
+| `mcp` | `false` keeps the definition out of the MCP tools. The default is `true`. |
 | `questions` | Up to 20 example questions the query answers, each at most 500 characters. The MCP tool `similar_queries` ranks stored queries by them. |
+| `kind` | `"query"` (the default) or `"update"`, which stores one SPARQL Update request. A read gives the SPARQL form, such as `"SELECT"` or `"UPDATE"`, and a `PUT` accepts either form. |
+| `visibility` | `"dataset"` (the default) for every reader of the dataset, or `"private"` for its owner and the dataset's admins. |
 
 A parameter has a `type`, and optionally a `description`, a `default`, `required`
-(which defaults to `true` without a default), and `enum`, the values a run may give.
+(which defaults to `true` without a default), and `enum`, the values a run may give. A
+parameter with `list: true` accepts several values. The HTTP form repeats the name
+(`?city=a&city=b`), JSON takes an array, and the MCP tool's input schema declares an
+array. `minItems` and `maxItems` (default 1,000, ceiling 10,000) bound the count, of the
+`default` as well as of a run's values. A definition has at most 16 list parameters, and
+one run binds at most 10,000 list values in all. The parser places the values as a
+`VALUES` block at the start of the outermost WHERE group, exactly where an explicit
+`VALUES` written first in that group goes. A filter of the group and the OPTIONAL and
+MINUS parts that follow see them, and a nested group or a subquery that uses the
+variable on its own does not. `SELECT *` projects the list variables. A WHERE clause
+that is one subquery, `CONSTRUCT WHERE`, `DELETE WHERE` and `DESCRIBE` without a WHERE
+clause join the values with their whole pattern. An empty list is an empty `VALUES`
+block, so the query has no solutions and an update changes nothing. An optional list
+parameter that a run leaves out stays unbound.
 
 | `type` | Value | Bound as |
 |---|---|---|
@@ -4158,20 +4174,27 @@ A value is checked against its type and becomes one RDF term, which replaces the
 variable everywhere in the parsed query, as Jena's `QueryExec.substitution` does. A
 projected parameter reports its value. The value never becomes query text, so it cannot
 change the query: `Ann" } UNION { ?s ?p ?o } #` given as a string is one literal that
-matches nothing. A definition is refused (`400`) when the query is an update or does not
-parse, when a parameter is not a variable of the query, when the query assigns it itself
-(`BIND`, `VALUES` or `AS`), when its name is one of the request parameters below, or
-when its default or allowed values do not fit its type. A name has 1 to 64 characters
+matches nothing. A definition is refused (`400`) when its text is not of its `kind` or
+does not parse, when a parameter is not a variable of the query, when the query assigns
+it itself (`BIND`, `VALUES` or `AS`), when its name is one of the request parameters
+below, or when its default or allowed values do not fit its type. A name has 1 to 64 characters
 from `[A-Za-z0-9_-]` and starts with a letter or digit.
 
 | Method | Path | Needs | Description |
 |---|---|---|---|
-| GET | `/$/queries/{ds}` | `read` | `{dataset, queries: [...]}`: each definition without its text, with `name`, `kind` and `version`. |
-| GET | `/$/queries/{ds}/{name}` | `read` | The definition with `name`, `dataset`, `kind` and `version`. `?version=N` reads an older version while it is kept. `ETag: "v<N>"`. |
-| GET | `/$/queries/{ds}/{name}/versions` | `read` | The kept versions, newest first. |
-| PUT | `/$/queries/{ds}/{name}` | `admin` | Stores the JSON definition as the next version. The body may also carry `message`, or the request a `Sparkles-Commit-Message` header. `201` for a new query, `200` otherwise, with `changed: false` when the definition was already current. `If-Match: "v<N>"` stores only over version N, and `If-None-Match: *` only when the query does not exist, otherwise `412`. A `GET` answer can be sent back as is. |
-| DELETE | `/$/queries/{ds}/{name}` | `admin` | Removes the query and its versions (`204`). `If-Match` applies. |
-| GET, POST | `/{ds}/queries/{name}` | `read` | Runs the query. |
+| GET | `/$/queries/{ds}` | `read` | `{dataset, queries: [...]}`: each definition the caller may see, without its text, with `name`, `kind` and `version`. |
+| GET | `/$/queries/{ds}/{name}` | `read` | The definition with `name`, `dataset`, `kind` and `version`. `?version=N` reads an older version while it is kept and the caller may see it. `ETag: "v<N>"`. |
+| GET | `/$/queries/{ds}/{name}/versions` | `read` | The kept versions the caller may see, newest first. |
+| PUT | `/$/queries/{ds}/{name}` | `read` through `query`, `admin` for a dataset-visible definition or an update | Stores the JSON definition as the next version. The body may also carry `message`, or the request a `Sparkles-Commit-Message` header. `201` for a new query and `200` otherwise, with `changed: false` when the definition was already current. A `GET` answer can be sent back as is. |
+| DELETE | `/$/queries/{ds}/{name}` | `read` through `query`, `admin` for a dataset-visible definition | Removes the query and its versions (`204`). `If-Match` applies. |
+| GET, POST | `/{ds}/queries/{name}` | `read` through `query`, or `write` through `update` for a stored update | Runs the query or update. |
+
+`If-Match: "v<N>"` on a `PUT` stores only over version N, and `If-None-Match: *` stores
+only when the caller has no query of the name, otherwise the answer is `412`. The
+management routes take `?owner=NAME` to reach the private query of another owner, which
+only an admin may name. A write that names another owner without a private query of that
+name answers `404` and changes nothing, whatever the visibility of its body, so an admin
+cannot create a private query for another owner.
 
 Each version records `version`, `parent`, `created`, `author` (the caller's name),
 `message`, `datasetCommit` (the dataset's head when it was saved) and `digest`, a hex
@@ -4180,20 +4203,55 @@ kept. A `--read-only` server refuses changes with `403`. If `queries.json` canno
 read when the dataset opens, the server logs the error, lists no queries and refuses
 changes with `409` until the file is fixed or removed.
 
-**Running.** `GET /{ds}/queries/{name}?minAge=40` runs the query with `?minAge` bound to
-`40`. Values come from the query string, from a form body, or from a JSON object body
-(`Content-Type: application/json`), where numbers and booleans may be JSON values.
+**Running a query.** `GET /{ds}/queries/{name}?minAge=40` runs the query with `?minAge`
+bound to `40`. Values come from the query string, from a form body, or from a JSON object
+body (`Content-Type: application/json`), where numbers and booleans may be JSON values.
 `$minAge=40` is the same as `minAge=40`. The run has the request parameters of
 `/{ds}/sparql`: `format`, `timeout`, `reasoning`, `nocache`, `at`, `send` and the budget
 overrides, plus `version` to run an older version. These names, and `query`, `update`,
-`output`, `results`, `receipt`, `default-graph-uri` and `named-graph-uri`, are reserved
-and cannot name a parameter. The query runs as one sent to `/{ds}/sparql` would, with the
+`output`, `results`, `receipt`, `default-graph-uri`, `named-graph-uri` and
+`aggregate-errors`, are reserved and cannot name a parameter. A request parameter goes
+in the query string or the form body, and one in a JSON body is refused with `400`. The query runs as one sent to `/{ds}/sparql` would, with the
 same content negotiation, budgets, timeouts, rate-limit class, metrics, commit and
 history headers, and the caller's graph view. When the request names no format and its
 `Accept` is missing or `*/*`, the definition's `results` decides. The response carries
-`Sparkles-Query-Version`. A value that does not fit its type, a missing required value,
-an unknown parameter and a parameter given twice are `400`, and the message names the
-parameter. An unknown query is `404`.
+`Sparkles-Query-Version`. A value that does not fit its type, a missing required value
+and an unknown parameter are `400`. An unknown query is `404`.
+
+**Running a stored update.** A stored update runs only with `POST`, and a `GET` of one
+answers `405`. The caller needs `write` through the `update` endpoint, as for
+`/{ds}/update`, and a grant limited to that endpoint is enough. The run goes through the
+same write path as `/{ds}/update`: the server's file-load and outbound policy, the USING
+parameters, the update timeout and budgets, the validation guard, the `dryRun` preview,
+branch selection, the commit author and the receipt. `ifHead=N` writes only while commit
+N is the head, and answers `412` otherwise. `message` sets the commit message, as the
+`Sparkles-Commit-Message` header does. An update's parameters may not be named `dryRun`,
+`message`, `ifHead`, `branch`, `validate`, `validationLimit`, `timeoutSeconds`,
+`changes`, `entailments`, `maxMemory`, `using-graph-uri`, `using-named-graph-uri`,
+`profile`, `rules`, `inputs`, `vocabularies`, `geoDefaultGeometry`, `maxInferred` or
+`threads`, in addition to the names reserved for queries. A run is charged to the
+`update` rate-limit class and reads its body under `--max-update-body-mb`. The server
+resolves the definition in the catalog of the request's branch, from the URI's `version`
+and the owner header, before it charges the run, so a form body's `version` that names a definition of the other kind answers
+`409`, and so does a redefinition of the other kind while the request waits.
+
+**Private definitions.** A definition with `visibility: "private"` belongs to the caller
+that stores it, and any caller with `read` through the `query` endpoint keeps private
+queries of its own, at most 200 of them. The server sets `owner` from the authenticated
+caller and ignores one in the body. The owner is the caller's name with its kind, such
+as `user:bob` or `oidc:alice@example.org`. A Basic-auth user and a UI session of the
+same user are one owner. A minted token is its own owner, `token:tok_…`, and so is a
+static token, `token:cfg-NAME`, so a token never reaches the private queries of the
+user who minted it. The anonymous caller cannot own a query. A
+private query is listed, read and run only for its owner and for the dataset's admins.
+Each owner has its own private names, so a name that another owner uses is free and
+answers as an unused name, and nothing in an answer tells that it exists. A private
+name that a dataset query has answers `409`, and so does a dataset name that another
+owner's private query has, which only an admin meets. An admin publishes a private query
+with a `PUT` of `visibility: "dataset"` and `?owner=user:bob`, which keeps its history, and
+readers then see only its dataset-visible versions. An admin's edit of a private query
+keeps its owner. A run names another owner's private query with the
+`Sparkles-Query-Owner` header.
 
 `sparkles queries --loc DB list|get|versions|put|delete|run` manages and runs the
 stored queries of a database directory (see [Usage](USAGE.md#stored-queries)). The Rust

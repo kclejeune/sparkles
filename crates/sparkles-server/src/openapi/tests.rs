@@ -577,3 +577,27 @@ fn durable_work_openapi_describes_authorization_and_event_payloads() {
             .is_none()
     );
 }
+
+/// A stored update runs through the executor of `/{ds}/update`, so the stored POST run
+/// declares every query parameter that `/{ds}/update` declares.
+#[test]
+fn the_stored_post_run_takes_the_update_parameters() {
+    let doc = doc();
+    let names = |path: &str| -> BTreeSet<String> {
+        doc["paths"][path]["post"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| match p.get("$ref") {
+                Some(r) => resolve(&doc, r.as_str().unwrap()).unwrap(),
+                None => p,
+            })
+            .filter(|p| p["in"] == "query")
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let update = names("/{ds}/update");
+    let stored = names("/{ds}/queries/{name}");
+    let missing: Vec<_> = update.difference(&stored).collect();
+    assert!(missing.is_empty(), "the stored POST run lacks {missing:?}");
+}

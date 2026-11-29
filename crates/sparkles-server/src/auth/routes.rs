@@ -672,12 +672,14 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/{ds}/graphql/schema"
         | "/$/graphql/{ds}/versions"
         | "/$/graphql/{ds}/draft" => Dataset(Read),
+        // any reader keeps private stored queries of its own: the catalog requires admin
+        // for dataset-visible definitions, updates and other owners' queries
+        "/$/queries/{ds}/{name}" => Dataset(Read),
         "/$/reason/{ds}"
         | "/$/reason/{ds}/query"
         | "/$/text/{ds}"
         | "/$/geo/{ds}"
         | "/$/vector/{ds}/{name}"
-        | "/$/queries/{ds}/{name}"
         | "/$/mappings/{ds}/{name}"
         | "/$/snapshots/{ds}"
         | "/$/snapshots/{ds}/{name}"
@@ -734,7 +736,6 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/snapshots/{ds}/{name}"
         | "/$/snapshots/{ds}/{name}/text"
         | "/$/history/{ds}"
-        | "/$/queries/{ds}/{name}"
         // a stored mapping names connections, and can read any table they reach
         | "/$/mappings/{ds}/{name}"
         | "/$/validation/{ds}"
@@ -814,6 +815,12 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
 pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Endpoint> {
     let get = matches!(*method, Method::GET | Method::HEAD);
     Some(match route {
+        // a run of a stored query or update: the handler checks the query endpoint for
+        // a query, and write through the update endpoint for an update, once it knows
+        // which the definition is
+        "/{ds}/queries/{name}" if *method == Method::POST => return None,
+        // keeping a private query needs the query endpoint, as C16 says
+        "/$/queries/{ds}/{name}" if !get => Endpoint::Query,
         "/{ds}/sparql"
         | "/{ds}/query"
         | "/{ds}/explain"
@@ -1439,8 +1446,48 @@ pub async fn middleware(State(st): State<Arc<AppState>>, mut req: Request, next:
         crate::http::add_request_id(&mut r, id);
         return r;
     }
-    req.extensions_mut().insert(Principal::local());
+    let local = Principal::local();
+    mark_stored_run(&st, &local, &mut req);
+    req.extensions_mut().insert(local);
     next.run(req).await
+}
+
+/// Mark a `POST /{ds}/queries/{name}` with the kind of the definition that `p` resolves
+/// in the catalog of the branch the request chose, for the version in its URI and the
+/// owner it names, so that the rate limiter and the
+/// memory admission behind this layer charge a stored update as an update and the run
+/// refuses a definition of the other kind ([`crate::ratelimit::StoredRun`]). A name
+/// that resolves to nothing is marked as a query.
+fn mark_stored_run(st: &AppState, p: &Principal, req: &mut Request) {
+    if req.method() != Method::POST {
+        return;
+    }
+    let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
+    if route != Some("/{ds}/queries/{name}") {
+        return;
+    }
+    let path = req.uri().path();
+    let mut segs = path.rsplitn(3, '/');
+    let (Some(name), Some(_), Some(ds)) = (segs.next(), segs.next(), segs.next()) else {
+        return;
+    };
+    let decode = |s: &str| {
+        percent_encoding::percent_decode_str(s)
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    let (ds, name) = (decode(ds.trim_start_matches('/')), decode(name));
+    let ds = super::split_branch(&ds).0.to_string();
+    let (version, owner) = crate::http::queries::run_target(req.uri(), req.headers());
+    // the catalog of the branch the request chose, which the run reads
+    let writes = crate::http::selected_dataset(st, &ds).is_some_and(|open| {
+        open.dataset
+            .queries()
+            .get_visible(&name, version, p.viewer(&open.name, owner.as_deref()))
+            .is_some_and(|s| s.definition.kind == sparkles::stored::DefKind::Update)
+    });
+    req.extensions_mut()
+        .insert(crate::ratelimit::StoredRun { writes });
 }
 
 #[cfg(feature = "auth")]
@@ -1849,6 +1896,7 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
 
     // pass
     let report = report_of(&p, None);
+    mark_stored_run(st, &p, &mut req);
     req.extensions_mut().insert(p);
     let mut resp = next.run(req).await;
     if route.starts_with("/$/") && !resp.headers().contains_key(header::CACHE_CONTROL) {

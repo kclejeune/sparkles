@@ -29551,7 +29551,7 @@
         "type": "object"
       },
       "StoredQuery": {
-        "description": "A stored query definition. A PUT sends `query` and the optional members, and reads add `name`, `dataset`, `kind` and `version`.",
+        "description": "A stored query or update definition, as reads and PUT responses give it, with `name`, `dataset`, `kind`, `owner` and `version`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
         },
@@ -29567,11 +29567,13 @@
             "type": "string"
           },
           "kind": {
+            "description": "The SPARQL form of the definition.",
             "enum": [
               "SELECT",
               "ASK",
               "CONSTRUCT",
-              "DESCRIBE"
+              "DESCRIBE",
+              "UPDATE"
             ],
             "type": "string"
           },
@@ -29582,9 +29584,13 @@
           "name": {
             "type": "string"
           },
+          "owner": {
+            "description": "The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it.",
+            "type": "string"
+          },
           "parameters": {
             "additionalProperties": true,
-            "description": "The parameters by name, with their types and defaults.",
+            "description": "The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default).",
             "type": "object"
           },
           "query": {
@@ -29599,8 +29605,8 @@
             "type": "array"
           },
           "results": {
-            "additionalProperties": true,
-            "type": "object"
+            "description": "The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates.",
+            "type": "string"
           },
           "version": {
             "properties": {
@@ -29627,6 +29633,114 @@
               "digest"
             ],
             "type": "object"
+          },
+          "visibility": {
+            "description": "`dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.",
+            "enum": [
+              "dataset",
+              "private"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "StoredQueryInput": {
+        "description": "A stored query or update definition as a PUT sends it, with `query` and the optional members. The server sets `name`, `dataset`, `owner` and `version`, and ignores them in the body.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
+        },
+        "properties": {
+          "changed": {
+            "description": "On a PUT: whether a new version was stored.",
+            "type": "boolean"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`query` (the default) or `update`. The SPARQL forms that reads give are accepted too, so a definition read back can be stored again.",
+            "enum": [
+              "query",
+              "update",
+              "SELECT",
+              "ASK",
+              "CONSTRUCT",
+              "DESCRIBE",
+              "UPDATE"
+            ],
+            "type": "string"
+          },
+          "mcp": {
+            "description": "Whether the MCP server offers it as a tool.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "description": "The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it.",
+            "type": "string"
+          },
+          "parameters": {
+            "additionalProperties": true,
+            "description": "The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default).",
+            "type": "object"
+          },
+          "query": {
+            "type": "string"
+          },
+          "questions": {
+            "description": "Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "results": {
+            "description": "The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates.",
+            "type": "string"
+          },
+          "version": {
+            "properties": {
+              "author": {
+                "type": "string"
+              },
+              "created": {
+                "type": "string"
+              },
+              "datasetCommit": {
+                "type": "integer"
+              },
+              "digest": {
+                "description": "SHA-256 of the definition.",
+                "type": "string"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "version",
+              "created",
+              "digest"
+            ],
+            "type": "object"
+          },
+          "visibility": {
+            "description": "`dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.",
+            "enum": [
+              "dataset",
+              "private"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -29657,11 +29771,13 @@
                   "type": "string"
                 },
                 "kind": {
+                  "description": "The SPARQL form of the definition.",
                   "enum": [
                     "SELECT",
                     "ASK",
                     "CONSTRUCT",
-                    "DESCRIBE"
+                    "DESCRIBE",
+                    "UPDATE"
                   ],
                   "type": "string"
                 },
@@ -29672,9 +29788,13 @@
                 "name": {
                   "type": "string"
                 },
+                "owner": {
+                  "description": "The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it.",
+                  "type": "string"
+                },
                 "parameters": {
                   "additionalProperties": true,
-                  "description": "The parameters by name, with their types and defaults.",
+                  "description": "The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default).",
                   "type": "object"
                 },
                 "questions": {
@@ -29686,8 +29806,8 @@
                   "type": "array"
                 },
                 "results": {
-                  "additionalProperties": true,
-                  "type": "object"
+                  "description": "The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates.",
+                  "type": "string"
                 },
                 "version": {
                   "properties": {
@@ -29714,6 +29834,14 @@
                     "digest"
                   ],
                   "type": "object"
+                },
+                "visibility": {
+                  "description": "`dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.",
+                  "enum": [
+                    "dataset",
+                    "private"
+                  ],
+                  "type": "string"
                 }
               },
               "required": [
@@ -53831,6 +53959,7 @@
     },
     "/$/queries/{ds}/{name}": {
       "delete": {
+        "description": "Deletes the caller's private query of this name, or else the dataset query, which needs `admin`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
         },
@@ -53844,6 +53973,14 @@
           },
           {
             "$ref": "#/components/parameters/ifMatch"
+          },
+          {
+            "description": "The owner of the private query to reach. Only an admin names another owner.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -53888,7 +54025,7 @@
         "tags": [
           "Stored queries"
         ],
-        "x-sparkles-permission": "admin"
+        "x-sparkles-permission": "read"
       },
       "get": {
         "externalDocs": {
@@ -53903,11 +54040,19 @@
             "$ref": "#/components/parameters/name"
           },
           {
-            "description": "An older version, while it is kept.",
+            "description": "An older version, while it is kept and the caller may see it.",
             "in": "query",
             "name": "version",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "The owner of the private query to reach. Only an admin names another owner.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -53950,7 +54095,7 @@
         "x-sparkles-permission": "read"
       },
       "put": {
-        "description": "Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist.",
+        "description": "Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist. Any reader of the dataset keeps private queries of its own, and a dataset-visible definition or an update needs `admin`. A private name is the caller's own, so another owner's query of the same name is neither shown nor changed. A private name that a dataset query has, and a dataset name that another owner's private query has, answer `409`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
         },
@@ -53970,13 +54115,21 @@
           },
           {
             "$ref": "#/components/parameters/commitMessage"
+          },
+          {
+            "description": "The owner of the private query to reach. Only an admin names another owner.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/StoredQuery"
+                "$ref": "#/components/schemas/StoredQueryInput"
               }
             }
           },
@@ -54048,7 +54201,7 @@
         "tags": [
           "Stored queries"
         ],
-        "x-sparkles-permission": "admin"
+        "x-sparkles-permission": "read"
       }
     },
     "/$/queries/{ds}/{name}/versions": {
@@ -54063,6 +54216,14 @@
           },
           {
             "$ref": "#/components/parameters/name"
+          },
+          {
+            "description": "The owner of the private query to reach. Only an admin names another owner.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -54074,7 +54235,7 @@
                 }
               }
             },
-            "description": "The kept versions, newest first."
+            "description": "The kept versions the caller may see, newest first."
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -70477,7 +70638,7 @@
     },
     "/{ds}/queries/{name}": {
       "get": {
-        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`). The run takes the parameters of `/{ds}/sparql`, and `version`.",
+        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
         },
@@ -70491,9 +70652,6 @@
           },
           {
             "$ref": "#/components/parameters/format"
-          },
-          {
-            "$ref": "#/components/parameters/timeout"
           },
           {
             "$ref": "#/components/parameters/reasoning"
@@ -70517,6 +70675,17 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "description": "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.",
+            "in": "header",
+            "name": "Sparkles-Query-Owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
           }
         ],
         "responses": {
@@ -70623,8 +70792,17 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
           },
           "507": {
             "$ref": "#/components/responses/InsufficientStorage"
@@ -70640,7 +70818,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`). The run takes the parameters of `/{ds}/sparql`, and `version`.",
+        "description": "The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-queries"
         },
@@ -70654,9 +70832,6 @@
           },
           {
             "$ref": "#/components/parameters/format"
-          },
-          {
-            "$ref": "#/components/parameters/timeout"
           },
           {
             "$ref": "#/components/parameters/reasoning"
@@ -70679,6 +70854,168 @@
             "name": "version",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.",
+            "in": "header",
+            "name": "Sparkles-Query-Owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
+            "$ref": "#/components/parameters/timeout"
+          },
+          {
+            "$ref": "#/components/parameters/dryRun"
+          },
+          {
+            "$ref": "#/components/parameters/changes"
+          },
+          {
+            "$ref": "#/components/parameters/receipt"
+          },
+          {
+            "$ref": "#/components/parameters/validate"
+          },
+          {
+            "$ref": "#/components/parameters/commitMessage"
+          },
+          {
+            "$ref": "#/components/parameters/dryRunHeader"
+          },
+          {
+            "description": "The most validation results reported when a write is rejected.",
+            "in": "query",
+            "name": "validationLimit",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Include complete candidate entailment changes in a JSON dry run. Requires dryRun=true.",
+            "in": "query",
+            "name": "entailments",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The shared reasoning profile. Omit it to use the recorded program.",
+            "in": "query",
+            "name": "profile",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Jena rule text for the rules profile.",
+            "in": "query",
+            "name": "rules",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "JSON AnalysisInputs with dataGraphs, ontologyGraphs, imports and locationMapping.",
+            "in": "query",
+            "name": "inputs",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "A JSON array of built-in vocabulary names.",
+            "in": "query",
+            "name": "vocabularies",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Include GeoSPARQL default geometry inference.",
+            "in": "query",
+            "name": "geoDefaultGeometry",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The analysis memory allowance in bytes, capped at the server budget.",
+            "in": "query",
+            "name": "maxMemory",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The most inferred triples, capped at the server reasoning limit.",
+            "in": "query",
+            "name": "maxInferred",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "HTTP uses the server reasoning pool.",
+            "in": "query",
+            "name": "threads",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/memoryMb"
+          },
+          {
+            "$ref": "#/components/parameters/maxRows"
+          },
+          {
+            "$ref": "#/components/parameters/maxRowsProduced"
+          },
+          {
+            "$ref": "#/components/parameters/aggregateErrors"
+          },
+          {
+            "description": "A stored update: `USING` graphs.",
+            "in": "query",
+            "name": "using-graph-uri",
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "A stored update: `USING NAMED` graphs.",
+            "in": "query",
+            "name": "using-named-graph-uri",
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "A stored update: write only while this commit is the head.",
+            "in": "query",
+            "name": "ifHead",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A stored update: the commit message.",
+            "in": "query",
+            "name": "message",
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -70703,6 +71040,21 @@
         "responses": {
           "200": {
             "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/UpdateResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Receipt"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DryRunReport"
+                    }
+                  ]
+                }
+              },
               "application/ld+json": {
                 "schema": {
                   "type": "string"
@@ -70740,6 +71092,11 @@
                   "type": "string"
                 }
               },
+              "application/rdf-patch": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/sparql-results+json": {
                 "schema": {
                   "$ref": "#/components/schemas/SparqlResults"
@@ -70763,7 +71120,14 @@
               },
               "application/x-sparkles+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SparklesResult"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SparklesResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UpdateResult"
+                    }
+                  ]
                 }
               },
               "text/csv": {
@@ -70782,8 +71146,32 @@
                 }
               }
             },
-            "description": "The results.",
+            "description": "A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked.",
             "headers": {
+              "Sparkles-Branch": {
+                "description": "The branch, when it is not `main`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Branch-Id": {
+                "description": "The branch's id, when it is not `main`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Commit": {
+                "description": "The commit a read saw, or a write produced.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Sparkles-Dataset-Id": {
+                "description": "The dataset id.",
+                "schema": {
+                  "type": "string"
+                }
+              },
               "Sparkles-Query-Version": {
                 "description": "The version run.",
                 "schema": {
@@ -70804,8 +71192,29 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           },
           "507": {
             "$ref": "#/components/responses/InsufficientStorage"
@@ -70832,7 +71241,7 @@
             "cloudflareAccess": []
           }
         ],
-        "summary": "Run a stored query (POST)",
+        "summary": "Run a stored query or update (POST)",
         "tags": [
           "SPARQL"
         ],

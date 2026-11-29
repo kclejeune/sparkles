@@ -950,6 +950,7 @@ impl Tools<'_> {
             grant: self.call.grant.clone(),
 
             preparation: self.call.preparation.clone(),
+            stored_writes: self.call.stored_writes,
         };
         let t = Tools {
             server: self.server,

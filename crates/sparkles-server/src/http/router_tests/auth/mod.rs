@@ -43,6 +43,7 @@ mod rename;
 mod server_settings;
 mod sessions;
 mod startup;
+mod stored_queries;
 mod tasks;
 mod tokens;
 pub(super) mod triples;

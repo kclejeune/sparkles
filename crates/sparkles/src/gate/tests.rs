@@ -176,7 +176,12 @@ fn a_stored_query_check_runs_the_pinned_version_only() {
     };
     let text = "SELECT ?s { ?s a <urn:Orphan> }";
     catalog
-        .put("orphans", def(text), Default::default())
+        .put(
+            "orphans",
+            def(text),
+            Default::default(),
+            crate::stored::Viewer::TRUSTED,
+        )
         .unwrap();
     let digest = sparkles_core::managed::settings_digest(text.as_bytes());
     let s = suite(&format!(
@@ -453,6 +458,7 @@ fn a_stored_query_without_a_digest_does_not_run() {
             "q",
             def("SELECT ?s { ?s a <urn:None> }"),
             Default::default(),
+            crate::stored::Viewer::TRUSTED,
         )
         .unwrap();
     let s = suite(
@@ -478,8 +484,17 @@ fn a_stored_query_without_a_digest_does_not_run() {
     // a query deleted and created again restarts at version 1, and the digest tells them apart
     let a = "SELECT ?s { ?s <urn:p> ?o }";
     let b = "SELECT ?s { ?s a <urn:None> }";
-    catalog.delete("q", None).unwrap();
-    catalog.put("q", def(a), Default::default()).unwrap();
+    catalog
+        .delete("q", None, crate::stored::Viewer::TRUSTED)
+        .unwrap();
+    catalog
+        .put(
+            "q",
+            def(a),
+            Default::default(),
+            crate::stored::Viewer::TRUSTED,
+        )
+        .unwrap();
     let pinned = |text: &str| {
         let digest = sparkles_core::managed::settings_digest(text.as_bytes());
         suite(&format!(
@@ -492,8 +507,17 @@ fn a_stored_query_without_a_digest_does_not_run() {
     let (sa, sb) = (pinned(a), pinned(b));
     assert_ne!(sa.revision(), sb.revision());
     assert_eq!(run(&sa, &inputs).results[0].status, Status::Failed);
-    catalog.delete("q", None).unwrap();
-    catalog.put("q", def(b), Default::default()).unwrap();
+    catalog
+        .delete("q", None, crate::stored::Viewer::TRUSTED)
+        .unwrap();
+    catalog
+        .put(
+            "q",
+            def(b),
+            Default::default(),
+            crate::stored::Viewer::TRUSTED,
+        )
+        .unwrap();
     assert_eq!(run(&sa, &inputs).results[0].code, Some("input-invalid"));
     assert!(run(&sb, &inputs).passed());
 }

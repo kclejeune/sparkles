@@ -25,6 +25,7 @@ fn read(server: &McpServer, principal: Principal, extra: Value) -> Value {
         grant: None,
 
         preparation: None,
+        stored_writes: None,
     };
     let mut args = json!({"dataset":"mem", "seeds":["urn:cite:entity"], "hops":0, "format":"json"});
     args.as_object_mut()
@@ -389,6 +390,7 @@ fn pooled_server_recall_keeps_selection_ceiling_distinct_from_query_memory_cap()
             held: None,
             grant: Some(grant.clone()),
             preparation: None,
+            stored_writes: None,
         };
         let args = json!({
             "dataset": "mem",

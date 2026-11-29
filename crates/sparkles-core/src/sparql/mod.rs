@@ -178,6 +178,9 @@ pub struct QueryOptions {
     /// A blank node with a stored node's label (`_:b…`) is that stored node. Any other
     /// label, such as a node a query minted (`_:q…`), is a new blank node of this query.
     pub initial_bindings: Vec<(String, Term)>,
+    /// List bindings (stored query list parameters): each entry becomes a `VALUES`
+    /// block joined at the top of the WHERE clause during planning.
+    pub list_bindings: Vec<(String, Vec<Term>)>,
     /// prefixes made available to the query (Fuseki doesn't do this; the CLI does)
     pub prefixes: Vec<(String, String)>,
     /// Executor optimizations in effect (all on by default; see [`Optimizations`]).
@@ -640,7 +643,7 @@ impl QueryResult {
 }
 
 pub fn parse_query(q: &str, base: Option<&str>, prefixes: &[(String, String)]) -> Result<Query> {
-    parse_query_inner(q, base, prefixes, None)
+    parse_query_inner(q, base, prefixes, None, Vec::new())
 }
 
 /// Like [`parse_query`], while bounding cumulative resolved IRI bytes materialized by
@@ -652,7 +655,94 @@ pub fn parse_query_with_max_resolved_iri_bytes(
     prefixes: &[(String, String)],
     max_resolved_iri_bytes: usize,
 ) -> Result<Query> {
-    parse_query_inner(q, base, prefixes, Some(max_resolved_iri_bytes))
+    parse_query_inner(q, base, prefixes, Some(max_resolved_iri_bytes), Vec::new())
+}
+
+/// Parse query `q` with the base IRI, prefixes and list bindings of `opts`. Each list
+/// binding is a `VALUES` block written first in the query's outermost WHERE group (see
+/// [`SparqlParser::with_leading_values`]), so it has the scope a block written there has.
+/// The options returned are `opts` without its list bindings, which the parsed query
+/// carries now, so that nothing downstream applies them again. They are a copy only
+/// when there are list bindings.
+pub fn parse_query_for<'o>(
+    q: &str,
+    opts: &'o QueryOptions,
+) -> Result<(Query, std::borrow::Cow<'o, QueryOptions>)> {
+    if opts.list_bindings.is_empty() {
+        let parsed = parse_query_inner(
+            q,
+            opts.base_iri.as_deref(),
+            &opts.prefixes,
+            None,
+            Vec::new(),
+        )?;
+        return Ok((parsed, std::borrow::Cow::Borrowed(opts)));
+    }
+    let values = list_values(&opts.list_bindings)?;
+    let parsed = parse_query_inner(q, opts.base_iri.as_deref(), &opts.prefixes, None, values)?;
+    let mut rest = opts.clone();
+    rest.list_bindings.clear();
+    Ok((parsed, std::borrow::Cow::Owned(rest)))
+}
+
+/// [`parse_query`] with the list bindings `lists` as `VALUES` blocks written first in
+/// the outermost WHERE group, as [`parse_query_for`] places them, for a caller that
+/// parses before it has its options. The options it then runs with carry no list
+/// bindings.
+pub fn parse_query_listed(
+    q: &str,
+    base: Option<&str>,
+    prefixes: &[(String, String)],
+    lists: &[(String, Vec<Term>)],
+) -> Result<Query> {
+    parse_query_inner(q, base, prefixes, None, list_values(lists)?)
+}
+
+/// [`parse_query_for`] on options the caller owns, which lose their list bindings in
+/// place.
+fn parse_query_taking(q: &str, opts: &mut QueryOptions) -> Result<Query> {
+    let values = list_values(&std::mem::take(&mut opts.list_bindings))?;
+    parse_query_inner(q, opts.base_iri.as_deref(), &opts.prefixes, None, values)
+}
+
+/// The `VALUES` blocks of list bindings, one per list, in order. An empty list is an
+/// empty block, which has no solutions. A value that is not an IRI or a literal is an
+/// error.
+pub(crate) fn list_values(lists: &[(String, Vec<Term>)]) -> Result<Vec<GraphPattern>> {
+    let mut blocks = Vec::with_capacity(lists.len());
+    for (name, terms) in lists {
+        let mut bindings: Vec<Vec<Option<spargebra::term::GroundTerm>>> =
+            Vec::with_capacity(terms.len());
+        for t in terms {
+            let g = match t {
+                Term::NamedNode(n) => spargebra::term::GroundTerm::NamedNode(n.clone()),
+                Term::Literal(l) => spargebra::term::GroundTerm::Literal(l.clone()),
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "list parameter '{name}': {t} is not an IRI or a literal"
+                    )));
+                }
+            };
+            bindings.push(vec![Some(g)]);
+        }
+        blocks.push(GraphPattern::Values {
+            variables: vec![spargebra::term::Variable::new_unchecked(name)],
+            bindings,
+        });
+    }
+    Ok(blocks)
+}
+
+/// The refusal of list bindings that reach a query already parsed, which cannot take
+/// them: a list left out would leave its variable free.
+fn refuse_list_bindings(opts: &QueryOptions) -> Result<()> {
+    if opts.list_bindings.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::invalid(
+            "list parameters apply when the query is parsed from its text",
+        ))
+    }
 }
 
 fn parse_query_inner(
@@ -660,8 +750,12 @@ fn parse_query_inner(
     base: Option<&str>,
     prefixes: &[(String, String)],
     max_resolved_iri_bytes: Option<usize>,
+    leading_values: Vec<GraphPattern>,
 ) -> Result<Query> {
     let mut p = aggext::register(SparqlParser::new());
+    if !leading_values.is_empty() {
+        p = p.with_leading_values(leading_values);
+    }
     if let Some(limit) = max_resolved_iri_bytes {
         p = p.with_max_resolved_iri_bytes(limit);
     }
@@ -1418,7 +1512,8 @@ pub fn query_source(
     source.validate_query_instance(store)?;
     source.query_input().2.check()?;
     let started = Instant::now();
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
     let mut result = execute_retained_source(source, &parsed, opts, parse_ms, None)?;
     if result.kind == QueryKind::Select {
@@ -1448,7 +1543,7 @@ pub fn query_snapshot_prepared(
     let source = prepared.read_source();
     preparation.check()?;
     let started = Instant::now();
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let parsed = parse_query_taking(q, &mut opts)?;
     let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
     preparation.check()?;
     let mut result = execute_retained_source(source, &parsed, &opts, parse_ms, None)?;
@@ -1468,7 +1563,8 @@ pub(crate) fn query_prepared_source(
     opts: &QueryOptions,
 ) -> Result<QueryResult> {
     source.query_input().2.check()?;
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     execute_retained_source(source, &parsed, opts, 0.0, None)
 }
 
@@ -1480,7 +1576,8 @@ pub(crate) fn query_pattern(
     q: &str,
     opts: &QueryOptions,
 ) -> Result<QueryResult> {
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     let stack = depth::check_query(&parsed)?;
     depth::with_stack(stack, || {
         let start = Instant::now();
@@ -1512,7 +1609,8 @@ pub(crate) fn query_prepared_pattern_source(
     opts: &QueryOptions,
 ) -> Result<QueryResult> {
     source.query_input().2.check()?;
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     execute_retained_source(
         source,
         &parsed,
@@ -1591,7 +1689,8 @@ pub fn query_with_plan(
     opts: &QueryOptions,
 ) -> std::result::Result<QueryResult, Box<Failed>> {
     let t0 = Instant::now();
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut r = execute_query_with_plan(snap, &parsed, opts, parse_ms)?;
     if r.kind == QueryKind::Select {
@@ -1939,18 +2038,20 @@ fn prepare_query_input_policy(
         .map(|(name, term)| planner.bind_initial(name, term))
         .collect();
     let saved_pattern = pattern;
+    refuse_list_bindings(opts)?;
+    let pattern_ref = pattern;
     let (kind, pattern) = match parsed {
-        Query::Select { .. } => (QueryKind::Select, pattern.clone()),
+        Query::Select { .. } => (QueryKind::Select, pattern_ref.clone()),
         Query::Ask { .. } => (
             QueryKind::Ask,
             GraphPattern::Slice {
-                inner: Box::new(pattern.clone()),
+                inner: Box::new(pattern_ref.clone()),
                 start: 0,
                 length: Some(1),
             },
         ),
-        Query::Construct { .. } => (QueryKind::Construct, pattern.clone()),
-        Query::Describe { .. } => (QueryKind::Describe, pattern.clone()),
+        Query::Construct { .. } => (QueryKind::Construct, pattern_ref.clone()),
+        Query::Describe { .. } => (QueryKind::Describe, pattern_ref.clone()),
     };
     planner.view_patterns = inherited.and_then(|view| view.patterns.as_deref());
     let input = if planner.view_patterns.is_some() {
@@ -2282,7 +2383,8 @@ fn graph_root(kind: QueryKind, mut where_plan: PlanInfo, stage: Instant) -> Plan
 /// EXPLAIN: source algebra (SSE) and the plan with the request's bindings applied,
 /// without executing it.
 pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(String, PlanInfo)> {
-    let parsed = parse_query(q, opts.base_iri.as_deref(), &opts.prefixes)?;
+    let (parsed, unlisted) = parse_query_for(q, opts)?;
+    let opts: &QueryOptions = &unlisted;
     let depth = depth::check_query(&parsed)?;
     depth::with_stack(depth, || {
         let (_, dataset, base) = split(&parsed);
@@ -2320,6 +2422,8 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
         for (name, term) in &opts.initial_bindings {
             planner.bind_initial(name, term);
         }
+        refuse_list_bindings(opts)?;
+        let pattern = pattern.clone();
         // the shape that execution plans: ASK as a slice of one solution
         let kind = match parsed {
             Query::Select { .. } => QueryKind::Select,
@@ -2329,11 +2433,11 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
         };
         let pattern = match kind {
             QueryKind::Ask => GraphPattern::Slice {
-                inner: Box::new(pattern.clone()),
+                inner: Box::new(pattern),
                 start: 0,
                 length: Some(1),
             },
-            _ => pattern.clone(),
+            _ => pattern,
         };
         let pattern = rdfs::apply(&ctx, &pattern);
         let node = planner.plan(&pattern, &ActiveGraph::Default, Vec::new())?;

@@ -819,7 +819,12 @@ async fn stored_queries_run_on_the_view() {
     }))
     .unwrap();
     ds.queries
-        .put("foxes", def.clone(), sparkles::stored::Change::default())
+        .put(
+            "foxes",
+            def.clone(),
+            sparkles::stored::Change::default(),
+            sparkles::stored::Viewer::TRUSTED,
+        )
         .unwrap();
     let get = |u: &'static str, user: &'static str| {
         let app = s.app.clone();

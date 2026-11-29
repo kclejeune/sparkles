@@ -82,19 +82,6 @@ impl Tools<'_> {
         let ds = self.dataset(a.dataset.as_deref())?;
         let prefixes = dataset_prefixes(&ds);
         let p = &self.call.principal;
-        // the stored queries the caller may run, as the stored-query tools offer them
-        let runnable = p.can_at(&ds.name, Endpoint::Query, Level::Read);
-        let mut candidates: Vec<(String, sparkles::stored::Stored)> = if runnable {
-            ds.dataset
-                .queries()
-                .list()
-                .into_iter()
-                .filter(|(_, s)| s.definition.mcp && s.definition.check().is_ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
         // the tool names this caller sees (none with --no-stored-queries)
         let tools: BTreeMap<String, String> = self
             .server
@@ -103,6 +90,28 @@ impl Tools<'_> {
             .filter(|t| t.dataset.name == ds.name)
             .map(|t| (t.query, t.name))
             .collect();
+        // the stored queries the caller may run, in its own view as the stored-query
+        // tools see it: no other owner's private query, and an update only when the
+        // caller is offered its tool
+        let runnable = p.can_at(&ds.name, Endpoint::Query, Level::Read);
+        let mut candidates: Vec<(String, sparkles::stored::Stored)> = if runnable {
+            ds.dataset
+                .queries()
+                .list_own(p.identity())
+                .into_iter()
+                .filter(|(n, s)| {
+                    s.definition.mcp
+                        && match s.definition.check() {
+                            Ok(sparkles::stored::Kind::Update) => tools.contains_key(n),
+                            Ok(_) => true,
+                            Err(_) => false,
+                        }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
         let docs: Vec<String> = candidates
             .iter()
             .map(|(_, s)| document(&s.definition, &prefixes))

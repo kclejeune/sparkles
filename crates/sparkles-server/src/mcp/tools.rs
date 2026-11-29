@@ -130,7 +130,7 @@ pub(crate) fn sparql_query_full(
         return Err(t.ctx(&[], 0.0).engine(Error::Cancelled));
     }
     let a: SparqlQueryArgs = parse(args)?;
-    let (out, whole) = t.run_sparql_with(a, Vec::new(), true)?;
+    let (out, whole) = t.run_sparql_with(a, Default::default(), true)?;
     Ok((out, whole.unwrap_or(Value::Null)))
 }
 
@@ -818,8 +818,20 @@ impl Tools<'_> {
         prefixes: &BTreeMap<String, String>,
         ctx: &ErrorContext,
     ) -> Result<Query, ToolError> {
+        self.parse_query_listed(q, prefixes, &[], ctx)
+    }
+
+    /// [`Tools::parse_query`] with the list bindings of a stored query, which the parser
+    /// places as `VALUES` blocks at the start of the outermost WHERE group.
+    pub(crate) fn parse_query_listed(
+        &self,
+        q: &str,
+        prefixes: &BTreeMap<String, String>,
+        lists: &[(String, Vec<Term>)],
+        ctx: &ErrorContext,
+    ) -> Result<Query, ToolError> {
         let pv = prefix_vec(prefixes);
-        sparql::parse_query(q, None, &pv).map_err(|e| {
+        sparql::parse_query_listed(q, None, &pv, lists).map_err(|e| {
             if is_update(q, &pv) {
                 let hint = if self.server.offers("sparql_update") {
                     "use sparql_update"
@@ -1300,14 +1312,14 @@ impl Tools<'_> {
 
     fn sparql_query(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         let a: SparqlQueryArgs = parse(args)?;
-        self.run_sparql(a, Vec::new())
+        self.run_sparql(a, Default::default())
     }
 
     /// `sparql_query` with `bindings` as initial bindings (stored queries).
     pub(super) fn run_sparql(
         &self,
         a: SparqlQueryArgs,
-        bindings: Vec<(String, Term)>,
+        bindings: sparkles::stored::Bindings,
     ) -> Result<Outcome, ToolError> {
         self.run_sparql_with(a, bindings, false).map(|(o, _)| o)
     }
@@ -1318,7 +1330,7 @@ impl Tools<'_> {
     fn run_sparql_with(
         &self,
         a: SparqlQueryArgs,
-        bindings: Vec<(String, Term)>,
+        bindings: sparkles::stored::Bindings,
         full: bool,
     ) -> Result<(Outcome, Option<Value>), ToolError> {
         let cfg = self.cfg();
@@ -1352,7 +1364,8 @@ impl Tools<'_> {
         let mode = Self::reasoning_mode(&ds, a.reasoning.as_ref())?;
         let reasoning = mode.reads_inferences() && ds.read_reasoning().is_some();
         let t0 = Instant::now();
-        let mut parsed = self.parse_query(&a.query, &prefix_map, &ctx)?;
+        // a stored query's lists are part of the parse, so the options carry none
+        let mut parsed = self.parse_query_listed(&a.query, &prefix_map, &bindings.lists, &ctx)?;
         let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
         // exactTotal=false: stop after offset+maxRows+1 solutions
         let capped = !exact_total && matches!(parsed, Query::Select { .. });
@@ -1389,7 +1402,7 @@ impl Tools<'_> {
         if let Some(m) = a.aggregate_errors {
             opts.aggregate_errors = Some(m);
         }
-        opts.initial_bindings = bindings;
+        opts.initial_bindings = bindings.initial;
         let request = self
             .call
             .preparation

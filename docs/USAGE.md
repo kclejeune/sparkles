@@ -1403,11 +1403,15 @@ sparkles queries versions --loc db adults
 ```
 
 `sparkles queries run` runs the query with the database's DESCRIBE setting and RDFS on
-read, as the server does. `list`, `get` and `versions` read the stored queries without
-locking the database, so they also work while a server has it open. `put`, `delete`
-and `run` need the database to themselves.
+read, as the server does. A repeated `--set` gives a list parameter its values, and a
+stored update runs through the update engine and prints its counts and commit. `list`,
+`get` and `versions` read the stored queries without locking the database, so they also
+work while a server has it open. `put`, `delete` and `run` need the database to
+themselves. The command works on the dataset-visible queries, and private queries are
+reached through the server.
 
-On a server, `PUT /$/queries/{ds}/{name}` stores a definition (it needs `admin`), and
+On a server, `PUT /$/queries/{ds}/{name}` stores a definition, which needs `admin`
+unless it is a private query of the caller's own, and
 `GET /{ds}/queries/{name}?minAge=40` runs it with the caller's permissions, budgets and
 rate limits:
 
@@ -1418,10 +1422,26 @@ curl -X PUT localhost:3030/$/queries/books/adults -H 'Content-Type: application/
 curl 'localhost:3030/books/queries/adults?minAge=40' -H 'Accept: text/csv'
 ```
 
+A definition with `kind: "update"` stores a SPARQL Update, which a `POST` runs through
+the write path of `/{ds}/update` with the caller's write grant:
+
+```sh
+curl -X PUT localhost:3030/$/queries/books/finish -H 'Content-Type: application/json' \
+  -d '{"kind": "update",
+       "query": "PREFIX ex: <http://ex.org/> DELETE { ?b ex:status ?s } INSERT { ?b ex:status \"done\" } WHERE { ?b ex:status ?s FILTER(?b = ?book) }",
+       "parameters": {"book": {"type": "iri"}}}'
+curl -X POST 'localhost:3030/books/queries/finish?dryRun=true' --data-urlencode 'book=<http://ex.org/b1>'
+```
+
+A parameter with `list: true` takes several values, as `?city=a&city=b` or a JSON array,
+and an empty list matches nothing. A definition with `visibility: "private"` belongs to
+the caller that stores it and is shown to nobody else but the dataset's admins.
+
 Each change is a new version with its time, author and message. The MCP server offers
-every stored query as a tool named `<dataset>__<query>`, and the UI's query page lists
-them with a form for their parameters. [API.md](API.md#stored-queries) describes the
-definitions, the parameter types and the versions.
+every stored query as a tool named `<dataset>__<query>`, and stored updates as tools
+when updates are enabled. The UI's query page lists the stored queries with a form for
+their parameters. [API.md](API.md#stored-queries) describes the definitions, the
+parameter types, stored updates, private queries and the versions.
 
 ### Incremental views
 

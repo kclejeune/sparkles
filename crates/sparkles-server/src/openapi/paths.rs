@@ -3045,7 +3045,16 @@ fn queries(p: &mut Paths) {
             "Get a stored query",
         )
         .see("stored-queries")
-        .query("version", int(), "An older version, while it is kept.")
+        .query(
+            "version",
+            int(),
+            "An older version, while it is kept and the caller may see it.",
+        )
+        .query(
+            "owner",
+            s(),
+            "The owner of the private query to reach. Only an admin names another owner.",
+        )
         .resp_h(
             "200",
             "The definition.",
@@ -3055,13 +3064,14 @@ fn queries(p: &mut Paths) {
     );
     p.add(
         op(PUT, "/$/queries/{ds}/{name}", "putStoredQuery", "Stored queries", "Store a query")
-            .doc("Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist.")
+            .doc("Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist. Any reader of the dataset keeps private queries of its own, and a dataset-visible definition or an update needs `admin`. A private name is the caller's own, so another owner's query of the same name is neither shown nor changed. A private name that a dataset query has, and a dataset name that another owner's private query has, answer `409`.")
             .see("stored-queries")
             .params(&["ifMatch", "ifNoneMatch", "commitMessage"])
-            .json_body(true, "StoredQuery")
+            .query("owner", s(), "The owner of the private query to reach. Only an admin names another owner.")
+            .json_body(true, "StoredQueryInput")
             .json("200", "Stored as a new version, or unchanged (`changed: false`).", "StoredQuery")
             .json("201", "Created.", "StoredQuery")
-            .errors(&[400, 409, 412]),
+            .errors(&[400, 403, 409, 412]),
     );
     p.add(
         op(
@@ -3071,10 +3081,12 @@ fn queries(p: &mut Paths) {
             "Stored queries",
             "Delete a stored query",
         )
+        .doc("Deletes the caller's private query of this name, or else the dataset query, which needs `admin`.")
         .see("stored-queries")
         .param("ifMatch")
+        .query("owner", s(), "The owner of the private query to reach. Only an admin names another owner.")
         .no_content("Deleted with its versions.")
-        .errors(&[412]),
+        .errors(&[403, 404, 412]),
     );
     p.add(
         op(
@@ -3085,9 +3097,14 @@ fn queries(p: &mut Paths) {
             "List the versions of a stored query",
         )
         .see("stored-queries")
+        .query(
+            "owner",
+            s(),
+            "The owner of the private query to reach. Only an admin names another owner.",
+        )
         .json(
             "200",
-            "The kept versions, newest first.",
+            "The kept versions the caller may see, newest first.",
             "StoredQueryVersions",
         ),
     );
@@ -3145,14 +3162,39 @@ fn queries(p: &mut Paths) {
     );
     for (m, id, summary) in [
         (GET, "runStoredQuery", "Run a stored query"),
-        (POST, "runStoredQueryPost", "Run a stored query (POST)"),
+        (
+            POST,
+            "runStoredQueryPost",
+            "Run a stored query or update (POST)",
+        ),
     ] {
         let mut o = op(m.clone(), "/{ds}/queries/{name}", id, "SPARQL", summary)
-            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`). The run takes the parameters of `/{ds}/sparql`, and `version`.")
+            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.")
             .see("stored-queries")
-            .params(&["format", "timeout", "reasoning", "nocache", "at", "send", "execution"])
-            .query("version", int(), "Run an older version.");
+            .params(&["format", "reasoning", "nocache", "at", "send", "execution"])
+            .query("version", int(), "Run an older version.")
+            .header("Sparkles-Query-Owner", s(), "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.");
         if m == POST {
+            // a stored update takes the parameters of every write, which include `timeout`,
+            // and the budgets of `/{ds}/update`, which the shared executor reads
+            o = write_params(o)
+                .params(&["memoryMb", "maxRows", "maxRowsProduced", "aggregateErrors"])
+                .query(
+                    "using-graph-uri",
+                    json!({ "type": "array", "items": { "type": "string" } }),
+                    "A stored update: `USING` graphs.",
+                )
+                .query(
+                    "using-named-graph-uri",
+                    json!({ "type": "array", "items": { "type": "string" } }),
+                    "A stored update: `USING NAMED` graphs.",
+                )
+                .query(
+                    "ifHead",
+                    int(),
+                    "A stored update: write only while this commit is the head.",
+                )
+                .query("message", s(), "A stored update: the commit message.");
             o = o.body(
                 false,
                 "Parameter values.",
@@ -3161,16 +3203,31 @@ fn queries(p: &mut Paths) {
                     "application/x-www-form-urlencoded": { "schema": { "type": "object", "additionalProperties": true } },
                 }),
             );
+        } else {
+            o = o.param("timeout");
         }
-        p.add(
+        let version = json!({ "Sparkles-Query-Version": { "description": "The version run.", "schema": { "type": "integer" } } });
+        let o = if m == POST {
+            // a stored query's results, or a stored update's reply as `/{ds}/update` gives it
+            let mut content = query_results();
+            content["application/json"] = json!({ "schema": { "anyOf": [sref("UpdateResult"), sref("Receipt"), sref("DryRunReport")] } });
+            content["application/x-sparkles+json"] =
+                json!({ "schema": { "anyOf": [sref("SparklesResult"), sref("UpdateResult")] } });
+            content["application/rdf-patch"] = text();
+            let mut headers = commit_headers();
+            headers["Sparkles-Query-Version"] = version["Sparkles-Query-Version"].clone();
             o.resp_h(
                 "200",
-                "The results.",
-                Some(query_results()),
-                json!({ "Sparkles-Query-Version": { "description": "The version run.", "schema": { "type": "integer" } } }),
+                "A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked.",
+                Some(content),
+                headers,
             )
-            .errors(&[400, 408, 507]),
-        );
+            .errors(&[400, 403, 404, 405, 408, 409, 412, 413, 415, 422, 503, 507])
+        } else {
+            o.resp_h("200", "The results.", Some(query_results()), version)
+                .errors(&[400, 403, 404, 405, 408, 412, 422, 507])
+        };
+        p.add(o);
     }
 }
 

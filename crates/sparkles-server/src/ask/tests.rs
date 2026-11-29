@@ -355,6 +355,7 @@ fn a27_small_context_trims_the_grounding() {
                 &format!("class_{i}"),
                 d,
                 sparkles::stored::Change::default(),
+                sparkles::stored::Viewer::TRUSTED,
             )
             .unwrap();
     }
@@ -628,6 +629,7 @@ fn demo_set_gold_queries() {
             grant: None,
 
             preparation: None,
+            stored_writes: None,
         };
         let mut a = Map::new();
         a.insert("query".into(), gold.into());

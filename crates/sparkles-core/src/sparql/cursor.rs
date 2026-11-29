@@ -1187,7 +1187,8 @@ fn open_pattern_cursor_input(
         .depth
         .min(depth::MAX_ALGEBRA_DEPTH);
     depth::with_stack(parser_depth, || {
-        let parsed = super::parse_query(query, options.base_iri.as_deref(), &options.prefixes)?;
+        let (parsed, unlisted) = super::parse_query_for(query, options)?;
+        let options: &QueryOptions = &unlisted;
         let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         open_parsed_cursor_input(
             snapshot, &parsed, query, options, cursor, expected, source, parent, started, parse_ms,
@@ -2217,7 +2218,8 @@ pub fn query_execution_with_plan(
     };
     let retry_snapshot = snapshot.clone();
     depth::with_stack(parser_depth, move || {
-        let parsed = super::parse_query(query, options.base_iri.as_deref(), &options.prefixes)?;
+        let (parsed, unlisted) = super::parse_query_for(query, options)?;
+        let options: &QueryOptions = &unlisted;
         let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         let levels = depth::check_query(&parsed)?;
         // the algebra is dropped on the stack sized for its depth

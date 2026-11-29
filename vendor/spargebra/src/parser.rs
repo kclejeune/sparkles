@@ -51,6 +51,9 @@ pub struct SparqlParser {
     max_resolved_iri_bytes: Option<usize>,
     /// Reject Jena ARQ's syntax extensions (see [`SparqlParser::with_arq_syntax`]).
     sparql_only: bool,
+    /// `VALUES` blocks to write first in the outermost WHERE group (see
+    /// [`SparqlParser::with_leading_values`]).
+    leading_values: Vec<GraphPattern>,
 }
 
 impl SparqlParser {
@@ -99,6 +102,24 @@ impl SparqlParser {
             Iri::parse(prefix_iri.into())?.into_inner(),
         );
         Ok(self)
+    }
+
+    /// Joins `values`, each a [`GraphPattern::Values`] block, at the start of the outermost
+    /// WHERE group of the query, or of each WHERE group of the update's operations, as if
+    /// they were written there first, before the group's first triples. Subqueries,
+    /// nested groups and `EXISTS` patterns do not get them. A WHERE group that is one
+    /// subquery, `CONSTRUCT WHERE`, `DELETE WHERE` and `DESCRIBE` without WHERE join
+    /// them with their whole pattern. `SELECT *` projects their variables, as it would
+    /// for blocks written in the text.
+    ///
+    /// The blocks bind a parameter that takes several values: the algebra cannot place
+    /// them afterwards, because a nested group is lowered into the same operators as the
+    /// group that holds it.
+    #[inline]
+    #[must_use]
+    pub fn with_leading_values(mut self, values: Vec<GraphPattern>) -> Self {
+        self.leading_values = values;
+        self
     }
 
     /// Adds a new function to be parsed as a custom aggregate function and not as a regular custom function.
@@ -206,6 +227,7 @@ impl SparqlParser {
         state.placeholder_prefixes = self.placeholder_prefixes;
         state.max_resolved_iri_bytes = self.max_resolved_iri_bytes;
         state.arq = !self.sparql_only;
+        state.leading_values = self.leading_values;
         #[cfg(feature = "standard-unicode-escaping")]
         let query = unescape_unicode_codepoints(query);
         too_deep(&query)?;
@@ -238,6 +260,7 @@ impl SparqlParser {
         );
         state.max_resolved_iri_bytes = self.max_resolved_iri_bytes;
         state.arq = !self.sparql_only;
+        state.leading_values = self.leading_values;
         #[cfg(feature = "standard-unicode-escaping")]
         let update = unescape_unicode_codepoints(update);
         too_deep(&update)?;
@@ -714,6 +737,16 @@ fn new_join(l: GraphPattern, r: GraphPattern) -> GraphPattern {
             right: Box::new(r),
         },
     }
+}
+
+/// `p` after the leading `VALUES` blocks of `state`, as a group that starts with them
+/// joins its elements.
+fn after_leading_values(state: &ParserState, p: GraphPattern) -> GraphPattern {
+    let mut g = GraphPattern::default();
+    for v in &state.leading_values {
+        g = new_join(g, v.clone());
+    }
+    new_join(g, p)
 }
 
 fn not_empty_fold<T>(
@@ -1951,6 +1984,8 @@ pub struct ParserState {
     aggregates: Vec<Vec<(Variable, AggregateExpression)>>,
     /// Jena ARQ's syntax extensions are accepted (the `arq()` rule)
     arq: bool,
+    /// `VALUES` blocks that the outermost WHERE groups start with
+    leading_values: Vec<GraphPattern>,
 }
 
 impl ParserState {
@@ -1975,6 +2010,7 @@ impl ParserState {
             currently_used_bnodes: HashSet::new(),
             aggregates: Vec::new(),
             arq: true,
+            leading_values: Vec::new(),
         }
     }
 
@@ -2304,7 +2340,7 @@ parser! {
 
         rule VersionSpecifier() = STRING_LITERAL1() / STRING_LITERAL2() {}
 
-        rule SelectQuery() -> Query = s:SelectClause() _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+        rule SelectQuery() -> Query = s:SelectClause() _ d:DatasetClauses() _ w:WhereClause(true) _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
             Ok(Query::Select {
                 dataset: d,
                 pattern: build_select(s, w, g, h, o, l, v, state)?,
@@ -2323,7 +2359,7 @@ parser! {
             }
         }
         rule SubSelect_rest() -> (GraphPattern, Option<(Vec<Variable>, Vec<(Expression, Variable)>)>, Option<Expression>, Option<Vec<OrderExpression>>, Option<(usize, Option<usize>)>, Option<GraphPattern>) =
-            w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {
+            w:WhereClause(false) _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {
                 (w, g, h, o, l, v)
             }
 
@@ -2358,7 +2394,7 @@ parser! {
             "(" _ e:Expression() _ i("AS") _ v:Var() _ ")" _ { SelectionMember::Expression(e, v) }
 
         rule ConstructQuery() -> Query =
-            i("CONSTRUCT") _ c:ConstructTemplate() ConstructQuery_clear() _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("CONSTRUCT") _ c:ConstructTemplate() ConstructQuery_clear() _ d:DatasetClauses() _ w:WhereClause(true) _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Construct {
                     template: c.0,
                     graph_templates: c.1,
@@ -2380,6 +2416,7 @@ parser! {
                     let inner = Box::new(GraphPattern::Bgp { patterns: t.triples.clone() });
                     pattern = new_join(pattern, GraphPattern::Graph { name, inner });
                 }
+                let pattern = after_leading_values(state, pattern);
                 Ok(Query::Construct {
                     template: c.0,
                     graph_templates: c.1,
@@ -2393,14 +2430,16 @@ parser! {
         }
 
         rule DescribeQuery() -> Query =
-            i("DESCRIBE") _ "*" _ d:DatasetClauses() _ w:WhereClause()? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("DESCRIBE") _ "*" _ d:DatasetClauses() _ w:WhereClause(true)? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+                let w = w.unwrap_or_else(|| after_leading_values(state, GraphPattern::default()));
                 Ok(Query::Describe {
                     dataset: d,
-                    pattern: build_select(Selection::default(), w.unwrap_or_default(), g, h, o, l, v, state)?,
+                    pattern: build_select(Selection::default(), w, g, h, o, l, v, state)?,
                     base_iri: state.base_iri.clone()
                 })
             } /
-            i("DESCRIBE") _ p:DescribeQuery_item()+ _ d:DatasetClauses() _ w:WhereClause()? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("DESCRIBE") _ p:DescribeQuery_item()+ _ d:DatasetClauses() _ w:WhereClause(true)? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+                let w = w.unwrap_or_else(|| after_leading_values(state, GraphPattern::default()));
                 Ok(Query::Describe {
                     dataset: d,
                     pattern: build_select(Selection {
@@ -2410,13 +2449,13 @@ parser! {
                             NamedNodePattern::NamedNode(n) => SelectionMember::Expression(n.into(), variable()),
                             NamedNodePattern::Variable(v) => SelectionMember::Variable(v)
                         }).collect())
-                    }, w.unwrap_or_default(), g, h, o, l, v, state)?,
+                    }, w, g, h, o, l, v, state)?,
                     base_iri: state.base_iri.clone()
                 })
             }
         rule DescribeQuery_item() -> NamedNodePattern = i:VarOrIri() _ { i }
 
-        rule AskQuery() -> Query = i("ASK") _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+        rule AskQuery() -> Query = i("ASK") _ d:DatasetClauses() _ w:WhereClause(true) _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
             Ok(Query::Ask {
                 dataset: d,
                 pattern: build_select(Selection::default(), w, g, h, o, l, v, state)?,
@@ -2454,7 +2493,9 @@ parser! {
 
         rule SourceSelector() -> NamedNode = iri()
 
-        rule WhereClause() -> GraphPattern = i("WHERE")? _ p:GroupGraphPattern() {
+        // `seed`: this is the outermost WHERE group, which starts with the leading `VALUES`
+        // blocks
+        rule WhereClause(seed: bool) -> GraphPattern = i("WHERE")? _ p:GroupGraphPattern_seeded(seed) {
             p
         }
 
@@ -2597,6 +2638,7 @@ parser! {
                     GraphNamePattern::Variable(graph_name) => GraphPattern::Graph { name: graph_name.clone().into(), inner: Box::new(bgp) },
                 }
             }).reduce(new_join).unwrap_or_default();
+            let pattern = after_leading_values(state, pattern);
             let delete = d.into_iter().map(GroundQuadPattern::try_from).collect::<Result<Vec<_>,_>>().map_err(|()| "Blank nodes are not allowed in DELETE WHERE")?;
             Ok(vec![GraphUpdateOperation::DeleteInsert {
                 delete,
@@ -2606,7 +2648,7 @@ parser! {
             }])
         }
 
-        rule Modify() -> Vec<GraphUpdateOperation> = with:Modify_with()? _ c:Modify_clauses() _ u:(UsingClause() ** (_)) _ i("WHERE") _ pattern:GroupGraphPattern() {
+        rule Modify() -> Vec<GraphUpdateOperation> = with:Modify_with()? _ c:Modify_clauses() _ u:(UsingClause() ** (_)) _ i("WHERE") _ pattern:GroupGraphPattern_seeded(true) {
             let (delete, insert) = c;
             let mut delete = delete.unwrap_or_default();
             let mut insert = insert.unwrap_or_default();
@@ -2726,7 +2768,8 @@ parser! {
         }
         rule TriplesTemplate_inner() -> Vec<TriplePattern> = _ t:TriplesSameSubject() _ { t }
 
-        rule GroupGraphPattern() -> GraphPattern = p:GroupGraphPatternWithFilters() {
+        rule GroupGraphPattern() -> GraphPattern = p:GroupGraphPattern_seeded(false) { p }
+        rule GroupGraphPattern_seeded(seed: bool) -> GraphPattern = p:GroupGraphPatternWithFilters_seeded(seed) {
             match p {
                 (inner, Some(expr)) => GraphPattern::Filter { expr, inner: Box::new(inner) },
                 (inner, None) => inner,
@@ -2735,18 +2778,26 @@ parser! {
         // A group's pattern and the conjunction of the FILTERs written directly in it
         // (SPARQL 1.1 §18.2.2.7), kept apart so that OPTIONAL can tell them from a filter
         // of a nested group.
-        rule GroupGraphPatternWithFilters() -> (GraphPattern, Option<Expression>) =
-            "{" _ GroupGraphPattern_clear() p:GroupGraphPatternSub() GroupGraphPattern_clear() _ "}" { p } /
-            "{" _ GroupGraphPattern_clear() p:SubSelect() GroupGraphPattern_clear() _ "}" { (p, None) }
+        rule GroupGraphPatternWithFilters() -> (GraphPattern, Option<Expression>) = p:GroupGraphPatternWithFilters_seeded(false) { p }
+        rule GroupGraphPatternWithFilters_seeded(seed: bool) -> (GraphPattern, Option<Expression>) =
+            "{" _ GroupGraphPattern_clear() p:GroupGraphPatternSub(seed) GroupGraphPattern_clear() _ "}" { p } /
+            "{" _ GroupGraphPattern_clear() p:SubSelect() GroupGraphPattern_clear() _ "}" {
+                (if seed { after_leading_values(state, p) } else { p }, None)
+            }
         rule GroupGraphPattern_clear() = {
              // We deal with blank nodes aliases rule
             state.used_bnodes.extend(state.currently_used_bnodes.iter().cloned());
             state.currently_used_bnodes.clear();
         }
 
-        rule GroupGraphPatternSub() -> (GraphPattern, Option<Expression>) = a:TriplesBlock()? _ b:GroupGraphPatternSub_item()* {?
+        rule GroupGraphPatternSub(seed: bool) -> (GraphPattern, Option<Expression>) = a:TriplesBlock()? _ b:GroupGraphPatternSub_item()* {?
             let mut filter: Option<Expression> = None;
+            // the leading `VALUES` blocks come before the group's first triples, as when
+            // they are written first
             let mut g = a.map_or_else(GraphPattern::default, build_bgp);
+            if seed {
+                g = after_leading_values(state, g);
+            }
             for e in b.into_iter().flatten() {
                 match e {
                     PartialGraphPattern::Optional(p, f) => {

@@ -370,6 +370,10 @@ pub struct Call {
     /// Initialized once at the real server entry, before derived tool work.
     /// Continuations clone this same owner rather than making another allowance.
     pub(crate) preparation: Option<sparkles::access::Preparation>,
+    /// whether the HTTP request was admitted as a stored update (`Some(true)`) or a
+    /// stored query (`Some(false)`) of the stored tool it calls, which the tool checks
+    /// against the definition it runs; `None` on stdio and for other tools
+    pub(crate) stored_writes: Option<bool>,
 }
 
 impl McpServer {

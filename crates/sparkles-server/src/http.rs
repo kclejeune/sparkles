@@ -108,7 +108,7 @@ mod ontology {
     }
 }
 mod patch;
-mod queries;
+pub(crate) mod queries;
 pub(crate) mod views;
 pub(crate) use views::start as start_views;
 pub(crate) mod schema;
@@ -1128,6 +1128,20 @@ pub(crate) fn main_dataset(st: &AppState, name: &str) -> ApiResult<Arc<Dataset>>
     }
 }
 
+/// The dataset `name` on the branch the request chose, as [`dataset`] resolves it for
+/// the handler, without recording it as the request's serving source. `None` when it
+/// does not resolve, which the handler then reports. The auth layer resolves a stored
+/// run's definition through it, so that admission reads the catalog the run reads.
+pub(crate) fn selected_dataset(st: &AppState, name: &str) -> Option<Arc<Dataset>> {
+    let crate::state::Lookup::Open(ds) = st.lookup(name) else {
+        return None;
+    };
+    match branches::current() {
+        Some(b) if b != sparkles::branch::MAIN => st.branch_dataset(&ds, &b).ok(),
+        _ => Some(ds),
+    }
+}
+
 pub(crate) fn dataset(st: &AppState, name: &str) -> ApiResult<Arc<Dataset>> {
     let ds = match st.lookup(name) {
         crate::state::Lookup::Open(ds) => ds,
@@ -1842,7 +1856,7 @@ async fn query_endpoint(
         return Err(err(StatusCode::BAD_REQUEST, "missing 'query' parameter"));
     }
     crate::obs::log_query_text(&query);
-    run_query(st, ds, p, uri, headers, params, query, Vec::new()).await
+    run_query(st, ds, p, uri, headers, params, query, Default::default()).await
 }
 
 /// The query of the startup warm-up ([`crate::warm`]) on `ds`, run as `/{ds}/sparql`
@@ -1863,7 +1877,7 @@ pub(crate) async fn warm_up_query(
         headers,
         params,
         query,
-        Vec::new(),
+        Default::default(),
     )
     .await
 }
@@ -1927,7 +1941,7 @@ pub(crate) async fn run_query(
     headers: HeaderMap,
     params: Params,
     query: String,
-    bindings: Vec<(String, oxrdf::Term)>,
+    bindings: sparkles::stored::Bindings,
 ) -> ApiResult {
     let io = io_profile(&params, &p)?;
     let requested = match params.get("execution") {
@@ -1970,7 +1984,7 @@ pub(crate) async fn run_query(
     let execution = sparkles::sparql::choose_execution(&sparkles::sparql::Consumer {
         requested,
         default: st.default_execution,
-        initial_bindings: !bindings.is_empty(),
+        initial_bindings: !bindings.initial.is_empty() || !bindings.lists.is_empty(),
         ..Default::default()
     })
     .map_err(|e| err(StatusCode::BAD_REQUEST, e.message()))?;
@@ -1978,7 +1992,8 @@ pub(crate) async fn run_query(
     if execution == sparkles::sparql::ExecutionMode::Streaming {
         let rdf_format = rdf_format(&params, &headers, false);
         let native_graph = params_wants_sparkles(&headers);
-        opts.initial_bindings = bindings;
+        opts.initial_bindings = bindings.initial;
+        opts.list_bindings = bindings.lists;
         let prefixes = crate::settings::prefixes::bound(&st, &ds);
         return cursor::run(
             ds,
@@ -2011,10 +2026,24 @@ pub(crate) async fn run_query(
     let quick_key = if bindings.is_empty() {
         inline::QuickQueries::key(&ds.name, &query)
     } else {
-        let values: Vec<String> = bindings.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        inline::QuickQueries::key(&ds.name, &format!("{query}\n{}", values.join("\n")))
+        let mut parts: Vec<String> = bindings
+            .initial
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        for (k, vs) in &bindings.lists {
+            parts.push(format!(
+                "{k}=[{}]",
+                vs.iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+        inline::QuickQueries::key(&ds.name, &format!("{query}\n{}", parts.join("\n")))
     };
-    opts.initial_bindings = bindings;
+    opts.initial_bindings = bindings.initial;
+    opts.list_bindings = bindings.lists;
     // A graph-algorithm call can take milliseconds on a cached projection and much
     // longer after a commit, and work in place cannot stop when its client goes away.
     // The first run of a query decides from its parsed algebra whether it has a SERVICE
@@ -3008,6 +3037,23 @@ async fn update_endpoint(
     if update.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "missing 'update' parameter"));
     }
+    execute_update(st, ds, p, params, headers, update, |_| Ok(())).await
+}
+
+/// Run SPARQL Update `update` on `ds` for `p` as `/{ds}/update` does: the server's
+/// outbound and file-load policy, the protocol's USING graphs, the update timeout and
+/// budgets, the caller's graph view, in-process SERVICE, the write options of `params`
+/// and `headers`, dry runs and the receipt. `adjust` changes the options last, as a stored
+/// update binds its parameters.
+pub(crate) async fn execute_update(
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    p: Principal,
+    params: Params,
+    headers: HeaderMap,
+    update: String,
+    adjust: impl FnOnce(&mut QueryOptions) -> ApiResult<()>,
+) -> ApiResult {
     crate::obs::log_query_text(&update);
     let mut opts = QueryOptions {
         allow_service: st.allow_service,
@@ -3035,6 +3081,7 @@ async fn update_endpoint(
     opts.write = validation::write_options(&st, &params, &headers, opts.timeout)?;
     opts.write.graphs = opts.graphs.clone();
     opts.write.author = author(&p);
+    adjust(&mut opts)?;
     // a client that disconnects drops this future: the update stops at its next check
     // (or while it waits for the writer lock) and commits nothing
     let (cancel, _cancel_on_drop) = cancel_on_drop();

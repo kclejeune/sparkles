@@ -405,13 +405,86 @@ query that filters by two parameters and returns 100 rows took a minimum of 7.7 
 HTTP, against 6.8 ms for the same query with constants sent to `/{ds}/sparql`. Both
 results bypassed the result cache. The medians were too noisy on that machine to compare.
 
-**Not built.** Stored updates, parameters that bind several values, per-user queries and
-a `--server` mode for `sparkles queries` were not built.
+**Not built.** A `--server` mode for `sparkles queries` was not built. Stored updates,
+list parameters and private queries shipped with item 39 (see below).
 
 **Later additions (2026-10-03).** MCP clients learn that a stored query was saved or
 deleted through `notifications/tools/list_changed`, each stored query offered as a tool
 is also a resource with its definition, and the `run_stored_query` prompt explains its
 parameters ([C11](C11-mcp-server.md#outcome)).
+
+### Item 39: stored updates, list parameters and private queries
+
+**Delivered** as part of Wave D2.
+
+- **Stored updates.** A definition with `kind: "update"` stores one SPARQL Update request.
+  Parameters bind through `initial_bindings`, which the update's WHERE clauses and
+  templates both read. A parameter in `INSERT DATA` or `DELETE DATA` is refused, since
+  data blocks take no variables. A run is a `POST` to `/{ds}/queries/{name}`, and a `GET`
+  answers `405`. It needs write through the `update` endpoint, is charged to the
+  `update` rate-limit class and memory admission, and runs through the same write path
+  as `/{ds}/update` (`execute_update` in `http.rs`), with the file-load and outbound
+  policy, USING graphs, the update timeout, the guard, `dryRun`, branch selection, the
+  commit message and author, and the receipt. HTTP adds `ifHead` and `message`
+  parameters, and refuses request parameters in a JSON body. The auth layer resolves the
+  definition once, in the catalog of the request's branch, from the URI's `version` and
+  the trimmed owner header, and the run
+  reads its body under the limit of that kind and refuses a definition of the other kind
+  with `409`, which a form `version` or a redefinition during admission can name. MCP
+  carries the admitted kind of a stored tool into the call and refuses the same mismatch.
+  The entailment-preview controls are reserved names of an update. Creating an update
+  definition needs `admin`. MCP offers stored updates as tools only when the server's
+  update tool is enabled, to callers that write the dataset on some branch, with the
+  arguments, preview-first flow, write annotations and result of `sparql_update`, on the
+  branch the call names.
+- **List parameters.** `Parameter` gains `list: true` with `minItems` and `maxItems`
+  (default at most 1,000), which bound a `default` too. Each value is checked as a single
+  value. The vendored SPARQL parser takes the `VALUES` blocks of a run and places them at
+  the start of the outermost WHERE group, before its first triples block, exactly where
+  an explicit `VALUES` written first in that group goes. The planner treats them as any
+  `VALUES` leaf. The seed passes as an argument of the grammar rules from the top-level
+  query forms and the update's `Modify`, so subqueries and nested groups never receive
+  it, a nested group or subquery that uses the variable on its own does not see the
+  values, and `SELECT *` projects the list variables. A WHERE clause that is one
+  subquery, `CONSTRUCT WHERE`, `DELETE WHERE` and `DESCRIBE` without a WHERE clause join
+  the blocks with their whole pattern. Lists bind only where query text is parsed, and a
+  query planned from an already parsed form with list bindings is refused, so a list is
+  never dropped. An empty list is an empty `VALUES` block with no solutions. A definition has at most 16 list parameters and a run at most 10,000 list
+  values in all, which bounds the joins the blocks add. The HTTP form repeats the
+  parameter (`?city=a&city=b`), JSON takes an array, and the MCP tool's input schema
+  declares an array with bounds.
+- **Private queries.** Private definitions are scoped by owner. The catalog sets
+  `owner` from the caller's identity, the principal's log name with its kind, such as
+  `user:bob`, `oidc:…`, `token:tok_…` for a minted token or `token:cfg-NAME` for a
+  static one. A Basic-auth user and a UI session of the same user are one owner, a token
+  is its own owner, and the anonymous and local callers have no identity. A
+  caller resolves a name to its own private query first and then to the dataset query.
+  Another owner's query of the same name therefore answers as an unused name. A private
+  name that a dataset query has, and a dataset name that another owner's private query
+  has, are refused with `409`, so every caller sees one definition per name. Any reader
+  through the `query` endpoint keeps private queries, at most 200 per owner, counted on
+  every move into the owner's set. Admins name another owner with `?owner=` or the
+  `Sparkles-Query-Owner` header, keep the owner when they edit, and publish a private
+  query with its history. A write over HTTP that names another owner without a private
+  query of that name answers `404` and changes nothing, for a private body as for a
+  dataset one. Only the trusted caller of the library API, the CLI and the bindings
+  creates a private query for the owner it names. Each version is filtered by its own
+  visibility, so readers of a published query see none of its private versions. MCP tools, `similar_queries` and
+  resource subscriptions use the caller's own view, so another owner's query is never a
+  tool, a ranked example or a change notification, even for an admin.
+- **Format 2.** `queries.json` gains the `kind`, `owner`, `visibility`, `list`,
+  `minItems` and `maxItems` fields, and a `private` map of owner to name to entry beside
+  `queries`. Format 1 files are read as format 2 (the new fields default to `query`,
+  absent and `dataset`), and the first write stamps format 2. An entry in `queries`
+  whose current version is private moves under its owner when the file is read.
+- **Local CLI and bindings.** `sparkles queries` keeps `kind` on a JSON put, collects a
+  repeated `--set` into a list and runs a stored update through the update engine. The
+  Python binding binds list parameters as list values of `bindings`, and refuses to run
+  a stored update. Both work on dataset-visible queries. The JVM binding's
+  `queries_bind` refuses list parameters and stored updates.
+- **Not built.** A `--server` mode for `sparkles queries`, the UI's private query list
+  and list parameters and stored updates in the JVM binding ([ROADMAP](../ROADMAP.md)
+  item 1355).
 
 ### Scope changes
 

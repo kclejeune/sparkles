@@ -443,7 +443,12 @@ fn put_query(server: &McpServer, ds: &str, name: &str, def: Value) {
     let ds = server.state.datasets()[ds].clone();
     let d: sparkles::stored::Definition = serde_json::from_value(def).unwrap();
     ds.queries
-        .put(name, d, sparkles::stored::Change::default())
+        .put(
+            name,
+            d,
+            sparkles::stored::Change::default(),
+            sparkles::stored::Viewer::TRUSTED,
+        )
         .unwrap();
 }
 
@@ -1338,6 +1343,7 @@ fn link_evidence_counts_and_details_remain_in_the_query_view() {
             grant: None,
 
             preparation: None,
+            stored_writes: None,
         };
         let args = json!({"dataset":"t","mentions":[{"text":"Berlin"}],"evidence":true});
         match server
@@ -1533,6 +1539,7 @@ fn link_evidence_limits_large_term_construction_across_repeated_mentions() {
         grant: None,
 
         preparation: None,
+        stored_writes: None,
     };
     let args = json!({"dataset":"t","mentions":vec![json!({"text":"Berlin"}); MENTIONS],"evidence":true,"timeoutSeconds":600});
     let (result, observation) = crate::mcp::memory::evidence_probe::measure(|| {
@@ -1588,6 +1595,7 @@ fn link_evidence_escaped_terms_keep_identity_and_exact_byte_acceptance() {
             grant: None,
 
             preparation: None,
+            stored_writes: None,
         };
         let args = json!({"dataset":"t","mentions":[{"text":"Berlin"}],"evidence":evidence});
         server

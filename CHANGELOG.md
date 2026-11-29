@@ -582,6 +582,24 @@ with the decision. This completes roadmap item 222.
   the audit record. `access::Gap` has the variant `Evaluation`, and
   `GraphAccess::guards_closed` closes the guards of protection lifts as well.
 
+### Stored updates, multi-value parameters and private stored queries (item 39)
+
+Stored queries gain three features that extend the C16 catalog. A definition with
+`kind: "update"` stores one SPARQL Update request whose parameters bind through initial
+bindings. A run goes through the full write path with the guard, dry-run preview, branch
+selection, the commit message and author, and the receipt. MCP offers stored updates as
+tools with the same preview-first flow as `sparql_update`. A parameter with `list: true`
+accepts repeated query-string values or JSON arrays, with `minItems` and `maxItems`
+bounds. The vendored SPARQL parser places its values as a `VALUES` block at the start of
+the outermost WHERE group, where an explicit leading `VALUES` goes, so nested groups and
+subqueries do not see them and `SELECT *` projects them. A definition with
+`visibility: "private"` belongs to the caller that stores it, which any reader through
+the query endpoint may do. The owner is the caller's name with its kind, such as
+`user:bob`, so a user and an OIDC login of the same name are separate owners. Private
+names are scoped by owner, so another caller learns nothing of them, and admins reach
+them by naming the owner. The `queries.json` format bumps to 2 and keeps private entries
+by owner.
+
 ### Online, transactional and historical full-text search
 
 Live datasets can enable or reconfigure full-text indexing while writes continue.
@@ -2201,6 +2219,16 @@ Combined configurations add the `combined` write-summary language with a `guards
 array. Clients reading status for a dataset with both validators can read the
 configuration and status sections for each language. Standalone guards retain their
 existing response fields.
+
+- A stored query definition's `kind` can be `UPDATE` in reads. A PUT sends the new
+  `StoredQueryInput` schema, whose `kind` accepts `query` and `update` as well as the
+  SPARQL forms. `PUT` and `DELETE` on
+  `/$/queries/{ds}/{name}` are open to every reader of the dataset for private
+  definitions, while a dataset definition still needs a dataset admin. The `results`
+  member of `StoredQuery` and `StoredQueryInput` is typed as the format string it holds.
+  `POST /{ds}/queries/{name}` takes the write parameters of `/{ds}/update` and documents
+  its update reply beside the query results, and answers `409` when its form body names
+  a version of the other kind than the one it was admitted as.
 
 - The enabled full-text index status can include an optional `pendingConfig`
   field during online configuration. Existing status fields and the disabled

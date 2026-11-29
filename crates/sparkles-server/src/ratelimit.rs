@@ -101,6 +101,32 @@ impl Class {
     }
 }
 
+/// The kind of stored definition that a `POST /{ds}/queries/{name}`, or an MCP call of a
+/// stored tool, was admitted as. The auth layer or the MCP endpoint resolves the
+/// definition once and puts this in the request's extensions. [`classify_request`]
+/// charges a run that writes as an update, and the run refuses a definition of the other
+/// kind with `409`, so a run is never charged as the wrong class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredRun {
+    /// whether the admitted definition is a stored update
+    pub writes: bool,
+}
+
+/// [`classify`] for a request, with a stored update's run as [`Class::Update`].
+pub fn classify_request(route: Option<&str>, req: &Request) -> Option<Class> {
+    let class = classify(route, req.method(), req.uri(), req.headers());
+    if class == Some(Class::Query)
+        && req
+            .extensions()
+            .get::<StoredRun>()
+            .is_some_and(|r| r.writes)
+    {
+        Some(Class::Update)
+    } else {
+        class
+    }
+}
+
 /// The class of a request (`None`: never limited), from its matched route template.
 pub fn classify(
     route: Option<&str>,
@@ -1908,7 +1934,7 @@ pub async fn admit(
 /// and counted): the class limits.
 pub async fn limit(State(rl): State<Arc<RateLimiter>>, req: Request, next: Next) -> Response {
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
-    let Some(class) = classify(route, req.method(), req.uri(), req.headers()) else {
+    let Some(class) = classify_request(route, &req) else {
         return next.run(req).await;
     };
     let dataset = dataset_of(route, req.uri());
