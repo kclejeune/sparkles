@@ -1117,6 +1117,7 @@ pub(super) struct PairBudget<'a> {
     ax: &'a Axioms,
     ax_bytes: Option<usize>,
     dt_static_bytes: Option<usize>,
+    fixed_bytes: usize,
     accum_bytes: usize,
 }
 
@@ -1127,12 +1128,19 @@ impl<'a> PairBudget<'a> {
             ax,
             ax_bytes: None,
             dt_static_bytes: None,
+            fixed_bytes: 0,
             accum_bytes: 0,
         }
     }
 
     pub(super) fn is_bounded(&self) -> bool {
         self.limit.is_some()
+    }
+
+    pub(super) fn set_fixed(&mut self, bytes: usize) {
+        if self.limit.is_some() {
+            self.fixed_bytes = bytes;
+        }
     }
 
     pub(super) fn add_accum(&mut self, bytes: usize) {
@@ -1155,18 +1163,19 @@ impl<'a> PairBudget<'a> {
         let dt_static = *self
             .dt_static_bytes
             .get_or_insert_with(|| it.dt_run_static_bytes());
-        let it_bytes = it
+        let total = it
             .core_bytes()
-            .saturating_add(dt_static)
-            .saturating_add(it.dt_run_memo_bytes());
-        let total = it_bytes
-            .saturating_add(ax_bytes)
-            .saturating_add(self.accum_bytes)
-            .saturating_add(extra_bytes);
-        if total > limit {
-            return Err(Halt::Memory(total));
+            .checked_add(dt_static)
+            .and_then(|t| t.checked_add(it.dt_run_memo_bytes()))
+            .and_then(|t| t.checked_add(ax_bytes))
+            .and_then(|t| t.checked_add(self.fixed_bytes))
+            .and_then(|t| t.checked_add(self.accum_bytes))
+            .and_then(|t| t.checked_add(extra_bytes));
+        match total {
+            Some(total) if total <= limit => Ok(()),
+            Some(total) => Err(Halt::Memory(total)),
+            None => Err(Halt::Memory(usize::MAX)),
         }
-        Ok(())
     }
 }
 
