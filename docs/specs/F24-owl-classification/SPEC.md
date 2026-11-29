@@ -3170,10 +3170,14 @@ at the clock after about a quarter of the remaining wait at the rate of its acti
 so far, and after at most 16 activations, so a saturation of fast activations reads the
 clock about once every 16 while a Horn or disjunctive activation of tens of
 microseconds still gets a look after it. On the Boat worker, nine rounds of 100 warm
-classifications of each of the 12 small files put the largest saturation of every file
-at 0.80 to 0.97 of the base build's median on four and eight threads, with the
+classifications of each of the 12 small files, with builds of the base and of the change
+that both carry the same timing instrumentation, put the largest saturation of every
+file at 0.80 to 0.97 of the base build's median on four and eight threads, with the
 smallest saturations, such as those of `ore_ont_2775`, `ore_ont_5940` and
-`ore_ont_7663`, at 0.83 to 0.89 from the clock alone. The taxonomies of the 12 files
+`ore_ont_7663`, at 0.83 to 0.89 from the clock alone. The warm classification, which
+defines the item, takes 0.83 to 1.06 of the base's median time, and the rounds of almost
+every file fall on both sides of 1, which the rule for such comparisons counts as
+noise. The taxonomies of the 12 files
 and `ore_ont_7914` are the same as the base build's on one, two, four, eight and 16
 threads. The Boat worker runs these files about twice as slowly as `atlas` and spreads
 by 10 to 30% between rounds, so the item stays open for its measurement on `atlas`.
