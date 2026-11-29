@@ -15991,6 +15991,7 @@ pub(super) mod tests {
                 e1,
                 w,
                 "edge",
+                false,
                 &mut fl1,
                 &mut gl1
             ));
@@ -16012,6 +16013,7 @@ pub(super) mod tests {
                 e2,
                 w,
                 "edge",
+                false,
                 &mut fl2,
                 &mut gl2
             ));
@@ -16047,7 +16049,7 @@ pub(super) mod tests {
             let mut gu1 = Guard::new(&mut out_u);
             let mut fu1 = Found::default();
             assert!(super::super::dl_rules::late(
-                &ix, z, &mut st_u, e1, succ_a, "unit", &mut fu1, &mut gu1
+                &ix, z, &mut st_u, e1, succ_a, "unit", false, &mut fu1, &mut gu1
             ));
             drain_admitted(&ix, &mut st_u, fu1, &mut gu1);
             drop(gu1);
@@ -16060,7 +16062,7 @@ pub(super) mod tests {
             let mut gu2 = Guard::new(&mut out_u);
             let mut fu2 = Found::default();
             assert!(super::super::dl_rules::late(
-                &ix, z, &mut st_u, e2, succ_a, "unit", &mut fu2, &mut gu2
+                &ix, z, &mut st_u, e2, succ_a, "unit", false, &mut fu2, &mut gu2
             ));
             drain_admitted(&ix, &mut st_u, fu2, &mut gu2);
             drop(gu2);
@@ -16103,7 +16105,7 @@ pub(super) mod tests {
             let mut gro2 = Guard::new(&mut out_ro);
             let mut fro2 = Found::default();
             assert!(super::super::dl_rules::late(
-                &ix, z, &mut st_ro, e1, w, "edge", &mut fro2, &mut gro2
+                &ix, z, &mut st_ro, e1, w, "edge", false, &mut fro2, &mut gro2
             ));
             drain_admitted(&ix, &mut st_ro, fro2, &mut gro2);
             drop(gro2);
@@ -16766,6 +16768,7 @@ Ontology(<http://example.org/g6>
                     e1,
                     w,
                     "edge",
+                    false,
                     &mut f_late,
                     &mut gl,
                 );
@@ -16826,6 +16829,7 @@ Ontology(<http://example.org/g6>
                     e1,
                     w,
                     "edge",
+                    false,
                     &mut fe_late,
                     &mut gel
                 ));
@@ -16868,7 +16872,7 @@ Ontology(<http://example.org/g6>
             let mut glm = Guard::new(&mut out_m);
             let mut flm = Found::default();
             assert!(!super::super::dl_rules::late(
-                &ix, z, &mut st_m, e1, w, "edge", &mut flm, &mut glm
+                &ix, z, &mut st_m, e1, w, "edge", false, &mut flm, &mut glm
             ));
             drain_admitted(&ix, &mut st_m, flm, &mut glm);
             drop(glm);
@@ -17649,6 +17653,196 @@ Ontology(<http://example.org/g6>
     }
 
     #[test]
+    fn the_edged_replay_polls_the_bounds_over_the_clauses_it_leaves_out() {
+        // A unit e1 of the context z that had its edge to w replays Pred over the 2,000
+        // clauses that w sent. Each has a body atom outside e1's core, so the filtered
+        // replay and the control that replays nothing leave all of them out, and neither
+        // runs Pred. The scan of the clauses still checks the run's bounds: a run past them
+        // stops it part way and leaves the context open, and within them it leaves out
+        // every clause (item 1232).
+        let mut s = Sig::new();
+        let [a, b, z] = ["A", "B", "Z"].map(|n| s.class(n));
+        let r = s.role("r");
+        let e1 = s.some_h(r, a);
+        let (ix, _) = probe_ix(s);
+        let w = dix(&ix).hyp[&e1];
+        const CLAUSES: usize = 2000;
+        for mode in [1u8, 2] {
+            for refuse in [false, true] {
+                super::super::dl_rules::with_late_unit_mode_override(2, || {
+                    super::super::dl_rules::with_late_edged_mode_override(mode, || {
+                        let run = DlRun::new(false, Default::default());
+                        let mut out = Stops::new(&run);
+                        out.refuse = refuse;
+                        let mut st = State {
+                            init: true,
+                            ..State::default()
+                        };
+                        let cids: Vec<u32> = (0..CLAUSES)
+                            .map(|_| {
+                                run.table
+                                    .push(Clause::new(vec![Lit::x(b)], vec![Lit::x(a)]))
+                            })
+                            .collect();
+                        ds(&mut st).pred_in.insert(w, cids);
+                        ds(&mut st).insert_edge(e1, w);
+                        st.subs.insert(e1);
+                        let _ = super::super::dl_rules::take_edged_skips();
+                        let mut g = Guard::new(&mut out);
+                        let mut found = Found::default();
+                        let went = super::super::dl_rules::late(
+                            &ix,
+                            z,
+                            &mut st,
+                            e1,
+                            w,
+                            "unit-edge",
+                            true,
+                            &mut found,
+                            &mut g,
+                        );
+                        drop(found);
+                        drop(g);
+                        let skips = super::super::dl_rules::take_edged_skips();
+                        let tag = format!("mode {mode} refuse {refuse}");
+                        assert_eq!(went, !refuse, "{tag}");
+                        assert_eq!(st.interrupted, refuse, "{tag}");
+                        assert_eq!(run.work(), 0, "{tag}");
+                        if refuse {
+                            assert!(out.polls.get() > 0, "{tag}");
+                            assert!(skips > 0 && skips < CLAUSES, "{tag}: {skips} skips");
+                        } else {
+                            assert_eq!(skips, CLAUSES, "{tag}");
+                        }
+                    })
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn the_edged_replay_polls_inside_one_wide_clause() {
+        // One clause that w sent has 5,000 body atoms outside e1's core, so the filtered
+        // replay reads them all and leaves the clause out. The meter checks the run's bounds
+        // between those reads, so no more than METER_CHECK of them pass between two checks,
+        // and a run that the first check lets on and the second stops ends inside the clause
+        // and leaves the context open (item 1232).
+        let mut s = Sig::new();
+        let [a, z] = ["A", "Z"].map(|n| s.class(n));
+        let bs: Vec<Ex> = (0..5000).map(|i| s.class(&format!("B{i}"))).collect();
+        let r = s.role("r");
+        let e1 = s.some_h(r, a);
+        let (ix, _) = probe_ix(s);
+        let w = dix(&ix).hyp[&e1];
+        for refuse in [false, true] {
+            super::super::dl_rules::with_late_unit_mode_override(2, || {
+                super::super::dl_rules::with_late_edged_mode_override(1, || {
+                    let run = DlRun::new(false, Default::default());
+                    let mut out = Stops::new(&run);
+                    out.refuse = refuse;
+                    out.after = 1;
+                    let mut st = State {
+                        init: true,
+                        ..State::default()
+                    };
+                    let body: Vec<Lit> = bs.iter().map(|&b| Lit::x(b)).collect();
+                    let cid = run.table.push(Clause::new(body, vec![Lit::x(a)]));
+                    ds(&mut st).pred_in.insert(w, vec![cid]);
+                    ds(&mut st).insert_edge(e1, w);
+                    st.subs.insert(e1);
+                    let _ = super::super::dl_rules::take_edged_skips();
+                    let _ = super::super::dl_rules::meter_probe::take_gap();
+                    let mut g = Guard::new(&mut out);
+                    let mut found = Found::default();
+                    let went = super::super::dl_rules::late(
+                        &ix,
+                        z,
+                        &mut st,
+                        e1,
+                        w,
+                        "unit-edge",
+                        true,
+                        &mut found,
+                        &mut g,
+                    );
+                    drop(found);
+                    drop(g);
+                    let gap = super::super::dl_rules::meter_probe::take_gap();
+                    let skips = super::super::dl_rules::take_edged_skips();
+                    let tag = format!("refuse {refuse}");
+                    assert!(gap <= METER_CHECK, "{tag}: {gap} reads between checks");
+                    assert_eq!(went, !refuse, "{tag}");
+                    assert_eq!(st.interrupted, refuse, "{tag}");
+                    assert_eq!(run.work(), 0, "{tag}");
+                    if refuse {
+                        assert_eq!(out.polls.get(), 2, "{tag}");
+                        assert_eq!(skips, 0, "{tag}");
+                    } else {
+                        assert!(out.polls.get() >= 4, "{tag}: {} polls", out.polls.get());
+                        assert_eq!(skips, 1, "{tag}");
+                    }
+                })
+            });
+        }
+    }
+
+    #[test]
+    fn the_replay_polls_inside_one_wide_clause_of_constants() {
+        // With shared root facts, the replay leaves out a clause that w sent whose literals
+        // are all ground. One such clause has an empty body and 3,000 head atoms over the
+        // constant b. The scan of its head checks the run's bounds between its reads, so no
+        // more than METER_CHECK of them pass between two checks, a run that the first check
+        // lets on and the second stops ends inside the clause, and Pred never runs (item
+        // 1232).
+        let mut s = Sig::new();
+        let nb = s.ind("b");
+        let [a, z] = ["A", "Z"].map(|n| s.class(n));
+        let hs: Vec<Ex> = (0..3000).map(|i| s.class(&format!("H{i}"))).collect();
+        let r = s.role("r");
+        let e1 = s.some_h(r, a);
+        let (ix, _) = probe_ix(s);
+        let w = dix(&ix).hyp[&e1];
+        let RTerm::C(ub) = c(nb, &ix) else {
+            unreachable!()
+        };
+        for refuse in [false, true] {
+            super::super::dl_rules::with_late_unit_mode_override(2, || {
+                let run = DlRun::new(false, Default::default()).with_shared_facts(true);
+                let mut out = Stops::new(&run);
+                out.refuse = refuse;
+                out.after = 1;
+                let mut st = State {
+                    init: true,
+                    ..State::default()
+                };
+                let head: Vec<Lit> = hs.iter().map(|&h| atom(&ix, &out, h, ub)).collect();
+                let cid = run.table.push(Clause::new(Vec::new(), head));
+                ds(&mut st).pred_in.insert(w, vec![cid]);
+                ds(&mut st).insert_edge(e1, w);
+                let _ = super::super::dl_rules::meter_probe::take_gap();
+                let mut g = Guard::new(&mut out);
+                let mut found = Found::default();
+                let went = super::super::dl_rules::late(
+                    &ix, z, &mut st, e1, w, "edge", false, &mut found, &mut g,
+                );
+                drop(found);
+                drop(g);
+                let gap = super::super::dl_rules::meter_probe::take_gap();
+                let tag = format!("refuse {refuse}");
+                assert!(gap <= METER_CHECK, "{tag}: {gap} reads between checks");
+                assert_eq!(went, !refuse, "{tag}");
+                assert_eq!(st.interrupted, refuse, "{tag}");
+                assert_eq!(run.work(), 0, "{tag}");
+                if refuse {
+                    assert_eq!(out.polls.get(), 2, "{tag}");
+                } else {
+                    assert!(out.polls.get() >= 2, "{tag}: {} polls", out.polls.get());
+                }
+            });
+        }
+    }
+
+    #[test]
     fn the_closure_check_counts_a_fresh_promotion_to_the_root() {
         // An empty-core hypothetical context z caches the successor's clause `→ B(b)` before
         // any edge, and its edge to the successor opens with the replay off, so Pred never
@@ -17687,7 +17881,9 @@ Ontology(<http://example.org/g6>
                 ds(&mut st).insert_edge(e1, w);
                 let mut g = Guard::new(&mut out);
                 let mut found = Found::default();
-                super::super::dl_rules::late(&ix, z, &mut st, e1, w, "edge", &mut found, &mut g);
+                super::super::dl_rules::late(
+                    &ix, z, &mut st, e1, w, "edge", false, &mut found, &mut g,
+                );
                 drain_admitted(&ix, &mut st, found, &mut g);
                 drop(g);
                 let held = dl(&st).unwrap().promoted.contains(&[lb][..]);

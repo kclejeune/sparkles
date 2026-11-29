@@ -60,7 +60,80 @@ changed by -9.1% and +2.9% on the two sets. The median ratios were
 were 7.58 and 5.52. Of 20,814 jointly completed configurations, 72 more than doubled
 their conclusions. Total DL work increased by 7.2% and 17.5%. A maximum of two with
 three neighbours can introduce three alternative equalities into subsequent inferences.
-Item 1232 tracks the cost of repeated products.
+The next section measures the rules that item 1232 adds against that cost.
+
+## Repeated counting products
+
+The release classifier on Boat `bx_ddthxzdc` ran the two generated sets of the previous
+section and the generated and fixture gate corpora at commit `a599af6a` and with item
+1232's rules at commit `9d7d4a85`. HermiT 1.4.5.519 checked each complete answer that
+has a HermiT reference, as before. The
+[run record](runs/2026-11-28-counting-products-boat/record.json) identifies both builds,
+and the [raw results](runs/2026-11-28-counting-products-boat/results.tar.xz) hold every
+row.
+
+| Inputs and route | Attempts | Parsed | Complete before | Complete after | Lost | Checked | Disagreements | DL work after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| At-most, rooted counting | 12,000 | 10,492 | 10,144 | 10,144 | 0 | 10,144 | 0 | -0.46% |
+| Qualified at-most, rooted counting | 12,000 | 12,000 | 10,894 | 10,898 | 0 | 10,898 | 0 | -0.41% |
+| Gate corpora, rooted counting | 93,316 | 90,472 | 34,924 | 34,928 | 0 | 34,704 | 0 | -0.36% |
+| Gate corpora, rooted | 93,316 | 90,472 | 17,922 | 17,926 | 0 | 17,858 | 0 | -0.33% |
+| Gate corpora, counting | 93,316 | 90,472 | 5,992 | 5,992 | 0 | 5,980 | 0 | 0.00% |
+
+An attempt is one input on one configuration, and a parsed attempt is one that the
+classifier could read. Both builds reject the same 1,508 attempts of the at-most set and
+the same 2,844 attempts of each gate route at parse time. The checked column counts the
+complete answers at `9d7d4a85` that have a HermiT reference, and the disagreements are
+among those answers. The last column compares DL work, the Tier D conclusions that the
+work bound counts, over the configurations that both builds complete. The total
+conclusions of the whole saturation on those configurations changed by less than 0.01%
+on every route.
+
+The gate corpora gain f1-chain c2766 and c3138 on one and four threads with cautious
+expansion. With the bound raised, c2766 needs 482,968 Tier D conclusions instead of
+532,319 against the rooted bound of 524,288. Against the baseline `05e2278e` of the
+previous section, 130 formerly correct configurations of the at-most set and 218 of the
+qualified set still exceed the bound.
+
+A [second run record](runs/2026-11-28-counting-products-r1-boat/record.json) on Boat
+`bx_7ghn4kdv` ran exactly those 348 configurations at commit `ae227098`, which polls the
+replay filter and the comparison of waiting choices and streams the choices of contexts
+that promote to the root. On them and on 150 sampled complete configurations of each set,
+it gives the same completion, DL work and conclusions as `9d7d4a85`. With the at-most
+rule at individuals off, all 130 configurations of the at-most set and 214 of the
+qualified set finish with HermiT's answers. The other 4 give the same row as with the
+rule on, a Tier D run over its budget that leaves axioms out. Shared root facts
+finish 10 and 80 of them with HermiT's answers, and constant merging and the equality
+rewrites to known query atoms finish none. Roadmap item 1465 follows them.
+
+The same record times the pruning with that binary, running each case with
+`SPARKLES_ROOTED_GROUND_PRUNE` unset and `=0` in the order A, B, B, A, one run at a time.
+Boat timings are approximate. On the 5,263 configurations of the generated sets that
+completed on one thread with cautious expansion, both arms complete, and this timing run
+checks no taxonomy. Their median times sum to 39.35 s with pruning and 39.31 s without, a
+difference of 0.1% against 0.7% between the two runs of the pruning arm. On the 233 of
+them whose DL work the pruning lowers, by 1.8% in all, the sums are 6.70 s and 6.71 s.
+The sum of each run's maximum resident memory differs by 0.02% over the 5,263 and by
+0.07% over the 233. The 12 f1 fixture configurations give the same completion and DL
+work in both arms over ten rounds, and their median times sum to within 0.1%.
+
+A [third run record](runs/2026-11-28-counting-products-r2-boat/record.json) on the same
+worker measures a constructed worst case and the answers that depend on the pruning, on
+the tree of the follow-up that polls inside one wide clause or choice. A unit test drains
+one ground product whose 4,096 waiting choices contain none of each other, with pruning
+on and off in the order A, B, B, A for five rounds. When the choices have one literal
+each, the comparison tells them apart by length, and the product takes a median of
+7.05 ms with pruning and 0.40 ms without, with peak admitted memory of 1.09 MB and
+0.86 MB. When each choice holds a shared prefix of 64 to 127 literals and a literal of its
+own, every subset test scans the shorter prefix, and the product takes 844 ms against
+1.74 ms with a deriver that costs nothing and 770 ms against 7.35 ms with the context's
+own derivation. Its peak admitted memory is 10.5 MB against 6.9 MB with the first deriver
+and 13.0 MB against 12.7 MB with the second. The comparisons count toward no work bound,
+so only the deadline and cancellation limit this cost, and the two opt-in modes alone
+reach it. The qualified at-most configurations that item 1232 gained, q2001157 and
+q2002027 on one and four threads with eager expansion, finish with HermiT's answers with
+pruning and stop at the Tier D budget without it. Roadmap item 1576 follows the cost of
+the comparison.
 
 ## Recovered bounds after repaired selection
 

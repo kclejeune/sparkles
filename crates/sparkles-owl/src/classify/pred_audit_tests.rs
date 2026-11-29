@@ -409,3 +409,96 @@ fn without_the_replay_the_check_finds_the_inferences_left_out() {
         "the check finds nothing without the replay: {missed:?}"
     );
 }
+
+/// A generated ontology of item 1220's attacks whose restrictions into the successors of
+/// `D` and `E` have edges to hypothetical successors before they become units, so that
+/// the replay of item 1232 leaves out clauses on every route that has the root.
+const EDGED: &str = "Declaration(Class(:A))
+Declaration(Class(:A2))
+Declaration(Class(:Ans))
+Declaration(Class(:B))
+Declaration(Class(:B2))
+Declaration(Class(:C))
+Declaration(Class(:D))
+Declaration(Class(:E))
+Declaration(Class(:F))
+Declaration(Class(:F2))
+Declaration(Class(:K))
+Declaration(Class(:W))
+Declaration(ObjectProperty(:e))
+Declaration(ObjectProperty(:p))
+Declaration(ObjectProperty(:r))
+Declaration(ObjectProperty(:s))
+Declaration(ObjectProperty(:t))
+Declaration(ObjectProperty(:z))
+Declaration(NamedIndividual(:u))
+Declaration(NamedIndividual(:v))
+SubClassOf(:K ObjectSomeValuesFrom(:p :D))
+SubClassOf(:E ObjectSomeValuesFrom(:e :A))
+SubClassOf(ObjectSomeValuesFrom(:p :W) :Ans)
+SubClassOf(:E ObjectUnionOf(ObjectOneOf(:u) ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:u) ObjectSomeValuesFrom(:e ObjectUnionOf(:A :A2))))))
+SubClassOf(:K ObjectSomeValuesFrom(:t ObjectIntersectionOf(ObjectOneOf(:v) :B :B2)))
+SubClassOf(:D ObjectSomeValuesFrom(:r :E))
+SubClassOf(:C ObjectAllValuesFrom(ObjectInverseOf(:r) :W))
+SubClassOf(:F ObjectAllValuesFrom(:r :C))
+SubClassOf(ObjectSomeValuesFrom(:s :B) :F)
+SubClassOf(:D ObjectSomeValuesFrom(:z ObjectOneOf(:u)))
+SubClassOf(ObjectSomeValuesFrom(:z ObjectSomeValuesFrom(:e ObjectUnionOf(:A :A2))) :W)
+SubClassOf(ObjectSomeValuesFrom(:s :B2) :F2)
+SubClassOf(:D ObjectSomeValuesFrom(:s ObjectOneOf(:v)))";
+
+/// Item 1232's replay of a new unit over the successor of its earlier edge leaves out the
+/// clauses none of whose needs holds of the unit's successor term. On [`EDGED`], on one
+/// requested thread with both strategies and with counting on and off in a rooted run, the
+/// rule leaves clauses out, every context stays closed under Pred, and the run answers in
+/// full with the taxonomy of the run that replays every clause,
+/// `SPARKLES_COUNTING_LATE_EDGED=0`.
+#[test]
+fn the_edged_replay_leaves_out_only_what_the_edge_gave() {
+    const NAMES: [&str; 12] = [
+        "A", "A2", "Ans", "B", "B2", "C", "D", "E", "F", "F2", "K", "W",
+    ];
+    for counting in [false, true] {
+        for eager in [false, true] {
+            let at = format!("counting {counting}, eager {eager}");
+            let _ = dl_rules::take_edged_skips();
+            let seen = dl_rules::with_late_unit_mode_override(2, || {
+                audited(EDGED, counting, true, 1, eager)
+            });
+            assert!(
+                dl_rules::take_edged_skips() > 0,
+                "{at}: the rule left nothing out"
+            );
+            assert_eq!(seen.unfinished, 0, "{at}: a saturation stopped");
+            assert!(!seen.runs.is_empty(), "{at}: no saturation checked");
+            for r in &seen.runs {
+                assert!(!r.interrupted, "{at}: the check's replay stopped");
+                assert_eq!(r.found, 0, "{at}: Pred gives again {:?}", r.first);
+            }
+            assert!(seen.complete, "{at}: the run did not answer in full");
+            let all = dl_rules::with_late_unit_mode_override(2, || {
+                dl_rules::with_late_edged_mode_override(0, || {
+                    audited(EDGED, counting, true, 1, eager)
+                })
+            });
+            assert_eq!(
+                dl_rules::take_edged_skips(),
+                0,
+                "{at}: the replay of all left out"
+            );
+            assert!(
+                all.complete,
+                "{at}: the run of every clause did not answer in full"
+            );
+            for a in NAMES {
+                for b in NAMES {
+                    assert_eq!(
+                        sub(&seen.out, a, b),
+                        sub(&all.out, a, b),
+                        "{at}: {a} ⊑ {b} differs from the replay of every clause"
+                    );
+                }
+            }
+        }
+    }
+}

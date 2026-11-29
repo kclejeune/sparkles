@@ -103,6 +103,30 @@ that have neither a root nor named-domain rules, which still check for a stop af
 4,096 conclusions. Answers of runs that finish are unchanged, and rooted runs stay off
 by default.
 
+### Fewer repeated counting products (item 1232)
+
+When a new unit of a restriction replays the clauses of a successor that already had an
+edge, it now leaves out each clause with no need that the unit satisfies, since Pred
+already made those products with the same premises. A ground product of Hyper or of the
+at-most rule at a constant holds its first 4,096 fresh choices and derives only those
+that contain no other choice. A context that promotes conclusions to the root derives
+every choice as the product makes it. The held choices and their comparison are charged
+to the memory budget before they are built and given back once they are done. The replay
+filter and the comparison's signatures and pairs check the run's bounds at least every
+1,024 reads, even inside one wide clause or choice. `SPARKLES_COUNTING_LATE_EDGED=0` and
+`SPARKLES_ROOTED_GROUND_PRUNE=0` restore the earlier behaviour, and exactly
+`SPARKLES_COUNTING_LATE_EDGED=2` selects the unsound control that replays none of those
+clauses.
+
+f1-chain c2766 and c3138 finish within the rooted bound on one and four threads with
+cautious expansion, and the generated qualified at-most set gains 4 complete answers.
+No configuration of the generated sets or the gate corpora lost an answer, no complete
+answer that HermiT checked disagreed with it, and their DL work fell by 0.33% to 0.46% on
+the rooted routes.
+Roadmap items 1465, 1466, 1467 and 1576 follow the remaining at-most cost, a fixture for
+the kept replay, pruning in contexts that promote to the root and the unbounded cost of
+comparing waiting choices, which a constructed product raises from 1.74 ms to 844 ms.
+
 ### Verified source loads and vocabulary policies
 
 Source recipes verify pinned distribution checksums and replace the listed graphs in
