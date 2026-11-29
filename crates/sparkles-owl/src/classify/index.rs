@@ -3897,6 +3897,10 @@ impl Index {
         // told superexpressions, sorted and without duplicates
         told.sort_unstable();
         told.dedup();
+        // Keep the live backing capacity of `hi.top_atmost` charged through the rest
+        // of `Index::build` (including `copy_values` and `dt_index` admission) and
+        // release it right before returning so callers do not double-count `ix.bytes()`.
+        let mut top_atmost_guard: Option<super::numeric::ScratchGuard> = None;
         // Lift at-most restrictions told directly of `owl:Thing` (and appearing as no
         // premise in the index) into `HornIx::top_atmost`, so contexts read them from
         // the index instead of copying each restriction into every context's subsumers,
@@ -3975,6 +3979,10 @@ impl Index {
                     top_atmost.sort_unstable();
                     top_atmost.dedup();
                     top_atmost.shrink_to_fit();
+                    let top_atmost_bytes = top_atmost
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<(Role, Ex)>())
+                        .ok_or(Halt::Memory(usize::MAX))?;
                     hi.top_atmost = top_atmost;
                     let mut write = 0usize;
                     for read in 0..told.len() {
@@ -3989,6 +3997,9 @@ impl Index {
                         write += 1;
                     }
                     told.truncate(write);
+                    drop(lifted);
+                    scratch.sync_to(top_atmost_bytes, it)?;
+                    top_atmost_guard = scratch.into_guard();
                 }
             }
         }
@@ -4092,6 +4103,7 @@ impl Index {
                 refire_guard,
             )?));
         }
+        drop(top_atmost_guard);
         Ok(ix)
     }
 }
@@ -4757,6 +4769,10 @@ impl<'a> IndexScratch<'a> {
             }
             self.live -= drop_bytes;
         }
+    }
+
+    fn into_guard(self) -> Option<super::numeric::ScratchGuard> {
+        self.guard
     }
 
     fn push_vec<T>(&mut self, v: &mut Vec<T>, val: T, it: &Interner) -> Result<(), Halt> {
@@ -7823,7 +7839,7 @@ mod horn_subsumers_index_tests {
             err.err()
         );
 
-        // Polling during level 5 candidate collection / final told filtering.
+        // Polling during level 5 candidate collection.
         let mut it = Interner::new();
         let mut ax_poll = Axioms {
             horn: Some(Box::default()),
@@ -7844,8 +7860,182 @@ mod horn_subsumers_index_tests {
         assert_eq!(
             err.err(),
             Some(Halt::Stopped),
-            "level 5 candidate/filter scan must poll stop"
+            "level 5 candidate scan must poll stop"
         );
         assert!(polls.get() >= 1);
+
+        // Polling during the final level 5 `told` filtering scan: keep the `TOP` prefix
+        // shorter than `POLL_WORK` (just one lifted `AtMost1` entry) and follow it with
+        // more than `POLL_WORK` class-to-class `told` entries so candidate collection,
+        // premise scans and candidate selection finish well below `POLL_WORK` and the
+        // first checkpoint falls inside the final filtering loop.
+        let mut it_filter = Interner::new();
+        let mut ax_filter = Axioms {
+            horn: Some(Box::default()),
+            ..Axioms::default()
+        };
+        let r_filter = it_filter.object_role(&ObjectProperty::new("http://ex.org/f"));
+        let atmost_filter = it_filter.node(Node::AtMost1(r_filter, TOP));
+        ax_filter.subs.push((TOP, atmost_filter));
+        let classes: Vec<Ex> = (0..257usize)
+            .map(|k| it_filter.class(&Class::new(format!("http://ex.org/F{k}"))))
+            .collect();
+        for &a in &classes {
+            for &b in &classes {
+                if a != b {
+                    ax_filter.subs.push((a, b));
+                }
+            }
+        }
+        assert!(ax_filter.subs.len() > POLL_WORK);
+        let filter_polls = Cell::new(0usize);
+        let err = Index::build(&ax_filter, &mut it_filter, None, &|| {
+            filter_polls.set(filter_polls.get() + 1);
+            true
+        });
+        assert_eq!(
+            err.err(),
+            Some(Halt::Stopped),
+            "level 5 final told filtering loop must poll stop"
+        );
+        assert_eq!(
+            filter_polls.get(),
+            1,
+            "first stop poll must occur inside the final filtering loop"
+        );
+    }
+
+    #[test]
+    fn level5_top_atmost_keeps_charge_through_dt_index_admission() {
+        if super::super::horn_rules::spare() < 5 {
+            return;
+        }
+        use super::super::Limits;
+        use super::super::dtcheck::{
+            atoms::{DtKey, DtRun, Stop},
+            comp::Comps,
+            range::{Defs, Ranges as DtRanges},
+        };
+        use super::super::numeric::Budget;
+        use crate::model::{AxiomKind, Class, ClassExpression, DataProperty, DataRange, Datatype};
+        use crate::vocab;
+
+        let trigger = Class::new("http://ex.org/Trigger");
+        let dp = DataProperty::new("http://ex.org/dp");
+        let dt_axiom = AxiomKind::SubClassOf(
+            ClassExpression::Class(trigger.clone()),
+            ClassExpression::DataAllValuesFrom(
+                vec![dp.clone()],
+                DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+            ),
+        );
+        let comps = Comps::of(&[&dt_axiom], &Defs::default(), &|| false).expect("checker comps");
+        assert!(comps.checker(&dp), "fixture property must use checker");
+
+        let mut atmost_body = String::new();
+        for k in 0..64usize {
+            atmost_body.push_str(&format!(
+                "FunctionalObjectProperty(:f{k})\n\
+                 ObjectPropertyAssertion(:f{k} :a :b)\n"
+            ));
+        }
+        let horn_only_body = "SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n";
+
+        let run = |with_atmost: bool, with_dt: bool, limits: &Limits| {
+            let (mut ax, mut it) = normalize_horn(if with_atmost {
+                &atmost_body
+            } else {
+                horn_only_body
+            });
+            if with_dt {
+                let target = it.class(&trigger);
+                let role = it.role(RoleName::Data(dp.clone()));
+                let atom = it.dt.id(DtKey {
+                    role,
+                    at_least: true,
+                    n: 2,
+                    range: DtRanges::FULL,
+                });
+                ax.subs.push((it.node(Node::DtAtom(atom)), target));
+                it.dt_run = Some(Box::new(DtRun {
+                    comps: comps.clone(),
+                    defs: Defs::default(),
+                    stop: Stop::default(),
+                    budget: None,
+                    stopped: None,
+                }));
+            }
+            let budget = Budget::new(limits, 0, None);
+            it.ranges.begin(budget.clone());
+            let res = Index::build(&ax, &mut it, None, &|| false);
+            it.ranges.end();
+            assert_eq!(
+                budget.retained_storage().1,
+                0,
+                "level 5 top_atmost scratch guard must drop when Index::build returns"
+            );
+            res.map(|ix| {
+                let top_bytes = ix.horn.as_ref().map_or(0, |h| {
+                    h.top_atmost.capacity() * std::mem::size_of::<(Role, Ex)>()
+                });
+                let dt_bytes = ix.dt.as_ref().map(|d| d.bytes());
+                (budget.peak(), top_bytes, dt_bytes)
+            })
+        };
+
+        let (l5_peak, top_bytes, l5_dt) =
+            run(true, false, &Limits::default()).expect("uncapped level 5 alone");
+        assert!(top_bytes > 0, "level 5 must lift non-empty top_atmost");
+        assert!(l5_dt.is_none());
+
+        let (dt_peak, dt_only_top, dt_bytes) =
+            run(false, true, &Limits::default()).expect("uncapped dt_index alone");
+        assert_eq!(dt_only_top, 0);
+        assert!(dt_bytes.is_some_and(|b| b > 0));
+
+        let (both_peak, both_top_bytes, both_dt_bytes) =
+            run(true, true, &Limits::default()).expect("uncapped level 5 + dt_index");
+        assert_eq!(both_top_bytes, top_bytes);
+        assert!(both_dt_bytes.is_some());
+        let single_phase_cap = l5_peak.max(dt_peak);
+        assert!(
+            both_peak >= dt_peak + top_bytes,
+            "dt_index admission must overlap live top_atmost capacity ({top_bytes}): \
+             dt_peak={dt_peak}, l5_peak={l5_peak}, both_peak={both_peak}"
+        );
+        assert!(
+            both_peak > single_phase_cap,
+            "combined peak ({both_peak}) must exceed each individual phase ({single_phase_cap})"
+        );
+
+        let capped = |max_memory| Limits {
+            max_memory: Some(max_memory),
+            ..Limits::default()
+        };
+        assert!(
+            run(true, false, &capped(single_phase_cap)).is_ok(),
+            "cap {single_phase_cap} must admit level 5 individually"
+        );
+        assert!(
+            run(false, true, &capped(single_phase_cap)).is_ok(),
+            "cap {single_phase_cap} must admit dt_index individually"
+        );
+        let overlap = run(true, true, &capped(single_phase_cap));
+        assert!(
+            matches!(overlap, Err(Halt::Memory(_))),
+            "cap {single_phase_cap} must refuse simultaneous top_atmost + dt_index overlap, got {:?}",
+            overlap.err()
+        );
+        let tight = run(true, true, &capped(both_peak - 1));
+        assert!(
+            matches!(tight, Err(Halt::Memory(_))),
+            "cap one byte below combined peak ({}) must fail with Halt::Memory, got {:?}",
+            both_peak - 1,
+            tight.err()
+        );
+        assert!(
+            run(true, true, &capped(both_peak)).is_ok(),
+            "cap at exact combined peak ({both_peak}) must succeed"
+        );
     }
 }
