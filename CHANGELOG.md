@@ -14,8 +14,8 @@ to start one. Imports merge into a target branch with F09 under the `none`, `fas
 its own. That check runs inside the F09 merge through the new
 `MergeOptions::require_unchanged_target`, under the target's writer and by stored quad
 identity, so a target that replaced a blank node with an isomorphic copy is refused. It
-compares the commits' quad counts before it reads any change and holds at most twice the
-base's quad keys. Branch names under `git/` are reserved for the importer and make `branches.json`
+compares the commits' quad counts before it reads any change, and otherwise holds both
+branches' changes as stored keys without decoding quads. Branch names under `git/` are reserved for the importer and make `branches.json`
 format 4.
 
 The server configures remotes in a versioned `git-sync.json` through

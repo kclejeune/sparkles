@@ -1008,9 +1008,11 @@ fn changed_target(target: &str, why: &str) -> Error {
 }
 
 /// The changes of a target that must hold the merge base's quads, which are empty when
-/// it does. Its quad count equals the base's here, so they are read under a bound of
-/// twice the base's quads: the walk back from the base to the newest commit both chains
-/// share and the walk on to the target. A target past the bound has changed.
+/// it does. Both walks run from the newest commit the two chains share, and each holds at
+/// most about as many keys as the largest net change of its chain from that commit,
+/// which for a chain that starts empty is the largest state it has had. A bound is not applied
+/// here, since a chain that once held many more quads than it does now would trip it
+/// on every later merge. The caller's `max_quads` still applies.
 fn unchanged_target_toggles(
     store: &Store,
     set: &BranchSet,
@@ -1024,34 +1026,14 @@ fn unchanged_target_toggles(
         .branch
         .as_deref()
         .unwrap_or(crate::branch::MAIN);
-    let base_store = store.branch_by_id(base.branch_id)?;
-    let base_quads = store
-        .resolve_following(&base_store, &At::Commit(base.seq))
-        .map_err(gone)?
-        .0
-        .commit
-        .quads;
-    drop(base_store);
-    let bound = base_quads.saturating_mul(2).saturating_add(2);
-    let bounded = DiffOptions {
-        max_quads: match dopts.max_quads {
-            0 => bound,
-            m => m.min(bound),
-        },
-        ..dopts.clone()
-    };
-    match store.toggles(set, base, tc, &bounded) {
-        Ok(t) if t.is_empty() => Ok(t),
-        Ok(t) => Err(changed_target(
-            target,
-            &format!("{} quads differ by identity", t.len()),
-        )),
-        Err(Error::BudgetExceeded(_)) => Err(changed_target(
-            target,
-            &format!("more than {} quads differ", bounded.max_quads),
-        )),
-        Err(e) => Err(gone(e)),
+    let t = store.toggles(set, base, tc, dopts)?;
+    if t.is_empty() {
+        return Ok(t);
     }
+    Err(changed_target(
+        target,
+        &format!("{} quads differ by identity", t.len()),
+    ))
 }
 
 /// How the result of a three-way merge is committed.

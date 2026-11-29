@@ -2870,7 +2870,7 @@ fn unchanged_target_merges_only_over_the_base_quads() {
         ..unchanged.clone()
     };
     let e = s.merge("dev", "main", &bounded).unwrap_err();
-    assert!(e.to_string().contains("more than 1 quads differ"), "{e}");
+    assert!(matches!(e, Error::BudgetExceeded(_)), "{e}");
     assert_eq!(dump(&s), relabelled);
 
     // a target of another size is refused by the counts of the commit records

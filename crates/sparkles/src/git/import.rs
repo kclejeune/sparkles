@@ -1083,7 +1083,9 @@ fn run_bounded(
 }
 
 /// Read what is ready on `r` without blocking, keeping at most `max` bytes in `kept` and
-/// discarding the rest. `Ok(true)` at the end of the output.
+/// discarding the rest, and setting `over` past `max`. `Ok(true)` at the end of the
+/// output. It returns after at most [`READS_PER_TURN`] reads or as soon as `max` is
+/// passed, so a writer that keeps the pipe full cannot hold off the caller's deadline.
 #[cfg(unix)]
 fn read_ready(
     r: &mut impl Read,
@@ -1092,22 +1094,28 @@ fn read_ready(
     over: &mut bool,
 ) -> std::io::Result<bool> {
     let mut buf = [0u8; 64 << 10];
-    loop {
+    for _ in 0..READS_PER_TURN {
         match r.read(&mut buf) {
             Ok(0) => return Ok(true),
             Ok(n) => {
                 let room = max.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..n.min(room)]);
                 if n > room {
                     *over = true;
+                    return Ok(false);
                 }
-                kept.extend_from_slice(&buf[..n.min(room)]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) => return Err(e),
         }
     }
+    Ok(false)
 }
+
+/// The most reads of one output per turn of [`wait_bounded`]'s loop.
+#[cfg(unix)]
+const READS_PER_TURN: usize = 16;
 
 #[cfg(unix)]
 fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
@@ -3297,5 +3305,71 @@ mod tests {
         let r = restored.import_git_ref(repo.path(), &opts).unwrap();
         assert!(r.branch_created && r.merge.is_some_and(|m| m.merged));
         assert_eq!(quad_set(&restored), HashSet::from([local, git]));
+    }
+
+    /// A writer that keeps an output full does not hold off the deadline or the cap,
+    /// and its process is gone when the command returns.
+    #[cfg(unix)]
+    #[test]
+    fn r3_a_flooding_writer_is_stopped_at_the_deadline_and_the_cap() {
+        let tools = tempfile::tempdir().unwrap();
+        for (i, (script, max, code)) in [
+            ("exec yes >&2", 1 << 20, "timeout"),
+            ("exec yes", 100, "invalid-manifest"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pid = tools.path().join(format!("pid-{i}"));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &format!("echo $$ > {}; {script}", pid.display())]);
+            let started = Instant::now();
+            let err = run_bounded(cmd, &["show"], max, Duration::from_secs(1)).unwrap_err();
+            assert_eq!(err.code(), code, "{script}: {err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(6),
+                "{script}: {:?}",
+                started.elapsed()
+            );
+            let pid: i32 = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+            // SAFETY: a probe with signal 0 sends nothing.
+            assert_ne!(
+                unsafe { libc::kill(pid, 0) },
+                0,
+                "{script}: {pid} still runs"
+            );
+        }
+    }
+
+    /// A mirror that shrank far below its earlier size keeps fast-forwarding as it grows
+    /// again.
+    #[test]
+    fn r3_a_mirror_fast_forwards_after_it_shrank_and_grew() {
+        let many: Vec<Quad> = (0..100)
+            .map(|i| ground(&format!("http://example.org/s{i}"), "http://example.org/1"))
+            .collect();
+        let (_s, src, repo) = exported_repo(&many);
+        let (_d, dst) = open_temp_dataset();
+        dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        remove_all(&src, &many[1..]);
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        assert!(
+            dst.import_git_ref(repo.path(), &ff_opts())
+                .unwrap()
+                .merge
+                .unwrap()
+                .merged
+        );
+        let more = ground("http://example.org/more", "http://example.org/1");
+        insert_all(&src, std::slice::from_ref(&more));
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        assert!(
+            dst.import_git_ref(repo.path(), &ff_opts())
+                .unwrap()
+                .merge
+                .unwrap()
+                .merged
+        );
+        assert_eq!(quad_set(&dst), HashSet::from([many[0].clone(), more]));
     }
 }

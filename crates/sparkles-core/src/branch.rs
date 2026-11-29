@@ -290,9 +290,10 @@ pub struct MergeOptions {
     /// a change. Unlike `ff_only` it accepts a target whose head is a later commit with
     /// no net change, such as the merge commit an earlier fast-forward recorded. It
     /// needs one real merge base. The quad counts of the two commits are compared
-    /// first, and the target's changes are then read under a bound of twice the base's
-    /// quads, past which the merge is refused. It cannot be combined with `squash` or
-    /// `replay`.
+    /// first, so a target of another size is refused before any change is read. The
+    /// changes of both sides are then read as stored keys, as for any merge, which holds
+    /// at most about the keys of the two chains' largest states since the commit they
+    /// share, added together. It cannot be combined with `squash` or `replay`.
     pub require_unchanged_target: bool,
     /// apply the source's changes as one commit that records no second parent, so the
     /// target does not descend from the source afterwards
