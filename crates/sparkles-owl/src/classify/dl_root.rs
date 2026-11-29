@@ -12889,6 +12889,449 @@ pub(super) mod tests {
         }
     }
 
+    /// Item 1521: Eq looks up the partners of `x ≈ u` that the blocking admits in place of
+    /// the full scans. Each case runs `on_max` both ways, and the two must make the same
+    /// conclusions in the same order under the same rule names, return the same answer and
+    /// check the bounds and ask for memory the same number of times. The cases cover the
+    /// query contexts of a named class and of `owl:Thing`, a successor and the root, stores
+    /// with and without the unit `→ Query(x)`, non-unit and multi-maximal clauses over
+    /// `Query(x)`, stored fact and selection flags, a selected premise, multi-maximal
+    /// equality heads with Factor and a stored `u ≈ v` that rewrites `x ≈ u`. The other
+    /// premise order stores `x ≈ u` first, with and without a stored `x ≈ f(u)`, and gives
+    /// atoms over x to `on_max` and `on_unit`.
+    #[test]
+    fn eq_partner_lookup_matches_the_full_scans() {
+        use super::super::dl_eq::Eqs;
+        use std::collections::BTreeSet;
+
+        let mut sig = Sig::new();
+        let [query, b, p, q, r] = ["Query", "B", "P", "Q", "R"].map(|n| sig.class(n));
+        let [nu, nv] = ["u", "v"].map(|n| sig.ind(n));
+        let role = sig.role("s");
+        let e = sig.some_h(role, b);
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let (u, v) = (c(nu, &ix), c(nv, &ix));
+        let mut run = DlRun::new(false, Default::default());
+        let lit = |run: &DlRun, l: XLit| match run.lits.lit(l, inv) {
+            Made::Lit(l) => l,
+            m => panic!("{l:?} is {m:?}"),
+        };
+        let xu = lit(&run, XLit::Eq(RTerm::X, u));
+        let xv = lit(&run, XLit::Eq(RTerm::X, v));
+        let uv = lit(&run, XLit::Eq(u, v));
+        let RTerm::C(cu) = u else { unreachable!() };
+        let x_fu = lit(&run, XLit::Eq(RTerm::X, RTerm::Fc(e, cu)));
+        let (bu, ru, query_u) = (
+            glit(&run, &ix, b, nu),
+            glit(&run, &ix, r, nu),
+            glit(&run, &ix, query, nu),
+        );
+        let order = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: true,
+        };
+        let others = || {
+            vec![
+                Clause::new(vec![], vec![Lit::x(b)]),
+                Clause::new(vec![], vec![Lit::x(TOP)]),
+                Clause::new(vec![], vec![uv]),
+                Clause::new(vec![], vec![bu]),
+                Clause::new(vec![Lit::x(q)], vec![ru]),
+                Clause::new(vec![Lit::x(r)], vec![xu]),
+            ]
+        };
+        let unit_query = Clause::new(vec![], vec![Lit::x(query)]);
+        let wide = [
+            Clause::new(vec![Lit::x(p)], vec![Lit::x(query)]),
+            Clause::new(vec![], vec![Lit::x(query), Lit::x(q)]),
+        ];
+        // the unit alone, the non-unit clauses alone, and the non-unit clauses before the
+        // unit, which subsumes them
+        // and a store with `x ≈ f(u)`, which the other order must scan for
+        let stores: [Vec<Clause>; 4] = [
+            [vec![unit_query.clone()], others()].concat(),
+            [wide.to_vec(), others()].concat(),
+            [wide.to_vec(), vec![unit_query.clone()], others()].concat(),
+            [others(), vec![Clause::new(vec![Lit::x(p)], vec![x_fu])]].concat(),
+        ];
+        let premises = [
+            Clause::new(vec![Lit::x(p)], vec![xu]),
+            Clause::new(vec![], vec![xu, xv]),
+            Clause::new(vec![Lit::x(q)], vec![xu, Lit::y(r)]),
+            Clause::new(vec![Lit::x(q)], vec![Lit::x(b)]),
+            Clause::new(vec![], vec![Lit::x(query)]),
+        ];
+        let contexts = [
+            (false, Some(query)),
+            (false, Some(TOP)),
+            (false, None),
+            (true, None),
+        ];
+        let mut rules = BTreeSet::new();
+        let mut cases = 0;
+        for (si, stored) in stores.iter().enumerate() {
+            for (fact, stored_sel) in [(false, false), (true, false), (false, true)] {
+                let mut st = State::default();
+                for a in [query, b, TOP] {
+                    st.subs.insert(a);
+                }
+                let x = ds(&mut st);
+                x.given_fact = fact;
+                let mut maxima = Vec::new();
+                for clause in stored {
+                    let i = x.store.clauses.len();
+                    if x.store.add(clause.clone()).is_some() {
+                        x.store.clauses[i].fact = fact;
+                        x.store.clauses[i].sel = stored_sel;
+                    }
+                    while x.store.next(&ix, Some(&order), &mut maxima).is_some() {}
+                }
+                for (root, me) in contexts {
+                    let eqs = Eqs {
+                        ix: &ix,
+                        dx,
+                        root,
+                        query: me,
+                    };
+                    for a in [query, b, TOP] {
+                        let mut arms = Vec::new();
+                        for full in [true, false] {
+                            run.full_eq_scan = full;
+                            let mut out = Stops::new(&run);
+                            let mut found = Found::default();
+                            let mut guard = Guard::new(&mut out);
+                            let ok =
+                                eqs.on_unit(&st, XLit::Atom(a, RTerm::X), &mut found, &mut guard);
+                            drop(guard);
+                            arms.push((ok, found.one_traced(), out.polls.get(), out.asked));
+                        }
+                        assert_eq!(arms[0], arms[1], "store {si}, unit {a}, query {me:?}");
+                        rules.extend(arms[0].1.iter().map(|(_, rule)| *rule));
+                    }
+                    for prem in &premises {
+                        let mut heads = Vec::new();
+                        prem.maximal_rooted(&order, &mut heads);
+                        assert!(!heads.is_empty());
+                        for &l in &heads {
+                            for sel in [false, true] {
+                                let mut arms = Vec::new();
+                                for full in [true, false] {
+                                    run.full_eq_scan = full;
+                                    let mut out = Stops::new(&run);
+                                    let mut found = Found::default();
+                                    let mut guard = Guard::new(&mut out);
+                                    let ok = eqs.on_max(
+                                        &st,
+                                        l,
+                                        &side(prem, l),
+                                        &mut found,
+                                        &mut guard,
+                                        sel,
+                                        false,
+                                    );
+                                    drop(guard);
+                                    arms.push((ok, found.one_traced(), out.polls.get(), out.asked));
+                                }
+                                let case = format!(
+                                    "store {si}, fact {fact}, stored sel {stored_sel}, root {root}, \
+                                     query {me:?}, premise {prem:?}, max {l:?}, sel {sel}"
+                                );
+                                assert_eq!(arms[0], arms[1], "{case}");
+                                let (ok, made, ..) = &arms[0];
+                                assert!(ok, "{case}");
+                                rules.extend(made.iter().map(|(_, rule)| *rule));
+                                let shaped =
+                                    |rule: &str| made.iter().filter(|m| m.1 == rule).count();
+                                if me.is_none() && super::super::dl_eq::eq_block() {
+                                    assert_eq!(shaped("eq:x>c") + shaped("eq:c>x"), 0, "{case}");
+                                }
+                                if super::super::dl_eq::eq_block()
+                                    && me == Some(query)
+                                    && si == 0
+                                    && !fact
+                                    && !stored_sel
+                                    && !sel
+                                    && l == xu
+                                    && prem.body() == [Lit::x(p)]
+                                {
+                                    // the subsumer and the stored unit
+                                    let expected = (vec![Lit::x(p)], vec![query_u]);
+                                    let got: Vec<_> =
+                                        made.iter().filter(|m| m.1 == "eq:x>c").collect();
+                                    assert_eq!(got.len(), 2, "{case}: {made:?}");
+                                    assert!(got.iter().all(|m| m.0 == expected), "{case}");
+                                }
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases > 200, "{cases} cases");
+        for rule in ["eq:x>c", "eq:c>x", "factor", "eqinto:x>c", "eqinto:x>fc"] {
+            assert!(rules.contains(rule), "{rule} in {rules:?}");
+        }
+        assert!(rules.iter().any(|r| r.starts_with("eqinto:")), "{rules:?}");
+        run.full_eq_scan = false;
+    }
+
+    /// Item 1521, the other premise order: the equality `P(x) → x ≈ u` is stored first and
+    /// the unit `Query(x)` or the clause `→ Query(x)` arrives later as the rewritten
+    /// literal. The query's own unit is the one literal over x for which `into` keeps the
+    /// scan of the stored equalities over x, and both arrivals make `P(x) → Query(u)`.
+    #[test]
+    fn eq_partner_lookup_keeps_the_late_unit_order() {
+        use super::super::dl_eq::Eqs;
+
+        let mut sig = Sig::new();
+        let [query, p] = ["Query", "P"].map(|n| sig.class(n));
+        let nu = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let mut run = DlRun::new(false, Default::default());
+        let Made::Lit(xu) = run.lits.lit(XLit::Eq(RTerm::X, c(nu, &ix)), inv) else {
+            panic!("x ≈ u must be a literal");
+        };
+        let query_u = glit(&run, &ix, query, nu);
+        let order = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: true,
+        };
+        let eqs = Eqs {
+            ix: &ix,
+            dx,
+            root: false,
+            query: Some(query),
+        };
+        let mut st = State::default();
+        let store = &mut ds(&mut st).store;
+        assert!(store.add(Clause::new(vec![Lit::x(p)], vec![xu])).is_some());
+        let mut maxima = Vec::new();
+        assert!(store.next(&ix, Some(&order), &mut maxima).is_some());
+        let unit_clause = Clause::new(vec![], vec![Lit::x(query)]);
+        let expected = vec![((vec![Lit::x(p)], vec![query_u]), "eqinto:x>c")];
+        for full in [true, false] {
+            run.full_eq_scan = full;
+            let mut out = Stops::new(&run);
+            let mut found = Found::default();
+            let mut guard = Guard::new(&mut out);
+            assert!(eqs.on_unit(&st, XLit::Atom(query, RTerm::X), &mut found, &mut guard));
+            assert!(eqs.on_max(
+                &st,
+                Lit::x(query),
+                &side(&unit_clause, Lit::x(query)),
+                &mut found,
+                &mut guard,
+                false,
+                false,
+            ));
+            drop(guard);
+            let made = found.one_traced();
+            assert_eq!(
+                made,
+                [expected.clone(), expected.clone()].concat(),
+                "full {full}"
+            );
+        }
+    }
+
+    /// Item 1521: the count of live clauses with a maximal `x ≈ f(u)` falls back to zero
+    /// when the last of them dies, by backward subsumption or by `kill_head`, so `into` skips
+    /// the stored equalities over x again. A second kill and a dead clause that a later
+    /// subsumption meets again leave the count alone.
+    #[test]
+    fn retiring_the_last_successor_equality_over_x_restores_the_skip() {
+        use super::super::dl_eq::Eqs;
+
+        let mut sig = Sig::new();
+        let [query, b, p, q] = ["Query", "B", "P", "Q"].map(|n| sig.class(n));
+        let nu = sig.ind("u");
+        let role = sig.role("s");
+        let e = sig.some_h(role, b);
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let mut run = DlRun::new(false, Default::default());
+        let RTerm::C(cu) = c(nu, &ix) else {
+            unreachable!()
+        };
+        let Made::Lit(x_fu) = run.lits.lit(XLit::Eq(RTerm::X, RTerm::Fc(e, cu)), inv) else {
+            panic!("x ≈ f(u) must be a literal");
+        };
+        let order = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: true,
+        };
+        let eqs = Eqs {
+            ix: &ix,
+            dx,
+            root: false,
+            query: Some(query),
+        };
+        let held = |st: &State| {
+            dl(st)
+                .and_then(|d| d.store.terms.as_deref())
+                .map_or(0, |t| t.x_succ_eqs)
+        };
+        for subsume in [true, false] {
+            let mut st = State::default();
+            let store = &mut ds(&mut st).store;
+            let mut maxima = Vec::new();
+            for body in [p, q] {
+                let wide = Clause::new(vec![Lit::x(body)], vec![Lit::x(b), x_fu]);
+                assert!(store.add(wide).is_some());
+                assert!(store.next(&ix, Some(&order), &mut maxima).is_some());
+                assert!(maxima.contains(&x_fu), "x ≈ f(u) is maximal in {maxima:?}");
+            }
+            assert_eq!(held(&st), 2, "subsume {subsume}");
+            let store = &mut ds(&mut st).store;
+            if subsume {
+                // `P(x) → B(x)` retires the first, and `Q(x) → B(x)` the second
+                assert!(
+                    store
+                        .add(Clause::new(vec![Lit::x(p)], vec![Lit::x(b)]))
+                        .is_some()
+                );
+                assert_eq!(held(&st), 1);
+                let store = &mut ds(&mut st).store;
+                assert!(
+                    store
+                        .add(Clause::new(vec![Lit::x(q)], vec![Lit::x(b)]))
+                        .is_some()
+                );
+            } else {
+                store.kill_head(x_fu);
+                store.kill_head(x_fu);
+            }
+            assert_eq!(held(&st), 0, "subsume {subsume}");
+            // with the count at zero, a new atom over x reads no stored equality, and the
+            // full scans agree that none of them rewrites it
+            let atom = Clause::new(vec![Lit::x(q)], vec![Lit::x(b)]);
+            let mut arms = Vec::new();
+            for full in [true, false] {
+                run.full_eq_scan = full;
+                let mut out = Stops::new(&run);
+                let mut found = Found::default();
+                let mut guard = Guard::new(&mut out);
+                assert!(eqs.on_max(
+                    &st,
+                    Lit::x(b),
+                    &side(&atom, Lit::x(b)),
+                    &mut found,
+                    &mut guard,
+                    false,
+                    false,
+                ));
+                drop(guard);
+                arms.push(found.one_traced());
+            }
+            assert_eq!(arms[0], arms[1]);
+            assert!(arms[0].is_empty(), "{:?}", arms[0]);
+        }
+    }
+
+    /// Item 1521 over whole saturations: with the lookup and with the full scans, every
+    /// context holds the same clauses in the same order and the same subsumers, and the run
+    /// derives the same number of conclusions. The ontologies have a query context below a
+    /// singleton with root facts, a successor with a singleton clause, an enumeration of
+    /// two individuals, which gives multi-maximal equality heads and Factor, and the
+    /// query context of `owl:Thing` below a singleton.
+    #[test]
+    fn eq_partner_lookup_leaves_saturations_unchanged() {
+        type Snapshot = Vec<(usize, Vec<(Vec<XLit>, Vec<XLit>)>, Vec<Ex>, bool)>;
+        fn snapshot(d: &Done) -> Snapshot {
+            (0..d.ctx.len())
+                .filter_map(|i| {
+                    let c = d.ctx[i].get()?;
+                    let (mut subs, bottom) = {
+                        let st = c.st.lock();
+                        (st.subs.iter().copied().collect::<Vec<_>>(), st.bottom)
+                    };
+                    subs.sort_unstable();
+                    Some((i, d.clauses_of(i as Ex), subs, bottom))
+                })
+                .collect()
+        }
+        type Seed = Box<dyn Fn(&Index) -> Vec<(Vec<XLit>, Vec<XLit>)>>;
+        type Fixture = fn(&mut Sig) -> (Vec<Ex>, Ex, Seed);
+        fn singleton(s: &mut Sig) -> (Vec<Ex>, Ex, Seed) {
+            let no = s.ind("o");
+            let [a, b] = ["A", "B"].map(|n| s.class(n));
+            let f = s.it.fresh_class();
+            s.sub(a, no);
+            let seed = move |ix: &Index| {
+                let o = c(no, ix);
+                vec![
+                    (vec![], vec![XLit::Atom(b, o)]),
+                    (vec![], vec![XLit::Atom(f, o)]),
+                ]
+            };
+            (vec![ROOT], a, Box::new(seed))
+        }
+        fn successor(s: &mut Sig) -> (Vec<Ex>, Ex, Seed) {
+            let no = s.ind("o");
+            let [a, b, cc, g] = ["A", "B", "C", "G"].map(|n| s.class(n));
+            let r = s.role("r");
+            let e = s.some_h(r, b);
+            s.dl.clauses.push((vec![a], vec![e, cc]));
+            s.dl.clauses.push((vec![b], vec![no]));
+            s.sub(b, g);
+            (vec![], a, Box::new(|_: &Index| Vec::new()))
+        }
+        fn enumeration(s: &mut Sig) -> (Vec<Ex>, Ex, Seed) {
+            let [o1, o2] = ["o1", "o2"].map(|n| s.ind(n));
+            let [a, b1, b2, cc, d] = ["A", "B1", "B2", "C", "D"].map(|n| s.class(n));
+            s.dl.clauses.push((vec![a], vec![o1, o2]));
+            s.sub(b1, a);
+            s.sub(b2, a);
+            s.sub(b1, cc);
+            let seed = move |ix: &Index| {
+                vec![
+                    (vec![], vec![XLit::Atom(cc, c(o1, ix))]),
+                    (vec![], vec![XLit::Atom(d, c(o2, ix))]),
+                ]
+            };
+            (vec![ROOT], a, Box::new(seed))
+        }
+        fn thing(s: &mut Sig) -> (Vec<Ex>, Ex, Seed) {
+            let no = s.ind("o");
+            let b = s.class("B");
+            s.dl.clauses.push((vec![TOP], vec![no]));
+            let seed = move |ix: &Index| vec![(vec![], vec![XLit::Atom(b, c(no, ix))])];
+            (vec![ROOT], TOP, Box::new(seed))
+        }
+        let fixtures: [(&str, Fixture); 4] = [
+            ("singleton", singleton),
+            ("successor", successor),
+            ("enumeration", enumeration),
+            ("thing", thing),
+        ];
+        for (name, fixture) in fixtures {
+            let arms: Vec<_> = [true, false]
+                .map(|full| {
+                    let mut s = Sig::new();
+                    let (before, at, seed) = fixture(&mut s);
+                    let mut run = DlRun::new(false, Default::default());
+                    run.full_eq_scan = full;
+                    let d = saturate_after_with_run(s, &before, Some(at), run, |ix, _| seed(ix));
+                    (snapshot(&d), d.run.work())
+                })
+                .into();
+            assert_eq!(arms[0], arms[1], "{name}");
+            assert!(arms[0].1 > 0, "{name} derived nothing");
+        }
+    }
+
     #[test]
     fn a_root_fact_of_a_named_class_is_rewritten_back_over_x_in_a_query_context() {
         // A ⊑ {o}, and the root holds B(o) and F(o) for a fresh F: A's context takes both

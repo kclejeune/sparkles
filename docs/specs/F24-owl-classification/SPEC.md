@@ -117,6 +117,10 @@ Item 1405 adds [cases over the universal property](#item-1405-cases-over-the-uni
 to small rooted runs. The cases simplify axioms before normalization and share the
 original run's work bound with constant merging and the named equality split.
 
+Item 1521 looks up the partners of a blocked rooted equality instead of scanning
+for them, as [equality partners from the blocked shapes](#equality-partners-from-the-blocked-shapes-item-1521)
+describes.
+
 Item 1284 checks the [rooted work bound on development files](#the-rooted-work-bound-on-development-files).
 Item 1410 records the [shared root atom experiment](#the-shared-root-atom-experiment).
 The equality cut preserves the conclusions of the implemented calculus and polls
@@ -7500,6 +7504,66 @@ subsumptions that HermiT 1.4.5.519 omits. Two explicit assertions of the univers
 object property suffice for HermiT to entail all four as well. Those assertions
 already hold in every interpretation of the original ontology. The original
 discrepancy remains part of the evidence for item 823.
+
+#### Equality partners from the blocked shapes (item 1521)
+
+With item 804's blocking on, Eq uses the equality `x ≈ u` only in the two forms of a
+query context. Eq now looks up those partners instead of scanning the store for them.
+When the maximal literal of a new premise is `x ≈ u`, Factor runs first as before.
+Outside a query context neither direction of the equality can rewrite a literal, so Eq
+skips both partner scans. In the query context of a class `A`, `x ↦ u` rewrites only the
+unit `A(x)`. Eq tests whether `A` is among the context's subsumers, except when `A` is
+`owl:Thing`. It then reads the processed clauses whose maximal literals include `A(x)`
+from the store's existing index and keeps those with an empty body and no other head
+literal. The lookup applies the same selection and ground-inference tests as the scans
+and keeps each stored clause's fact flag. In a query context `u ↦ x` keeps the full scan,
+and the stored equalities still rewrite the new equality as a target.
+
+The other premise order uses the same argument. A new literal over x meets the stored
+equalities with x on one side. Under the blocking, the only one of these that can
+rewrite x in an arbitrary literal is `x ≈ f(u)` for a successor term of a constant. The
+store counts the live processed clauses with such a maximal equality, and a clause leaves
+the count when backward subsumption or the removal of a head literal retires it. While
+the count is zero, Eq skips the stored equalities over x unless the new literal is the unit
+of the query's class with an empty body and head. The count adds 8 bytes to each store's
+term index, and the flag that marks a counted clause fits in the padding of a stored
+clause, which stays at 64 bytes.
+
+Both lookups are partial evaluations of the admission test that the scans apply. They
+make the same conclusions in the same order, and neither path read a metered scan
+before, so bounded runs also stop at the same points. `SPARKLES_ROOTED_EQ_PRESCAN=0`
+restores the full scans, and `SPARKLES_ROOTED_EQ_BLOCK=0` has the same effect, since it
+blocks nothing. Debug builds check each skipped scan against the admission test. The
+lookups are exact only while the two query forms are the whole test for `x ≈ u`. A rule
+that admits another partner of that equality must turn them off for the ontologies where
+it applies. Item 1285's diagonal roles and self-restriction atoms are such partners, so an
+index with a self restriction in any position takes the full scans. The index's
+`self_loops` flag records any self restriction, because the table of diagonal roles holds
+only those in negative positions. Item 1326's irreflexive roles also remove a role literal
+between x and u in any context, so an index with a declared irreflexive role keeps the
+scans as well.
+
+A census on a Boat worker compared `SPARKLES_ROOTED_EQ_PRESCAN=0` and `=1` in one
+release build of this change on `dcdf4726`, with partner counters added for the
+measurement. That build kept retired clauses in the count of `x ≈ f(u)` equalities, so the
+current count skips at least as often. It ran rooted and counting, on one thread,
+over 167 inputs. These were five ORE 2015 DL development files, the `shoi`, `sroiq`,
+`horn-sroiq` and hand-written nominal fixtures of item 603, and the generated item 1061
+fixtures. Every input gave the same tier, completeness, DL work, conclusion count and
+taxonomy in both settings. The partner candidates that Eq examined for `x ≈ u` fell from
+about 1.65 million to about 181,000, and 61 inputs lost some. The remaining candidates
+are those of `u ↦ x` in query contexts, which keeps its full scan, and 793 direct checks
+for `x ↦ u`. In the order where the equality arrives after its partner, the partners that
+reached a rewrite were the same 655 for `x ↦ u` and 16,138 for `u ↦ x`. User-space
+instruction counts of single-thread runs of the base and the change differed by at most
+0.0014% across three runs.
+They fell by 5.6% on `shoi-042`, by 3.8% on `shoi-017` and by 0.5% to 1.6% on five other
+`shoi` fixtures. On `ore_ont_5857` and `s1-g1-002-count`, which make few `x ≈ u` partners,
+they changed by less than 0.1%. Timings on the same worker showed no consistent
+difference. Four cells whose three first-pass rounds were all slower ran again for ten
+rounds beside a second copy of the base binary. The change was slower in three to six of
+the ten rounds, and the copy in four or five. An Intel host has to size the effect on
+time.
 
 #### The rooted work bound on development files
 

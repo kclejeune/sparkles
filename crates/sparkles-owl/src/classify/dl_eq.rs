@@ -23,6 +23,15 @@
 //! that role literal from the combined conclusion. The rule keeps the rest of
 //! both clauses and does not derive a replacement role atom.
 //!
+//! With the blocking on, Eq finds the partners of `x ≈ u` from the shapes it admits before
+//! it scans the stored clauses (item 1521). Outside a query context it rewrites nothing in
+//! either direction. In a query context `x ↦ u` rewrites only the core atom's unit, which is
+//! the context's subsumer or a processed unit clause of that atom. Its partners are looked
+//! up directly, and `u ↦ x` keeps the full scan. In the other premise order, a new literal
+//! over x skips the stored equalities over x when no live clause holds `x ≈ f(u)` and the
+//! literal is not the query's core unit. The lookups hold only while the two query forms are the
+//! whole test, which [`Eqs::query_forms_only`] decides.
+//!
 //! An Eq or Factor whose equality and rewritten literal hold neither `x` nor `y` is a ground
 //! inference, and the restriction on ground inferences (F24, item 804's first departure)
 //! leaves out its conclusion when the conclusion has a body and holds neither.
@@ -62,6 +71,25 @@ pub(super) fn skip_known_atoms_switch() -> bool {
 pub(super) fn eq_units_switch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_UNITS").is_none_or(|v| v != "0"))
+}
+
+/// Whether Eq looks up the partners of `x ≈ u` that the blocking admits instead of
+/// scanning for them, item 1521. `SPARKLES_ROOTED_EQ_PRESCAN=0` restores the full scans,
+/// for measurement and as the test oracle.
+pub(super) fn prescan_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_PRESCAN").is_none_or(|v| v != "0"))
+}
+
+/// The partners of `s₁ ↦ t₁` in `Eqs::on_max`, decided from the orientation alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Partners {
+    /// Scan the context's subsumers or units and the stored clauses over `s₁`.
+    Scan,
+    /// No literal is admissible, so neither scan can rewrite anything.
+    None,
+    /// `x ↦ u` in the query context of this class: only the class's unit `me(x)`.
+    QueryUnit(Ex),
 }
 
 /// The rule's name in the derivation trace with the shape of its rewriting equality
@@ -204,6 +232,179 @@ impl Eqs<'_> {
         }
     }
 
+    /// Whether the two query forms of [`Eqs::admits_parts`] are the only partners `x ≈ u`
+    /// can rewrite in either direction, which item 1521's lookups need. The blocking must
+    /// be on and `full_scan` off. A rule that admits another partner of `x ≈ u`, inside
+    /// `admits_parts` or beside it, must make this false whenever it can apply. Item 1285's
+    /// diagonal roles and self-restriction atoms are such partners, so an index with a self
+    /// restriction in any position takes the full scans. Item 1326's irreflexive roles
+    /// remove a role literal between x and u in any context, so an index with a declared
+    /// irreflexive role takes them too.
+    fn query_forms_only(&self, full_scan: bool) -> bool {
+        !full_scan
+            && eq_block()
+            && !self.dx.self_loops
+            && self.ix.selfs.is_empty()
+            && self.dx.irreflexive.is_empty()
+    }
+
+    /// Which partners Eq with `s₁ ↦ t₁` can have as a new premise's equality, as
+    /// [`Eqs::admits_parts`] decides them under [`Eqs::query_forms_only`].
+    fn partners(&self, full_scan: bool, s1: RTerm, t1: RTerm) -> Partners {
+        use RTerm::*;
+        if !self.query_forms_only(full_scan) {
+            return Partners::Scan;
+        }
+        match (s1, t1, self.query) {
+            (X, C(_), Some(me)) => Partners::QueryUnit(me),
+            (X, C(_), None) | (C(_), X, None) => Partners::None,
+            _ => Partners::Scan,
+        }
+    }
+
+    /// Eq with `s₁ ↦ t₁`, which is `x ↦ u`, on the unit `me(x)` of the query context of
+    /// `me`: the subsumer of a context other than the root unless `me` is `owl:Thing`, then
+    /// each processed clause `→ me(x)` with its own fact flag, in the order the full scans
+    /// take them.
+    #[allow(clippy::too_many_arguments)]
+    fn query_unit<S: Sink>(
+        &self,
+        st: &State,
+        v: XLit,
+        s1: RTerm,
+        t1: RTerm,
+        me: Ex,
+        prem: &Side,
+        found: &mut Found,
+        guard: &mut Guard<'_, S>,
+        sel: bool,
+        gbody: bool,
+    ) -> bool {
+        let v2 = XLit::Atom(me, RTerm::X);
+        let mut made = Vec::new();
+        if !self.root && me != TOP && st.subs.contains(&me) && !(sel && !(local(v) || local(v2))) {
+            if !self.rewrites(v2, s1, t1, &mut made, guard) {
+                return false;
+            }
+            found.rule = shape("eq", s1, t1);
+            if !self.push_parts(
+                st,
+                found,
+                prem,
+                &[],
+                &[],
+                None,
+                &made,
+                no_xy(v) && no_xy(v2),
+                false,
+                guard,
+            ) {
+                return false;
+            }
+        }
+        let Some(d) = dl(st) else { return true };
+        if d.store.terms.is_none() {
+            return true;
+        }
+        let unit = Lit::x(me);
+        for i in d.store.with_x(me) {
+            let s = &d.store.clauses[i as usize];
+            if !s.c.body().is_empty() || !s.c.head().iter().all(|&l| l == unit) {
+                continue;
+            }
+            let pure = no_xy(v) && no_xy(v2);
+            if (sel || s.sel || (pure && (gbody || s.gbody))) && !(local(v) || local(v2)) {
+                continue;
+            }
+            made.clear();
+            if !self.rewrites(v2, s1, t1, &mut made, guard) {
+                return false;
+            }
+            found.rule = shape("eq", s1, t1);
+            if !self.push_parts(
+                st,
+                found,
+                prem,
+                s.c.body(),
+                s.c.head(),
+                Some(unit),
+                &made,
+                pure,
+                s.fact,
+                guard,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Debug builds check [`Eqs::partners`] against the full scans' admission test: every
+    /// subsumer and stored maximal literal that `admits_parts` takes for `s₁ ↦ t₁` must be
+    /// the query unit the lookup takes.
+    #[cfg(debug_assertions)]
+    fn debug_partners(
+        &self,
+        st: &State,
+        v: XLit,
+        s1: RTerm,
+        t1: RTerm,
+        partners: Partners,
+        lits: &Lits,
+    ) {
+        let unit = |me: Ex, v2: XLit, body: &[Lit], head: &[Lit]| {
+            v2 == XLit::Atom(me, RTerm::X)
+                && body.is_empty()
+                && head.iter().all(|&l| l == Lit::x(me))
+        };
+        let taken = |v2: XLit, body: &[Lit], head: &[Lit]| match partners {
+            Partners::QueryUnit(me) => unit(me, v2, body, head),
+            _ => false,
+        };
+        if !self.root && s1 == RTerm::X {
+            for &a in &st.subs {
+                let v2 = XLit::Atom(a, RTerm::X);
+                assert!(
+                    a == TOP
+                        || !self.admits_parts(s1, t1, v2, &[], &[], None)
+                        || taken(v2, &[], &[]),
+                    "item 1521: {v:?} admits the subsumer {v2:?} outside the lookup"
+                );
+            }
+        }
+        let Some(d) = dl(st) else { return };
+        let Some(by) = d.store.terms.as_deref() else {
+            return;
+        };
+        for &i in by.any.get(&s1).into_iter().flatten() {
+            let s = &d.store.clauses[i as usize];
+            if s.dead {
+                continue;
+            }
+            for &l2 in d.store.maxima(i) {
+                let v2 = self.view(lits, l2);
+                assert!(
+                    !self.admits_parts(s1, t1, v2, s.c.body(), s.c.head(), Some(l2))
+                        || taken(v2, s.c.body(), s.c.head()),
+                    "item 1521: {v:?} admits the stored {v2:?} of clause {i} outside the lookup"
+                );
+            }
+        }
+    }
+
+    /// Whether no stored equality with x on one side can rewrite the literal `v` of `prem`
+    /// when no live clause holds `x ≈ f(u)`, as [`ByTerm::x_succ_eqs`] counts them. The
+    /// others are `x ≈ u`, which then rewrites only the unit of a query context's core atom,
+    /// and `x ≈ y` and `x ≈ f(x)`, which never rewrite x.
+    ///
+    /// [`ByTerm::x_succ_eqs`]: super::dl_clause::ByTerm::x_succ_eqs
+    fn x_equalities_dead(&self, full_scan: bool, v: XLit, prem: &Side) -> bool {
+        self.query_forms_only(full_scan)
+            && !self.query.is_some_and(|me| {
+                prem.0.is_empty() && prem.1.is_empty() && v == XLit::Atom(me, RTerm::X)
+            })
+    }
+
     /// For B(u), return u when rewriting it to x would put a known unit B(x)
     /// in the head. Derive removes a denied atom or bottom before it checks
     /// the units, so those atoms still take the ordinary path.
@@ -337,6 +538,21 @@ impl Eqs<'_> {
                 found.rule = "eq";
                 if !Eqs::orients(s1, t1) {
                     continue;
+                }
+                let partners = self.partners(guard.dl().full_eq_scan, s1, t1);
+                #[cfg(debug_assertions)]
+                if partners != Partners::Scan {
+                    self.debug_partners(st, v, s1, t1, partners, &guard.dl().lits);
+                }
+                match partners {
+                    Partners::Scan => {}
+                    Partners::None => continue,
+                    Partners::QueryUnit(me) => {
+                        if !self.query_unit(st, v, s1, t1, me, prem, found, guard, sel, gbody) {
+                            return false;
+                        }
+                        continue;
+                    }
                 }
                 // Targets read `st` immutably while `guard` may admit literals and `Found::one`.
                 let ok = if !self.root {
@@ -570,6 +786,29 @@ impl Eqs<'_> {
                 }
                 seen[seen_len] = s1;
                 seen_len += 1;
+                if s1 == RTerm::X
+                    && known.is_none()
+                    && by.x_succ_eqs == 0
+                    && self.x_equalities_dead(guard.dl().full_eq_scan, v, prem)
+                {
+                    #[cfg(debug_assertions)]
+                    for &i in by.eqs.get(&s1).into_iter().flatten() {
+                        let s = &d.store.clauses[i as usize];
+                        for &e in d.store.maxima(i).iter().filter(|_| !s.dead) {
+                            if let XLit::Eq(a, b) = self.view(&guard.dl().lits, e)
+                                && (a == s1 || b == s1)
+                            {
+                                let t1 = if a == s1 { b } else { a };
+                                assert!(
+                                    !Eqs::orients(s1, t1)
+                                        || !self.admits_parts(s1, t1, v, &prem.0, &prem.1, None),
+                                    "item 1521: the stored {a:?} ≈ {b:?} rewrites {v:?}"
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for &i in by.eqs.get(&s1).into_iter().flatten() {
                     if poll_scan && !scan.read(1, guard) {
                         return false;

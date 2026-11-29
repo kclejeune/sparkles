@@ -1631,6 +1631,9 @@ pub struct Stored {
     /// in a context other than the root of a rooted run, the clause is an exact empty-body
     /// unit delivered from the root in this run (`RPred`)
     pub fact: bool,
+    /// the processed clause has a maximal equality between x and a successor term of a
+    /// constant, so it counts in [`ByTerm::x_succ_eqs`] until it dies (item 1521)
+    x_succ_eq: bool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -1937,6 +1940,7 @@ impl Store {
                         let s = &mut self.clauses[i as usize];
                         if sig & !s.sig == 0 && !s.dead && c.subsumes(&s.c) {
                             s.dead = true;
+                            retire_x_succ(s, self.terms.as_deref_mut());
                         }
                     }
                 }
@@ -1945,6 +1949,7 @@ impl Store {
                 for s in &mut self.clauses {
                     if sig & !s.sig == 0 && !s.dead && c.subsumes(&s.c) {
                         s.dead = true;
+                        retire_x_succ(s, self.terms.as_deref_mut());
                     }
                 }
             }
@@ -1997,6 +2002,7 @@ impl Store {
                 sel: false,
                 gbody: false,
                 fact,
+                x_succ_eq: false,
             },
         );
         self.owned_bytes += delta;
@@ -2346,8 +2352,15 @@ impl Store {
             if fresh {
                 delta += std::mem::size_of::<ByTerm>();
             }
+            let mut x_succ = false;
             for &l in max {
-                delta += t.index(o.view(l), id);
+                let v = o.view(l);
+                x_succ |= ByTerm::x_succ(v);
+                delta += t.index(v, id);
+            }
+            if x_succ {
+                t.x_succ_eqs += 1;
+                self.clauses[id as usize].x_succ_eq = true;
             }
             for &l in self.clauses[id as usize].c.body() {
                 if l.kind() == XL && o.view(l).is_ground() {
@@ -2560,7 +2573,11 @@ impl Store {
     pub fn kill_head(&mut self, l: Lit) {
         if let Some(ids) = self.by_lit.get(&l) {
             for &i in ids {
-                self.clauses[i as usize].dead = true;
+                let s = &mut self.clauses[i as usize];
+                if !s.dead {
+                    s.dead = true;
+                    retire_x_succ(s, self.terms.as_deref_mut());
+                }
             }
         }
     }
@@ -2746,6 +2763,10 @@ impl Store {
 pub struct ByTerm {
     pub any: FxHashMap<RTerm, Vec<u32>>,
     pub eqs: FxHashMap<RTerm, Vec<u32>>,
+    /// The live processed clauses with a maximal equality between x and a successor term
+    /// `f(u)` of a constant, the one kind of stored equality over x that Eq can use whatever
+    /// the target (item 1521). A clause leaves the count when it dies.
+    pub x_succ_eqs: usize,
     owned_bytes: usize,
 }
 
@@ -2757,6 +2778,7 @@ impl Clone for ByTerm {
         ByTerm {
             any,
             eqs,
+            x_succ_eqs: self.x_succ_eqs,
             owned_bytes,
         }
     }
@@ -2767,12 +2789,21 @@ impl Default for ByTerm {
         ByTerm {
             any: FxHashMap::default(),
             eqs: FxHashMap::default(),
+            x_succ_eqs: 0,
             owned_bytes: std::mem::size_of::<ByTerm>(),
         }
     }
 }
 
 impl ByTerm {
+    /// Whether `l` is an equality between x and a successor term of a constant.
+    fn x_succ(l: XLit) -> bool {
+        matches!(
+            l,
+            XLit::Eq(RTerm::X, RTerm::Fc(..)) | XLit::Eq(RTerm::Fc(..), RTerm::X)
+        )
+    }
+
     fn scan_bytes(&self) -> usize {
         std::mem::size_of::<ByTerm>() + map_vec_bytes(&self.any) + map_vec_bytes(&self.eqs)
     }
@@ -2870,6 +2901,17 @@ impl ByTerm {
         }
         self.owned_bytes += delta;
         delta
+    }
+}
+
+/// Takes a clause that just died out of [`ByTerm::x_succ_eqs`].
+fn retire_x_succ(s: &mut Stored, terms: Option<&mut ByTerm>) {
+    if s.x_succ_eq
+        && let Some(t) = terms
+    {
+        debug_assert!(t.x_succ_eqs > 0, "item 1521: x ≈ f(u) count underflow");
+        t.x_succ_eqs -= 1;
+        s.x_succ_eq = false;
     }
 }
 

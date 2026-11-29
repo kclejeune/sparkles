@@ -374,6 +374,65 @@ sample contains no object-key axioms. Both builds classify
 nominals or named individual declarations used as controls give the same
 incomplete outcomes in both builds.
 
+## Rooted equality partner lookup
+
+This Boat census is an approximate working measurement of item 1521. It
+is not a benchmark-host result. On worker `bx_ddthxzdc`, release builds of
+the example `el_classify` used Rust 1.99.1 and Boxington 1.29.1. The base
+arm is `dcdf4726`. The change arm is item 1521 on that commit, with the
+crates tree `0f8af1e6` before the change was rebased onto `dca00f03`. That
+tree counted every indexed `x ≈ f(u)` equality and kept clauses that later
+died in the count. The current count drops retired clauses, so it is never
+larger and skips the stored equalities at least as often. Every
+run used `--rooted --counting` with the default bounds. The inputs were
+five ORE 2015 DL development files, `ore_ont_5857`, `ore_ont_3250`,
+`ore_ont_10362`, `ore_ont_12698` and `ore_ont_9540`. They also included the
+`shoi`, `sroiq`, `horn-sroiq` and hand-written nominal fixtures of item 603
+and the item 1061 forward fixtures.
+
+A build of the change with partner counters ran every input on one thread,
+once with `SPARKLES_ROOTED_EQ_PRESCAN=0` and once with the lookup on.
+
+| Measure | Full scans | Lookup |
+|---|---:|---:|
+| Inputs with identical tier, completeness, DL work, conclusions and taxonomy | 167 | 167 |
+| Partner candidates examined for `x ≈ u` | 1,650,335 | 181,448 |
+| Partners that reached a rewrite, `x ↦ u` and `u ↦ x` | 655 and 16,138 | 655 and 16,138 |
+
+With the full scans, 976,456 candidates come from the scans that run when the
+equality arrives after its partner, and 673,879 are stored clauses that `into`
+visits when the equality was stored first. With the lookup, 180,655 candidates
+come from the scan for `u ↦ x` in query contexts, which the lookup keeps, and
+793 are direct checks for `x ↦ u`. The rewrite counts are those of the order
+in which the equality arrives after its partner. 61 inputs examined fewer
+candidates.
+
+User-space instruction counts compare the base and change binaries on one
+thread with `perf stat -e instructions:u`. Each binary ran three times,
+and the runs of one binary differed by at most 0.0014%.
+
+| Input | Base instructions | Change | Difference |
+|---|---:|---:|---:|
+| shoi-042 | 4,920.5 M | 4,642.9 M | −5.64% |
+| shoi-017 | 61.5 M | 59.2 M | −3.78% |
+| shoi-013 | 96.2 M | 94.7 M | −1.56% |
+| shoi-032 | 200.6 M | 198.3 M | −1.11% |
+| shoi-022 | 3,488.0 M | 3,465.5 M | −0.64% |
+| shoi-000 | 4,212.9 M | 4,187.2 M | −0.61% |
+| shoi-015 | 363.1 M | 361.2 M | −0.53% |
+| s1-g1-002-count | 139.1 M | 139.0 M | −0.07% |
+| ore_ont_5857 | 31,602.1 M | 31,598.2 M | −0.01% |
+
+Classification times on the same worker showed no consistent difference.
+Four cells whose three first-pass rounds were all slower ran again for ten
+rounds beside a second copy of the base binary. The change was slower in
+three to six of the ten rounds, and the copy in four or five. Counts do not
+size an effect on time, which needs an Intel host.
+
+The change adds one counter to the store's term index and one flag to each
+stored clause. The flag fits in existing padding, so a stored clause stays
+at 64 bytes and the term index grows by 8 bytes per store.
+
 ## Agreement
 
 <a id="agreement"></a>
