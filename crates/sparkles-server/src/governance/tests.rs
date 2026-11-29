@@ -564,7 +564,7 @@ async fn a_refused_file_answers_unavailable_and_merges_stay_refused() {
     let file = s.st.data_dir.join(FILE);
     let mut j: J = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(j["format"], 1);
-    j["format"] = 2.into();
+    j["format"] = 3.into();
     std::fs::write(&file, serde_json::to_vec(&j).unwrap()).unwrap();
     let before = std::fs::read(&file).unwrap();
     let (code, j) = s.call("GET", "/$/vocabularies/ds", "ed", J::Null).await;
@@ -621,6 +621,7 @@ async fn a_merge_intent_left_by_a_crash_is_reconciled() {
                 at: now(),
                 target: None,
                 baseline: false,
+                target_bound: false,
             });
             Ok(())
         })
@@ -645,6 +646,7 @@ async fn a_merge_intent_left_by_a_crash_is_reconciled() {
                 at: now(),
                 target: None,
                 baseline: false,
+                target_bound: false,
             });
             Ok(())
         })

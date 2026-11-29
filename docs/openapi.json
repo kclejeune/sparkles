@@ -4758,7 +4758,10 @@
             "type": "integer"
           },
           "dryRun": {
-            "type": "boolean"
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "expect": {
             "additionalProperties": false,

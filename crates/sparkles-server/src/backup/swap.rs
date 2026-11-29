@@ -3,18 +3,13 @@ use crate::state::{AppState, Dataset, DbType, Reservation};
 use sparkles_backup::{BackupError, Code};
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-static SKIP_GOVERNANCE_FORGET_AFTER_SWAP: AtomicBool = AtomicBool::new(false);
-
-/// Test helper: simulate a shutdown right after catalog publication and before the
-/// replaced identity's governance records are forgotten.
-#[cfg(test)]
-pub(crate) fn skip_governance_forget_after_swap_for_tests(on: bool) {
-    SKIP_GOVERNANCE_FORGET_AFTER_SWAP.store(on, Ordering::SeqCst);
+/// Read a staged restore directory's dataset identity from `dataset.json`, if present.
+fn staged_dataset_id(dir: &Path) -> Option<uuid::Uuid> {
+    let bytes = std::fs::read(dir.join("dataset.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_value(value.get("id")?.clone()).ok()
 }
 
 pub fn publish_new(
@@ -71,26 +66,25 @@ pub fn replace_in_place(
     let _req = st.governance.lock_requirement();
     crate::governance::enforce_staged_locked(st, restored)
         .map_err(|e| BackupError::new(Code::Internal, e.to_string()))?;
-    // When replacing dataset identity (`!keep`), durably journal the predecessor's
-    // identity before catalog publication so cleanup replays on startup if this process
-    // stops before `forget` completes.
-    let pending_old_id = if !keep {
-        match st.catalog.get(name).map(|d| d.dataset_id()) {
-            Some(old_id)
-                if st
+    // When replacing dataset identity (regardless of whether `keep` retains the replaced
+    // directory on disk), durably journal the predecessor's identity before catalog
+    // publication so cleanup replays on startup if this process stops before `forget`
+    // completes or if the registry commit is indeterminate.
+    let staged_id = staged_dataset_id(restored);
+    let pending_old_id = match st.catalog.get(name).map(|d| d.dataset_id()) {
+        Some(old_id)
+            if staged_id != Some(old_id)
+                && st
                     .governance
                     .has_records_for(old_id)
                     .map_err(|e| BackupError::new(Code::Internal, format!("{e:?}")))? =>
-            {
-                st.governance
-                    .record_pending_forget(name, old_id)
-                    .map_err(|e| BackupError::new(Code::Internal, format!("{e:?}")))?;
-                Some(old_id)
-            }
-            _ => None,
+        {
+            st.governance
+                .record_pending_forget(name, old_id)
+                .map_err(|e| BackupError::new(Code::Internal, format!("{e:?}")))?;
+            Some(old_id)
         }
-    } else {
-        None
+        _ => None,
     };
     // Keep the predecessor's `$other` counters pending until the catalog closes the
     // opening or the swap refuses it.
@@ -113,7 +107,15 @@ pub fn replace_in_place(
     let replaced = match result {
         Ok(replaced) => replaced,
         Err(err) => {
-            if let Some(old_id) = pending_old_id {
+            // Only clear the journal when rollback to the predecessor is established;
+            // on an indeterminate registry commit or failed rollback, retain the journal
+            // so startup replay resolves whichever identity recovery selects.
+            if let Some(old_id) = pending_old_id
+                && st
+                    .catalog
+                    .get(name)
+                    .is_some_and(|d| d.dataset_id() == old_id)
+            {
                 let _ = st.governance.clear_pending_forget(old_id);
             }
             return Err(super::ops::library_error(err));
@@ -129,7 +131,7 @@ pub fn replace_in_place(
             }
         } else {
             #[cfg(test)]
-            let skip = SKIP_GOVERNANCE_FORGET_AFTER_SWAP.load(Ordering::SeqCst);
+            let skip = st.governance.skip_forget_after_swap();
             #[cfg(not(test))]
             let skip = false;
             if !skip && let Err(e) = st.governance.forget(old_id) {

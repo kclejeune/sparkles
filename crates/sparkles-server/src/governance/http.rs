@@ -432,11 +432,20 @@ fn vocabulary_of<'a>(b: &'a Body, r: &ChangeRequest) -> Option<&'a Vocabulary> {
 
 /// Settle a merge intent that no merge of this process holds: a crash between a merge
 /// commit and the request's update, or an inline refusal. Recovery matches direct merge
-/// records on the pinned release branch incarnation for the admitted commit slot
-/// (`target + 1` when `m.target` is recorded) rather than transitive ancestry, and never
-/// claims a commit already recorded on another request. A transient lookup failure keeps
-/// the intent and returns `503`.
-fn reconcile(st: &AppState, ds: &Dataset, id: &str, inline: bool) -> ApiResult<()> {
+/// records on the pinned release branch incarnation — strictly for commit `target + 1`
+/// when `m.target_bound` is set, or strictly after `target` (`seq > target`) for legacy
+/// parent-version intents written before slot binding was enforced — and never claims a
+/// commit already recorded on another request. Ambiguous legacy outcomes and transient
+/// lookup failures keep the intent and return `503`. When `expose_id` is `false` (called
+/// while settling another request on the same release branch), error responses omit `id`
+/// and log it internally instead.
+fn reconcile(
+    st: &AppState,
+    ds: &Dataset,
+    id: &str,
+    inline: bool,
+    expose_id: bool,
+) -> ApiResult<()> {
     let b = st.governance.read()?;
     let Some(r) = b.requests.iter().find(|r| r.id == id) else {
         return Ok(());
@@ -448,56 +457,90 @@ fn reconcile(st: &AppState, ds: &Dataset, id: &str, inline: bool) -> ApiResult<(
         return Ok(());
     }
     let unreadable = |what: &str| {
-        err_code(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "branch-unreadable",
-            format!(
-                "could not verify the release branch's history for change request {id}: {what}"
-            ),
-        )
+        if expose_id {
+            err_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "branch-unreadable",
+                format!(
+                    "could not verify the release branch's history for change request {id}: {what}"
+                ),
+            )
+        } else {
+            tracing::warn!(
+                request = %id,
+                reason = %what,
+                "could not verify the release branch's history while settling another pending merge intent"
+            );
+            err_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "branch-unreadable",
+                "could not verify the release branch's history for a pending merge on this release branch",
+            )
+        }
     };
-    let candidates = match head_of_id_until(ds, r.target_id, &write_options())
-        .map_err(|_| unreadable("release branch unavailable"))?
-    {
+    let dataset_id = r.dataset_id;
+    let target_id = r.target_id;
+    let source_id = r.source_id;
+    let other_pending: Vec<(String, uuid::Uuid, Merging)> = if !m.target_bound {
+        b.requests
+            .iter()
+            .filter(|x| x.id != id && x.dataset_id == dataset_id && x.target_id == target_id)
+            .filter_map(|x| x.merging.clone().map(|xm| (x.id.clone(), x.source_id, xm)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    drop(b);
+    let target_head = head_of_id_until(ds, target_id, &write_options())
+        .map_err(|_| unreadable("release branch unavailable"))?;
+    let candidates = match target_head {
         None => Vec::new(),
         Some(_) if m.baseline => Vec::new(),
         Some(target_head) => ds
             .store
             .merge_commits_of(
-                r.target_id,
+                target_id,
                 target_head,
                 sparkles::branch::CommitRef {
-                    branch_id: r.source_id,
+                    branch_id: source_id,
                     seq: m.head,
                 },
                 m.target,
+                m.target_bound,
             )
             .map_err(|e| unreadable(&e.to_string()))?,
     };
-    let dataset_id = r.dataset_id;
-    let target_id = r.target_id;
+    let mut other_candidates: Vec<(String, Merging, Vec<u64>)> = Vec::new();
+    if !m.target_bound
+        && !candidates.is_empty()
+        && let Some(target_head) = target_head
+    {
+        for (other_id, other_source_id, other_m) in other_pending {
+            let commits = if other_m.baseline {
+                Vec::new()
+            } else {
+                ds.store
+                    .merge_commits_of(
+                        target_id,
+                        target_head,
+                        sparkles::branch::CommitRef {
+                            branch_id: other_source_id,
+                            seq: other_m.head,
+                        },
+                        other_m.target,
+                        other_m.target_bound,
+                    )
+                    .map_err(|e| unreadable(&e.to_string()))?
+            };
+            other_candidates.push((other_id, other_m, commits));
+        }
+    }
     st.governance.update_terminal(|b| -> ApiResult<()> {
         let Some(cur) = b.requests.iter().find(|r| r.id == id) else {
             return Ok(());
         };
         if cur.merging.as_ref() != Some(&m) {
             return Ok(());
-        }
-        // If this is a legacy intent without a pinned admission target head and another
-        // request on the same release branch also carries a pending intent, preserve the
-        // ambiguity rather than attributing the commit to the wrong request.
-        if m.target.is_none()
-            && !candidates.is_empty()
-            && b.requests.iter().any(|x| {
-                x.id != id
-                    && x.dataset_id == dataset_id
-                    && x.target_id == target_id
-                    && x.merging.is_some()
-            })
-        {
-            return Err(unreadable(
-                "another pending merge intent shares this release branch",
-            ));
         }
         let claimed: HashSet<u64> = b
             .requests
@@ -507,7 +550,44 @@ fn reconcile(st: &AppState, ds: &Dataset, id: &str, inline: bool) -> ApiResult<(
             .filter(|e| e.kind == EventKind::Merged)
             .filter_map(|e| e.commit)
             .collect();
-        let matched = candidates.into_iter().find(|seq| !claimed.contains(seq));
+        let unclaimed: Vec<u64> = candidates
+            .into_iter()
+            .filter(|seq| !claimed.contains(seq))
+            .collect();
+        // Legacy intents written before slot binding was enforced can land after
+        // intervening commits (`seq > target`) and may coexist with other legacy intents.
+        // Retain ambiguous outcomes rather than attributing a commit to the wrong caller.
+        if !m.target_bound && !unclaimed.is_empty() {
+            if unclaimed.len() > 1 {
+                return Err(unreadable(
+                    "multiple unclaimed merge commits match this legacy merge intent",
+                ));
+            }
+            for x in b.requests.iter().filter(|x| {
+                x.id != id
+                    && x.dataset_id == dataset_id
+                    && x.target_id == target_id
+                    && x.merging.is_some()
+            }) {
+                let matching = other_candidates
+                    .iter()
+                    .find(|(oid, om, _)| oid == &x.id && x.merging.as_ref() == Some(om));
+                match matching {
+                    None => {
+                        return Err(unreadable(
+                            "another pending merge intent changed on this release branch",
+                        ));
+                    }
+                    Some((_, _, commits)) if commits.iter().any(|c| unclaimed.contains(c)) => {
+                        return Err(unreadable(
+                            "another pending merge intent shares a candidate merge commit on this release branch",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let matched = unclaimed.into_iter().next();
         let r = b
             .requests
             .iter_mut()
@@ -532,12 +612,14 @@ fn reconcile(st: &AppState, ds: &Dataset, id: &str, inline: bool) -> ApiResult<(
 
 /// Settle any non-live pending merge intents targeting `(did, target_id)` before admitting
 /// a new merge on that release branch. Refuses with `409 merge-in-progress` if another
-/// merge on the same release branch is actively running in this process.
+/// merge on the same release branch is actively running in this process, without exposing
+/// another request's ID in caller-facing error responses.
 fn settle_target_intents(
     st: &AppState,
     ds: &Dataset,
     did: uuid::Uuid,
     target_id: uuid::Uuid,
+    current_id: &str,
 ) -> ApiResult<()> {
     let pending: Vec<String> = st
         .governance
@@ -548,13 +630,25 @@ fn settle_target_intents(
         .map(|x| x.id.clone())
         .collect();
     for other_id in pending {
+        let is_self = other_id == current_id;
         if st.governance.merging_here(&other_id) {
+            if is_self {
+                return Err(conflict(
+                    "merge-in-progress",
+                    format!("change request {current_id} is being merged"),
+                ));
+            }
+            tracing::debug!(
+                request = %current_id,
+                blocking_request = %other_id,
+                "refusing change-request merge because another merge is active on the release branch"
+            );
             return Err(conflict(
                 "merge-in-progress",
-                format!("change request {other_id} is being merged into this release branch"),
+                "another change request is being merged into this release branch",
             ));
         }
-        reconcile(st, ds, &other_id, false)?;
+        reconcile(st, ds, &other_id, false, is_self)?;
     }
     Ok(())
 }
@@ -564,7 +658,7 @@ fn settle(st: &AppState, ds: &Dataset, r: &ChangeRequest) -> ApiResult<ChangeReq
     if r.merging.is_none() {
         return Ok(r.clone());
     }
-    reconcile(st, ds, &r.id, false)?;
+    reconcile(st, ds, &r.id, false, true)?;
     let b = st.governance.read()?;
     let r = b
         .requests
@@ -1118,7 +1212,7 @@ async fn get_request(
         let (r, _) = find(&st, &p, &ds, &name, &id)?;
         if r.merging.is_some()
             && !st.read_only
-            && let Err(e) = reconcile(&st, &ds, &id, false)
+            && let Err(e) = reconcile(&st, &ds, &id, false, true)
         {
             tracing::warn!(
                 dataset = %name,
@@ -1843,8 +1937,9 @@ async fn merge(
     }
     let did = of_dataset(&ds);
     let target_id = r.target_id;
-    let (st_settle, ds_settle) = (st.clone(), ds.clone());
-    blocking(move || settle_target_intents(&st_settle, &ds_settle, did, target_id)).await?;
+    let (st_settle, ds_settle, id_settle) = (st.clone(), ds.clone(), id.clone());
+    blocking(move || settle_target_intents(&st_settle, &ds_settle, did, target_id, &id_settle))
+        .await?;
     if !st.governance.start_merge(&id, did, target_id) {
         return Err(conflict(
             "merge-in-progress",
@@ -1987,6 +2082,7 @@ fn admit_with(
         at: super::now(),
         target: target_head,
         baseline,
+        target_bound: target_head.is_some(),
     };
     let x = b
         .requests
@@ -2097,7 +2193,7 @@ impl Merge {
                 // to say, so the intent is settled from it once the live mark is gone.
                 drop(live);
                 let (st3, ds3, id3) = (st.clone(), ds.clone(), id.clone());
-                if let Err(e) = blocking(move || reconcile(&st3, &ds3, &id3, true)).await {
+                if let Err(e) = blocking(move || reconcile(&st3, &ds3, &id3, true, true)).await {
                     let status = e.into_response().status();
                     tracing::error!(dataset = %name, request = %id, %status, "the intent of a refused change-request merge was not settled; it is settled when read");
                 }

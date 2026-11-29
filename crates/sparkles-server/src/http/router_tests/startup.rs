@@ -821,7 +821,7 @@ async fn startup_enforcement_failure_keeps_dataset_unavailable_for_writes() {
         st.clone(),
         pending,
         options(None, 2),
-        |st, _| crate::governance::enforce_all(st),
+        |st, stop| crate::governance::after_open(st, stop),
         |e| panic!("fatal: {e}"),
     );
     eventually("ready phase", || st.phase() == crate::obs::Phase::Ready);
@@ -886,7 +886,7 @@ async fn startup_persistence_error_during_enforcement_keeps_dataset_unavailable(
         st.clone(),
         pending,
         options(None, 2),
-        |st, _| crate::governance::enforce_all(st),
+        |st, stop| crate::governance::after_open(st, stop),
         |e| panic!("fatal: {e}"),
     );
     eventually("ready phase", || st.phase() == crate::obs::Phase::Ready);
@@ -911,4 +911,37 @@ async fn startup_persistence_error_during_enforcement_keeps_dataset_unavailable(
     }
     opening.stop_and_join();
     let _ = stop.send(());
+}
+
+/// With `--require-all-datasets`, malformed `governance.json` refuses the governed dataset
+/// and triggers a fatal startup failure through the production callback (Astra r3 P2 #7).
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_enforcement_failure_is_fatal_with_require_all_datasets() {
+    let dir = governed_offline_restored_dir(&["fast"]);
+    std::fs::write(dir.path().join("governance.json"), b"not json").unwrap();
+
+    let (st, pending) = deferred(dir.path(), false);
+    let mut opts = options(None, 2);
+    opts.require_all = true;
+    let fatal_err: Arc<parking_lot::Mutex<Option<String>>> = Default::default();
+    let fatal_slot = Arc::clone(&fatal_err);
+    let opening = startup::spawn(
+        st.clone(),
+        pending,
+        opts,
+        |st, stop| crate::governance::after_open(st, stop),
+        move |e| {
+            *fatal_slot.lock() = Some(e.to_string());
+        },
+    );
+    eventually("fatal error recorded", || fatal_err.lock().is_some());
+    let msg = fatal_err.lock().clone().unwrap();
+    assert!(msg.contains("--require-all-datasets"), "{msg}");
+    assert!(msg.contains("/fast"), "{msg}");
+    assert!(
+        st.get("fast").is_none(),
+        "failed dataset must not be published"
+    );
+    assert!(st.catalog.refusal("fast").is_some());
+    opening.stop_and_join();
 }

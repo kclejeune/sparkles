@@ -146,6 +146,7 @@ async fn interrupted_request_is_not_credited_with_descendant_requests_merge() {
         at: now(),
         target: Some(main_before),
         baseline: false,
+        target_bound: true,
     };
     s.st.governance
         .update(|b| -> Result<(), Refusal> {
@@ -479,4 +480,777 @@ async fn list_requests_preserves_progressing_cursor_when_deadline_expires() {
     let page2 = j2["changeRequests"].as_array().unwrap();
     assert_eq!(page2.len(), 1, "{j2}");
     assert_eq!(page2[0]["id"], older, "{j2}");
+}
+
+/// Parent-version merge intents (`target: Some(t0)` without `targetBound`) must still
+/// recover a direct merge that landed after an intervening target commit (`t0 + 2`), and
+/// must retain ambiguity (`503`) when two legacy intents compete for the same source head
+/// on one release branch (Astra r3 P1 #2).
+#[tokio::test]
+async fn parent_version_merge_intent_recovers_after_intervening_commit_and_retains_ambiguous_peers()
+{
+    let s = server();
+    s.govern(&["user:app1", "user:app2"]).await;
+    let store = &s.st.get("ds").unwrap().store;
+    store
+        .create_branch("dev2", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    store
+        .create_branch("dev3", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+
+    // Part A: parent-shaped intent on R1 (`target: Some(t0)`, `target_bound: false`)
+    // where an intervening commit (R2) landed at `t0 + 1` and R1's direct merge landed at
+    // `t0 + 2` before the process stopped.
+    s.edit("ed", "dev", "urn:r1").await;
+    s.edit("ed", "dev2", "urn:r2").await;
+    let r1 = s.open("ed").await;
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev2", "title": "R2", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r2 = j["id"].as_str().unwrap().to_string();
+
+    let h1 = s.head("dev");
+    let h2 = s.head("dev2");
+    let t0 = s.head("main");
+    let (code, j) = s.review(&r1, "app1", "approve", Some(h1)).await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    let (code, j) = s.review(&r2, "app2", "approve", Some(h2)).await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+
+    // Land R2 at t0 + 1, then land R1 directly in core at t0 + 2 (simulating parent
+    // concurrent merge that committed at t0 + 2 and crashed before updating R1).
+    let (code, j) = s
+        .call(
+            "POST",
+            &format!("/$/change-requests/ds/{r2}/merge"),
+            "app2",
+            J::Null,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(s.head("main"), t0 + 1);
+
+    let ds = s.st.get("ds").unwrap();
+    let dev_id = ds.store.branch_id_of("dev").unwrap();
+    let main_id = ds.store.branch_id_of("main").unwrap();
+    let o = sparkles::branch::MergeOptions {
+        expect_source: Some(h1),
+        expect_source_id: Some(dev_id),
+        expect_target_id: Some(main_id),
+        approval: Some(sparkles::branch::MergeApproval {
+            request: r1.clone(),
+        }),
+        ..Default::default()
+    };
+    ds.store.merge("dev", "main", &o).unwrap();
+    assert_eq!(s.head("main"), t0 + 2);
+
+    // Plant an actual parent-shaped format-1 intent (`target: Some(t0)`, no `targetBound`).
+    let parent_intent = Merging {
+        head: h1,
+        by: "user:app1".into(),
+        at: now(),
+        target: Some(t0),
+        baseline: false,
+        target_bound: false,
+    };
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            b.requests.iter_mut().find(|r| r.id == r1).unwrap().merging =
+                Some(parent_intent.clone());
+            Ok(())
+        })
+        .unwrap();
+    // Confirm the persisted JSON has no `targetBound` and format 1 (parent shape).
+    let raw: J = serde_json::from_slice(&std::fs::read(s.st.data_dir.join(FILE)).unwrap()).unwrap();
+    assert_eq!(raw["format"], 1, "{raw}");
+
+    let (code, j) = s
+        .call(
+            "GET",
+            &format!("/$/change-requests/ds/{r1}"),
+            "app1",
+            J::Null,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(
+        j["status"], "merged",
+        "parent-shaped intent at t0+2 was discarded: {j}"
+    );
+    assert_eq!(j["merging"], false, "{j}");
+    assert_eq!(j["mergedCommit"], t0 + 2, "{j}");
+
+    // Part B: Two parent-shaped intents on the same release branch targeting the SAME
+    // normalized source commit (`dev3@h3` and `dev3b@h3` forked from `dev3`, both with
+    // `target: Some(t_base)` and `target_bound: false`). One merge commit lands;
+    // reconciling either must retain ambiguity (`503`) rather than assigning the commit
+    // to whichever caller reconciles first.
+    s.edit("ed", "dev3", "urn:r3").await;
+    ds.store
+        .create_branch(
+            "dev3b",
+            &sparkles::branch::BranchOptions {
+                from: "dev3".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev3", "title": "R3a", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r3a = j["id"].as_str().unwrap().to_string();
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev3b", "title": "R3b", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r3b = j["id"].as_str().unwrap().to_string();
+
+    let h3 = s.head("dev3");
+    let t_base = s.head("main");
+    let dev3_id = ds.store.branch_id_of("dev3").unwrap();
+    let o3 = sparkles::branch::MergeOptions {
+        expect_source: Some(h3),
+        expect_source_id: Some(dev3_id),
+        expect_target_id: Some(main_id),
+        approval: Some(sparkles::branch::MergeApproval {
+            request: r3a.clone(),
+        }),
+        ..Default::default()
+    };
+    ds.store.merge("dev3", "main", &o3).unwrap();
+    let legacy_peer = Merging {
+        head: h3,
+        by: "user:app1".into(),
+        at: now(),
+        target: Some(t_base),
+        baseline: false,
+        target_bound: false,
+    };
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            for id in [&r3a, &r3b] {
+                b.requests.iter_mut().find(|r| r.id == *id).unwrap().merging =
+                    Some(legacy_peer.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Mutating R3a calls `settle` -> must return 503 and keep both intents intact.
+    let (code, j) = s
+        .call(
+            "PATCH",
+            &format!("/$/change-requests/ds/{r3a}"),
+            "app1",
+            json!({ "status": "rejected" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{j}");
+    assert_eq!(j["code"], "branch-unreadable", "{j}");
+    let body = s.st.governance.read().unwrap();
+    for id in [&r3a, &r3b] {
+        let req = body.requests.iter().find(|r| r.id == *id).unwrap();
+        assert_eq!(req.status, Status::Review, "{id} should stay unresolved");
+        assert!(req.merging.is_some(), "{id} intent must remain pending");
+    }
+}
+
+/// Near `MAX_FILE_BYTES`, admitting a merge must not release return-to-review headroom to
+/// unrelated edits while the merge is pending, so settling a refused merge succeeds and
+/// never blocks subsequent merges on that release branch (Astra r3 P1 #3).
+#[tokio::test]
+async fn refused_merge_near_limit_still_settles_after_unrelated_edit_and_unblocks_next_merge() {
+    let s = server();
+    s.govern(&["user:app1"]).await;
+    let store = &s.st.get("ds").unwrap().store;
+    store
+        .create_branch("dev2", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    store
+        .create_branch("dev3", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+
+    // R1 and R2 target `main`. R1 will fail merge due to a conflict; R2 merges cleanly;
+    // R3 is an unrelated open request that will consume any available slack while R1's
+    // merge intent is pending.
+    s.edit("ed", "dev", "urn:conflict").await;
+    s.edit("ed", "dev2", "urn:clean").await;
+    s.edit("ed", "dev3", "urn:other").await;
+    let r1 = s.open("ed").await;
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev2", "title": "R2", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r2 = j["id"].as_str().unwrap().to_string();
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev3", "title": "R3", "review": false }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r3 = j["id"].as_str().unwrap().to_string();
+
+    let h1 = s.head("dev");
+    let h2 = s.head("dev2");
+    let (code, j) = s.review(&r1, "app1", "approve", Some(h1)).await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    let (code, j) = s.review(&r2, "app1", "approve", Some(h2)).await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+
+    // Verify `merging_serialized_bytes` matches the exact pretty-printed JSON delta.
+    let probe_intent = Merging {
+        head: h1,
+        by: "user:app1".into(),
+        at: now(),
+        target: Some(s.head("main")),
+        baseline: false,
+        target_bound: true,
+    };
+    {
+        let mut b0 = (*s.st.governance.read().unwrap()).clone();
+        let len0 = sparkles::formats::settings_to_vec(FILE, &b0).unwrap().len();
+        b0.requests.iter_mut().find(|r| r.id == r1).unwrap().merging = Some(probe_intent.clone());
+        let len1 = sparkles::formats::settings_to_vec(FILE, &b0).unwrap().len();
+        assert_eq!(
+            len1 - len0,
+            merging_serialized_bytes(&probe_intent),
+            "merging_serialized_bytes must match exact JSON delta"
+        );
+    }
+
+    // Pad governance.json to leave ~300 bytes of ordinary slack above the reserve.
+    let did = s.st.get("ds").unwrap().store.dataset_id();
+    let src_id = uuid::Uuid::new_v4();
+    let chunk = "x".repeat(MAX_TEXT);
+    s.st.governance
+        .update(|b| -> Result<(), Refusal> {
+            let reserve = reserve_bytes(b) + 4096;
+            let target_len = MAX_FILE_BYTES - reserve - 300;
+            let make_pad = |id: String, desc: String| ChangeRequest {
+                id,
+                vocabulary: "onto".into(),
+                dataset: "ds".into(),
+                dataset_id: did,
+                source: "pad".into(),
+                source_id: src_id,
+                target: "main".into(),
+                target_id: did,
+                title: "Pad".into(),
+                description: desc,
+                author: "user:ed".into(),
+                created: now(),
+                updated: now(),
+                status: Status::Rejected,
+                events: Vec::new(),
+                merging: None,
+            };
+            let base_len = sparkles::formats::settings_to_vec(FILE, b).unwrap().len();
+            b.requests
+                .push(make_pad("pad-000000".into(), chunk.clone()));
+            let one_len = sparkles::formats::settings_to_vec(FILE, b).unwrap().len() - base_len;
+            let count = (target_len.saturating_sub(base_len)) / one_len;
+            for i in 1..count {
+                b.requests
+                    .push(make_pad(format!("pad-{i:06}"), chunk.clone()));
+            }
+            let actual = sparkles::formats::settings_to_vec(FILE, b).unwrap().len();
+            let empty_overhead = {
+                b.requests.push(make_pad("pad-last".into(), String::new()));
+                let with_empty = sparkles::formats::settings_to_vec(FILE, b).unwrap().len();
+                b.requests.pop();
+                with_empty - actual
+            };
+            if target_len > actual + empty_overhead + 100 {
+                let fill = target_len - actual - empty_overhead;
+                b.requests
+                    .push(make_pad("pad-last".into(), "y".repeat(fill)));
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Plant R1's admitted merge intent (simulating R1's merge currently in flight).
+    s.st.governance
+        .update_terminal(|b| -> Result<(), Refusal> {
+            b.requests.iter_mut().find(|r| r.id == r1).unwrap().merging =
+                Some(probe_intent.clone());
+            Ok(())
+        })
+        .unwrap();
+
+    // While R1's merge intent is pending, an unrelated edit on R3 trying to spend the
+    // ~1 KiB return-to-review difference must be refused, while a tiny edit within the
+    // real slack is accepted.
+    let (code, j) = s
+        .call(
+            "PATCH",
+            &format!("/$/change-requests/ds/{r3}"),
+            "ed",
+            json!({ "description": "a".repeat(700) }),
+        )
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::CONFLICT,
+        "edit stole R1's return-to-review reserve: {j}"
+    );
+    assert_eq!(j["code"], "governance-limit", "{j}");
+
+    let (code, j) = s
+        .call(
+            "PATCH",
+            &format!("/$/change-requests/ds/{r3}"),
+            "ed",
+            json!({ "description": "ok" }),
+        )
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "small edit within genuine slack failed: {j}"
+    );
+
+    // Now R1's merge was refused (never committed), so settling R1 removes its intent and
+    // returns it to review — AND R2's subsequent merge on `main` must NOT be wedged!
+    let (code, j) = s
+        .call(
+            "POST",
+            &format!("/$/change-requests/ds/{r2}/merge"),
+            "app1",
+            J::Null,
+        )
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "refused R1 wedged subsequent merge of R2: {j}"
+    );
+    assert_eq!(s.state(&r2, "app1").await, "merged");
+    let (code, j) = s
+        .call(
+            "GET",
+            &format!("/$/change-requests/ds/{r1}"),
+            "app1",
+            J::Null,
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(j["status"], "review", "{j}");
+    assert_eq!(j["merging"], false, "{j}");
+}
+
+/// A valid parent-version format-1 file with ~1 KiB free below `MAX_FILE_BYTES` for one
+/// open request (or ~2 KiB for two open requests) must still settle pure rejections and
+/// merges on upgrade while refusing ordinary and combined edit+reject writes that would
+/// steal another request's obligation (Astra r3 P2 #4).
+#[tokio::test]
+async fn upgraded_parent_file_with_one_kib_free_still_settles_rejection_and_merge() {
+    let write_parent_file_with_free = |s: &Srv, free_bytes: usize| {
+        let did = s.st.get("ds").unwrap().store.dataset_id();
+        let src_id = uuid::Uuid::new_v4();
+        let chunk = "x".repeat(MAX_TEXT);
+        let mut b = (*s.st.governance.read().unwrap()).clone();
+        let target_len = MAX_FILE_BYTES - free_bytes;
+        let make_pad = |id: String, desc: String| ChangeRequest {
+            id,
+            vocabulary: "onto".into(),
+            dataset: "ds".into(),
+            dataset_id: did,
+            source: "pad".into(),
+            source_id: src_id,
+            target: "main".into(),
+            target_id: did,
+            title: "Pad".into(),
+            description: desc,
+            author: "user:ed".into(),
+            created: now(),
+            updated: now(),
+            status: Status::Rejected,
+            events: Vec::new(),
+            merging: None,
+        };
+        let base_len = sparkles::formats::settings_to_vec(FILE, &b).unwrap().len();
+        b.requests
+            .push(make_pad("pad-000000".into(), chunk.clone()));
+        let one_len = sparkles::formats::settings_to_vec(FILE, &b).unwrap().len() - base_len;
+        let count = (target_len.saturating_sub(base_len)) / one_len;
+        for i in 1..count {
+            b.requests
+                .push(make_pad(format!("pad-{i:06}"), chunk.clone()));
+        }
+        let actual = sparkles::formats::settings_to_vec(FILE, &b).unwrap().len();
+        let empty_overhead = {
+            b.requests.push(make_pad("pad-last".into(), String::new()));
+            let with_empty = sparkles::formats::settings_to_vec(FILE, &b).unwrap().len();
+            b.requests.pop();
+            with_empty - actual
+        };
+        if target_len > actual + empty_overhead + 50 {
+            let fill = target_len - actual - empty_overhead;
+            b.requests
+                .push(make_pad("pad-last".into(), "y".repeat(fill)));
+        }
+        let bytes = sparkles::formats::settings_to_vec(FILE, &b).unwrap();
+        assert!(
+            bytes.len() <= MAX_FILE_BYTES - free_bytes + 64 && bytes.len() > MAX_FILE_BYTES - 4096,
+            "fixture len={} must be accepted by parent (1 KiB/open) yet inside new 4 KiB system reserve",
+            bytes.len()
+        );
+        // Write directly to disk as a parent-version format-1 file and verify format 1.
+        let raw: J = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(raw["format"], 1);
+        std::fs::write(s.st.data_dir.join(FILE), &bytes).unwrap();
+    };
+
+    // Case 1: 1 open request with ~1,024 bytes free (valid parent file) -> pure rejection succeeds,
+    // while an ordinary edit is refused.
+    let s1 = server();
+    s1.govern(&["user:app1"]).await;
+    s1.edit("ed", "dev", "urn:p1").await;
+    let r1 = s1.open("ed").await;
+    write_parent_file_with_free(&s1, 1024);
+
+    let (code, j) = s1
+        .call(
+            "PATCH",
+            &format!("/$/change-requests/ds/{r1}"),
+            "ed",
+            json!({ "description": "grow" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "governance-limit", "{j}");
+
+    let (code, j) = s1
+        .call(
+            "PATCH",
+            &format!("/$/change-requests/ds/{r1}"),
+            "app1",
+            json!({ "status": "rejected" }),
+        )
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "pure rejection of upgraded parent file failed: {j}"
+    );
+    assert_eq!(j["status"], "rejected", "{j}");
+
+    // Case 2: 2 open requests with ~2,048 bytes free (valid parent file) -> combined
+    // edit+reject on R1 is refused (cannot steal R2's space), pure reject on R1 succeeds,
+    // and R2 still merges cleanly.
+    let s2 = server();
+    s2.govern(&["user:app1"]).await;
+    s2.st
+        .get("ds")
+        .unwrap()
+        .store
+        .create_branch("dev2", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    s2.edit("ed", "dev", "urn:p2a").await;
+    s2.edit("ed", "dev2", "urn:p2b").await;
+    let ra = s2.open("ed").await;
+    let (code, j) = s2
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "dev2", "title": "RB", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let rb = j["id"].as_str().unwrap().to_string();
+    let hb = s2.head("dev2");
+    let (code, j) = s2.review(&rb, "app1", "approve", Some(hb)).await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    write_parent_file_with_free(&s2, 2048);
+
+    // Combined edit + reject must NOT steal RB's settlement room.
+    let (code, j) = s2
+        .call(
+            "PATCH",
+            &format!("/$/change-requests/ds/{ra}"),
+            "ed",
+            json!({ "description": "z".repeat(1600), "status": "rejected" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "governance-limit", "{j}");
+
+    // Pure reject of RA succeeds, then merge of RB succeeds too.
+    let (code, j) = s2
+        .call(
+            "PATCH",
+            &format!("/$/change-requests/ds/{ra}"),
+            "app1",
+            json!({ "status": "rejected" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(j["status"], "rejected", "{j}");
+
+    let (code, j) = s2
+        .call(
+            "POST",
+            &format!("/$/change-requests/ds/{rb}/merge"),
+            "app1",
+            J::Null,
+        )
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "merge of RB on upgraded parent file failed: {j}"
+    );
+    assert_eq!(s2.state(&rb, "app1").await, "merged");
+}
+
+/// Target-level busy (`409 merge-in-progress`) and recovery (`503 branch-unreadable`)
+/// responses must not expose another request's ID to a caller whose source grant excludes
+/// that other request's source branch (Astra r3 P2 #9).
+#[tokio::test]
+async fn target_busy_and_recovery_errors_do_not_disclose_other_requests_id() {
+    let s = server();
+    let ds = s.st.get("ds").unwrap();
+    ds.store
+        .create_branch("secret", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    // `devonly` has grants on `dev` and `main` only (NOT `secret`).
+    let (code, j) = s
+        .call(
+            "PUT",
+            "/$/vocabularies/ds/onto",
+            "alice",
+            json!({
+                "branch": "main",
+                "editors": ["user:ed"],
+                "approvers": ["user:app1", "user:devonly"],
+            }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    s.edit("ed", "secret", "urn:sec1").await;
+    ds.store
+        .create_branch(
+            "secret2",
+            &sparkles::branch::BranchOptions {
+                from: "secret".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.edit("ed", "dev", "urn:dev1").await;
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "secret", "title": "Secret A", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r_secret_a = j["id"].as_str().unwrap().to_string();
+    let (code, j) = s
+        .call(
+            "POST",
+            "/$/change-requests/ds",
+            "ed",
+            json!({ "vocabulary": "onto", "source": "secret2", "title": "Secret B", "review": true }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{j}");
+    let r_secret_b = j["id"].as_str().unwrap().to_string();
+    let r_dev = s.open("ed").await;
+
+    // Confirm `devonly` cannot see `r_secret_a` or `r_secret_b`.
+    let (code, _) = s
+        .call(
+            "GET",
+            &format!("/$/change-requests/ds/{r_secret_a}"),
+            "devonly",
+            J::Null,
+        )
+        .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    // Approve `r_dev` so `devonly` can merge it.
+    let h_dev = s.head("dev");
+    let (code, j) = s.review(&r_dev, "devonly", "approve", Some(h_dev)).await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+
+    let did = ds.store.dataset_id();
+    let main_id = ds.store.branch_id_of("main").unwrap();
+    let h_sec = s.head("secret");
+    let t_base = s.head("main");
+
+    // Case A: `r_secret_a` is actively merging in this process. Merging `r_dev` must return
+    // `409 merge-in-progress` WITHOUT exposing `r_secret_a` in the response.
+    s.st.governance
+        .update_terminal(|b| -> Result<(), Refusal> {
+            b.requests
+                .iter_mut()
+                .find(|r| r.id == r_secret_a)
+                .unwrap()
+                .merging = Some(Merging {
+                head: h_sec,
+                by: "user:app1".into(),
+                at: now(),
+                target: Some(t_base),
+                baseline: false,
+                target_bound: true,
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert!(s.st.governance.start_merge(&r_secret_a, did, main_id));
+    let (code, j) = s
+        .call(
+            "POST",
+            &format!("/$/change-requests/ds/{r_dev}/merge"),
+            "devonly",
+            J::Null,
+        )
+        .await;
+    s.st.governance.end_merge(&r_secret_a);
+    assert_eq!(code, StatusCode::CONFLICT, "{j}");
+    assert_eq!(j["code"], "merge-in-progress", "{j}");
+    let body_str = j.to_string();
+    assert!(
+        !body_str.contains(&r_secret_a),
+        "409 merge-in-progress leaked unauthorized request ID {r_secret_a}: {body_str}"
+    );
+
+    // Case B: `r_secret_a` and `r_secret_b` hold ambiguous legacy intents matching a landed
+    // merge on `main`. Merging `r_dev` hits `503 branch-unreadable` while settling target
+    // intents and must NOT disclose `r_secret_a` or `r_secret_b`.
+    let sec_id = ds.store.branch_id_of("secret").unwrap();
+    let o = sparkles::branch::MergeOptions {
+        expect_source: Some(h_sec),
+        expect_source_id: Some(sec_id),
+        expect_target_id: Some(main_id),
+        approval: Some(sparkles::branch::MergeApproval {
+            request: r_secret_a.clone(),
+        }),
+        ..Default::default()
+    };
+    ds.store.merge("secret", "main", &o).unwrap();
+    let legacy = Merging {
+        head: h_sec,
+        by: "user:app1".into(),
+        at: now(),
+        target: Some(t_base),
+        baseline: false,
+        target_bound: false,
+    };
+    s.st.governance
+        .update_terminal(|b| -> Result<(), Refusal> {
+            for id in [&r_secret_a, &r_secret_b] {
+                b.requests.iter_mut().find(|r| r.id == *id).unwrap().merging = Some(legacy.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (code, j) = s
+        .call(
+            "POST",
+            &format!("/$/change-requests/ds/{r_dev}/merge"),
+            "devonly",
+            J::Null,
+        )
+        .await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{j}");
+    assert_eq!(j["code"], "branch-unreadable", "{j}");
+    let body_str = j.to_string();
+    assert!(
+        !body_str.contains(&r_secret_a) && !body_str.contains(&r_secret_b),
+        "503 branch-unreadable leaked unauthorized request ID: {body_str}"
+    );
+}
+
+/// `governance.json` keeps format 1 for plain bodies, stamps format 2 when carrying
+/// `pendingForgets` or slot-bound `targetBound` intents, and refuses newer versions
+/// without rewriting the file (Astra r3 P2 #10).
+#[tokio::test]
+async fn governance_file_versioning_stamps_format_two_for_journal_and_slot_bound_intents() {
+    let s = server();
+    s.govern(&["user:app1"]).await;
+    s.edit("ed", "dev", "urn:v1").await;
+    let r1 = s.open("ed").await;
+    let path = s.st.data_dir.join(FILE);
+
+    // Plain governance file uses format 1.
+    let raw: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["format"], 1, "{raw}");
+
+    // Adding a slot-bound merge intent stamps format 2; clearing returns to format 1.
+    s.st.governance
+        .update_terminal(|b| -> Result<(), Refusal> {
+            b.requests.iter_mut().find(|r| r.id == r1).unwrap().merging = Some(Merging {
+                head: s.head("dev"),
+                by: "user:app1".into(),
+                at: now(),
+                target: Some(s.head("main")),
+                baseline: false,
+                target_bound: true,
+            });
+            Ok(())
+        })
+        .unwrap();
+    let raw: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["format"], 2, "{raw}");
+
+    s.st.governance
+        .update_terminal(|b| -> Result<(), Refusal> {
+            b.requests.iter_mut().find(|r| r.id == r1).unwrap().merging = None;
+            Ok(())
+        })
+        .unwrap();
+    let raw: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["format"], 1, "{raw}");
+
+    // Adding a `pendingForgets` entry stamps format 2; clearing returns to format 1.
+    let did = s.st.get("ds").unwrap().store.dataset_id();
+    s.st.governance.record_pending_forget("ds", did).unwrap();
+    let raw: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["format"], 2, "{raw}");
+    // Verify a format-1 reader rejects this file as unsupported (not malformed):
+    assert!(raw["format"].as_u64().unwrap() > 1);
+    s.st.governance.clear_pending_forget(did).unwrap();
+    let raw: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(raw["format"], 1, "{raw}");
+
+    // Format 3 (newer release) is refused with 503 governance-unavailable without rewrite.
+    let future = br#"{"format":3,"vocabularies":[],"requests":[]}"#;
+    std::fs::write(&path, future).unwrap();
+    let (code, j) = s.call("GET", "/$/vocabularies/ds", "app1", J::Null).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{j}");
+    assert_eq!(j["code"], "governance-unavailable", "{j}");
+    assert_eq!(std::fs::read(&path).unwrap(), future);
 }

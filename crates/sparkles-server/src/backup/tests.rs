@@ -2807,13 +2807,6 @@ async fn in_place_restore_enforces_kept_governance_and_forgets_replaced_identity
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupted_new_identity_restore_replays_governance_forget_on_startup_and_preserves_live_identities()
  {
-    struct ResetSkip;
-    impl Drop for ResetSkip {
-        fn drop(&mut self) {
-            crate::backup::swap::skip_governance_forget_after_swap_for_tests(false);
-        }
-    }
-
     let (s, _repo) = with_local(false).await;
     let data_dir = s.st.data_dir.clone();
     let ds = s.st.get("ds").unwrap();
@@ -2876,16 +2869,16 @@ async fn interrupted_new_identity_restore_replays_governance_forget_on_startup_a
     .await;
     assert_eq!(t.state, "done", "{:?}", t.message);
 
-    // Interrupt right after catalog publication and before `forget(old_id)` executes.
-    let _reset = ResetSkip;
-    crate::backup::swap::skip_governance_forget_after_swap_for_tests(true);
+    // Interrupt right after catalog publication and before `forget(old_id)` executes,
+    // scoped to this test server instance only (Astra r3 P3 #11).
+    s.st.governance.set_skip_forget_after_swap(true);
     let t = run(
         &s,
         "/$/backups/ds/local/b1/restore",
         json!({"replace": true, "identity": "new"}),
     )
     .await;
-    crate::backup::swap::skip_governance_forget_after_swap_for_tests(false);
+    s.st.governance.set_skip_forget_after_swap(false);
     assert_eq!(t.state, "done", "{:?}", t.message);
 
     let new_id = s.st.get("ds").unwrap().store.dataset_id();
@@ -2976,4 +2969,336 @@ async fn interrupted_new_identity_restore_replays_governance_forget_on_startup_a
     assert_eq!(body.vocabularies.len(), 1, "{:?}", body.vocabularies);
     assert_eq!(body.vocabularies[0].dataset_id, new_id);
     assert_eq!(body.vocabularies[0].id, "live-v");
+}
+
+fn seed_governed_dataset(s: &Srv, name: &str) -> uuid::Uuid {
+    let ds = s.st.get(name).unwrap();
+    let old_id = ds.store.dataset_id();
+    ds.store
+        .create_branch("dev", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    let dev_id = ds.store.branch_id_of("dev").unwrap();
+    ds.store.set_branch_protected("main", true).unwrap();
+    ds.store
+        .set_change_requests("main", true, Some(old_id), &Default::default())
+        .unwrap();
+    let stamp = crate::governance::Stamp::now("user:alice");
+    s.st.governance
+        .update(|b| -> Result<(), crate::governance::Refusal> {
+            b.vocabularies.push(crate::governance::Vocabulary {
+                id: "onto".into(),
+                title: "Onto".into(),
+                dataset: name.into(),
+                dataset_id: old_id,
+                branch: "main".into(),
+                branch_id: old_id,
+                graphs: Vec::new(),
+                editors: vec!["user:ed".into()],
+                reviewers: Vec::new(),
+                approvers: vec!["user:app1".into()],
+                required_approvals: 1,
+                revision: 1,
+                created: stamp.clone(),
+                modified: stamp.clone(),
+            });
+            b.requests.push(crate::governance::ChangeRequest {
+                id: "cr-old".into(),
+                vocabulary: "onto".into(),
+                dataset: name.into(),
+                dataset_id: old_id,
+                source: "dev".into(),
+                source_id: dev_id,
+                target: "main".into(),
+                target_id: old_id,
+                title: "Pending CR".into(),
+                description: String::new(),
+                author: "user:ed".into(),
+                created: stamp.at.clone(),
+                updated: stamp.at,
+                status: crate::governance::Status::Review,
+                events: Vec::new(),
+                merging: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+    old_id
+}
+
+fn reopen_with_production_startup(data_dir: &Path) -> Arc<AppState> {
+    let (st2, pending) = AppState::deferred(
+        data_dir,
+        sparkles::store::StoreOptions::default(),
+        Duration::from_secs(30),
+        None,
+    )
+    .unwrap();
+    let st2 = Arc::new(st2);
+    let opening = crate::startup::spawn(
+        st2.clone(),
+        pending,
+        crate::startup::Options::default(),
+        |st, stop| crate::governance::after_open(st, stop),
+        |e| panic!("fatal: {e}"),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while st2.phase() != crate::obs::Phase::Ready {
+        assert!(std::time::Instant::now() < deadline, "startup timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    opening.stop_and_join();
+    st2
+}
+
+/// Retaining replaced files (`keepReplaced: true`) with a new restored identity must still
+/// journal the predecessor's retirement so startup replay cleans up its governance records
+/// after an interruption (Astra r3 P2 #5, P2 #10).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_new_identity_restore_with_keep_replaced_replays_governance_forget_on_startup()
+{
+    let (s, _repo) = with_local(false).await;
+    let data_dir = s.st.data_dir.clone();
+    let old_id = seed_governed_dataset(&s, "ds");
+
+    let t = run(
+        &s,
+        "/$/backups/ds",
+        json!({"repository": "local", "name": "b1"}),
+    )
+    .await;
+    assert_eq!(t.state, "done", "{:?}", t.message);
+
+    s.st.governance.set_skip_forget_after_swap(true);
+    let t = run(
+        &s,
+        "/$/backups/ds/local/b1/restore",
+        json!({"replace": true, "identity": "new", "keepReplaced": true}),
+    )
+    .await;
+    s.st.governance.set_skip_forget_after_swap(false);
+    assert_eq!(t.state, "done", "{:?}", t.message);
+
+    let new_id = s.st.get("ds").unwrap().store.dataset_id();
+    assert_ne!(new_id, old_id);
+    {
+        let body = s.st.governance.read().unwrap();
+        assert!(
+            body.pending_forgets.iter().any(|p| p.dataset_id == old_id),
+            "pending forget missing when keepReplaced=true: {:?}",
+            body.pending_forgets
+        );
+        // Journal-bearing governance file must be stamped format 2 (Astra r3 P2 #10).
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(data_dir.join(crate::governance::FILE)).unwrap())
+                .unwrap();
+        assert_eq!(raw["format"], 2, "{raw}");
+    }
+
+    let Srv {
+        dir: _keep_dir,
+        st,
+        app,
+    } = s;
+    drop(app);
+    drop(st);
+
+    let st2 = reopen_with_production_startup(&data_dir);
+    let body = st2.governance.read().unwrap();
+    assert!(
+        body.pending_forgets.is_empty(),
+        "{:?}",
+        body.pending_forgets
+    );
+    assert!(body.vocabularies.is_empty(), "{:?}", body.vocabularies);
+    assert!(body.requests.is_empty(), "{:?}", body.requests);
+    let kept_exists = std::fs::read_dir(data_dir.join("databases"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().starts_with(".kept-ds-"));
+    assert!(kept_exists, "keepReplaced directory must still be retained");
+}
+
+/// An indeterminate registry commit during an in-place new-identity restore must retain
+/// the cleanup journal so startup replay forgets the retired predecessor when recovery
+/// selects the replacement (Astra r3 P2 #6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn indeterminate_registry_commit_retains_journal_and_replays_forget_when_replacement_wins() {
+    let (s, _repo) = with_local(false).await;
+    let data_dir = s.st.data_dir.clone();
+    let old_id = seed_governed_dataset(&s, "ds");
+
+    let t = run(
+        &s,
+        "/$/backups/ds",
+        json!({"repository": "local", "name": "b1"}),
+    )
+    .await;
+    assert_eq!(t.state, "done", "{:?}", t.message);
+
+    // Fail the registry parent directory sync right after `config.json` replacement so the
+    // catalog returns an indeterminate registry commit error.
+    s.st.catalog.fail_next_restore_registry_sync();
+    let t = run(
+        &s,
+        "/$/backups/ds/local/b1/restore",
+        json!({"replace": true, "identity": "new"}),
+    )
+    .await;
+    assert_eq!(t.state, "failed", "{:?}", t.message);
+
+    // Journal must NOT be cleared on an indeterminate registry commit.
+    let body = s.st.governance.read().unwrap();
+    assert!(
+        body.pending_forgets.iter().any(|p| p.dataset_id == old_id),
+        "indeterminate registry commit cleared pending_forgets: {:?}",
+        body.pending_forgets
+    );
+    drop(body);
+
+    let Srv {
+        dir: _keep_dir,
+        st,
+        app,
+    } = s;
+    drop(app);
+    drop(st);
+
+    // On reopen, catalog recovery selects the replacement (`new_id != old_id`) because the
+    // replaced `config.json` already points to it, and replay cleans up `old_id`'s records.
+    let st2 = reopen_with_production_startup(&data_dir);
+    let reopened = st2.get("ds").expect("replacement selected on reopen");
+    assert_ne!(reopened.store.dataset_id(), old_id);
+    let body = st2.governance.read().unwrap();
+    assert!(
+        body.pending_forgets.is_empty(),
+        "{:?}",
+        body.pending_forgets
+    );
+    assert!(body.vocabularies.is_empty(), "{:?}", body.vocabularies);
+    assert!(body.requests.is_empty(), "{:?}", body.requests);
+}
+
+/// Replay must pin catalog management state and coordinate with restore journaling so a
+/// live pending UUID is never forgotten during a concurrent rename and an in-flight
+/// replacement's journal entry is never prematurely cleared (Astra r3 P1 #1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_pending_forgets_preserves_live_uuid_during_rename_and_in_flight_replacement() {
+    // Part 1: live pending UUID survives concurrent catalog renames.
+    let (s, _repo) = with_local(false).await;
+    let live_id = seed_governed_dataset(&s, "ds");
+    let st_rename = s.st.clone();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_r = Arc::clone(&done);
+    let renamer = std::thread::spawn(move || {
+        let mut current = "ds";
+        let mut next = "ds-renamed";
+        for _ in 0..8 {
+            if st_rename.rename(current, next).is_ok() {
+                std::mem::swap(&mut current, &mut next);
+            }
+            std::thread::yield_now();
+        }
+        if current != "ds" {
+            let _ = st_rename.rename(current, "ds");
+        }
+        done_r.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        s.st.governance
+            .record_pending_forget("ds", live_id)
+            .unwrap();
+        crate::governance::replay_pending_forgets(&s.st).unwrap();
+        let body = s.st.governance.read().unwrap();
+        assert_eq!(
+            body.vocabularies.len(),
+            1,
+            "replay deleted live vocabulary during concurrent rename!"
+        );
+        assert_eq!(
+            body.requests.len(),
+            1,
+            "replay deleted live change request during concurrent rename!"
+        );
+    }
+    renamer.join().unwrap();
+    crate::governance::replay_pending_forgets(&s.st).unwrap();
+    {
+        let body = s.st.governance.read().unwrap();
+        assert_eq!(body.vocabularies.len(), 1);
+        assert_eq!(body.requests.len(), 1);
+        assert!(body.pending_forgets.is_empty());
+    }
+
+    // Part 2: replay does not clear a pending-forget entry while a replacement for that
+    // dataset is in flight (reserved/draining), and cleans it up once the swap completes.
+    let t = run(
+        &s,
+        "/$/backups/ds",
+        json!({"repository": "local", "name": "b1"}),
+    )
+    .await;
+    assert_eq!(t.state, "done", "{:?}", t.message);
+
+    s.st.governance.set_skip_forget_after_swap(true);
+    // Hold an extra Arc<Dataset> handle so replace_in_place waits in its drain loop with
+    // the Restore reservation held.
+    let hold = s.st.get("ds").unwrap();
+    s.st.governance
+        .record_pending_forget("ds", live_id)
+        .unwrap();
+
+    let r = post(
+        &s.app,
+        "/$/backups/ds/local/b1/restore",
+        json!({"replace": true, "identity": "new"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let task_id = r.body["id"].as_str().unwrap().to_string();
+
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !s
+        .st
+        .catalog
+        .list()
+        .iter()
+        .any(|d| d.name == "ds" && d.reserved_by.is_some())
+    {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "restore never acquired reservation"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // While the restore is in flight, replay must NOT clear the pending-forget journal
+    // entry and must NOT delete the dataset's live records yet.
+    crate::governance::replay_pending_forgets(&s.st).unwrap();
+    {
+        let body = s.st.governance.read().unwrap();
+        assert!(
+            body.pending_forgets.iter().any(|p| p.dataset_id == live_id),
+            "replay cleared pending_forget during in-flight replacement: {:?}",
+            body.pending_forgets
+        );
+        assert_eq!(body.vocabularies.len(), 1);
+    }
+
+    // Release the handle so the swap completes (leaving forget skipped to simulate crash).
+    drop(hold);
+    let t = wait_task(&s.st, &task_id).await;
+    s.st.governance.set_skip_forget_after_swap(false);
+    assert_eq!(t.state, "done", "{:?}", t.message);
+    assert_ne!(s.st.get("ds").unwrap().store.dataset_id(), live_id);
+
+    // Now that the swap published the new identity, replay cleans up the retired records.
+    crate::governance::replay_pending_forgets(&s.st).unwrap();
+    let body = s.st.governance.read().unwrap();
+    assert!(
+        body.pending_forgets.is_empty(),
+        "{:?}",
+        body.pending_forgets
+    );
+    assert!(body.vocabularies.is_empty(), "{:?}", body.vocabularies);
+    assert!(body.requests.is_empty(), "{:?}", body.requests);
 }

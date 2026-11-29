@@ -237,6 +237,10 @@ pub struct Merging {
     /// whether the release branch already descended from `head` when the merge was admitted
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub baseline: bool,
+    /// whether admission enforced `expect.target` slot binding (`target + 1`) and
+    /// per-target serialization (format 2); absent on parent-version intents
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub target_bound: bool,
 }
 
 /// A change request.
@@ -392,21 +396,50 @@ pub struct Body {
     pub pending_forgets: Vec<PendingForget>,
 }
 
+/// Exact byte overhead added to pretty-printed `governance.json` by a request's
+/// `"merging"` field, so merge admission and refusal are zero-sum on `bytes + reserve`
+/// and unrelated edits cannot consume the space required to return a refused merge to
+/// review.
+pub(crate) fn merging_serialized_bytes(m: &Merging) -> usize {
+    let base = serde_json::to_vec_pretty(&serde_json::json!({
+        "requests": [{ "a": 1 }]
+    }))
+    .map_or(0, |v| v.len());
+    let with = serde_json::to_vec_pretty(&serde_json::json!({
+        "requests": [{ "a": 1, "merging": m }]
+    }))
+    .map_or(base, |v| v.len());
+    with.saturating_sub(base)
+}
+
 /// Bytes that must stay free below [`MAX_FILE_BYTES`] to guarantee every remaining open
-/// request and in-flight merge intent can still settle.
+/// request and in-flight merge intent can still settle or return to review.
 pub(crate) fn reserve_bytes(b: &Body) -> usize {
     b.requests
         .iter()
         .map(|r| {
-            if r.merging.is_some() {
+            if r.status.open() {
+                match &r.merging {
+                    Some(m) => {
+                        TERMINAL_RESERVE_PER_OPEN.saturating_sub(merging_serialized_bytes(m))
+                    }
+                    None => TERMINAL_RESERVE_PER_OPEN,
+                }
+            } else if r.merging.is_some() {
                 TERMINAL_RESERVE_PER_MERGING
-            } else if r.status.open() {
-                TERMINAL_RESERVE_PER_OPEN
             } else {
                 0
             }
         })
         .fold(0usize, usize::saturating_add)
+}
+
+/// Which reserve policy applies to a governance file write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteKind {
+    Ordinary,
+    Terminal,
+    System,
 }
 
 /// Why the store refused.
@@ -475,6 +508,8 @@ pub struct Governance {
     live: Mutex<HashMap<String, (uuid::Uuid, uuid::Uuid)>>,
     #[cfg(test)]
     after_write_hook: Mutex<Option<AfterWriteHook>>,
+    #[cfg(test)]
+    skip_forget_after_swap: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Governance {
@@ -498,12 +533,29 @@ impl Governance {
             live: Mutex::new(HashMap::new()),
             #[cfg(test)]
             after_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            skip_forget_after_swap: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_after_write_hook(&self, hook: Option<AfterWriteHook>) {
         *self.after_write_hook.lock() = hook;
+    }
+
+    /// Test helper scoped to this server's governance store: simulate a shutdown right
+    /// after catalog publication and before the replaced identity's governance records
+    /// are forgotten.
+    #[cfg(all(test, feature = "backup"))]
+    pub(crate) fn set_skip_forget_after_swap(&self, on: bool) {
+        self.skip_forget_after_swap
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(all(test, feature = "backup"))]
+    pub(crate) fn skip_forget_after_swap(&self) -> bool {
+        self.skip_forget_after_swap
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether governance state is persisted to `<dataDir>/governance.json`.
@@ -633,39 +685,46 @@ impl Governance {
         &self,
         f: impl FnOnce(&mut Body) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.update_inner(false, |b| f(b).map(|out| (out, true)))
+        self.update_inner(WriteKind::Ordinary, |b| f(b).map(|out| (out, true)))
     }
 
     /// Like [`update`](Self::update), for terminal updates (merge admission/settlement,
     /// rejection, vocabulary deletion, dataset cleanup). Remaining open requests and
     /// in-flight merge intents keep their full byte reserves; closing or advancing a
-    /// request frees only that request's own reserve.
+    /// request frees only that request's own reserve, and terminal transitions on
+    /// upgraded files with an inherited reservation deficit may proceed while staying
+    /// within [`MAX_FILE_BYTES`] without raising `bytes + reserve`.
     pub fn update_terminal<T, E: From<Refusal>>(
         &self,
         f: impl FnOnce(&mut Body) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.update_inner(false, |b| f(b).map(|out| (out, true)))
+        self.update_inner(WriteKind::Terminal, |b| f(b).map(|out| (out, true)))
     }
 
     /// Like [`update`](Self::update), writing only when `f` reports `changed == true`.
     pub fn update_maybe<T, E: From<Refusal>>(
         &self,
-        _terminal: bool,
+        terminal: bool,
         f: impl FnOnce(&mut Body) -> Result<(T, bool), E>,
     ) -> Result<T, E> {
-        self.update_inner(false, f)
+        let kind = if terminal {
+            WriteKind::Terminal
+        } else {
+            WriteKind::Ordinary
+        };
+        self.update_inner(kind, f)
     }
 
     fn update_system<T, E: From<Refusal>>(
         &self,
         f: impl FnOnce(&mut Body) -> Result<(T, bool), E>,
     ) -> Result<T, E> {
-        self.update_inner(true, f)
+        self.update_inner(WriteKind::System, f)
     }
 
     fn update_inner<T, E: From<Refusal>>(
         &self,
-        system: bool,
+        kind: WriteKind,
         f: impl FnOnce(&mut Body) -> Result<(T, bool), E>,
     ) -> Result<T, E> {
         let mut mem = self.mem.lock();
@@ -683,21 +742,33 @@ impl Governance {
         let bytes = sparkles::formats::settings_to_vec(FILE, &b)
             .map_err(|e| Refusal::Save(e.to_string()))?;
         let new_reserve = reserve_bytes(&b);
-        let total_reserve = if system {
-            new_reserve
-        } else {
-            new_reserve.saturating_add(SYSTEM_RESERVE_BYTES)
+        let total_reserve = match kind {
+            WriteKind::System => new_reserve,
+            WriteKind::Ordinary | WriteKind::Terminal => {
+                new_reserve.saturating_add(SYSTEM_RESERVE_BYTES)
+            }
         };
         let limit = MAX_FILE_BYTES.saturating_sub(total_reserve);
         if bytes.len() > limit {
+            let prev_len = sparkles::formats::settings_to_vec(FILE, cur.as_ref())
+                .map(|prev| prev.len())
+                .ok();
             // A strictly shrinking cleanup (such as deleting a vocabulary or forgetting a
             // retired dataset) is allowed when it reduces serialized size without raising
             // the reserve and still fits under MAX_FILE_BYTES.
             let shrinking = bytes.len() <= MAX_FILE_BYTES
                 && new_reserve <= prev_reserve
-                && sparkles::formats::settings_to_vec(FILE, cur.as_ref())
-                    .is_ok_and(|prev| bytes.len() < prev.len());
-            if !shrinking {
+                && prev_len.is_some_and(|prev| bytes.len() < prev);
+            // A pure terminal transition (pure rejection, merge admission, completion or
+            // refusal reconciliation) on an upgraded file carrying an inherited
+            // reservation deficit is allowed when it stays within MAX_FILE_BYTES and does
+            // not increase `bytes + reserve`, preserving other requests' obligations.
+            let terminal_deficit_ok = kind == WriteKind::Terminal
+                && bytes.len() <= MAX_FILE_BYTES
+                && prev_len.is_some_and(|prev| {
+                    bytes.len().saturating_add(new_reserve) <= prev.saturating_add(prev_reserve)
+                });
+            if !shrinking && !terminal_deficit_ok {
                 return Err(Refusal::Limit(format!(
                     "the governance file would take {} bytes, more than {limit} bytes",
                     bytes.len()
@@ -750,7 +821,7 @@ impl Governance {
 
     /// Whether `dataset` currently has any vocabulary, change request, or pending-forget
     /// entry in `governance.json`.
-    #[cfg(feature = "backup")]
+    #[cfg(any(feature = "backup", test))]
     pub(crate) fn has_records_for(&self, dataset: uuid::Uuid) -> Result<bool, Refusal> {
         let cur = self.read()?;
         Ok(cur.vocabularies.iter().any(|v| v.dataset_id == dataset)
@@ -760,7 +831,7 @@ impl Governance {
 
     /// Durably record that `dataset` (`dataset_id`) is being replaced so cleanup replays
     /// on startup if the process stops between catalog publication and [`forget`].
-    #[cfg(feature = "backup")]
+    #[cfg(any(feature = "backup", test))]
     pub(crate) fn record_pending_forget(
         &self,
         dataset: &str,
@@ -836,7 +907,7 @@ pub(crate) fn enforce_store_locked(
     st: &crate::state::AppState,
     store: &sparkles::store::Store,
 ) -> sparkles::Result<()> {
-    if st.read_only {
+    if st.read_only || (st.governance.is_persistent() && store.root().is_none()) {
         return Ok(());
     }
     let body = st.governance.read().map_err(refusal_to_store_error)?;
@@ -931,13 +1002,17 @@ pub(crate) fn enforce_all(st: &crate::state::AppState) -> anyhow::Result<()> {
 }
 
 /// Replay durably journaled identity-replacement cleanups after startup opens datasets.
-/// A pending entry whose identity is still live is cleared without deleting its records;
-/// an entry is forgotten only when every registered dataset opened cleanly and none holds
-/// that identity.
+/// Coordinates with the restore journal writer via `lock_requirement()` and pins the
+/// catalog's management state through both the retirement decision and governance file
+/// update so concurrent renames or in-flight restores cannot omit a live UUID or clear
+/// an active swap's journal entry. A pending entry whose identity is still live is
+/// cleared without deleting its records; an entry is forgotten only when every registered
+/// dataset is open and accounted for and none holds that identity.
 pub(crate) fn replay_pending_forgets(st: &crate::state::AppState) -> anyhow::Result<()> {
     if st.read_only {
         return Ok(());
     }
+    let _req = st.governance.lock_requirement();
     let body = st
         .governance
         .read()
@@ -945,15 +1020,12 @@ pub(crate) fn replay_pending_forgets(st: &crate::state::AppState) -> anyhow::Res
     if body.pending_forgets.is_empty() {
         return Ok(());
     }
-    let live_ids: std::collections::HashSet<uuid::Uuid> = st
+    let pinned = st
         .catalog
-        .list()
-        .into_iter()
-        .filter_map(|info| st.catalog.get(&info.name).map(|ds| ds.dataset_id()))
-        .collect();
-    let all_accounted = st.catalog.opening().is_empty() && st.catalog.refusals().is_empty();
+        .pin_identities_for_cleanup()
+        .map_err(|e| anyhow::anyhow!("pinning catalog state for governance cleanup replay: {e}"))?;
     for pf in &body.pending_forgets {
-        if live_ids.contains(&pf.dataset_id) {
+        if pinned.is_live(pf.dataset_id) {
             st.governance
                 .clear_pending_forget(pf.dataset_id)
                 .map_err(|e| {
@@ -962,7 +1034,7 @@ pub(crate) fn replay_pending_forgets(st: &crate::state::AppState) -> anyhow::Res
                         pf.dataset
                     )
                 })?;
-        } else if all_accounted {
+        } else if pinned.all_accounted() {
             st.governance.forget(pf.dataset_id).map_err(|e| {
                 anyhow::anyhow!(
                     "replaying retired governance cleanup for /{}: {e:?}",
@@ -970,6 +1042,28 @@ pub(crate) fn replay_pending_forgets(st: &crate::state::AppState) -> anyhow::Res
                 )
             })?;
         }
+    }
+    drop(pinned);
+    Ok(())
+}
+
+/// Governance steps run by the production startup callback after datasets open.
+/// Enforces any open datasets attached after deferred open, then replays durably
+/// journaled identity-replacement cleanups. An unavailable `governance.json` already
+/// refused registered datasets during per-dataset open (which stops startup under
+/// `--require-all-datasets` and serves degraded mode otherwise), so cleanup replay logs
+/// and continues instead of turning degraded startup into a fatal process exit.
+pub(crate) fn after_open(
+    st: &crate::state::AppState,
+    stop: &crate::startup::StopFlag,
+) -> anyhow::Result<()> {
+    enforce_all(st)?;
+    stop.check()?;
+    if let Err(e) = replay_pending_forgets(st) {
+        tracing::warn!(
+            error = %e,
+            "skipping governance pending-cleanup replay at startup"
+        );
     }
     Ok(())
 }

@@ -224,4 +224,59 @@ describe('ChangeRequestsPageState', () => {
     expect(ctrl.draft.title).toBe('');
     expect(ctrl.open?.id).toBe('other-cr');
   });
+
+  it('suspends More during an in-flight full refresh so the previous cursor is never reused', async () => {
+    const delayedFullRefresh = deferred<ChangeRequestList>();
+    const afterArgs: (string | undefined)[] = [];
+    let call = 0;
+    const listRequests = vi.fn(async (_ds: string, f?: { after?: string }) => {
+      call++;
+      afterArgs.push(f?.after);
+      if (call === 1) {
+        return { changeRequests: [req('r1')], next: 'cursor-old', partial: false };
+      }
+      if (call === 2) {
+        return delayedFullRefresh.promise;
+      }
+      if (f?.after === 'cursor-fresh') {
+        return { changeRequests: [req('r2-fresh')], next: null, partial: false };
+      }
+      return { changeRequests: [req('r1'), req('r-obsolete')], next: null, partial: false };
+    });
+
+    const ctrl = new ChangeRequestsPageState({
+      listVocabularies: vi.fn(async () => ({ vocabularies: [vocab()] })),
+      listRequests,
+      toastSuccess: vi.fn(),
+      toastError: vi.fn(),
+    });
+
+    await ctrl.setContext('ds', 'open');
+    expect(ctrl.refreshing).toBe(false);
+    expect(ctrl.next).toBe('cursor-old');
+
+    // Start a full refresh; while it is in flight, clicking More must be ignored rather
+    // than dispatching with the stale `cursor-old` under the new list generation.
+    const refreshPromise = ctrl.refresh(false);
+    expect(ctrl.refreshing).toBe(true);
+    await ctrl.refresh(true);
+    expect(ctrl.loadingMore).toBe(false);
+    expect(afterArgs).toEqual([undefined, undefined]);
+
+    // When the full refresh lands with the fresh first page and cursor, pagination resumes
+    // cleanly against the new cursor without duplicate or obsolete rows.
+    delayedFullRefresh.resolve({
+      changeRequests: [req('r1-fresh')],
+      next: 'cursor-fresh',
+      partial: false,
+    });
+    await refreshPromise;
+    expect(ctrl.refreshing).toBe(false);
+    expect(ctrl.requests.map((r) => r.id)).toEqual(['r1-fresh']);
+    expect(ctrl.next).toBe('cursor-fresh');
+
+    await ctrl.refresh(true);
+    expect(afterArgs).toEqual([undefined, undefined, 'cursor-fresh']);
+    expect(ctrl.requests.map((r) => r.id)).toEqual(['r1-fresh', 'r2-fresh']);
+  });
 });

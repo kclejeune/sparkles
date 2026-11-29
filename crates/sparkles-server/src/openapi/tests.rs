@@ -548,3 +548,13 @@ fn rename_response_uses_a_media_type_and_preserves_its_wire_members() {
     assert_eq!(schema["properties"]["name"]["type"], "string");
     assert_eq!(schema["properties"]["renamedFrom"]["type"], "string");
 }
+
+#[test]
+fn change_request_merge_dry_run_is_nullable_boolean() {
+    let built = doc();
+    let schema = &built["components"]["schemas"]["ChangeRequestMerge"];
+    assert_eq!(
+        schema["properties"]["dryRun"]["type"],
+        json!(["boolean", "null"])
+    );
+}

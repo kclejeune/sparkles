@@ -542,6 +542,7 @@ fn merge_commits_of_matches_only_direct_merge_record_for_slot() {
                 seq: dev1_head,
             },
             Some(main_before),
+            true,
         )
         .unwrap()
         .is_empty()
@@ -555,8 +556,62 @@ fn merge_commits_of_matches_only_direct_merge_record_for_slot() {
                 seq: dev2_head,
             },
             Some(main_before),
+            true,
         )
         .unwrap(),
         vec![main_after]
+    );
+    // Add an independent branch merged after `main_after`: exact_next=true excludes t0 + 2
+    // while exact_next=false (legacy intents without enforced slot binding) finds it.
+    s.create_branch(
+        "dev3",
+        &BranchOptions {
+            from: MAIN.into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    apply(&s.branch("dev3").unwrap(), "+<urn:c3> <urn:p> <urn:3> .");
+    let dev3_id = s.branch_id_of("dev3").unwrap();
+    let dev3_head = s.branch("dev3").unwrap().head_commit().seq;
+    let o3 = MergeOptions {
+        expect_source: Some(dev3_head),
+        expect_source_id: Some(dev3_id),
+        expect_target_id: Some(s.branch_id()),
+        approval: Some(MergeApproval {
+            request: "r3".into(),
+        }),
+        ..Default::default()
+    };
+    s.merge("dev3", MAIN, &o3).unwrap();
+    let main_after_dev3 = s.head_commit().seq;
+    assert_eq!(main_after_dev3, main_before + 2);
+    assert!(
+        s.merge_commits_of(
+            s.branch_id(),
+            main_after_dev3,
+            crate::branch::CommitRef {
+                branch_id: dev3_id,
+                seq: dev3_head,
+            },
+            Some(main_before),
+            true,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        s.merge_commits_of(
+            s.branch_id(),
+            main_after_dev3,
+            crate::branch::CommitRef {
+                branch_id: dev3_id,
+                seq: dev3_head,
+            },
+            Some(main_before),
+            false,
+        )
+        .unwrap(),
+        vec![main_after_dev3]
     );
 }

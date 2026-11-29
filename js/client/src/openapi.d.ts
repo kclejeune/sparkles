@@ -6695,7 +6695,7 @@ export interface components {
         /** @description The options of a change request's merge. */
         ChangeRequestMerge: {
             changes?: number;
-            dryRun?: boolean;
+            dryRun?: boolean | null;
             expect?: {
                 target?: number;
             };

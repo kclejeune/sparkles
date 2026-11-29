@@ -135,7 +135,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
                 &[],
                 json!({
                     "message": string(),
-                    "dryRun": boolean(),
+                    "dryRun": nullable("boolean"),
                     "changes": int(),
                     "gateOverride": any_object("An administrator's override of a failing merge gate, as `POST /$/merge/{ds}` takes it."),
                     "expect": closed(&[], json!({ "target": int() })),

@@ -137,7 +137,9 @@
         {/if}
       {/if}
       {#if hasMore(ctrl.next)}
-        <button disabled={ctrl.loadingMore} onclick={() => ctrl.refresh(true)}>More</button>
+        <button disabled={ctrl.loadingMore || ctrl.refreshing} onclick={() => ctrl.refresh(true)}
+          >More</button
+        >
       {/if}
     </section>
 

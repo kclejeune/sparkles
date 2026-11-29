@@ -70,6 +70,7 @@ export class ChangeRequestsPageState {
   loadError = $state<string | null>(null);
   open = $state<ChangeRequest | null>(null);
   busy = $state(false);
+  refreshing = $state(false);
   loadingMore = $state(false);
   reviewBody = $state('');
   draft = $state<Draft>(emptyDraft());
@@ -105,6 +106,7 @@ export class ChangeRequestsPageState {
     this.next = null;
     this.partial = false;
     this.loadError = null;
+    this.refreshing = false;
     this.loadingMore = false;
     this.busy = false;
     if (currentDs !== this.#prevDs) {
@@ -123,11 +125,13 @@ export class ChangeRequestsPageState {
   async refresh(more = false): Promise<void> {
     if (!this.ds) return;
     if (more) {
-      if (this.loadingMore || !hasMore(this.next)) return;
+      if (this.refreshing || this.loadingMore || !hasMore(this.next)) return;
       this.loadingMore = true;
     } else {
-      // A full refresh takes ownership of pagination state so a superseded More
-      // request never leaves the More button disabled.
+      // A full refresh takes ownership of pagination state and suspends More until the
+      // new first page supplies its cursor, so a superseded More never leaves the button
+      // disabled and a click during refresh never reuses the previous page's cursor.
+      this.refreshing = true;
       this.loadingMore = false;
     }
     const currentDs = this.ds;
@@ -157,8 +161,12 @@ export class ChangeRequestsPageState {
       }
       this.loadError = errorMessage(e);
     } finally {
-      if (more && gen === this.#listGen) {
-        this.loadingMore = false;
+      if (gen === this.#listGen) {
+        if (more) {
+          this.loadingMore = false;
+        } else {
+          this.refreshing = false;
+        }
       }
     }
   }

@@ -5499,22 +5499,7 @@ the whole release branch through the merge route, and a comment needs write on e
 branch. A minted token acts for its owner, so its approvals and requests carry the
 owner's name. Anonymous callers and static tokens hold no role.
 
-The vocabularies and requests are kept in `governance.json` in the data directory, as
-format 1, written privately and atomically. A file of a newer format, or one that does
-not parse, is refused and never rewritten. The routes then answer
-`503 governance-unavailable`, and the governed branches keep refusing merges. Records are
-kept by dataset identity, so they follow a renamed dataset, a dataset made again under a
-deleted one's name starts without them, and deleting a dataset or replacing it in place
-with a new identity removes its records. In-place restores that keep a dataset identity
-and server startup reapply branch protection and the change-request requirement for every
-governed branch that still exists. The server keeps at most 1000 vocabularies and 10,000
-requests. Once full, the oldest closed request makes room, and a server whose requests
-are all open answers `409 governance-limit`. A request holds at most 500 events.
-Non-terminal events stop at 499, and non-terminal writes keep 1 KiB per open request free
-below the 16 MiB file ceiling, so an open request can always record its terminal merge or
-rejection. Vocabularies are created, changed and removed through this API. Change
-requests are also opened, reviewed and merged on the web UI's Change requests page, while
-the CLI, MCP and the bindings only meet the merge refusal.
+The vocabularies and requests are kept in `governance.json` in the data directory, written privately and atomically as format 1 for plain bodies and as format 2 when the file holds `pendingForgets` cleanup journal entries or slot-bound (`targetBound`) merge intents. A file of a newer format, or one that does not parse, is refused and never rewritten. The routes then answer `503 governance-unavailable`, and the governed branches keep refusing merges. Records are kept by dataset identity, so they follow a renamed dataset, a dataset made again under a deleted one's name starts without them, and deleting a dataset or replacing it in place with a new identity removes its records. In-place restores that keep a dataset identity and server startup reapply branch protection and the change-request requirement for every governed branch that still exists. The server keeps at most 1000 vocabularies and 10,000 requests. Once full, the oldest closed request makes room, and a server whose requests are all open answers `409 governance-limit`. A request holds at most 500 events. Non-terminal events stop at 499, and ordinary writes keep a 4 KiB system reserve plus 2 KiB per open request free below the 16 MiB file ceiling while preserving the full return-to-review reserve across in-flight merge intents, so an open request can always admit, settle, or be rejected and upgraded format-1 files can reduce an inherited deficit through terminal transitions without exceeding 16 MiB. Vocabularies are created, changed and removed through this API. Change requests are also opened, reviewed and merged on the web UI's Change requests page, while the CLI, MCP and the bindings only meet the merge refusal.
 
 ### Reverts and cherry-picks
 

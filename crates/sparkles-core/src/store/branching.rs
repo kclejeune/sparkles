@@ -2518,14 +2518,18 @@ impl Store {
     }
 
     /// Merge commit sequence numbers on `target_id` up to `at_seq` whose direct merged
-    /// source commit equals `source` after normalization. When `after_seq` is `Some(t0)`,
-    /// only commit `t0 + 1` (the slot bound by `expect.target = t0`) is considered.
+    /// source commit equals `source` after normalization. When `after_seq` is `Some(t0)`
+    /// and `exact_next` is `true`, only commit `t0 + 1` (the slot bound by
+    /// `expect.target = t0`) is considered. When `exact_next` is `false`, any commit
+    /// strictly after `t0` (`seq > t0`) up to `at_seq` is considered for legacy intents
+    /// written before slot binding was enforced.
     pub fn merge_commits_of(
         &self,
         target_id: uuid::Uuid,
         at_seq: u64,
         source: CommitRef,
         after_seq: Option<u64>,
+        exact_next: bool,
     ) -> Result<Vec<u64>> {
         let set = self.owned_set()?;
         let want = set.normalize(source);
@@ -2534,7 +2538,13 @@ impl Store {
             .into_iter()
             .filter(|m| {
                 m.seq <= at_seq
-                    && after_seq.is_none_or(|prev| Some(m.seq) == prev.checked_add(1))
+                    && after_seq.is_none_or(|prev| {
+                        if exact_next {
+                            Some(m.seq) == prev.checked_add(1)
+                        } else {
+                            m.seq > prev
+                        }
+                    })
                     && m.source == want
             })
             .map(|m| m.seq)
