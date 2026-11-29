@@ -1,7 +1,14 @@
-use super::{Classifier, Limits, ROOTED_TOP_CASES_TEST, dl_top_cases, with_split_knobs};
+use super::{
+    Classifier, Error, Limits, ROOTED_TOP_CASES_TEST, TOP_CASES_COUNTING_SCANS, dl_top_cases,
+    top_case_plan, with_split_knobs,
+};
 use crate::{model::*, ofn_read};
 
 fn with_top_cases<R>(f: impl FnOnce() -> R) -> R {
+    with_switch(true, f)
+}
+
+fn with_switch<R>(on: bool, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<bool>);
 
     impl Drop for Reset {
@@ -10,8 +17,92 @@ fn with_top_cases<R>(f: impl FnOnce() -> R) -> R {
         }
     }
 
-    let _reset = Reset(ROOTED_TOP_CASES_TEST.with(|value| value.replace(Some(true))));
+    let _reset = Reset(ROOTED_TOP_CASES_TEST.with(|value| value.replace(Some(on))));
     f()
+}
+
+const HORN_LEAF: &str = "ClassAssertion(:A :a)
+          DifferentIndividuals(:a :b)
+          SubClassOf(:A ObjectUnionOf(ObjectOneOf(:a) :B))
+          SubClassOf(:A ObjectSomeValuesFrom(owl:topObjectProperty :B))
+          SubClassOf(:A ObjectUnionOf(ObjectOneOf(:ghost) ObjectSomeValuesFrom(owl:topObjectProperty :B)))
+          SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :B) :G)";
+
+fn parse(body: &str) -> Vec<AxiomKind> {
+    ofn_read::parse(&format!(
+        "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(\n{body}\n)"
+    ))
+    .unwrap()
+    .axioms
+    .into_iter()
+    .map(|a| a.kind)
+    .collect()
+}
+
+/// Whether [`top_case_plan`] gives a plan, and how many times it read the axioms for one
+/// that needs counting.
+fn plan_and_scans(on: bool, body: &str, limits: &Limits) -> (Result<bool, Error>, usize) {
+    let axioms = parse(body);
+    let refs: Vec<&AxiomKind> = axioms.iter().collect();
+    TOP_CASES_COUNTING_SCANS.with(|n| n.set(0));
+    let plan = with_switch(on, || top_case_plan(&refs, limits).map(|p| p.is_some()));
+    (plan, TOP_CASES_COUNTING_SCANS.with(|n| n.get()))
+}
+
+/// The axioms are read for one that needs counting only when the switch is on and the
+/// planner has accepted them, so a run with only the equality splits and an input over the
+/// planner's bound skip the read, and a stop reaches the planner's poll first (roadmap item
+/// 896).
+#[test]
+fn the_counting_read_follows_the_switch_and_the_planner() {
+    let counting = Limits {
+        rooted: true,
+        rooted_merge: true,
+        rooted_eq_split: true,
+        counting: true,
+        ..Limits::default()
+    };
+    let functional = format!("{HORN_LEAF}\nFunctionalObjectProperty(:r)");
+    let wide = (0..129)
+        .map(|i| format!("SubClassOf(:C{i} :D{i})"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(parse(&wide).len(), 129);
+    // the switch is off, with the equality splits on
+    for body in [HORN_LEAF, &functional] {
+        let (plan, scans) = plan_and_scans(false, body, &counting);
+        assert!(!plan.unwrap());
+        assert_eq!(scans, 0, "{body}");
+    }
+    // more axioms than the planner takes
+    let (plan, scans) = plan_and_scans(true, &wide, &counting);
+    assert!(!plan.unwrap());
+    assert_eq!(scans, 0);
+    // an accepted input is read once, and an axiom that needs counting keeps it whole
+    let (plan, scans) = plan_and_scans(true, HORN_LEAF, &counting);
+    assert!(plan.unwrap());
+    assert_eq!(scans, 1);
+    let (plan, scans) = plan_and_scans(true, &functional, &counting);
+    assert!(!plan.unwrap());
+    assert_eq!(scans, 1);
+    // without counting there is nothing to read
+    let uncounted = Limits {
+        counting: false,
+        ..counting.clone()
+    };
+    let (plan, scans) = plan_and_scans(true, &functional, &uncounted);
+    assert!(plan.unwrap());
+    assert_eq!(scans, 0);
+    // a stop that came first ends the planning, with or without an axiom that counts
+    let stopped = Limits {
+        deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+        ..counting.clone()
+    };
+    for body in [HORN_LEAF, &functional] {
+        let (plan, scans) = plan_and_scans(true, body, &stopped);
+        assert!(matches!(plan, Err(Error::Timeout)), "{body}: {plan:?}");
+        assert_eq!(scans, 0, "{body}");
+    }
 }
 
 #[test]

@@ -256,6 +256,8 @@ thread_local! {
     static ROOTED_MERGE_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
     static ROOTED_TOP_CASES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// how many times [`top_case_plan`] read the axioms for one that needs counting
+    static TOP_CASES_COUNTING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROOTED_EQ_SPLIT_TEST: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
     static ROOTED_EQ_SPLIT_PROBE_TEST: std::cell::Cell<Option<usize>> =
@@ -538,6 +540,37 @@ fn rooted_eq_split_switch() -> bool {
 }
 
 /// Opt in to OWL class-expression cases over the universal object property.
+/// The universal-property cases that split a rooted run under
+/// `SPARKLES_ROOTED_TOP_CASES=1`, within the planner's bounds. They split a run without
+/// counting, and a run that may count but has no axiom that needs counting is such a run
+/// (roadmap item 896). The axioms are read for one that needs counting only after the
+/// planner has accepted them, so the read stays within the planner's bounds on axioms and
+/// entities, and it polls the limits before each axiom.
+fn top_case_plan<'a>(
+    axioms: &[&'a AxiomKind],
+    limits: &Limits,
+) -> Result<Option<dl_top_cases::Plan<'a>>, Error> {
+    if !rooted_top_cases_switch() {
+        return Ok(None);
+    }
+    let Some(plan) = dl_top_cases::Plan::prepare(axioms, limits)?
+        .filter(|p| p.depth() <= split_max_depth() && p.leaves() <= split_max_leaves())
+    else {
+        return Ok(None);
+    };
+    if limits.counting {
+        #[cfg(test)]
+        TOP_CASES_COUNTING_SCANS.with(|n| n.set(n.get() + 1));
+        for &k in axioms {
+            poll(limits)?;
+            if dl_norm::axiom_counts(k, true) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(plan))
+}
+
 fn rooted_top_cases_switch() -> bool {
     #[cfg(test)]
     if let Some(on) = ROOTED_TOP_CASES_TEST.with(|c| c.get()) {
@@ -4960,16 +4993,9 @@ impl Saturation {
             );
         }
 
-        // A run that may count but has no axiom that needs counting is a run without
-        // counting (roadmap item 896), so the universal-property cases still split it, and
-        // its leaves run without counting as before the default counted.
-        let counts = limits.counting && axioms.iter().any(|k| dl_norm::axiom_counts(k, true));
-        let top_cases = if rooted_top_cases_switch() && !counts {
-            dl_top_cases::Plan::prepare(axioms, limits)?
-                .filter(|p| p.depth() <= split_max_depth() && p.leaves() <= split_max_leaves())
-        } else {
-            None
-        };
+        // the leaves of the universal-property cases run without counting, as before the
+        // default counted (roadmap item 896)
+        let top_cases = top_case_plan(axioms, limits)?;
         let uncounted;
         let limits = if top_cases.is_some() && limits.counting {
             uncounted = Limits {

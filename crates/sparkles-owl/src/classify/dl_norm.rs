@@ -545,17 +545,28 @@ fn needs_counting(c: &ClassExpression, pos: bool, rooted: bool) -> bool {
     }
 }
 
-/// Whether an axiom needs counting, in a `rooted` run or not.
+/// Whether an axiom needs counting, in a `rooted` run or not. It reads the operands that
+/// the normalization reads, at their positions. An equivalence of one class reads nothing.
+/// A class that occurs more than once in a disjointness is read as `C ⊑ ⊥`, in a
+/// negative position, and the classes that occur once are read in negative positions only
+/// when at least two of them remain. A disjoint union reads its repeated classes as `C ⊑ ⊥`
+/// and the others in both positions.
 pub(super) fn axiom_counts(ax: &AxiomKind, rooted: bool) -> bool {
     use AxiomKind as K;
     let either =
         |c: &ClassExpression| needs_counting(c, false, rooted) || needs_counting(c, true, rooted);
+    let neg = |c: &&ClassExpression| needs_counting(c, false, rooted);
     match ax {
         K::SubClassOf(c, d) => needs_counting(c, false, rooted) || needs_counting(d, true, rooted),
-        K::EquivalentClasses(cs) => cs.iter().any(either),
-        K::DisjointUnion(_, cs) => cs.iter().any(either),
-        // the normalization reads the classes of a disjointness in negative positions only
-        K::DisjointClasses(cs) => cs.iter().any(|c| needs_counting(c, false, rooted)),
+        K::EquivalentClasses(cs) => cs.len() >= 2 && cs.iter().any(either),
+        K::DisjointUnion(_, cs) => {
+            let (unique, repeated) = super::dl::split_multiset(cs);
+            repeated.iter().any(neg) || unique.into_iter().any(either)
+        }
+        K::DisjointClasses(cs) => {
+            let (unique, repeated) = super::dl::split_multiset(cs);
+            repeated.iter().any(neg) || (unique.len() >= 2 && unique.iter().any(neg))
+        }
         K::ObjectPropertyDomain(_, c) | K::ObjectPropertyRange(_, c) => {
             needs_counting(c, true, rooted)
         }

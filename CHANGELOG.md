@@ -13,7 +13,8 @@ reports those axioms as before. `counting: false` or `SPARKLES_COUNTING=0` gives
 classification without counting. The probe of item 768's data attempt now refuses only a
 run with an axiom that needs counting, by the test that decides whether Tier D counts, so
 ontologies with data properties and no such axiom keep the data attempt. A maximum inside
-the filler of a minimum of zero needs no counting, since that minimum is `⊤`. The
+the filler of a minimum of zero needs no counting, since that minimum is `⊤`, and neither
+does a class of a disjointness that the normalization never reads. The
 universal-property cases of `SPARKLES_ROOTED_TOP_CASES=1` still split a rooted run that
 may count but has no axiom that needs counting. In a four-thread screen on a Boat worker the
 default gives the answer of the

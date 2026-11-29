@@ -162,7 +162,9 @@ fn functional_data_properties_no_longer_keep_tier_d_from_object_unions() {
 /// normalization reads that minimum as `⊤` and never reads its filler. Neither is a
 /// maximum among disjoint classes, which the normalization reads in negative positions
 /// only, though the check of the Horn share still refuses the attempt for such an axiom
-/// with or without counting.
+/// with or without counting. Nor is a minimum above one that a disjointness never reads,
+/// since a class that occurs twice is read as `X ⊑ ⊥` and leaves the minimum the only
+/// class that occurs once.
 #[test]
 fn the_default_of_counting_keeps_the_attempt_without_an_axiom_that_counts() {
     let union = "FunctionalDataProperty(:d)\n\
@@ -172,7 +174,16 @@ fn the_default_of_counting_keeps_the_attempt_without_an_axiom_that_counts() {
     let ignored = "SubClassOf(:X ObjectSomeValuesFrom(:s \
          ObjectMinCardinality(0 :r ObjectMaxCardinality(2 :t :Y))))";
     let disjoint = "DisjointClasses(:X ObjectMaxCardinality(2 :t :Y))";
-    for body in [union.to_string(), format!("{union}\n{ignored}")] {
+    let skipped = "DisjointClasses(:X :X ObjectMinCardinality(2 :r :Y))";
+    match &axioms(skipped)[..] {
+        [AxiomKind::DisjointClasses(cs)] => assert_eq!(cs.len(), 3, "{skipped}"),
+        other => panic!("{skipped}: {other:?}"),
+    }
+    for body in [
+        union.to_string(),
+        format!("{union}\n{ignored}"),
+        format!("{union}\n{skipped}"),
+    ] {
         let ax = axioms(&body);
         let all: Vec<&AxiomKind> = ax.iter().collect();
         let mut answers = Vec::new();
@@ -193,12 +204,34 @@ fn the_default_of_counting_keeps_the_attempt_without_an_axiom_that_counts() {
         assert!(holds(&answers[0], "A", "D"), "{body}");
         assert!(answers[0].excluded.is_empty(), "{:?}", answers[0].excluded);
         assert_eq!(answers[0], answers[1], "{body}");
+        if body.contains(skipped) {
+            assert!(answers[0].unsat.contains("X"), "{:?}", answers[0].unsat);
+        }
     }
-    for one in [ignored, disjoint] {
+    for one in [ignored, disjoint, skipped] {
         let ax = axioms(one);
         assert!(!dl_norm::axiom_counts(&ax[0], false), "{one}");
     }
-    assert!(!dl_norm::axiom_counts(&axioms(ignored)[0], true));
+    for one in [ignored, skipped] {
+        assert!(!dl_norm::axiom_counts(&axioms(one)[0], true), "{one}");
+    }
+    // the operands that the normalization does read still count
+    for one in [
+        "DisjointClasses(:X :Z ObjectMinCardinality(2 :r :Y))",
+        "DisjointClasses(:X ObjectMinCardinality(2 :r :Y) ObjectMinCardinality(2 :r :Y))",
+        "DisjointUnion(:U :X :X ObjectMaxCardinality(2 :t :Y))",
+        "EquivalentClasses(:X ObjectMaxCardinality(2 :t :Y))",
+    ] {
+        assert!(dl_norm::axiom_counts(&axioms(one)[0], false), "{one}");
+    }
+    // a repeated class of a disjoint union is read as `X ⊑ ⊥` only, and an equivalence of
+    // one class reads nothing
+    for one in [
+        "DisjointUnion(:U :X ObjectMaxCardinality(2 :t :Y) ObjectMaxCardinality(2 :t :Y))",
+        "EquivalentClasses(ObjectMaxCardinality(2 :t :Y) ObjectMaxCardinality(2 :t :Y))",
+    ] {
+        assert!(!dl_norm::axiom_counts(&axioms(one)[0], false), "{one}");
+    }
 }
 
 #[test]
