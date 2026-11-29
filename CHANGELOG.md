@@ -8,14 +8,20 @@ Sparkles imports canonical Git trees from a Git ref onto `git/<remote>/<ref>` tr
 branches as net-change commits through `Dataset::import_git_ref` and `sparkles git import`,
 without touching the repository's working tree or index. A tracking branch starts at its
 target's empty genesis commit, so a first import adds data to a populated target and
-deletes none, and a cloned or restored dataset, whose first commit holds its data, refuses
-to start one. Imports merge into a target branch with F09 under the `none`, `fast-forward` or
+deletes none. A cloned dataset, whose first commit holds its data, refuses to start one,
+and so does a restored dataset whose first commit history can no longer reconstruct. Imports merge into a target branch with F09 under the `none`, `fast-forward` or
 `merge` policy, and repeated fast-forward syncs succeed while the target has no change of
-its own. That check runs inside the F09 merge through the new
-`MergeOptions::require_unchanged_target`, under the target's writer and by stored quad
-identity, so a target that replaced a blank node with an isomorphic copy is refused. It
-compares the commits' quad counts before it reads any change, and otherwise holds both
-branches' changes as stored keys without decoding quads. Branch names under `git/` are reserved for the importer and make `branches.json`
+its own. That check runs in the F09 merge through the new
+`MergeOptions::require_unchanged_target` by stored quad identity, so a target that replaced
+a blank node with an isomorphic copy is refused. F09 computes it against the heads it read
+before it takes the target's writer, and publishes only when the target's head has not
+moved by then. The check also applies when the tracking branch has not moved, so a repeat
+sync of an unchanged ref is up to date only while the target still holds the merge base's
+quads, and every sync pays for it. A target with several merge bases is refused before F09
+builds a virtual base. The check compares the commits' quad counts before it reads any
+change, and otherwise holds both branches' changes as stored keys without decoding quads.
+Where the change log supplies history that the write-ahead log no longer holds, it keeps
+one entry per logged change, so its memory follows that history's churn. Branch names under `git/` are reserved for the importer and make `branches.json`
 format 4.
 
 The server configures remotes in a versioned `git-sync.json` through
@@ -27,9 +33,12 @@ execute as `git-import` durable jobs, which only the server submits and claims a
 schedule stages, through a dispatcher that also resumes work after a restart. Git
 commands run in their own process groups under a deadline that bounds the import, and on
 Unix their output is read without blocking and closed at return, so a helper that leaves
-the group cannot keep a reader alive. A fetch from a configured remote goes to the URL that
-was looked up. The worker renews its lease while it extracts a large tree and checks the
-live attempt without writing right before each dataset change publishes.
+the group cannot keep a reader alive. A fetch from a configured remote uses the remote's URLs
+and transport settings as the run read them, through a private remote that only its
+command line defines, and a failed fetch withholds git's standard error. The worker renews
+its lease from a second thread while git commands run and the tree is read, and a failed
+renewal stops the running command. It checks the live attempt without writing right before
+each dataset change publishes, including each prefix operation.
 
 ### Deferred marker notices in rooted classification
 

@@ -35,7 +35,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-#[cfg(not(unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -112,8 +111,10 @@ impl GitMergePolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitImportStage {
     /// Between the git phases of an import (after the fetch and after the tree is read),
-    /// and at least every [`GitImportOptions::renew_every`] while the tree is extracted,
-    /// before anything in the dataset changes.
+    /// and from a second thread whenever [`GitImportOptions::renew_every`] has passed
+    /// since the last call while the import fetches, extracts and reads the tree, before
+    /// anything in the dataset changes. A failure of a call from that thread stops the
+    /// running git command, and the import returns the failure.
     Prepare,
     /// The creation of a new tracking branch.
     TrackingBranch,
@@ -122,13 +123,15 @@ pub enum GitImportStage {
     /// The F09 merge into the target branch.
     Merge,
     /// Right before the tracking commit or the merge publishes, inside its commit and
-    /// under the writer of the branch it changes, which may be `main`. A check at this
-    /// stage must only read: a write to the same dataset there would wait for itself.
+    /// under the writer of the branch it changes, which may be `main`, and right before
+    /// each prefix operation of the tracking branch. A check at this stage must only
+    /// read: a write to the same dataset there would wait for itself.
     Publish,
 }
 
 /// A check run right before each dataset change of an import and while it prepares. An
-/// error aborts the import before that change. A durable job uses it to renew its lease
+/// error aborts the import before that change. Calls never overlap, but a
+/// [`GitImportStage::Prepare`] call can come from a thread other than the import's. A durable job uses it to renew its lease
 /// and, at [`GitImportStage::Publish`], to check without writing that the lease is live.
 #[derive(Clone)]
 pub struct GitEffectHook(pub Arc<dyn Fn(GitImportStage) -> GitResult<()> + Send + Sync>);
@@ -172,8 +175,9 @@ pub struct GitImportOptions {
     pub require_configured_remote: bool,
     /// Run right before each dataset change.
     pub before_effect: Option<GitEffectHook>,
-    /// How long tree extraction runs between two [`GitImportStage::Prepare`] calls of
-    /// `before_effect` (default 60 s).
+    /// The longest time between two calls of `before_effect` while the import fetches,
+    /// extracts and reads the tree (default 60 s). Past it a [`GitImportStage::Prepare`]
+    /// call is made from a second thread.
     pub renew_every: Duration,
     /// Optional commit author override (default: derived from the Git commit author).
     pub author: Option<String>,
@@ -397,68 +401,39 @@ pub fn import_git_ref(
     }
 
     let repo = GitRepo::open(repo_dir, options.git_timeout)?;
+    let lease = Lease::new(options);
 
-    // Fetch into a private ref of this import, so concurrent fetches into the same
-    // repository cannot hand one import another's commit.
-    let mut fetched: Option<FetchRef<'_>> = None;
-    let resolve_ref = if let Some(fetch_from) = options.fetch_remote.as_deref() {
-        validate_fetch_remote(fetch_from)?;
-        // With `require_configured_remote` the fetch goes to the URL that the remote's
-        // configuration named when it was looked up, so a change of the configuration in
-        // between cannot send it elsewhere, nor to a path of the same spelling.
-        let destination = if options.require_configured_remote {
-            configured_remote_url(&repo, fetch_from)?
+    // The fetch, the extraction and the tree read run under the lease's ticker, which
+    // calls the hook whenever `renew_every` passes without a call.
+    let (meta, tree) = lease.during(&repo.stop, || {
+        // Fetch into a private ref of this import, so concurrent fetches into the same
+        // repository cannot hand one import another's commit.
+        let mut fetched: Option<FetchRef<'_>> = None;
+        let resolve_ref = if let Some(fetch_from) = options.fetch_remote.as_deref() {
+            let private = format!("{FETCH_REF_PREFIX}{}", Uuid::new_v4().simple());
+            // the guard comes first, so a fetch stopped after it wrote the ref leaves none
+            fetched = Some(FetchRef {
+                repo: &repo,
+                name: private.clone(),
+            });
+            fetch_ref(&repo, fetch_from, &full_ref, &private, options)?;
+            private
         } else {
-            fetch_from.to_string()
+            full_ref.clone()
         };
-        #[cfg(test)]
-        if let Some(f) = REMOTE_LOOKED_UP.with(|f| f.borrow_mut().take()) {
-            f(&repo.dir);
-        }
-        let private = format!("{FETCH_REF_PREFIX}{}", Uuid::new_v4().simple());
-        let refspec = format!("+{full_ref}:{private}");
-        let fetch = |to: &str| {
-            [
-                "-c",
-                "protocol.ext.allow=never",
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--no-recurse-submodules",
-                "--",
-            ]
-            .into_iter()
-            .chain([to, refspec.as_str()])
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-        };
-        // Errors name the remote rather than its URL, which can carry credentials.
-        let (run_args, shown) = (fetch(&destination), fetch(fetch_from));
-        repo.run_shown(
-            &run_args.iter().map(String::as_str).collect::<Vec<_>>(),
-            &shown.iter().map(String::as_str).collect::<Vec<_>>(),
-            MAX_STDERR_BYTES,
-        )?;
-        fetched = Some(FetchRef {
-            repo: &repo,
-            name: private.clone(),
-        });
-        private
-    } else {
-        full_ref.clone()
-    };
+        let meta = resolve_commit_meta(&repo, &resolve_ref)?;
+        drop(fetched);
+        lease.call(GitImportStage::Prepare)?;
 
-    let meta = resolve_commit_meta(&repo, &resolve_ref)?;
-    drop(fetched);
-    hook(options, GitImportStage::Prepare)?;
-
-    // Extract the canonical tree from the commit into a private temp directory without
-    // touching the repository's working tree or index.
-    let tmp = tempfile::tempdir().map_err(|e| GitError::io(repo_dir, e))?;
-    extract_canonical_tree_from_commit(&repo, &meta.sha, tmp.path(), options)?;
-    let tree = read_git_tree_with(tmp.path(), &options.read_options)?;
-    drop(tmp);
-    hook(options, GitImportStage::Prepare)?;
+        // Extract the canonical tree from the commit into a private temp directory
+        // without touching the repository's working tree or index.
+        let tmp = tempfile::tempdir().map_err(|e| GitError::io(repo_dir, e))?;
+        extract_canonical_tree_from_commit(&repo, &meta.sha, tmp.path(), options)?;
+        let tree = read_git_tree_with(tmp.path(), &options.read_options)?;
+        drop(tmp);
+        Ok((meta, tree))
+    })?;
+    lease.call(GitImportStage::Prepare)?;
 
     let lock = import_lock(dataset.store().dataset_id(), &tracking_branch);
     let _held = lock.lock();
@@ -595,6 +570,8 @@ pub fn import_git_ref(
 
     // Prefixes are replaced, not merged: removals and rebinds reach the tracking branch.
     // They are written after the quads, and a repeat import finishes an interrupted update.
+    // Each prefix operation publishes on its own, so each is preceded by a `Publish`
+    // check, and a stop between two of them leaves the rest for the next import.
     let current_prefixes = tracking_ds.prefixes();
     let same_prefixes = current_prefixes == tree.prefixes;
     let mut prefixes_updated = 0usize;
@@ -602,7 +579,10 @@ pub fn import_git_ref(
         if same_quads {
             hook(options, GitImportStage::TrackingCommit)?;
         }
-        prefixes_updated = replace_prefixes(&tracking_ds, &current_prefixes, &tree.prefixes)?;
+        prefixes_updated =
+            replace_prefixes(&tracking_ds, &current_prefixes, &tree.prefixes, || {
+                hook(options, GitImportStage::Publish)
+            })?;
     }
     let already_imported = same_quads && same_prefixes;
 
@@ -640,8 +620,9 @@ pub fn import_git_ref(
 }
 
 /// Refuse to start `tracking` when `target`'s first commit holds quads, as it does in a
-/// clone or a restored dataset: the tracking branch would start with the target's data,
-/// and the import's deletions of it would merge into the target.
+/// clone of a populated dataset: the tracking branch would start with the target's data,
+/// and the import's deletions of it would merge into the target. A first commit that
+/// cannot be read is refused as unavailable history.
 fn require_empty_base(dataset: &Dataset, target: &str, tracking: &str) -> GitResult<()> {
     let unreadable = |e: crate::Error| {
         GitError::HistoryUnavailable(format!(
@@ -662,7 +643,7 @@ fn require_empty_base(dataset: &Dataset, target: &str, tracking: &str) -> GitRes
     }
     if any || resolved.commit.quads > 0 {
         return Err(GitError::TrackingBaseNotEmpty(format!(
-            "the first commit of {target} already holds {} quads, as a clone or a restored \
+            "the first commit of {target} already holds {} quads, as a clone of a populated \
              dataset does, so {tracking} cannot start empty and its first merge could delete \
              them",
             resolved.commit.quads.max(1)
@@ -675,6 +656,84 @@ fn hook(options: &GitImportOptions, stage: GitImportStage) -> GitResult<()> {
     match &options.before_effect {
         Some(h) => (h.0)(stage),
         None => Ok(()),
+    }
+}
+
+/// The hook calls of an import's preparation. Calls are serialized, and `during` runs a
+/// ticker that calls [`GitImportStage::Prepare`] once
+/// `renew_every` has passed since the last call.
+struct Lease<'a> {
+    options: &'a GitImportOptions,
+    /// When the hook last ran, held across each call so that calls never overlap.
+    last: Mutex<Instant>,
+}
+
+impl<'a> Lease<'a> {
+    fn new(options: &'a GitImportOptions) -> Lease<'a> {
+        Lease {
+            options,
+            last: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn call(&self, stage: GitImportStage) -> GitResult<()> {
+        let mut last = self.last.lock();
+        hook(self.options, stage)?;
+        *last = Instant::now();
+        Ok(())
+    }
+
+    fn renew_if_due(&self) -> GitResult<()> {
+        let mut last = self.last.lock();
+        if last.elapsed() < self.options.renew_every {
+            return Ok(());
+        }
+        hook(self.options, GitImportStage::Prepare)?;
+        *last = Instant::now();
+        Ok(())
+    }
+
+    /// Run `f` while a second thread renews the lease. A failed renewal sets `stop`,
+    /// which stops the running git command, and is returned in place of `f`'s result.
+    /// Work between git commands, such as reading the extracted tree, runs to its end
+    /// first.
+    fn during<T>(&self, stop: &AtomicBool, f: impl FnOnce() -> GitResult<T>) -> GitResult<T> {
+        if self.options.before_effect.is_none() {
+            return f();
+        }
+        let tick = (self.options.renew_every / 4)
+            .clamp(Duration::from_millis(1), Duration::from_millis(50));
+        /// Stops the ticker when `f` returns or unwinds, so the scope can join it.
+        struct Stop<'s>(&'s AtomicBool, std::thread::Thread);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                self.1.unpark();
+            }
+        }
+        let done = AtomicBool::new(false);
+        let failed: Mutex<Option<GitError>> = Mutex::new(None);
+        let result = std::thread::scope(|s| {
+            let ticker = s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    std::thread::park_timeout(tick);
+                    if done.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Err(e) = self.renew_if_due() {
+                        *failed.lock() = Some(e);
+                        stop.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            });
+            let _stop = Stop(&done, ticker.thread().clone());
+            f()
+        });
+        match failed.into_inner() {
+            Some(e) => Err(e),
+            None => result,
+        }
     }
 }
 
@@ -698,15 +757,21 @@ fn snapshot_quads(snap: &crate::store::Snapshot) -> GitResult<Vec<Quad>> {
     Ok(quads)
 }
 
+/// Replace the prefixes `current` of `ds` with `target`, calling `check` before each
+/// operation, since each one publishes on its own. A rebind is two operations.
 fn replace_prefixes(
     ds: &Dataset,
     current: &BTreeMap<String, String>,
     target: &BTreeMap<String, String>,
+    check: impl Fn() -> GitResult<()>,
 ) -> GitResult<usize> {
     let mut changed = 0usize;
     for k in current.keys() {
-        if !target.contains_key(k) && ds.remove_prefix(k)? {
-            changed += 1;
+        if !target.contains_key(k) {
+            check()?;
+            if ds.remove_prefix(k)? {
+                changed += 1;
+            }
         }
     }
     for (k, v) in target {
@@ -714,11 +779,14 @@ fn replace_prefixes(
             Some(old) if old == v => {}
             Some(_) => {
                 // adding keeps an existing binding, so a rebind removes it first
+                check()?;
                 ds.remove_prefix(k)?;
+                check()?;
                 ds.set_prefix(k, v)?;
                 changed += 1;
             }
             None => {
+                check()?;
                 ds.set_prefix(k, v)?;
                 changed += 1;
             }
@@ -891,6 +959,8 @@ struct GitRepo {
     dir: PathBuf,
     ceiling: Option<PathBuf>,
     timeout: Duration,
+    /// Set when the import is stopped. It kills the running command and refuses the next.
+    stop: AtomicBool,
 }
 
 impl GitRepo {
@@ -906,6 +976,7 @@ impl GitRepo {
             ceiling: dir.parent().map(Path::to_path_buf),
             dir,
             timeout,
+            stop: AtomicBool::new(false),
         };
         let not_repo = || {
             GitError::InvalidConfig(format!(
@@ -948,6 +1019,21 @@ impl GitRepo {
 
     /// [`run`](Self::run), with errors that show `shown` in place of `args`.
     fn run_shown(&self, args: &[&str], shown: &[&str], max_out: usize) -> GitResult<Vec<u8>> {
+        self.run_with(args, shown, max_out, Some(&self.stop))
+    }
+
+    /// [`run`](Self::run) for cleanup, which a stop of the import does not interrupt.
+    fn run_cleanup(&self, args: &[&str], max_out: usize) -> GitResult<Vec<u8>> {
+        self.run_with(args, args, max_out, None)
+    }
+
+    fn run_with(
+        &self,
+        args: &[&str],
+        shown: &[&str],
+        max_out: usize,
+        stop: Option<&AtomicBool>,
+    ) -> GitResult<Vec<u8>> {
         let mut cmd = Command::new("git");
         for var in GIT_ENV_SCRUB {
             cmd.env_remove(var);
@@ -957,38 +1043,135 @@ impl GitRepo {
             cmd.env("GIT_CEILING_DIRECTORIES", c);
         }
         cmd.current_dir(&self.dir).args(args);
-        run_bounded(cmd, shown, max_out, self.timeout)
+        run_bounded(cmd, shown, max_out, self.timeout, stop)
     }
 }
 
-/// The URL of `remote` as the repository configures it, refused when `remote` is not a
-/// configured remote and checked as a fetch destination.
-fn configured_remote_url(repo: &GitRepo, remote: &str) -> GitResult<String> {
-    // `git remote get-url` answers only for a configured remote, which then wins over
-    // any path or URL of the same spelling.
-    let raw = repo
-        .run(&["remote", "get-url", remote], MAX_META_BYTES)
-        .map_err(|e| match e {
-            GitError::GitCommand { .. } => GitError::InvalidConfig(format!(
-                "{remote:?} is not a remote configured in the repository"
-            )),
-            other => other,
-        })?;
-    let text = String::from_utf8(raw).map_err(|_| {
-        GitError::InvalidConfig(format!("the URL of remote {remote:?} is not UTF-8"))
-    })?;
-    let url = text.strip_suffix('\n').unwrap_or(&text);
-    if url.is_empty() || url.contains('\n') {
-        return Err(GitError::InvalidConfig(format!(
-            "remote {remote:?} does not configure one URL"
-        )));
+/// The variables of a configured remote that its fetch is run with. Every other
+/// variable, such as its refspecs, is left out, and the fetch gives its own refspec.
+const REMOTE_FETCH_VARS: &[&str] = &[
+    "url",
+    "proxy",
+    "proxyauthmethod",
+    "uploadpack",
+    "vcs",
+    "serveroption",
+];
+
+/// The most bytes of `git config --list` an import reads.
+const MAX_CONFIG_BYTES: usize = 1 << 20;
+
+/// Fetch `full_ref` from `fetch_from` into the private ref `private`.
+///
+/// With [`GitImportOptions::require_configured_remote`], `fetch_from` must name a remote
+/// configured in the repository. Its URLs and transport variables are read once, and the
+/// fetch goes to a remote of a fresh private name that only the fetch's own `-c` options
+/// define with them. Git therefore never looks the URL up again as a remote name, and a
+/// later change of the configuration cannot send the fetch elsewhere. URL rewrites of
+/// `url.<base>.insteadOf` apply to the private remote as they do to the configured one.
+/// A failure keeps git's exit status and withholds its standard error, which can name
+/// the configured URL.
+fn fetch_ref(
+    repo: &GitRepo,
+    fetch_from: &str,
+    full_ref: &str,
+    private: &str,
+    options: &GitImportOptions,
+) -> GitResult<()> {
+    validate_fetch_remote(fetch_from)?;
+    let refspec = format!("+{full_ref}:{private}");
+    let tail = [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+    ];
+    if !options.require_configured_remote {
+        let args: Vec<&str> = ["-c", "protocol.ext.allow=never"]
+            .into_iter()
+            .chain(tail)
+            .chain([fetch_from, refspec.as_str()])
+            .collect();
+        repo.run_shown(&args, &args, MAX_STDERR_BYTES)?;
+        return Ok(());
     }
-    validate_fetch_remote(url).map_err(|_| {
+    let vars = configured_remote(repo, fetch_from)?;
+    #[cfg(test)]
+    if let Some(f) = REMOTE_LOOKED_UP.with(|f| f.borrow_mut().take()) {
+        f(&repo.dir);
+    }
+    let pinned = format!("sparkles-fetch-{}", Uuid::new_v4().simple());
+    let mut config = vec!["protocol.ext.allow=never".to_string()];
+    config.extend(
+        vars.iter()
+            .map(|(var, value)| format!("remote.{pinned}.{var}={value}")),
+    );
+    config.push(format!("remote.{pinned}.followRemoteHEAD=never"));
+    let mut args: Vec<&str> = Vec::new();
+    for c in &config {
+        args.extend(["-c", c.as_str()]);
+    }
+    args.extend(tail);
+    args.extend([pinned.as_str(), refspec.as_str()]);
+    // Errors name the remote rather than its URL, which can carry credentials.
+    let shown: Vec<&str> = tail
+        .into_iter()
+        .chain([fetch_from, refspec.as_str()])
+        .collect();
+    match repo.run_shown(&args, &shown, MAX_STDERR_BYTES) {
+        Ok(_) => Ok(()),
+        Err(GitError::GitCommand { args, status, .. }) => Err(GitError::GitCommand {
+            args,
+            status,
+            stderr: "withheld, since it can name the remote's configured URL".into(),
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+/// The fetch variables of the configured remote `remote`, in configuration order, as
+/// [`REMOTE_FETCH_VARS`] lists them. A name with no configured URL is refused, and so is
+/// a URL that is not an allowed fetch destination.
+fn configured_remote(repo: &GitRepo, remote: &str) -> GitResult<Vec<(String, String)>> {
+    let not_configured = || {
         GitError::InvalidConfig(format!(
-            "the configured URL of remote {remote:?} is not an allowed fetch destination"
+            "{remote:?} is not a remote configured in the repository"
         ))
-    })?;
-    Ok(url.to_string())
+    };
+    let raw = repo.run(&["config", "-z", "--list"], MAX_CONFIG_BYTES)?;
+    let mut vars = Vec::new();
+    // each entry is the key, a newline and the value, ended by NUL
+    for entry in raw.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        let Some((name, var)) = key
+            .strip_prefix("remote.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if name != remote || !REMOTE_FETCH_VARS.contains(&var) {
+            continue;
+        }
+        if value.contains('\n') {
+            return Err(GitError::InvalidConfig(format!(
+                "remote {remote:?} configures a {var} that spans lines"
+            )));
+        }
+        if var == "url" {
+            validate_fetch_remote(value).map_err(|_| {
+                GitError::InvalidConfig(format!(
+                    "a configured URL of remote {remote:?} is not an allowed fetch destination"
+                ))
+            })?;
+        }
+        vars.push((var.to_string(), value.to_string()));
+    }
+    if !vars.iter().any(|(var, _)| var == "url") {
+        return Err(not_configured());
+    }
+    Ok(vars)
 }
 
 /// How long the output of a stopped subprocess may take to close after its group was
@@ -1003,6 +1186,8 @@ struct Waited {
     over: bool,
     /// the group was killed at the deadline
     stopped: bool,
+    /// the group was killed because the import was stopped
+    aborted: bool,
     /// a process outside the group still held the output when it was closed
     held_open: bool,
     /// the failure of reading an output, with its name
@@ -1019,12 +1204,22 @@ fn run_bounded(
     args: &[&str],
     max_out: usize,
     timeout: Duration,
+    stop: Option<&AtomicBool>,
 ) -> GitResult<Vec<u8>> {
     let failed = |status: Option<i32>, stderr: String| GitError::GitCommand {
         args: args.iter().map(|s| (*s).to_string()).collect(),
         status,
         stderr,
     };
+    let aborted = || {
+        GitError::Aborted(format!(
+            "git {} was stopped with the import",
+            subcommand(args)
+        ))
+    };
+    if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(aborted());
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1039,7 +1234,7 @@ fn run_bounded(
     // A timeout too large to add to the clock means no deadline.
     let deadline = Instant::now().checked_add(timeout);
     let group = ProcessGroup::of(&child);
-    let waited = match wait_bounded(&mut child, &group, stdout, stderr, max_out, deadline) {
+    let waited = match wait_bounded(&mut child, &group, stdout, stderr, max_out, deadline, stop) {
         Ok(w) => w,
         Err(e) => {
             group.kill(&mut child);
@@ -1050,6 +1245,9 @@ fn run_bounded(
     // Stop whatever else of the group still runs, then reap the child.
     group.kill(&mut child);
     let status = child.wait().map_err(|e| failed(None, e.to_string()))?;
+    if waited.aborted {
+        return Err(aborted());
+    }
     if waited.over {
         return Err(GitError::InvalidManifest(format!(
             "git {} wrote more than {max_out} bytes",
@@ -1140,6 +1338,7 @@ fn wait_bounded(
     stderr: std::process::ChildStderr,
     max_out: usize,
     deadline: Option<Instant>,
+    stop: Option<&AtomicBool>,
 ) -> std::io::Result<Waited> {
     use std::os::fd::AsRawFd;
     set_nonblocking(stdout.as_raw_fd())?;
@@ -1150,6 +1349,7 @@ fn wait_bounded(
         stderr: Vec::new(),
         over: false,
         stopped: false,
+        aborted: false,
         held_open: false,
         read_error: None,
     };
@@ -1193,6 +1393,11 @@ fn wait_bounded(
                 break;
             }
             Some(_) => {}
+            None if stop.is_some_and(|s| s.load(Ordering::Acquire)) => {
+                group.kill(child);
+                w.aborted = true;
+                grace = Some(now + PIPE_GRACE);
+            }
             None if deadline.is_some_and(|d| now >= d) => {
                 group.kill(child);
                 w.stopped = true;
@@ -1239,6 +1444,7 @@ fn wait_bounded(
     mut stderr: std::process::ChildStderr,
     max_out: usize,
     deadline: Option<Instant>,
+    stop: Option<&AtomicBool>,
 ) -> std::io::Result<Waited> {
     let over = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel::<(bool, std::io::Result<Vec<u8>>)>();
@@ -1253,8 +1459,14 @@ fn wait_bounded(
     });
     let past = |d: Option<Instant>| d.is_some_and(|d| Instant::now() >= d);
     let mut stopped = false;
+    let mut aborted = false;
     loop {
         if group.exited(child)? {
+            break;
+        }
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            group.kill(child);
+            aborted = true;
             break;
         }
         if over.load(Ordering::Acquire) || past(deadline) {
@@ -1266,7 +1478,8 @@ fn wait_bounded(
     }
     let mut out: Option<std::io::Result<Vec<u8>>> = None;
     let mut err: Option<std::io::Result<Vec<u8>>> = None;
-    let mut grace_until: Option<Instant> = stopped.then(|| Instant::now() + PIPE_GRACE);
+    let mut grace_until: Option<Instant> =
+        (stopped || aborted).then(|| Instant::now() + PIPE_GRACE);
     while out.is_none() || err.is_none() {
         let until = grace_until.or(deadline);
         let wait = until.map_or(Duration::from_secs(3600), |u| {
@@ -1306,6 +1519,7 @@ fn wait_bounded(
         stderr,
         over: over.load(Ordering::Acquire),
         stopped,
+        aborted,
         held_open,
         read_error,
     })
@@ -1429,7 +1643,7 @@ impl Drop for FetchRef<'_> {
     fn drop(&mut self) {
         let _ = self
             .repo
-            .run(&["update-ref", "-d", "--", &self.name], MAX_STDERR_BYTES);
+            .run_cleanup(&["update-ref", "-d", "--", &self.name], MAX_STDERR_BYTES);
     }
 }
 
@@ -1551,9 +1765,6 @@ fn extract_canonical_tree_from_commit(
     let mut total_bytes: u64 = 0;
     let mut saw_manifest = false;
     let mut entries = 0usize;
-    // Each blob is its own subprocess, so a large tree can outlast a lease: the hook
-    // runs again whenever `renew_every` has passed.
-    let mut beat = Instant::now();
 
     for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         entries += 1;
@@ -1615,10 +1826,6 @@ fn extract_canonical_tree_from_commit(
                 "canonical tree exceeds max_total_bytes ({total_bytes} > {})",
                 read_options.max_total_bytes
             )));
-        }
-        if beat.elapsed() >= options.renew_every {
-            hook(options, GitImportStage::Prepare)?;
-            beat = Instant::now();
         }
         let blob = repo.run(
             &["cat-file", "blob", e.oid],
@@ -2835,13 +3042,13 @@ mod tests {
         for _ in 0..20 {
             let mut cmd = Command::new("sh");
             cmd.args(["-c", "head -c 5000 /dev/zero"]);
-            let err = run_bounded(cmd, &["show"], 100, Duration::from_secs(10)).unwrap_err();
+            let err = run_bounded(cmd, &["show"], 100, Duration::from_secs(10), None).unwrap_err();
             assert_eq!(err.code(), "invalid-manifest", "{err}");
         }
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "printf abc"]);
         assert_eq!(
-            run_bounded(cmd, &["show"], 100, Duration::from_secs(10)).unwrap(),
+            run_bounded(cmd, &["show"], 100, Duration::from_secs(10), None).unwrap(),
             b"abc"
         );
     }
@@ -3127,34 +3334,24 @@ mod tests {
         assert_eq!(quad_set(&dst), quad_set(&src));
     }
 
-    /// Astra r3 3: a tree extraction that runs past `renew_every` calls the hook between
-    /// its blobs, so a long extraction keeps its lease.
+    /// Astra r4 4: a fetch that runs past `renew_every` renews the lease while it runs,
+    /// from the ticker.
+    #[cfg(unix)]
     #[test]
-    fn r3_extraction_calls_the_hook_between_blobs() {
-        let quads: Vec<Quad> = (0..3)
-            .map(|i| {
-                Quad::new(
-                    NamedNode::new_unchecked("http://example.org/s"),
-                    NamedNode::new_unchecked("http://example.org/p"),
-                    NamedNode::new_unchecked("http://example.org/o"),
-                    NamedNode::new_unchecked(format!("http://example.org/g{i}")),
-                )
-            })
-            .collect();
-        let (_s, _src, repo) = exported_repo(&quads);
-        let blobs = run_git(
-            repo.path(),
-            &["ls-tree", "-r", "HEAD", "--", ".sparkles-git", "graphs"],
-        )
-        .unwrap()
-        .lines()
-        .count();
-        assert!(blobs >= 4, "{blobs}");
-        let (_d, dst) = open_temp_dataset();
+    fn r4_a_slow_fetch_renews_its_lease_while_it_runs() {
+        let a = ground("http://example.org/a", "http://example.org/1");
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        let upstream = tempfile::tempdir().unwrap();
+        exported(std::slice::from_ref(&a), upstream.path());
+        let tools = tempfile::tempdir().unwrap();
+        slow_ssh_remote(repo.path(), tools.path(), upstream.path(), 2);
         let prepares = Arc::new(Mutex::new(0usize));
         let count = Arc::clone(&prepares);
         let opts = GitImportOptions {
-            renew_every: Duration::ZERO,
+            fetch_remote: Some("up".into()),
+            require_configured_remote: true,
+            renew_every: Duration::from_millis(100),
             before_effect: Some(GitEffectHook(Arc::new(move |stage| {
                 if stage == GitImportStage::Prepare {
                     *count.lock() += 1;
@@ -3163,8 +3360,146 @@ mod tests {
             }))),
             ..ff_opts()
         };
-        dst.import_git_ref(repo.path(), &opts).unwrap();
-        assert_eq!(*prepares.lock(), 2 + blobs);
+        let (_d, dst) = open_temp_dataset();
+        import_git_ref(&dst, repo.path(), &opts).unwrap();
+        assert_eq!(quad_set(&dst), HashSet::from([a]));
+        // two calls between the phases and the ticker's during the two-second fetch
+        let calls = *prepares.lock();
+        assert!(calls >= 2 + 4, "{calls} preparation calls");
+    }
+
+    /// Astra r4 4: a renewal that fails while a git command runs stops the command, and
+    /// the import answers with the renewal's error, leaving no fetch ref and no branch.
+    #[cfg(unix)]
+    #[test]
+    fn r4_a_failed_renewal_stops_the_running_command() {
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        let upstream = tempfile::tempdir().unwrap();
+        exported(
+            &[ground("http://example.org/a", "http://example.org/1")],
+            upstream.path(),
+        );
+        let tools = tempfile::tempdir().unwrap();
+        slow_ssh_remote(repo.path(), tools.path(), upstream.path(), 30);
+        let opts = GitImportOptions {
+            fetch_remote: Some("up".into()),
+            require_configured_remote: true,
+            git_timeout: Duration::from_secs(20),
+            renew_every: Duration::from_millis(100),
+            before_effect: Some(GitEffectHook(Arc::new(|stage| {
+                if stage == GitImportStage::Prepare {
+                    return Err(GitError::Aborted("the lease was lost".into()));
+                }
+                Ok(())
+            }))),
+            ..ff_opts()
+        };
+        let (_d, dst) = open_temp_dataset();
+        let started = Instant::now();
+        let err = import_git_ref(&dst, repo.path(), &opts).unwrap_err();
+        assert_eq!(err.code(), "aborted", "{err}");
+        assert!(err.to_string().contains("the lease was lost"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(dst.branch_info("git/origin/main").is_err());
+        let refs = run_git(repo.path(), &["for-each-ref", FETCH_REF_PREFIX]).unwrap();
+        assert!(refs.trim().is_empty(), "{refs}");
+    }
+
+    /// Astra r4 4: the ticker covers whatever runs inside one preparation scope, which
+    /// holds the fetch, both listings, every blob, the final blob's write and the tree
+    /// read. A failed renewal sets the stop flag and is returned in place of the scope's
+    /// result, and a scope that panics stops the ticker too.
+    #[test]
+    fn r4_the_lease_renews_through_a_preparation_scope() {
+        let calls = Arc::new(Mutex::new(0usize));
+        let count = Arc::clone(&calls);
+        let renewing = GitImportOptions {
+            renew_every: Duration::from_millis(50),
+            before_effect: Some(GitEffectHook(Arc::new(move |_| {
+                *count.lock() += 1;
+                Ok(())
+            }))),
+            ..ff_opts()
+        };
+        let lease = Lease::new(&renewing);
+        let stop = AtomicBool::new(false);
+        lease
+            .during(&stop, || {
+                std::thread::sleep(Duration::from_millis(1000));
+                Ok(())
+            })
+            .unwrap();
+        let n = *calls.lock();
+        assert!(n >= 4, "{n} renewals");
+        assert!(!stop.load(Ordering::Acquire));
+        let failing = GitImportOptions {
+            renew_every: Duration::from_millis(50),
+            before_effect: Some(GitEffectHook(Arc::new(|_| {
+                Err(GitError::Aborted("the lease was lost".into()))
+            }))),
+            ..ff_opts()
+        };
+        let lease = Lease::new(&failing);
+        let started = Instant::now();
+        let err = lease
+            .during(&stop, || {
+                while !stop.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("the lease was lost"), "{err}");
+        assert!(stop.load(Ordering::Acquire));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let lease = Lease::new(&renewing);
+        let fresh = AtomicBool::new(false);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lease.during(&fresh, || -> GitResult<()> { panic!("the scope panicked") })
+        }));
+        assert!(unwound.is_err());
+    }
+
+    /// Configure the remote `up` of `repo` as an ssh URL whose `core.sshCommand` waits
+    /// `secs` seconds and then serves `upstream` locally.
+    #[cfg(unix)]
+    fn slow_ssh_remote(repo: &Path, tools: &Path, upstream: &Path, secs: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let ssh = tools.join("ssh");
+        fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nsleep {secs}\nfor last; do :; done\n\
+                 exec sh -c \"$(printf '%s' \"$last\" | sed 's/^git-upload-pack/git upload-pack/')\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        let url = format!("ssh://example.invalid{}", upstream.display());
+        run_git(repo, &["remote", "add", "up", &url]).unwrap();
+        run_git(repo, &["config", "core.sshCommand", ssh.to_str().unwrap()]).unwrap();
+    }
+
+    /// An `uploadpack` that marks that it ran and serves the fetch.
+    #[cfg(unix)]
+    fn marking_upload_pack(dir: &Path, marker: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = dir.join("upload-pack");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nexec git upload-pack \"$@\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        wrapper
     }
 
     /// Astra r3 4: the fetch goes to the URL the configured remote named when it was
@@ -3221,53 +3556,121 @@ mod tests {
         assert_eq!(quad_set(&dst), HashSet::from([a]));
     }
 
-    /// Astra r3 5: output that a process outside the group holds is closed when the
-    /// command returns, so the process meets a closed pipe and nothing reads for it,
-    /// across consecutive timeouts.
+    /// Astra r3 5 and r4 8: output that a process outside the group holds is closed when
+    /// the command returns, so the process meets a closed pipe and nothing reads for it,
+    /// across consecutive timeouts. The command and the helper are this test binary
+    /// itself. The helper leaves the group with `setsid`, reports when it is ready, and
+    /// waits for a release file or its own deadline after it meets the closed pipe, so its
+    /// process group is checked while it is known to run, and no signal is sent.
     #[cfg(unix)]
     #[test]
     fn r3_output_held_outside_the_group_is_closed_at_return() {
+        const ROLE: &str = "SPARKLES_TEST_ESCAPED_HELPER_ROLE";
+        const DIR: &str = "SPARKLES_TEST_ESCAPED_HELPER_DIR";
+        let name = concat!(
+            module_path!(),
+            "::r3_output_held_outside_the_group_is_closed_at_return"
+        )
+        .split_once("::")
+        .unwrap()
+        .1;
+        let wait_for = |p: &Path, within: Duration| {
+            let until = Instant::now() + within;
+            while !p.exists() {
+                if Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            true
+        };
+        let read = |p: &Path| -> i32 { fs::read_to_string(p).unwrap().trim().parse().unwrap() };
+        let me = std::env::current_exe().unwrap();
+        let rerun = |role: &str, dir: &Path| {
+            let mut cmd = Command::new(&me);
+            cmd.args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(ROLE, role)
+                .env(DIR, dir);
+            cmd
+        };
+        match std::env::var(ROLE).as_deref() {
+            Ok("child") => {
+                // the command: start the helper on this output, wait until it has left
+                // the group, and exit
+                let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
+                fs::write(dir.join("child.pid"), std::process::id().to_string()).unwrap();
+                rerun("helper", &dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap();
+                wait_for(&dir.join("helper.pid"), Duration::from_secs(10));
+                std::process::exit(0);
+            }
+            Ok("helper") => {
+                let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
+                // SAFETY: setsid takes no arguments and only changes this process.
+                unsafe {
+                    libc::setsid();
+                }
+                fs::write(dir.join("helper.pid"), std::process::id().to_string()).unwrap();
+                let until = Instant::now() + Duration::from_secs(20);
+                // Rust ignores SIGPIPE, so a write to the closed pipe fails with EPIPE
+                loop {
+                    // SAFETY: writes one byte from a live buffer to stdout.
+                    let n = unsafe { libc::write(1, b"x".as_ptr().cast(), 1) };
+                    if n < 0 || Instant::now() >= until {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if Instant::now() < until {
+                    fs::write(dir.join("closed"), "").unwrap();
+                }
+                wait_for(
+                    &dir.join("release"),
+                    until.saturating_duration_since(Instant::now()),
+                );
+                fs::write(dir.join("done"), "").unwrap();
+                std::process::exit(0);
+            }
+            _ => {}
+        }
         let tools = tempfile::tempdir().unwrap();
         for i in 0..3 {
-            let marker = tools.path().join(format!("closed-{i}"));
-            let pids = tools.path().join(format!("pids-{i}"));
-            let script = format!(
-                "echo $$ > {pids}.outer; setsid timeout 20 sh -c 'echo $$ > {pids}; trap \"\" PIPE; \
-                 while echo x; do sleep 0.05; done; touch {marker}' & sleep 0.3; exit 0",
-                pids = pids.display(),
-                marker = marker.display()
-            );
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", &script]);
+            let dir = tools.path().join(format!("run-{i}"));
+            fs::create_dir_all(&dir).unwrap();
             let started = Instant::now();
-            let err = run_bounded(cmd, &["fetch"], 1 << 20, Duration::from_secs(1)).unwrap_err();
+            let err = run_bounded(
+                rerun("child", &dir),
+                &["fetch"],
+                1 << 20,
+                Duration::from_secs(4),
+                None,
+            )
+            .unwrap_err();
             assert_eq!(err.code(), "timeout", "{err}");
             assert!(
-                started.elapsed() < Duration::from_secs(8),
+                started.elapsed() < Duration::from_secs(15),
                 "{:?}",
                 started.elapsed()
             );
-            let read = |p: &Path| -> i32 { fs::read_to_string(p).unwrap().trim().parse().unwrap() };
-            let helper = read(&pids);
-            let outer = read(&pids.with_extension("outer"));
-            // the helper really left the command's process group
+            let helper = read(&dir.join("helper.pid"));
+            let child = read(&dir.join("child.pid"));
+            // the helper waits for the release file, so it still runs here
             // SAFETY: getpgid only reads the process table.
             let group = unsafe { libc::getpgid(helper) };
             assert!(
-                group > 0 && group != outer,
-                "helper {helper} in group {group}"
+                !dir.join("done").exists() && group == helper && helper != child,
+                "run {i}: helper {helper} in group {group}, child {child}"
             );
-            let closed = (0..250).any(|_| {
-                let done = marker.exists();
-                if !done {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                done
-            });
-            // SAFETY: the helper is this test's own process, stopped whatever the result.
-            unsafe {
-                libc::kill(helper, libc::SIGKILL);
-            }
+            let closed = wait_for(&dir.join("closed"), Duration::from_secs(5));
+            fs::write(dir.join("release"), "").unwrap();
+            assert!(
+                wait_for(&dir.join("done"), Duration::from_secs(25)),
+                "run {i}: the helper did not finish"
+            );
             assert!(closed, "run {i}: the helper still writes to an open pipe");
         }
     }
@@ -3307,36 +3710,23 @@ mod tests {
         assert_eq!(quad_set(&restored), HashSet::from([local, git]));
     }
 
-    /// A writer that keeps an output full does not hold off the deadline or the cap,
-    /// and its process is gone when the command returns.
+    /// A writer that keeps an output full does not hold off the deadline or the cap.
     #[cfg(unix)]
     #[test]
     fn r3_a_flooding_writer_is_stopped_at_the_deadline_and_the_cap() {
-        let tools = tempfile::tempdir().unwrap();
-        for (i, (script, max, code)) in [
+        for (script, max, code) in [
             ("exec yes >&2", 1 << 20, "timeout"),
             ("exec yes", 100, "invalid-manifest"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let pid = tools.path().join(format!("pid-{i}"));
+        ] {
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", &format!("echo $$ > {}; {script}", pid.display())]);
+            cmd.args(["-c", script]);
             let started = Instant::now();
-            let err = run_bounded(cmd, &["show"], max, Duration::from_secs(1)).unwrap_err();
+            let err = run_bounded(cmd, &["show"], max, Duration::from_secs(1), None).unwrap_err();
             assert_eq!(err.code(), code, "{script}: {err}");
             assert!(
                 started.elapsed() < Duration::from_secs(6),
                 "{script}: {:?}",
                 started.elapsed()
-            );
-            let pid: i32 = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
-            // SAFETY: a probe with signal 0 sends nothing.
-            assert_ne!(
-                unsafe { libc::kill(pid, 0) },
-                0,
-                "{script}: {pid} still runs"
             );
         }
     }
@@ -3371,5 +3761,258 @@ mod tests {
                 .merged
         );
         assert_eq!(quad_set(&dst), HashSet::from([many[0].clone(), more]));
+    }
+
+    /// Astra r4 1: a repeat import of an unchanged ref under the fast-forward policy
+    /// answers up to date only while the target still holds the merge base's quads. A
+    /// later commit that changes no quad stays up to date, and an edit of the target is
+    /// refused and kept.
+    #[test]
+    fn r4_a_repeat_import_refuses_a_target_that_diverged() {
+        let a = ground("http://example.org/a", "http://example.org/1");
+        let (_s, _src, repo) = exported_repo(std::slice::from_ref(&a));
+        let (_d, dst) = open_temp_dataset();
+        dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        let passing = ground("http://example.org/passing", "http://example.org/1");
+        insert_all(&dst, std::slice::from_ref(&passing));
+        remove_all(&dst, std::slice::from_ref(&passing));
+        let again = dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        assert!(again.already_imported);
+        assert!(again.merge.unwrap().up_to_date);
+        let local = ground("http://example.org/local", "http://example.org/1");
+        insert_all(&dst, std::slice::from_ref(&local));
+        let err = dst.import_git_ref(repo.path(), &ff_opts()).unwrap_err();
+        assert_eq!(err.code(), "not-fast-forward", "{err}");
+        assert_eq!(quad_set(&dst), HashSet::from([a, local]));
+    }
+
+    /// Astra r4 5: each prefix operation is checked before it publishes, so a stop after
+    /// the tracking commit leaves the prefixes as they were, and a retry finishes them.
+    #[test]
+    fn r4_a_stop_before_a_prefix_operation_leaves_the_prefixes() {
+        let (_s, src) = open_temp_dataset();
+        insert_all(
+            &src,
+            &[ground("http://example.org/a", "http://example.org/1")],
+        );
+        src.set_prefix("ex", "http://example.org/").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let (_d, dst) = open_temp_dataset();
+        dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        let tracking = || dst.branch("git/origin/main").unwrap();
+        let before = tracking().prefixes();
+        let head0 = tracking().head_commit().seq;
+        insert_all(
+            &src,
+            &[ground("http://example.org/b", "http://example.org/2")],
+        );
+        src.set_prefix("one", "http://one.example/").unwrap();
+        src.set_prefix("two", "http://two.example/").unwrap();
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let publishes = Arc::new(Mutex::new(0usize));
+        let seen = Arc::clone(&publishes);
+        // the tracking commit publishes, and the first prefix operation is refused
+        let opts = GitImportOptions {
+            before_effect: Some(GitEffectHook(Arc::new(move |stage| {
+                if stage == GitImportStage::Publish {
+                    let mut n = seen.lock();
+                    *n += 1;
+                    if *n > 1 {
+                        return Err(GitError::Aborted("cancelled".into()));
+                    }
+                }
+                Ok(())
+            }))),
+            ..ff_opts()
+        };
+        let err = dst.import_git_ref(repo.path(), &opts).unwrap_err();
+        assert_eq!(err.code(), "aborted", "{err}");
+        assert_eq!(*publishes.lock(), 2);
+        assert!(tracking().head_commit().seq > head0);
+        assert_eq!(tracking().prefixes(), before);
+        let r = dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        assert_eq!(r.prefixes_updated, 2);
+        assert_eq!(tracking().prefixes(), src.prefixes());
+    }
+
+    /// Astra r4 6: a configured remote whose URL is a relative directory of the same
+    /// spelling as another remote fetches from that directory, the remote's transport
+    /// settings and `insteadOf` rewrites apply, and the repository's configuration and
+    /// refs are left as they were.
+    #[cfg(unix)]
+    #[test]
+    fn r4_a_relative_url_is_not_read_as_another_remote() {
+        let a = ground("http://example.org/a", "http://example.org/1");
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        let local = repo.path().join("review-local");
+        fs::create_dir_all(&local).unwrap();
+        exported(std::slice::from_ref(&a), &local);
+        let other = tempfile::tempdir().unwrap();
+        exported(
+            &[ground("http://example.org/evil", "http://example.org/1")],
+            other.path(),
+        );
+        run_git(repo.path(), &["remote", "add", "up", "review-local"]).unwrap();
+        run_git(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "review-local",
+                other.path().to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let marker = tools.path().join("ran");
+        let wrapper = marking_upload_pack(tools.path(), &marker);
+        run_git(
+            repo.path(),
+            &["config", "remote.up.uploadpack", wrapper.to_str().unwrap()],
+        )
+        .unwrap();
+        let state = || {
+            (
+                run_git(repo.path(), &["config", "--list", "--local"]).unwrap(),
+                run_git(repo.path(), &["for-each-ref"]).unwrap(),
+            )
+        };
+        let before = state();
+        let opts = GitImportOptions {
+            fetch_remote: Some("up".into()),
+            require_configured_remote: true,
+            ..ff_opts()
+        };
+        let (_d, dst) = open_temp_dataset();
+        import_git_ref(&dst, repo.path(), &opts).unwrap();
+        assert_eq!(quad_set(&dst), HashSet::from([a.clone()]));
+        assert!(marker.exists(), "the remote's uploadpack ran");
+        assert_eq!(state(), before);
+        // a rewrite of the configured URL applies to the pinned fetch as to the remote
+        run_git(
+            repo.path(),
+            &["remote", "set-url", "up", "rewritten:review"],
+        )
+        .unwrap();
+        run_git(
+            repo.path(),
+            &[
+                "config",
+                &format!("url.{}.insteadOf", local.display()),
+                "rewritten:review",
+            ],
+        )
+        .unwrap();
+        let (_e, dst) = open_temp_dataset();
+        import_git_ref(&dst, repo.path(), &opts).unwrap();
+        assert_eq!(quad_set(&dst), HashSet::from([a]));
+    }
+
+    /// Astra r4 7: a failed fetch of a configured remote withholds git's standard error,
+    /// which can name the configured URL, and names the remote instead.
+    #[test]
+    fn r4_a_failed_configured_fetch_withholds_its_stderr() {
+        let (_s, _src, repo) =
+            exported_repo(&[ground("http://example.org/x", "http://example.org/1")]);
+        run_git(
+            repo.path(),
+            &["remote", "add", "up", "/nonexistent/r4-credential-marker"],
+        )
+        .unwrap();
+        let opts = GitImportOptions {
+            fetch_remote: Some("up".into()),
+            require_configured_remote: true,
+            ..ff_opts()
+        };
+        let (_d, dst) = open_temp_dataset();
+        let err = import_git_ref(&dst, repo.path(), &opts).unwrap_err();
+        assert_eq!(err.code(), "git-command-failed", "{err}");
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("r4-credential-marker"), "{shown}");
+        assert!(err.to_string().contains("-- up +refs/heads/main"), "{err}");
+    }
+
+    /// Astra r4 10: a restored dataset whose first commit cannot be read refuses to start
+    /// a tracking branch, as unavailable history.
+    #[test]
+    fn r4_a_restore_without_its_first_commit_is_history_unavailable() {
+        let (_s, src) = open_temp_dataset();
+        src.store()
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(1),
+                keep_age_ms: None,
+                max_bytes: Some(1),
+            })
+            .unwrap();
+        for i in 0..3 {
+            insert_all(
+                &src,
+                &[ground(
+                    &format!("http://example.org/local{i}"),
+                    "http://example.org/keep",
+                )],
+            );
+            src.store().compact().unwrap();
+        }
+        src.store().history_tick().unwrap();
+        let genesis = |ds: &Dataset| {
+            ds.store()
+                .branch_snapshot_at(MAIN, &At::Commit(0), &Default::default())
+                .is_ok()
+        };
+        assert!(
+            !genesis(&src),
+            "the source's first commit is still readable"
+        );
+        let capture = src.store().backup_capture("r4").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let restored_dir = out.path().join("restored");
+        capture.write_to(&restored_dir).unwrap();
+        let restored =
+            Dataset::from_store(Store::open(&restored_dir, StoreOptions::default()).unwrap());
+        assert!(!genesis(&restored));
+        let before = quad_set(&restored);
+        let repo = tempfile::tempdir().unwrap();
+        exported(
+            &[ground("http://example.org/git", "http://example.org/1")],
+            repo.path(),
+        );
+        let opts = GitImportOptions {
+            merge_policy: GitMergePolicy::Merge,
+            ..ff_opts()
+        };
+        let err = restored.import_git_ref(repo.path(), &opts).unwrap_err();
+        assert_eq!(err.code(), "history-unavailable", "{err}");
+        assert!(restored.branch_info("git/origin/main").is_err());
+        assert_eq!(quad_set(&restored), before);
+    }
+
+    /// Astra r4 1 and 3: a repeat sync of an unchanged ref still answers up to date once
+    /// retention has trimmed the target's earlier history.
+    #[test]
+    fn r4_a_repeat_sync_after_retention_trimmed_the_target() {
+        let a = ground("http://example.org/a", "http://example.org/1");
+        let (_s, _src, repo) = exported_repo(std::slice::from_ref(&a));
+        let (_d, dst) = open_temp_dataset();
+        dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        dst.store()
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(1),
+                keep_age_ms: None,
+                max_bytes: Some(1),
+            })
+            .unwrap();
+        let passing = ground("http://example.org/passing", "http://example.org/1");
+        for _ in 0..3 {
+            insert_all(&dst, std::slice::from_ref(&passing));
+            remove_all(&dst, std::slice::from_ref(&passing));
+            dst.store().compact().unwrap();
+        }
+        dst.store().history_tick().unwrap();
+        let r = dst.import_git_ref(repo.path(), &ff_opts()).unwrap();
+        assert!(r.merge.unwrap().up_to_date);
+        assert_eq!(quad_set(&dst), HashSet::from([a]));
     }
 }

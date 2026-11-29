@@ -2068,8 +2068,14 @@ mod tests {
         )
         .await;
         assert_eq!((s, j2["run"].clone()), (StatusCode::OK, j["run"].clone()));
+        // Astra r4 1: the ref is unchanged and the job ledger has written since the last
+        // sync, and the mirror is still found up to date under the fast-forward policy
         let run = wait_run(&srv.app, &loc.unwrap()).await;
         assert_eq!(run["state"], "succeeded", "{run}");
+        assert!(datasets_isomorphic(
+            collect_dataset_quads(&src.ds).unwrap(),
+            collect_dataset_quads(&dst.dataset).unwrap()
+        ));
         let (s, _, _) = call(
             &srv.app,
             "POST",
@@ -2482,6 +2488,17 @@ datasets = {{ vocab = "write" }}
         );
         (hook.0)(GitImportStage::TrackingCommit).unwrap();
         assert!(version.load(Ordering::Acquire) > job.version, "renewed");
+        // the import's ticker renews from a thread of its own
+        let renewed = version.load(Ordering::Acquire);
+        let ticker = hook.clone();
+        std::thread::spawn(move || (ticker.0)(GitImportStage::Prepare))
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(
+            version.load(Ordering::Acquire) > renewed,
+            "renewed off the thread"
+        );
         (hook.0)(GitImportStage::Publish).unwrap();
         ds.jobs().cancel(job.run, &submitter()).unwrap();
         for stage in [GitImportStage::Publish, GitImportStage::Merge] {

@@ -16047,7 +16047,9 @@ The server reads repositories only under the directory that the operator names w
 `serve --git-sync-root`, and without that flag it refuses remotes. A remote's `repoPath`
 is relative to that directory and must be a repository's top level, and `fetchRemote`
 must name a remote that the operator configured in that repository. A name that is not
-one of its remotes is refused, even when a directory or URL has that spelling. Every repository under
+one of its remotes is refused, even when a directory or URL has that spelling. The fetch
+uses the remote's URLs and transport settings as the run read them, so a relative URL that
+matches another remote's name still names a directory. Every repository under
 the directory is visible to each dataset administrator who configures a remote, so an
 operator who serves several tenants gives each one its own server or keeps their
 repositories apart.
@@ -16073,8 +16075,8 @@ own submitter and worker, the jobs settings refuse any other definition of the k
 schedule stages their runs, and the generic `/$/jobs` routes refuse to submit, claim or
 retry them. The worker runs only a run that Git sync submitted. A dispatcher runs them
 in the background, including runs accepted before a restart and retries that come due,
-and it checks before each git phase and before it creates a tracking branch that the
-run still holds its lease. A failed run records the error code and the failing
+and it renews the run's lease while git commands run, between git phases and before it
+creates a tracking branch. A failed renewal stops the running command and the run. A failed run records the error code and the failing
 Git subcommand, never the command's arguments or output. Remote branches appear in
 branch URLs with `/` encoded as `%2F`, as in `/$/branches/{ds}/git%2Forigin%2Fmain`.
 

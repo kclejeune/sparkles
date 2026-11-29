@@ -502,6 +502,14 @@ impl Store {
                     b
                 }
                 (None, 1) => bases[0],
+                // a virtual base is never the target's own state, so the topology
+                // already decides, before any change is read
+                (None, n) if n > 1 && o.require_unchanged_target => {
+                    return Err(changed_target(
+                        target,
+                        &format!("it has {n} merge bases with the source"),
+                    ));
+                }
                 (None, n) if n > 1 => {
                     let dopts = DiffOptions {
                         max_quads: o.max_quads,
@@ -551,24 +559,8 @@ impl Store {
                 },
                 virtual_base.is_none().then(|| set.named(base)),
             );
-            if virtual_base.is_none() && base == sc {
-                report.up_to_date = true;
-                return Ok(MergeOutcome::UpToDate(report));
-            }
             let ff = virtual_base.is_none() && base == tc;
-            if o.ff_only && !ff {
-                return Err(branch::conflict(
-                    "not-fast-forward",
-                    format!("{target} has moved since the merge base; this is not a fast-forward"),
-                ));
-            }
             if o.require_unchanged_target && !ff {
-                if virtual_base.is_some() {
-                    return Err(changed_target(
-                        target,
-                        "it has several merge bases with the source",
-                    ));
-                }
                 // The counts in the commit records refuse a target of another size
                 // before any change is read.
                 let base_store = self.branch_by_id(base.branch_id)?;
@@ -590,6 +582,27 @@ impl Store {
                         &format!("it holds {target_quads} quads and the merge base {base_quads}"),
                     ));
                 }
+                // With nothing to merge the target must still hold the base's quads.
+                // The merge below reads the same changes as part of its plan.
+                if base == sc {
+                    let dopts = DiffOptions {
+                        max_quads: o.max_quads,
+                        cancel: o.cancel.clone(),
+                        deadline: o.deadline,
+                        ..Default::default()
+                    };
+                    unchanged_target_toggles(self, &set, base, tc, &dopts, &report)?;
+                }
+            }
+            if virtual_base.is_none() && base == sc {
+                report.up_to_date = true;
+                return Ok(MergeOutcome::UpToDate(report));
+            }
+            if o.ff_only && !ff {
+                return Err(branch::conflict(
+                    "not-fast-forward",
+                    format!("{target} has moved since the merge base; this is not a fast-forward"),
+                ));
             }
             report.fast_forward = ff;
             if o.replay {
@@ -1010,9 +1023,11 @@ fn changed_target(target: &str, why: &str) -> Error {
 /// The changes of a target that must hold the merge base's quads, which are empty when
 /// it does. Both walks run from the newest commit the two chains share, and each holds at
 /// most about as many keys as the largest net change of its chain from that commit,
-/// which for a chain that starts empty is the largest state it has had. A bound is not applied
-/// here, since a chain that once held many more quads than it does now would trip it
-/// on every later merge. The caller's `max_quads` still applies.
+/// which for a chain that starts empty is the largest state it has had. An interval that
+/// only the change log supplies buffers one entry per logged change before it folds
+/// them, so there the cost follows the interval's churn. A bound is not applied here,
+/// since a chain that once held many more quads than it does now would trip it on
+/// every later merge. The caller's `max_quads` still applies.
 fn unchanged_target_toggles(
     store: &Store,
     set: &BranchSet,

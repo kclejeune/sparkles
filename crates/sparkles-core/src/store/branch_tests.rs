@@ -965,14 +965,87 @@ fn virtual_base_conflicts_fail_closed_and_explicit_base_remains_available() {
     assert_eq!(e.candidates.len(), 2);
     assert_eq!(s.head_commit().seq, head);
     assert_eq!(dump(&s), before);
+    let bases: Vec<CommitRef> = e
+        .candidates
+        .iter()
+        .map(|c| CommitRef {
+            branch_id: c.branch_id,
+            seq: c.seq,
+        })
+        .collect();
     let explicit = MergeOptions {
-        base: Some(CommitRef {
-            branch_id: e.candidates[0].branch_id,
-            seq: e.candidates[0].seq,
-        }),
+        base: Some(bases[0]),
         ..theirs
     };
+    // Astra r4 2: an unchanged-target merge is refused before a virtual base is built,
+    // and a named base still lets it judge the target against that base
+    let unchanged = || MergeOptions {
+        require_unchanged_target: true,
+        ..Default::default()
+    };
+    let e = s.merge("dev", "main", &unchanged()).unwrap_err();
+    assert_eq!(code(&e), "not-fast-forward", "{e}");
+    assert!(e.to_string().contains("2 merge bases"), "{e}");
+    for base in &bases {
+        let named = MergeOptions {
+            base: Some(*base),
+            ..unchanged()
+        };
+        if let Err(e) = s.preview_merge("dev", "main", &named) {
+            assert_eq!(code(&e), "not-fast-forward", "{e}");
+            assert!(!e.to_string().contains("merge bases"), "{e}");
+        }
+    }
+    assert_eq!(dump(&s), before);
     merged(merge(&s, "dev", "main", &explicit));
+}
+
+/// Astra r4 1: with nothing new on the source, an unchanged-target merge answers up to
+/// date only when the target holds the base's quads, and a later commit with no net
+/// change keeps it up to date.
+#[test]
+fn unchanged_target_gates_an_up_to_date_merge() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    apply(&dev, "+_:x <urn:p> <urn:o> .");
+    merged(merge(&s, "dev", "main", &Default::default()));
+    let unchanged = MergeOptions {
+        require_unchanged_target: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        merge(&s, "dev", "main", &unchanged),
+        MergeOutcome::UpToDate(_)
+    ));
+    // a commit that adds and a commit that removes the same quad leave no net change
+    apply(&s, "+<urn:t> <urn:p> <urn:x> .");
+    apply(&s, "-<urn:t> <urn:p> <urn:x> .");
+    assert!(matches!(
+        merge(&s, "dev", "main", &unchanged),
+        MergeOutcome::UpToDate(_)
+    ));
+    // without the option an edited target is up to date, with it the target changed
+    apply(&s, "+<urn:own> <urn:p> <urn:x> .");
+    assert!(matches!(
+        merge(&s, "dev", "main", &Default::default()),
+        MergeOutcome::UpToDate(_)
+    ));
+    let e = s.merge("dev", "main", &unchanged).unwrap_err();
+    assert_eq!(code(&e), "not-fast-forward", "{e}");
+    apply(&s, "-<urn:own> <urn:p> <urn:x> .");
+    // a relabelled blank node at the same count is a change too
+    let line = dump(&s)
+        .into_iter()
+        .find(|l| l.contains("<urn:p> <urn:o>"))
+        .unwrap();
+    let label = line.split_whitespace().next().unwrap().to_string();
+    apply(
+        &s,
+        &format!("-{label} <urn:p> <urn:o> .\n+_:fresh <urn:p> <urn:o> ."),
+    );
+    let e = s.preview_merge("dev", "main", &unchanged).unwrap_err();
+    assert!(e.to_string().contains("differ by identity"), "{e}");
 }
 
 #[test]

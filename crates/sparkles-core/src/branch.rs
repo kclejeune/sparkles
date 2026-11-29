@@ -288,12 +288,19 @@ pub struct MergeOptions {
     /// Refuse with `not-fast-forward` unless the target holds exactly the merge base's
     /// quads, judged by stored quad identity, so that a relabelled blank node counts as
     /// a change. Unlike `ff_only` it accepts a target whose head is a later commit with
-    /// no net change, such as the merge commit an earlier fast-forward recorded. It
-    /// needs one real merge base. The quad counts of the two commits are compared
-    /// first, so a target of another size is refused before any change is read. The
-    /// changes of both sides are then read as stored keys, as for any merge, which holds
-    /// at most about the keys of the two chains' largest states since the commit they
-    /// share, added together. It cannot be combined with `squash` or `replay`.
+    /// no net change, such as the merge commit an earlier fast-forward recorded, and it
+    /// applies to a merge with nothing new to take too, which then answers up to date
+    /// only when the target is unchanged. It needs one real merge base, so several are
+    /// refused unless `base` names one. The proof is computed against the two heads the
+    /// merge read, and the commit then checks under the target's writer that its head
+    /// is still that one, retrying a moved head. The quad counts of the two commits are
+    /// compared first, so a target of another size is refused before any change is
+    /// read. Otherwise the changes of both chains since the commit they share are read
+    /// as stored keys, even for a merge with nothing new, which holds about the keys of
+    /// the two chains' largest states, added together. Where the change log supplies an
+    /// interval that the generations no longer hold, the read buffers one entry per
+    /// logged change of that interval, so a history with much churn costs memory in
+    /// proportion to it. It cannot be combined with `squash` or `replay`.
     pub require_unchanged_target: bool,
     /// apply the source's changes as one commit that records no second parent, so the
     /// target does not descend from the source afterwards
