@@ -2610,6 +2610,19 @@ mod classification {
                 let out = h.classify(&req, &c, &opts()).unwrap();
                 check(&out.classification, own, &format!("{what} {own}"));
             }
+            // the store keeps the count and a sample no larger than a report lists
+            let opened = h.open(&req, &opts()).unwrap();
+            let rules = opened.ontology.rule_triples(&opts()).unwrap();
+            assert_eq!(rules.count, RULES, "{own}");
+            assert_eq!(rules.sample.len(), listed, "{own}");
+            assert!(rules.sample.capacity() <= listed, "{own}");
+            assert!(
+                rules
+                    .sample
+                    .iter()
+                    .all(|i| opened.ontology.triples[*i].predicate.as_str() == body),
+                "{own}"
+            );
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("many.ttl");
             std::fs::write(

@@ -1516,7 +1516,9 @@ fn writes_rule_triple(ax: &Axiom) -> bool {
 /// the terminology that can hold one ([`writes_rule_triple`]) and counts those that are
 /// rule triples, as a read of the written triples would. The search, its written triples
 /// and the copies it keeps are charged to `work` and it checks the request's
-/// cancellation and deadline as it goes.
+/// cancellation and deadline as it goes. No measure of an axiom's size precedes its
+/// writing, so the triples of one axiom are charged as soon as they are written and
+/// before any is kept, and those not kept are released at once.
 pub(crate) fn file_rule_triples(
     o: &sparkles_owl::read::Ontology,
     opts: &QueryOptions,
@@ -1619,8 +1621,8 @@ pub(crate) fn stage_file_unmapped(
         .chain(&carried.triples)
         .take(UNMAPPED_LISTED)
         .map(triple_copy_bytes)
-        .sum::<u64>();
-    work.lock().grow(bytes * 2)
+        .fold(0u64, u64::saturating_add);
+    work.lock().grow(bytes.saturating_mul(2))
 }
 
 /// A tracker of the memory a classification of a file charges, under the budget of
