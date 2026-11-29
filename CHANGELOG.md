@@ -35,12 +35,12 @@ HermiT's taxonomy in every selection and marker mode tested.
 
 ### Rooted Eq looks up the partners of blocked equalities (item 1521)
 
-With equality blocking on and no self restriction or irreflexive role in the ontology, a rooted run now finds
-the partners of `x ≈ u` from the two query forms the blocking admits instead of scanning
-the stored clauses, in both premise orders. Outside a query context the scans are skipped,
+With equality blocking on and no self restriction or irreflexive role in the ontology, a
+rooted run now finds the partners of `x ≈ u` from the two query forms the blocking admits
+instead of scanning the stored clauses, in both premise orders. Outside a query context the scans are skipped,
 and in a query context `x ↦ u` reads only the class's unit. A new literal over x skips the
 stored equalities over x while no live clause holds `x ≈ f(u)`. An ontology with a self
-restriction keeps the full scans. Conclusions, work counts and taxonomies are unchanged on the
+restriction or an irreflexive role keeps the full scans. Conclusions, work counts and taxonomies are unchanged on the
 167 development inputs measured, and the partners Eq examined for `x ≈ u` fell from about
 1.65 million to 181,000. User-space instructions fell by up to 5.6% on the `shoi`
 fixtures. `SPARKLES_ROOTED_EQ_PRESCAN=0` restores the full scans. Debug builds check each

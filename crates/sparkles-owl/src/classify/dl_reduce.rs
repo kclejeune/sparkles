@@ -67,6 +67,8 @@ pub enum Plan {
     /// No reduction is needed, or the ontology is structurally ineligible or Horn-only.
     NotNeeded,
     /// Reduction was needed and structurally eligible, but declined by key/memory budget.
+    /// A data key whose values fall outside the supported fragment of item 1385, such as a
+    /// literal that does not parse or a restriction of the wrong polarity, declines here too.
     Declined,
     /// Reduction succeeded and produced rewritten axioms.
     Ready(Reduction),
@@ -3718,8 +3720,9 @@ fn factored_key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>
     Ok(true)
 }
 
-/// Marks the shared named values for each subject pair and joins its role marks
-/// to derive equality. Admit allocations and poll in each value loop and final key body.
+/// Marks the shared named values and the shared singleton data values of each subject
+/// pair, for object, data and mixed keys, and joins its marks to derive equality. Admit
+/// allocations and poll in each value loop and final key body.
 #[allow(clippy::too_many_arguments)]
 fn pair_key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     k: usize,

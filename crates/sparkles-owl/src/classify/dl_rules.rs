@@ -11005,6 +11005,7 @@ mod tests {
         ));
         assert_eq!(take_tautology_cuts(), 2);
         assert_eq!(run.root_work(), 0);
+        assert_eq!(run.work(), 0);
         assert_eq!(out.work, 0);
     }
 

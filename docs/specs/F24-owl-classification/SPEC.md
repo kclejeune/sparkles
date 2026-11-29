@@ -245,8 +245,8 @@ complements on the left or higher data cardinalities, which the Horn tier now de
 cover over the values of a property that gives different classes and a key over a checker
 property are reported as used in part, while a universal or maximum data restriction on
 the left is reported as left out. Item 768's data attempt takes the covers in unrooted
-Tier D runs without counting. The universals and maxima on the left are item 1388, and
-keys over checker properties and the rooted run are item 1385.
+Tier D runs without counting. The universals and maxima on the left are item 1388. Item
+1385 takes keys over checker properties and the data atoms of rooted runs without counting.
 On 26 of the wiring tests' ontologies HermiT 1.4.5
 gives 37 of the 38 answers that the tests pin, and it derives the subsumption whose cover
 a world reports as used in part. The other answer is a
@@ -296,9 +296,8 @@ together with the probe pass. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0
 off, compares the two paths.
 Universal, maximum and exact data restrictions on the left, `DisjointDataProperties`,
 datatype definitions outside OWL 2 EL and data assertions decline the attempt, as item 1388
-records. The
-rooted run's data and keys over data properties are item 1385, and runs that count are
-item 1386.
+records. Item 1385 takes data atoms and keys over data properties in rooted runs that
+do not count, and runs that count are item 1386.
 Among the twelve development files of the ORE 2015 DL sample that the item's design
 selected, two that already ran in Tier D become complete there. An uncommitted
 development build that preceded the commit of the attempt and its later changes to the
@@ -316,7 +315,7 @@ ore_ont_7639, ore_ont_13306 and ore_ont_15273, have functional or inverse functi
 object properties or maximum cardinalities, which Tier D without counting leaves out, so
 the Horn rules keep them. ore_ont_9904 and ore_ont_10321 have individuals, which only the
 rooted run takes. The thirteen Kepler16b OML probes are rooted
-and so stay with the Horn tier, as item 1385 follows.
+and stay with the Horn tier, as the Kepler results below describe.
 
 Item 1385 takes the datatype checker's clauses into uncounted rooted runs. Positive and
 negative data assertions restrict their named or anonymous subjects through singleton
@@ -6647,7 +6646,8 @@ head alternatives preserved. The atom travels through Succ and Pred as a unary m
 The run checks simple irreflexive properties through the diagonal rules when they are
 active. Other rooted runs take irreflexivity on simple roles and check loops at
 individuals and successor terms, including loops closed by a nominal or an equality.
-The restriction applies to inverses and subroles. Item 1385 follows data properties.
+The restriction applies to inverses and subroles. Item 1385 takes data properties in
+rooted runs without counting.
 Without counting, the run leaves out the functional, inverse-functional,
 asymmetric and disjoint properties and the number restrictions that need counting, as the
 rules above do. When one of them is Horn, the Horn rules take it in a run without the
@@ -7416,8 +7416,9 @@ A constructed worst case shows the other side of the tradeoff. One ground produc
 4,096 waiting choices contain none of each other took a median of 7.05 ms with pruning and
 0.40 ms without on Boat when each choice has one literal, and 844 ms against 1.74 ms when
 each holds a shared prefix of 64 to 127 literals and a literal of its own, since every
-subset test then scans the shorter prefix. With the context's own derivation the second
-shape took 770 ms against 7.35 ms. Its peak admitted memory was 10.5 MB against 6.9 MB.
+subset test then scans the shorter prefix, with peak admitted memory of 10.5 MB against
+6.9 MB. With the context's own derivation the second shape took 770 ms against 7.35 ms,
+with peak admitted memory of 13.0 MB against 12.7 MB.
 Only the deadline and cancellation limit that cost, since the comparisons count toward no
 work bound. The four configurations of the qualified set that the rules gained, q2001157
 and q2002027 on one and four threads with eager expansion, finish with HermiT's answers
@@ -8255,9 +8256,11 @@ in the Horn tier, the classifier agrees with HermiT on eleven of the thirteen pr
 covering disjointness from the closure, keys, asymmetry, universal restrictions, the
 closure's differences, functional object properties, a functional string property, two
 values of a functional `xsd:double` property and a string in an `xsd:boolean` range, as
-well as the two closed-world probes that HermiT finds consistent. Item 1385 reproduces these results over the axioms taken from the full closure.
-Its object functionality and irreflexivity still require items 1386 and 1326 before
-the rooted data attempt can take the full closure. The fallback misses a
+well as the two closed-world probes that HermiT finds consistent. With item 1385 the
+Horn fallback still gives these results, because the rooted data attempt does not yet
+take the full closure. Its object functionality still requires item 1386, and the
+closure has not been rechecked since item 1326 took irreflexive properties into rooted
+runs. The fallback misses a
 reflexive fact derived by a SWRL rule and an individual of an enumeration that differs
 from all of its members. Items 971 and 1551 track those two probes. The closed-world
 cardinality check, SWRL reader, undeclared disjointness members, large disjointness
