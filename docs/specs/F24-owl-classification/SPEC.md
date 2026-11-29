@@ -319,8 +319,8 @@ cover over the values of a property that gives different classes and a key over 
 property are reported as used in part, while a universal or maximum data restriction on
 the left is reported as left out. Item 768's data attempt takes the covers in unrooted
 Tier D runs without counting, and item 1388 takes the universals and maxima on the left
-there. Item 1385 takes keys over checker properties and the data atoms of rooted runs
-without counting.
+there. Item 1385 takes keys over checker properties and the data atoms of rooted runs,
+and item 1386 takes the data atoms into runs that count.
 On 26 of the wiring tests' ontologies HermiT 1.4.5
 gives 37 of the 38 answers that the tests pin, and it derives the subsumption whose cover
 a world reports as used in part. The other answer is a
@@ -371,8 +371,9 @@ off, compares the two paths.
 Universal, maximum and exact data restrictions on the left, `DisjointDataProperties`,
 datatype definitions outside OWL 2 EL and data assertions declined the attempt. Item 1388
 takes all of them but the data assertions in unrooted attempts. Item 1385 takes data atoms
-and keys over data properties in rooted runs that do not count, and rooted attempts do
-not take item 1388's constructs, which item 1599 follows. Runs that count are item 1386.
+and keys over data properties in rooted runs, rooted attempts do not take item 1388's
+constructs, which item 1599 follows, and item 1386 takes the data atoms into runs that
+count.
 Among the twelve development files of the ORE 2015 DL sample that the item's design
 selected, two that already ran in Tier D become complete there. An uncommitted
 development build that preceded the commit of the attempt and its later changes to the
@@ -404,8 +405,9 @@ under [the datatype checker](#the-datatype-checker). The key rewrite uses a fres
 property to connect named subjects and preserves the original object domain.
 
 On the ORE 2015 DL development files, ore_ont_9904 classifies completely and matches
-HermiT's consistency and taxonomy. ore_ont_10321 retains its object functionality in
-the Horn tier and also matches HermiT's answers. Counting with data is item 1386. On
+HermiT's consistency and taxonomy. Without counting, ore_ont_10321 retains its object
+functionality in the Horn tier and also matches HermiT's answers, and item 1386 classifies
+it completely with counting. On
 the thirteen Kepler16b probes, which also need object counting and irreflexivity, the
 fallback agrees with HermiT on the theory it takes for eleven probes. It proves nine
 inconsistent. For the two consistent probes and the enumeration and SWRL probes, the
@@ -507,6 +509,56 @@ change, the median classification time of ore_ont_11401 fell from about 8.2 to 8
 that of ore_ont_7525 from about 5.7 to 5.5 ms, lower in five of the six rounds, so the
 comparison counts as noise. The four `dl603` data fixtures whose default run is now a
 data attempt leave nothing out and give HermiT's taxonomy.
+
+Item 1386 takes the data attempt into runs that count. The probe, the rooted attempt and
+the rewriting of data keys no longer require a run without counting. A run that counts
+does not ask the filter that keeps uncounted runs on the Horn rules for functional and
+inverse functional object properties and maxima, since its Tier D takes them, and its
+attempt still declines as a whole when Tier D leaves any axiom out. When data attempts
+are active, counting detection also checks object cardinality restrictions in positive
+position inside `DataPropertyDomain` axioms. A data atom holds of one element, so the
+valid clauses of each component apply wherever the rules bring an element's facts
+together, including the successor that two equal successors become and a constant that an
+anonymous successor meets. The registered body atoms already included the qualifiers of
+at-most restrictions and at-most clauses, and a rooted run, whose positive atoms the
+bounded generator of item 1385 reads, makes no at-most clauses. The unrooted run that
+starts again without counting after a counting run passes its bound takes the data policy
+of a run without counting, as it takes that run's attempt policy. A rooted rerun without
+counting keeps the rooted Horn-share check tracked by item 1327, so its data attempt
+normalizes without counting and declines when Tier D leaves a counting axiom out,
+producing the same answer and coverage as an uncounted rooted run. An edit after a
+declined attempt keeps the pass without the attempt only when the declined pass matched
+the new run's effective counting and rooted permissions.
+
+With counting, the six ORE 2015 DL development files that item 768 named, ore_ont_1445,
+ore_ont_3231, ore_ont_7584, ore_ont_7639, ore_ont_13306 and ore_ont_15273, classify
+completely and give HermiT 1.4.5's taxonomies. Before the item they left 1, 5, 3, 2, 3
+and 63 axioms out, and ore_ont_13306 and ore_ont_15273 missed 15 and 5 of HermiT's
+subsumptions. With counting and the rooted option, ore_ont_10321 and ore_ont_9904
+classify completely and match HermiT. Across the 207 development files on four threads in
+the four-mode sweep, counting changes the answers of nine files and of no other, and
+counting with the rooted option changes eleven files: those nine plus ore_ont_10321 and
+ore_ont_9904. Beside the six named files, ore_ont_11401, ore_ont_12536 and ore_ont_7525
+become complete and match HermiT, where ore_ont_11401 and ore_ont_12536 missed 9 and 13
+subsumptions. No answer holds a subsumption that HermiT lacks, and without counting, both
+unrooted and rooted, every parsable file gives the answer it gave before, byte for byte.
+ore_ont_9881 does not parse in either version.
+
+The complete answers cost more. On one thread on a Boat worker, ore_ont_1445 takes about
+50 ms against 2.1 ms before, ore_ont_3231 about 110 ms against 2.0 ms, ore_ont_7584 about
+87 ms against 1.7 ms, ore_ont_12536 about 163 ms against 32 ms and ore_ont_15273 about
+34 ms against 4.0 ms, while the other newly complete files stay under 5 ms. ore_ont_9904
+with counting and the rooted option takes about 25 ms, matching its uncounted rooted run
+of 25.68 ms. Two files pay for an attempt that does not finish. The counting attempts of
+ore_ont_8273 and ore_ont_15993 pass the bound on the conclusions of a counting run at one
+thread and at four, and the runs then answer as before, in about 539 ms against 14 ms and
+199 ms against 0.7 ms. Items 1665 and 1666 follow these costs, and setting
+`Limits::tierd_data` to `false` turns the attempt off. On the Kepler16b closure and its
+thirteen probes, the rooted attempt with counting now starts and declines, because the
+closure's inverse properties beside its functional and inverse functional properties need
+the Nom rule of item 1283. Every probe keeps its answer, and the declined attempt adds a
+pass of about 1 to 3 ms. See the
+[classification results](../../benchmarks/el-classification/RESULTS.md#data-attempts-in-counting-classification).
 
 Item 1256 changes the invalidation of a run kept by the EL rules. It recomputed what
 every kept context takes from the index and read every subsumer of every context with
@@ -4653,10 +4705,10 @@ existential restriction they imply, which keeps ALCHI's models. The rules run wh
 axiom needs case analysis and the ontology has no individuals, data properties, or top
 and bottom properties. Otherwise the Horn rules
 take what they can, and the axioms that need case analysis stay left out and reported, as
-do nominals and property hierarchies that are not regular. A run without individuals or
-counting whose only obstacle is its data properties takes them as the datatype checker's
-atoms, with the valid clauses of each checker component. An uncounted rooted run
-can also take these clauses, as the [Outcome](#outcome) describes for items 768 and 1385. `Stats::tier` is `Disjunctive` for such a run, and
+do nominals and property hierarchies that are not regular. A run whose only obstacle is its
+data properties takes them as the datatype checker's atoms, with the valid clauses of each
+checker component, with counting or without it and in a rooted run, as the
+[Outcome](#outcome) describes for items 768, 1385 and 1386. `Stats::tier` is `Disjunctive` for such a run, and
 `Stats::clauses`, `dl_contexts`, `dl_stored`, `dl_tests` and `dl_testing` count its
 clauses, the contexts that held them, the clauses they stored, the candidate subsumers it
 tested and the time the tests took.
@@ -7496,8 +7548,8 @@ second one does the same for the theory rule's clauses. Phase 2 is item 972 with
 Horn tier's data atoms, checked against HermiT on the thirteen OML probes and compared
 before and after on the 222 non-held-out census files whose default run left out data
 axioms, with HermiT checking the consistency changes, as the Outcome above records. Phase 3 is item 768 for data atoms in unrooted Tier D runs
-without counting, with the census tool run on the 61 files before and after, and item 1385
-for the rooted run.
+without counting, with the census tool run on the 61 files before and after, item 1385
+for the rooted run and item 1386 for runs that count.
 
 #### Reduced automata of the disjunctive rules
 
@@ -7617,8 +7669,8 @@ constant as its own neighbour through the same diagonals, as
 The run checks simple irreflexive properties through the diagonal rules when they are
 active. Other rooted runs take irreflexivity on simple roles and check loops at
 individuals and successor terms, including loops closed by a nominal or an equality.
-The restriction applies to inverses and subroles. Item 1385 takes data properties in
-rooted runs without counting.
+The restriction applies to inverses and subroles. Items 1385 and 1386 take data
+properties in rooted runs, with counting or without it.
 Without counting, the run leaves out the functional, inverse-functional,
 asymmetric and disjoint properties and the number restrictions that need counting, as the
 rules above do. When one of them is Horn, the Horn rules take it in a run without the
@@ -9231,11 +9283,10 @@ in the Horn tier, the classifier agrees with HermiT on eleven of the thirteen pr
 covering disjointness from the closure, keys, asymmetry, universal restrictions, the
 closure's differences, functional object properties, a functional string property, two
 values of a functional `xsd:double` property and a string in an `xsd:boolean` range, as
-well as the two closed-world probes that HermiT finds consistent. With item 1385 the
-Horn fallback still gives these results, because the rooted data attempt does not yet
-take the full closure. Its object functionality still requires item 1386, and the
-closure has not been rechecked since item 1326 took irreflexive properties into rooted
-runs. The fallback misses a
+well as the two closed-world probes that HermiT finds consistent. With items 1385 and 1386 the
+Horn fallback still gives these results. With counting, the rooted data attempt now starts
+on the closure and declines, because its inverse properties beside functional and inverse
+functional properties need the Nom rule of item 1283. The fallback misses a
 reflexive fact derived by a SWRL rule and an individual of an enumeration that differs
 from all of its members. Items 971 and 1551 track those two probes. The closed-world
 cardinality check, SWRL reader, undeclared disjointness members, large disjointness

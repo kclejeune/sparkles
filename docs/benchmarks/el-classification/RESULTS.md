@@ -82,6 +82,76 @@ comparison on `atlas`. `ore_ont_6485` stays above item 896's bound of twice the 
 counting under an exception that the maintainer granted for its complete taxonomy, and
 item 1606 follows that cost.
 
+## Data attempts in counting classification
+
+The item 1386 development measurements use release `el_classify` binaries built with
+Rust 1.99.1 and Boxington 1.29.1 on Boat worker `bx_ddthxzdc` (8 vCPU, 15 GiB RAM).
+Boat timings are approximate development measurements and do not replace a quiet
+Intel comparison. The baseline is commit `9390dcc5`. The signed implementation build
+is commit `da792f32`, and an earlier pre-signing working-tree build (`tip1`) produced
+the initial two-mode four-thread sweep. All runs use only the ORE 2015 DL development
+corpus (207 files, of which `ore_ont_9881` fails to parse in every arm, leaving 206
+parsable files) and the Kepler16b closure with its thirteen probes.
+
+On one thread with three classifications per process and arms interleaved per input
+and mode, the signed build `da792f32` compares against `9390dcc5` on the newly
+complete and bound-overrun files as follows. Every newly complete answer matches
+HermiT 1.4.5.519 with zero missing pairs, zero extra pairs and zero unsatisfiable
+class differences.
+
+| File | Mode | Outside (`9390dcc5` to `da792f32`) | Base median ms | Tip median ms | HermiT 1.4.5.519 parity |
+|---|---|---:|---:|---:|---|
+| `ore_ont_1445` | `count` | 1 to 0 | 2.08 | 50.14 | Exact match, complete |
+| `ore_ont_3231` | `count` | 5 to 0 | 1.97 | 110.15 | Exact match, complete |
+| `ore_ont_7584` | `count` | 3 to 0 | 1.70 | 86.87 | Exact match, complete |
+| `ore_ont_7639` | `count` | 2 to 0 | 0.18 | 0.48 | Exact match, complete |
+| `ore_ont_13306` | `count` | 3 to 0 | 0.27 | 0.58 | Exact match, 15 missing recovered |
+| `ore_ont_15273` | `count` | 63 to 0 | 4.00 | 34.08 | Exact match, 5 missing recovered |
+| `ore_ont_11401` | `count` | 15 to 0 | 0.50 | 4.51 | Exact match, 9 missing recovered |
+| `ore_ont_12536` | `count` | 7 to 0 | 32.21 | 162.77 | Exact match, 13 missing recovered |
+| `ore_ont_7525` | `count` | 12 to 0 | 0.72 | 4.13 | Exact match, complete |
+| `ore_ont_10321` | `count-rooted` | 1 to 0 | 0.25 | 0.79 | Exact match, complete |
+| `ore_ont_9904` | `count-rooted` | 6 to 0 | 0.50 | 25.00 | Exact match, complete |
+| `ore_ont_8273` | `count` | 51 to 51 | 13.69 | 538.91 | Unchanged answer after counting bound |
+| `ore_ont_15993` | `count` | 43 to 43 | 0.74 | 199.32 | Unchanged answer after counting bound |
+
+In the same one-thread run, `ore_ont_9904` without counting and with the rooted
+option took 25.64 ms at `9390dcc5` and 25.68 ms at `da792f32`, and all 56 Kepler16b
+rows across the closure and thirteen probes kept their answers, with rooted counting
+attempts declining for item 1283's Nom rule and adding about 1 to 3 ms. With
+`--counting --no-number-order` on `da792f32` at one thread, `ore_ont_7639`,
+`ore_ont_13306`, `ore_ont_15273`, `ore_ont_11401` and `ore_ont_7525` still finish
+completely with HermiT's taxonomy, while `ore_ont_1445`, `ore_ont_3231`,
+`ore_ont_7584` and `ore_ont_12536` pass the counting bound in 364 to 506 ms and fall
+back with zero extra pairs.
+
+Two four-thread development sweeps (one classification per process, arms interleaved)
+cover all 206 parsable ORE 2015 DL development files. The initial two-mode sweep
+compared `9390dcc5` against the interim build `tip1` in `nocount` and `count`,
+finding 206 byte-identical taxonomies without counting and nine newly complete
+HermiT-exact files plus the two counting-bound overruns with counting. The signed
+four-mode sweep compared `9390dcc5` against `da792f32` across `nocount`,
+`nocount-rooted`, `count` and `count-rooted`:
+
+| Mode (4 threads, `9390dcc5` vs `da792f32`) | Byte-equal taxonomies | Changed to complete | HermiT 1.4.5.519 exact matches | Extra pairs |
+|---|---:|---:|---:|---:|
+| `nocount` | 206 / 206 | 0 | Unchanged | 0 |
+| `nocount-rooted` | 206 / 206 | 0 | Unchanged | 0 |
+| `count` | 197 / 206 | 9 | 9 / 9 | 0 |
+| `count-rooted` | 195 / 206 | 11 | 11 / 11 | 0 |
+
+The eleven newly complete files in `count-rooted` are the nine `count` files plus
+`ore_ont_10321` and `ore_ont_9904`. Across the four-thread `count` runs on `da792f32`,
+eight data-attempt files exceed twice their uncounted four-thread time (`ore_ont_1445`,
+`ore_ont_3231`, `ore_ont_7584`, `ore_ont_12536`, `ore_ont_13306`, `ore_ont_15273`,
+`ore_ont_8273` and `ore_ont_15993`). In `count-rooted`, three files pass the counting
+bound (`ore_ont_8273`, `ore_ont_15993` and `ore_ont_11895`), seven pass the rooted
+bound (`ore_ont_10594`, `ore_ont_10888`, `ore_ont_14767`, `ore_ont_16289`,
+`ore_ont_1823`, `ore_ont_3789` and `ore_ont_9002`), and two decline (`ore_ont_10409`
+and `ore_ont_1685`), all returning byte-identical taxonomies and unchanged coverage.
+Roadmap items 1665 and 1666 track recovery and quiet Intel confirmation for the
+counting default of item 896.
+
 ## Rooted maximal literal selection
 
 The item 1524 development comparison uses the release `el_classify` example

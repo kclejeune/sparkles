@@ -290,12 +290,12 @@ pub fn may_accept_data(ax: &AxiomKind, rooted: bool) -> bool {
     }
 }
 
-/// [`eligible`] for a run without counting whose data properties are all the
-/// datatype checker's (roadmap item 768). The data properties, their functionality and
-/// the checker atoms are allowed, and the top and bottom data properties are not. With
-/// `probe`, the run's data properties may still be the EL lattice's, as in the run that
-/// asks whether to start again with every component on the checker, so the lattice's
-/// data restrictions, ranges and values are allowed too.
+/// [`eligible`] for a run, rooted or not and with counting or without it, whose data
+/// properties are all the datatype checker's (roadmap items 768, 1385 and 1386). The data
+/// properties, their functionality and the checker atoms are allowed, and the top and
+/// bottom data properties are not. With `probe`, the run's data properties may still be
+/// the EL lattice's, as in the run that asks whether to start again with every component
+/// on the checker, so the lattice's data restrictions, ranges and values are allowed too.
 pub fn eligible_data(it: &Interner, ax: &Axioms, rooted: bool, probe: bool) -> bool {
     let checker = |d: &DataProperty| probe || it.dt_checker(d);
     (rooted || it.individuals.is_empty())
@@ -851,10 +851,15 @@ pub(super) fn axiom_counts(
     rooted: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<bool, Halt> {
-    axiom_counts_in(ax, rooted, &mut Ticks { visited: 0, stop })
+    axiom_counts_in(ax, rooted, false, &mut Ticks { visited: 0, stop })
 }
 
-fn axiom_counts_in(ax: &AxiomKind, rooted: bool, t: &mut Ticks<'_>) -> Result<bool, Halt> {
+fn axiom_counts_in(
+    ax: &AxiomKind,
+    rooted: bool,
+    data: bool,
+    t: &mut Ticks<'_>,
+) -> Result<bool, Halt> {
     use AxiomKind as K;
     t.tick()?;
     Ok(match ax {
@@ -875,6 +880,7 @@ fn axiom_counts_in(ax: &AxiomKind, rooted: bool, t: &mut Ticks<'_>) -> Result<bo
         K::ObjectPropertyDomain(_, c) | K::ObjectPropertyRange(_, c) => {
             needs_counting(c, true, rooted, t)?
         }
+        K::DataPropertyDomain(_, c) => data && needs_counting(c, true, rooted, t)?,
         K::ClassAssertion(c, _) => rooted && needs_counting(c, true, rooted, t)?,
         // disjoint and asymmetric roles read the role literals of successor terms (DL9)
         K::FunctionalObjectProperty(_)
@@ -888,6 +894,7 @@ fn axiom_counts_in(ax: &AxiomKind, rooted: bool, t: &mut Ticks<'_>) -> Result<bo
 /// Whether any of `axioms` needs counting, by [`axiom_counts`], with one count of visited
 /// nodes across the axioms, so `stop` is called every [`COUNTING_POLL_STEP`] nodes and
 /// axioms.
+#[cfg(test)]
 pub(super) fn any_counts<'a>(
     axioms: impl IntoIterator<Item = &'a AxiomKind>,
     rooted: bool,
@@ -895,7 +902,7 @@ pub(super) fn any_counts<'a>(
 ) -> Result<bool, Halt> {
     let mut t = Ticks { visited: 0, stop };
     for k in axioms {
-        if axiom_counts_in(k, rooted, &mut t)? {
+        if axiom_counts_in(k, rooted, false, &mut t)? {
             return Ok(true);
         }
     }
@@ -3291,7 +3298,7 @@ fn normalize_within(
                 probe_axioms += 1;
                 emit_per_holder_phase(PerHolderPhase::CountingProbe(probe_axioms));
             }
-            if axiom_counts_in(k, rooted, &mut ticks)? {
+            if axiom_counts_in(k, rooted, allowed.data, &mut ticks)? {
                 found = true;
                 break;
             }

@@ -3626,3 +3626,54 @@ fn dtix_align_polls_inside_single_large_checker_component() {
     );
     assert_eq!(cpolls.load(Ordering::Relaxed), cancel_at + 1);
 }
+
+#[test]
+fn rooted_counting_data_keys_meet_a_functional_object_property() {
+    // item 1386: the rewriting of data keys and the rooted data attempt in a run that
+    // counts, where a's r-successor is c only through the functional property
+    let base = r#"
+        SubClassOf(:X ObjectUnionOf(:Y :Z))
+        HasKey(:K () (:d))
+        ClassAssertion(:K :a)
+        ClassAssertion(:K :b)
+        DifferentIndividuals(:a :b)
+        DataPropertyAssertion(:d :a "1"^^xsd:int)
+        FunctionalObjectProperty(:r)
+        ObjectPropertyAssertion(:r :a :c)
+        ClassAssertion(ObjectSomeValuesFrom(:r :W) :a)
+    "#;
+    for (extra, consistent) in [
+        (r#"DataPropertyAssertion(:d :b "2.0"^^xsd:decimal)"#, true),
+        (r#"DataPropertyAssertion(:d :b "1.0"^^xsd:decimal)"#, false),
+        (
+            r#"DataPropertyAssertion(:d :b "2.0"^^xsd:decimal) ClassAssertion(ObjectComplementOf(:W) :c)"#,
+            false,
+        ),
+    ] {
+        let ax = axioms(&format!("{base} {extra}"));
+        let refs: Vec<_> = ax.iter().collect();
+        for threads in [1, 4] {
+            let mut sat = Saturation::new();
+            let out = sat
+                .classify(
+                    &refs,
+                    None,
+                    &Limits {
+                        threads,
+                        rooted: true,
+                        counting: true,
+                        tierd_data: true,
+                        ..Limits::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                sat.reduced && sat.dl_rooted && sat.dl_data_last && sat.dl_counted,
+                "{extra}: {:?}",
+                sat.dl_data_why
+            );
+            assert!(out.complete, "{extra}: {:?}", sat.excluded());
+            assert_eq!(out.consistent, consistent, "{extra}");
+        }
+    }
+}

@@ -957,10 +957,11 @@ pub struct Limits {
     /// `SPARKLES_ROOTED_EQ_SPLIT=1` turns it on).
     #[doc(hidden)]
     pub rooted_eq_split: bool,
-    /// whether a run that counts no axiom, which Tier D refuses only for its data
-    /// properties, or whose Tier D would leave out axioms for their data restrictions,
-    /// starts again with every data component on the datatype checker (roadmap item 768,
-    /// default on; `SPARKLES_TIERD_DATA=0` turns it off).
+    /// whether a run, rooted or not and with counting or without it, that Tier D refuses
+    /// only for its data properties, or whose Tier D would leave out axioms for their data
+    /// restrictions, starts again with every data component on the datatype checker
+    /// (roadmap items 768, 1385 and 1386, default on; `SPARKLES_TIERD_DATA=0` turns it
+    /// off).
     #[doc(hidden)]
     pub tierd_data: bool,
     /// whether a run that counts without the root orders its number restrictions by
@@ -2206,8 +2207,8 @@ pub struct Saturation {
     /// gives them too, until [`Saturation::run`] plans the rewriting again (roadmap
     /// item 1286)
     horn_share: bool,
-    /// how the current pass of [`Saturation::run`] treats the data of an unrooted run
-    /// without counting (roadmap item 768)
+    /// how the current pass of [`Saturation::run`] treats the data of a run, rooted or
+    /// not and with counting or without it (roadmap items 768, 1385 and 1386)
     dl_data: DataMode,
     /// the pass that a build asks [`Saturation::run`] to start: an attempt with every data
     /// component on the checker, or the run without it after an attempt declined
@@ -2234,6 +2235,13 @@ pub struct Saturation {
     /// whether the current pass is an attempt that starts without a probe, to keep the
     /// contexts of the last attempt
     dl_data_direct: bool,
+    /// whether the pass that [`Saturation::dl_data_declined`] records counted, since a
+    /// decline without counting says nothing of an attempt that counts (roadmap item 1386)
+    dl_data_declined_counting: bool,
+    /// whether the pass that [`Saturation::dl_data_declined`] records allowed rooted
+    /// classification, since an unrooted decline says nothing of a rooted attempt
+    /// (roadmap item 1386)
+    dl_data_declined_rooted: bool,
     /// in tests, the data attempt reads every atom as a body atom
     #[cfg(test)]
     dl_data_all_body: bool,
@@ -4558,9 +4566,9 @@ thread_local! {
     static DEFS_VIEW: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 
-/// How a pass of [`Saturation::run`] treats the data of a run without counting
-/// whose axioms outside OWL 2 EL Tier D would take but for its data properties (roadmap
-/// item 768, F24 "The disjunctive rules").
+/// How a pass of [`Saturation::run`] treats the data of a run whose axioms outside OWL 2
+/// EL Tier D would take but for its data properties (roadmap items 768, 1385 and 1386,
+/// F24 "The disjunctive rules").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DataMode {
     /// the first pass, which builds as before and asks for an attempt when the run's
@@ -4640,6 +4648,8 @@ impl Saturation {
             dl_data_cause: DeclineCause::Other,
             dl_data_kept: false,
             dl_data_direct: false,
+            dl_data_declined_counting: false,
+            dl_data_declined_rooted: false,
             #[cfg(test)]
             dl_data_all_body: false,
             #[cfg(test)]
@@ -9777,6 +9787,10 @@ impl Saturation {
         // without the option does and leaves the axioms with individuals out (roadmap
         // items 1265 and 1281).
         let allow_rooted = limits.rooted && !self.no_rooted;
+        // Whether Tier D counts in this run. The run that starts again without counting
+        // after a counting run passed its bound takes the data policy of a run without
+        // counting, as it takes its attempt policy (roadmap items 1386 and 1395).
+        let counts = limits.counting && !self.no_counting;
         #[cfg(test)]
         let probe_on = !self.dl_data_no_probe;
         #[cfg(not(test))]
@@ -9920,10 +9934,12 @@ impl Saturation {
         // An attempt that starts without a probe, to keep the last attempt's contexts,
         // declines where a probe would not have asked for it, so that it answers as a
         // fresh run: on an axiom that Tier D may leave out and the Horn rules take, which an
-        // added axiom may be. A rooted attempt keeps the Horn share as the probe does. The
-        // edit leaves the rest of the probe's tests as they were (roadmap item 1387).
+        // added axiom may be. A rooted attempt or a counting attempt keeps the Horn share
+        // as the probe does. The edit leaves the rest of the probe's tests as they were
+        // (roadmap items 1386 and 1387).
         if data_attempt
             && !rooted
+            && !counts
             && self.dl_data_direct
             && horn_share::refuses_unrooted(&candidates, &self.interner, &ax, &stop)
                 .map_err(halt)?
@@ -9942,16 +9958,8 @@ impl Saturation {
             );
         }
         if (!tier_d || data_candidates) && has_data {
-            // A run that may count but has no axiom that needs counting is a run without
-            // counting, so it keeps the attempt (roadmap item 896).
-            let counts = limits.counting
-                && !self.no_counting
-                && dl_norm::any_counts(candidates.iter().copied(), rooted_data, &stop)
-                    .map_err(halt)?;
             // the refusal, and whether it read what the interner holds
-            let (refused, read_interner) = if counts {
-                (Some("counting"), false)
-            } else if !rooted_data && !self.disj_allowed_data(&ax) {
+            let (refused, read_interner) = if !rooted_data && !self.disj_allowed_data(&ax) {
                 (
                     Some("individuals, functional object properties or top properties"),
                     true,
@@ -9961,9 +9969,14 @@ impl Saturation {
             } else if !dl_norm::eligible_data(&self.interner, &ax, rooted_data, true) {
                 (Some("the EL part"), true)
             } else if !rooted_data
+                && !counts
                 && horn_share::refuses_unrooted(&candidates, &self.interner, &ax, &stop)
                     .map_err(halt)?
             {
+                // A run that counts takes what the filter refuses for, functional and
+                // inverse functional object properties and maxima among them, and its
+                // attempt declines as a whole when Tier D leaves any axiom out (roadmap
+                // item 1386).
                 (
                     Some("the Horn rules take an axiom that Tier D leaves out"),
                     false,
@@ -9995,8 +10008,14 @@ impl Saturation {
                     || (!ax.functional.iter().any(|&r| {
                         !matches!(self.interner.roles[r as usize], index::RoleName::Data(_))
                     }) && ax.reflexive.is_empty()
-                        && !horn_share::refuses_unrooted(&candidates, &self.interner, &ax, &stop)
-                            .map_err(halt)?))
+                        && (counts
+                            || !horn_share::refuses_unrooted(
+                                &candidates,
+                                &self.interner,
+                                &ax,
+                                &stop,
+                            )
+                            .map_err(halt)?)))
             {
                 if tierd_data_diag() {
                     eprintln!("tierd-data: the probe starts again over a new interner");
@@ -10054,9 +10073,7 @@ impl Saturation {
                 limits.max_memory,
                 &stop,
                 dl_norm::Allowed {
-                    // the probe asks for a data attempt only without an axiom that
-                    // counts, and the attempt keeps to that
-                    counting: limits.counting && !self.no_counting && !data_attempt,
+                    counting: counts,
                     rooted,
                     order: limits.number_order,
                     per_holder: !self.no_per_holder,
@@ -10623,7 +10640,7 @@ impl Saturation {
                 plan_base,
                 &mut || poll(limits),
                 &mut plan_admit,
-                limits.tierd_data && !limits.counting,
+                limits.tierd_data,
             ) {
                 Ok(p) => {
                     #[cfg(test)]
@@ -10879,12 +10896,15 @@ impl Saturation {
         // them and is no candidate of Tier D. A removed axiom may be the cause, even one
         // inside OWL 2 EL, which the normalization can use in part when it nests too
         // deeply, so an edit that removes any axiom probes again.
-        //
         // A decline in the clauses of a component is caused by the data axioms alone, so an
         // edit whose axioms are all neutral to the tier, and so name no data, cannot remove
         // it, whether it adds or removes them (roadmap item 1387).
+        let counts = limits.counting && !self.no_counting;
+        let allow_rooted = limits.rooted && !self.no_rooted;
         let cause = std::mem::replace(&mut self.dl_data_cause, DeclineCause::Other);
         if std::mem::take(&mut self.dl_data_declined)
+            && self.dl_data_declined_counting == counts
+            && self.dl_data_declined_rooted == allow_rooted
             && changes.as_ref().is_some_and(|c| match cause {
                 DeclineCause::Component => c.added.iter().chain(c.removed).all(|k| tier_neutral(k)),
                 DeclineCause::Other => {
@@ -10938,6 +10958,8 @@ impl Saturation {
                         self.dl_data_last = true;
                     }
                     self.dl_data_declined = self.dl_data == DataMode::Off;
+                    self.dl_data_declined_counting = counts;
+                    self.dl_data_declined_rooted = allow_rooted;
                     self.dl_data = DataMode::Probe;
                     r.2.peak_memory = r.2.peak_memory.max(discarded_peak);
                     return Ok(r);
