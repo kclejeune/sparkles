@@ -1041,7 +1041,14 @@ const LAZY_STRIDE: u32 = 16;
 /// start the helpers hundreds of microseconds late (roadmap item 720), while a look after
 /// every activation costs a small saturation of fast ones a clock read each (roadmap item
 /// 819). The worker therefore looks again after about a quarter of the remaining wait at
-/// the rate of its activations so far, and after at most [`LAZY_STRIDE`] activations.
+/// the rate of the activations since its last look, and after at most [`LAZY_STRIDE`]
+/// activations.
+///
+/// The rate since the last look, not the rate since the start, sets the next stride, so a
+/// run of slow activations after many fast ones shortens the stride at the next look. The
+/// stride in force when the activations slow down, and the one after it, still come from
+/// a faster rate, so a wait whose activations slow down within its last two strides can
+/// end up to [`LAZY_STRIDE`] of the slower activations late.
 struct LazyClock {
     began: Instant,
     wait: Duration,
@@ -1049,6 +1056,8 @@ struct LazyClock {
     done: u32,
     /// the activation after which the worker looks at the clock
     next: u32,
+    /// the activations and the time since `began` at the last look
+    looked: (u32, Duration),
 }
 
 impl LazyClock {
@@ -1058,20 +1067,30 @@ impl LazyClock {
             wait,
             done: 0,
             next: 1,
+            looked: (0, Duration::ZERO),
         }
     }
 
     /// Counts an activation and tells whether the wait is over.
     fn due(&mut self) -> bool {
+        let began = self.began;
+        self.tick(|| began.elapsed())
+    }
+
+    /// [`LazyClock::due`] with `spent` for the time since `began`, which the tests drive.
+    #[inline]
+    fn tick(&mut self, spent: impl FnOnce() -> Duration) -> bool {
         self.done = self.done.saturating_add(1);
         if self.done < self.next {
             return false;
         }
-        let spent = self.began.elapsed();
+        let spent = spent();
         if spent >= self.wait {
             return true;
         }
-        let each = spent.as_nanos() / u128::from(self.done);
+        let (at, then) = self.looked;
+        self.looked = (self.done, spent);
+        let each = spent.saturating_sub(then).as_nanos() / u128::from((self.done - at).max(1));
         let left = (self.wait - spent).as_nanos();
         let stride = left
             .checked_div(each.saturating_mul(4))
@@ -1085,67 +1104,105 @@ impl LazyClock {
 mod lazy_clock_tests {
     use super::*;
 
-    /// Busy-waits for `d`, which stands for an activation.
-    fn spin(d: Duration) {
-        let t = Instant::now();
-        while t.elapsed() < d {
-            std::hint::spin_loop();
+    /// Runs a clock of `wait` on activations that take `pace(i)` each, the first being
+    /// `i = 0`, on a simulated clock, and returns the time when it came due, the
+    /// activations it took and the looks at the clock.
+    fn run(wait: Duration, pace: impl Fn(u32) -> Duration) -> (Duration, u32, u32) {
+        let mut c = LazyClock::new(wait);
+        let mut now = Duration::ZERO;
+        let mut looks = 0;
+        for i in 0.. {
+            now += pace(i);
+            let due = c.tick(|| {
+                looks += 1;
+                now
+            });
+            assert!(c.next - c.done <= LAZY_STRIDE);
+            if due {
+                return (now, i + 1, looks);
+            }
+            assert!(i < 10_000_000, "the clock never came due");
         }
+        unreachable!()
     }
 
     #[test]
     fn no_wait_is_due_after_the_first_activation() {
         let mut c = LazyClock::new(Duration::ZERO);
         assert!(c.due());
+        assert_eq!(
+            run(Duration::ZERO, |_| Duration::from_micros(1)),
+            (Duration::from_micros(1), 1, 1)
+        );
     }
 
-    /// Fast activations make the worker look at the clock at most every [`LAZY_STRIDE`]
-    /// activations, and never more than that many activations after the wait ends.
+    /// Fast activations at a steady pace make the worker look at the clock about every
+    /// [`LAZY_STRIDE`] activations, and it comes due at the activation that ends the wait.
     #[test]
-    fn fast_activations_look_every_stride_and_end_soon_after_the_wait() {
+    fn fast_activations_look_every_stride_and_end_with_the_wait() {
         let wait = Duration::from_millis(20);
-        let mut c = LazyClock::new(wait);
-        let mut acts = 0u32;
-        let mut over = None;
-        while !c.due() {
-            acts += 1;
-            assert!(c.next - c.done <= LAZY_STRIDE);
-            if over.is_none() && c.began.elapsed() >= wait {
-                over = Some(acts);
-            }
-            spin(Duration::from_micros(1));
-            assert!(acts < 1_000_000, "the clock never came due");
-        }
-        assert!(c.began.elapsed() >= wait);
-        if let Some(at) = over {
-            assert!(
-                acts - at <= LAZY_STRIDE,
-                "{} activations past the wait",
-                acts - at
-            );
-        }
-        // a microsecond per activation against a wait of 20 ms gives the longest stride
-        // for most of the wait
-        assert!(acts > 100);
+        let each = Duration::from_micros(1);
+        let (at, acts, looks) = run(wait, |_| each);
+        assert!(at >= wait && at - wait < each, "due at {at:?}");
+        assert_eq!(acts, 20_000);
+        assert!(looks < acts / 8, "{looks} looks in {acts} activations");
     }
 
     /// Slow activations, such as those of the Horn and disjunctive rules, make the worker
-    /// look after every activation once little of the wait is left.
+    /// look after each one once little of the wait is left.
     #[test]
     fn slow_activations_look_after_each_one() {
         let wait = Duration::from_millis(5);
-        let mut c = LazyClock::new(wait);
-        let mut acts = 0;
-        loop {
-            spin(Duration::from_micros(800));
-            acts += 1;
-            if c.due() {
-                break;
+        let each = Duration::from_micros(800);
+        let (at, acts, looks) = run(wait, |_| each);
+        assert!(at >= wait && at - wait < each, "due at {at:?}");
+        assert_eq!((acts, looks), (7, 7));
+    }
+
+    /// Slow activations after many fast ones shorten the stride from the next look, so
+    /// the worker comes due within one slow activation of the wait. A stride from the
+    /// rate since the start would stay at [`LAZY_STRIDE`] past the wait, since the fast
+    /// activations keep that rate low.
+    #[test]
+    fn slow_activations_after_fast_ones_end_with_the_wait() {
+        let wait = Duration::from_millis(10);
+        let slow = Duration::from_micros(200);
+        let (at, _, _) = run(wait, |i| {
+            if i < 2000 {
+                Duration::from_micros(1)
+            } else {
+                slow
             }
-            assert_eq!(c.next, c.done + 1, "a look after every activation");
-            assert!(acts < 100, "the clock never came due");
+        });
+        assert!(
+            at >= wait && at - wait < slow,
+            "due {:?} after the wait",
+            at - wait
+        );
+    }
+
+    /// A slowdown within the last strides of the wait can make the worker come due at
+    /// most [`LAZY_STRIDE`] slow activations late, the bound that the doc comment of
+    /// [`LazyClock`] states.
+    #[test]
+    fn a_late_slowdown_ends_at_most_a_stride_late() {
+        let wait = Duration::from_millis(1);
+        let slow = Duration::from_micros(200);
+        for from in (900..1000).step_by(7) {
+            let (at, _, _) = run(wait, |i| {
+                if i < from {
+                    Duration::from_micros(1)
+                } else {
+                    slow
+                }
+            });
+            assert!(at >= wait, "from {from}");
+            assert!(
+                at - wait <= slow * LAZY_STRIDE,
+                "from {from}: due {:?} after the wait",
+                at - wait
+            );
         }
-        assert!(c.began.elapsed() < wait + Duration::from_millis(50));
     }
 }
 
