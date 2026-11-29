@@ -10346,7 +10346,17 @@ pub(super) mod tests {
             set.sort_unstable();
         }
         s.ax.dl = Some(Box::new(std::mem::take(&mut s.dl)));
-        let ix = Index::build(&s.ax, &mut s.it, None, &|| false).unwrap();
+        let mut ix = Index::build(&s.ax, &mut s.it, None, &|| false).unwrap();
+        // the counting dispatch tables, which the classifier builds once a table is long
+        // (items 1520 and 1535)
+        if let Some(dx) = ix.dl.as_mut()
+            && dx.needs_counting_rules()
+        {
+            let budget =
+                super::super::numeric::Budget::new(&super::super::Limits::default(), 0, None);
+            dx.build_counting_rules(&ix.roles, &budget).unwrap();
+        }
+        let ix = ix;
         let ctx: Contexts = (0..s.it.nodes.len()).map(|_| OnceLock::new()).collect();
         let bounds = test_bounds(&run);
         let seeds = seed(&ix, &mut s.it);
@@ -12875,9 +12885,15 @@ pub(super) mod tests {
     /// The premises of the maximum over the ground holder t, with the diagonal premise
     /// conditioned on P(x), less the one at `last`, which arrives after the others are
     /// processed. Returns the holder and its neighbour.
-    fn ground_self_count(at_successor: bool, last: usize) -> (Done, RTerm, RTerm, Ex, Ex) {
+    /// `pad` unrelated maxima follow the maximum of H, so that a long table reads its rows
+    /// through the rooted dispatch of item 1535.
+    fn ground_self_count(
+        at_successor: bool,
+        last: usize,
+        pad: usize,
+    ) -> (Done, RTerm, RTerm, Ex, Ex) {
         let SelfSig {
-            s,
+            mut s,
             u,
             v,
             h,
@@ -12888,6 +12904,11 @@ pub(super) mod tests {
             qualified,
             e,
         } = self_sig();
+        for i in 0..pad {
+            let (g, f) = (s.class(&format!("G{i}")), s.class(&format!("F{i}")));
+            let r = s.role(&format!("r{i}"));
+            s.dl.atmost.push((g, 1, r, f));
+        }
         let mut held = None;
         let done = saturate_seeded(s, None, |ix, _| {
             let u = c(u, ix);
@@ -12915,9 +12936,24 @@ pub(super) mod tests {
 
     #[test]
     fn a_ground_holder_counts_itself_in_every_arrival_order() {
+        ground_holder_counts_itself(0);
+    }
+
+    /// The rooted dispatch reads a ground atom premise's maximum rows by holder, and a
+    /// self-count atom meets its rows through their diagonals, so it reads the table whole
+    /// (items 1450 and 1535).
+    #[test]
+    fn a_ground_holder_counts_itself_beside_a_long_maximum_table() {
+        let _ = super::count::dispatch_probe::take();
+        ground_holder_counts_itself(super::super::dl_rules::ROOTED_DISPATCH_ROWS);
+        let [lookups, _, _] = super::count::dispatch_probe::take();
+        assert!(lookups > 0, "no rooted lookup used a table");
+    }
+
+    fn ground_holder_counts_itself(pad: usize) {
         for at_successor in [false, true] {
             for last in 0..5 {
-                let (done, t, n, p, qualified) = ground_self_count(at_successor, last);
+                let (done, t, n, p, qualified) = ground_self_count(at_successor, last, pad);
                 let inv = inv_of(&done.ix, dix(&done.ix));
                 let merge = XLit::Eq(t, n).canon(inv);
                 let condition = vec![XLit::Atom(p, RTerm::X)];

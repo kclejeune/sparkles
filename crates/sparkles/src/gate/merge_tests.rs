@@ -484,7 +484,9 @@ fn a_run_is_stale_once_its_stored_query_is_gone() {
     let current = crate::stored::Catalog::open(ds.store().root()).unwrap();
     let mut stale = super::merge::Staleness::new(&snap, Some(&current), None, None);
     assert!(stale.of(&records[0]).unwrap().is_empty());
-    current.delete("bad", None).unwrap();
+    current
+        .delete("bad", None, crate::stored::Viewer::TRUSTED)
+        .unwrap();
     let gone = crate::stored::Catalog::open(ds.store().root()).unwrap();
     let mut stale = super::merge::Staleness::new(&snap, Some(&gone), None, None);
     assert_eq!(stale.of(&records[0]).unwrap(), vec![CHECK.to_string()]);
@@ -859,7 +861,9 @@ fn an_unjudged_report_is_charged_against_the_gate_budget() {
 
 /// The record a gate admits under its report budget is read back by a page of run
 /// history within the same budget: the gate charges the whole record, the report and
-/// the input digests it repeats, as the page charges it (C31).
+/// the input digests it repeats, as the page charges it (C31). Its checks are SHACL
+/// checks, which run only in a build with the `shacl` feature.
+#[cfg(feature = "shacl")]
 #[test]
 fn a_record_the_gate_admits_fits_the_history_budget() {
     use sparkles_core::guard::{GateOptions, GateRecordContext, MergeGate};

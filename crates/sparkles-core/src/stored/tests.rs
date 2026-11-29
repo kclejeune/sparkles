@@ -1209,8 +1209,13 @@ fn a_lookup_stops_while_a_write_holds_the_catalog() {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     let c = Catalog::open(None).unwrap();
-    c.put("q", def("ASK {}", json!({})), Change::default())
-        .unwrap();
+    c.put(
+        "q",
+        def("ASK {}", json!({})),
+        Change::default(),
+        Viewer::TRUSTED,
+    )
+    .unwrap();
     let (held_tx, held_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel();
