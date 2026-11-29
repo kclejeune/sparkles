@@ -4034,15 +4034,18 @@ pub(super) fn local_in(ix: &Index, dx: &DlIx, v: super::dl_clause::XLit) -> bool
         )
 }
 
-/// Whether a clause's residual head carries a non-`pred_ready` literal mentioning `x` or `y`
-/// (without `f_e(x)`) that can be dominated by a `no_xy` maximal atom or role `v_max`.
+/// Whether a clause's residual head carries a non-`pred_ready` literal mentioning `x`, `y`,
+/// or `f_s(x)` that is strictly dominated under `Rooted::gt` by the `no_xy` maximal atom or
+/// role `v_max`.
 ///
 /// Under `Rooted::gt`, a `no_xy` maximal literal dominates a non-`pred_ready` `!no_xy`
-/// literal in exactly two cases:
+/// literal in two cases:
 /// 1. a plain ground atom `A(u)` or `r(u₁, u₂)` dominating `x ≉ w`, `y ≉ w`, or `x ≉ y`,
 /// 2. a constant-successor atom `A(f_e(u))` or `r(f_e(u), …)` dominating a non-`pred_ready`
-///    literal over `x` or `y` without `f_e(x)` (`B(x)`, `r(x, x)`, `r(x, u)`, `r(y, y)`,
-///    `r(y, u)`, `x ≈ f_e'(w)`, `y ≈ f_e'(w)`, `x ≉ t`, `y ≉ t`).
+///    literal over `x` or `y` (`B(x)`, `r(x, x)`, `r(x, u)`, `r(y, y)`, `r(y, u)`,
+///    `x ≈ f_e'(w)`, `y ≈ f_e'(w)`, `x ≉ t`, `y ≉ t`) or a local-successor atom or role
+///    (`B(f_s(x))`, `r(x, f_s(x))`, `r(u', f_s(x))`, `r(y, f_s(x))`) ordered below `v_max`
+///    by `Rooted::succ_key`.
 ///
 /// Leaving such a clause cut on `v_max` deadlocks it because `pred_ready` refuses the clause
 /// while the dominated literal is absent from `maximal_rooted`.
@@ -4054,7 +4057,7 @@ pub(super) fn has_dominated_local_head(
     head: &[Lit],
     without: Option<Lit>,
 ) -> bool {
-    use super::dl_clause::{XLit, terms_of};
+    use super::dl_clause::{Rooted, XLit, ground_total, terms_of};
     if head.len() <= usize::from(without.is_some())
         || !matches!(v_max, XLit::Atom(..) | XLit::Role(..))
         || !no_xy(v_max)
@@ -4064,42 +4067,44 @@ pub(super) fn has_dominated_local_head(
     let (ts, n) = terms_of(v_max);
     let has_fc = ts[..n].iter().any(|t| matches!(t, RTerm::Fc(..)));
     let inv = |r: Role| dx.inv(ix, r);
+    let ord = Rooted {
+        ix,
+        lits,
+        inv: &inv,
+        ground_total: ground_total(),
+    };
     head.iter().copied().any(|m| {
         if Some(m) == without {
             return false;
         }
         if !has_fc {
-            m.kind() == XL
-                && matches!(
-                    lits.view(m, inv),
-                    XLit::Ne(a, b)
-                        if [a, b].iter().any(|t| matches!(t, RTerm::X | RTerm::Y))
-                            && !matches!(a, RTerm::Fx(_) | RTerm::Fc(..))
-                            && !matches!(b, RTerm::Fx(_) | RTerm::Fc(..))
-                )
+            if m.kind() != XL {
+                return false;
+            }
+            let mv = lits.view(m, inv);
+            !no_xy(mv) && matches!(mv, XLit::Ne(..)) && ord.gt(v_max, mv)
         } else {
             match m.kind() {
                 X => true,
+                F | RL => ord.gt(v_max, lits.view(m, inv)),
                 XL => {
                     let mv = lits.view(m, inv);
-                    let (mts, mn) = terms_of(mv);
-                    let mts = &mts[..mn];
-                    if !mts.iter().any(|t| matches!(t, RTerm::X | RTerm::Y))
-                        || mts.iter().any(|t| matches!(t, RTerm::Fx(_)))
-                    {
+                    if no_xy(mv) {
                         return false;
                     }
-                    !matches!(
+                    let pred_ok = matches!(
+                        mv,
+                        XLit::Atom(_, RTerm::Y)
+                            | XLit::Role(_, RTerm::X, RTerm::Y)
+                            | XLit::Role(_, RTerm::Y, RTerm::X)
+                    ) || matches!(
                         mv,
                         XLit::Eq(a, b)
                             if [a, b]
                                 .iter()
                                 .all(|t| matches!(t, RTerm::X | RTerm::Y | RTerm::C(_)))
-                    ) && !matches!(
-                        mv,
-                        XLit::Role(_, a, b)
-                            if matches!((a, b), (RTerm::X, RTerm::Y) | (RTerm::Y, RTerm::X))
-                    )
+                    );
+                    !pred_ok && ord.gt(v_max, mv)
                 }
                 _ => false,
             }

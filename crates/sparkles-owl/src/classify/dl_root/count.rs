@@ -313,6 +313,7 @@ pub(in crate::classify) mod dispatch_probe {
 struct Given<'a> {
     side: &'a Side,
     gbody: bool,
+    dom: bool,
 }
 
 pub(super) fn on_max<S: Sink>(
@@ -340,11 +341,10 @@ pub(super) fn on_max<S: Sink>(
     } else if !matches!(v, XLit::Role(..)) {
         return true;
     }
+    let prem_dom =
+        super::super::dl_rules::has_dominated_local_head(ix, dx, &out.dl().lits, v, &prem.1, None);
     for (u, s, t) in qualification_directions(v, inv) {
         let pure = ground(u) && ground(t);
-        if pure && gbody {
-            continue;
-        }
         let rows = dx.rooted_qualifiers_for_role(ix, s);
         let qualified = billed_rows(rows, &dx.quals, found, out, |k, &(r, b), found, out| {
             if !dx.sub(ix, s, r) {
@@ -376,7 +376,19 @@ pub(super) fn on_max<S: Sink>(
                         return Break(false);
                     }
                     let s = &d.store.clauses[i as usize];
-                    if s.dead || pure && s.gbody {
+                    if s.dead
+                        || pure
+                            && (gbody || s.gbody)
+                            && !(prem_dom
+                                || super::super::dl_rules::has_dominated_local_head(
+                                    ix,
+                                    dx,
+                                    &out.dl().lits,
+                                    XLit::Atom(b, t),
+                                    s.c.head(),
+                                    Some(a),
+                                ))
+                    {
                         continue;
                     }
                     let p = (i, a);
@@ -429,7 +441,11 @@ pub(super) fn on_max<S: Sink>(
                 .unwrap_or(RuleRows::Posting([].iter())),
         }
     };
-    let given = Given { side: prem, gbody };
+    let given = Given {
+        side: prem,
+        gbody,
+        dom: prem_dom,
+    };
     billed_rows(
         rows,
         &dx.atmosts,
@@ -496,6 +512,14 @@ pub(in crate::classify) fn on_filler<S: Sink>(
     };
     let Some(d) = dl(st) else { return true };
     let inv = inv_of(ix, dx);
+    let prem_dom = super::super::dl_rules::has_dominated_local_head(
+        ix,
+        dx,
+        &out.dl().lits,
+        XLit::Atom(a, t),
+        &prem.1,
+        None,
+    );
     for &q in qs {
         if !scanning(found, out) {
             return false;
@@ -512,10 +536,23 @@ pub(in crate::classify) fn on_filler<S: Sink>(
                 if !scanning(found, out) {
                     return false;
                 }
-                for (u, s, z) in qualification_directions(out.dl().lits.view(l, inv), inv) {
+                let lv = out.dl().lits.view(l, inv);
+                let s_clause = &d.store.clauses[i as usize];
+                for (u, s, z) in qualification_directions(lv, inv) {
                     if z != t
                         || !dx.sub(ix, s, r)
-                        || ground(u) && ground(t) && (gbody || d.store.clauses[i as usize].gbody)
+                        || ground(u)
+                            && ground(t)
+                            && (gbody || s_clause.gbody)
+                            && !(prem_dom
+                                || super::super::dl_rules::has_dominated_local_head(
+                                    ix,
+                                    dx,
+                                    &out.dl().lits,
+                                    lv,
+                                    s_clause.c.head(),
+                                    Some(l),
+                                ))
                     {
                         continue;
                     }
@@ -556,11 +593,19 @@ fn on_self_filler<S: Sink>(
     out: &mut Guard<'_, S>,
 ) -> bool {
     let dx = dix(ix);
-    if dx.self_quals.is_empty() || gbody {
+    if dx.self_quals.is_empty() {
         return true;
     }
     let Some(d) = dl(st) else { return true };
     let inv = inv_of(ix, dx);
+    let prem_dom = super::super::dl_rules::has_dominated_local_head(
+        ix,
+        dx,
+        &out.dl().lits,
+        XLit::Atom(a, t),
+        &prem.1,
+        None,
+    );
     for &(s, b, atom) in &dx.self_quals {
         if !scanning(found, out) {
             return false;
@@ -591,7 +636,18 @@ fn on_self_filler<S: Sink>(
                 return false;
             }
             let s = &d.store.clauses[i as usize];
-            if s.dead || s.gbody {
+            if s.dead
+                || (gbody || s.gbody)
+                    && !(prem_dom
+                        || super::super::dl_rules::has_dominated_local_head(
+                            ix,
+                            dx,
+                            &out.dl().lits,
+                            XLit::Atom(other, t),
+                            s.c.head(),
+                            Some(p),
+                        ))
+            {
                 continue;
             }
             if !edge.qualify(ix, st, prem, Some((i, p)), found, out) {
@@ -718,7 +774,9 @@ impl Maximum {
         let mut local = fixed.is_some_and(|t| !ground(t));
         // Count the exact number of borrowed edge references before allocating.
         let scan =
-            |found: &mut Found, out: &mut Guard<'_, S>, visit: &mut dyn FnMut(RTerm, Pivot)| {
+            |found: &mut Found,
+             out: &mut Guard<'_, S>,
+             visit: &mut dyn FnMut(&super::super::dl_clause::Lits, RTerm, Pivot)| {
                 for &i in ids {
                     if !scanning(found, out) {
                         return false;
@@ -727,9 +785,10 @@ impl Maximum {
                         if !scanning(found, out) {
                             return false;
                         }
-                        for (w, s, t) in directions(out.dl().lits.view(l, inv), inv) {
+                        let lits = &out.dl().lits;
+                        for (w, s, t) in directions(lits.view(l, inv), inv) {
                             if w == u && Some(t) != fixed && dx.sub(ix, s, self.q) {
-                                visit(t, (i, l));
+                                visit(lits, t, (i, l));
                             }
                         }
                     }
@@ -740,22 +799,63 @@ impl Maximum {
                             return false;
                         }
                         if !d.store.clauses[i as usize].dead {
-                            visit(u, (i, l));
+                            visit(&out.dl().lits, u, (i, l));
                         }
                     }
                 }
                 true
             };
-        if !scan(found, out, &mut |t, (i, _)| {
+        let mut has_dom = given.dom;
+        if !scan(found, out, &mut |lits, t, (i, l)| {
             refs_count += 1;
-            gbody_count += usize::from(d.store.clauses[i as usize].gbody);
+            let s = &d.store.clauses[i as usize];
+            gbody_count += usize::from(s.gbody);
+            if !has_dom
+                && super::super::dl_rules::has_dominated_local_head(
+                    ix,
+                    dx,
+                    lits,
+                    lits.view(l, inv),
+                    s.c.head(),
+                    Some(l),
+                )
+            {
+                has_dom = true;
+            }
             local |= k != 0 && !ground(t);
         }) {
             return false;
         }
-        // When every possible subset is ground, discard cut premises before
-        // applying any memory or subset bound. Mixed pools need the per-subset cut.
-        if !local {
+        if !local
+            && !has_dom
+            && let Some(l) = holder
+        {
+            let hv = XLit::Atom(self.guard, u);
+            for &i in pivots(d, l) {
+                if !scanning(found, out) {
+                    return false;
+                }
+                let s = &d.store.clauses[i as usize];
+                if !s.dead
+                    && super::super::dl_rules::has_dominated_local_head(
+                        ix,
+                        dx,
+                        &out.dl().lits,
+                        hv,
+                        s.c.head(),
+                        Some(l),
+                    )
+                {
+                    has_dom = true;
+                    break;
+                }
+            }
+        }
+        // When every possible subset is ground and no participating premise has a
+        // dominated local head, discard cut premises before applying any memory or
+        // subset bound. Mixed or dominated pools apply the per-subset cut in `product`.
+        let allow_gbody = local || has_dom;
+        if !allow_gbody {
             if given.gbody {
                 return true;
             }
@@ -763,7 +863,7 @@ impl Maximum {
         }
         let eligible = |i: u32| {
             let s = &d.store.clauses[i as usize];
-            !s.dead && (local || !s.gbody)
+            !s.dead && (allow_gbody || !s.gbody)
         };
         if refs_count < k {
             return true;
@@ -799,7 +899,7 @@ impl Maximum {
             return false;
         }
         let mut refs = Vec::with_capacity(refs_count + holder_count);
-        if !scan(found, out, &mut |t, p| {
+        if !scan(found, out, &mut |_, t, p| {
             if eligible(p.0) {
                 refs.push((t, p));
             }
@@ -902,14 +1002,39 @@ impl Maximum {
         found: &mut Found,
         out: &mut Guard<'_, S>,
     ) -> bool {
-        let inv = inv_of(ix, dix(ix));
+        let dx = dix(ix);
+        let inv = inv_of(ix, dx);
         let d = dl(st).expect("a counting premise has a clause store");
         let pure = terms.iter().copied().all(ground);
-        if pure && given.gbody {
+        let mut subset_dom = given.dom;
+        if pure && !subset_dom {
+            'dom_scan: for list in lists {
+                for &(_, (i, l)) in *list {
+                    if !scanning(found, out) {
+                        return false;
+                    }
+                    let s = &d.store.clauses[i as usize];
+                    if !s.dead
+                        && super::super::dl_rules::has_dominated_local_head(
+                            ix,
+                            dx,
+                            &out.dl().lits,
+                            out.dl().lits.view(l, inv),
+                            s.c.head(),
+                            Some(l),
+                        )
+                    {
+                        subset_dom = true;
+                        break 'dom_scan;
+                    }
+                }
+            }
+        }
+        if pure && given.gbody && !subset_dom {
             return true;
         }
         let prem = given.side;
-        let eligible = |i: u32| !pure || !d.store.clauses[i as usize].gbody;
+        let eligible = |i: u32| !pure || subset_dom || !d.store.clauses[i as usize].gbody;
         let mut reduced = [RTerm::X; AT_MOST_WIDEST];
         let terms = if terms.len() > 2 {
             for (j, &term) in terms.iter().enumerate() {

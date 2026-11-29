@@ -2627,6 +2627,361 @@ mod rule_cases {
             );
         }
     }
+
+    /// Lemma L7 (fail-first for Sol P1 #2 and Neon P1 #1): a constant-successor atom
+    /// `A(f_{e2}(u))` dominates `f_{e1}(x)` atoms (`F`), `r(x, f_{e1}(x))` (`RL`), and
+    /// `r(u', f_{e1}(x))` (`XL`) under `Rooted::succ_key` whenever `e2 > e1` or
+    /// `e2 == e1 && u > 0`. `has_dominated_local_head` must bypass `gbody`/`sel` in `dl_eq`
+    /// in both arrival orders (matching the uncut control) so `f_{e2}(u) ≈ w` rewrites
+    /// `A(f_{e2}(u))` to `A(w)` and exposes the local successor literal.
+    #[test]
+    fn dominated_fx_atom_and_roles_under_fc_atom_are_not_deadlocked_by_gbody_eq() {
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [a, b, c1, c2, g, g2, p] =
+                ["A", "B", "C1", "C2", "G", "G2", "P"].map(|n| sig.class(n));
+            let [u0, u1, v, v2, w, u_other] =
+                ["u0", "u1", "v", "v2", "w", "u_other"].map(|n| sig.ind(n));
+            let (r, _r_inv) = sig.role_with_inv("r");
+            let (s, _s_inv) = sig.role_with_inv("s");
+            let e1 = sig.some_h(r, c1);
+            let e2 = sig.some_h(s, c2);
+            assert!(e2 > e1, "e2 must sort above e1 in succ_key");
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [RTerm::C(u0_id), RTerm::C(u1_id), v_t, v2_t, w_t, u_other_t] = [
+                c(u0, &ix),
+                c(u1, &ix),
+                c(v, &ix),
+                c(v2, &ix),
+                c(w, &ix),
+                c(u_other, &ix),
+            ] else {
+                panic!("constants");
+            };
+            let u_hi = u0_id.max(u1_id);
+            assert!(
+                u_hi > 0,
+                "u_hi must be > 0 for equal-functor succ_key check"
+            );
+
+            let cond = l(XLit::Atom(g, v_t));
+            let cond2 = l(XLit::Atom(g2, v2_t));
+            let fc2 = RTerm::Fc(e2, u0_id);
+            let fc1_hi = RTerm::Fc(e1, u_hi);
+            let a_fc2 = l(XLit::Atom(a, fc2));
+            let a_fc1_hi = l(XLit::Atom(a, fc1_hi));
+            let a_w = l(XLit::Atom(a, w_t));
+            let eq_fc2_w = l(XLit::Eq(fc2, w_t));
+            let eq_fc1_hi_w = l(XLit::Eq(fc1_hi, w_t));
+
+            let fx_atom = Lit::f(e1, b);
+            let fx_rl = Lit::rl(e1, r);
+            let fx_xl = l(XLit::Role(r, u_other_t, RTerm::Fx(e1)));
+
+            let cases: [(&str, Lit, Lit, Lit); 4] = [
+                ("F with e2 > e1", a_fc2, eq_fc2_w, fx_atom),
+                ("F with e2 == e1 and u > 0", a_fc1_hi, eq_fc1_hi_w, fx_atom),
+                ("RL with e2 > e1", a_fc2, eq_fc2_w, fx_rl),
+                ("XL role over Fx with e2 > e1", a_fc2, eq_fc2_w, fx_xl),
+            ];
+
+            for arm_idx in [0usize, 2usize] {
+                let _observe = Observe::start(ARMS[arm_idx].1);
+                for (label, dom_lit, eq_lit, local_lit) in cases {
+                    for eq_cond in [false, true] {
+                        for clause_first in [true, false] {
+                            let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e2]);
+                            let parent = Context::new(&ix, &run, p);
+                            ctx.link(&parent, e2);
+                            let eb: &[Lit] = if eq_cond { &[cond2] } else { &[] };
+                            let want_b: Vec<Lit> = if eq_cond {
+                                vec![cond, cond2]
+                            } else {
+                                vec![cond]
+                            };
+                            if clause_first {
+                                ctx.seed(&[cond], &[dom_lit, local_lit]);
+                                ctx.flush();
+                                ctx.seed(eb, &[eq_lit]);
+                                ctx.flush();
+                            } else {
+                                ctx.seed(eb, &[eq_lit]);
+                                ctx.flush();
+                                ctx.seed(&[cond], &[dom_lit, local_lit]);
+                                ctx.flush();
+                            }
+                            assert!(
+                                ctx.live(&want_b, &[a_w, local_lit]).is_some(),
+                                "{label}: Eq(f_e(u) -> w) must unblock dominated local successor \
+                                 literal (arm={}, eq_cond={eq_cond}, clause_first={clause_first})",
+                                ARMS[arm_idx].0
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Lemma L7 (fail-first for Neon P1 #2a): in `hyper_at` / `for_each_partner_at`,
+    /// `G(v) → A(u) ∨ (x ≉ hi)` under `A ⊓ B ⊑ ⊥` (both `ix.disjoint_of` and `dx.by_body`)
+    /// must fire with empty-body `→ B(u)` and with ground marker `B(u) → B(u)` in both
+    /// arrival orders, matching the uncut control.
+    #[test]
+    fn dominated_local_head_in_multi_body_hyper_at_works_in_both_arrival_orders() {
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [a1, b1, a2, b2, c_cls, g, p] =
+                ["A1", "B1", "A2", "B2", "C", "G", "P"].map(|n| sig.class(n));
+            let [u, v, w1, w2] = ["u", "v", "w1", "w2"].map(|n| sig.ind(n));
+            let r = sig.role("r");
+            let e = sig.some_h(r, c_cls);
+            // Path 1: `ix.disjoint_of` -> `push_partners_admitted` -> `for_each_partner_at`
+            sig.disjoint_classes(vec![a1, b1]);
+            // Path 2: `dx.by_body` -> `for_each_partner_at`
+            sig.clause(vec![a2, b2], vec![]);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [u_t, v_t, w1_t, w2_t] = [c(u, &ix), c(v, &ix), c(w1, &ix), c(w2, &ix)];
+            let hi = if w1_t > w2_t { w1_t } else { w2_t };
+            let cond = l(XLit::Atom(g, v_t));
+            let ne_x_hi = l(XLit::Ne(RTerm::X, hi));
+            let pairs = [
+                (
+                    "disjoint_of",
+                    l(XLit::Atom(a1, u_t)),
+                    l(XLit::Atom(b1, u_t)),
+                ),
+                ("by_body", l(XLit::Atom(a2, u_t)), l(XLit::Atom(b2, u_t))),
+            ];
+
+            for arm_idx in [0usize, 2usize] {
+                let _observe = Observe::start(ARMS[arm_idx].1);
+                for (path, a_u, b_u) in pairs {
+                    for marker_partner in [false, true] {
+                        for dom_first in [true, false] {
+                            let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                            let parent = Context::new(&ix, &run, p);
+                            ctx.link(&parent, e);
+                            let pb: &[Lit] = if marker_partner { &[b_u] } else { &[] };
+                            let want_b: Vec<Lit> = if marker_partner {
+                                vec![cond, b_u]
+                            } else {
+                                vec![cond]
+                            };
+                            if dom_first {
+                                ctx.seed(&[cond], &[a_u, ne_x_hi]);
+                                ctx.flush();
+                                ctx.seed(pb, &[b_u]);
+                                ctx.flush();
+                            } else {
+                                ctx.seed(pb, &[b_u]);
+                                ctx.flush();
+                                ctx.seed(&[cond], &[a_u, ne_x_hi]);
+                                ctx.flush();
+                            }
+                            assert!(
+                                ctx.live(&want_b, &[ne_x_hi]).is_some(),
+                                "{path}: multi-body hyper_at must resolve dominated A(u) v (x != hi) \
+                                 (arm={}, marker_partner={marker_partner}, dom_first={dom_first})",
+                                ARMS[arm_idx].0
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Lemma L7 (fail-first for Sol P1 #1 and Neon P1 #2b): `on_role` must not return early
+    /// on `ground && gbody && !prem_dom` before checking stored partners with
+    /// `has_dominated_local_head`, so both arrival orders match the uncut control for
+    /// disjoint roles (`r`, `s`) and for universal holders (`∀s.⊥`) against `hyper_roles`.
+    #[test]
+    fn dominated_local_head_in_on_role_and_hyper_roles_works_in_both_arrival_orders() {
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [c_cls, g, h_cls, p] = ["C", "G", "H", "P"].map(|n| sig.class(n));
+            let [u, v, w, z, w1, w2] = ["u", "v", "w", "z", "w1", "w2"].map(|n| sig.ind(n));
+            let (r, _r_inv) = sig.role_with_inv("r");
+            let (s, _s_inv) = sig.role_with_inv("s");
+            let e = sig.some_h(r, c_cls);
+            sig.disjoint_roles(r, s);
+            let all_s_bot = sig.all(s, crate::classify::index::BOTTOM);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [u_t, v_t, w_t, z_t, w1_t, w2_t] = [
+                c(u, &ix),
+                c(v, &ix),
+                c(w, &ix),
+                c(z, &ix),
+                c(w1, &ix),
+                c(w2, &ix),
+            ];
+            let hi = if w1_t > w2_t { w1_t } else { w2_t };
+            let g_v = l(XLit::Atom(g, v_t));
+            let h_z = l(XLit::Atom(h_cls, z_t));
+            let r_uw = l(XLit::Role(r, u_t, w_t));
+            let s_uw = l(XLit::Role(s, u_t, w_t));
+            let all_u = l(XLit::Atom(all_s_bot, u_t));
+            let ne_xy = l(XLit::Ne(RTerm::X, RTerm::Y));
+            let ne_x_hi = l(XLit::Ne(RTerm::X, hi));
+
+            for arm_idx in [0usize, 2usize] {
+                let _observe = Observe::start(ARMS[arm_idx].1);
+                // 1. Disjoint roles `r` and `s`: `G(v) -> r(u, w) v (x != y)` and `H(z) -> s(u, w)`.
+                for dom_first in [true, false] {
+                    let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                    let parent = Context::new(&ix, &run, p);
+                    ctx.link(&parent, e);
+                    if dom_first {
+                        ctx.seed(&[g_v], &[r_uw, ne_xy]);
+                        ctx.flush();
+                        ctx.seed(&[h_z], &[s_uw]);
+                        ctx.flush();
+                    } else {
+                        ctx.seed(&[h_z], &[s_uw]);
+                        ctx.flush();
+                        ctx.seed(&[g_v], &[r_uw, ne_xy]);
+                        ctx.flush();
+                    }
+                    assert!(
+                        ctx.live(&[g_v, h_z], &[ne_xy]).is_some(),
+                        "disjoint roles must expose dominated x != y in both arrival orders \
+                         (arm={}, dom_first={dom_first})",
+                        ARMS[arm_idx].0
+                    );
+                }
+
+                // 2. Universal holder `∀s.⊥` + ground role marker `s(u, w) -> s(u, w)`.
+                for dom_first in [true, false] {
+                    let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                    let parent = Context::new(&ix, &run, p);
+                    ctx.link(&parent, e);
+                    if dom_first {
+                        ctx.seed(&[g_v], &[all_u, ne_x_hi]);
+                        ctx.flush();
+                        ctx.seed(&[s_uw], &[s_uw]);
+                        ctx.flush();
+                    } else {
+                        ctx.seed(&[s_uw], &[s_uw]);
+                        ctx.flush();
+                        ctx.seed(&[g_v], &[all_u, ne_x_hi]);
+                        ctx.flush();
+                    }
+                    assert!(
+                        ctx.live(&[g_v, s_uw], &[ne_x_hi]).is_some(),
+                        "on_role / hyper_roles must expose dominated x != hi for ∀s.⊥ \
+                         (arm={}, dom_first={dom_first})",
+                        ARMS[arm_idx].0
+                    );
+                }
+            }
+        });
+    }
+
+    /// Lemma L7 / L10 (fail-first for Neon P1 #2c): pure-ground counting in `dl_root/count.rs`
+    /// (`Maximum::apply`, `on_max`, `on_filler`) must not cut a premise when a participating
+    /// premise has `has_dominated_local_head`, in any arrival order, matching the uncut control.
+    #[test]
+    fn dominated_local_head_in_pure_ground_counting_works_in_all_arrival_orders() {
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [b, c_cls, g, m, m2, p] = ["B", "C", "G", "M", "M2", "P"].map(|n| sig.class(n));
+            let [u, v, w1, w2, z] = ["u", "v", "w1", "w2", "z"].map(|n| sig.ind(n));
+            let (r, _r_inv) = sig.role_with_inv("r");
+            let (s, _s_inv) = sig.role_with_inv("s");
+            let e = sig.some_h(r, c_cls);
+            sig.at_most(m, 1, r, crate::classify::index::TOP);
+            sig.at_most(m2, 1, s, b);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [u_t, v_t, w1_t, w2_t, z_t] =
+                [c(u, &ix), c(v, &ix), c(w1, &ix), c(w2, &ix), c(z, &ix)];
+            let hi = [w1_t, w2_t, z_t].into_iter().max().unwrap();
+            let g_v = l(XLit::Atom(g, v_t));
+            let m_u = l(XLit::Atom(m, u_t));
+            let m2_u = l(XLit::Atom(m2, u_t));
+            let b_w1 = l(XLit::Atom(b, w1_t));
+            let b_w2 = l(XLit::Atom(b, w2_t));
+            let r_u_w1 = l(XLit::Role(r, u_t, w1_t));
+            let r_u_w2 = l(XLit::Role(r, u_t, w2_t));
+            let s_u_w1 = l(XLit::Role(s, u_t, w1_t));
+            let s_u_w2 = l(XLit::Role(s, u_t, w2_t));
+            let eq_w1_w2 = l(XLit::Eq(w1_t, w2_t));
+            let ne_x_hi = l(XLit::Ne(RTerm::X, hi));
+
+            for arm_idx in [0usize, 2usize] {
+                let _observe = Observe::start(ARMS[arm_idx].1);
+                // 1. Unqualified `M = <=1 r.TOP` with `G(v) -> M(u) v (x != hi)` and both
+                //    empty-body and marker edge variants, across all three arrival orders.
+                for edge_marker in [false, true] {
+                    let e1_b: &[Lit] = if edge_marker { &[r_u_w1] } else { &[] };
+                    let want_b: Vec<Lit> = if edge_marker {
+                        vec![g_v, r_u_w1]
+                    } else {
+                        vec![g_v]
+                    };
+                    let prems: [(&[Lit], &[Lit]); 3] = [
+                        (&[g_v][..], &[m_u, ne_x_hi][..]),
+                        (e1_b, &[r_u_w1][..]),
+                        (&[][..], &[r_u_w2][..]),
+                    ];
+                    for order in [[0, 1, 2], [1, 2, 0], [0, 2, 1]] {
+                        let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                        let parent = Context::new(&ix, &run, p);
+                        ctx.link(&parent, e);
+                        for idx in order {
+                            ctx.seed(prems[idx].0, prems[idx].1);
+                            ctx.flush();
+                        }
+                        assert!(
+                            ctx.live(&want_b, &[eq_w1_w2, ne_x_hi]).is_some(),
+                            "Maximum::apply must fire on dominated M(u) v (x != hi) \
+                             (arm={}, edge_marker={edge_marker}, order={order:?})",
+                            ARMS[arm_idx].0
+                        );
+                    }
+                }
+
+                // 2. Qualified `M2 = <=1 s.B` with `G(v) -> B(w1) v (x != hi)` and marker
+                //    `s(u, w1) -> s(u, w1)` in both arrival orders (exercises on_max & on_filler).
+                //    Use named outside successor `C` (which does not promote empty-body `q(u, w2)`
+                //    to the root) so `-> q_{s,B}(u, w2)` stays local beside the conditional edge.
+                for filler_first in [true, false] {
+                    let mut ctx = Context::new(&ix, &run, c_cls);
+                    let parent = Context::new(&ix, &run, p);
+                    ctx.link(&parent, e);
+                    ctx.seed(&[], &[m2_u]);
+                    ctx.seed(&[], &[s_u_w2]);
+                    ctx.seed(&[], &[b_w2]);
+                    ctx.flush();
+                    if filler_first {
+                        ctx.seed(&[g_v], &[b_w1, ne_x_hi]);
+                        ctx.flush();
+                        ctx.seed(&[s_u_w1], &[s_u_w1]);
+                        ctx.flush();
+                    } else {
+                        ctx.seed(&[s_u_w1], &[s_u_w1]);
+                        ctx.flush();
+                        ctx.seed(&[g_v], &[b_w1, ne_x_hi]);
+                        ctx.flush();
+                    }
+                    assert!(
+                        ctx.live(&[g_v, s_u_w1], &[eq_w1_w2, ne_x_hi]).is_some(),
+                        "qualified counting must fire on dominated B(w1) v (x != hi) \
+                         (arm={}, filler_first={filler_first})",
+                        ARMS[arm_idx].0
+                    );
+                }
+            }
+        });
+    }
 }
 
 /// The census over a directory of generated ontologies named by `WC1220_CENSUS_DIR`, for
