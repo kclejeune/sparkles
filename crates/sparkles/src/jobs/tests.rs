@@ -3194,4 +3194,109 @@ mod classify_kind {
             )
             .unwrap();
     }
+
+    // Round 2 review regressions.
+
+    #[test]
+    fn a_stop_before_the_publication_commits_records_a_transient_failure() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        let submitted = submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let at_commit = stop.clone();
+        ds.store().set_failpoint(
+            "jobs-before-publish-commit",
+            Some(Arc::new(move |_| {
+                at_commit.store(true, std::sync::atomic::Ordering::Release)
+            })),
+        );
+        let ended = ds
+            .jobs()
+            .run_classify(&claimed, &worker, Default::default(), &stop)
+            .unwrap();
+        ds.store().set_failpoint("jobs-before-publish-commit", None);
+        assert!(matches!(ended, ClassifyRun::Stopped), "{ended:?}");
+        let view = ds.jobs().get(submitted.run, &admin()).unwrap().unwrap();
+        assert_eq!(view.state, State::RetryWait, "{view:?}");
+        assert!(view.publication.is_none());
+        assert!(
+            !in_taxonomy(&ds, "A", "B"),
+            "the stopped publication wrote nothing"
+        );
+    }
+
+    #[test]
+    fn the_lease_is_renewed_until_the_publication_takes_the_writer() {
+        let ds = Dataset::memory();
+        let mut s = classify_settings(Some(TAXONOMY));
+        let d = s.definitions.get_mut("classify").unwrap();
+        d.lease_ms = 300;
+        d.max_lease_extension_ms = 300;
+        ds.jobs().configure(&s).unwrap();
+        ontology(&ds);
+        submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        // the publication waits past several lease lengths before it takes the writer
+        ds.store().set_failpoint(
+            "jobs-before-publish-writer",
+            Some(Arc::new(|_| {
+                std::thread::sleep(Duration::from_millis(1500))
+            })),
+        );
+        let ended = ds
+            .jobs()
+            .run_classify(
+                &claimed,
+                &worker,
+                Default::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        ds.store().set_failpoint("jobs-before-publish-writer", None);
+        let ClassifyRun::Published { receipt, .. } = ended else {
+            panic!("a publication that waited past its lease length did not publish: {ended:?}");
+        };
+        assert!(receipt.version > claimed.version + 2, "{receipt:?}");
+        assert!(in_taxonomy(&ds, "A", "B"));
+    }
+
+    #[test]
+    fn a_live_lease_of_another_kind_holds_the_waiting_check_back() {
+        let ds = Dataset::memory();
+        // the definition is first an ordinary one with a live lease
+        let mut s = classify_settings(None);
+        s.definitions
+            .insert("classify".into(), Definition::quads(vec![G.into()]));
+        ds.jobs().configure(&s).unwrap();
+        ds.jobs()
+            .submit(
+                &Submission::new("classify", serde_json::json!({}), "q"),
+                &admin(),
+            )
+            .unwrap();
+        let leased = ds
+            .jobs()
+            .claim(&[], &worker("w"))
+            .unwrap()
+            .expect("the ordinary run is claimed");
+        // then a built-in one of the same name, whose run the lease's concurrency holds
+        ds.jobs().configure(&classify_settings(None)).unwrap();
+        submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let now = ledger::now_ms();
+        assert!(!ds.jobs().builtin_waiting(now).unwrap());
+        assert!(
+            ds.jobs()
+                .claim_builtin(&[], &Caller::builtin())
+                .unwrap()
+                .is_none()
+        );
+        ds.jobs().cancel(leased.run, &admin()).unwrap();
+        assert!(ds.jobs().builtin_waiting(now).unwrap());
+    }
 }

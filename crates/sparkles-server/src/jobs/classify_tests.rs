@@ -649,3 +649,134 @@ async fn a_shutdown_stops_a_running_classification_before_the_drain() {
     assert_eq!(view.state, RunState::Queued, "{view:?}");
     assert_eq!(view.attempts, 0, "{view:?}");
 }
+
+// Round 2 review regressions.
+
+async fn put_definitions(app: &axum::Router, definitions: J) {
+    let (s, j) = call(
+        app,
+        "PUT",
+        "/$/jobs/d/settings",
+        Some(json!({"format": 1, "profile": 1, "enabled": true, "definitions": definitions})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+}
+
+async fn put_auto(app: &axum::Router, body: J) {
+    let (s, j) = call(app, "PUT", "/$/ontology/d/auto", Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+}
+
+#[tokio::test]
+async fn a_setting_that_returns_to_an_earlier_value_runs_again() {
+    let (_dir, st, app, ds) = served().await;
+    // a definition without a graph publishes its checkpoint alone, so the head stays
+    put_definitions(&app, json!({"classify": {"kind": "classify"}})).await;
+    ontology(&ds, "");
+    let head = ds.store.head_commit().seq;
+    let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let t0 = Instant::now();
+    let mut t = 0;
+    for payload in [
+        json!({"elOnly": false}),
+        json!({"elOnly": true}),
+        json!({"elOnly": false}),
+    ] {
+        put_auto(
+            &app,
+            json!({"enabled": true, "debounceSeconds": 1, "payload": payload}),
+        )
+        .await;
+        let (st2, ds2, p2) = (st.clone(), ds.clone(), pending.clone());
+        t = tokio::task::spawn_blocking(move || {
+            let mut pending = p2.lock();
+            let at = |s: u64| t0 + Duration::from_secs(s);
+            for _ in 0..4 {
+                auto_tick(&st2, &mut pending, at(t));
+                run_once(&st2, &ds2, &AtomicBool::new(false));
+                t += 2;
+            }
+            t
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(ds.store.head_commit().seq, head, "no run made a commit");
+    let all = runs(&ds);
+    assert_eq!(all.len(), 3, "each activation runs once: {all:?}");
+    assert!(
+        all.iter().all(|r| r.state == RunState::Succeeded),
+        "{all:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_fenced_run_does_not_hold_automatic_classification_back() {
+    let (_dir, st, app, ds) = served().await;
+    put_auto(&app, json!({"enabled": true, "debounceSeconds": 1})).await;
+    ontology(&ds, "");
+    let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let t0 = Instant::now();
+    let (st2, p2) = (st.clone(), pending.clone());
+    let fenced = tokio::task::spawn_blocking(move || {
+        let mut pending = p2.lock();
+        auto_tick(&st2, &mut pending, t0);
+        auto_tick(&st2, &mut pending, t0 + Duration::from_secs(2));
+        pending
+            .values()
+            .next()
+            .and_then(|p| p.run)
+            .map(|(run, _)| run)
+    })
+    .await
+    .unwrap()
+    .expect("an automatic run was submitted");
+    // an edit of the definition fences the queued run
+    put_definitions(
+        &app,
+        json!({
+            "classify": {"kind": "classify", "graphs": [TAXONOMY], "leaseMs": 120000},
+            "collect": {"kind": "quads", "graphs": ["urn:g"]}
+        }),
+    )
+    .await;
+    ds.dataset
+        .update("INSERT DATA { <urn:x> <urn:p> 1 }")
+        .unwrap();
+    let ds2 = ds.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut pending = pending.lock();
+        for t in 3..8 {
+            auto_tick(&st, &mut pending, t0 + Duration::from_secs(t));
+            run_once(&st, &ds2, &AtomicBool::new(false));
+        }
+    })
+    .await
+    .unwrap();
+    let all = runs(&ds);
+    let old = all.iter().find(|r| r.id == fenced).unwrap();
+    assert_eq!(old.state, RunState::Queued, "the fenced run stays: {old:?}");
+    assert!(
+        all.iter()
+            .any(|r| r.id != fenced && r.state == RunState::Succeeded),
+        "a run of the current revision classified the head: {all:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_status_leaves_out_null_payload_members() {
+    let (_dir, _st, app, _ds) = served().await;
+    let (s, j) = call(
+        &app,
+        "PUT",
+        "/$/ontology/d/auto",
+        Some(json!({"enabled": true, "payload": {"elOnly": null, "threads": 2}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["payload"], json!({"threads": 2}), "{j}");
+    let (s, j) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["payload"], json!({"threads": 2}), "{j}");
+}

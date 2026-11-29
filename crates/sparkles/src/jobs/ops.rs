@@ -264,6 +264,9 @@ pub struct Publication {
     /// included. Only a built-in kind's worker sets it, and the definition's output
     /// bound counts the quads that change.
     pub(crate) replace: Vec<String>,
+    /// A stop that the replacement's staging polls, so a worker that is asked to stop
+    /// does not wait for the scan of a large graph. It is not part of the digest.
+    pub(crate) stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Publication {
@@ -277,6 +280,7 @@ impl Publication {
             message: None,
             deliveries: Vec::new(),
             replace: Vec::new(),
+            stop: None,
         }
     }
 
@@ -1454,10 +1458,15 @@ impl Jobs {
                 let Some(run) = l.run_header(id)? else {
                     continue;
                 };
-                if !sparkles_core::jobs::builtin_kind(&run.kind) {
-                    continue;
-                }
+                let builtin = sparkles_core::jobs::builtin_kind(&run.kind);
                 match run.state {
+                    // a live lease counts against the definition's concurrency whatever
+                    // its kind, as the claim counts it
+                    State::Leased if !rt.lease_expired(run.id, run.version) => {
+                        *leased.entry(run.definition.clone()).or_default() += 1;
+                        continue;
+                    }
+                    _ if !builtin => continue,
                     State::Queued => {}
                     State::RetryWait => {
                         if run.next_eligible_ms.is_some_and(|n| n > now_ms) {
@@ -1467,13 +1476,7 @@ impl Jobs {
                             return Ok(true);
                         }
                     }
-                    State::Leased => {
-                        if rt.lease_expired(run.id, run.version) {
-                            return Ok(true);
-                        }
-                        *leased.entry(run.definition.clone()).or_default() += 1;
-                        continue;
-                    }
+                    State::Leased => return Ok(true),
                     _ => continue,
                 }
                 if settings
@@ -1878,6 +1881,7 @@ impl Jobs {
                 return Self::replay_publication(&mut l, &found, run_id, token, caller, &digest);
             }
         }
+        ds.store().failpoint("jobs-before-publish-writer");
         let Begun {
             mut t,
             settings,
@@ -2057,10 +2061,18 @@ impl Jobs {
                 "the result changes {count} quads, more than the definition's {bound}"
             ))
         };
+        let stopped = || {
+            p.stop
+                .as_ref()
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        };
         let mut labels = std::collections::HashMap::new();
         let mut kept: std::collections::HashSet<[crate::id::Id; 4]> =
             std::collections::HashSet::with_capacity(p.insert.len());
-        for q in &p.insert {
+        for (i, q) in p.insert.iter().enumerate() {
+            if i.is_multiple_of(4096) && stopped() {
+                return Err(Error::Cancelled);
+            }
             kept.insert(t.encode_quad(q, &mut labels)?);
         }
         let mut deletes = Vec::with_capacity(p.delete.len());
@@ -2077,8 +2089,13 @@ impl Jobs {
                 ..crate::embed::QuadPattern::any()
             };
             let mut it = crate::embed::quads_in(t.base().clone(), &pattern);
+            let mut read = 0usize;
             while let Some(q) = it.next_ids() {
                 let q = q?;
+                read += 1;
+                if read.is_multiple_of(4096) && stopped() {
+                    return Err(Error::Cancelled);
+                }
                 if kept.contains(&q) {
                     present.insert(q);
                     continue;

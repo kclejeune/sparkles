@@ -172,6 +172,16 @@ struct Watch<'a> {
     wake: parking_lot::Condvar,
 }
 
+/// How a run's work under the lease watcher ended.
+enum Outcome {
+    /// The classification or its preparation failed, or a stop ended it.
+    Failed(Error),
+    /// The run fails for good without a publication.
+    Refused(String),
+    /// The publication was attempted, with the checkpoint it carried.
+    Published(Checkpoint, Result<Published>),
+}
+
 /// How often the lease watcher reads the run's state, so a cancellation stops the
 /// classifier within about this long.
 const POLL: Duration = Duration::from_millis(200);
@@ -216,10 +226,13 @@ impl Jobs {
             .store(stop.load(Ordering::Acquire), Ordering::Release);
         opts.cancel = Some(watch.cancel.clone());
         let c = payload.classify_request();
-        // The watcher renews the lease and watches the stops until the publication is
-        // prepared, since turning a large taxonomy into quads takes a while too.
-        let prepared = std::thread::scope(|scope| {
+        // The watcher renews the lease and watches the stops through the preparation and
+        // the publication, since turning a large taxonomy into quads, digesting it and
+        // waiting for the writer take a while too. The publication checks the stops
+        // while it stages the replacement and once more just before it commits.
+        let outcome = std::thread::scope(|scope| {
             scope.spawn(|| self.watch_lease(claimed, caller, &watch, renew_every));
+            let stopped = || watch.cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire);
             let r = self
                 .ds
                 .ontology()
@@ -232,55 +245,81 @@ impl Jobs {
             } else {
                 r
             };
-            // a stop or a lost lease while the publication was prepared ends the run
-            // before it publishes
-            let r = match r {
-                Ok(_) if watch.cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) => {
-                    Err(Error::Cancelled)
+            let outcome = match r {
+                Err(e) => Outcome::Failed(e),
+                Ok(Err(refused)) => Outcome::Refused(refused),
+                // a stop or a lost lease while the publication was prepared ends the run
+                // before it publishes
+                Ok(Ok(_)) if stopped() => Outcome::Failed(Error::Cancelled),
+                Ok(Ok((checkpoint, mut p))) => {
+                    p.stop = Some(watch.cancel.clone());
+                    let fence = |_: Option<(&NamedNode, &[String])>| {
+                        if stopped() {
+                            Err(Error::Cancelled)
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    let published = self.publish_with_delivery_fence(
+                        claimed.run,
+                        &claimed.token,
+                        &p,
+                        caller,
+                        &super::DeliveryReadAccess::All,
+                        fence,
+                    );
+                    Outcome::Published(checkpoint, published)
                 }
-                r => r,
             };
             *watch.done.lock() = true;
             watch.wake.notify_all();
-            r
+            outcome
         });
-        if watch.lost.load(Ordering::Acquire) {
+        let lost = watch.lost.load(Ordering::Acquire);
+        let (e, publishing) = match outcome {
+            // the watcher may see the run end after the publication committed
+            Outcome::Published(checkpoint, Ok(receipt)) => {
+                return Ok(ClassifyRun::Published {
+                    receipt,
+                    checkpoint,
+                });
+            }
+            _ if lost => return Ok(ClassifyRun::LeaseLost),
+            Outcome::Refused(refused) => return self.end(claimed, caller, false, refused),
+            Outcome::Published(_, Err(e)) => (e, true),
+            Outcome::Failed(e) => (e, false),
+        };
+        if lease_lost(&e) {
             return Ok(ClassifyRun::LeaseLost);
         }
-        let (checkpoint, p) = match prepared {
-            Ok(Ok(prepared)) => prepared,
-            Ok(Err(refused)) => return self.end(claimed, caller, false, refused),
-            Err(_) if stop.load(Ordering::Acquire) => {
-                let f = Failure {
-                    transient: true,
-                    reason: "the server stopped the classification".into(),
-                    retry_after_ms: Some(0),
-                };
-                return match self.fail(claimed.run, &claimed.token, &f, None, caller) {
-                    Ok(_) => Ok(ClassifyRun::Stopped),
-                    Err(e) if lease_lost(&e) => Ok(ClassifyRun::LeaseLost),
-                    Err(e) => Err(e),
-                };
-            }
-            Err(e) => {
-                let transient = matches!(
-                    e,
-                    Error::Cancelled | Error::Conflict(_) | Error::Io(_) | Error::WriterBusy
-                );
-                return self.end(claimed, caller, transient, e.to_string());
-            }
-        };
-        match self.publish(claimed.run, &claimed.token, &p, caller) {
-            Ok(receipt) => Ok(ClassifyRun::Published {
-                receipt,
-                checkpoint,
-            }),
-            Err(e) if lease_lost(&e) => Ok(ClassifyRun::LeaseLost),
-            Err(e @ (Error::Invalid(_) | Error::NotPermitted(_))) => {
-                self.end(claimed, caller, false, e.to_string())
-            }
-            Err(e) => Err(e),
+        // a stop ends the run with a transient failure, whichever step it reached
+        if stop.load(Ordering::Acquire) {
+            let f = Failure {
+                transient: true,
+                reason: "the server stopped the classification".into(),
+                retry_after_ms: Some(0),
+            };
+            return match self.fail(claimed.run, &claimed.token, &f, None, caller) {
+                Ok(_) => Ok(ClassifyRun::Stopped),
+                Err(e) if lease_lost(&e) => Ok(ClassifyRun::LeaseLost),
+                Err(e) => Err(e),
+            };
         }
+        if publishing {
+            // a refused publication fails for good, and another error leaves the attempt to
+            // its lease
+            return match e {
+                Error::Invalid(_) | Error::NotPermitted(_) => {
+                    self.end(claimed, caller, false, e.to_string())
+                }
+                e => Err(e),
+            };
+        }
+        let transient = matches!(
+            e,
+            Error::Cancelled | Error::Conflict(_) | Error::Io(_) | Error::WriterBusy
+        );
+        self.end(claimed, caller, transient, e.to_string())
     }
 
     /// Wait for the test's pause, or until the run's stop is set.

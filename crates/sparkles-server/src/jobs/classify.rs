@@ -133,7 +133,7 @@ fn setting_json(st: &AppState, ds: &Dataset, s: Option<&AutoSetting>) -> J {
     let mut v = json!({
         "enabled": true,
         "definition": s.definition,
-        "payload": if s.payload.is_null() { json!({}) } else { s.payload.clone() },
+        "payload": payload_json(&s.payload),
         "debounceSeconds": s.debounce().as_secs_f64(),
         "maxDelaySeconds": s.max_delay().as_secs_f64(),
         "active": !st.read_only,
@@ -143,6 +143,20 @@ fn setting_json(st: &AppState, ds: &Dataset, s: Option<&AutoSetting>) -> J {
         v["stale"] = json!(c.commit != ds.store.head_commit().seq);
     }
     v
+}
+
+/// The payload as the status reports it: an object whose null members, which a payload
+/// may give for a default, are left out.
+fn payload_json(payload: &J) -> J {
+    match payload {
+        J::Object(o) => J::Object(
+            o.iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        _ => json!({}),
+    }
 }
 
 /// The checkpoint of the latest successful run of `definition`.
@@ -396,6 +410,10 @@ pub(crate) struct Pending {
     done: Option<u64>,
     /// the digest of the setting's definition and payload that `done` and `run` follow
     config: String,
+    /// this activation of the setting, which the submission key names, so a setting
+    /// that returns to an earlier value submits a run of its own instead of replaying the
+    /// earlier activation's
+    activation: uuid::Uuid,
     /// when a refused submission is tried again, and the delay before the next one
     retry_at: Option<Instant>,
     backoff: Duration,
@@ -404,6 +422,10 @@ pub(crate) struct Pending {
 /// The shortest and the longest delay before a refused automatic submission is tried
 /// again, the delay doubling from the debounce between the two.
 const MIN_RETRY: Duration = Duration::from_secs(1);
+
+/// How many waiting runs of each state the busy check reads for one of the definition's
+/// current revision. A run of an earlier revision is fenced and holds nothing back.
+const BUSY_SCAN: usize = 256;
 const MAX_RETRY: Duration = Duration::from_secs(600);
 
 /// One pass of the automatic classification over the server's datasets at `now`.
@@ -450,12 +472,14 @@ fn auto_dataset(
         run: None,
         done: None,
         config: config.clone(),
+        activation: uuid::Uuid::new_v4(),
         retry_at: None,
         backoff: Duration::ZERO,
     });
     // a changed definition or payload classifies the head again
     if p.config != config {
         p.config = config;
+        p.activation = uuid::Uuid::new_v4();
         p.run = None;
         p.done = None;
         p.since = now;
@@ -468,11 +492,24 @@ fn auto_dataset(
     }
     let jobs = ds.dataset.jobs();
     let worker = Caller::builtin();
+    // A run accepted under an earlier revision of the definition is fenced: no claim
+    // takes it, so it neither classifies the head nor holds the next submission back.
+    let revision = jobs.settings().ok().and_then(|status| {
+        status
+            .settings
+            .definitions
+            .get(&s.definition)
+            .filter(|d| d.enabled && d.kind == KIND_CLASSIFY)
+            .map(|d| d.revision())
+    });
+    let current = |r: &sparkles::jobs::RunView| revision.as_deref() == Some(r.revision.as_str());
     if let Some((run, at)) = p.run {
         let view = jobs.get(run, &worker).ok().flatten();
-        match view.as_ref().map(|v| v.state) {
-            Some(state) if !state.terminal() => return,
-            Some(RunState::Succeeded) => {
+        match view.as_ref().map(|v| (v.state, current(v))) {
+            Some((state, true)) if !state.terminal() => return,
+            // fenced: the stale period goes on, and the run stays for inspection
+            Some((state, false)) if !state.terminal() => {}
+            Some((RunState::Succeeded, _)) => {
                 p.since = now;
                 let view = view.expect("a run's state was read");
                 let mut classified = view
@@ -492,7 +529,7 @@ fn auto_dataset(
                 p.done = Some(classified);
             }
             // a failed or cancelled run is not repeated until the head changes
-            Some(RunState::Failed | RunState::Cancelled) => p.done = Some(at),
+            Some((RunState::Failed | RunState::Cancelled, _)) => p.done = Some(at),
             // no longer listed: the stale period goes on
             _ => {}
         }
@@ -511,7 +548,8 @@ fn auto_dataset(
     if p.retry_at.is_some_and(|at| now < at) {
         return;
     }
-    // another submitter's run of the definition classifies the head as well
+    // another submitter's run of the definition's current revision classifies the head
+    // as well
     let busy = [RunState::Queued, RunState::Leased, RunState::RetryWait]
         .into_iter()
         .any(|state| {
@@ -519,21 +557,23 @@ fn auto_dataset(
                 &ListFilter {
                     state: Some(state),
                     definition: Some(s.definition.clone()),
-                    limit: Some(1),
+                    limit: Some(BUSY_SCAN),
                 },
                 &worker,
             )
-            .map_or(true, |runs| !runs.is_empty())
+            .map_or(true, |runs| runs.iter().any(current))
         });
     if busy {
         return;
     }
     // The key names this process's epoch, so the first run after a restart classifies
-    // again and restores the kept classification that the restart lost, and a key that
-    // this process already used replays its run, whose state the next tick reads.
+    // again and restores the kept classification that the restart lost, and the setting's
+    // activation, so a setting that returns to an earlier value runs again. A key that
+    // this activation already used replays its run, whose state the next tick reads.
     let key = format!(
-        "auto:{}:{head}:{}",
+        "auto:{}:{}:{head}:{}",
         jobs.epoch().simple(),
+        p.activation.simple(),
         &digest[digest.len().saturating_sub(16)..]
     );
     let submission = Submission {

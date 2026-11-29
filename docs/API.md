@@ -2750,7 +2750,9 @@ budget, no request deadline and its lease renewed at a third of its length. A re
 that waits behind a writer for longer than the rest of the lease ends the attempt, which
 then follows the retry policy. A cancellation of the run stops the classifier within
 about 200 ms. A shutdown stops the run as soon as the server starts to drain and records a
-transient failure, and a restart interrupts a run that was leased. Either way the run spends one of its attempts
+transient failure, also when the run has started its publication but not committed it,
+and a restart interrupts a run that was leased. The lease is renewed until the
+publication takes the writer. Either way the run spends one of its attempts
 and waits for the retry policy's backoff before the worker classifies again. The
 publication replaces the content of the definition's graph with the taxonomy and its
 PROV-O provenance in the commit that completes the run. It reads the graph under the
@@ -2779,13 +2781,16 @@ needs `read`, and changing needs `admin`.
 While it is on, the worker submits a run once the head has not changed for the debounce,
 5 seconds by default, or once the maximum delay, 12 times the debounce by default, has
 passed since the classified commit went stale while writes continue. It submits no run
-while another run of the definition is queued, leased or waiting to retry. A run
+while another run of the definition's current revision is queued, leased or waiting to
+retry. A run accepted under an earlier revision is fenced, so it holds nothing back and
+stays in the job ledger for inspection. A run
 classifies the head it reads when it starts, so the commits that arrive while it waits are
 classified together. A head that a successful run classified is not classified again, and
 neither is the commit of the run's own taxonomy. A failed or cancelled run is not
 repeated until the head changes. A refused submission, as when the dataset's queue is
 full, is tried again after a delay that starts at the debounce, at least one second, and
-doubles up to ten minutes, and a change of the definition or the payload classifies the head again. A
+doubles up to ten minutes, and a change of the definition or the payload classifies the
+head again, also when the setting returns to an earlier value. A
 hand-edited file whose timing is out of range is skipped and logged. After a restart the worker classifies the head once
 more, which restores the kept classification that the restart lost. Each run stays in the
 job ledger as a terminal record, and roadmap item 934 covers the retention of
@@ -2794,7 +2799,8 @@ publication holds the writer while it encodes the taxonomy and compares it with 
 graph, so writers wait for a time that grows with the size of the taxonomy, and roadmap
 item 1497 moves that work off the writer. The answer reports the setting,
 `active`, the checkpoint of the latest successful run as `classified`, and `stale` when the
-head has moved past it. A caller who does not read every graph sees neither the payload
+head has moved past it. The payload is reported without the null members that a request
+may give for a default. A caller who does not read every graph sees neither the payload
 nor `classified`.
 
 ### Import resolution

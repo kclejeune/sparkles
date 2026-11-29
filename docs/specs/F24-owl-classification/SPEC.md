@@ -2095,8 +2095,11 @@ restart interrupts expires, and either way the run spends an attempt and waits f
 retry policy's backoff. A renewal that waits behind a writer past the rest of the lease
 ends the attempt the same way. A classification that read the definition's graph, such
 as through an import, fails without writing, since its publication would replace that
-graph. The side thread goes on renewing the lease while the worker turns the taxonomy into
-quads, and a stop or a lost lease in that time ends the run before it publishes. The
+graph. The side thread goes on renewing the lease and watching the stops while the
+worker turns the taxonomy into quads and the publication digests it and waits for the
+writer. A stop at any point before the publication commits, while it stages the
+replacement included, records a transient failure and writes nothing, and a lost lease
+ends the run without a record. The
 publication replaces the definition's graph under the writer. It deletes every stored quad
 of the graph that the new taxonomy does not hold, blank-node quads and quads written after
 the classification read its snapshot included, and inserts the rest. The quads it changes
@@ -2113,16 +2116,19 @@ The automatic classification is a setting of the main dataset in `ontology-class
 format 1, that names a `classify` definition, a payload, the debounce and the maximum
 delay, which `/$/ontology/{ds}/auto` reads and changes. The tick reads it at each pass and
 skips a file whose timing is out of range. The server's tick submits a run under an idempotency key of the
-head and the payload's digest once the head is quiet or the delay passes, and only while
-no run of the definition is queued, leased or waiting. A run classifies the head when it
+head, the payload's digest and the setting's activation once the head is quiet or the
+delay passes, and only while no run of the definition's current revision is queued,
+leased or waiting. A run that an edit of the definition fenced neither holds the next
+submission back nor settles the head, and it stays in the ledger for inspection. A run classifies the head when it
 starts, so the commits that arrive while it waits are coalesced. A successful run marks its
 checkpoint's commit as classified, and also the commit of its own publication when no other
 commit came between, so the worker does not classify its taxonomy's commit. A failed run is
 not repeated until the head changes, and neither is a cancelled one. A refused
 submission, as when the dataset's queue is full, leaves the head unclassified, and the
 tick tries it again after a delay that starts at the debounce, at least one second, and
-doubles up to ten minutes. A change of the setting's definition or payload classifies the
-head again. The server stops its runs when its drain starts, so each records a transient
+doubles up to ten minutes. A change of the setting's definition or payload starts a new
+activation, which classifies the head again, also when the setting returns to a value it
+had before. The server stops its runs when its drain starts, so each records a transient
 failure before the runtime ends, and the worker looks for runs with the claim's own rules
 of eligibility. The idempotency key
 also names the process's boot epoch, so the first automatic run after a restart
@@ -2149,12 +2155,16 @@ output bound, a run that outlives its lease length, a cancellation and a stop wh
 run works, a run that a restart interrupted, the replacement of blank-node quads and of a
 write made during the run, the count of a steady reclassification, a submitter whose
 write view protects triples, a submission without a durable identity, a built-in claim by
-another principal and a recurring job with a bad payload. Server tests cover submission
+another principal, a recurring job with a bad payload, a stop just before the publication
+commits, a publication that waits past its lease length before it takes the writer, and a
+live lease of another kind that holds the waiting check back. Server tests cover submission
 over HTTP, the submitter checks of the route and of the worker's claim, a submitter who
 does not write the definition's graph, the redacted setting, the built-in worker, the
 automatic classification's debounce, coalescing, maximum delay and settings routes, a
 refused submission tried again, a changed setting, a malformed timing on disk, the
-waiting check and a shutdown that stops a running classification.
+waiting check, a shutdown that stops a running classification, a setting that returns to
+an earlier value, a run that an edit of the definition fenced, and a payload with a null
+member.
 
 ### The Horn rules
 
