@@ -302,7 +302,7 @@ Universal, maximum and exact data restrictions on the left, `DisjointDataPropert
 datatype definitions outside OWL 2 EL and data assertions declined the attempt. Item 1388
 takes all of them but the data assertions in unrooted attempts. Item 1385 takes data atoms
 and keys over data properties in rooted runs that do not count, and rooted attempts do
-not take item 1388's constructs. Runs that count are item 1386.
+not take item 1388's constructs, which item 1599 follows. Runs that count are item 1386.
 Among the twelve development files of the ORE 2015 DL sample that the item's design
 selected, two that already ran in Tier D become complete there. An uncommitted
 development build that preceded the commit of the attempt and its later changes to the

@@ -1871,9 +1871,21 @@ fn eager_service_charges_json_staging_and_streams_long_whitespace_prefix() {
     };
 
     // 1. Long leading whitespace prefix before a small head-first response succeeds under
-    // a tight eager budget.
+    // a tight eager budget. The budget leaves room for the transport's read staging, whose
+    // size follows how TCP coalesces the parts, and the prefix stays well above it, so
+    // the response passes only when the prefix is compacted as it streams.
+    const WS_PARTS: usize = 24;
+    const WS_PART: usize = 16 << 10;
+    const WS_BUDGET: u64 = 160 << 10;
+    const { assert!((WS_PARTS * WS_PART) as u64 >= 2 * WS_BUDGET) };
+    let ws_budget = QueryOptions {
+        max_memory_bytes: Some(WS_BUDGET),
+        ..opts()
+    };
     let ep_ws = Endpoint::start(Arc::new(|| {
-        let mut ws_parts: Vec<Part> = (0..16).map(|_| Part::Bytes(vec![b' '; 16 << 10])).collect();
+        let mut ws_parts: Vec<Part> = (0..WS_PARTS)
+            .map(|_| Part::Bytes(vec![b' '; WS_PART]))
+            .collect();
         ws_parts.push(Part::Bytes(
             br#"{"head":{"vars":["s"]},"results":{"bindings":[{"s":{"type":"uri","value":"urn:ok"}}]}}"#
                 .to_vec(),
@@ -1881,7 +1893,7 @@ fn eager_service_charges_json_staging_and_streams_long_whitespace_prefix() {
         (200, ws_parts)
     }));
     let q_ws = format!("SELECT ?s {{ SERVICE <{}> {{ ?s ?p ?o }} }}", ep_ws.url);
-    let rows = eager(&snap, &q_ws, &tight).unwrap();
+    let rows = eager(&snap, &q_ws, &ws_budget).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0][0],

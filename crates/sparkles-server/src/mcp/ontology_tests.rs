@@ -574,6 +574,7 @@ async fn ontology_tools_read_inferences_and_freshness() {
             held: None,
             grant: None,
             preparation: None,
+            stored_writes: None,
         };
         match server.run_now(tool, map, &mut call).unwrap() {
             super::super::Outcome::Structured(v) => v,
@@ -776,6 +777,7 @@ async fn ontology_mcp_respects_enclosing_deadline_and_cancellation() {
         held: None,
         grant: None,
         preparation: None,
+        stored_writes: None,
     };
     match expired.run_now("ontology_entities", serde_json::Map::new(), &mut call) {
         Err(err) => assert_eq!(&*err.code, "timeout"),
@@ -800,6 +802,7 @@ async fn ontology_mcp_respects_enclosing_deadline_and_cancellation() {
         held: None,
         grant: None,
         preparation: None,
+        stored_writes: None,
     };
     match server.run_now("ontology_entities", serde_json::Map::new(), &mut call) {
         Err(err) => assert!(
@@ -962,6 +965,7 @@ async fn ontology_mcp_resolves_server_import_targets_with_grants() {
         held: None,
         grant: None,
         preparation: None,
+        stored_writes: None,
     };
     let hidden_ents = match server
         .run_now(

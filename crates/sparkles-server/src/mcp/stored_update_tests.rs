@@ -54,6 +54,7 @@ fn grant(level: Level, branches: Option<Vec<String>>) -> Restricted {
         lifts: Vec::new(),
         branches,
         server_models: false,
+        views: Vec::new(),
     }
 }
 

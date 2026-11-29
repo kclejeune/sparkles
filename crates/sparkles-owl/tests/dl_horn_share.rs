@@ -31,10 +31,11 @@ const DEFAULT_TIER_D: [&str; 2] = ["sroiq-004", "sroiq-040"];
 const DATA: [&str; 3] = ["data-015", "mixed-000", "mixed-010"];
 
 /// The fixtures whose default run is a data attempt of Tier D, which takes universal,
-/// maximum and exact data restrictions in negative positions (item 1388). A rooted run
-/// makes no data attempt (item 1385), so it leaves out axioms the attempt takes, and
-/// each leaves out more axioms than the default run. A default run that leaves nothing
-/// out gives HermiT's answer.
+/// maximum and exact data restrictions in negative positions (item 1388). Their axioms
+/// outside OWL 2 EL hold no individual, so the data attempt of a rooted run is unrooted
+/// (item 1385) and takes those restrictions too, and the rooted run leaves out no axiom
+/// that the default run takes. A default run that leaves nothing out gives HermiT's
+/// answer.
 const DATA_ATTEMPT: [&str; 4] = ["data-004", "data-040", "data-046", "data-047"];
 
 fn fixtures() -> PathBuf {
@@ -291,12 +292,10 @@ fn a_rooted_run_leaves_out_nothing_the_default_run_takes() {
                     c.name
                 ));
             }
-            if lost.is_empty() || want.left_out.len() >= got.left_out.len() {
+            if !lost.is_empty() {
                 failures.push(format!(
-                    "{}: the rooted run leaves out {} where the data attempt leaves out {}",
-                    c.name,
-                    got.left_out.len(),
-                    want.left_out.len()
+                    "{}: the rooted run's data attempt leaves out {lost:#?}",
+                    c.name
                 ));
             }
         } else if DATA.contains(&c.name.as_str()) {

@@ -1350,11 +1350,9 @@ impl Norm<'_, '_> {
             C::DataAllValuesFrom(ps, r) if self.data && !self.rooted && ps.len() == 1 => Some(
                 C::DataSomeValuesFrom(ps.clone(), DataRange::ComplementOf(Box::new(r.clone()))),
             ),
-            C::DataMaxCardinality(n, d, r) if self.data && !self.rooted => Some(C::DataMinCardinality(
-                n.checked_add(1)?,
-                d.clone(),
-                r.clone(),
-            )),
+            C::DataMaxCardinality(n, d, r) if self.data && !self.rooted => Some(
+                C::DataMinCardinality(n.checked_add(1)?, d.clone(), r.clone()),
+            ),
             _ => None,
         }
     }
