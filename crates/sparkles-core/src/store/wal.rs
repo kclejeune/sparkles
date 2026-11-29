@@ -1014,6 +1014,15 @@ impl WalCursor {
         })
     }
 
+    pub(crate) fn from_file_with_capacity(
+        file: File,
+        path: &Path,
+        from: WalPoint,
+        capacity: usize,
+    ) -> Result<WalCursor> {
+        Self::new_with(file, path, from, capacity)
+    }
+
     pub(crate) fn buffer_bytes(&self) -> u64 {
         (self.r.capacity() + self.txn.capacity()) as u64
     }
@@ -1093,6 +1102,8 @@ impl WalCursor {
                         self.txn
                             .try_reserve_exact(next - self.txn.len())
                             .map_err(|_| limit.refused())?;
+                        // Release any old-backing overlap credit once relocation finishes.
+                        limit.check(held.saturating_add(self.buffer_bytes()))?;
                     }
                     self.txn.extend_from_slice(&rec);
                 }

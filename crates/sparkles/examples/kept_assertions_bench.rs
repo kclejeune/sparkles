@@ -192,7 +192,7 @@ fn main() {
         let m_dlk = median(&mut dl_kept);
         let m_dlf = median(&mut dl_fresh);
         println!(
-            "threads={threads} el_only={el_only} rounds={rounds} parity=PASS ({parity_checks}/{parity_checks}) | cold={cold_ms:.2}ms | add: kept={m_ak:.2}ms (idx={m_ai:.2} sat={m_as:.2} tax={m_at:.2}) fresh={m_af:.2}ms ({:.2}x) | del: kept={m_dk:.2}ms fresh={m_df:.2}ms ({:.2}x) | dl_instances: kept={m_dlk:.2}ms fresh={m_dlf:.2}ms ({:.2}x) | mem={:.2}MB peak={:.2}MB fresh_mem={:.2}MB",
+            "threads={threads} el_only={el_only} rounds={rounds} parity=PASS ({parity_checks}/{parity_checks}) | cold={cold_ms:.2}ms | add: kept={m_ak:.2}ms (idx={m_ai:.2} sat={m_as:.2} tax={m_at:.2}) fresh={m_af:.2}ms ({:.2}x) | del: kept={m_dk:.2}ms fresh={m_df:.2}ms ({:.2}x) | dl_instances: kept={m_dlk:.2}ms fresh={m_dlf:.2}ms ({:.2}x) | cls_mem={:.2}MiB cls_peak={:.2}MiB fresh_cls_mem={:.2}MiB",
             m_af / m_ak,
             m_df / m_dk,
             m_dlf / m_dlk,

@@ -442,10 +442,10 @@ pub(super) struct KeptFlight<'a> {
     assertions: bool,
     el_only: bool,
     entry: Option<CacheEntry>,
-    /// Prior entry, publication and recency tick from an incompatible key in the same
-    /// slot, held aside until this flight mutates or finishes so a pre-mutation refusal
-    /// restores the proven slot intact.
-    prior: Option<(CacheEntry, Option<Arc<KeptClassification>>, u64)>,
+    /// Prior entry and publication from an incompatible key in the same slot, held aside
+    /// until this flight mutates or finishes so a pre-mutation refusal restores the proven
+    /// slot intact while preserving any concurrent read's LRU touch.
+    prior: Option<(CacheEntry, Option<Arc<KeptClassification>>)>,
     token: Uuid,
     finalized: bool,
     _flight: MutexGuard<'a, ()>,
@@ -480,7 +480,7 @@ impl<'a> KeptFlight<'a> {
             if same {
                 (existing.expect("same implies existing"), None)
             } else {
-                let prior = existing.map(|e| (e, slot.publication.clone(), slot.last_used));
+                let prior = existing.map(|e| (e, slot.publication.clone()));
                 (CacheEntry::new(key, assertions, el_only), prior)
             }
         };
@@ -505,7 +505,7 @@ impl<'a> KeptFlight<'a> {
     /// its retained pool credit is available to the replacement.
     pub fn begin_mutation(&mut self) {
         self.entry().mutated = true;
-        if let Some((prior_entry, prior_pub, _)) = self.prior.take() {
+        if let Some((prior_entry, prior_pub)) = self.prior.take() {
             let detached_pub = {
                 let mut cache = self.state.classify_cache.lock();
                 let slot = cache.slot_mut(self.assertions, self.el_only);
@@ -571,25 +571,21 @@ impl<'a> KeptFlight<'a> {
         drop((retired, prior, self.entry.take()));
     }
     /// Finalize a failed flight. When `preserve` is true (pre-mutation refusal), restore
-    /// the prior proven slot (including an incompatible key's entry and publication) and
-    /// its original recency tick; otherwise discard the slot conservatively.
+    /// the prior proven slot (including an incompatible key's entry and publication) while
+    /// preserving the slot's live recency tick from any concurrent read of the still-visible
+    /// publication; otherwise discard the slot conservatively.
     pub fn finish_err(mut self, preserve: bool) {
         if !preserve {
             self.finish(false);
             return;
         }
-        let (restored_entry, restored_pub, restored_tick, unused) =
-            if let Some((prior_entry, prior_pub, prior_tick)) = self.prior.take() {
-                (
-                    Some(prior_entry),
-                    prior_pub,
-                    Some(prior_tick),
-                    self.entry.take(),
-                )
+        let (restored_entry, restored_pub, unused) =
+            if let Some((prior_entry, prior_pub)) = self.prior.take() {
+                (Some(prior_entry), prior_pub, self.entry.take())
             } else {
                 let entry = self.entry.take();
                 let publication = entry.as_ref().and_then(|e| e.result.clone());
-                (entry, publication, None, None)
+                (entry, publication, None)
             };
         let retired = {
             let mut cache = self.state.classify_cache.lock();
@@ -598,9 +594,6 @@ impl<'a> KeptFlight<'a> {
             let old_entry = std::mem::replace(&mut slot.entry, restored_entry);
             let old_result = std::mem::replace(&mut slot.publication, restored_pub);
             let old_active = slot.active.take();
-            if let Some(tick) = restored_tick {
-                slot.last_used = tick;
-            }
             (old_entry, old_result, old_active)
         };
         self.finalized = true;

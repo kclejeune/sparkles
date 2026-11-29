@@ -2,7 +2,8 @@ use super::*;
 use crate::access::{GraphAccess, GraphRule, Graphs};
 use crate::branch::BranchOptions;
 use crate::handles::ontology::classify::{
-    self, ASSERTION_DIFF_HITS, ASSERTION_SCAN_HITS, ClassifyRequest, REFUSE_ADMISSION,
+    self, ASSERTION_DIFF_HITS, ASSERTION_SCAN_HITS, BEFORE_ADMIT, ClassifyRequest,
+    REFUSE_ADMISSION, RETAINED_PATCH_LOOP_RESIZES,
 };
 use crate::handles::ontology::dl_query::{DlAnswers, DlQueryRequest};
 use crate::store::Store;
@@ -1910,6 +1911,486 @@ fn dl_query_instances_transfers_credit_without_gap_under_pool_contention() {
             pool.domain_stats().work_reserved,
             0,
             "all work credit must be released after dropping answers and caches (combined={combined})"
+        );
+    }
+}
+
+#[test]
+fn kept_assertions_diff_enforces_budget_before_reading_wide_other_graph_wal_txn() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        &dir.path().join("db"),
+        crate::store::StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ds = Dataset::from_store_with(store, DatasetOptions::default());
+    ds.update(&format!(
+        "{P} INSERT DATA {{ GRAPH <urn:ga> {{ :A a owl:Class . :x a :A . }} }}"
+    ))
+    .unwrap();
+    let req_a = OntologyRequest {
+        graphs: vec![GraphRef::Named("urn:ga".into())],
+        ..req()
+    };
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let warm = ds.ontology().classify(&req_a, &c, &opts()).unwrap();
+    assert!(warm.retained);
+
+    // Commit a wide transaction (~132 KiB in the WAL) exclusively to another graph.
+    let mut other = format!("{P} INSERT DATA {{ GRAPH <urn:other> {{ ");
+    for i in 0..4_000 {
+        other.push_str(&format!(":s{i} :p :o{i} . "));
+    }
+    other.push_str("} }");
+    ds.update(&other).unwrap();
+
+    // Warm terminology cache separately so `classify` exercises `try_diff_assertions` on the WAL.
+    let _ = ds.ontology().open(&req_a, &opts()).unwrap();
+    let tight = QueryOptions {
+        max_memory_bytes: Some(32 * 1024),
+        ..opts()
+    };
+    let err =
+        ds.ontology().classify(&req_a, &c, &tight).err().expect(
+            "capped kept classify must refuse before reading a 132 KiB other-graph WAL txn",
+        );
+    assert!(
+        matches!(
+            err,
+            Error::BudgetExceeded(ref b) if b.kind == crate::error::BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        warm.publication.id,
+        "prior slot must be preserved on WAL cursor budget refusal"
+    );
+}
+
+#[test]
+fn retained_assertion_map_reserves_across_two_growth_thresholds_and_refuses_before_mutation() {
+    // Fill a 128-bucket table completely (112 entries).
+    let mut init = String::from(":A a owl:Class . ");
+    for i in 0..112 {
+        init.push_str(&format!(":x{i} a :A . "));
+    }
+    let (_dir, ds) = persistent(&init);
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let warm = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    assert!(warm.retained);
+
+    // Adding 113 distinct assertions crosses two growth thresholds: 128 -> 256 -> 512 buckets.
+    let mut add = format!("{P} INSERT DATA {{ ");
+    for i in 0..113 {
+        add.push_str(&format!(":y{i} a :A . "));
+    }
+    add.push('}');
+    ds.update(&add).unwrap();
+    let _ = ds.ontology().open(&req(), &opts()).unwrap();
+
+    let table_256 = sparkles_budget::sizes::table_bytes_for::<(sparkles_owl::AxiomKind, u32)>(224);
+    let table_512 = sparkles_budget::sizes::table_bytes_for::<(sparkles_owl::AxiomKind, u32)>(448);
+    // Cap strictly below the 512-bucket backing must refuse before mutating the retained slot.
+    let mid_budget = (table_256 + table_512) / 2;
+    assert!(mid_budget < table_512);
+    let tight = QueryOptions {
+        max_memory_bytes: Some(mid_budget as u64),
+        ..opts()
+    };
+    let err = ds
+        .ontology()
+        .classify(&req(), &c, &tight)
+        .err()
+        .expect("two-threshold retained map growth must refuse before mutation");
+    assert!(
+        matches!(
+            err,
+            Error::BudgetExceeded(ref b) if b.kind == crate::error::BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        warm.publication.id,
+        "prior slot must be preserved on two-threshold refusal"
+    );
+
+    // When admitted, the patch must reserve up front so the insertion loop performs 0 resizes
+    // (avoiding the 256+512 bucket intermediate overlap).
+    RETAINED_PATCH_LOOP_RESIZES.with(|n| n.set(0));
+    let grown = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    assert!(grown.retained);
+    assert_eq!(
+        RETAINED_PATCH_LOOP_RESIZES.with(|n| n.get()),
+        0,
+        "patch must reserve full target capacity before inserting so no intermediate resize occurs"
+    );
+}
+
+#[test]
+fn retained_assertion_map_tracks_tombstones_and_admits_tombstone_triggered_resize() {
+    use rustc_hash::FxHashMap;
+    use sparkles_owl::{Axiom, AxiomKind, NamedIndividual};
+
+    // Build 896 assertions filling a 1024-bucket table, and find one whose removal leaves
+    // a tombstone (reducing hashbrown's reported `capacity()` from 896 to 895 while keeping
+    // the 1024-bucket allocation).
+    let mut init = String::from(":A a owl:Class . ");
+    let mut sim: FxHashMap<AxiomKind, u32> = FxHashMap::default();
+    let cls = ClassExpression::Class(Class::new("http://ex.org/A"));
+    let mut keys = Vec::with_capacity(896);
+    for i in 0..896 {
+        init.push_str(&format!(":t{i:04} a :A . "));
+        let k = Axiom::class_assertion(
+            cls.clone(),
+            Individual::Named(NamedIndividual::new(format!("http://ex.org/t{i:04}"))),
+        )
+        .kind;
+        sim.insert(k.clone(), 1);
+        keys.push((i, k));
+    }
+    assert_eq!(sim.len(), 896);
+    assert_eq!(sim.capacity(), 896);
+    let tombstone_idx = keys
+        .iter()
+        .find_map(|(i, k)| {
+            let mut copy = sim.clone();
+            copy.remove(k);
+            (copy.capacity() == copy.len()).then_some(*i)
+        })
+        .expect("a full 1024-bucket table has at least one tombstone-leaving key");
+
+    let (_dir, ds) = persistent(&init);
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let warm = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    assert!(warm.retained);
+
+    // Delete the tombstone-leaving assertion and re-classify via incremental patch.
+    ds.update(&format!(
+        "{P} DELETE DATA {{ :t{tombstone_idx:04} a :A . }}"
+    ))
+    .unwrap();
+    let after_del = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    assert!(after_del.retained);
+
+    // Now insert 1 new assertion. Because a tombstone reduced reported capacity to 895
+    // while 896 entries fill > half of the 1024-bucket backing, hashbrown doubles the
+    // table to 2048 buckets (`cap = 1792`), NOT 1024 buckets (`cap = 896`).
+    ds.update(&format!("{P} INSERT DATA {{ :t_extra a :A . }}"))
+        .unwrap();
+    let _ = ds.ontology().open(&req(), &opts()).unwrap();
+
+    let old_table = sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(896);
+    let grown_table = sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(1792);
+    // Pick a budget strictly above `old_table` (+ WAL/delta overhead) and strictly below
+    // `grown_table`: passes if prediction uses reduced reported capacity (895 -> 896),
+    // refuses if prediction uses the actual 1024-bucket backing (896 -> 1792).
+    let mid_budget = old_table + old_table / 2;
+    assert!(mid_budget < grown_table);
+    let mid_opts = QueryOptions {
+        max_memory_bytes: Some(mid_budget as u64),
+        ..opts()
+    };
+    let err = ds
+        .ontology()
+        .classify(&req(), &c, &mid_opts)
+        .err()
+        .expect("tombstone-triggered resize to 2048 buckets must refuse before mutation");
+    assert!(
+        matches!(
+            err,
+            Error::BudgetExceeded(ref b) if b.kind == crate::error::BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        after_del.publication.id,
+        "prior slot must be preserved on tombstone-resize refusal"
+    );
+}
+
+#[test]
+fn delta_mapping_admits_overlap_for_large_literal_and_duplicate_key() {
+    // 1. Single large mapped literal: cap admits decoder alone, refuses decoder + map_scratch.
+    let (_dir, ds) = persistent(":A a owl:Class . :dp a owl:DatatypeProperty . :x a :A .");
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let warm = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    assert!(warm.retained);
+
+    let big_len = 32 * 1024usize;
+    let big = "Z".repeat(big_len);
+    ds.update(&format!("{P} INSERT DATA {{ :x :dp \"{big}\" . }}"))
+        .unwrap();
+    let opened = ds.ontology().open(&req(), &opts()).unwrap();
+
+    // Measure the exact decoder peak for the single large literal triple.
+    let snap = ds.store().snapshot();
+    let s_id = snap.lookup_iri("http://ex.org/x").unwrap();
+    let p_id = snap.lookup_iri("http://ex.org/dp").unwrap();
+    let lit = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(big.clone()));
+    let o_id = snap.lookup_key(&sparkles_core::id::term_key(&lit)).unwrap();
+    let mut probe_mem = crate::reasoning::memory::Memory::new(None, None);
+    let mut noop = || Ok(());
+    for id in [s_id, p_id, o_id] {
+        crate::reasoning::memory::term(&snap, id, &mut probe_mem, &mut noop).unwrap();
+    }
+    let decoder_bytes = probe_mem.bytes();
+    drop(opened);
+
+    // `map_scratch = 512 + 2 * triple_payload` (~64 KiB for a 32 KiB literal).
+    // A cap of `decoder_bytes + big_len` admits the decoder + WAL/delta overhead
+    // (~8 KiB) cleanly, while refusing `decoder_bytes + map_scratch`.
+    let single_cap = decoder_bytes + big_len as u64;
+    let single_opts = QueryOptions {
+        max_memory_bytes: Some(single_cap),
+        ..opts()
+    };
+    let err = ds
+        .ontology()
+        .classify(&req(), &c, &single_opts)
+        .err()
+        .expect("delta mapping must refuse when decoded triple + mapped axiom overlap exceeds cap");
+    assert!(
+        matches!(
+            err,
+            Error::BudgetExceeded(ref b) if b.kind == crate::error::BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        warm.publication.id,
+        "prior slot must be preserved on delta mapping overlap refusal"
+    );
+
+    // 2. Duplicate mapped key across two named graphs: Quad 1 fits with overlap,
+    // Quad 2 maps to the same `DataPropertyAssertion` key while Quad 1's ~32 KiB key
+    // is already retained in `net`, so Quad 2's decoder fits alone but its overlap refuses.
+    let (_dir2, ds2) = persistent("");
+    ds2.update(&format!(
+        "{P} INSERT DATA {{
+            GRAPH <urn:g1> {{ :A a owl:Class . :dp a owl:DatatypeProperty . :x a :A . }}
+            GRAPH <urn:g2> {{ :A a owl:Class . :dp a owl:DatatypeProperty . :x a :A . }}
+        }}"
+    ))
+    .unwrap();
+    let req2 = OntologyRequest {
+        graphs: vec![
+            GraphRef::Named("urn:g1".into()),
+            GraphRef::Named("urn:g2".into()),
+        ],
+        ..req()
+    };
+    let warm2 = ds2.ontology().classify(&req2, &c, &opts()).unwrap();
+    assert!(warm2.retained);
+
+    ds2.update(&format!(
+        "{P} INSERT DATA {{
+            GRAPH <urn:g1> {{ :x :dp \"{big}\" . }}
+            GRAPH <urn:g2> {{ :x :dp \"{big}\" . }}
+        }}"
+    ))
+    .unwrap();
+    let _ = ds2.ontology().open(&req2, &opts()).unwrap();
+
+    // Quad 1 peak is `wal_vec + decoder_bytes + 2*big_len`.
+    // Quad 2 decoder-only peak is `wal_vec + big_len + decoder_bytes` (< Quad 1 peak).
+    // Quad 2 overlap peak is `wal_vec + big_len + decoder_bytes + 2*big_len` (= Quad 1 peak + big_len).
+    // Picking `decoder_bytes + 2*big_len + big_len / 2` admits Quad 1 and Quad 2's decoder
+    // alone, and refuses Quad 2's mapping overlap!
+    let dup_cap = decoder_bytes + (big_len as u64 * 2) + (big_len as u64 / 2);
+    let dup_opts = QueryOptions {
+        max_memory_bytes: Some(dup_cap),
+        ..opts()
+    };
+    let err2 = ds2
+        .ontology()
+        .classify(&req2, &c, &dup_opts)
+        .err()
+        .expect("duplicate mapped key must still admit mapping overlap before dropping credit");
+    assert!(
+        matches!(
+            err2,
+            Error::BudgetExceeded(ref b) if b.kind == crate::error::BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded, got {err2:?}"
+    );
+    assert_eq!(
+        result_slot(&ds2, true, false).unwrap().id,
+        warm2.publication.id,
+        "prior slot must be preserved on duplicate-key mapping refusal"
+    );
+}
+
+#[test]
+fn incompatible_refusal_preserves_concurrent_kept_read_lru_touch() {
+    struct CapRestore(usize);
+    impl Drop for CapRestore {
+        fn drop(&mut self) {
+            TEST_RETENTION_CAP.with(|c| c.set(self.0));
+        }
+    }
+
+    let (_dir, ds) = persistent("");
+    ds.update(&format!(
+        "{P} INSERT DATA {{
+            GRAPH <urn:ga> {{ :A a owl:Class . :B a owl:Class . :A rdfs:subClassOf :B . :x a :A . }}
+            GRAPH <urn:gb> {{ :C a owl:Class . :y a :C . }}
+        }}"
+    ))
+    .unwrap();
+    let req_a = OntologyRequest {
+        graphs: vec![GraphRef::Named("urn:ga".into())],
+        ..req()
+    };
+    let req_b = OntologyRequest {
+        graphs: vec![GraphRef::Named("urn:gb".into())],
+        ..req()
+    };
+
+    // Warm 3 slots in order: (true, false) oldest, (false, false) second, (false, true) newest.
+    let kept_a = ds
+        .ontology()
+        .classify(
+            &req_a,
+            &ClassifyRequest {
+                assertions: true,
+                el_only: false,
+                threads: 1,
+                ..Default::default()
+            },
+            &opts(),
+        )
+        .unwrap();
+    assert!(kept_a.retained);
+    let id_a = kept_a.publication.id;
+    for (a, e) in [(false, false), (false, true)] {
+        let k = ds
+            .ontology()
+            .classify(
+                &req_a,
+                &ClassifyRequest {
+                    assertions: a,
+                    el_only: e,
+                    threads: 1,
+                    ..Default::default()
+                },
+                &opts(),
+            )
+            .unwrap();
+        assert!(k.retained);
+    }
+
+    let bytes_of = |a: bool, e: bool| -> usize {
+        ds.state()
+            .classify_cache
+            .lock()
+            .slot(a, e)
+            .entry
+            .as_ref()
+            .map_or(0, |en| en.retained_bytes)
+    };
+    let b_tf = bytes_of(true, false);
+    let b_ff = bytes_of(false, false);
+    let b_ft = bytes_of(false, true);
+    assert!(b_tf > 0 && b_ff > 0 && b_ft > 0);
+
+    // Pause graph B's incompatible flight on slot (true, false) during pre-mutation admission.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let ds_b = ds.clone();
+    let req_b_c = req_b.clone();
+    let flight_b = std::thread::spawn(move || {
+        BEFORE_ADMIT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = resume_rx.recv_timeout(Duration::from_secs(10));
+            }));
+        });
+        REFUSE_ADMISSION.with(|f| f.set(true));
+        ds_b.ontology().classify(
+            &req_b_c,
+            &ClassifyRequest {
+                assertions: true,
+                el_only: false,
+                threads: 1,
+                ..Default::default()
+            },
+            &opts(),
+        )
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("graph B flight entered pre-mutation admission");
+
+    // While graph B is paused in admission, read graph A by exact result ID.
+    let hit = read(
+        &ds,
+        &req_a,
+        &KeptQuery {
+            assertions: true,
+            el_only: false,
+            result_id: Some(id_a),
+            ..Default::default()
+        },
+    );
+    assert_eq!(hit.status, Status::Available);
+    assert_eq!(hit.result.unwrap().result_id, id_a);
+
+    // Resume graph B so it refuses and restores graph A without rolling back the LRU touch.
+    let _ = resume_tx.send(());
+    let err_b = flight_b.join().unwrap().err().expect("graph B must refuse");
+    assert!(matches!(err_b, Error::Timeout));
+
+    // Force exactly one eviction by classifying slot (true, true) under a 3-slot cap.
+    // Because graph A in (true, false) was just touched, (false, false) must be evicted,
+    // NOT (true, false).
+    let cap = b_tf + b_ft + b_tf + b_ff / 2;
+    {
+        let _restore = CapRestore(TEST_RETENTION_CAP.with(|c| c.replace(cap)));
+        let k_tt = ds
+            .ontology()
+            .classify(
+                &req_a,
+                &ClassifyRequest {
+                    assertions: true,
+                    el_only: true,
+                    threads: 1,
+                    ..Default::default()
+                },
+                &opts(),
+            )
+            .unwrap();
+        assert!(k_tt.retained);
+        assert!(
+            result_slot(&ds, false, false).is_none(),
+            "slot (false, false) should be evicted as LRU after concurrent read touched (true, false)"
+        );
+        assert_eq!(
+            result_slot(&ds, true, false).map(|p| p.id),
+            Some(id_a),
+            "graph A in (true, false) must survive eviction because its concurrent read touch was preserved"
         );
     }
 }

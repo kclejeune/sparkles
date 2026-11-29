@@ -22,10 +22,17 @@ configuration (99 of 99 checks passed). Because each delete immediately
 follows a DL query that temporarily inserted query-class and
 declared-individual axioms into the saturation, delete times include removing
 that DL-query overlay while insert times measure a direct assertion edit.
+The classifier estimate column reports each configuration's final insertion
+round `classification.stats.memory` in MiB (bytes divided by 1,048,576) for
+kept and fresh runs. The maximum kept-insertion `classification.stats.peak_memory`
+across the 11 rounds was 27.96 MiB on one thread and 56.18 MiB on four threads.
+These figures reflect classifier statistics only and do not include the facade's
+retained `KeptAssertions` map, auxiliary slot and publication bytes, whole-request
+peak, or process resident memory.
 These are approximate Boat development measurements pending confirmation on
 the benchmark host.
 
-| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh memory (MB) |
+| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh classifier estimate (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Default | 1 | 37.33 (`idx=19.22`, `sat=0.19`, `tax=3.67`) | 355.87 (9.53×) | 106.13 | 326.41 (3.08×) | 138.18 / 368.77 (2.67×) | 26.49 / 22.41 |
 | Default | 4 | 24.43 (`idx=14.32`, `sat=0.26`, `tax=3.42`) | 331.49 (13.57×) | 85.04 | 324.01 (3.81×) | 98.16 / 362.23 (3.69×) | 29.82 / 23.64 |

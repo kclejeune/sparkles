@@ -503,6 +503,17 @@ fn walk_wal(
     o: &DiffOptions,
     f: &mut dyn FnMut(u8, [Id; 4]) -> Result<()>,
 ) -> Result<u64> {
+    walk_wal_with(c, after, through, o, &crate::budgeted::Unlimited, f)
+}
+
+fn walk_wal_with<C: crate::budgeted::Control>(
+    c: &mut super::wal::WalCursor,
+    after: u64,
+    through: u64,
+    o: &DiffOptions,
+    limit: &C,
+    f: &mut dyn FnMut(u8, [Id; 4]) -> Result<()>,
+) -> Result<u64> {
     if after >= through {
         return Ok(0);
     }
@@ -513,7 +524,7 @@ fn walk_wal(
             o.check()?;
         }
         txns += 1;
-        let Some((seq, txn)) = c.next()? else {
+        let Some((seq, txn, _)) = c.next_with(limit, 0)? else {
             return Err(Error::Corrupt(format!(
                 "{}: the log ends before commit {through}",
                 c.path().display()
@@ -534,6 +545,149 @@ fn walk_wal(
         if seq >= through {
             return Ok(changes);
         }
+    }
+}
+
+/// Accounting control for [`Store::changed_ids_metered`]: enforces cancellation,
+/// deadline, bounded lock waits, and delta-based admission/release of WAL cursor
+/// buffers (I/O buffer and old/new transaction backings during growth).
+struct DiffCursorControl<'a> {
+    opts: &'a DiffOptions,
+    admission: Option<DiffAdmission<'a>>,
+    release: &'a dyn Fn(u64),
+    charged: std::cell::Cell<u64>,
+}
+
+impl<'a> DiffCursorControl<'a> {
+    fn new(
+        opts: &'a DiffOptions,
+        admission: Option<DiffAdmission<'a>>,
+        release: &'a dyn Fn(u64),
+    ) -> Self {
+        Self {
+            opts,
+            admission,
+            release,
+            charged: std::cell::Cell::new(0),
+        }
+    }
+
+    fn release_all(&self) {
+        let held = self.charged.replace(0);
+        if held > 0 && self.admission.is_some() {
+            (self.release)(held);
+        }
+    }
+
+    fn choose_io_capacity(&self) -> Result<usize> {
+        self.opts.check()?;
+        let Some(admit) = self.admission else {
+            let cap = 64usize << 10;
+            self.charged.set(cap as u64);
+            return Ok(cap);
+        };
+        const INITIAL: u64 = 4 << 10;
+        match admit(INITIAL) {
+            Ok(()) => {
+                self.charged.set(INITIAL);
+                Ok(INITIAL as usize)
+            }
+            Err(Error::BudgetExceeded(b))
+                if matches!(
+                    b.kind,
+                    crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                ) =>
+            {
+                let used = b.requested.saturating_sub(INITIAL);
+                let remaining = b.limit.saturating_sub(used);
+                let scaled = remaining.saturating_div(8).min(INITIAL).max(WAL_REC as u64);
+                if scaled < INITIAL && scaled > WAL_REC as u64 {
+                    match admit(scaled) {
+                        Ok(()) => {
+                            self.charged.set(scaled);
+                            return Ok(scaled as usize);
+                        }
+                        Err(Error::BudgetExceeded(b2))
+                            if matches!(
+                                b2.kind,
+                                crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                            ) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                admit(WAL_REC as u64)?;
+                self.charged.set(WAL_REC as u64);
+                Ok(WAL_REC)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for DiffCursorControl<'_> {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+impl crate::budgeted::Control for DiffCursorControl<'_> {
+    const CHECKS: bool = true;
+    const ACCOUNTS: bool = true;
+
+    #[inline]
+    fn check(&self, bytes: u64) -> Result<()> {
+        self.opts.check()?;
+        let cur = self.charged.get();
+        if bytes > cur {
+            if let Some(admit) = self.admission {
+                admit(bytes - cur)?;
+            }
+            self.charged.set(bytes);
+        } else if bytes < cur {
+            if self.admission.is_some() {
+                (self.release)(cur - bytes);
+            }
+            self.charged.set(bytes);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn remaining(&self) -> u64 {
+        u64::MAX
+    }
+
+    #[inline]
+    fn lock<'m, T>(
+        &self,
+        mutex: &'m parking_lot::Mutex<T>,
+    ) -> Result<parking_lot::MutexGuard<'m, T>> {
+        loop {
+            self.opts.check()?;
+            if let Some(guard) = mutex.try_lock_for(std::time::Duration::from_millis(10)) {
+                self.opts.check()?;
+                return Ok(guard);
+            }
+        }
+    }
+
+    #[inline]
+    fn read_lock<'m, T>(
+        &self,
+        lock: &'m parking_lot::RwLock<T>,
+    ) -> Result<parking_lot::RwLockReadGuard<'m, T>> {
+        loop {
+            self.opts.check()?;
+            if let Some(guard) = lock.try_read_for(std::time::Duration::from_millis(10)) {
+                self.opts.check()?;
+                return Ok(guard);
+            }
+        }
+    }
+
+    #[inline]
+    fn read_limit(&self) -> crate::history::ReadLimit<'_> {
+        crate::budgeted::Unlimited.read_limit()
     }
 }
 
@@ -1031,6 +1185,7 @@ impl Store {
             after,
             through: to.commit,
         };
+        let control = DiffCursorControl::new(o, admission, release);
         // The plan and the open share one hold of the history lock, so a collection
         // cannot remove the generation between them. Read `live.commit` directly from
         // the lock-free published snapshot so immutable snapshot readers never block
@@ -1040,30 +1195,50 @@ impl Store {
             let live = self.snapshot();
             let current = commit::generation_number(&live.generation.name);
             let head = live.commit;
-            let mut h = loop {
-                o.check()?;
-                if let Some(h) = hist.try_lock_for(std::time::Duration::from_millis(10)) {
-                    break h;
-                }
-            };
-            o.check()?;
+            let mut h = crate::budgeted::Control::lock(&control, hist)?;
             if plan(&retained_logs(&h, current, head), after, to.commit) != [whole] {
                 return Ok(None);
             }
             self.retained_log(&mut h, no, current, &live)?
         };
-        let Some(opened) = opened else {
+        let Some((generation, entry, file)) = opened else {
             return Ok(None);
         };
-        let (generation, mut cursor) = self.log_cursor(opened, after)?;
         if !Arc::ptr_eq(&generation, &to.generation) {
             return Ok(None);
         }
+        let path = entry.dir.join("wal.log");
+        // Look up the starting WAL position under the caller's controls; never trigger
+        // an unlimited `WalIndex::scan` on a missing index.
+        let from = {
+            let ix = crate::budgeted::Control::lock(&control, &generation.wal_index)?;
+            ix.as_ref()
+                .map(|ix| ix.floor(after))
+                .unwrap_or(super::wal::WalPoint {
+                    seq: entry.base.seq,
+                    offset: 0,
+                })
+        };
+        let io_cap = control.choose_io_capacity()?;
+        let mut cursor = super::wal::WalCursor::from_file_with_capacity(file, &path, from, io_cap)?;
+        debug_assert_eq!(cursor.buffer_bytes(), control.charged.get());
+
+        struct TableCreditGuard<'a> {
+            release: &'a dyn Fn(u64),
+            bytes: usize,
+        }
+        impl Drop for TableCreditGuard<'_> {
+            fn drop(&mut self) {
+                if self.bytes > 0 {
+                    (self.release)(self.bytes as u64);
+                }
+            }
+        }
+        let mut table_credit = TableCreditGuard { release, bytes: 0 };
         let mut net: hashbrown::HashMap<[Id; 4], bool, rustc_hash::FxBuildHasher> =
             hashbrown::HashMap::default();
-        let mut table_bytes = 0;
         let mut table_capacity = 0;
-        walk_wal(&mut cursor, after, to.commit, o, &mut |op, q| {
+        walk_wal_with(&mut cursor, after, to.commit, o, &control, &mut |op, q| {
             if !graphs.contains(&q[3]) || net.remove(&q).is_some() {
                 return Ok(());
             }
@@ -1085,9 +1260,11 @@ impl Store {
                     admit(needed as u64)?;
                     net.reserve(1);
                     debug_assert_eq!(net.capacity(), capacity);
-                    release(table_bytes as u64);
+                    let old_bytes = std::mem::replace(&mut table_credit.bytes, needed);
+                    if old_bytes > 0 {
+                        release(old_bytes as u64);
+                    }
                     table_capacity = capacity;
-                    table_bytes = needed;
                 }
             }
             net.insert(q, op == WAL_INSERT);
@@ -1096,13 +1273,15 @@ impl Store {
             }
             Ok(())
         })?;
+        drop(cursor);
+        control.release_all();
         o.over(net.len() as u64)?;
         if let Some(admit) = admission {
             admit((net.len() as u64).saturating_mul(size_of::<IdChange>() as u64))?;
         }
         let mut changes = Vec::with_capacity(net.len());
         changes.extend(net);
-        release(table_bytes as u64);
+        drop(table_credit);
         changes.sort_unstable_by_key(|(q, added)| (*added, [q[3].0, q[0].0, q[1].0, q[2].0]));
         Ok(Some(changes))
     }
@@ -1367,5 +1546,123 @@ mod tests {
         // an empty log at the end of a generation
         let gens = [(1, 0, 5), (2, 5, 5)];
         assert_eq!(plan(&gens, 4, 5), [log(1, 4, 5)]);
+    }
+
+    #[test]
+    fn changed_ids_metered_cancels_mid_wal_crc_and_before_after_without_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                bulk_threshold: 100_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut body = String::from("INSERT DATA { ");
+        for i in 0..4_500 {
+            body.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> . "));
+        }
+        body.push('}');
+        crate::sparql::update::update(&store, &body, &Default::default()).unwrap();
+        let after = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:after> <urn:p> <urn:o> }",
+            &Default::default(),
+        )
+        .unwrap();
+        let head = store.snapshot();
+        // Force the missing-index path so commit 1 (before `after`) is read while seeking.
+        *head.generation.wal_index.lock() = None;
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let chunks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let diff_opts = DiffOptions {
+            cancellation: Some(crate::task::Cancellation::from_flags([flag.clone()])),
+            ..Default::default()
+        };
+        let observer = {
+            let flag = flag.clone();
+            let chunks = chunks.clone();
+            Arc::new(move |seq: u64, _processed: usize, _total: usize| {
+                if seq == after {
+                    chunks.fetch_add(1, Ordering::Relaxed);
+                    flag.store(true, Ordering::Relaxed);
+                }
+            })
+        };
+        let res = commit::with_wal_crc_observer(observer, || {
+            store.changed_ids_metered(
+                after,
+                &head,
+                &[Id::DEFAULT_GRAPH],
+                &diff_opts,
+                None,
+                &|_| {},
+            )
+        });
+        assert!(
+            matches!(res, Err(Error::Cancelled)),
+            "expected mid-CRC cancellation before `after`, got {res:?}"
+        );
+        assert_eq!(
+            chunks.load(Ordering::Relaxed),
+            1,
+            "CRC verification must stop after the first 64 KiB chunk once cancelled"
+        );
+    }
+
+    #[test]
+    fn changed_ids_metered_honors_cancellation_waiting_for_wal_index_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap());
+        let before = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:s> <urn:p> <urn:o> }",
+            &Default::default(),
+        )
+        .unwrap();
+        let head = store.snapshot();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let generation = head.generation.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = generation.wal_index.lock();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let store_c = Arc::clone(&store);
+        let head_c = head.clone();
+        std::thread::spawn(move || {
+            let opts = DiffOptions {
+                deadline: Some(Instant::now() + std::time::Duration::from_millis(50)),
+                ..Default::default()
+            };
+            let res = store_c.changed_ids_metered(
+                before,
+                &head_c,
+                &[Id::DEFAULT_GRAPH],
+                &opts,
+                None,
+                &|_| {},
+            );
+            let _ = res_tx.send(res);
+        });
+        let got = res_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let res = got.expect("changed_ids_metered must not hang on held wal_index mutex");
+        assert!(
+            matches!(res, Err(Error::Timeout)),
+            "expected Timeout while waiting for wal_index, got {res:?}"
+        );
     }
 }

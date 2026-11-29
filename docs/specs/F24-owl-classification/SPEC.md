@@ -763,16 +763,22 @@ persistent `Dataset`, 11 rounds with 33 of 33 consistency, completeness, exclusi
 taxonomy-axiom and DL-query instance parity checks passing per configuration), kept
 2-assertion edits and interleaved DL-query instance retrievals measured:
 
-| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh memory (MB) |
+| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh classifier estimate (MiB) |
 |---|---|---|---|---|---|---|---|
 | Default | 1 | 37.33 (`idx=19.22`, `sat=0.19`, `tax=3.67`) | 355.87 (9.53×) | 106.13 | 326.41 (3.08×) | 138.18 / 368.77 (2.67×) | 26.49 / 22.41 |
 | Default | 4 | 24.43 (`idx=14.32`, `sat=0.26`, `tax=3.42`) | 331.49 (13.57×) | 85.04 | 324.01 (3.81×) | 98.16 / 362.23 (3.69×) | 29.82 / 23.64 |
 | EL-only | 1 | 36.81 (`idx=15.57`, `sat=0.17`, `tax=3.91`) | 356.87 (9.69×) | 103.60 | 322.01 (3.11×) | 119.31 / 338.71 (2.84×) | 26.49 / 22.41 |
 
-The memory tradeoff is +4.08 MB (+18.2%) on one thread for the retained normalization and
-index-patch state alongside `KeptAssertions` (peak 27.96 MB). These are approximate Boat
-development measurements on `bx_z8s55a5v`; confirmation on the benchmark host remains
-queued.
+The classifier estimate column reports the final insertion round's
+`classification.stats.memory` in MiB (bytes divided by 1,048,576). On one thread, the
+kept classifier estimate is 4.08 MiB (+18.2%) above the fresh classifier estimate for
+the retained normalization and index-patch state, and the maximum kept-insertion
+`classification.stats.peak_memory` across the 11 rounds is 27.96 MiB on one thread and
+56.18 MiB on four threads. These figures cover classifier statistics only and exclude the
+facade's separate `KeptAssertions` map, slot and publication auxiliary bytes,
+whole-request peak, and process resident memory; total kept-slot footprint was not
+separately recorded in this run. These are approximate Boat development measurements on
+`bx_z8s55a5v`, and confirmation on the benchmark host remains queued.
 
 Item 1277 charges the modules' pass of [completeness for the whole
 ontology](#completeness-for-the-whole-ontology) to the classifier's memory budget and the
