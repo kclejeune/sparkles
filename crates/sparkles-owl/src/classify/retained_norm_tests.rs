@@ -3488,3 +3488,626 @@ fn a_state_kept_over_another_list_is_not_patched() {
     assert_eq!(patches(), p + 1, "the next run over the same list patches");
     oracle(&mut sat, &now);
 }
+
+#[test]
+fn first_counted_build_preadmits_counts_under_real_cap_and_pool() {
+    // Part 1: First counted build (no prior retained_norm or counts). Use many LHS-only
+    // existential expressions and empty-role existentials so `Counts` is substantial,
+    // and verify that both a real `max_memory` cap and a real `charge` pool refuse the
+    // optional `Counts` pre-admission before allocating it while the run stays usable.
+    let mut body = String::from(
+        "SubObjectPropertyOf(:bot owl:bottomObjectProperty)\n\
+         ReflexiveObjectProperty(:ref)\n\
+         ObjectPropertyRange(:ref :R)\n\
+         SubClassOf(:C0 :C1)\n",
+    );
+    for i in 0..20 {
+        body.push_str(&format!("Declaration(Class(:C{i}))\n"));
+        body.push_str(&format!("Declaration(ObjectProperty(:p{i}))\n"));
+    }
+    for i in 0..20 {
+        for j in 0..20 {
+            for k in 0..8 {
+                body.push_str(&format!(
+                    "SubClassOf(ObjectSomeValuesFrom(:p{i} ObjectSomeValuesFrom(:p{j} ObjectSomeValuesFrom(:p{k} :C0))) :C1)\n"
+                ));
+            }
+        }
+    }
+    for i in 0..10 {
+        for j in 0..10 {
+            body.push_str(&format!(
+                "SubClassOf(:C2 ObjectSomeValuesFrom(:bot ObjectSomeValuesFrom(:p{i} ObjectSomeValuesFrom(:p{j} :C3))))\n"
+            ));
+        }
+    }
+    let base = kinds(&body);
+    let mut next_body = body.clone();
+    next_body.push_str("SubClassOf(:Probe :C0)\n");
+    let now = kinds(&next_body);
+    let mut third_body = next_body.clone();
+    third_body.push_str("SubClassOf(:Probe2 :Probe)\n");
+    let third = kinds(&third_body);
+    let base_refs: Vec<&AxiomKind> = base.iter().collect();
+    let now_refs: Vec<&AxiomKind> = now.iter().collect();
+    let third_refs: Vec<&AxiomKind> = third.iter().collect();
+    let fresh = Saturation::new()
+        .classify(&now_refs, None, &lim(1))
+        .unwrap();
+    let fresh3 = Saturation::new()
+        .classify(&third_refs, None, &lim(1))
+        .unwrap();
+
+    // Measure first kept edit peak WITH counts.
+    let mut sat_with = Saturation::new();
+    sat_with.classify(&base_refs, None, &lim(1)).unwrap();
+    let out_with = edit_with(&mut sat_with, &base, &now, &lim(1)).unwrap();
+    assert!(out_with.stats.incremental);
+    assert!(
+        sat_with
+            .index
+            .as_ref()
+            .is_some_and(|ix| ix.counts.is_some()),
+        "uncapped first kept edit builds counts"
+    );
+    let counts_sz = sat_with
+        .index
+        .as_ref()
+        .unwrap()
+        .counts
+        .as_ref()
+        .unwrap()
+        .bytes();
+    assert!(counts_sz > 16_000, "counts are substantial: {counts_sz}");
+    let peak_with = out_with.stats.peak_memory;
+
+    let pool = |cap: usize| {
+        let paid = std::sync::Arc::new(AtomicUsize::new(0));
+        Limits {
+            charge: Some(std::sync::Arc::new(move |n: usize| {
+                let was = paid.load(Ordering::SeqCst);
+                was + n <= cap && {
+                    paid.fetch_add(n, Ordering::SeqCst);
+                    true
+                }
+            })),
+            ..lim(1)
+        }
+    };
+    let step = (counts_sz / 4).max(1024);
+    for (name, make) in [
+        (
+            "cap",
+            &(|cap: usize| Limits {
+                max_memory: Some(cap),
+                ..lim(1)
+            }) as &dyn Fn(usize) -> Limits,
+        ),
+        ("pool", &pool),
+    ] {
+        let mut refused_first = 0;
+        for i in 1..48 {
+            let cap = peak_with.saturating_sub(i * step);
+            let mut sat = Saturation::new();
+            sat.classify(&base_refs, None, &lim(1)).unwrap();
+            let _ref = retained_norm::Scoped::set(&index::COUNTS_BUILD_REFUSALS, 0);
+            let res = edit_with(&mut sat, &base, &now, &make(cap));
+            let refused = index::COUNTS_BUILD_REFUSALS.with(|c| c.get());
+            match res {
+                Ok(out) => {
+                    assert_eq!(out.taxonomy, fresh.taxonomy, "{name} {cap}");
+                    if refused > 0 {
+                        assert!(
+                            sat.index.as_ref().is_some_and(|ix| ix.counts.is_none()),
+                            "{name} {cap}: refused counts build leaves counts absent"
+                        );
+                        refused_first += 1;
+                        let out3 = edit_with(&mut sat, &now, &third, &lim(1)).unwrap();
+                        assert_eq!(out3.taxonomy, fresh3.taxonomy, "{name} {cap} follow-up");
+                    }
+                }
+                Err(Error::Memory { .. }) => {
+                    if refused > 0 {
+                        refused_first += 1;
+                    }
+                }
+                Err(e) => panic!("{name} {cap}: {e:?}"),
+            }
+        }
+        assert!(
+            refused_first > 0,
+            "{name}: first counted build must hit counts pre-admission refusal at the boundary"
+        );
+    }
+
+    // Part 2: Read-only handback (`patch_back` live in the build budget floor during
+    // `Index::build_counted`, dropped before saturation). Because `patch_back` pushes
+    // `Index::build_counted` to the global peak, a cap right at the `Counts` boundary
+    // refuses `Counts` while the kept run STILL completes incrementally without counts.
+    let mut hb_body = body.clone();
+    hb_body.push_str(
+        "ObjectPropertyRange(:ranged :C1)\n\
+         ClassAssertion(:C0 :indA)\n\
+         ClassAssertion(:C1 :indB)\n",
+    );
+    let (mut sat_hb_ref, warm_hb) = kept(&hb_body);
+    let mut hb_next_body = hb_body.clone();
+    hb_next_body.push_str("SubClassOf(:H :A)\nObjectPropertyAssertion(:ranged :indA :indB)\n");
+    let hb_now = kinds(&hb_next_body);
+    let hb_now_refs: Vec<&AxiomKind> = hb_now.iter().collect();
+    let fresh_hb = Saturation::new()
+        .classify(&hb_now_refs, None, &lim(1))
+        .unwrap();
+    let hb_start = handbacks();
+    let out_hb_with = edit_with(&mut sat_hb_ref, &warm_hb, &hb_now, &lim(1)).unwrap();
+    assert!(out_hb_with.stats.incremental);
+    assert_eq!(
+        handbacks(),
+        hb_start + 1,
+        "ranged assertion hands back old index"
+    );
+    let hb_peak = out_hb_with.stats.peak_memory;
+    let hb_counts_sz = sat_hb_ref
+        .index
+        .as_ref()
+        .unwrap()
+        .counts
+        .as_ref()
+        .unwrap()
+        .bytes();
+    let hb_step = (hb_counts_sz / 8).max(512);
+    for (name, make) in [
+        (
+            "cap",
+            &(|cap: usize| Limits {
+                max_memory: Some(cap),
+                ..lim(1)
+            }) as &dyn Fn(usize) -> Limits,
+        ),
+        ("pool", &pool),
+    ] {
+        let mut skipped_counts_kept = 0;
+        for i in 1..24 {
+            let cap = hb_peak.saturating_sub(i * hb_step);
+            let (mut sat, warm) = kept(&hb_body);
+            let _ref = retained_norm::Scoped::set(&index::COUNTS_BUILD_REFUSALS, 0);
+            let res = edit_with(&mut sat, &warm, &hb_now, &make(cap));
+            let refused = index::COUNTS_BUILD_REFUSALS.with(|c| c.get());
+            match res {
+                Ok(out) => {
+                    assert_eq!(out.taxonomy, fresh_hb.taxonomy, "handback {name} {cap}");
+                    if refused > 0
+                        && out.stats.incremental
+                        && sat.index.as_ref().is_some_and(|ix| ix.counts.is_none())
+                    {
+                        assert!(
+                            out.stats.peak_memory <= cap,
+                            "handback {name} cap={cap} peak={}",
+                            out.stats.peak_memory
+                        );
+                        skipped_counts_kept += 1;
+                    }
+                }
+                Err(Error::Memory { .. }) => {}
+                Err(e) => panic!("handback {name} {cap}: {e:?}"),
+            }
+        }
+        assert!(
+            skipped_counts_kept > 0,
+            "handback {name}: a cap at the counts boundary must refuse counts and still complete incrementally without them"
+        );
+    }
+}
+
+#[test]
+fn extra_told_tombstones_preserve_resident_bytes_and_preadmit_grow() {
+    // Construct a 32-bucket `Counts.extra` (`len == 28`, `phys_cap == 28`) where
+    // removing 14 empty-role existential axioms leaves 14 hashbrown tombstones
+    // (`len == 14`, `capacity == 14`, `phys_cap == 28`).
+    let mut found: Option<(Vec<String>, Vec<usize>)> = None;
+    for seed in 0usize..256 {
+        let mut lines: Vec<String> = vec![
+            "SubObjectPropertyOf(:bot owl:bottomObjectProperty)".to_string(),
+            "SubClassOf(:KeepA :KeepB)".to_string(),
+        ];
+        // Padding classes shift expression IDs so hashbrown slot grouping hits a full
+        // 16-slot SIMD group where removals leave tombstones.
+        for p in 0..seed {
+            lines.push(format!("Declaration(Class(:Pad{p}))"));
+        }
+        let first_e = lines.len();
+        for i in 0..28 {
+            lines.push(format!(
+                "SubClassOf(:E{i} ObjectSomeValuesFrom(:bot :F{i}))"
+            ));
+        }
+        let body = lines.join("\n");
+        let (sat, _) = kept(&body);
+        let extra = &sat.index.as_ref().unwrap().counts.as_ref().unwrap().extra;
+        if extra.len() != 28 || extra.capacity() != 28 || extra.phys_cap() != 28 {
+            continue;
+        }
+        // Probe directly on a same-layout `FxHashMap` populated in identical insertion
+        // order (not `extra.clone()`, which rehashes into a different probe order).
+        let bot_role = sat
+            .interner
+            .role_id(&index::RoleName::Object(ObjectProperty::new(
+                "urn:norm:bot",
+            )))
+            .expect("bot role");
+        let mut keys: Vec<(usize, (index::Ex, index::Ex))> = Vec::with_capacity(28);
+        for i in 0..28 {
+            let f_cls = Class::new(format!("urn:norm:F{i}"));
+            let f_id = sat
+                .interner
+                .classes
+                .iter()
+                .position(|c| *c == f_cls)
+                .expect("filler class") as u32;
+            let f_ex = sat
+                .interner
+                .get(&index::Node::Class(f_id))
+                .expect("filler ex");
+            let exist_ex = sat
+                .interner
+                .get(&index::Node::Exist(bot_role, f_ex))
+                .expect("exist ex");
+            keys.push((first_e + i, (exist_ex, index::BOTTOM)));
+        }
+        let mut sim: FxHashMap<(index::Ex, index::Ex), u32> =
+            FxHashMap::with_capacity_and_hasher(28, Default::default());
+        for &(_, k) in &keys {
+            sim.insert(k, 1);
+        }
+        if sim.capacity() != 28 {
+            continue;
+        }
+        let mut rm: Vec<usize> = Vec::new();
+        for &(line_idx, k) in &keys {
+            if rm.len() == 14 {
+                break;
+            }
+            let before_cap = sim.capacity();
+            let v = sim.remove(&k).unwrap();
+            if sim.capacity() < before_cap {
+                rm.push(line_idx);
+            } else {
+                sim.insert(k, v);
+            }
+        }
+        if sim.len() == 14 && sim.capacity() == 14 {
+            found = Some((lines, rm));
+            break;
+        }
+    }
+    let (base_lines, rm_line_indices) = found
+        .expect("must find a 32-bucket Counts.extra layout with 14 tombstone-leaving removals");
+
+    let make_tombstoned = || {
+        let body = base_lines.join("\n");
+        let (mut sat, warm) = kept(&body);
+        let counts_bytes_full = sat.index.as_ref().unwrap().counts.as_ref().unwrap().bytes();
+        let after_lines: Vec<String> = base_lines
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !rm_line_indices.contains(idx))
+            .map(|(_, s)| s.clone())
+            .collect();
+        let mut after_body = after_lines.join("\n");
+        after_body.push_str("\nSubClassOf(:H :A)");
+        let after_rm = kinds(&after_body);
+        let p_start = index_patches();
+        edit(&mut sat, &warm, &after_rm, 1);
+        assert_eq!(index_patches(), p_start + 1, "removal patches in place");
+        (sat, after_body, after_rm, counts_bytes_full)
+    };
+
+    let (mut sat, after_body, after_rm, counts_bytes_full) = make_tombstoned();
+    let counts_after = sat.index.as_ref().unwrap().counts.as_ref().unwrap();
+    assert_eq!(counts_after.extra.len(), 14);
+    assert_eq!(counts_after.extra.capacity(), 14);
+    assert_eq!(counts_after.extra.phys_cap(), 28);
+    assert_eq!(
+        counts_after.bytes(),
+        counts_bytes_full,
+        "tombstones must not shrink reported resident Counts::bytes()"
+    );
+
+    // Inserting 1 new empty-role existential must grow 32 -> 64 buckets (`capacity == 56`)
+    // and pre-admit the full 64-bucket table size, not 32 buckets.
+    let mut grow_body = after_body.clone();
+    grow_body.push_str("\nSubClassOf(:ENew ObjectSomeValuesFrom(:bot :FNew))");
+    let after_grow = kinds(&grow_body);
+    let grow_refs: Vec<&AxiomKind> = after_grow.iter().collect();
+    let fresh_grow = Saturation::new()
+        .classify(&grow_refs, None, &lim(1))
+        .unwrap();
+
+    let table_64 =
+        dl_clause::hash_table_bytes(56, std::mem::size_of::<((index::Ex, index::Ex), u32)>());
+    let _admitted = retained_norm::Scoped::set(&index::PATCH_ADMITTED, 0);
+    let p_start = index_patches();
+    let out_grow = edit_with(&mut sat, &after_rm, &after_grow, &lim(1)).unwrap();
+    assert_eq!(index_patches(), p_start + 1, "grow patches in place");
+    assert_eq!(out_grow.taxonomy, fresh_grow.taxonomy);
+    let admitted = index::PATCH_ADMITTED.with(|c| c.get());
+    assert!(
+        admitted >= table_64,
+        "tombstone-bearing Counts.extra grow must admit the 64-bucket table ({table_64}), got {admitted}"
+    );
+    let extra_grown = &sat.index.as_ref().unwrap().counts.as_ref().unwrap().extra;
+    assert_eq!(extra_grown.len(), 15);
+    assert_eq!(extra_grown.capacity(), 56);
+    assert_eq!(extra_grown.phys_cap(), 56);
+
+    // Real cap and real pool refusal on the tombstone-triggered 64-bucket growth.
+    let peak = out_grow.stats.peak_memory;
+    let pool = |cap: usize| {
+        let paid = std::sync::Arc::new(AtomicUsize::new(0));
+        Limits {
+            charge: Some(std::sync::Arc::new(move |n: usize| {
+                let was = paid.load(Ordering::SeqCst);
+                was + n <= cap && {
+                    paid.fetch_add(n, Ordering::SeqCst);
+                    true
+                }
+            })),
+            ..lim(1)
+        }
+    };
+    let step = (table_64 / 8).max(32);
+    for (name, make) in [
+        (
+            "cap",
+            &(|cap: usize| Limits {
+                max_memory: Some(cap),
+                ..lim(1)
+            }) as &dyn Fn(usize) -> Limits,
+        ),
+        ("pool", &pool),
+    ] {
+        let mut refused_in_patch = 0;
+        for i in 1..48 {
+            let cap = peak.saturating_sub(i * step);
+            let (mut sat_c, _, rm_c, _) = make_tombstoned();
+            let _ref = retained_norm::Scoped::set(&index::PATCH_BUDGET_REFUSALS, 0);
+            let res = edit_with(&mut sat_c, &rm_c, &after_grow, &make(cap));
+            let refused = index::PATCH_BUDGET_REFUSALS.with(|c| c.get());
+            match res {
+                Ok(out) => {
+                    assert_eq!(out.taxonomy, fresh_grow.taxonomy, "{name} {cap}");
+                    if refused > 0 {
+                        assert!(
+                            !out.stats.incremental,
+                            "{name} {cap}: refused patch restarts"
+                        );
+                        refused_in_patch += 1;
+                    }
+                }
+                Err(Error::Memory { .. }) => {
+                    if refused > 0 {
+                        refused_in_patch += 1;
+                    }
+                }
+                Err(e) => panic!("{name} {cap}: {e:?}"),
+            }
+        }
+        assert!(
+            refused_in_patch > 0,
+            "{name}: a real cap must refuse the tombstone-bearing Counts.extra 64-bucket growth inside the patch"
+        );
+    }
+}
+
+#[test]
+fn wide_head_and_disjoint_set_poll_mid_pass_and_preflight_propagates_stop() {
+    // Part A: one head `:A` with 200 told subsumers, edited by REMOVING 1 subsumer
+    // (in-place shrink, zero `relayout`, touching only that single head).
+    let mut head_lines: Vec<String> = Vec::with_capacity(200);
+    for i in 0..200 {
+        head_lines.push(format!("SubClassOf(:A :B{i})"));
+    }
+    let head_body = head_lines.join("\n");
+    let (mut sat, warm) = kept(&head_body);
+    let mut next_body = head_lines[..199].join("\n");
+    next_body.push_str("\nSubClassOf(:H :A)");
+    let now = kinds(&next_body);
+    let _polls = retained_norm::Scoped::set(&index::PATCH_POLLS, 0);
+    let p_start = index_patches();
+    edit_with(&mut sat, &warm, &now, &lim(1)).unwrap();
+    assert_eq!(index_patches(), p_start + 1);
+    let total_head_polls = index::PATCH_POLLS.with(|c| c.get());
+    assert!(
+        total_head_polls >= 24,
+        "wide single head (200 entries, in-place) must poll across multiple intervals, got {total_head_polls}"
+    );
+    // Cancel after work on that single head has already begun (`PATCH_POLLS >= 3`).
+    let (mut sat_c, warm_c) = kept(&head_body);
+    let _polls_c = retained_norm::Scoped::set(&index::PATCH_POLLS, 0);
+    let p_c = index_patches();
+    let cancel_head = Limits {
+        cancelled: Some(std::sync::Arc::new(|| {
+            index::PATCH_POLLS.with(|c| c.get()) >= 3
+        })),
+        ..lim(1)
+    };
+    let err = edit_with(&mut sat_c, &warm_c, &now, &cancel_head).unwrap_err();
+    assert!(matches!(err, Error::Cancelled), "got {err:?}");
+    let stopped_at = index::PATCH_POLLS.with(|c| c.get());
+    assert!(
+        stopped_at >= 3 && stopped_at < total_head_polls,
+        "must stop mid-head: stopped_at={stopped_at}, total={total_head_polls}"
+    );
+    assert_eq!(index_patches(), p_c, "cancelled patch does not count");
+
+    // Part B: one disjointness set with 300 members, regrouped by a small disjoint edit.
+    let mut disj_body = String::from("DisjointClasses(");
+    for i in 0..300 {
+        if i > 0 {
+            disj_body.push(' ');
+        }
+        disj_body.push_str(&format!(":D{i}"));
+    }
+    disj_body.push_str(")\nSubClassOf(:A :B)\n");
+    let (mut sat_d, warm_d) = kept(&disj_body);
+    let mut next_d = disj_body.clone();
+    next_d.push_str("DisjointClasses(:X :Y)\nSubClassOf(:H :A)\n");
+    let now_d = kinds(&next_d);
+    let _polls_d = retained_norm::Scoped::set(&index::PATCH_POLLS, 0);
+    let p_start_d = index_patches();
+    edit_with(&mut sat_d, &warm_d, &now_d, &lim(1)).unwrap();
+    assert_eq!(index_patches(), p_start_d + 1);
+    let total_disj_polls = index::PATCH_POLLS.with(|c| c.get());
+    assert!(
+        total_disj_polls >= 48,
+        "wide single disjointness set (300 members) must poll across multiple intervals in regroup, got {total_disj_polls}"
+    );
+    let (mut sat_dc, warm_dc) = kept(&disj_body);
+    let _polls_dc = retained_norm::Scoped::set(&index::PATCH_POLLS, 0);
+    let cancel_disj = Limits {
+        cancelled: Some(std::sync::Arc::new(|| {
+            index::PATCH_POLLS.with(|c| c.get()) >= 10
+        })),
+        ..lim(1)
+    };
+    let err_d = edit_with(&mut sat_dc, &warm_dc, &now_d, &cancel_disj).unwrap_err();
+    assert!(matches!(err_d, Error::Cancelled), "got {err_d:?}");
+    let stopped_d = index::PATCH_POLLS.with(|c| c.get());
+    assert!(
+        stopped_d >= 10 && stopped_d < total_disj_polls,
+        "must stop mid-regroup: stopped_d={stopped_d}, total={total_disj_polls}"
+    );
+
+    // Part C: wide edit (one `EquivalentClasses` axiom with 128 classes, so 1 <= patch_bound)
+    // cancelled inside `patch_admits` preflight propagates without entering `Index::patch`.
+    let (mut sat_p, warm_p) = kept("SubClassOf(:A :B)");
+    let mut wide_p = String::from("SubClassOf(:A :B)\nSubClassOf(:H :A)\nEquivalentClasses(");
+    for i in 0..128 {
+        if i > 0 {
+            wide_p.push(' ');
+        }
+        wide_p.push_str(&format!(":P{i}"));
+    }
+    wide_p.push_str(")\n");
+    let now_p = kinds(&wide_p);
+    let _pf = retained_norm::Scoped::set(&index::PREFLIGHT_POLLS, 0);
+    let _pp = retained_norm::Scoped::set(&index::PATCH_POLLS, 0);
+    let p_pre = index_patches();
+    let cancel_pre = Limits {
+        cancelled: Some(std::sync::Arc::new(|| {
+            index::PREFLIGHT_POLLS.with(|c| c.get()) >= 2
+        })),
+        ..lim(1)
+    };
+    let err_p = edit_with(&mut sat_p, &warm_p, &now_p, &cancel_pre).unwrap_err();
+    assert!(matches!(err_p, Error::Cancelled), "got {err_p:?}");
+    assert!(
+        index::PREFLIGHT_POLLS.with(|c| c.get()) >= 2,
+        "preflight polled across the wide edit"
+    );
+    assert_eq!(
+        index::PATCH_POLLS.with(|c| c.get()),
+        0,
+        "stopped preflight must not enter Index::patch"
+    );
+    assert_eq!(index_patches(), p_pre);
+}
+
+#[test]
+fn retain_estimate_covers_phase1_individuals() {
+    let ax = index::Axioms::default();
+    let est = retained_norm::RetainedNorm::retain_estimate(&ax, &[], 1000, 500, 1000);
+    let phase1 = dl_clause::hash_table_bytes(1000, std::mem::size_of::<usize>())
+        + 500 * 4
+        + 500 * 4
+        + 1000 * 4;
+    assert!(
+        est >= phase1,
+        "retain_estimate ({est}) must cover Phase 1 seen + stamps + mentions + individuals ({phase1})"
+    );
+}
+
+#[test]
+fn patch_norm_toggles_in_place_and_polls_wide_edit() {
+    let mut eq = String::from("EquivalentClasses(");
+    for i in 0..4097 {
+        if i > 0 {
+            eq.push(' ');
+        }
+        eq.push_str(&format!(":W{i}"));
+    }
+    eq.push(')');
+    let added_ax = kinds(&eq);
+    let added_refs: Vec<&AxiomKind> = added_ax.iter().collect();
+
+    // Uncapped run: single in-place buffer (no doubling past 4097) and count total polls.
+    let (mut sat, warm) = kept("SubClassOf(:A :B)");
+    let mut all_refs: Vec<&AxiomKind> = warm.iter().collect();
+    all_refs.extend(added_refs.iter().copied());
+    let poll_count = std::sync::Arc::new(AtomicUsize::new(0));
+    let pc = poll_count.clone();
+    let count_lim = Limits {
+        cancelled: Some(std::sync::Arc::new(move || {
+            pc.fetch_add(1, Ordering::SeqCst);
+            false
+        })),
+        ..lim(1)
+    };
+    let r = sat.retained_norm.take().expect("retained norm");
+    let budget = numeric::Budget::new(&count_lim, r.bytes(), None);
+    sat.interner.ranges.begin(budget);
+    let patched = sat
+        .patch_norm(
+            r,
+            &all_refs,
+            Changes {
+                added: &added_refs,
+                removed: &[],
+            },
+            &count_lim,
+        )
+        .unwrap()
+        .expect("patched norm");
+    sat.interner.ranges.end();
+    assert_eq!(patched.toggles.len(), 4097);
+    assert!(
+        patched.toggles.capacity() <= 4097,
+        "toggles must filter held_before in place without doubling: cap={}",
+        patched.toggles.capacity()
+    );
+    let total_polls = poll_count.load(Ordering::SeqCst);
+    assert!(
+        total_polls >= 4,
+        "patch_norm must poll inside the held_before and toggles loops across > POLL_STEP entries, got {total_polls}"
+    );
+
+    // Cancelling at the final poll (inside the post-apply in-place toggles loop) stops promptly.
+    let (mut sat2, warm2) = kept("SubClassOf(:A :B)");
+    let mut all_refs2: Vec<&AxiomKind> = warm2.iter().collect();
+    all_refs2.extend(added_refs.iter().copied());
+    let seen = std::sync::Arc::new(AtomicUsize::new(0));
+    let s2 = seen.clone();
+    let cancel_lim = Limits {
+        cancelled: Some(std::sync::Arc::new(move || {
+            s2.fetch_add(1, Ordering::SeqCst) + 1 >= total_polls
+        })),
+        ..lim(1)
+    };
+    let r2 = sat2.retained_norm.take().expect("retained norm");
+    let budget2 = numeric::Budget::new(&cancel_lim, r2.bytes(), None);
+    sat2.interner.ranges.begin(budget2);
+    let err = sat2
+        .patch_norm(
+            r2,
+            &all_refs2,
+            Changes {
+                added: &added_refs,
+                removed: &[],
+            },
+            &cancel_lim,
+        )
+        .err()
+        .expect("must cancel inside toggles loop");
+    sat2.interner.ranges.end();
+    assert!(matches!(err, Error::Cancelled), "got {err:?}");
+}

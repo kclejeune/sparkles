@@ -22,8 +22,8 @@ use std::collections::BTreeSet;
 mod patch;
 #[cfg(test)]
 pub(super) use patch::{
-    CHECK_CHANGED, PATCH_ADMITTED, PATCH_BUDGET_REFUSALS, PATCH_MISS, PATCH_POLLS, PATCH_REFUSE,
-    REREAD_POLLS, REREAD_REFUSE,
+    CHECK_CHANGED, COUNTS_BUILD_REFUSALS, PATCH_ADMITTED, PATCH_BUDGET_REFUSALS, PATCH_MISS,
+    PATCH_POLLS, PATCH_REFUSE, PREFLIGHT_POLLS, REREAD_POLLS, REREAD_REFUSE,
 };
 pub(super) use patch::{Edit, Miss, Patched};
 
@@ -3520,6 +3520,7 @@ impl Index {
         counted: bool,
     ) -> Result<Index, Halt> {
         let counted = counted && ax.horn.is_none() && ax.dl.is_none() && it.dt_run.is_none();
+        let interner_before = if counted { it.bytes() } else { 0 };
         let mut ix = Index {
             roles: roles(ax, it, limit, stop)?,
             ..Index::default()
@@ -3595,8 +3596,6 @@ impl Index {
                 told.push((a, c));
             }
         }
-        // the told pairs after these come from elsewhere than an inclusion
-        let from_subs = told.len();
         if let Some(d) = &ax.dl {
             for (_, head) in &d.clauses {
                 for &e in head {
@@ -3636,11 +3635,6 @@ impl Index {
         {
             everywhere.push(c);
         }
-        let everywhere_kept = if counted {
-            everywhere.clone()
-        } else {
-            Vec::new()
-        };
         for c in everywhere {
             b.positive(c, it, &mut ix);
             told.push((TOP, c));
@@ -3769,11 +3763,6 @@ impl Index {
             ix.heads[e as usize].succ = succ;
         }
         told.extend(b.told.iter().copied());
-        let extra = if counted && ix.tops.iter().all(Option::is_none) {
-            told[from_subs..].to_vec()
-        } else {
-            Vec::new()
-        };
         // told superexpressions, sorted and without duplicates
         told.sort_unstable();
         told.dedup();
@@ -3783,6 +3772,9 @@ impl Index {
         ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads);
         ix.selfs = std::mem::take(&mut b.selfs);
         ix.selfs.sort_unstable();
+        drop(told);
+        drop(disj);
+        drop(data_succ);
         ix.keys = ax.keys.clone();
         if ax.horn.is_none() && ax.dl.is_none() {
             let nominals = it.met_nominals();
@@ -3820,8 +3812,63 @@ impl Index {
                 refire_guard,
             )?));
         }
+        let extra_told = std::mem::take(&mut b.told);
+        drop(b);
         if counted && ix.tops.iter().all(Option::is_none) && ix.dt.is_none() {
-            ix.counts = patch::Counts::of(ax, &ix, it, &extra, &everywhere_kept).map(Box::new);
+            // Optional occurrence counts are pre-admitted on the build budget while the
+            // built index, any handed-back index in the budget floor, and `extra_told`
+            // are live. A budget or pool refusal leaves the index usable without counts.
+            let everywhere_count = ix
+                .roles
+                .reflexive
+                .iter()
+                .filter(|&&r| ix.roles.range[r as usize].is_some())
+                .count();
+            let max_extra = everywhere_count.checked_add(extra_told.len());
+            let counts_bytes =
+                max_extra.and_then(|n| patch::Counts::build_bytes(it.nodes.len(), n));
+            let extra_told_bytes = extra_told
+                .capacity()
+                .checked_mul(std::mem::size_of::<(Ex, Ex)>());
+            let mut since_poll = 0usize;
+            let ix_bytes = ix.bytes_poll(&mut |work| {
+                since_poll = since_poll.saturating_add(work);
+                if since_poll >= POLL_CHANGED {
+                    since_poll = 0;
+                    if stop() {
+                        return Err(Halt::Stopped);
+                    }
+                }
+                Ok(())
+            })?;
+            let interner_growth = it.bytes().saturating_sub(interner_before);
+            let total_admit = counts_bytes
+                .and_then(|c| extra_told_bytes.and_then(|e| c.checked_add(e)))
+                .and_then(|n| n.checked_add(ix_bytes))
+                .and_then(|n| n.checked_add(interner_growth));
+            let mut guard = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+            let admitted = match (guard.as_mut(), total_admit) {
+                (Some(g), Some(bytes)) => match g.grow(bytes) {
+                    Ok(()) => true,
+                    Err(super::Error::Memory { .. }) => {
+                        #[cfg(test)]
+                        patch::COUNTS_BUILD_REFUSALS.with(|c| c.set(c.get() + 1));
+                        false
+                    }
+                    Err(_) => return Err(Halt::Stopped),
+                },
+                (Some(_), None) => {
+                    #[cfg(test)]
+                    patch::COUNTS_BUILD_REFUSALS.with(|c| c.set(c.get() + 1));
+                    false
+                }
+                (None, Some(bytes)) => !limit.is_some_and(|m| bytes > m),
+                (None, None) => false,
+            };
+            if admitted {
+                ix.counts = patch::Counts::of(ax, &ix, it, &extra_told, stop)?.map(Box::new);
+            }
+            drop(guard);
         }
         Ok(ix)
     }

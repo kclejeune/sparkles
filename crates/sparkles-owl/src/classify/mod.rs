@@ -3413,9 +3413,17 @@ impl Default for Saturation {
 /// retained-table size or reallocation-growth bounds to undercount hashbrown's physical
 /// bucket allocation.
 #[derive(Debug)]
-struct PhysHashMap<K, V> {
+pub(in crate::classify) struct PhysHashMap<K, V> {
     inner: FxHashMap<K, V>,
     phys_cap: usize,
+}
+
+impl<K: Clone, V: Clone> Clone for PhysHashMap<K, V> {
+    fn clone(&self) -> Self {
+        let inner = self.inner.clone();
+        let phys_cap = inner.capacity();
+        Self { inner, phys_cap }
+    }
 }
 
 impl<K: Eq + std::hash::Hash, V: PartialEq> PartialEq for PhysHashMap<K, V> {
@@ -3423,6 +3431,8 @@ impl<K: Eq + std::hash::Hash, V: PartialEq> PartialEq for PhysHashMap<K, V> {
         self.inner == other.inner
     }
 }
+
+impl<K: Eq + std::hash::Hash, V: Eq> Eq for PhysHashMap<K, V> {}
 
 impl<K: Eq + std::hash::Hash, V> std::ops::Index<&K> for PhysHashMap<K, V> {
     type Output = V;
@@ -3444,83 +3454,93 @@ impl<K, V> Default for PhysHashMap<K, V> {
 
 impl<K: Eq + std::hash::Hash, V> PhysHashMap<K, V> {
     #[inline]
-    fn len(&self) -> usize {
+    pub(in crate::classify) fn with_capacity(capacity: usize) -> Self {
+        let inner = FxHashMap::with_capacity_and_hasher(capacity, Default::default());
+        let phys_cap = inner.capacity();
+        Self { inner, phys_cap }
+    }
+
+    #[inline]
+    pub(in crate::classify) fn len(&self) -> usize {
         self.inner.len()
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
+    pub(in crate::classify) fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
 
     #[cfg(test)]
     #[inline]
-    fn capacity(&self) -> usize {
+    pub(in crate::classify) fn capacity(&self) -> usize {
         self.inner.capacity()
     }
 
     #[cfg(test)]
     #[inline]
-    fn phys_cap(&self) -> usize {
+    pub(in crate::classify) fn phys_cap(&self) -> usize {
         self.phys_cap
     }
 
     #[inline]
-    fn contains_key(&self, k: &K) -> bool {
+    pub(in crate::classify) fn contains_key(&self, k: &K) -> bool {
         self.inner.contains_key(k)
     }
 
     #[inline]
-    fn get(&self, k: &K) -> Option<&V> {
+    pub(in crate::classify) fn get(&self, k: &K) -> Option<&V> {
         self.inner.get(k)
     }
 
     #[inline]
-    fn get_mut(&mut self, k: &K) -> Option<&mut V> {
+    pub(in crate::classify) fn get_mut(&mut self, k: &K) -> Option<&mut V> {
         self.inner.get_mut(k)
     }
 
     #[inline]
-    fn keys(&self) -> std::collections::hash_map::Keys<'_, K, V> {
+    pub(in crate::classify) fn keys(&self) -> std::collections::hash_map::Keys<'_, K, V> {
         self.inner.keys()
     }
 
     #[inline]
-    fn values(&self) -> std::collections::hash_map::Values<'_, K, V> {
+    pub(in crate::classify) fn values(&self) -> std::collections::hash_map::Values<'_, K, V> {
         self.inner.values()
     }
 
     #[inline]
-    fn iter(&self) -> std::collections::hash_map::Iter<'_, K, V> {
+    pub(in crate::classify) fn iter(&self) -> std::collections::hash_map::Iter<'_, K, V> {
         self.inner.iter()
     }
 
     #[inline]
-    fn insert(&mut self, k: K, v: V) -> Option<V> {
+    pub(in crate::classify) fn insert(&mut self, k: K, v: V) -> Option<V> {
         let out = self.inner.insert(k, v);
         self.phys_cap = self.phys_cap.max(self.inner.capacity());
         out
     }
 
     #[inline]
-    fn remove(&mut self, k: &K) -> Option<V> {
+    pub(in crate::classify) fn remove(&mut self, k: &K) -> Option<V> {
         self.inner.remove(k)
     }
 
     #[inline]
-    fn retain(&mut self, f: impl FnMut(&K, &mut V) -> bool) {
+    pub(in crate::classify) fn retain(&mut self, f: impl FnMut(&K, &mut V) -> bool) {
         self.inner.retain(f);
     }
 
     #[inline]
-    fn try_reserve(&mut self, additional: usize) -> Result<(), std::collections::TryReserveError> {
+    pub(in crate::classify) fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
         self.inner.try_reserve(additional)?;
         self.phys_cap = self.phys_cap.max(self.inner.capacity());
         Ok(())
     }
 
     #[inline]
-    fn table_bytes(&self) -> usize {
+    pub(in crate::classify) fn table_bytes(&self) -> usize {
         dl_clause::hash_table_bytes(
             self.phys_cap.max(self.inner.capacity()),
             std::mem::size_of::<(K, V)>(),
@@ -3528,7 +3548,7 @@ impl<K: Eq + std::hash::Hash, V> PhysHashMap<K, V> {
     }
 
     #[inline]
-    fn grow_bound(&self, add: usize) -> Option<usize> {
+    pub(in crate::classify) fn grow_bound(&self, add: usize) -> Option<usize> {
         dl_clause::hash_table_grow_bound_with_phys(
             self.inner.len(),
             self.inner.capacity(),
@@ -8846,12 +8866,18 @@ impl Saturation {
             self.interner.classes.len(),
             self.interner.individuals.len(),
         );
-        // the edit's inclusions with whether each is held before the edit, and those
-        // whose presence the edit changes, which the index patch reads (item 1365)
-        let pairs = gone.ax.subs.len().saturating_add(new.ax.subs.len());
+        // the edit's inclusions with whether each is held before the edit, updated in
+        // place to those whose presence the edit changes, which the index patch reads
+        // (item 1365)
+        let pairs = gone
+            .ax
+            .subs
+            .len()
+            .checked_add(new.ax.subs.len())
+            .ok_or_else(overflow)?;
         let toggle_bytes = pairs
-            .saturating_mul(std::mem::size_of::<((Ex, Ex), bool)>())
-            .saturating_mul(2);
+            .checked_mul(std::mem::size_of::<((Ex, Ex), bool)>())
+            .ok_or_else(overflow)?;
         let edit_held = match &budget {
             Some(b) => {
                 let bytes = new
@@ -8867,15 +8893,17 @@ impl Saturation {
         };
         // whether each inclusion of the edit is held before it, for the index's told
         // subsumers (roadmap item 1365)
-        let mut held_before: Vec<((Ex, Ex), bool)> =
-            Vec::with_capacity(gone.ax.subs.len() + new.ax.subs.len());
-        for &pair in gone.ax.subs.iter().chain(&new.ax.subs) {
+        let mut toggles: Vec<((Ex, Ex), bool)> = Vec::with_capacity(pairs);
+        for (i, &pair) in gone.ax.subs.iter().chain(&new.ax.subs).enumerate() {
+            if i.is_multiple_of(retained_norm::POLL_STEP) {
+                poll(limits)?;
+            }
             if pair.0 != pair.1 {
-                held_before.push((pair, r.has_sub(pair)));
+                toggles.push((pair, r.has_sub(pair)));
             }
         }
-        held_before.sort_unstable();
-        held_before.dedup();
+        toggles.sort_unstable();
+        toggles.dedup();
         let Some(names_individual) = r.apply(
             &gone.ax,
             c.removed,
@@ -8887,13 +8915,19 @@ impl Saturation {
         else {
             return Ok(None);
         };
-        let toggles: Vec<((Ex, Ex), bool)> = held_before
-            .into_iter()
-            .filter_map(|(pair, was)| {
-                let now = r.has_sub(pair);
-                (was != now).then_some((pair, now))
-            })
-            .collect();
+        let mut write = 0usize;
+        for read in 0..toggles.len() {
+            if read.is_multiple_of(retained_norm::POLL_STEP) {
+                poll(limits)?;
+            }
+            let (pair, was) = toggles[read];
+            let now = r.has_sub(pair);
+            if was != now {
+                toggles[write] = (pair, now);
+                write += 1;
+            }
+        }
+        toggles.truncate(write);
         #[cfg(test)]
         retained_norm::GROWTH.with(|g| g.set((bound, r.bytes().saturating_sub(before))));
         // the growth of the state, which the edit's reservation covered, stays reserved
@@ -9886,17 +9920,23 @@ impl Saturation {
         // A patched run patches the last run's index in place with the edit, and a run
         // that keeps or patches the normalized axioms keeps the counts that a later patch
         // reads (roadmap item 1365). A patch that the counts do not cover builds the
-        // index as any run does.
-        let mut ix = match (&patched, old_ix) {
-            (Some(p), Some(mut old))
-                if old.patch_covers(&self.interner)
+        // index as any run does. A cancellation or deadline during preflight propagates
+        // without entering the patch.
+        let can_patch = match (&patched, &old_ix) {
+            (Some(p), Some(old)) => {
+                old.patch_covers(&self.interner, &|| poll(limits))?
                     && old.patch_admits(
                         &p.gone.subs,
                         &p.new.subs,
                         p.names_individual,
                         &self.interner,
-                    ) =>
-            {
+                        &|| poll(limits),
+                    )?
+            }
+            _ => false,
+        };
+        let mut ix = match (&patched, old_ix) {
+            (Some(p), Some(mut old)) if can_patch => {
                 let sets_changed = !p.gone.disjoint.is_empty() || !p.new.disjoint.is_empty();
                 // only a run that reads the changes from the patch has it give them, and
                 // tests that check the list against a comparison of the indexes
@@ -10887,6 +10927,9 @@ impl Saturation {
             }
             _ => None,
         };
+        if old_ix.is_none() && !patch_diff {
+            self.last_roots = Vec::new();
+        }
         let old_ix_bytes = match &old_ix {
             Some(ix) => {
                 let mut since_poll = 0usize;
@@ -11148,8 +11191,10 @@ impl Saturation {
                     }
                 }
             }
-            // a patched index keeps the tables that the comparison reads, since an edit
-            // that the patch covers changes no role, individual, key or data table
+            // a patched index keeps the tables that the comparison reads (and refreshes
+            // `nominals` and `anonymous` in place while reporting `dead_nominals` for
+            // invalidation), since a patchable edit changes no role, key, data, or
+            // self-restriction table
             None => patch_changed.is_some(),
         };
         if !reuse {

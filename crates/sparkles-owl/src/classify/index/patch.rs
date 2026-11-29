@@ -1,24 +1,25 @@
 //! The in-place patch of a kept OWL 2 EL run's index (roadmap item 1365).
 //!
-//! A run kept by the EL rules whose edit holds only class axioms patches the normalized
-//! axioms of the last run (roadmap item 1254). Its index changes only where an expression
-//! starts or stops occurring negatively or positively, where an inclusion appears or
-//! vanishes, and where a disjointness set comes or goes. [`Counts`] holds, beside the
-//! index, how often each expression occurs in each polarity, counted by the inclusions,
-//! sets and keys that name it at the top and by the expressions above it that occur in
-//! that polarity, and the told pairs that come from elsewhere than an inclusion. An edit
-//! moves the counts, and an expression whose count passes between zero and one registers
-//! or drops the rules a build gives it, which then reach its operands. The heads whose
-//! told subsumers, conjunctions or negative existential restrictions change write their
-//! new lists in place when they fit and at the end of the array when they do not, and
-//! the array is compacted at the start of a later patch once more than half of it is
-//! out of use. The disjointness table is grouped again when the edit changes a set,
-//! since every set after a removed one takes a lower number. The patched index reads
-//! the same rules as a build over the same axioms and interner.
+//! A run kept by the EL rules whose edit holds eligible class axioms or named-individual
+//! assertions patches the normalized axioms of the last run (roadmap item 1254). Its
+//! index changes only where an expression starts or stops occurring negatively or
+//! positively, where an inclusion appears or vanishes, where a disjointness set comes or
+//! goes, or where named-individual assertions change the met individuals. [`Counts`]
+//! holds, beside the index, how often each expression occurs in each polarity, counted
+//! by the inclusions, sets and keys that name it at the top and by the expressions above
+//! it that occur in that polarity, and the told pairs that come from elsewhere than an
+//! inclusion. An edit moves the counts, and an expression whose count passes between
+//! zero and one registers or drops the rules a build gives it, which then reach its
+//! operands. The heads whose told subsumers, conjunctions or negative existential
+//! restrictions change write their new lists in place when they fit and at the end of
+//! the array when they do not, and the array is compacted at the start of a later patch
+//! once more than half of it is out of use. The disjointness table is grouped again when
+//! the edit changes a set, since every set after a removed one takes a lower number. The
+//! patched index reads the same rules as a build over the same axioms and interner.
 
-use super::super::Error;
 use super::super::dl_clause::hash_table_grow_bound;
-use super::{BOTTOM, Ex, Head, Index, Interner, NO_HEAD, Node, Role, Span, TOP};
+use super::super::{Error, PhysHashMap};
+use super::{BOTTOM, Ex, Halt, Head, Index, Interner, NO_HEAD, Node, Role, Span, TOP};
 use rustc_hash::FxHashMap;
 
 /// The occurrence counts of an index that a kept OWL 2 EL run patches.
@@ -34,8 +35,9 @@ pub struct Counts {
     /// positive, so a positive existential restriction does not count its range.
     pub(in crate::classify) pos: Vec<u32>,
     /// the told pairs that come from elsewhere than an inclusion, by how many sources
-    /// give each
-    pub(in crate::classify) extra: FxHashMap<(Ex, Ex), u32>,
+    /// give each; tracked with physical capacity so hashbrown tombstones never
+    /// undercount resident memory or growth admission
+    pub(in crate::classify) extra: PhysHashMap<(Ex, Ex), u32>,
     /// the entries of the told, conjunction and existential arrays outside every head's
     /// span
     pub(in crate::classify) garbage: [usize; 3],
@@ -46,52 +48,86 @@ pub struct Counts {
 }
 
 impl Counts {
-    /// The bytes the counts hold.
+    /// The bytes the counts hold, including the boxed struct and physical capacity of
+    /// the extra-source map.
     pub fn bytes(&self) -> usize {
         self.neg
             .capacity()
             .saturating_add(self.pos.capacity())
             .saturating_mul(4)
-            .saturating_add(super::super::dl_clause::hash_table_bytes(
-                self.extra.capacity(),
-                std::mem::size_of::<((Ex, Ex), u32)>(),
-            ))
+            .saturating_add(self.extra.table_bytes())
+            .saturating_add(std::mem::size_of::<Counts>())
     }
 
-    /// The counts of the index `ix` built over `ax`, with `extra` the told pairs the
-    /// build gave from elsewhere than an inclusion. `None` when an expression has an
-    /// operand above it, which no interner gives.
+    /// Upper bound on the heap bytes allocated by [`Counts::of`] for `nodes` expressions
+    /// and at most `max_extra` non-inclusion told pairs.
+    pub(super) fn build_bytes(nodes: usize, max_extra: usize) -> Option<usize> {
+        let vecs = nodes.checked_mul(8)?;
+        let extra = super::super::dl_clause::checked_hash_table_bytes(
+            max_extra,
+            std::mem::size_of::<((Ex, Ex), u32)>(),
+        )?;
+        vecs.checked_add(extra)?
+            .checked_add(std::mem::size_of::<Counts>())
+    }
+
+    /// The counts of the index `ix` built over `ax`, with `extra_told` the non-inclusion
+    /// told pairs emitted by the builder (reflexive-role ranges are read directly from
+    /// `ix.roles`). `Ok(None)` when an expression has an operand above it, which no
+    /// interner gives.
     pub(super) fn of(
         ax: &super::Axioms,
         ix: &Index,
         it: &Interner,
-        extra: &[(Ex, Ex)],
-        everywhere: &[Ex],
-    ) -> Option<Counts> {
+        extra_told: &[(Ex, Ex)],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Counts>, Halt> {
+        let mut work = 0usize;
+        let mut check_stop = |n: usize| -> Result<(), Halt> {
+            let before = work / POLL_STEP;
+            work = work.saturating_add(n);
+            if work / POLL_STEP != before && stop() {
+                return Err(Halt::Stopped);
+            }
+            Ok(())
+        };
         let n = it.nodes.len();
         let mut neg = vec![0u32; n];
         let mut pos = vec![0u32; n];
         for &(a, c) in &ax.subs {
+            check_stop(1)?;
             neg[a as usize] += 1;
             pos[c as usize] += 1;
         }
         for set in &ax.disjoint {
+            check_stop(1)?;
             for &e in set {
+                check_stop(1)?;
                 neg[e as usize] += 1;
             }
         }
         for k in &ax.keys {
+            check_stop(1)?;
             neg[k.class as usize] += 1;
         }
-        for &c in ix.roles.range.iter().flatten() {
-            pos[c as usize] += 1;
+        for c in &ix.roles.range {
+            check_stop(1)?;
+            if let Some(c) = *c {
+                pos[c as usize] += 1;
+            }
         }
-        for &c in everywhere {
-            pos[c as usize] += 1;
+        let mut everywhere_count = 0usize;
+        for &r in &ix.roles.reflexive {
+            check_stop(1)?;
+            if let Some(c) = ix.roles.range[r as usize] {
+                pos[c as usize] += 1;
+                everywhere_count += 1;
+            }
         }
         // an operand is interned before the expressions above it, so one pass from the
         // last expression counts every edge once its parent's count is final
         for e in (0..n).rev() {
+            check_stop(1)?;
             let (nn, pp) = (neg[e] > 0, pos[e] > 0);
             if !nn && !pp {
                 continue;
@@ -99,7 +135,7 @@ impl Counts {
             match it.nodes[e] {
                 Node::Conj(a, b) => {
                     if a as usize >= e || b as usize >= e {
-                        return None;
+                        return Ok(None);
                     }
                     if nn {
                         neg[a as usize] += 1;
@@ -112,7 +148,7 @@ impl Counts {
                 }
                 Node::Exist(_, f) => {
                     if f as usize >= e {
-                        return None;
+                        return Ok(None);
                     }
                     if nn {
                         neg[f as usize] += 1;
@@ -123,7 +159,7 @@ impl Counts {
                 }
                 Node::Forall(_, f) => {
                     if f as usize >= e {
-                        return None;
+                        return Ok(None);
                     }
                     if pp {
                         pos[f as usize] += 1;
@@ -132,22 +168,38 @@ impl Counts {
                 _ => {}
             }
         }
-        let mut counted: FxHashMap<(Ex, Ex), u32> = FxHashMap::default();
-        for &p in extra {
-            *counted.entry(p).or_insert(0) += 1;
+        let max_extra = everywhere_count.saturating_add(extra_told.len());
+        let mut counted: PhysHashMap<(Ex, Ex), u32> = PhysHashMap::with_capacity(max_extra);
+        let mut add_extra = |p: (Ex, Ex)| {
+            if let Some(c) = counted.get_mut(&p) {
+                *c += 1;
+            } else {
+                counted.insert(p, 1);
+            }
+        };
+        for &r in &ix.roles.reflexive {
+            check_stop(1)?;
+            if let Some(c) = ix.roles.range[r as usize] {
+                add_extra((TOP, c));
+            }
         }
-        Some(Counts {
+        for &p in extra_told {
+            check_stop(1)?;
+            add_extra(p);
+        }
+        Ok(Some(Counts {
             neg,
             pos,
             extra: counted,
             garbage: [0; 3],
             roles: it.roles.len(),
             vals: it.vals.len(),
-        })
+        }))
     }
 }
 
-/// What an edit of class axioms changes in the normalized axioms that the index reads.
+/// What a patchable edit of class axioms or named-individual assertions changes in the
+/// normalized axioms that the index reads.
 pub struct Edit<'a> {
     /// the inclusions of the removed axioms, once for each axiom that gave them
     pub gone: &'a [(Ex, Ex)],
@@ -249,6 +301,13 @@ thread_local! {
     /// refuse, as a memory budget does.
     pub(in crate::classify) static REREAD_REFUSE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// The counted builds on this thread whose optional [`Counts`] allocation was
+    /// refused by the build budget before allocating.
+    pub(in crate::classify) static COUNTS_BUILD_REFUSALS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// The polls executed inside [`Index::patch_admits`] preflight on this thread.
+    pub(in crate::classify) static PREFLIGHT_POLLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Marks the read of the met individuals for the test hooks until it drops.
@@ -330,6 +389,15 @@ impl Ctl<'_> {
             1,
             std::mem::size_of::<(K, V)>(),
         ))
+    }
+
+    /// Makes room in a retained [`PhysHashMap`] for one more key, admitting the larger
+    /// table first using its physical table capacity so tombstones never undercount.
+    fn room_phys_map<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        m: &PhysHashMap<K, V>,
+    ) -> Result<(), Miss> {
+        self.admit(m.grow_bound(1))
     }
 }
 
@@ -533,10 +601,47 @@ fn grow_heads(heads: &mut Vec<Head>, it: &Interner, ctl: &mut Ctl<'_>) -> Result
     let from = heads.len();
     if from < it.nodes.len() {
         ctl.room(heads, it.nodes.len() - from)?;
-        ctl.tick(it.nodes.len() - from)?;
-        heads.extend(it.nodes[from..].iter().map(|&n| bare(n)));
+        for chunk in it.nodes[from..].chunks(POLL_STEP) {
+            ctl.tick(chunk.len())?;
+            heads.extend(chunk.iter().map(|&n| bare(n)));
+        }
     }
     Ok(())
+}
+
+/// Builds a [`Span`] for `len` entries starting at `start` when both `start` and the
+/// exclusive endpoint `start + len` fit in `u32`, which [`Span::of`] adds in `u32`.
+fn checked_span(start: usize, len: usize) -> Option<Span> {
+    let start_u32 = u32::try_from(start).ok()?;
+    let len_u32 = u32::try_from(len).ok()?;
+    start_u32.checked_add(len_u32)?;
+    Some(Span {
+        start: if len_u32 == 0 { 0 } else { start_u32 },
+        len: len_u32,
+    })
+}
+
+/// What a spill of `new` entries onto a flat array needs before writing: append in
+/// place, compact via [`relayout`] first, or fall back to a full build because even
+/// after compaction the spilled span's 32-bit endpoint would overflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpillPlan {
+    Append,
+    Relayout,
+    Rebuild,
+}
+
+fn spill_plan(flat_len: usize, flat_cap: usize, garbage: usize, new: usize) -> SpillPlan {
+    let live = flat_len.saturating_sub(garbage);
+    let direct_end = flat_len.checked_add(new);
+    if checked_span(flat_len, new).is_some() && direct_end.is_some_and(|end| end <= flat_cap) {
+        return SpillPlan::Append;
+    }
+    if checked_span(live, new).is_some() {
+        SpillPlan::Relayout
+    } else {
+        SpillPlan::Rebuild
+    }
 }
 
 /// Applies the changes `ch`, sorted by head, to the lists of `table`. A head's new list
@@ -564,14 +669,17 @@ fn apply_table<T: Copy + Ord>(
     while i < ch.len() {
         let h = ch[i].0;
         let mut j = i;
+        let mut adds = 0usize;
         while j < ch.len() && ch[j].0 == h {
+            ctl.tick(1)?;
+            if ch[j].2 {
+                adds += 1;
+            }
             j += 1;
         }
         let s = *span(&mut heads[h as usize]);
         {
             let old = s.of(flat);
-            let adds = ch[i..j].iter().filter(|c| c.2).count();
-            ctl.tick(old.len().saturating_add(j - i))?;
             list.clear();
             ctl.room(&mut list, old.len().saturating_add(adds))?;
             let mut k = 0;
@@ -580,6 +688,7 @@ fn apply_table<T: Copy + Ord>(
                 let v = ch[c].1;
                 let (mut on, mut off) = (0usize, 0usize);
                 while c < j && ch[c].1 == v {
+                    ctl.tick(1)?;
                     if ch[c].2 {
                         on += 1;
                     } else {
@@ -588,11 +697,13 @@ fn apply_table<T: Copy + Ord>(
                     c += 1;
                 }
                 while k < old.len() && old[k] < v {
+                    ctl.tick(1)?;
                     list.push(old[k]);
                     k += 1;
                 }
                 let mut present = 0usize;
                 while k < old.len() && old[k] == v {
+                    ctl.tick(1)?;
                     present += 1;
                     k += 1;
                 }
@@ -605,36 +716,60 @@ fn apply_table<T: Copy + Ord>(
                     return Err(Miss::Underflow);
                 };
                 for _ in 0..now {
+                    ctl.tick(1)?;
                     list.push(v);
                 }
             }
-            list.extend_from_slice(&old[k..]);
-            if (h as usize) < old_len && list.as_slice() != old {
-                ctl.room(changed, 1)?;
-                changed.push(h);
+            for chunk in old[k..].chunks(POLL_STEP) {
+                ctl.tick(chunk.len())?;
+                list.extend_from_slice(chunk);
+            }
+            if (h as usize) < old_len {
+                let mut differs = list.len() != old.len();
+                if !differs {
+                    for (a, b) in list.chunks(POLL_STEP).zip(old.chunks(POLL_STEP)) {
+                        ctl.tick(a.len())?;
+                        if a != b {
+                            differs = true;
+                            break;
+                        }
+                    }
+                }
+                if differs {
+                    ctl.room(changed, 1)?;
+                    changed.push(h);
+                }
             }
         }
         let (old, new) = (s.len as usize, list.len());
-        let start = if new <= old {
+        let new_span = if new <= old {
             let at = s.start as usize;
-            flat[at..at + new].copy_from_slice(&list);
+            let sp = checked_span(at, new).ok_or(Miss::Uncovered)?;
+            for (off, chunk) in list.chunks(POLL_STEP).enumerate() {
+                ctl.tick(chunk.len())?;
+                let dst = at + off * POLL_STEP;
+                flat[dst..dst + chunk.len()].copy_from_slice(chunk);
+            }
             *garbage += old - new;
-            s.start
+            sp
         } else {
             // a list that does not fit lays the array out again with some room to spare
-            // rather than letting it double
-            if flat.len() + new > flat.capacity() {
-                relayout(heads, flat, garbage, &span, new, ctl)?;
+            // rather than letting it double, and falls back to a full build when even
+            // after compaction the spilled span's 32-bit endpoint would overflow
+            match spill_plan(flat.len(), flat.capacity(), *garbage, new) {
+                SpillPlan::Append => {}
+                SpillPlan::Relayout => relayout(heads, flat, garbage, &span, new, ctl)?,
+                SpillPlan::Rebuild => return Err(Miss::Uncovered),
             }
-            let at = u32::try_from(flat.len()).map_err(|_| Miss::Uncovered)?;
-            flat.extend_from_slice(&list);
+            let sp = checked_span(flat.len(), new).ok_or(Miss::Uncovered)?;
+            for chunk in list.chunks(POLL_STEP) {
+                ctl.tick(chunk.len())?;
+                flat.extend_from_slice(chunk);
+            }
             *garbage += old;
-            at
+            sp
         };
-        *span(&mut heads[h as usize]) = Span {
-            start: if new == 0 { 0 } else { start },
-            len: new as u32,
-        };
+        *span(&mut heads[h as usize]) = new_span;
         i = j;
     }
     Ok(())
@@ -668,6 +803,9 @@ fn relayout<T: Copy>(
     ctl: &mut Ctl<'_>,
 ) -> Result<(), Miss> {
     let live = flat.len() - *garbage;
+    if checked_span(live, more).is_none() {
+        return Err(Miss::Uncovered);
+    }
     let cap = live
         .checked_add(more)
         .and_then(|n| n.checked_add(live / 8 + 64))
@@ -676,13 +814,13 @@ fn relayout<T: Copy>(
     let mut out = Vec::with_capacity(cap);
     for h in heads.iter_mut() {
         let s = *span(h);
-        ctl.tick(1 + s.len as usize)?;
-        let at = out.len() as u32;
-        out.extend_from_slice(s.of(flat));
-        *span(h) = Span {
-            start: if s.len == 0 { 0 } else { at },
-            len: s.len,
-        };
+        ctl.tick(1)?;
+        let sp = checked_span(out.len(), s.len as usize).ok_or(Miss::Uncovered)?;
+        for chunk in s.of(flat).chunks(POLL_STEP) {
+            ctl.tick(chunk.len())?;
+            out.extend_from_slice(chunk);
+        }
+        *span(h) = sp;
     }
     *flat = out;
     *garbage = 0;
@@ -693,11 +831,13 @@ fn relayout<T: Copy>(
 /// it, with each head's span set. It polls over the heads and the members and admits
 /// what it allocates first.
 fn regroup(heads: &mut [Head], sets: &[Vec<Ex>], ctl: &mut Ctl<'_>) -> Result<Vec<u32>, Miss> {
+    u32::try_from(sets.len()).map_err(|_| Miss::Uncovered)?;
     let mut total = 0usize;
     for set in sets {
         ctl.tick(1)?;
         total = total.checked_add(set.len()).ok_or_else(overflow)?;
     }
+    u32::try_from(total).map_err(|_| Miss::Uncovered)?;
     ctl.admit(
         heads
             .len()
@@ -706,70 +846,83 @@ fn regroup(heads: &mut [Head], sets: &[Vec<Ex>], ctl: &mut Ctl<'_>) -> Result<Ve
     )?;
     let mut next = vec![0u32; heads.len()];
     for set in sets {
-        ctl.tick(set.len())?;
-        for &e in set {
-            next[e as usize] += 1;
+        ctl.tick(1)?;
+        for chunk in set.chunks(POLL_STEP) {
+            ctl.tick(chunk.len())?;
+            for &e in chunk {
+                next[e as usize] += 1;
+            }
         }
     }
     let mut at = 0u32;
     for (k, c) in next.iter_mut().enumerate() {
         ctl.tick(1)?;
-        heads[k].disj = Span { start: at, len: *c };
+        let end = at.checked_add(*c).ok_or(Miss::Uncovered)?;
+        heads[k].disj = Span {
+            start: if *c == 0 { 0 } else { at },
+            len: *c,
+        };
         let start = at;
-        at += *c;
+        at = end;
         *c = start;
     }
     let mut out = vec![0u32; total];
     for (s, set) in sets.iter().enumerate() {
-        ctl.tick(set.len())?;
-        for &e in set {
-            out[next[e as usize] as usize] = s as u32;
-            next[e as usize] += 1;
+        ctl.tick(1)?;
+        for chunk in set.chunks(POLL_STEP) {
+            ctl.tick(chunk.len())?;
+            for &e in chunk {
+                out[next[e as usize] as usize] = s as u32;
+                next[e as usize] += 1;
+            }
         }
     }
     Ok(out)
 }
 
 impl Index {
-    /// Patches the index of the last run of a kept OWL 2 EL run with an edit of class
-    /// axioms (roadmap item 1365), over the interner of the new run, whose normalization
-    /// of the edit interned the edit's expressions. `has_sub` says whether the held
-    /// axioms give an inclusion after the edit. It gives the expressions of the index
-    /// before the patch whose successor, told subsumers, conjunctions, negative
-    /// existential restrictions or disjointness sets the patch changed, sorted, with the
-    /// head count before the patch. The list holds every expression that
-    /// [`Index::changed`] finds between the index before and after the patch, and may
-    /// hold more members of disjointness sets that the edit removes and gives again. After an
-    /// `Err` the index and its counts are out of step and the caller drops the index.
     /// Whether [`Index::patch`] may patch this index over the interner `it`, which the
     /// patch checks before it changes anything, so that a caller can keep the index
     /// as it is when it does not: the index has counts that agree with the interner's
     /// roles and data values, it has no rules of another tier, no checker components
     /// and no top roles, and the expressions interned since its build are classes,
-    /// intersections and existential restrictions.
-    pub(in crate::classify) fn patch_covers(&self, it: &Interner) -> bool {
-        self.patch_tables_covered()
+    /// nominals, intersections and existential restrictions. Polls cancellation at
+    /// bounded intervals over newly interned expressions.
+    pub(in crate::classify) fn patch_covers(
+        &self,
+        it: &Interner,
+        poll: &dyn Fn() -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        let covered = self.patch_tables_covered()
             && self.counts.as_ref().is_some_and(|c| {
                 c.roles == it.roles.len()
                     && c.vals == it.vals.len()
                     && c.neg.len() == self.heads.len()
-            })
-            // the expressions interned since the build, by the edit's normalization,
-            // take the heads of expressions without rules, which only those the patch
-            // covers do
-            && it.nodes[self.heads.len().min(it.nodes.len())..]
-                .iter()
-                .all(|n| {
-                    matches!(
-                        n,
-                        Node::Class(_)
-                            | Node::Nominal(_)
-                            | Node::Conj(..)
-                            | Node::Exist(..)
-                            | Node::Top
-                            | Node::Bottom
-                    )
-                })
+            });
+        if !covered {
+            return Ok(false);
+        }
+        // the expressions interned since the build, by the edit's normalization,
+        // take the heads of expressions without rules, which only those the patch
+        // covers do
+        let added = &it.nodes[self.heads.len().min(it.nodes.len())..];
+        for (i, n) in added.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                poll()?;
+            }
+            if !matches!(
+                n,
+                Node::Class(_)
+                    | Node::Nominal(_)
+                    | Node::Conj(..)
+                    | Node::Exist(..)
+                    | Node::Top
+                    | Node::Bottom
+            ) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether [`Index::patch`] covers the edit whose removed and added axioms
@@ -780,14 +933,16 @@ impl Index {
     /// tells `b` the range, which the counts do not follow, so an edit with such an
     /// inclusion is left to a build. So is an edit that names an individual over an
     /// index with self restrictions, whose individuals may come or all go, which turns
-    /// the self restrictions of individuals on or off.
+    /// the self restrictions of individuals on or off. Polls cancellation at bounded
+    /// intervals across the edit's inclusions and met-individual flags.
     pub(in crate::classify) fn patch_admits(
         &self,
         gone: &[(Ex, Ex)],
         new: &[(Ex, Ex)],
         names_individual: bool,
         it: &Interner,
-    ) -> bool {
+        poll: &dyn Fn() -> Result<(), Error>,
+    ) -> Result<bool, Error> {
         let asserted = |&(a, c): &(Ex, Ex)| {
             matches!(it.nodes[a as usize], Node::Nominal(_))
                 && matches!(
@@ -797,15 +952,35 @@ impl Index {
                             && self.roles.range.get(r as usize).copied().flatten().is_some()
                 )
         };
-        if gone.iter().chain(new).any(asserted) {
-            return false;
+        for (i, pair) in gone.iter().chain(new).enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                #[cfg(test)]
+                PREFLIGHT_POLLS.with(|c| c.set(c.get() + 1));
+                poll()?;
+            }
+            if asserted(pair) {
+                return Ok(false);
+            }
         }
-        !names_individual
-            || self.selfs.is_empty()
-            || it.met_individuals.iter().any(|&m| m) == !self.nominals.is_empty()
+        if !names_individual || self.selfs.is_empty() {
+            return Ok(true);
+        }
+        let mut any_met = false;
+        for (i, &m) in it.met_individuals.iter().enumerate() {
+            if i.is_multiple_of(POLL_STEP) {
+                #[cfg(test)]
+                PREFLIGHT_POLLS.with(|c| c.set(c.get() + 1));
+                poll()?;
+            }
+            if m {
+                any_met = true;
+                break;
+            }
+        }
+        Ok(any_met == !self.nominals.is_empty())
     }
 
-    /// Whether the tables of this index that no edit of class axioms changes are ones
+    /// Whether the tables of this index that no patchable edit changes are ones
     /// that [`Index::patch`] covers: it has counts, no rules of another tier, no checker
     /// components, no top roles and no top-chain rules.
     pub(in crate::classify) fn patch_tables_covered(&self) -> bool {
@@ -817,6 +992,18 @@ impl Index {
             && self.tops.iter().all(Option::is_none)
     }
 
+    /// Patches the index of the last run of a kept OWL 2 EL run with a patchable edit of
+    /// class axioms or named-individual assertions (roadmap item 1365), over the
+    /// interner of the new run, whose normalization of the edit interned the edit's
+    /// expressions. `has_sub` says whether the held axioms give an inclusion after the
+    /// edit. It gives the expressions of the index before the patch whose successor,
+    /// told subsumers, conjunctions, negative existential restrictions or disjointness
+    /// sets the patch changed, sorted, together with `dead_nominals` when the edit names
+    /// an individual and the head count before the patch. The list holds every expression
+    /// that [`Index::changed`] finds between the index before and after the patch, and
+    /// may hold more members of disjointness sets that the edit removes and gives again.
+    /// After an `Err` the index and its counts are out of step and the caller drops the
+    /// index.
     pub(in crate::classify) fn patch(
         &mut self,
         edit: &Edit<'_>,
@@ -825,7 +1012,7 @@ impl Index {
         poll: &dyn Fn() -> Result<(), Error>,
         admit: &mut dyn FnMut(usize) -> Result<(), Error>,
     ) -> Result<Patched, Miss> {
-        if !self.patch_covers(it) {
+        if !self.patch_covers(it, poll).map_err(Miss::Halt)? {
             return Err(Miss::Uncovered);
         }
         let mut ctl = Ctl {
@@ -905,12 +1092,25 @@ impl Index {
             std::mem::size_of::<((Ex, Ex), bool)>(),
         );
         p.ctl.admit(toggled_bytes)?;
-        let toggled: FxHashMap<(Ex, Ex), bool> = edit.toggles.iter().copied().collect();
+        let mut toggled: FxHashMap<(Ex, Ex), bool> =
+            FxHashMap::with_capacity_and_hasher(edit.toggles.len(), Default::default());
+        for &(k, v) in edit.toggles {
+            p.ctl.tick(1)?;
+            toggled.insert(k, v);
+        }
         let mut pairs: Vec<(Ex, Ex)> = Vec::new();
         p.ctl
             .room(&mut pairs, toggled.len().saturating_add(p.extra.len()))?;
-        pairs.extend(toggled.keys().copied());
-        pairs.extend(p.extra.iter().filter(|(_, d)| **d != 0).map(|(k, _)| *k));
+        for &k in toggled.keys() {
+            p.ctl.tick(1)?;
+            pairs.push(k);
+        }
+        for (&k, &d) in &p.extra {
+            p.ctl.tick(1)?;
+            if d != 0 {
+                pairs.push(k);
+            }
+        }
         pairs.sort_unstable();
         pairs.dedup();
         for pair in pairs {
@@ -933,7 +1133,7 @@ impl Index {
             } else {
                 if was == 0 {
                     let Patch { ix, ctl, .. } = &mut p;
-                    ctl.room_map(&ix.counts.as_ref().expect("counts").extra)?;
+                    ctl.room_phys_map(&ix.counts.as_ref().expect("counts").extra)?;
                 }
                 p.counts().extra.insert(pair, now);
             }
@@ -1180,7 +1380,7 @@ impl Index {
         assert_eq!(self.anonymous, b.anonymous, "anonymous individuals");
         assert_eq!(self.nominal_selfs, b.nominal_selfs);
         assert_eq!(self.tops, b.tops);
-        // the tables that an edit of class axioms leaves as they are, which a kept run
+        // the tables that a patchable edit leaves as they are, which a kept run
         // that patches the index reads without comparing two indexes (item 1365)
         assert_eq!(self.keys, b.keys, "keys");
         assert_eq!(self.vals, b.vals, "data values");
@@ -1208,5 +1408,53 @@ impl Index {
     /// The entries of the told array out of use, and its length.
     pub(in crate::classify) fn told_garbage(&self) -> (usize, usize) {
         (self.spilled()[0], self.told.len())
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    #[test]
+    fn spilled_span_endpoint_checks_u32_overflow() {
+        let max = u32::MAX as usize;
+        // Exact boundary: start + len == u32::MAX fits.
+        assert_eq!(
+            checked_span(max - 32, 32).map(|s| (s.start, s.len)),
+            Some((u32::MAX - 32, 32))
+        );
+        // Crossing u32::MAX by 1 (even though start fits in u32) is rejected.
+        assert!(checked_span(max - 31, 32).is_none());
+        // Sol P2-2 scenario: flat_len = u32::MAX - 15, new = 32.
+        assert!(checked_span(max - 15, 32).is_none());
+        // Zero-length span normalizes start to 0 when start fits in u32.
+        assert_eq!(checked_span(max, 0).map(|s| (s.start, s.len)), Some((0, 0)));
+        // Start above u32::MAX is rejected even for zero length.
+        assert!(checked_span(max.saturating_add(1), 0).is_none());
+
+        // Ordinary append within capacity and u32 endpoint.
+        assert_eq!(spill_plan(max - 32, max, 0, 32), SpillPlan::Append);
+        // Fully live table at u32::MAX - 15 spilling 32 entries cannot fit even with spare
+        // capacity or after compaction; must fall back to full rebuild.
+        assert_eq!(
+            spill_plan(max - 15, max.saturating_add(100), 0, 32),
+            SpillPlan::Rebuild
+        );
+        // Same physical length with enough garbage so `live + new <= u32::MAX` compacts
+        // via relayout instead of wrapping or rebuilding.
+        assert_eq!(
+            spill_plan(max - 15, max.saturating_add(100), 64, 32),
+            SpillPlan::Relayout
+        );
+        // One past the exact endpoint with no garbage must rebuild.
+        assert_eq!(
+            spill_plan(max - 31, max.saturating_add(1), 0, 32),
+            SpillPlan::Rebuild
+        );
+        // `usize::MAX` addition overflow must never wrap into `Append`.
+        assert_eq!(
+            spill_plan(usize::MAX - 4, usize::MAX, 0, 8),
+            SpillPlan::Rebuild
+        );
     }
 }

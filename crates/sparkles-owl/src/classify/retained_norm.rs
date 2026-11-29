@@ -668,7 +668,7 @@ impl RetainedNorm {
     /// counts take 4 bytes each (roadmap item 1365). The
     /// table of seen axioms and the per-class stamps are freed before the table of
     /// inclusions and the copies are made, so only the larger of the two phases counts
-    /// beside the mention counts.
+    /// beside the class and individual counts.
     pub fn retain_estimate(
         ax: &Axioms,
         disjoint: &[Vec<Ex>],
@@ -695,10 +695,10 @@ impl RetainedNorm {
                     .map(|d| d.len().saturating_mul(4))
                     .fold(0usize, usize::saturating_add),
             )
-            .saturating_add(ax.classes.len().saturating_mul(4))
-            .saturating_add(individuals.saturating_mul(4));
+            .saturating_add(ax.classes.len().saturating_mul(4));
         classes
             .saturating_mul(4)
+            .saturating_add(individuals.saturating_mul(4))
             .saturating_add(seen.saturating_add(stamps).max(subs.saturating_add(copies)))
             .saturating_add(256)
     }
