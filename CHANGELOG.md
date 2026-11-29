@@ -339,6 +339,22 @@ Catalog search adds lexical and character trigram vector ranking, ontology facet
 autocomplete. An OLS4 REST subset serves search, ontology metadata and asserted hierarchy
 under the caller's query grants. This completes roadmap item 461.
 
+### Incremental EL index (item 1365)
+
+A kept OWL 2 EL run whose edit holds only class axioms now patches its index in place
+instead of building the whole index again. The index of a run that keeps its normalized
+axioms counts how often each expression occurs negatively and positively, and an edit
+moves those counts. An expression that starts or stops occurring gains or loses the rules
+that a build gives it, the told subsumers follow the inclusions that appear or vanish,
+and the disjointness table is grouped again when a set changes. An edit that adds a role
+or that the counts do not cover builds the index as before. On the 52,668-axiom synthetic
+EL ontology on a Boat worker, the kept index stage fell from 19.2 to 17.1 ms with one
+thread and from 16.6 to 14.1 ms with four in the quieter of two sets of rounds, and every
+run matched a fresh classifier. These are approximate Boat timings, and the whole kept
+edit did not move beyond the worker's spread. The counts add 8 bytes for each interned expression,
+458 KB or 1.07% of the kept memory on that ontology. Edits of assertions still build the
+whole index, which the rest of item 1365 follows.
+
 ### Incremental EL normalization (item 1254)
 
 A classifier that keeps the contexts of an OWL 2 EL run now normalizes only the axioms

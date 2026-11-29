@@ -435,8 +435,47 @@ commit. A second run on the same worker at commit `f6afc3bb`, which holds the la
 measured the kept edit at 0.60 to 0.82 of the base's time with one thread and 0.65 to
 0.71 with four, and a state of 1,075,505 bytes, while the worker ran slower overall. In that
 run a fresh classifier run took 0.97 to 1.23 of the base's time with one thread and more
-than the base's time in every round with four, from 1.004 to 1.29. Item 1365 also patches
-the index and takes edits of assertions, which item 590 now waits for.
+than the base's time in every round with four, from 1.004 to 1.29.
+
+Item 1365 patches the index of such a run in place. A run that may keep its normalized
+axioms now builds its index with occurrence counts beside the tables. For each expression
+they count its negative and its positive occurrences, by the inclusions, disjointness sets,
+keys and role ranges that name it at the top and by the expressions above it that occur
+in the same polarity, and they count the told pairs that come from elsewhere than an
+inclusion. The next kept run hands the last index to its build instead of dropping it,
+and an edit that the normalized axioms patch moves the counts. An expression whose count
+passes between zero and one registers or drops what a build gives it, which is its
+conjunctions and negative existential restrictions as a negative expression, and its
+successor and, over an empty role, the bottom class as a positive one. The inclusions
+that appear or vanish among the held axioms change the told subsumers. A head whose list
+changes writes the new list in place when it fits and at the end of the array otherwise,
+and a later patch lays an array out again once more than half of it is out of use. The
+disjointness table is grouped again when the edit changes a set, since every set after a
+removed one takes a lower number. An index without counts, an edit that adds a role or a
+data value, an index with rules of the Horn tier, Tier D, the datatype checker, the top
+chain or a universal role, and a changed expression other than a class, an intersection
+or an existential restriction with a filler that is not an individual build the index
+as before. The counts add 8 bytes for each interned expression to the kept state, and the
+last index stays live through the next build. Runs that cannot keep their normalized
+axioms build no counts, and a run that sheds the normalized axioms sheds the counts.
+
+The oracle of item 1254 also compares the index of each patched run with a build over the
+same axioms and interner. The two have the same heads, the same lists of told subsumers,
+conjunctions and existential restrictions, the same disjointness sets for each member, the
+same other tables, counts and logical size, and the build interns nothing new. The
+sequences cover an inclusion that two axioms give, an expression in both polarities,
+ranged and empty roles, a disjointness set removed from the middle, an edit that adds a
+role, compaction, and a seeded randomized sequence of class edits at one and two threads.
+On the 52,668-axiom synthetic ontology on Boat worker `bx_z8s55a5v`, in two sets of three
+rounds of alternating runs of `e45808db` and the change that each passed the check against
+a fresh classifier, the kept index stage fell from 22.8 and 19.2 ms to 16.7 and 17.1 ms
+with one thread and from 22.0 and 16.6 ms to 15.0 and 14.1 ms with four. The worker ran
+about three times slower than in the runs of item 1254, and the whole kept edit, at 0.58 to
+1.03 of the base's time per round, did not move beyond the worker's spread. The counts add
+457,955 bytes, 1.07% of the kept memory with one thread. The kept
+index stage still passes over every axiom to check the profile and to look for datatype
+checker components, and edits of assertions, which item 590 waits for, still build the
+whole index. Item 1365 follows both.
 
 Item 1277 charges the modules' pass of [completeness for the whole
 ontology](#completeness-for-the-whole-ontology) to the classifier's memory budget and the
