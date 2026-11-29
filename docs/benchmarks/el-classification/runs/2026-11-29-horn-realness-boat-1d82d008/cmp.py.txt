@@ -16,7 +16,7 @@ for (n, t), d in sorted(rows.items()):
         print('MISSING', n, t, d.keys()); continue
     (sa, ha, ja), (sb, hb, jb) = d['A'], d['B']
     if sa != '0' or sb != '0':
-        both_fail.append((n, t, sa, sb)); 
+        both_fail.append((n, t, sa, sb));
         if sa != sb: print('STATUS DIFF', n, t, sa, sb)
         continue
     if ha != hb or (ja and jb and (ja[0] != jb[0] or ja[2] != jb[2])):

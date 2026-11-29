@@ -2098,9 +2098,10 @@ the realness notifications that no rule reads, as
 [F24](../../specs/F24-owl-classification/SPEC.md#the-horn-rules-with-individuals)
 describes. All measurements below come from Boat worker `bx_zx96ejd8`, an eight-vCPU AMD
 EPYC sandbox with 16 GB of memory. Its timings are approximate, and roadmap item 1621
-repeats them on `atlas`. Each binary was built on the worker from clean source at its
-commit with Rust 1.99.1 and Mr. Boxington 1.29.1 by
-`mbx build --release -p sparkles-owl --example el_classify`.
+repeats them on `atlas`. The base, commit `9d15a0b5` and the final commit `1d82d008` were
+built on the worker from clean source with Rust 1.99.1 and Mr. Boxington 1.29.1 by
+`mbx build --release -p sparkles-owl --example el_classify`. The diagnostic build and the
+build of the uncommitted levels were built the same way from the base with their changes.
 
 A diagnostic build of the base, commit `e45808db`, counted every conclusion that the
 saturation applies by kind and by whether it was new. It was never committed. On
@@ -2137,18 +2138,18 @@ repeats of a known subsumer. Item 1620 follows them.
 Level 3 of `SPARKLES_HORN_RULES` sends `RealBack` only along links that an at-most
 restriction can count, and level 4, the default, also sends `owl:Thing` and the
 individuals no `Real` from the rule of an existential restriction. The table gives the
-conclusions on one thread and the instructions of one classification on one thread, from
-`perf stat -e instructions:u` over one process with one classification and one with six,
-for the same binary at commit `9d15a0b5` at each level.
+conclusions on one thread and the instructions of one classification on one thread at each
+level of the final binary at commit `1d82d008`. The instructions come from
+`perf stat -e instructions:u` over one process with one classification and one with six.
 
 | Ontology | Conclusions at level 2 | Level 3 | Level 4 | Instructions at level 2 | Level 3 | Level 4 |
 |---|---:|---:|---:|---:|---:|---:|
-| `ore_ont_4510` | 2,043,911 | 1,900,663 | 1,758,388 | 1,964.2M | 1,893.5M | 1,873.8M |
-| `ore_ont_12901` | 1,553,184 | 1,448,473 | 1,334,139 | 1,523.7M | 1,471.4M | 1,455.8M |
-| `ore_ont_14375` | 319,084 | 298,393 | 277,984 | 298.0M | 287.6M | 284.8M |
-| `ore_ont_10951` | 156,262 | 146,180 | 136,176 | 141.7M | 136.7M | 135.3M |
+| `ore_ont_4510` | 2,043,911 | 1,900,663 | 1,758,388 | 1,962.6M | 1,892.2M | 1,872.1M |
+| `ore_ont_12901` | 1,553,184 | 1,448,473 | 1,334,139 | 1,522.4M | 1,470.1M | 1,454.4M |
+| `ore_ont_14375` | 319,084 | 298,393 | 277,984 | 297.8M | 287.4M | 284.6M |
+| `ore_ont_10951` | 156,262 | 146,180 | 136,176 | 141.6M | 136.6M | 135.2M |
 
-The final build at commit `1d82d008` was counted the same way against the base, over
+The final build was counted the same way against the base, over
 the four files, the five further development files whose conclusions changed the most and
 seven files whose conclusions do not change. The first process of each pair, which also
 reads the file, is given beside the classification.
@@ -2255,14 +2256,23 @@ ontologies derive fewer conclusions. A build of the final commit with debug asse
 which check the `RealBack` roles in R7 and that every initialized `owl:Thing` or
 individual context is real or unsatisfiable at the end of a global Horn run, ran both
 generated sets and the 51 changed development files. None of its assertions failed, and
-it gave the taxonomies and conclusions of the release build on all 1,302 pairs.
+it gave the taxonomies and conclusions of the release build on all 1,302 pairs. The base
+and the final build also classified the 1,350 input ontologies among the fixtures of
+`crates/sparkles-owl/tests/fixtures` on one and eight threads, and all 2,700 pairs give the
+same taxonomies. 153 of them derive fewer conclusions, with 0.825 to 0.998 times the base's,
+and none derives more. The other 2,518 files there are the HermiT and Konclude reference
+taxonomies of generated cases, which hold no ontology header, and both builds reject them.
 
-Each of three mutations fails the tests. Sending no `RealBack` along any role fails 2
-unit and 10 integration tests, and sending no `Real` to any successor in the global
-saturation fails 3 integration tests. Before level 5 was reverted, making its propagation
-tell no predecessor that a context is singular failed 7. Level 5 told only the new predecessor of a singular context that it is
-singular. It took 0.7 to 0.8% fewer instructions per classification with the same
-conclusions, and its times against level 4 lay on both sides of 1 on every file and
+At the final commit each of four mutations fails the unit tests of the delivery or the
+integration tests of the Horn rules with individuals. Sending no `RealBack` along any role
+fails 2 unit and 10 integration tests, and sending no `Real` to any successor in the global
+saturation fails 3 integration tests. A table of counted roles that ignores the roles above
+a link's inverse fails 5 unit tests and 1 integration test, and one that reads the role in
+place of its inverse fails 5 unit and 10 integration tests. Before level 5 was reverted,
+making its propagation tell no predecessor that a context is singular failed 7 tests. Level 5 told only the new predecessor of a singular context that it is
+singular. On a build of the uncommitted levels 2 to 5, whose level 5 counts match those
+of commit `9d15a0b5` within 0.01%, it took 0.7 to 0.8% fewer instructions per
+classification than level 4 with the same conclusions, and its times against level 4 lay on both sides of 1 on every file and
 thread count, so it was reverted, as
 [the performance experiments](../../PERFORMANCE-EXPERIMENTS.md) record.
 

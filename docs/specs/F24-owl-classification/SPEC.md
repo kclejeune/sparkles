@@ -2053,7 +2053,8 @@ classification takes 4.7% fewer instructions. On a Boat worker the four
 assertion-heavy files classify in 0.95 to 0.97 times the base's time on one thread and
 near the same time on four. The 206 development files that both builds classify give the
 same taxonomies on one and four threads, and 600 generated Horn ontologies with nominals
-give the same taxonomies on one and eight threads.
+and the 1,350 input ontologies among the classifier's test fixtures give the same
+taxonomies on one and eight threads.
 A narrower propagation of singular contexts measured no faster and was reverted. Item
 1620 follows the at-most restriction from `owl:Thing` and the other extra subsumers, and
 item 1621 repeats the timings on `atlas`. The
