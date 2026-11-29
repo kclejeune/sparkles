@@ -130,7 +130,10 @@ impl Ontologies {
         let (resolved, closure) = req.resolve(&view, &readable);
         let mut graphs = resolved.graphs.clone();
         let inferred = GraphRef::Named(INFERRED_GRAPH.to_string());
-        if record.is_some() && !graphs.contains(&inferred) {
+        if record.is_some()
+            && !graphs.contains(&inferred)
+            && inferred.id(&view).is_some_and(readable)
+        {
             graphs.push(inferred);
         }
         let requested = req.graphs().len();

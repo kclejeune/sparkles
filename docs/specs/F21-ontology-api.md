@@ -164,7 +164,7 @@ the binding does not implement `OntModel` natively.
 | `POST /$/ontology/{ds}/check` with `{"graph", "imports", "profiles": ["el","ql","rl"]}` | One report per profile (§6.5). |
 | `POST /$/ontology/{ds}/axioms` with `{"graph", "add": [...], "remove": [...]}` | Applies axioms in JSON form as one commit and answers with the receipt. Takes `dryRun` (C15) and `If-Match`. |
 
-`sparkles ontology summary|axioms|check|edit` runs the same operations against `--loc` or
+`sparkles ontology summary|axioms|entities|entity|check|edit` runs the same operations against `--loc` or
 `--server`, and `sparkles ontology check FILE` checks a file offline. `check` exits with
 status 1 when an ontology is outside a requested profile.
 
@@ -657,9 +657,10 @@ adds the handle `ds.ontology()`, which opens a snapshot's ontology, checks it, e
 and removes entities. The server builds it by default. `GET /$/ontology/{ds}`,
 `GET /$/ontology/{ds}/axioms`, `POST /$/ontology/{ds}/check` and
 `POST /$/ontology/{ds}/axioms` serve it with the caller's grants through the server's
-`CallerContext`. `sparkles ontology summary|axioms|check|edit` works on a database
+`CallerContext`. `sparkles ontology summary|axioms|entities|entity|check|edit` works on a database
 directory or a server, and `sparkles ontology check FILE` checks a file without a
-database.
+database. Local `--loc` CLI reads do not load a server import map, whereas HTTP and MCP
+reads resolve dataset import-map entries and catalog vocabularies.
 
 The tests cover acceptance examples A1 to A5, the QL half of A6 and the graph-view half
 of A8. `mise run test:owl` reads the 335 W3C OWL 2 test cases that have an RDF/XML

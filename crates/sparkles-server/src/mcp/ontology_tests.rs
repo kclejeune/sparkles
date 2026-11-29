@@ -556,7 +556,8 @@ async fn ontology_tools_read_inferences_and_freshness() {
         "{stale}"
     );
 
-    // A caller whose graph grants hide urn:x-sparkles:inferred sees no inferences
+    // A caller whose graph grants hide urn:x-sparkles:inferred sees no inferences,
+    // no inferred graph name in `graphs`, and no inferred assertions.
     let hidden =
         Principal::local().hiding_graphs(&[sparkles::handles::ontology::INFERRED_GRAPH.into()]);
     let call_as = |tool: &str, args: Value| -> Value {
@@ -579,11 +580,19 @@ async fn ontology_tools_read_inferences_and_freshness() {
             _ => panic!("expected structured output"),
         }
     };
+    let has_inferred_graph = |v: &Value| {
+        v["graphs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g == sparkles::handles::ontology::INFERRED_GRAPH)
+    };
     let hidden_ent = call_as(
         "ontology_entity",
-        json!({"iri": "ex:Professor", "inferences": true}),
+        json!({"iri": "ex:Professor", "inferences": true, "assertions": true}),
     );
     assert_eq!(hidden_ent["inferences"]["included"], false, "{hidden_ent}");
+    assert!(!has_inferred_graph(&hidden_ent), "{hidden_ent}");
     assert!(
         !hidden_ent["class"]["superClasses"]
             .as_array()
@@ -592,11 +601,43 @@ async fn ontology_tools_read_inferences_and_freshness() {
             .any(|s| s["ofn"] == "ex:Agent"),
         "{hidden_ent}"
     );
+    assert!(
+        hidden_ent["class"]["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["ofn"] == "ex:alice"),
+        "{hidden_ent}"
+    );
+    let hidden_alice = call_as(
+        "ontology_entity",
+        json!({"iri": "ex:alice", "inferences": true, "assertions": true}),
+    );
+    assert_eq!(
+        hidden_alice["inferences"]["included"], false,
+        "{hidden_alice}"
+    );
+    assert!(!has_inferred_graph(&hidden_alice), "{hidden_alice}");
+    assert!(
+        !hidden_alice["namedIndividual"]["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["ofn"] == "ex:Agent"),
+        "{hidden_alice}"
+    );
+    let hidden_ents = call_as("ontology_entities", json!({"inferences": true}));
+    assert_eq!(
+        hidden_ents["inferences"]["included"], false,
+        "{hidden_ents}"
+    );
+    assert!(!has_inferred_graph(&hidden_ents), "{hidden_ents}");
     let hidden_ax = call_as(
         "ontology_axioms",
         json!({"type": "SubClassOf", "about": "ex:Professor", "inferences": true}),
     );
     assert_eq!(hidden_ax["inferences"]["included"], false, "{hidden_ax}");
+    assert!(!has_inferred_graph(&hidden_ax), "{hidden_ax}");
     assert!(
         !hidden_ax["axioms"]
             .as_array()
@@ -604,5 +645,225 @@ async fn ontology_tools_read_inferences_and_freshness() {
             .iter()
             .any(|a| a["ofn"] == "SubClassOf(ex:Professor ex:Agent)"),
         "{hidden_ax}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ontology_mcp_budget_empty_page_and_branch_boundary() {
+    // 1. Oversized metadata on an empty page (offset past end) must still fail with budget-result-bytes
+    let cfg = McpConfig {
+        max_bytes: 512,
+        ..McpConfig::default()
+    };
+    let server = writable(cfg);
+    let ds = server.state.get("t").unwrap();
+    for i in 0..20 {
+        ds.store
+            .set_prefix(
+                &format!("p{i:02}"),
+                &format!("http://example.org/long-prefix/{i:02}/"),
+            )
+            .unwrap();
+    }
+    let mut c = Client::start(server);
+    let (_, err) = c.error("ontology_axioms", json!({"offset": 999})).await;
+    assert_eq!(err["code"], "budget-result-bytes", "{err}");
+    let (_, err) = c.error("ontology_entities", json!({"offset": 999})).await;
+    assert_eq!(err["code"], "budget-result-bytes", "{err}");
+
+    // 2. A branch response at the byte boundary must stay within max_bytes after `branch` is inserted
+    let server = writable(McpConfig {
+        max_bytes: 1024,
+        ..McpConfig::default()
+    });
+    let ds = server.state.get("t").unwrap();
+    for i in 0..30 {
+        load(
+            &ds,
+            &format!("<http://ex.org/Class{i:02}> a <http://www.w3.org/2002/07/owl#Class> ."),
+        );
+    }
+    ds.dataset
+        .create_branch("feature-branch", &Default::default())
+        .unwrap();
+    let mut c = Client::start(server);
+    let out = c
+        .structured(
+            "ontology_entities",
+            json!({"kind": "Class", "branch": "feature-branch"}),
+        )
+        .await;
+    assert_eq!(out["branch"], "feature-branch", "{out}");
+    assert!(
+        serde_json::to_vec(&out).unwrap().len() <= 1024,
+        "branch response exceeded max_bytes: {}",
+        serde_json::to_vec(&out).unwrap().len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ontology_mcp_respects_enclosing_deadline_and_cancellation() {
+    let server = writable(McpConfig::default());
+    // Enclosing deadline already expired
+    let expired = server.with_deadline(Instant::now() - std::time::Duration::from_secs(1));
+    let mut call = super::super::Call {
+        arrived: Instant::now(),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        request_id: "deadline-test".into(),
+        principal: Principal::local(),
+        headers: None,
+        held: None,
+        grant: None,
+        preparation: None,
+    };
+    match expired.run_now("ontology_entities", serde_json::Map::new(), &mut call) {
+        Err(err) => assert_eq!(&*err.code, "timeout"),
+        Ok(_) => panic!("expected timeout"),
+    }
+    match expired.run_now(
+        "ontology_entity",
+        json!({"iri": "ex:Professor"}).as_object().unwrap().clone(),
+        &mut call,
+    ) {
+        Err(err) => assert_eq!(&*err.code, "timeout"),
+        Ok(_) => panic!("expected timeout"),
+    }
+
+    // Cancelled call
+    let mut call = super::super::Call {
+        arrived: Instant::now(),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        request_id: "cancel-test".into(),
+        principal: Principal::local(),
+        headers: None,
+        held: None,
+        grant: None,
+        preparation: None,
+    };
+    match server.run_now("ontology_entities", serde_json::Map::new(), &mut call) {
+        Err(err) => assert!(
+            err.message.to_lowercase().contains("cancel"),
+            "{}: {}",
+            err.code,
+            err.message
+        ),
+        Ok(_) => panic!("expected cancelled"),
+    }
+    match server.run_now(
+        "ontology_entity",
+        json!({"iri": "ex:Professor"}).as_object().unwrap().clone(),
+        &mut call,
+    ) {
+        Err(err) => assert!(
+            err.message.to_lowercase().contains("cancel"),
+            "{}: {}",
+            err.code,
+            err.message
+        ),
+        Ok(_) => panic!("expected cancelled"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ontology_mcp_resolves_server_import_targets_with_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("t");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let mut st = AppState::standalone(StoreOptions::default(), std::time::Duration::from_secs(30));
+    st.read_only = false;
+    let st = Arc::new(st);
+    let ds = st
+        .attach("t", DbType::Persistent, Some(db_dir.as_path()))
+        .unwrap();
+    ds.store.set_prefix("ex", "http://ex.org/").unwrap();
+    // Main ontology imports http://ex.org/imp, which the dataset's import map maps to http://ex.org/mapped
+    load(
+        &ds,
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         ex:onto a owl:Ontology ; owl:imports <http://ex.org/imp> .\n\
+         ex:Professor a owl:Class .\n",
+    );
+    let imp_trig = "@prefix ex: <http://ex.org/> .\n\
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+        <http://ex.org/mapped> {\n\
+            <http://ex.org/imp> a owl:Ontology .\n\
+            ex:ImportedClass a owl:Class .\n\
+            ex:Professor rdfs:subClassOf ex:ImportedClass .\n\
+        }\n";
+    ds.store
+        .load(&[sparkles::io::Source::from_bytes(
+            imp_trig.as_bytes().to_vec(),
+            sparkles::RdfSyntax::Rdf(oxrdfio::RdfFormat::TriG),
+            None,
+        )])
+        .unwrap();
+    std::fs::write(
+        db_dir.join("ontology-imports.json"),
+        serde_json::to_string(&json!({
+            "map": {
+                "http://ex.org/imp": { "graph": "http://ex.org/mapped", "source": "manual" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let server = McpServer::new(st, McpConfig::default());
+    let mut c = Client::start(server.clone());
+    let ents = c
+        .structured("ontology_entities", json!({"kind": "Class"}))
+        .await;
+    assert!(
+        ents["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["iri"] == "http://ex.org/ImportedClass"),
+        "{ents}"
+    );
+    let prof = c
+        .structured("ontology_entity", json!({"iri": "ex:Professor"}))
+        .await;
+    assert!(
+        prof["class"]["superClasses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["ofn"] == "ex:ImportedClass"),
+        "{prof}"
+    );
+
+    // When caller grants hide the mapped graph, the imported entity and superclass disappear
+    let hidden = Principal::local().hiding_graphs(&["http://ex.org/mapped".into()]);
+    let mut call = super::super::Call {
+        arrived: Instant::now(),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        request_id: "hidden-import".into(),
+        principal: hidden,
+        headers: None,
+        held: None,
+        grant: None,
+        preparation: None,
+    };
+    let hidden_ents = match server
+        .run_now(
+            "ontology_entities",
+            json!({"kind": "Class"}).as_object().unwrap().clone(),
+            &mut call,
+        )
+        .unwrap()
+    {
+        super::super::Outcome::Structured(v) => v,
+        _ => panic!("expected structured"),
+    };
+    assert!(
+        !hidden_ents["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["iri"] == "http://ex.org/ImportedClass"),
+        "{hidden_ents}"
     );
 }

@@ -164,11 +164,32 @@ fn request(a: &Args) -> Result<OntologyRequest, ToolError> {
 }
 
 fn expand_iri(s: &str, prefix_map: &std::collections::BTreeMap<String, String>) -> String {
-    let s = s.trim_start_matches('<').trim_end_matches('>');
-    s.split_once(':')
-        .and_then(|(p, l)| prefix_map.get(p).map(|ns| format!("{ns}{l}")))
-        .filter(|_| !s.contains("://"))
-        .unwrap_or_else(|| s.to_string())
+    crate::http::ontology::expand_iri_arg(s, prefix_map)
+}
+
+/// Byte overhead that [`super::branches::name_branch`] adds to a structured response on
+/// a non-main branch (`,"branch":"<name>"`), so byte-budget checks include it.
+fn branch_overhead(call: &super::Call) -> usize {
+    match call.principal.branch.as_deref() {
+        Some(b) if b != "main" => {
+            serde_json::to_vec(&json!({ "branch": b })).map_or(0, |v| v.len().saturating_sub(1))
+        }
+        _ => 0,
+    }
+}
+
+fn check_deadline_cancel(
+    call: &super::Call,
+    deadline: Instant,
+    ctx: &super::errors::ErrorContext,
+) -> Result<(), ToolError> {
+    if call.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(ctx.engine(sparkles::Error::Cancelled));
+    }
+    if Instant::now() >= deadline {
+        return Err(ctx.engine(sparkles::Error::Timeout));
+    }
+    Ok(())
 }
 
 fn inferences_json(o: &sparkles::handles::ontology::Opened) -> Value {
@@ -238,13 +259,14 @@ impl Tools<'_> {
         let a: Args = parse(args)?;
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
-        let req = request(&a)?;
+        let mut req = request(&a)?;
+        req.import_targets = crate::http::ontology::import_targets(&self.server.state, &ds);
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let renderer = Renderer::new(prefix_map.clone());
-        let deadline = self.call.arrived + timeout;
+        let deadline = self.deadline(timeout);
         let editing = a.add.as_ref().is_some_and(|v| !v.is_empty())
             || a.remove.as_ref().is_some_and(|v| !v.is_empty());
         if !editing {
@@ -572,11 +594,26 @@ impl Tools<'_> {
             }
             out
         };
-        // the response without its axioms, with the longest `next`
-        let mut used =
-            serde_json::to_vec(&response(Vec::new(), json!(u64::MAX))).map_or(0, |v| v.len());
+        // the response without its axioms, with the longest `next` and any branch key
+        let branch_extra = branch_overhead(self.call);
+        let mut used = serde_json::to_vec(&response(Vec::new(), json!(u64::MAX)))
+            .map_or(0, |v| v.len())
+            .saturating_add(branch_extra);
+        let empty_size = serde_json::to_vec(&response(Vec::new(), Value::Null))
+            .map_or(0, |v| v.len())
+            .saturating_add(branch_extra);
+        if empty_size > budget {
+            return Err(
+                ctx.engine(sparkles::Error::BudgetExceeded(sparkles::error::Budget {
+                    kind: sparkles::error::BudgetKind::ResultBytes,
+                    limit: budget as u64,
+                    requested: empty_size as u64,
+                })),
+            );
+        }
         let mut axioms: Vec<Value> = Vec::with_capacity(page.items.len());
         for (ax, g) in &page.items {
+            check_deadline_cancel(self.call, deadline, ctx)?;
             let mut j = json!({ "type": ax.axiom_type().name(), "ofn": renderer.axiom(ax) });
             if let Some(g) = g {
                 j["graph"] = json!(o.graph_name(*g));
@@ -605,20 +642,34 @@ impl Tools<'_> {
         } else {
             Value::Null
         };
-        Ok(Outcome::Structured(response(axioms, next)))
+        let out = response(axioms, next);
+        let final_size = serde_json::to_vec(&out)
+            .map_or(usize::MAX, |v| v.len())
+            .saturating_add(branch_extra);
+        if final_size > budget {
+            return Err(
+                ctx.engine(sparkles::Error::BudgetExceeded(sparkles::error::Budget {
+                    kind: sparkles::error::BudgetKind::ResultBytes,
+                    limit: budget as u64,
+                    requested: final_size as u64,
+                })),
+            );
+        }
+        Ok(Outcome::Structured(out))
     }
 
     pub(super) fn ontology_entities(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         let a: EntitiesArgs = parse(args)?;
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
-        let req = request_parts(&a.graph, a.imports, &a.mode, a.inferences)?;
+        let mut req = request_parts(&a.graph, a.imports, &a.mode, a.inferences)?;
+        req.import_targets = crate::http::ontology::import_targets(&self.server.state, &ds);
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let renderer = Renderer::new(prefix_map.clone());
-        let deadline = self.call.arrived + timeout;
+        let deadline = self.deadline(timeout);
         let opts = self
             .query_options(&ds.name, Endpoint::Query, false, deadline, &prefix_map)
             .map_err(|e| ctx.engine(e))?;
@@ -646,15 +697,11 @@ impl Tools<'_> {
             .ontology()
             .open(&req, &opts)
             .map_err(|e| ctx.engine(e))?;
-        let mut all: Vec<owl::Entity> = Vec::new();
-        for k in EntityKind::ALL {
-            if kinds.as_ref().is_none_or(|ks| ks.contains(&k)) {
-                all.extend(o.ontology.entities(k));
-            }
-        }
-        all.sort_by(|x, y| (x.iri(), x.kind()).cmp(&(y.iri(), y.kind())));
+        let all = sparkles::handles::ontology::wire::entities_sorted(&o, kinds.as_ref(), &opts)
+            .map_err(|e| ctx.engine(e))?;
         let total = all.len();
         let budget = self.cfg().max_bytes;
+        let branch_extra = branch_overhead(self.call);
         let prefixes_out: Map<String, Value> = renderer
             .prefixes()
             .into_iter()
@@ -680,10 +727,24 @@ impl Tools<'_> {
             }
             out
         };
-        let mut used =
-            serde_json::to_vec(&response(Vec::new(), json!(u64::MAX))).map_or(0, |v| v.len());
+        let mut used = serde_json::to_vec(&response(Vec::new(), json!(u64::MAX)))
+            .map_or(0, |v| v.len())
+            .saturating_add(branch_extra);
+        let empty_size = serde_json::to_vec(&response(Vec::new(), Value::Null))
+            .map_or(0, |v| v.len())
+            .saturating_add(branch_extra);
+        if empty_size > budget {
+            return Err(
+                ctx.engine(sparkles::Error::BudgetExceeded(sparkles::error::Budget {
+                    kind: sparkles::error::BudgetKind::ResultBytes,
+                    limit: budget as u64,
+                    requested: empty_size as u64,
+                })),
+            );
+        }
         let mut entities: Vec<Value> = Vec::new();
         for e in all.iter().skip(offset).take(limit) {
+            check_deadline_cancel(self.call, deadline, &ctx)?;
             let entry = json!({ "kind": e.kind().name(), "iri": e.iri().as_str() });
             let size = serde_json::to_vec(&entry).map_or(0, |v| v.len())
                 + usize::from(!entities.is_empty());
@@ -708,20 +769,34 @@ impl Tools<'_> {
         } else {
             Value::Null
         };
-        Ok(Outcome::Structured(response(entities, next)))
+        let out = response(entities, next);
+        let final_size = serde_json::to_vec(&out)
+            .map_or(usize::MAX, |v| v.len())
+            .saturating_add(branch_extra);
+        if final_size > budget {
+            return Err(
+                ctx.engine(sparkles::Error::BudgetExceeded(sparkles::error::Budget {
+                    kind: sparkles::error::BudgetKind::ResultBytes,
+                    limit: budget as u64,
+                    requested: final_size as u64,
+                })),
+            );
+        }
+        Ok(Outcome::Structured(out))
     }
 
     pub(super) fn ontology_entity(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         let a: EntityArgs = parse(args)?;
         let timeout = self.timeout(a.timeout_seconds)?;
         let ds = self.dataset(a.dataset.as_deref())?;
-        let req = request_parts(&a.graph, a.imports, &a.mode, a.inferences)?;
+        let mut req = request_parts(&a.graph, a.imports, &a.mode, a.inferences)?;
+        req.import_targets = crate::http::ontology::import_targets(&self.server.state, &ds);
         let prefix_map = dataset_prefixes(&ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let renderer = Renderer::new(prefix_map.clone());
-        let deadline = self.call.arrived + timeout;
+        let deadline = self.deadline(timeout);
         let opts = self
             .query_options(&ds.name, Endpoint::Query, false, deadline, &prefix_map)
             .map_err(|e| ctx.engine(e))?;
@@ -767,6 +842,7 @@ impl Tools<'_> {
             Err(sparkles::Error::NotFound(m)) => return Err(ToolError::new("not-found", 404, m)),
             Err(e) => return Err(ctx.engine(e)),
         };
+        check_deadline_cancel(self.call, deadline, &ctx)?;
         let prefixes_out: Map<String, Value> = renderer
             .prefixes()
             .into_iter()
@@ -774,7 +850,10 @@ impl Tools<'_> {
             .collect();
         out["prefixes"] = Value::Object(prefixes_out);
         let budget = self.cfg().max_bytes;
-        let size = serde_json::to_vec(&out).map_or(usize::MAX, |v| v.len());
+        let branch_extra = branch_overhead(self.call);
+        let bytes = sparkles::handles::ontology::wire::json_bytes_controlled(&out, &opts)
+            .map_err(|e| ctx.engine(e))?;
+        let size = bytes.len().saturating_add(branch_extra);
         if size > budget {
             return Err(
                 ctx.engine(sparkles::Error::BudgetExceeded(sparkles::error::Budget {

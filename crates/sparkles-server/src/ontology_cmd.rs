@@ -14,7 +14,7 @@ use serde_json::{Value as J, json};
 use sparkles::handles::ontology::classify::ClassifyRequest;
 use sparkles::handles::ontology::file::OntologyFile;
 use sparkles::handles::ontology::wire::{
-    ClassificationView, EntityQuery, classification_body, entities_body, entity_body,
+    ClassificationView, EntityQuery, classification_body, entities_body, entity_body, opened_json,
     parse_entity_kinds, reports_body,
 };
 use sparkles::handles::ontology::{
@@ -402,6 +402,12 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                             ))?
                         );
                     } else {
+                        if inferences
+                            && let Some(inf) =
+                                format_inferences(&opened_json(&name_of(loc), &o, &req))
+                        {
+                            eprintln!("inferences: {inf}");
+                        }
                         let doc = render_ontology_doc(
                             &format,
                             &r,
@@ -429,18 +435,30 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     q.push(("offset".into(), offset.to_string()));
                     let wire_fmt = if format == "json" { "json" } else { "ofn" };
                     q.push(("format".into(), wire_fmt.to_string()));
-                    let text = remote_text(&at, "/axioms", &q)?;
+                    let (text, inf_hdr) = remote_text_with_inferences(&at, "/axioms", &q)?;
                     if format == "json" {
                         let j: J = serde_json::from_str(&text)?;
                         println!("{}", serde_json::to_string_pretty(&j)?);
-                    } else if format == "ofn" {
-                        print!("{text}");
                     } else {
-                        let parsed = owl::ofn_read::parse(&text)?;
-                        let r = Renderer::new(parsed.prefixes);
-                        let doc =
-                            render_ontology_doc(&format, &r, &parsed.header, parsed.axioms.iter())?;
-                        print!("{doc}");
+                        if inferences {
+                            eprintln!(
+                                "inferences: {}",
+                                format_inferences_header(inf_hdr.as_deref())
+                            );
+                        }
+                        if format == "ofn" {
+                            print!("{text}");
+                        } else {
+                            let parsed = owl::ofn_read::parse(&text)?;
+                            let r = Renderer::new(parsed.prefixes);
+                            let doc = render_ontology_doc(
+                                &format,
+                                &r,
+                                &parsed.header,
+                                parsed.axioms.iter(),
+                            )?;
+                            print!("{doc}");
+                        }
                     }
                 }
             }
@@ -510,19 +528,17 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     )
                 })?),
             };
-            let trimmed = iri.trim_start_matches('<').trim_end_matches('>');
+            let trimmed = iri
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .unwrap_or(iri.as_str());
             if trimmed.is_empty() {
                 bail!("entity IRI must not be empty");
             }
             let j = match local(&at)? {
                 Some(loc) => {
                     let ds = crate::open_dataset(loc, opts)?;
-                    let prefixes = ds.prefixes();
-                    let expanded = trimmed
-                        .split_once(':')
-                        .and_then(|(p, l)| prefixes.get(p).map(|ns| format!("{ns}{l}")))
-                        .filter(|_| !trimmed.contains("://"))
-                        .unwrap_or_else(|| trimmed.to_string());
+                    let expanded = crate::http::ontology::expand_iri_arg(&iri, &ds.prefixes());
                     let mut req = read.request()?;
                     req.inferences = inferences;
                     let o = ds.ontology().open(&req, &Default::default())?;
@@ -546,7 +562,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     if inferences {
                         q.push(("inferences".into(), "true".into()));
                     }
-                    q.push(("iri".into(), trimmed.to_string()));
+                    q.push(("iri".into(), iri));
                     if let Some(k) = kind {
                         q.push(("kind".into(), k));
                     }
@@ -1195,7 +1211,11 @@ fn remote(at: &Target) -> Result<(crate::remote::Remote, String)> {
 }
 
 #[cfg(feature = "auth")]
-fn remote_text(at: &Target, path: &str, query: &[(String, String)]) -> Result<String> {
+fn remote_text_with_inferences(
+    at: &Target,
+    path: &str,
+    query: &[(String, String)],
+) -> Result<(String, Option<String>)> {
     let (r, ds) = remote(at)?;
     let enc = |v: &str| {
         percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string()
@@ -1208,7 +1228,18 @@ fn remote_text(at: &Target, path: &str, query: &[(String, String)]) -> Result<St
         reqwest::Method::GET,
         &format!("/$/ontology/{ds}{path}?{}", q.join("&")),
     );
-    Ok(r.check(req.send(), Some(&ds))?.text()?)
+    let resp = r.check(req.send(), Some(&ds))?;
+    let inf = resp
+        .headers()
+        .get("sparkles-inferences")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok((resp.text()?, inf))
+}
+
+#[cfg(feature = "auth")]
+fn remote_text(at: &Target, path: &str, query: &[(String, String)]) -> Result<String> {
+    Ok(remote_text_with_inferences(at, path, query)?.0)
 }
 
 #[cfg(feature = "auth")]
@@ -1243,6 +1274,15 @@ fn remote_post_text(_: &Target, _: &str, _: &J) -> Result<String> {
 }
 
 #[cfg(not(feature = "auth"))]
+fn remote_text_with_inferences(
+    _: &Target,
+    _: &str,
+    _: &[(String, String)],
+) -> Result<(String, Option<String>)> {
+    bail!("--server: built without the remote client (cargo feature \"auth\")")
+}
+
+#[cfg(not(feature = "auth"))]
 fn remote_text(_: &Target, _: &str, _: &[(String, String)]) -> Result<String> {
     bail!("--server: built without the remote client (cargo feature \"auth\")")
 }
@@ -1257,10 +1297,17 @@ fn remote_post(_: &Target, _: &str, _: &J) -> Result<J> {
     bail!("--server: built without the remote client (cargo feature \"auth\")")
 }
 
+fn format_inferences_header(hdr: Option<&str>) -> String {
+    match hdr {
+        None | Some("none") => "none included".to_string(),
+        Some(h) => h.to_string(),
+    }
+}
+
 fn format_inferences(j: &J) -> Option<String> {
     let inf = j.get("inferences")?.as_object()?;
     if inf.get("included").and_then(J::as_bool) != Some(true) {
-        return Some("none (no materialization)".to_string());
+        return Some("none included".to_string());
     }
     let profile = inf.get("profile").and_then(J::as_str).unwrap_or("unknown");
     let graph = inf

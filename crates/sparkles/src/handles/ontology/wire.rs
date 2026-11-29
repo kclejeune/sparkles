@@ -512,6 +512,31 @@ pub fn diff_lines(d: &OntologyDiff, limit: usize, r: &Renderer) -> String {
 
 // ------------------------------------------------------------- entities ------
 
+/// Collect and sort the entities of `kinds` (every kind when `None`), polling `opts`
+/// for cancellation and deadline expiration.
+pub fn entities_sorted(
+    o: &Opened,
+    kinds: Option<&BTreeSet<EntityKind>>,
+    opts: &QueryOptions,
+) -> Result<Vec<Entity>> {
+    let mut all: Vec<Entity> = Vec::new();
+    for k in EntityKind::ALL {
+        super::check(opts)?;
+        if kinds.is_none_or(|ks| ks.contains(&k)) {
+            for (i, e) in o.ontology.entities(k).into_iter().enumerate() {
+                if i & 1023 == 0 {
+                    super::check(opts)?;
+                }
+                all.push(e);
+            }
+        }
+    }
+    super::check(opts)?;
+    all.sort_by(|a, b| (a.iri(), a.kind()).cmp(&(b.iri(), b.kind())));
+    super::check(opts)?;
+    Ok(all)
+}
+
 /// The entities of the kinds `kinds` (every kind when `None`), one page at a time.
 pub fn entities_body(
     name: &str,
@@ -521,13 +546,7 @@ pub fn entities_body(
     limit: usize,
     offset: usize,
 ) -> J {
-    let mut all: Vec<Entity> = Vec::new();
-    for k in EntityKind::ALL {
-        if kinds.is_none_or(|ks| ks.contains(&k)) {
-            all.extend(o.ontology.entities(k));
-        }
-    }
-    all.sort_by(|a, b| (a.iri(), a.kind()).cmp(&(b.iri(), b.kind())));
+    let all = entities_sorted(o, kinds, &QueryOptions::default()).unwrap_or_default();
     let total = all.len();
     let list: Vec<J> = all
         .iter()
@@ -635,19 +654,28 @@ pub fn entity_body(
     let mut j = opened_json(name, o, req);
     j["iri"] = json!(iri);
     j["kinds"] = json!(kinds.iter().map(|k| k.name()).collect::<Vec<_>>());
-    j["labels"] = J::Array(
-        onto.labels(iri)
-            .iter()
-            .map(sparkles_owl::json::literal)
-            .collect(),
-    );
-    j["annotations"] = J::Array(
-        onto.annotations(iri)
-            .iter()
-            .map(|a| json!({ "ofn": r.annotation(a), "annotation": sparkles_owl::json::annotation(a) }))
-            .collect(),
-    );
+    super::check(opts)?;
+    let mut labels = Vec::new();
+    for (i, l) in onto.labels(iri).iter().enumerate() {
+        if i & 255 == 0 {
+            super::check(opts)?;
+        }
+        labels.push(sparkles_owl::json::literal(l));
+    }
+    j["labels"] = J::Array(labels);
+    super::check(opts)?;
+    let mut annotations = Vec::new();
+    for (i, a) in onto.annotations(iri).iter().enumerate() {
+        if i & 255 == 0 {
+            super::check(opts)?;
+        }
+        annotations.push(
+            json!({ "ofn": r.annotation(a), "annotation": sparkles_owl::json::annotation(a) }),
+        );
+    }
+    j["annotations"] = J::Array(annotations);
     for k in &kinds {
+        super::check(opts)?;
         match k {
             EntityKind::Class => {
                 let c = sparkles_owl::Class::new(iri);
