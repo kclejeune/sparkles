@@ -97,6 +97,8 @@ mod dt_wiring_tests;
 mod dtcheck;
 mod horn;
 #[cfg(test)]
+mod horn_exist_tests;
+#[cfg(test)]
 mod horn_range_tests;
 mod horn_rules;
 mod horn_share;
@@ -21617,11 +21619,19 @@ mod tests {
     }
 
     /// The index of a Horn run over a functional-syntax body, before the saturation.
-    fn horn_index_of(body: &str) -> Index {
+    pub(super) fn horn_index_of(body: &str) -> Index {
         let doc =
             crate::ofn_read::parse(&format!("Prefix(:=<http://ex.org/>)\nOntology(\n{body}\n)"))
                 .unwrap();
         let axioms: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let ix = horn_index_of_kinds(&axioms).expect("the index builds");
+        assert!(ix.horn.is_some());
+        ix
+    }
+
+    /// The index of a run over `axioms`, before the saturation, when it has the Horn
+    /// rules.
+    pub(super) fn horn_index_of_kinds(axioms: &[&AxiomKind]) -> Option<Index> {
         let outside: Vec<(usize, (String, String))> = axioms
             .iter()
             .enumerate()
@@ -21633,7 +21643,7 @@ mod tests {
         let mut s = Saturation::default();
         let (_, ix, _, _, _) = s
             .build(
-                &axioms,
+                axioms,
                 &outside,
                 None,
                 1,
@@ -21642,9 +21652,8 @@ mod tests {
                 &Limits::default(),
                 AttemptProvenance::Ineligible,
             )
-            .unwrap();
-        assert!(ix.horn.is_some());
-        ix
+            .ok()?;
+        ix.horn.is_some().then_some(ix)
     }
 
     #[test]

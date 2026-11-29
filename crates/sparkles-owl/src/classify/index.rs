@@ -4514,6 +4514,9 @@ fn horn_index(
             None => {}
         }
     }
+    // the negative existentials that the automata unfold, which leave the table of
+    // existentials below when their automaton keeps the word of one letter
+    let unfolded = unfold.len();
     for (f, fa) in alls {
         told.push((f, fa));
         b.positive(fa, it, ix);
@@ -4627,7 +4630,18 @@ fn horn_index(
     let longest = ix.roles.sup.iter().map(Vec::len).max().unwrap_or(0);
     let sub_cost = super::horn::log_steps(longest);
     let mut dead: Vec<Role> = Vec::new();
-    for (holder, r, f) in unfold {
+    // The unfolded negative existentials `∃t.F ⊑ G` whose entry leaves the table of
+    // existentials, by the existential node that is their conclusion (roadmap item 693).
+    // The entry's EL rule gives a link's source the node when the link's role is under
+    // `t` and its target holds F. The unfolding gives F the universal `∀l.q` of each
+    // transition from the start, and the rule for a universal on an inverse gives the
+    // source of every link under `l⁻` the state q. When the reduced automaton keeps a
+    // transition from its start by a role `l` above `t⁻` into a final state, every link
+    // that the entry reads is under `l⁻` and q's told subsumers give the node, so the
+    // entry repeats what the universal sends, at the first holder and at each later link.
+    let drop_exist = super::horn::unfolded_exist() == super::horn::UnfoldedExist::Dropped;
+    let mut gone: Vec<Ex> = Vec::new();
+    for (k, (holder, r, f)) in unfold.into_iter().enumerate() {
         let a = autos.entry(r).or_insert_with(|| {
             // R3 reads a universal on `l` at the links under `l`, and R4 at the links
             // and loops under its inverse. A universal role relates every pair.
@@ -4646,6 +4660,17 @@ fn horn_index(
                 &mut dead,
             )
         });
+        // a universal on a universal role is a fact that R4 passes over, which a later
+        // build over the same interner marks on a universal that an automaton made, so
+        // such a transition keeps the entry
+        if drop_exist
+            && k < unfolded
+            && a.trans.iter().any(|&(p, l, q)| {
+                p == a.start && a.finals[q as usize] && ix.roles.sub(r, l) && !ix.is_universal(l)
+            })
+        {
+            gone.push(f);
+        }
         // a universal's holder is the universal, and a negative existential
         // restriction's is its filler, which restrictions over other roles share, so
         // the restriction names the scope
@@ -4682,6 +4707,12 @@ fn horn_index(
                 told.push((states[p as usize], x));
             }
         }
+    }
+    if !gone.is_empty() {
+        gone.sort_unstable();
+        gone.dedup();
+        b.exist
+            .retain(|&(_, (_, e))| gone.binary_search(&e).is_err());
     }
     flags.resize(it.nodes.len(), 0);
     for x in made {

@@ -456,6 +456,52 @@ pub fn range_universals() -> RangeUniversals {
     })
 }
 
+/// Whether the table of existentials keeps the negative existential restrictions that
+/// the automata unfold (roadmap item 693).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnfoldedExist {
+    /// each one whose automaton keeps the word of one letter leaves the table, the default
+    Dropped,
+    /// every one stays, which `SPARKLES_HORN_UNFOLDED=keep` selects for the comparison
+    Kept,
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNFOLDED_OVERRIDE: std::cell::Cell<Option<UnfoldedExist>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the table of existentials of `mode`, for the tests that compare the
+/// forms. The index builds on the calling thread, so the override reaches it, and a guard
+/// restores the earlier mode even when `f` panics.
+#[cfg(test)]
+pub fn with_unfolded_exist<T>(mode: UnfoldedExist, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<UnfoldedExist>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNFOLDED_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(UNFOLDED_OVERRIDE.with(|c| c.replace(Some(mode))));
+    f()
+}
+
+/// The table of existentials of a run: the tests' override, then `SPARKLES_HORN_UNFOLDED`.
+pub fn unfolded_exist() -> UnfoldedExist {
+    #[cfg(test)]
+    if let Some(m) = UNFOLDED_OVERRIDE.with(|c| c.get()) {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<UnfoldedExist> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("SPARKLES_HORN_UNFOLDED").as_deref() {
+            Ok("keep") => UnfoldedExist::Kept,
+            _ => UnfoldedExist::Dropped,
+        },
+    )
+}
+
 /// Whether the told ranges already give `c` at the end of every path that implies `r`,
 /// so that `⊤ ⊑ ∀r.c` adds nothing (roadmap item 693, F24's section on the Horn rules).
 /// `told` holds the roles that have `c` as a told range. The last letter of every word
