@@ -1787,7 +1787,7 @@ fn rooted_maxima_scratch_bound_covers_empty_realloc_overlap_and_warm_comparator(
         .expect("scratch bound");
     let scratch_empty = views_empty + max_add_empty;
     let (bound_empty, sample_empty) =
-        measure(|| store.next_prepare_id(&ix, Some(&ord), id, &mut empty_max));
+        measure(|| store.next_prepare_id(&ix, Some(&ord), id, &mut empty_max, &idle_run.lits));
     assert!(bound_empty.is_some());
     assert_eq!(
         empty_max.len(),
@@ -1809,7 +1809,7 @@ fn rooted_maxima_scratch_bound_covers_empty_realloc_overlap_and_warm_comparator(
     assert_eq!(max_add_warm, 0);
     let scratch_warm = views_warm + max_add_warm;
     let (bound_warm, sample_warm) =
-        measure(|| store.next_prepare_id(&ix, Some(&ord), id, &mut warm_max));
+        measure(|| store.next_prepare_id(&ix, Some(&ord), id, &mut warm_max, &idle_run.lits));
     assert!(bound_warm.is_some());
     assert_eq!(warm_max.len(), 256);
     assert!(
@@ -2366,7 +2366,9 @@ fn hyper_at_conj_admits_peak_and_refuses_without_uncharged_scratch() {
                 let c = Clause::new(vec![Lit::x(h_cls[i])], head);
                 let _ = x.store.add(c);
                 let id = x.store.peek_live(&run).expect("partner queued");
-                let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+                let _ = x
+                    .store
+                    .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
                 let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
                 assert!(
                     max.contains(&lp),
@@ -2378,7 +2380,9 @@ fn hyper_at_conj_admits_peak_and_refuses_without_uncharged_scratch() {
                 // to Store, isolating `hyper_at` + `Found::one` peak memory from Store growth.
                 let _ = x.store.add(Clause::new(Vec::new(), vec![lconj]));
                 let id = x.store.peek_live(&run).expect("conj queued");
-                let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+                let _ = x
+                    .store
+                    .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
                 let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
             }
             // Queue the trigger clause `-> D(u0)` (which has 513 conj_of partners).
@@ -2640,7 +2644,9 @@ fn hyper_at_conj_then_hyper_roles_admits_peak_and_refuses_tight_cap() {
                 let c = Clause::new(vec![Lit::x(h_cls[i])], head);
                 let _ = x.store.add(c);
                 let id = x.store.peek_live(&run).expect("partner queued");
-                let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+                let _ = x
+                    .store
+                    .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
                 let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
                 assert!(max.contains(&lp));
             }
@@ -2649,7 +2655,9 @@ fn hyper_at_conj_then_hyper_roles_admits_peak_and_refuses_tight_cap() {
             let role_clause = Clause::new(vec![Lit::x(h_cls[0])], vec![lrole]);
             let _ = x.store.add(role_clause);
             let rid = x.store.peek_live(&run).expect("role clause queued");
-            let _ = x.store.next_prepare_id(&ix, Some(&o), rid, &mut max);
+            let _ = x
+                .store
+                .next_prepare_id(&ix, Some(&o), rid, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, Some(&o), rid, &max, &run);
             assert!(max.contains(&lrole), "role literal must be maximal");
             super::dl_root::index_consts(&ix, x, &max, rid, &mut setup_sink);
@@ -2657,7 +2665,9 @@ fn hyper_at_conj_then_hyper_roles_admits_peak_and_refuses_tight_cap() {
                 for unit_lit in [lconj, lq] {
                     let _ = x.store.add(Clause::new(Vec::new(), vec![unit_lit]));
                     let id = x.store.peek_live(&run).expect("subsumer queued");
-                    let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+                    let _ = x
+                        .store
+                        .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
                     let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
                 }
             }
@@ -2880,7 +2890,9 @@ fn hyper_at_many_small_conj_batches_admits_peak_and_refuses_tight_cap() {
             let c = Clause::new(vec![Lit::x(h_cls[i])], vec![lp[i], lh[i]]);
             let _ = x.store.add(c);
             let id = x.store.peek_live(&run).expect("partner queued");
-            let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+            let _ = x
+                .store
+                .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
             assert!(max.contains(&lp[i]));
         }
@@ -2888,7 +2900,9 @@ fn hyper_at_many_small_conj_batches_admits_peak_and_refuses_tight_cap() {
             for &lc in &lconjs {
                 let _ = x.store.add(Clause::new(Vec::new(), vec![lc]));
                 let id = x.store.peek_live(&run).expect("subsumer queued");
-                let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+                let _ = x
+                    .store
+                    .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
                 let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
             }
         }
@@ -3063,7 +3077,7 @@ fn sub_disjointness_admits_before_alloc_and_charges_exact_residual_capacity() {
             let c = Clause::new(vec![Lit::x(h_cls[i])], head);
             let _ = x.store.add(c);
             let id = x.store.peek_live(&run).expect("partner queued");
-            let _ = x.store.next_prepare_id(&ix, None, id, &mut max);
+            let _ = x.store.next_prepare_id(&ix, None, id, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, None, id, &max, &run);
             assert!(max.contains(&Lit::x(m_cls)), "M(x) must be maximal");
         }
@@ -3071,7 +3085,7 @@ fn sub_disjointness_admits_before_alloc_and_charges_exact_residual_capacity() {
             for &hc in &h_cls {
                 let _ = x.store.add(Clause::new(Vec::new(), vec![Lit::x(hc)]));
                 let id = x.store.peek_live(&run).expect("subsumer queued");
-                let _ = x.store.next_prepare_id(&ix, None, id, &mut max);
+                let _ = x.store.next_prepare_id(&ix, None, id, &mut max, &run.lits);
                 let _ = x.store.next_commit(&ix, None, id, &max, &run);
             }
         }
@@ -3268,7 +3282,9 @@ fn trace_shared_parts_zero_alloc_on_suppressed_batch() {
         let mut max = Vec::new();
         let _ = x.store.add(Clause::new(Vec::new(), vec![lp]));
         let id = x.store.peek_live(&run).expect("P(u0) fact queued");
-        let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+        let _ = x
+            .store
+            .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
         let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
         x.store.clauses[id as usize].fact = true;
         // Duplicate the live index entry 63 more times so the suppressed count pass walks
@@ -3458,7 +3474,9 @@ fn hyper_at_conj_then_ground_hyper_product_admits_peak_and_refuses_tight_cap() {
                 let c = Clause::new(vec![Lit::x(h_cls[i])], head);
                 let _ = x.store.add(c);
                 let id = x.store.peek_live(&run).expect("P partner queued");
-                let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+                let _ = x
+                    .store
+                    .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
                 let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
                 assert!(max.contains(&lp));
             }
@@ -3471,7 +3489,9 @@ fn hyper_at_conj_then_ground_hyper_product_admits_peak_and_refuses_tight_cap() {
                 let c = Clause::new(vec![Lit::x(h_cls[i])], head);
                 let _ = x.store.add(c);
                 let id = x.store.peek_live(&run).expect("Q partner queued");
-                let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+                let _ = x
+                    .store
+                    .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
                 let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
                 assert!(max.contains(&lq));
             }
@@ -3479,7 +3499,9 @@ fn hyper_at_conj_then_ground_hyper_product_admits_peak_and_refuses_tight_cap() {
                 for unit_lit in [lconj, la, lb] {
                     let _ = x.store.add(Clause::new(Vec::new(), vec![unit_lit]));
                     let id = x.store.peek_live(&run).expect("subsumer queued");
-                    let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+                    let _ = x
+                        .store
+                        .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
                     let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
                 }
             }
@@ -3700,14 +3722,18 @@ fn pred_and_root_pred_refuse_first_product_before_materializing_premises() {
             let c = Clause::new(vec![Lit::x(h_cls[i])], head);
             let _ = x.store.add(c);
             let id = x.store.peek_live(&run).expect("F(e, A) partner queued");
-            let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+            let _ = x
+                .store
+                .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
             assert!(max.contains(&lf));
         }
         if subsume_output {
             let _ = x.store.add(Clause::new(Vec::new(), vec![Lit::x(b_cls)]));
             let id = x.store.peek_live(&run).expect("B(x) subsumer queued");
-            let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+            let _ = x
+                .store
+                .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
         }
         st
@@ -3824,14 +3850,18 @@ fn pred_and_root_pred_refuse_first_product_before_materializing_premises() {
             let c = Clause::new(vec![Lit::x(h_cls[i])], head);
             let _ = x.store.add(c);
             let id = x.store.peek_live(&run).expect("A(f_e(u0)) partner queued");
-            let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+            let _ = x
+                .store
+                .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
             assert!(max.contains(&la_fc));
         }
         if subsume_output {
             let _ = x.store.add(Clause::new(Vec::new(), vec![lb_u0]));
             let id = x.store.peek_live(&run).expect("B(u0) subsumer queued");
-            let _ = x.store.next_prepare_id(&ix, Some(&o), id, &mut max);
+            let _ = x
+                .store
+                .next_prepare_id(&ix, Some(&o), id, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, Some(&o), id, &max, &run);
         }
         st
@@ -4013,7 +4043,7 @@ fn at_most_refuses_first_product_before_materializing_partners_and_covers_setup(
             }
             let _ = x.store.add(Clause::new(vec![Lit::x(h_cls[i % 520])], head));
             let id = x.store.peek_live(&run).expect("holder partner queued");
-            let _ = x.store.next_prepare_id(&ix, None, id, &mut max);
+            let _ = x.store.next_prepare_id(&ix, None, id, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, None, id, &max, &run);
             assert!(max.contains(&Lit::x(holder_m)));
         }
@@ -4028,7 +4058,7 @@ fn at_most_refuses_first_product_before_materializing_partners_and_covers_setup(
                 .store
                 .add(Clause::new(vec![Lit::x(h_cls[(i + 1) % 520])], head));
             let id = x.store.peek_live(&run).expect("role partner queued");
-            let _ = x.store.next_prepare_id(&ix, None, id, &mut max);
+            let _ = x.store.next_prepare_id(&ix, None, id, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, None, id, &max, &run);
             assert!(max.contains(&l_rl0));
         }
@@ -4261,7 +4291,7 @@ fn pred_product_vector_growth_from_full_prods_with_singleton_lists_covers_reallo
     let _ = x.store.add(Clause::new(vec![Lit::x(h_cls[519])], p_head));
     let mut max = Vec::new();
     let id = x.store.peek_live(&run).expect("singleton partner queued");
-    let _ = x.store.next_prepare_id(&ix, None, id, &mut max);
+    let _ = x.store.next_prepare_id(&ix, None, id, &mut max, &run.lits);
     let _ = x.store.next_commit(&ix, None, id, &max, &run);
     assert!(max.contains(&lf));
 
@@ -4424,7 +4454,7 @@ fn wide_conditional_trigger_admits_working_side_in_ordinary_and_rooted_process()
             }
             let _ = x.store.add(Clause::new(vec![Lit::x(h_cls[i % 520])], head));
             let id = x.store.peek_live(&run).expect("holder partner queued");
-            let _ = x.store.next_prepare_id(&ix, None, id, &mut max);
+            let _ = x.store.next_prepare_id(&ix, None, id, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, None, id, &max, &run);
         }
         let l_rl0 = Lit::rl(f0, q_role);
@@ -4437,7 +4467,7 @@ fn wide_conditional_trigger_admits_working_side_in_ordinary_and_rooted_process()
                 .store
                 .add(Clause::new(vec![Lit::x(h_cls[(i + 1) % 520])], head));
             let id = x.store.peek_live(&run).expect("role partner queued");
-            let _ = x.store.next_prepare_id(&ix, None, id, &mut max);
+            let _ = x.store.next_prepare_id(&ix, None, id, &mut max, &run.lits);
             let _ = x.store.next_commit(&ix, None, id, &max, &run);
         }
         // Wide conditional trigger: 2048 body lits + 256 residual Y head lits + maximal RL(f1, q).
@@ -4666,7 +4696,9 @@ fn wide_conditional_trigger_admits_working_side_in_ordinary_and_rooted_process()
                 .store
                 .peek_live(&r_run)
                 .expect("A2(f_e(u0)) partner queued");
-            let _ = x.store.next_prepare_id(&r_ix, Some(&o), id, &mut max);
+            let _ = x
+                .store
+                .next_prepare_id(&r_ix, Some(&o), id, &mut max, &r_run.lits);
             let _ = x.store.next_commit(&r_ix, Some(&o), id, &max, &r_run);
             assert!(max.contains(&la2_fc));
         }
@@ -4856,7 +4888,7 @@ fn pred_c_visits_reaching_edges_in_id_order_before_width_stop() {
     let mut commit = |c: Clause| {
         let _ = x.store.add(c);
         let id = x.store.peek_live(&run).expect("clause queued");
-        let _ = x.store.next_prepare_id(&ix, None, id, &mut max);
+        let _ = x.store.next_prepare_id(&ix, None, id, &mut max, &run.lits);
         let _ = x.store.next_commit(&ix, None, id, &max, &run);
     };
     // Lower-ID unit edge `e_low`: singleton product (1 * 1 = 1 <= 2) deriving unit `-> B(x)`.

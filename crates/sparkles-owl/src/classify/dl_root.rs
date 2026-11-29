@@ -864,7 +864,8 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
                 inv: &inv,
                 ground_total,
             };
-            x.store.next_prepare_id(ix, Some(&o), id, &mut max)
+            x.store
+                .next_prepare_id(ix, Some(&o), id, &mut max, &max_guard.dl().lits)
         };
         max_guard.release_to(max.capacity() * std::mem::size_of::<Lit>());
         let Some(bound) = bound else {
@@ -1727,7 +1728,7 @@ fn head_extra_read<S: Sink + ?Sized>(
 
 /// [`side_parts_bytes`], reading the partner's head through `meter` in spans: `None` once a
 /// check of the bounds stopped the meter, and `Some(None)` on an overflow of the size.
-fn side_parts_bytes_read<S: Sink + ?Sized>(
+pub(super) fn side_parts_bytes_read<S: Sink + ?Sized>(
     meter: &Meter,
     out: &S,
     prem: &Side,
@@ -1750,7 +1751,7 @@ fn side_parts_bytes_read<S: Sink + ?Sized>(
 
 /// [`merge_parts`], copying and counting through `meter` in spans, with the same exact
 /// capacities, `None` once a check of the bounds stopped the meter.
-fn merge_parts_read<S: Sink + ?Sized>(
+pub(super) fn merge_parts_read<S: Sink + ?Sized>(
     meter: &Meter,
     out: &S,
     prem: &Side,
@@ -12794,6 +12795,252 @@ pub(super) mod tests {
         assert!(checks >= 1, "{checks} checks");
         assert!(most <= super::super::dl_rules::METER_CHECK, "{most}");
         assert!(!done.bottom());
+    }
+
+    #[test]
+    fn an_unrooted_x_ne_y_clause_asks_no_pred_growth() {
+        // the Pred list is full when it is empty, so a listed clause needs its growth: the
+        // clause with x ≉ y stays in its context and processes with no headroom for index
+        // growth, and the x ≈ y control asks for growth and is refused
+        struct NoGrowth<'a> {
+            run: &'a DlRun,
+            asked: usize,
+        }
+        impl Sink for NoGrowth<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn admit_dl(&mut self, bytes: usize) -> bool {
+                self.asked += bytes;
+                bytes == 0
+            }
+        }
+        for negative in [true, false] {
+            let mut s = Sig::new();
+            let [p, a] = ["P", "A"].map(|n| s.class(n));
+            let ix = unrooted_ix(s);
+            let run = DlRun::new(false, Default::default());
+            let pair = if negative {
+                XLit::Ne(RTerm::X, RTerm::Y)
+            } else {
+                XLit::Eq(RTerm::X, RTerm::Y)
+            };
+            let mut store = super::super::dl_clause::Store::default();
+            let clause = Clause::new(vec![Lit::x(p)], vec![Lit::y(a), general(&run, &ix, pair)]);
+            assert!(store.add(clause).is_some());
+            // the maximal-literal scratch is already held
+            let mut max = Vec::with_capacity(4);
+            let mut out = NoGrowth {
+                run: &run,
+                asked: 0,
+            };
+            let got = store.next_admitted(&ix, None, &mut max, &mut out);
+            assert!(max.is_empty());
+            assert_eq!(got.is_some(), negative, "negative {negative}");
+            assert_eq!(
+                out.asked == 0,
+                negative,
+                "negative {negative}: {}",
+                out.asked
+            );
+            assert_eq!(store.interrupted, !negative, "negative {negative}");
+            assert!(store.preds.is_empty());
+        }
+    }
+
+    /// An index without the root whose role `s` counts its diagonal `D` with the at-most
+    /// restrictions `≤1 s` of `holders` classes, and `D`.
+    fn self_count_ix(s: &mut Sig, holders: usize) -> (Role, Ex, Vec<Ex>) {
+        let role = s.role("s");
+        let diagonal = s.it.node(Node::SelfLoop(role));
+        s.sub(diagonal, diagonal);
+        let hs: Vec<Ex> = (0..holders).map(|i| s.class(&format!("H{i}"))).collect();
+        for &h in &hs {
+            s.dl.atmost.push((h, 1, role, TOP));
+        }
+        s.dl.self_counts.push((role, TOP, diagonal));
+        (role, diagonal, hs)
+    }
+
+    fn unrooted_ix(mut s: Sig) -> Index {
+        s.dl.counting = true;
+        for set in &mut s.ax.disjoint {
+            set.sort_unstable();
+        }
+        s.ax.dl = Some(Box::new(std::mem::take(&mut s.dl)));
+        let ix = Index::build(&s.ax, &mut s.it, None, &|| false).unwrap();
+        assert!(dix(&ix).root.is_none());
+        ix
+    }
+
+    #[test]
+    fn self_rows_whose_holders_have_no_premise_check_the_bounds() {
+        // 3 · METER_CHECK rows count D and none of their holders has a premise here, so
+        // no row reaches the at-most rule's own meter: the rows themselves are read
+        let mut s = Sig::new();
+        let rows = 3 * METER_CHECK;
+        let (_, diagonal, _) = self_count_ix(&mut s, rows);
+        let ix = unrooted_ix(s);
+        let run = DlRun::new(false, Default::default());
+        for refuse in [false, true] {
+            let mut st = State::default();
+            let _ = ds(&mut st);
+            let mut out = Stops::new(&run);
+            out.refuse = refuse;
+            out.grant = true;
+            // the activation shares one cadence among its meters, as a saturation sink does
+            out.cadence = Some(Default::default());
+            let mut found = Found::default();
+            let go = {
+                let mut guard = Guard::new(&mut out);
+                super::super::dl_rules::at_most_self(
+                    &ix,
+                    &st,
+                    diagonal,
+                    &unit(),
+                    &mut found,
+                    &mut guard,
+                )
+            };
+            assert_eq!(go, !refuse);
+            assert_eq!(out.polls.get(), if refuse { 1 } else { rows / METER_CHECK });
+            assert_eq!(found.products_len(), 0);
+            assert_eq!(out.held, 0);
+        }
+    }
+
+    #[test]
+    fn dead_premises_of_the_diagonal_check_the_bounds() {
+        // 2 · METER_CHECK premises Q(x) ∧ K_i(x) → D(x) die when Q(x) → D(x) arrives, and
+        // stay in the index of D(x) ahead of it: a refusal stops in the dead prefix
+        use super::super::dl_rules::{Holder, at_most};
+        let mut s = Sig::new();
+        let (role, diagonal, _) = self_count_ix(&mut s, 1);
+        let q = s.class("Q");
+        let ks: Vec<Ex> = (0..2 * METER_CHECK)
+            .map(|i| s.class(&format!("K{i}")))
+            .collect();
+        let ix = unrooted_ix(s);
+        let run = DlRun::new(false, Default::default());
+        for refuse in [false, true] {
+            let mut st = State::default();
+            let store = &mut ds(&mut st).store;
+            let mut max = Vec::new();
+            for &k in &ks {
+                let c = Clause::new(vec![Lit::x(q), Lit::x(k)], vec![Lit::x(diagonal)]);
+                assert!(store.add(c).is_some());
+            }
+            while store.next(&ix, None, &mut max).is_some() {}
+            assert!(
+                store
+                    .add(Clause::new(vec![Lit::x(q)], vec![Lit::x(diagonal)]))
+                    .is_some()
+            );
+            while store.next(&ix, None, &mut max).is_some() {}
+            assert_eq!(store.clauses.iter().filter(|c| c.dead).count(), ks.len());
+            let holder = unit();
+            let mut out = Stops::new(&run);
+            out.refuse = refuse;
+            out.grant = true;
+            // the activation shares one cadence among its meters, as a saturation sink does
+            out.cadence = Some(Default::default());
+            let mut found = Found::default();
+            let go = {
+                let mut guard = Guard::new(&mut out);
+                at_most(
+                    &ix,
+                    &st,
+                    1,
+                    role,
+                    Holder::Prem(&holder),
+                    None,
+                    &[],
+                    &mut found,
+                    &mut guard,
+                )
+            };
+            assert_eq!(go, !refuse);
+            assert_eq!(out.polls.get(), if refuse { 1 } else { 2 });
+            assert_eq!(found.products_len(), 0);
+            assert_eq!(out.held, 0);
+        }
+    }
+
+    #[test]
+    fn a_wide_premise_of_the_diagonal_is_read_where_it_is_visited() {
+        // one premise P(x) → D(x) ∨ C_0(y) ∨ ... ∨ C_{n-1}(y) of the diagonal. Without a
+        // second candidate the rule only sizes it, which reads its head once; with the
+        // fixed candidate f(x) it also copies it, which reads the head twice more
+        use super::super::dl_rules::{AtMostFixed, Holder, at_most, meter_probe};
+        for (copy, n) in [(false, 1024), (false, 4096), (true, 1024), (true, 4096)] {
+            let mut s = Sig::new();
+            let (role, diagonal, _) = self_count_ix(&mut s, 1);
+            let p = s.class("P");
+            let cs: Vec<Ex> = (0..n).map(|i| s.class(&format!("C{i}"))).collect();
+            let f = s.some_h(role, TOP);
+            let ix = unrooted_ix(s);
+            let run = DlRun::new(false, Default::default());
+            let mut st = State::default();
+            let store = &mut ds(&mut st).store;
+            let mut head = vec![Lit::x(diagonal)];
+            head.extend(cs.iter().map(|&c| Lit::y(c)));
+            assert!(store.add(Clause::new(vec![Lit::x(p)], head)).is_some());
+            let mut max = Vec::new();
+            while store.next(&ix, None, &mut max).is_some() {}
+            let holder = unit();
+            let side = unit();
+            let attempt = |refuse: Option<usize>| {
+                let mut out = Stops::new(&run);
+                out.refuse = refuse.is_some();
+                out.after = refuse.unwrap_or(0);
+                out.grant = true;
+                // the activation shares one cadence among its meters, as a saturation sink does
+                out.cadence = Some(Default::default());
+                let mut found = Found::default();
+                let go = {
+                    let mut guard = Guard::new(&mut out);
+                    at_most(
+                        &ix,
+                        &st,
+                        1,
+                        role,
+                        Holder::Prem(&holder),
+                        copy.then_some(AtMostFixed::Edge(RTerm::Fx(f), &side)),
+                        &[],
+                        &mut found,
+                        &mut guard,
+                    )
+                };
+                (go, found.products_len(), out.held, out.polls.get())
+            };
+            let _ = meter_probe::take();
+            let _ = meter_probe::take_gap();
+            let (go, products, _, polls) = attempt(None);
+            let (reads, checks, between) = meter_probe::take();
+            let made = meter_probe::take_gap();
+            let need = if copy { 3 * n } else { n };
+            assert!(go, "copy {copy}, n {n}");
+            assert_eq!(products, usize::from(copy), "copy {copy}, n {n}");
+            assert!(reads >= need, "copy {copy}, n {n}: {reads} reads of {need}");
+            assert!(between <= METER_CHECK, "copy {copy}, n {n}: {between}");
+            assert!(
+                (METER_CHECK / 2..=METER_CHECK).contains(&made),
+                "copy {copy}, n {n}: {made} visits between two checks"
+            );
+            assert!(
+                checks >= reads / METER_CHECK && polls >= checks,
+                "copy {copy}, n {n}: {checks} checks, {polls} polls"
+            );
+            // a refusal at any check stops the rule with nothing kept or held
+            for k in 0..polls {
+                let (go, products, held, _) = attempt(Some(k));
+                assert!(!go, "copy {copy}, n {n}, refused after {k}");
+                assert_eq!(products, 0, "copy {copy}, n {n}, refused after {k}");
+                assert_eq!(held, 0, "copy {copy}, n {n}, refused after {k}");
+            }
+        }
     }
 
     #[test]

@@ -2113,17 +2113,25 @@ impl Store {
             .0
     }
 
+    /// Whether processed clause `id` with maximal literals `max` joins the Pred list of a
+    /// run without the root. Admission and insertion both use it, so a clause that stays in
+    /// its context, such as one whose head holds `x ≉ y`, asks for no Pred growth.
+    fn pred_listed(&self, rooted: Option<&Rooted>, id: u32, max: &[Lit], lits: &Lits) -> bool {
+        max.is_empty() && rooted.is_none() && self.clauses[id as usize].c.unrooted_pred_ready(lits)
+    }
+
     /// Upper bound on peak allocation needed to index processed clause `id` with maximal
-    /// literals `max`.
+    /// literals `max`, where `listed` says whether it joins the Pred list.
     fn next_growth_bound(
         &self,
         ix: &Index,
         rooted: Option<&Rooted>,
         id: u32,
         max: &[Lit],
+        listed: bool,
     ) -> Option<usize> {
         let mut bound = 0usize;
-        if max.is_empty() && rooted.is_none() {
+        if listed {
             bound = bound.checked_add(vec_grow_bound(&self.preds)?)?;
         }
         if max.len() > 1 {
@@ -2416,12 +2424,14 @@ impl Store {
         rooted: Option<&Rooted>,
         id: u32,
         max: &mut Vec<Lit>,
+        lits: &Lits,
     ) -> Option<usize> {
         match rooted {
             None => self.clauses[id as usize].c.maximal(ix, max),
             Some(o) => self.clauses[id as usize].c.maximal_rooted(o, max),
         }
-        self.next_growth_bound(ix, rooted, id, max)
+        let listed = self.pred_listed(rooted, id, max, lits);
+        self.next_growth_bound(ix, rooted, id, max, listed)
     }
 
     /// Pops and indexes the clause prepared by [`Store::next_prepare_id`], returning the
@@ -2439,8 +2449,8 @@ impl Store {
         if popped.is_some() {
             dl.on_queue_pop(1);
         }
-        let pred_ok = rooted.is_some() || self.clauses[id as usize].c.unrooted_pred_ready(&dl.lits);
-        self.index_processed(ix, rooted, id, max, pred_ok)
+        let listed = self.pred_listed(rooted, id, max, &dl.lits);
+        self.index_processed(ix, rooted, id, max, listed)
     }
 
     /// Whether the processing queue still holds at least one entry.
@@ -2480,7 +2490,8 @@ impl Store {
             self.interrupted = true;
             return None;
         }
-        let Some(bound) = self.next_prepare_id(ix, rooted, id, max) else {
+        let Some(bound) = self.next_prepare_id(ix, rooted, id, max, &scratch_guard.dl().lits)
+        else {
             scratch_guard.speculative_overflow();
             self.interrupted = true;
             return None;

@@ -2672,8 +2672,9 @@ fn self_rows<'a>(dx: &'a DlIx, a: Ex) -> impl Iterator<Item = (Holder<'a>, u32, 
 
 /// A new premise of the unary atom `a(x)` that makes x its own neighbour by a counted role
 /// (item 1450): each at-most restriction and lazy clause of that role takes x as a fixed
-/// candidate.
-fn at_most_self<S: Sink>(
+/// candidate. Each row it visits is a read of the activation's meter, so that many rows
+/// of the atom whose holder has no premise here still meet a check of the bounds.
+pub(super) fn at_most_self<S: Sink>(
     ix: &Index,
     st: &State,
     a: Ex,
@@ -2685,7 +2686,11 @@ fn at_most_self<S: Sink>(
     if dx.self_atoms.binary_search(&a).is_err() {
         return true;
     }
+    let meter = Meter::checks();
     for (holder, n, q, head) in self_rows(dx, a) {
+        if !meter.read(1, &*guard) {
+            return false;
+        }
         if !at_most(
             ix,
             st,
@@ -2754,6 +2759,37 @@ fn for_each_partner_x(
     for i in d.store.with_x(a) {
         let s = &d.store.clauses[i as usize];
         if (allow_sel || !s.sel) && !f(s.c.body(), s.c.head(), Some(lit)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// [`for_each_partner_x`], with each entry of the store's index of `X(a)` a read of
+/// `meter` before the entry is tested, so that entries of dead or selected clauses that it
+/// passes over also meet a check of the bounds. False once a check stopped the meter or
+/// `f` answered false. The visit `f` reads the partner's literals through the same meter.
+fn for_each_partner_x_read<S: Sink + ?Sized>(
+    st: &State,
+    out: &S,
+    meter: &Meter,
+    a: Ex,
+    mut f: impl FnMut(&[Lit], &[Lit], Option<Lit>) -> bool,
+) -> bool {
+    if a == TOP || st.subs.contains(&a) {
+        return meter.read(1, out) && f(&[], &[], None);
+    }
+    let Some(d) = dl(st) else {
+        return true;
+    };
+    let lit = Lit::x(a);
+    let allow_sel = sel_partners_x();
+    for &i in d.store.by_x.get(&a).into_iter().flatten() {
+        if !meter.read(1, out) {
+            return false;
+        }
+        let s = &d.store.clauses[i as usize];
+        if !s.dead && (allow_sel || !s.sel) && !f(s.c.body(), s.c.head(), Some(lit)) {
             return false;
         }
     }
@@ -5863,7 +5899,7 @@ fn univ_over<S: Sink>(
 /// Borrowed holder premise source for [`at_most`], avoiding eager `Vec<Side>` allocation
 /// before admission.
 #[derive(Clone, Copy)]
-enum Holder<'a> {
+pub(super) enum Holder<'a> {
     Class(Ex),
     Unit,
     Prem(&'a Side),
@@ -5882,7 +5918,7 @@ fn for_each_holder(
 }
 
 #[derive(Clone, Copy)]
-enum AtMostFixed<'a> {
+pub(super) enum AtMostFixed<'a> {
     Edge(RTerm, &'a Side),
     Predecessor,
 }
@@ -5900,7 +5936,7 @@ fn has_predecessor(st: &State) -> bool {
 /// before allocation and remain covered for their full lifetime across product reservations
 /// and prune.
 #[allow(clippy::too_many_arguments)]
-fn at_most<S: Sink>(
+pub(super) fn at_most<S: Sink>(
     ix: &Index,
     st: &State,
     n: u32,
@@ -6137,16 +6173,21 @@ fn at_most<S: Sink>(
         let mut count = 0usize;
         let mut sides = 0usize;
         let mut over = false;
-        let mut stopped = false;
         let meter = Meter::checks();
-        for_each_partner_x(st, a, |pb, ph, without| {
-            if !meter.read(1 + pb.len() + ph.len(), &*guard) {
-                stopped = true;
+        let out = &*guard;
+        let visited = for_each_partner_x_read(st, out, &meter, a, |pb, ph, without| {
+            let Some(b) = super::dl_root::side_parts_bytes_read(
+                &meter,
+                out,
+                &empty_side,
+                pb,
+                ph,
+                without,
+                None,
+            ) else {
                 return false;
-            }
-            let Some(b) = side_parts_bytes(&empty_side, pb, ph, without, None)
-                .and_then(|b| sides.checked_add(b))
-            else {
+            };
+            let Some(b) = b.and_then(|b| sides.checked_add(b)) else {
                 over = true;
                 return false;
             };
@@ -6154,6 +6195,7 @@ fn at_most<S: Sink>(
             count += 1;
             true
         });
+        let stopped = !visited && !over;
         let bytes = count
             .checked_mul(size_of::<Side>())
             .and_then(|b| b.checked_add(sides));
@@ -6453,16 +6495,23 @@ fn at_most<S: Sink>(
                     CandKind::SelfX(a) => {
                         let mut v = Vec::with_capacity(cands[i].count);
                         let meter = Meter::checks();
-                        let mut stopped = false;
-                        for_each_partner_x(st, a, |pb, ph, without| {
-                            if !meter.read(1 + pb.len() + ph.len(), &*guard) {
-                                stopped = true;
+                        let out = &*guard;
+                        let visited = for_each_partner_x_read(st, out, &meter, a, |pb, ph, w| {
+                            let Some(side) = super::dl_root::merge_parts_read(
+                                &meter,
+                                out,
+                                &empty_side,
+                                pb,
+                                ph,
+                                w,
+                                None,
+                            ) else {
                                 return false;
-                            }
-                            v.push(merge_parts(&empty_side, pb, ph, without, None));
+                            };
+                            v.push(side);
                             true
                         });
-                        if stopped {
+                        if !visited {
                             ok = false;
                             break 'subsets;
                         }
@@ -8367,7 +8416,8 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S, budget: u
                     inv: &inv,
                     ground_total,
                 };
-                x.store.next_prepare_id(ix, Some(&o), id, &mut max)
+                x.store
+                    .next_prepare_id(ix, Some(&o), id, &mut max, &max_guard.dl().lits)
             };
             max_guard.release_to(max.capacity() * std::mem::size_of::<Lit>());
             let Some(bound) = bound else {
@@ -8390,7 +8440,9 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S, budget: u
             };
             max_guard.commit_dl(bound, delta);
         } else {
-            let bound = x.store.next_prepare_id(ix, None, id, &mut max);
+            let bound = x
+                .store
+                .next_prepare_id(ix, None, id, &mut max, &max_guard.dl().lits);
             max_guard.release_to(max.capacity() * std::mem::size_of::<Lit>());
             let Some(bound) = bound else {
                 max_guard.speculative_overflow();
