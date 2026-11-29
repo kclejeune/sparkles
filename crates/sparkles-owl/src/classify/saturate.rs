@@ -2082,6 +2082,21 @@ pub fn saturate_counted_tracked(
             }
         }
     }
+    // a run of the Horn rules with individuals sends owl:Thing and the individuals no
+    // `Real` from the rule of an existential restriction, since each is real from its
+    // initialization in this run (roadmap item 1025)
+    #[cfg(debug_assertions)]
+    if raw_stop == STOP_NONE && run.horn && horn_rules::spare() >= 4 && ix.has_individuals() {
+        for &e in std::iter::once(&TOP).chain(&ix.nominals) {
+            if let Some(c) = ctx.get(e as usize).and_then(|c| c.get()) {
+                let st = c.st.lock();
+                debug_assert!(
+                    !st.init || st.real || st.bottom,
+                    "an initialized individual or owl:Thing that is not real"
+                );
+            }
+        }
+    }
     let admitted_peak = if run.track_admitted_peak {
         run.admitted_peak.load(Ordering::Relaxed).max(ledger.paid)
     } else if raw_stop != STOP_MEMORY {
@@ -2430,6 +2445,15 @@ pub trait Sink {
     fn merged(&mut self) {}
     /// the context `me` transitioned `real: false -> true` due to `from` (or [`REAL_ROOT`])
     fn became_real(&mut self, _me: Ex, _from: Ex) {}
+    /// Whether the context `n` is real from its initialization in the run of the sink,
+    /// so that a rule of the Horn rules with individuals need not tell it it is real. The
+    /// saturation of the Horn rules over an index with individuals makes `owl:Thing` and
+    /// each individual real as it initializes them, and its sink answers for them from
+    /// level 4 of [`super::horn_rules::spare`] (roadmap item 1025). A world, an EL run
+    /// over an index with the Horn normalization and the tests send as before.
+    fn real_from_start(&self, _ix: &Index, _n: Ex) -> bool {
+        false
+    }
     /// the conjunction a context stands for, as the sorted expressions that are not
     /// intersections, which the Horn rules read
     fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
@@ -2840,6 +2864,13 @@ impl Sink for Out<'_, '_> {
         if !self.run.merged.load(Ordering::Relaxed) {
             self.run.merged.store(true, Ordering::Relaxed);
         }
+    }
+
+    fn real_from_start(&self, ix: &Index, n: Ex) -> bool {
+        self.run.horn
+            && horn_rules::spare() >= 4
+            && ix.has_individuals()
+            && (n == TOP || matches!(ix.head(n).node, Node::Nominal(_)))
     }
 
     fn became_real(&mut self, me: Ex, from: Ex) {
@@ -5256,8 +5287,10 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                         out.me(Concl::Fwd(r, succ));
                     }
                     if R::FULL && st.real {
-                        out.send(succ, Concl::Real(me));
-                        if R::HORN {
+                        if !(R::HORN && out.real_from_start(ix, succ)) {
+                            out.send(succ, Concl::Real(me));
+                        }
+                        if R::HORN && horn_rules::real_back_along(ix, r) {
                             out.send(succ, Concl::RealBack(me));
                         }
                     }
@@ -5563,7 +5596,7 @@ fn apply_real<S: Sink>(ix: &Index, me: Ex, st: &mut State, from: Ex, out: &mut S
         }
     }
     if ix.horn.is_some() {
-        horn_rules::became_real(me, st, out);
+        horn_rules::became_real(ix, me, st, out);
     }
     true
 }
@@ -10169,9 +10202,12 @@ mod horn_delivery_tests {
     /// before does when the source becomes real.
     #[test]
     fn a_horn_successor_of_a_real_source_learns_the_source_is_real_in_either_order() {
+        // the at-most restriction counts a predecessor linked by r, so the link carries
+        // the realness of its source (roadmap item 1025)
         let f = Fixture::new(
             "SubClassOf(:M ObjectSomeValuesFrom(:r :N))
              SubClassOf(:N ObjectAllValuesFrom(:s :N))
+             SubClassOf(:N ObjectMaxCardinality(1 :s))
              SubObjectPropertyOf(ObjectInverseOf(:r) :s)
              ClassAssertion(:M :a)",
         );
@@ -10324,6 +10360,203 @@ mod horn_delivery_tests {
                 "{name}: R6 gives the conjunction"
             );
         }
+    }
+
+    /// Roadmap item 1025: the table of the roles whose links no at-most restriction
+    /// counts from the successor's side follows the restrictions of the index, a subrole
+    /// of a counted role included, and a role past its end counts.
+    #[test]
+    fn the_roles_whose_links_carry_realness_are_those_an_at_most_restriction_counts() {
+        let f = Fixture::new(
+            "SubClassOf(:N ObjectMaxCardinality(1 :s))
+             SubObjectPropertyOf(ObjectInverseOf(:r) :s)
+             SubObjectPropertyOf(:p :r)
+             SubObjectPropertyOf(ObjectInverseOf(:q) :t)
+             SubClassOf(:M ObjectSomeValuesFrom(:r :N))
+             SubClassOf(:M ObjectSomeValuesFrom(:q :N))
+             SubClassOf(:M ObjectSomeValuesFrom(:p :N))
+             SubClassOf(:M ObjectSomeValuesFrom(:s :N))
+             ClassAssertion(:M :a)",
+        );
+        let h = f.ix.horn.as_ref().unwrap();
+        assert!(h.counts_back(f.role("r")), "r⁻ is under s");
+        assert!(h.counts_back(f.role("p")), "p⁻ is under r⁻, under s");
+        assert!(!h.counts_back(f.role("q")), "q⁻ is under t only");
+        assert!(
+            !h.counts_back(f.role("s")),
+            "s⁻ is under no restriction's role"
+        );
+        assert!(h.counts_back(Role::MAX - 2), "a role past the table counts");
+    }
+
+    /// Roadmap item 1025: a real source tells a successor that it is real along a link
+    /// that an at-most restriction counts, whichever of the realness and the link comes
+    /// first, and not along a link that none counts. Both successors learn that they are
+    /// real.
+    #[test]
+    fn a_real_source_tells_only_a_counted_successor_that_it_is_real_in_either_order() {
+        let f = Fixture::new(
+            "SubClassOf(:N ObjectMaxCardinality(1 :s))
+             SubClassOf(:N ObjectAllValuesFrom(:s :N))
+             SubObjectPropertyOf(ObjectInverseOf(:r) :s)
+             SubObjectPropertyOf(ObjectInverseOf(:q) :t)
+             SubClassOf(:M ObjectSomeValuesFrom(:r :N))
+             SubClassOf(:M ObjectSomeValuesFrom(:q :O))
+             ClassAssertion(:M :a)",
+        );
+        let (m, n, o) = (f.class("M"), f.class("N"), f.class("O"));
+        let (r, q) = (f.role("r"), f.role("q"));
+        let filtered = horn_rules::spare() >= 3;
+        let orders = [
+            [Concl::Real(REAL_ROOT), Concl::Succ(r, n), Concl::Succ(q, o)],
+            [Concl::Succ(r, n), Concl::Succ(q, o), Concl::Real(REAL_ROOT)],
+            [Concl::Succ(q, o), Concl::Real(REAL_ROOT), Concl::Succ(r, n)],
+        ];
+        for seq in &orders {
+            let outs = deliver(&f, m, seq);
+            assert_eq!(sent_to(&outs, n, Concl::Real(m)), 1, "{seq:?}: n is real");
+            assert_eq!(sent_to(&outs, o, Concl::Real(m)), 1, "{seq:?}: o is real");
+            assert_eq!(
+                sent_to(&outs, n, Concl::RealBack(m)),
+                1,
+                "{seq:?}: the counted link carries the realness"
+            );
+            assert_eq!(
+                sent_to(&outs, o, Concl::RealBack(m)),
+                usize::from(!filtered),
+                "{seq:?}: the uncounted link carries none"
+            );
+        }
+        // the rule of an existential restriction does the same for the told successors
+        let (exist_r, exist_q) = {
+            let mut r_ex = None;
+            let mut q_ex = None;
+            for &d in f.ix.told_of(f.ix.head(m)) {
+                if let Node::Exist(s, _) = f.ix.head(d).node {
+                    if s == r {
+                        r_ex = Some(d);
+                    } else if s == q {
+                        q_ex = Some(d);
+                    }
+                }
+            }
+            (r_ex.unwrap(), q_ex.unwrap())
+        };
+        let (sn, so) = (f.ix.head(exist_r).succ, f.ix.head(exist_q).succ);
+        let outs = deliver(
+            &f,
+            m,
+            &[
+                Concl::Real(REAL_ROOT),
+                Concl::Sub(exist_r),
+                Concl::Sub(exist_q),
+            ],
+        );
+        assert_eq!(sent_to(&outs, sn, Concl::RealBack(m)), 1);
+        assert_eq!(
+            sent_to(&outs, so, Concl::RealBack(m)),
+            usize::from(!filtered)
+        );
+        // a sink outside the global run, as a world's, still tells an individual or
+        // owl:Thing that it is real
+        assert_eq!(sent_to(&outs, sn, Concl::Real(m)), 1);
+        assert_eq!(sent_to(&outs, so, Concl::Real(m)), 1);
+    }
+
+    /// Roadmap item 1025: the rule of an existential restriction at a real context tells
+    /// an individual that it is real through a sink that does not answer for its run,
+    /// such as a world's, since the individual can be one the global saturation never
+    /// initialized.
+    #[test]
+    fn an_individual_successor_learns_it_is_real_outside_the_global_run() {
+        let f = Fixture::new(
+            "SubClassOf(:M ObjectSomeValuesFrom(:r ObjectOneOf(:a)))
+             SubClassOf(:M ObjectAllValuesFrom(:r :N))
+             ClassAssertion(:N :b)",
+        );
+        let m = f.class("M");
+        let exist =
+            f.ix.told_of(f.ix.head(m))
+                .iter()
+                .copied()
+                .find(|&d| matches!(f.ix.head(d).node, Node::Exist(..)))
+                .unwrap();
+        let a = f.ix.head(exist).succ;
+        assert!(
+            matches!(f.ix.head(a).node, Node::Nominal(_)),
+            "the successor is a"
+        );
+        let outs = deliver(&f, m, &[Concl::Real(REAL_ROOT), Concl::Sub(exist)]);
+        assert_eq!(sent_to(&outs, a, Concl::Real(m)), 1);
+    }
+
+    /// Roadmap item 1025: a singular context tells a predecessor that it is singular
+    /// exactly when an at-most restriction counts it, in every order of the context
+    /// becoming singular, the restriction, the links and the filler of the predecessor.
+    #[test]
+    fn a_singular_context_tells_each_counted_predecessor_once_in_every_order() {
+        let f = Fixture::new(
+            "SubClassOf(:M ObjectMaxCardinality(1 :s :B))
+             SubObjectPropertyOf(ObjectInverseOf(:r) :s)
+             SubObjectPropertyOf(ObjectInverseOf(:q) :t)
+             SubClassOf(:P ObjectSomeValuesFrom(:r :M))
+             SubClassOf(:X ObjectSomeValuesFrom(:q :M))
+             SubClassOf(:Y ObjectSomeValuesFrom(:r :M))
+             ClassAssertion(:B :a)",
+        );
+        let (m, p, x, y) = (f.class("M"), f.class("P"), f.class("X"), f.class("Y"));
+        let (r, q) = (f.role("r"), f.role("q"));
+        let (at_most, _, b) = f.at_most_of(m);
+        let items = [
+            Concl::Singular,
+            Concl::Sub(at_most),
+            Concl::Back(p, r),
+            Concl::PredIn(p, b),
+            Concl::Back(x, q),
+            Concl::PredIn(x, b),
+            Concl::Back(y, r),
+        ];
+        // every order of the seven, by the factorial number system
+        let mut orders = 0;
+        for k in 0..(1..=items.len()).product::<usize>() {
+            let mut pool: Vec<Concl> = items.to_vec();
+            let mut seq = Vec::with_capacity(items.len());
+            let mut code = k;
+            for left in (1..=items.len()).rev() {
+                seq.push(pool.remove(code % left));
+                code /= left;
+            }
+            let outs = deliver(&f, m, &seq);
+            assert_eq!(
+                sent_to(&outs, p, Concl::Singular),
+                1,
+                "{seq:?}: p is counted by r and holds B"
+            );
+            assert_eq!(
+                sent_to(&outs, x, Concl::Singular),
+                0,
+                "{seq:?}: x is linked by q, which the restriction does not count"
+            );
+            assert_eq!(
+                sent_to(&outs, y, Concl::Singular),
+                0,
+                "{seq:?}: y does not hold B"
+            );
+            // the message comes with the step that completes what counts p
+            let last = [
+                Concl::Singular,
+                Concl::Sub(at_most),
+                Concl::Back(p, r),
+                Concl::PredIn(p, b),
+            ]
+            .iter()
+            .map(|c| seq.iter().position(|d| d == c).unwrap())
+            .max()
+            .unwrap();
+            assert_eq!(sent_to(&outs[..last], p, Concl::Singular), 0, "{seq:?}");
+            orders += 1;
+        }
+        assert_eq!(orders, 5040);
     }
 }
 

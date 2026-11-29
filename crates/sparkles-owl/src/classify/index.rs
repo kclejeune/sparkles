@@ -2934,6 +2934,11 @@ impl Index {
             || a.clash.len() != b.clash.len()
             || old.selfs.len() != self.selfs.len()
             || old.horn.as_ref().map(|h| h.dominate) != self.horn.as_ref().map(|h| h.dominate)
+            || old
+                .horn
+                .as_ref()
+                .zip(self.horn.as_ref())
+                .is_some_and(|(o, h)| (0..n as Role).any(|r| o.counts_back(r) != h.counts_back(r)))
             || old.dt.is_some() != self.dt.is_some()
         {
             return Some(false);
@@ -4703,11 +4708,32 @@ fn horn_index(
     dead.sort_unstable();
     dead.dedup();
     dead.shrink_to_fit();
+    // the roles whose links no at-most restriction counts from the successor's side,
+    // which R7 alone would read the realness of the predecessor through (item 1025)
+    let mut most: Vec<Role> = it
+        .nodes
+        .iter()
+        .filter_map(|n| match *n {
+            Node::AtMost1(s, _) => Some(s),
+            _ => None,
+        })
+        .collect();
+    most.sort_unstable();
+    most.dedup();
+    let roles = &ix.roles;
+    let uncounted: Vec<bool> = (0..roles.sup.len().max(roles.inv.len()) as Role)
+        .map(|r| {
+            !roles
+                .inv(r)
+                .is_some_and(|i| most.iter().any(|&s| roles.sub(i, s)))
+        })
+        .collect();
     super::horn::HornIx {
         flags,
         base: it.nodes.len() as Ex,
         dominate: false,
         dead,
+        uncounted,
     }
 }
 
