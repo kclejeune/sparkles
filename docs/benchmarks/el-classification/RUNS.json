@@ -1821,6 +1821,35 @@
      "kind": "kept-edit-ab"
     }
    }
+  },
+  {
+   "run_id": "sha256-83e9e701cef13560cc25607930bf71a010977d740731caad382356b3f51b622a",
+   "path": "runs/2026-11-28-disjunctive-bound-form-boat-e45808db/record.json",
+   "sha256": "83e9e701cef13560cc25607930bf71a010977d740731caad382356b3f51b622a",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "The 207 ORE 2015 DL development files and the 187 files of the final set, of which the 82 with an axiom outside the Horn fragment by the scan of ore-dl.py ran first and the other 105 in a later triage, with 32 files in all reaching a disjunctive attempt, and disjoint copies of item 969's generated ontologies g02304, g00740 and g01228. The held-out set was not read.",
+    "manifest": {
+     "base": "e45808db (tree 1d02cc9b), el_classify built with mbx build --release -p sparkles-owl --example el_classify",
+     "diag": "e45808db with diag.patch.txt, whose SPARKLES_DL_DIAG counters print at 65,536 conclusions and at every power of two and every point halfway between two powers after it, and at the end of an attempt or when it passes its bound, never committed; its blank context lines are stored empty",
+     "binaries": "binaries.sha256"
+    },
+    "settings": {
+     "threads": "one in the triage; eight in the unbounded run; one, four and eight, three runs each, in the drop-share matrix; two, four and eight, ten runs each, for ore_ont_2738; one and four in the base checks and the copies",
+     "scope": "each classification in a systemd user scope of 6, 8 or 12 GiB without swap, with a timeout of 120 s for the extra ore_ont_2738 runs, 300 s for the triages and the matrix's capped runs, 600 s for the copies, 900 s for the unbounded runs and 1,800 s for the base checks",
+     "commands": "el_classify --threads N [--dl-attempt-work 0|8388608|2400000] [--dl-attempt-width 0] [--taxonomy FILE] INPUT"
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "boat:bx_ddthxzdc",
+      "role": "Boat worker sparkles-dev-overflow-w14, 8 vCPU and 16 GiB. Each step ran as one job under the heavy lock. Within a job the triages and the drop-share matrix ran two classifications at a time, and the unbounded eight-thread run, the base checks, the copies and the extra ore_ont_2738 runs ran one at a time.",
+      "toolchain": "rustc 1.99.1, mbx 1.29.1"
+     },
+     "kind": "exploratory-measurement"
+    }
+   }
   }
  ]
 }
