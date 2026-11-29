@@ -4590,10 +4590,10 @@ fn horn_index(
     }
     // each state of an automaton without ε-transitions is a class: the holder for the
     // start when no transition enters it, the filler for a final state that none leaves,
-    // and a fresh class otherwise. Beside each reduced automaton, whether it keeps a
-    // transition from its start into a final state by a role above its own that is not
-    // universal, which the negative existentials over the role read below.
-    let mut autos: FxHashMap<Role, (super::horn::EpsFree, bool)> = FxHashMap::default();
+    // and a fresh class otherwise. Beside each reduced automaton, once a negative
+    // existential over its role can leave the table below, whether it keeps a transition
+    // from its start into a final state by a role above its own that is not universal.
+    let mut autos: FxHashMap<Role, (super::horn::EpsFree, Option<bool>)> = FxHashMap::default();
     // the universals the transitions make, which the rules apply even when one is a
     // universal that is unfolded too
     let mut made: Vec<Ex> = Vec::new();
@@ -4661,18 +4661,28 @@ fn horn_index(
                 live.as_ref().map(|f| f as &dyn Fn(Role) -> bool),
                 &mut dead,
             );
+            (a, None)
+        });
+        // the role's first negative existential that can leave the table scans the
+        // automaton, and the role's later ones read the result
+        if drop_exist && k < unfolded {
+            let (a, one_letter) = &mut *a;
             // a universal on a universal role is a fact that R4 passes over, which a
             // later build over the same interner marks on a universal that an automaton
             // made, so such a transition keeps the entry
-            let one_letter = a.trans.iter().any(|&(p, l, q)| {
-                p == a.start && a.finals[q as usize] && ix.roles.sub(r, l) && !ix.is_universal(l)
+            let one_letter = *one_letter.get_or_insert_with(|| {
+                a.trans.iter().any(|&(p, l, q)| {
+                    p == a.start
+                        && a.finals[q as usize]
+                        && ix.roles.sub(r, l)
+                        && !ix.is_universal(l)
+                })
             });
-            (a, one_letter)
-        });
-        let (a, one_letter) = (&a.0, a.1);
-        if drop_exist && k < unfolded && one_letter {
-            gone.push(f);
+            if one_letter {
+                gone.push(f);
+            }
         }
+        let a = &a.0;
         // a universal's holder is the universal, and a negative existential
         // restriction's is its filler, which restrictions over other roles share, so
         // the restriction names the scope

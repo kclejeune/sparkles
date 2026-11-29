@@ -42,10 +42,29 @@ fn classes(axioms: &[Axiom]) -> BTreeSet<String> {
     out
 }
 
-/// Whether the Horn rules gave a run's answer: they took axioms outside OWL 2 EL, stayed
-/// within their budget, and no context of Tier D held clauses.
-fn horn_answered(stats: &super::Stats) -> bool {
-    !stats.horn_over_budget && stats.outside_el.taken > 0 && stats.dl_contexts == 0
+/// Whether the Horn rules gave the answer of the classifier's last run. The run's final
+/// build sent its axioms to the Horn normalization and not to that of Tier D, which then
+/// indexed no clause, the Horn rules took axioms outside OWL 2 EL, and they stayed within
+/// their budget.
+fn horn_answered(k: &Classifier, stats: &super::Stats) -> bool {
+    k.sat.horn_tried
+        && !k.sat.dl_tried
+        && stats.clauses == 0
+        && stats.outside_el.taken > 0
+        && !stats.horn_over_budget
+}
+
+/// The subsumptions between `classes` in a taxonomy.
+fn pairs(t: &super::Taxonomy, classes: &BTreeSet<String>) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for a in classes {
+        for b in classes {
+            if t.is_subclass(&Class::new(a.clone()), &Class::new(b.clone())) {
+                out.insert((a.clone(), b.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// The subsumptions between `classes` of a classification in `mode`.
@@ -66,16 +85,7 @@ fn answer_run(
     mode: UnfoldedExist,
 ) -> (BTreeSet<(String, String)>, bool) {
     let out = with_unfolded_exist(mode, || k.classify(limits)).unwrap();
-    let t = &out.taxonomy;
-    let mut pairs = BTreeSet::new();
-    for a in classes {
-        for b in classes {
-            if t.is_subclass(&Class::new(a.clone()), &Class::new(b.clone())) {
-                pairs.insert((a.clone(), b.clone()));
-            }
-        }
-    }
-    (pairs, out.stats.incremental)
+    (pairs(&out.taxonomy, classes), out.stats.incremental)
 }
 
 /// The entries of the table of existentials in each mode, for the index of `axioms`.
@@ -434,10 +444,10 @@ fn the_fixture_suites_answer_the_same_without_the_entries() {
                 dl_attempt_work: Some(1),
                 ..Limits::default()
             };
-            let mut k = Classifier::of(&axioms);
-            let a = with_unfolded_exist(UnfoldedExist::Dropped, || k.classify(&limits)).unwrap();
-            let mut k = Classifier::of(&axioms);
-            let b = with_unfolded_exist(UnfoldedExist::Kept, || k.classify(&limits)).unwrap();
+            let mut ka = Classifier::of(&axioms);
+            let a = with_unfolded_exist(UnfoldedExist::Dropped, || ka.classify(&limits)).unwrap();
+            let mut kb = Classifier::of(&axioms);
+            let b = with_unfolded_exist(UnfoldedExist::Kept, || kb.classify(&limits)).unwrap();
             assert!(
                 a.taxonomy == b.taxonomy,
                 "{} on {threads} threads: the taxonomies",
@@ -445,15 +455,14 @@ fn the_fixture_suites_answer_the_same_without_the_entries() {
             );
             if drops {
                 assert!(
-                    horn_answered(&a.stats) && horn_answered(&b.stats),
+                    horn_answered(&ka, &a.stats) && horn_answered(&kb, &b.stats),
                     "{} on {threads} threads: the Horn rules answer",
                     case.display()
                 );
             }
-            let (mut ka, mut kb) = (Classifier::of(&axioms), Classifier::of(&axioms));
             assert_eq!(
-                answer(&mut ka, &limits, &classes, UnfoldedExist::Dropped),
-                answer(&mut kb, &limits, &classes, UnfoldedExist::Kept),
+                pairs(&a.taxonomy, &classes),
+                pairs(&b.taxonomy, &classes),
                 "{} on {threads} threads",
                 case.display()
             );

@@ -2292,8 +2292,9 @@ the word of one letter, as
 used Boxington 1.29.1 and Rust 1.99.1 on Boat worker `bx_hdzfcc8d`, with 8 AMD EPYC cores
 and 16 GiB, and one release build of `el_classify` from the `crates` tree f4aa1911 on base
 e45808db, run as it is and with `SPARKLES_HORN_UNFOLDED=keep`, which keeps every entry.
-Every run used `--dl-attempt-work 1`, so that the Horn rules answer. The counts and the
-timing used one thread, and the parity runs used one, four and eight threads. The
+The runs on GO and the two Uberon files used `--dl-attempt-work 1`, so that the Horn rules
+answer. Their counts and timing used one thread, and their parity runs used one, four and
+eight threads. The
 instructions are the user instructions of `perf stat` on one pinned core, the difference
 between three classifications and one, halved. The counts of restrictions unfolded and
 left out come from a diagnostic build of the same source with a counter added. The
@@ -2320,7 +2321,7 @@ ORE 2015 DL sample that both classify, on one thread with the attempt bounded at
 the sealed held-out third. They are also equal on the 3,537 generated Horn
 ontologies of [the range universals](#range-universals-that-the-links-cover) that the
 reader accepts, on one thread for both sides and on four threads with the entries left
-out. The 853 of them that have a stored output of HermiT 1.4.5.519 from the sweep of the
+out, with the attempt left at its default bound. The 853 of them that have a stored output of HermiT 1.4.5.519 from the sweep of the
 range universals give that taxonomy with the entries left out. Leaving the
 entries out changes the conclusion count of 350 of them.
 
