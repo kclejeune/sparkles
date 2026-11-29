@@ -562,7 +562,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                         && !iri.contains("://")
                         && iri.contains(':')
                     {
-                        let prefixes = remote_prefixes(&at).unwrap_or_default();
+                        let prefixes = remote_prefixes(&at)?;
                         crate::http::ontology::expand_iri_arg(&iri, &prefixes)
                     } else {
                         trimmed.to_string()
@@ -1257,10 +1257,11 @@ fn remote_prefixes(at: &Target) -> Result<std::collections::BTreeMap<String, Str
     let (r, ds) = remote(at)?;
     let req = r.req(reqwest::Method::GET, &format!("/$/prefixes/{ds}"));
     let j = r.check(req.send(), Some(&ds))?.json_value()?;
-    Ok(j["prefixes"]
-        .as_object()
-        .into_iter()
-        .flatten()
+    let map = j["prefixes"].as_object().ok_or_else(|| {
+        anyhow::anyhow!("invalid /$/prefixes/{ds} response: missing prefixes object")
+    })?;
+    Ok(map
+        .iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
         .collect())
 }

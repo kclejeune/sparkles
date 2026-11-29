@@ -1971,9 +1971,9 @@ in functional-style syntax (`ofn`), with the dataset's prefixes, and in its JSON
 (`axiom`), with the graph it was read from. `format=ofn` answers one functional-style
 document of the page, as `text/owl-functional`. When `inferences=true` is also given on
 `format=ofn`, the response carries a `Sparkles-Inferences` header (`none`,
-`fresh; profile=P`, `stale; profile=P; commits-since=N`, or `unknown; profile=P`, with
-`; reason=…` when present) so document-format clients can report materialization
-freshness without a second request.
+`fresh; profile=P`, `stale; profile=P` with optional `; commits-since=N`, or
+`unknown; profile=P`, with `; reason=…` when present) so document-format clients can
+report materialization freshness without a second request.
 
 With `classification=kept` the listing reads the axioms that the dataset's kept
 classification infers instead of the asserted axioms, without classifying, mapping or

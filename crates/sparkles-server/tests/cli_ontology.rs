@@ -2836,3 +2836,83 @@ fn entities_entity_and_inferences_headerless_remote_ofn() {
     );
     sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable OFN stdout");
 }
+
+#[test]
+fn entities_entity_and_inferences_remote_prefix_failure_does_not_fall_through() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let done = Arc::new(AtomicBool::new(false));
+    let entity_called = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let entity_called_bg = Arc::clone(&entity_called);
+    let handle = std::thread::spawn(move || {
+        while !done_bg.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if done_bg.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /$/prefixes/onto ") {
+                let body = r#"{"error":"prefix store unavailable"}"#;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if req.starts_with("GET /$/ontology/onto/entity") {
+                entity_called_bg.store(true, Ordering::Relaxed);
+                let body = r#"{"dataset":"onto","iri":"ex:Professor","kinds":["Class"],"labels":[],"annotations":[],"assertions":false,"truncated":false}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    let o = sparkles(
+        dir,
+        &[
+            "ontology",
+            "entity",
+            "ex:Professor",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--format",
+            "json",
+        ],
+    );
+    done.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    handle.join().unwrap();
+    assert_ne!(
+        o.status.code(),
+        Some(0),
+        "failed /$/prefixes lookup must fail CLI instead of returning a different entity: stdout={} stderr={}",
+        out(&o),
+        err(&o)
+    );
+    assert!(
+        !entity_called.load(Ordering::Relaxed),
+        "CLI must not fall through to /$/ontology/onto/entity after /$/prefixes failure"
+    );
+    assert!(
+        err(&o).contains("503") || err(&o).contains("prefix store unavailable"),
+        "expected prefix error on stderr, got: {}",
+        err(&o)
+    );
+}
