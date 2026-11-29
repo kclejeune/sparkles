@@ -1677,6 +1677,9 @@ async fn classify_write_task_poll_returns_compact_receipt_when_frame_budget_refu
 
     // Register the completed retained result in the real task registry, then poll it
     // through `Adapter::get_task` over a real stdio transport with `ResponseSlot`.
+    // The test keeps its own owner of the retained result, so ending the transport later
+    // releases none of its payload credit and fresh admission stays blocked.
+    let retained_owner = retained.clone();
     let owner = crate::auth::Principal::local().access_id();
     let work = tokio::spawn(async move { super::super::tasks::TaskOutcome::Retained(retained) });
     let task_id = server
@@ -1760,11 +1763,12 @@ async fn classify_write_task_poll_returns_compact_receipt_when_frame_budget_refu
         pre_reserve_slot.lock().is_some(),
         "slot must be restored once the stdio response frame is written and dropped"
     );
-    // Ending the transport dropped the retained task and its payload credit, so block
-    // fresh admission again before exercising the slot directly.
-    while let Ok(r) = blocker_budget.reserve(64) {
-        blockers.push(r);
-    }
+    assert!(
+        retained_owner
+            .fresh_frame_budget(sparkles::task::Control::none())
+            .is_err(),
+        "fresh admission must still refuse after the transport ends"
+    );
     let make_fallback =
         |req_id: rmcp::model::RequestId| super::super::retained::StagedResponse::TaskFallback {
             id: req_id,
@@ -1833,6 +1837,7 @@ async fn classify_write_task_poll_returns_compact_receipt_when_frame_budget_refu
     assert!(pre_reserve_slot.lock().is_some());
 
     drop(blockers);
+    drop(retained_owner);
 }
 
 #[test]
