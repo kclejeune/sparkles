@@ -1392,6 +1392,13 @@ pub(super) enum SplitMode {
     EagerPureThenProbe = 2,
     /// Probe the original rooted ontology before trying universal-property cases.
     TopOnProbe = 3,
+    /// Discover named equality split candidates at `split_probe`; if none is live, fall back
+    /// to universal-property cases once `top_probe` is reached.
+    ProbeOrTop = 4,
+    /// Discover named equality split candidates and fire eagerly on Priority-2 pure positive
+    /// constant-equality disjunctions; otherwise fall back to universal-property cases once
+    /// `top_probe` is reached.
+    EagerPureOrTop = 5,
 }
 
 impl SplitMode {
@@ -1401,8 +1408,39 @@ impl SplitMode {
             1 => Self::ProbeOnly,
             2 => Self::EagerPureThenProbe,
             3 => Self::TopOnProbe,
+            4 => Self::ProbeOrTop,
+            5 => Self::EagerPureOrTop,
             _ => Self::Disabled,
         }
+    }
+
+    #[inline]
+    pub(super) fn discovers_eq(self) -> bool {
+        matches!(
+            self,
+            Self::ProbeOnly | Self::EagerPureThenProbe | Self::ProbeOrTop | Self::EagerPureOrTop
+        )
+    }
+
+    #[inline]
+    pub(super) fn eager_pure(self) -> bool {
+        matches!(self, Self::EagerPureThenProbe | Self::EagerPureOrTop)
+    }
+
+    #[inline]
+    pub(super) fn eq_at_probe(self) -> bool {
+        matches!(
+            self,
+            Self::ProbeOnly | Self::EagerPureThenProbe | Self::ProbeOrTop
+        )
+    }
+
+    #[inline]
+    pub(super) fn allows_top(self) -> bool {
+        matches!(
+            self,
+            Self::TopOnProbe | Self::ProbeOrTop | Self::EagerPureOrTop
+        )
     }
 }
 
@@ -1509,6 +1547,10 @@ pub struct DlRun {
     split_mode: std::sync::atomic::AtomicU8,
     /// work threshold after which post-activation probe splitting activates
     split_probe: usize,
+    /// work threshold after which universal-property case splitting activates
+    top_probe: usize,
+    /// whether `top_probe` is checked against `work_total()` (true at depth 0) or epoch `work()`
+    top_probe_total: bool,
     /// branch/merge epoch tag validated against `SplitCand::epoch`
     split_epoch: u32,
     /// epoch-local individual ID -> 0-based sorted rank in original genuine named individuals
@@ -1607,6 +1649,8 @@ impl DlRun {
             merge_skip: self.merge_skip,
             split_mode: std::sync::atomic::AtomicU8::new(self.split_mode.load(Ordering::Relaxed)),
             split_probe: self.split_probe,
+            top_probe: self.top_probe,
+            top_probe_total: self.top_probe_total,
             split_epoch: self.split_epoch,
             const_rank: self.const_rank.clone(),
             branch_neq: self.branch_neq.clone(),
@@ -1678,6 +1722,21 @@ impl DlRun {
     pub(super) fn split_probe(&self) -> usize {
         self.split_probe
     }
+    /// Sets the universal-property fallback threshold for the current branch epoch.
+    pub(super) fn set_top_probe(&mut self, top_probe: usize, use_total: bool) {
+        self.top_probe = top_probe;
+        self.top_probe_total = use_total;
+    }
+    /// Whether the universal-property fallback threshold has been reached in this epoch.
+    #[inline]
+    pub(super) fn top_probe_reached(&self) -> bool {
+        let work = if self.top_probe_total {
+            self.work_total()
+        } else {
+            self.work()
+        };
+        work >= self.top_probe
+    }
     /// Configures item 1075 equality splitting metadata for a fresh rooted branch epoch.
     pub(super) fn configure_split(
         &mut self,
@@ -1689,6 +1748,8 @@ impl DlRun {
     ) {
         *self.split_mode.get_mut() = mode as u8;
         self.split_probe = probe;
+        self.top_probe = probe;
+        self.top_probe_total = mode == SplitMode::TopOnProbe;
         self.split_epoch = epoch;
         self.const_rank = const_rank;
         self.branch_neq = branch_neq;
@@ -1736,15 +1797,17 @@ impl DlRun {
         if mode == SplitMode::Disabled {
             return false;
         }
+        if mode.allows_top() && self.top_probe_reached() {
+            return true;
+        }
         if mode == SplitMode::TopOnProbe {
-            return self.work_total() >= self.split_probe;
+            return false;
         }
         if !self.has_split_cand.load(Ordering::Acquire) {
             return false;
         }
-        self.work() >= self.split_probe
-            || (mode == SplitMode::EagerPureThenProbe
-                && self.best_split_prio.load(Ordering::Acquire) >= 2)
+        (mode.eq_at_probe() && self.work() >= self.split_probe)
+            || (mode.eager_pure() && self.best_split_prio.load(Ordering::Acquire) >= 2)
     }
     /// Total conclusions counted against this run's bound, including carried prefix work.
     pub fn work_total(&self) -> usize {
@@ -1801,6 +1864,8 @@ impl DlRun {
         self.adaptive = None;
         *self.split_mode.get_mut() = SplitMode::Disabled as u8;
         self.split_probe = 0;
+        self.top_probe = 0;
+        self.top_probe_total = false;
         self.split_epoch = 0;
         self.const_rank = Box::new([]);
         self.branch_neq = Box::new([]);

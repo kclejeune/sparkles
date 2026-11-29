@@ -1011,10 +1011,7 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
             break;
         }
         let split_mode = max_guard.dl().split_mode();
-        if matches!(
-            split_mode,
-            super::dl_rules::SplitMode::ProbeOnly | super::dl_rules::SplitMode::EagerPureThenProbe
-        ) {
+        if split_mode.discovers_eq() {
             let mut scan = Scan(0);
             let cand = disj_const_eq_sink(
                 &x.store.clauses[id as usize].c,
@@ -1033,8 +1030,8 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
                 // regardless of current work count.
                 max_guard.dl().record_split_cand(cand);
                 if cand.prio == 2
-                    && (split_mode == super::dl_rules::SplitMode::EagerPureThenProbe
-                        || max_guard.dl().split_probe() == 0)
+                    && (split_mode.eager_pure()
+                        || (split_mode.eq_at_probe() && max_guard.dl().split_probe() == 0))
                 {
                     let won = {
                         let mut slot = max_guard.dl().split_slot.lock();
