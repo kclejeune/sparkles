@@ -2672,7 +2672,14 @@ fn clone_split_neq(
         ledger.note_peak(usize::MAX);
         return Err(usize::MAX);
     };
-    ledger.add_checked(est)?;
+    let admit = ledger.add_checked(est);
+    #[cfg(test)]
+    admission_test::emit_merge_phase(admission_test::MergePhase::SplitAlloc {
+        site: admission_test::SplitAllocSite::TopCloneNeq,
+        proposed: admit.unwrap_or_else(|u| u),
+        admitted: admit.is_ok(),
+    });
+    admit?;
     let mut out = Vec::with_capacity(src.len());
     for (a, b) in src {
         out.push((index::exact_individual(a), index::exact_individual(b)));
@@ -5608,6 +5615,7 @@ impl Saturation {
         let mut dl_rooted_spent = 0usize;
         let mut leaf_work = 0usize;
         let mut attempt_bound: Option<usize> = None;
+        let mut single_top_case_ok: Option<bool> = None;
         let mut epoch_counter = 0u32;
         let mut agg_stats = Stats {
             threads: threads_of(limits),
@@ -5939,6 +5947,18 @@ impl Saturation {
                         }
                         if !consistent {
                             leaves += 1;
+                            #[cfg(test)]
+                            admission_test::emit_merge_phase(
+                                admission_test::MergePhase::SplitLeafDone {
+                                    depth: frame.depth,
+                                    top_case: frame.top_case.is_some(),
+                                    consistent: false,
+                                    tier: stats.tier,
+                                    work: stats.dl_work,
+                                    spent: dl_rooted_spent,
+                                    neq_len: frame.neq.len(),
+                                },
+                            );
                             if split_trace() {
                                 eprintln!(
                                     "SPLIT leaf={} depth={} consistent=false work={} spent={}",
@@ -6106,6 +6126,18 @@ impl Saturation {
                                     acc.debit = new_debit;
                                 }
                                 acc.consistent_leaves += 1;
+                                #[cfg(test)]
+                                admission_test::emit_merge_phase(
+                                    admission_test::MergePhase::SplitLeafDone {
+                                        depth: frame.depth,
+                                        top_case: frame.top_case.is_some(),
+                                        consistent: true,
+                                        tier: stats.tier,
+                                        work: stats.dl_work,
+                                        spent: dl_rooted_spent,
+                                        neq_len: frame.neq.len(),
+                                    },
+                                );
                                 break 'branch;
                             }
                             Ok(LeafExportResult::ExcludedOrIncomplete) => {
@@ -6381,6 +6413,28 @@ impl Saturation {
                                     &stack,
                                     &[frame.merge.shared.as_ref()],
                                 ));
+                                let excl_bytes = excluded_copy_bytes(&self.excluded);
+                                if excl_bytes > 0 {
+                                    let excl_admit = ledger.add_checked(excl_bytes);
+                                    #[cfg(test)]
+                                    admission_test::emit_merge_phase(
+                                        admission_test::MergePhase::SplitAlloc {
+                                            site: admission_test::SplitAllocSite::TopHandoff,
+                                            proposed: excl_admit.unwrap_or_else(|u| u),
+                                            admitted: excl_admit.is_ok(),
+                                        },
+                                    );
+                                    if let Err(used) = excl_admit {
+                                        ledger.note_peak(used);
+                                        self.dl_worked.store(false, Ordering::Relaxed);
+                                        exit = LoopExit::Error(Error::Memory {
+                                            limit: limits.max_memory.unwrap_or(usize::MAX),
+                                            used,
+                                        });
+                                        break 'dfs;
+                                    }
+                                    retained_state_debit = excl_bytes;
+                                }
                                 let projected = match project_top_partition(
                                     &frame.merge,
                                     &orig_ind_names_arc,
@@ -6491,6 +6545,8 @@ impl Saturation {
                                     });
                                     break 'dfs;
                                 }
+                                #[cfg(test)]
+                                let fallback_neq_len = frame.neq.len();
                                 let needed = projected.uf_bytes();
                                 let mut projected = Some(projected);
                                 for (idx, &(assignment, members, member_depth)) in
@@ -6551,6 +6607,14 @@ impl Saturation {
                                 forked = true;
                                 planned_leaves = base_planned + nroots;
                                 splits += nroots - 1;
+                                #[cfg(test)]
+                                admission_test::emit_merge_phase(
+                                    admission_test::MergePhase::TopFallback {
+                                        depth: frame.depth,
+                                        cases: nroots,
+                                        neq_len: fallback_neq_len,
+                                    },
+                                );
                                 if split_trace() {
                                     eprintln!(
                                         "SPLIT universal-property depth={} cases={nroots} spent={}",
@@ -6676,84 +6740,104 @@ impl Saturation {
                             // directly onto that hub-free case instead of re-probing later.
                             let mut child_top_case = frame.top_case;
                             if child_top_case.is_none()
+                                && single_top_case_ok != Some(false)
                                 && let Some(plan) = top_cases.as_ref().filter(|p| p.leaves() == 1)
                             {
-                                let scratch = plan.scratch();
-                                if let Err(used) = ledger.add_checked(scratch) {
-                                    drop((stop_u, stop_v));
-                                    ledger.sub(stop_bytes);
-                                    exit = LoopExit::Error(Error::Memory {
-                                        limit: limits.max_memory.unwrap_or(usize::MAX),
-                                        used,
-                                    });
-                                    break 'dfs;
-                                }
-                                let count = build_top_case(
-                                    plan,
-                                    axioms,
-                                    &orig_ind_names_arc,
-                                    &orig_classes,
-                                    0,
-                                    limits,
-                                )
-                                .and_then(|branch| dl_top_rewrite::members(&branch, limits));
-                                ledger.sub(scratch);
-                                match count {
-                                    Ok(1) => {
-                                        let projected = match project_top_partition(
-                                            &frame.merge,
-                                            &orig_ind_names_arc,
-                                            &ledger,
-                                        ) {
-                                            Ok(merge) => merge,
-                                            Err(error) => {
-                                                drop((stop_u, stop_v));
-                                                ledger.sub(stop_bytes);
-                                                exit = LoopExit::Error(error);
-                                                break 'dfs;
-                                            }
-                                        };
-                                        let old_uf = frame.uf_bytes;
-                                        frame.uf_bytes = projected.uf_bytes();
-                                        frame.merge = projected;
-                                        ledger.sub(old_uf);
-                                        ledger.set_canon(distinct_canon_bytes(
-                                            &stack,
-                                            &[frame.merge.shared.as_ref()],
-                                        ));
-                                        match remap_split_neq(
-                                            &frame.merge,
-                                            &mut frame.neq,
-                                            &mut frame.neq_bytes,
-                                            &ledger,
-                                        ) {
-                                            Ok((true, _)) => {
-                                                leaves += 1;
-                                                drop((stop_u, stop_v));
-                                                ledger.sub(stop_bytes);
-                                                break 'branch;
-                                            }
-                                            Ok((false, _)) => {
-                                                child_top_case = Some((0, None));
-                                            }
-                                            Err(used) => {
-                                                drop((stop_u, stop_v));
-                                                ledger.sub(stop_bytes);
-                                                ledger.note_peak(used);
-                                                exit = LoopExit::Error(Error::Memory {
-                                                    limit: limits.max_memory.unwrap_or(usize::MAX),
-                                                    used,
-                                                });
-                                                break 'dfs;
-                                            }
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                    Err(error) => {
+                                let single_ok = if let Some(ok) = single_top_case_ok {
+                                    ok
+                                } else {
+                                    let scratch = plan.scratch();
+                                    let scratch_admit = ledger.add_checked(scratch);
+                                    #[cfg(test)]
+                                    admission_test::emit_merge_phase(
+                                        admission_test::MergePhase::SplitAlloc {
+                                            site:
+                                                admission_test::SplitAllocSite::TopSingleCaseScratch,
+                                            proposed: scratch_admit.unwrap_or_else(|u| u),
+                                            admitted: scratch_admit.is_ok(),
+                                        },
+                                    );
+                                    if let Err(used) = scratch_admit {
                                         drop((stop_u, stop_v));
                                         ledger.sub(stop_bytes);
-                                        exit = LoopExit::Error(error);
+                                        ledger.note_peak(used);
+                                        exit = LoopExit::Error(Error::Memory {
+                                            limit: limits.max_memory.unwrap_or(usize::MAX),
+                                            used,
+                                        });
                                         break 'dfs;
+                                    }
+                                    let count = build_top_case(
+                                        plan,
+                                        axioms,
+                                        &orig_ind_names_arc,
+                                        &orig_classes,
+                                        0,
+                                        limits,
+                                    )
+                                    .and_then(|branch| dl_top_rewrite::members(&branch, limits));
+                                    ledger.sub(scratch);
+                                    match count {
+                                        Ok(c) => {
+                                            let ok = c == 1;
+                                            single_top_case_ok = Some(ok);
+                                            ok
+                                        }
+                                        Err(error) => {
+                                            drop((stop_u, stop_v));
+                                            ledger.sub(stop_bytes);
+                                            exit = LoopExit::Error(error);
+                                            break 'dfs;
+                                        }
+                                    }
+                                };
+                                if single_ok {
+                                    let projected = match project_top_partition(
+                                        &frame.merge,
+                                        &orig_ind_names_arc,
+                                        &ledger,
+                                    ) {
+                                        Ok(merge) => merge,
+                                        Err(error) => {
+                                            drop((stop_u, stop_v));
+                                            ledger.sub(stop_bytes);
+                                            exit = LoopExit::Error(error);
+                                            break 'dfs;
+                                        }
+                                    };
+                                    let old_uf = frame.uf_bytes;
+                                    frame.uf_bytes = projected.uf_bytes();
+                                    frame.merge = projected;
+                                    ledger.sub(old_uf);
+                                    ledger.set_canon(distinct_canon_bytes(
+                                        &stack,
+                                        &[frame.merge.shared.as_ref()],
+                                    ));
+                                    match remap_split_neq(
+                                        &frame.merge,
+                                        &mut frame.neq,
+                                        &mut frame.neq_bytes,
+                                        &ledger,
+                                    ) {
+                                        Ok((true, _)) => {
+                                            leaves += 1;
+                                            drop((stop_u, stop_v));
+                                            ledger.sub(stop_bytes);
+                                            break 'branch;
+                                        }
+                                        Ok((false, _)) => {
+                                            child_top_case = Some((0, None));
+                                        }
+                                        Err(used) => {
+                                            drop((stop_u, stop_v));
+                                            ledger.sub(stop_bytes);
+                                            ledger.note_peak(used);
+                                            exit = LoopExit::Error(Error::Memory {
+                                                limit: limits.max_memory.unwrap_or(usize::MAX),
+                                                used,
+                                            });
+                                            break 'dfs;
+                                        }
                                     }
                                 }
                             }
@@ -11054,11 +11138,7 @@ impl Saturation {
                                 return Err(e);
                             }
                             _ => {
-                                if self
-                                    .split_cfg
-                                    .as_ref()
-                                    .is_some_and(|c| c.forked && !c.top_case)
-                                {
+                                if self.split_cfg.as_ref().is_some_and(|c| c.forked) {
                                     self.split_ineligible = true;
                                     self.reset_empty();
                                     return Err(Error::Memory {
@@ -11081,12 +11161,7 @@ impl Saturation {
                     }
                 }
             }
-            if declined
-                && self
-                    .split_cfg
-                    .as_ref()
-                    .is_some_and(|c| c.forked && !c.top_case)
-            {
+            if declined && self.split_cfg.as_ref().is_some_and(|c| c.forked) {
                 self.split_ineligible = true;
                 self.reset_empty();
                 return Err(Error::Memory {

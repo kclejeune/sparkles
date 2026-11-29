@@ -1584,6 +1584,8 @@ impl DlRun {
         self.adaptive = None;
         *self.split_mode.get_mut() = SplitMode::Disabled as u8;
         self.split_probe = 0;
+        self.top_probe = 0;
+        self.top_probe_total = false;
         self.split_epoch = 0;
         self.const_rank = Box::new([]);
         self.branch_neq = Box::new([]);

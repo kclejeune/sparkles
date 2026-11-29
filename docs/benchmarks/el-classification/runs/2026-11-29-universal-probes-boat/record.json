@@ -1,0 +1,333 @@
+{
+  "suite": "universal-property-probes-item-1500",
+  "scale": "22 interleaved target configurations (5 rounds per arm) and 4 full public cohorts (36 g36, 450 gen, 50 shoi, 76 fam/dl1061) on one thread and four eager threads",
+  "host": "Boat bx_eedvgwb6 (8 vCPU, 15 GiB RAM)",
+  "source": {
+    "base_commit": "99691a712582bdca1448120c569a15043e8fcf05",
+    "parent_commit": "bd8e2455a16b1cc4f82b82ff1ba0c307a02b4586",
+    "crates_tree": "dd11a42646f46426f5c4769823cf0b4b9fbdd26d",
+    "crates_tree_note": "The measured candidate binary was built from parent_commit with the Round 2 commit's exact crates tree, confirmed by matching SHA-256 hashes and exact-tree verification.",
+    "sources_sha256": {
+      "crates/sparkles-owl/src/classify/mod.rs": "88a4a7303e9d83c0db77ce1addba0a74aa074bc7a23451cc047df7c156b92e16",
+      "crates/sparkles-owl/src/classify/dl_rules.rs": "e4f2300b03feb054b23bb7fe041d2cf44f09887e810c960c46f9a213a87e177b",
+      "crates/sparkles-owl/src/classify/dl_top_cases.rs": "706b1cf237f9089cd948d06eaccddf5f870f32781047e52a171ac5735a6ec248",
+      "crates/sparkles-owl/src/classify/dl_top_cases_tests.rs": "465946980b07c5f9b1ed895bcae4caf35867d6a4d432654af6932cf59ab65aad",
+      "crates/sparkles-owl/src/classify/admission_test.rs": "ebfe9adcb195205b592955e7e986a638918d0bcb630cf7d6dc7210c72c67871e"
+    },
+    "base_el_classify_sha256": "54b16f11757d2b530205c90da575339d5b6167d2cd8b829108a52def1d5e17bc",
+    "cand_el_classify_sha256": "a406c5970237a9ed5321287b77740ccc204efb47c44c7c0e424c134c97a66b17"
+  },
+  "method": "Rust 1.99.1, Boxington 1.29.1, release example el_classify run with --rooted --dl-work 524288 and SPARKLES_ROOTED_SHARED_FACTS=1 SPARKLES_ROOTED_MERGE=1 SPARKLES_ROOTED_EQ_SPLIT=1 SPARKLES_ROOTED_EQ_KNOWN=1, toggling SPARKLES_ROOTED_TOP_CASES between 0 and 1. Four-thread runs pass --threads 4 --eager. Interleaved target runs execute base tc=0, base tc=1 and candidate tc=1 for five rounds per fixture and report median wall milliseconds and exact conclusion counts (dlWork + dlRootedSpent). Cohort sweeps run every file in g36 (36), gen (450, of which 3 are out-of-fragment: s1-g1-016, s1-g1-041, s1-g1-080), shoi (50) and fam/dl1061 (76) on 1T and 4T eager, recording all rows in JSONL without filtering candidate tallies on baseline exit status, checking every file against its .h HermiT 1.4.5.519 reference (100% reference availability across all 612 files), and recording both normalized taxonomy equality and raw taxonomy output SHA-256 byte equality. Boat timings are approximate working medians and do not replace quiet Intel measurements.",
+  "raw_archive": "results.tar.xz",
+  "raw_sha256": "46bdf01fd9b47aa83cbda765667d77449356c1882734f14b7eb23d76ef994aae",
+  "results": {
+    "interleaved_targets_median_5_rounds": [
+      {
+        "fixture": "s1-g1-049",
+        "schedule": "1T",
+        "base_tc0_work": 72401,
+        "base_tc0_ms": 148.35,
+        "base_tc1_work": 311066,
+        "base_tc1_ms": 357.33,
+        "cand_tc1_work": 72401,
+        "cand_tc1_ms": 133.25,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s1-g1-049",
+        "schedule": "4T eager",
+        "base_tc0_work": 76149,
+        "base_tc0_ms": 125.07,
+        "base_tc1_work": 322000,
+        "base_tc1_ms": 370.45,
+        "cand_tc1_work": 76149,
+        "cand_tc1_ms": 124.36,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-153",
+        "schedule": "1T",
+        "base_tc0_work": 276809,
+        "base_tc0_ms": 396.36,
+        "base_tc1_work": 434215,
+        "base_tc1_ms": 574.92,
+        "cand_tc1_work": 271362,
+        "cand_tc1_ms": 373.66,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-153",
+        "schedule": "4T eager",
+        "base_tc0_work": 277470,
+        "base_tc0_ms": 392.70,
+        "base_tc1_work": 435324,
+        "base_tc1_ms": 574.22,
+        "cand_tc1_work": 272112,
+        "cand_tc1_ms": 391.71,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-156",
+        "schedule": "1T",
+        "base_tc0_work": 17481,
+        "base_tc0_ms": 42.00,
+        "base_tc1_work": 265554,
+        "base_tc1_ms": 371.09,
+        "cand_tc1_work": 17481,
+        "cand_tc1_ms": 46.73,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-156",
+        "schedule": "4T eager",
+        "base_tc0_work": 18153,
+        "base_tc0_ms": 40.64,
+        "base_tc1_work": 278562,
+        "base_tc1_ms": 383.01,
+        "cand_tc1_work": 18153,
+        "cand_tc1_ms": 32.53,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-209",
+        "schedule": "1T",
+        "base_tc0_work": 16203,
+        "base_tc0_ms": 43.08,
+        "base_tc1_work": 16203,
+        "base_tc1_ms": 36.01,
+        "cand_tc1_work": 16203,
+        "cand_tc1_ms": 37.35,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-209",
+        "schedule": "4T eager",
+        "base_tc0_work": 16359,
+        "base_tc0_ms": 36.43,
+        "base_tc1_work": 16359,
+        "base_tc1_ms": 52.10,
+        "cand_tc1_work": 16359,
+        "cand_tc1_ms": 37.64,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-209",
+        "schedule": "1T (probe=8192)",
+        "base_tc0_work": 18459,
+        "base_tc0_ms": 52.17,
+        "base_tc1_work": 90243,
+        "base_tc1_ms": 108.03,
+        "cand_tc1_work": 18459,
+        "cand_tc1_ms": 29.69,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-299",
+        "schedule": "1T",
+        "base_tc0_work": 33507,
+        "base_tc0_ms": 52.89,
+        "base_tc1_work": 79456,
+        "base_tc1_ms": 78.53,
+        "cand_tc1_work": 33507,
+        "cand_tc1_ms": 53.94,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-299",
+        "schedule": "4T eager",
+        "base_tc0_work": 33507,
+        "base_tc0_ms": 38.88,
+        "base_tc1_work": 79541,
+        "base_tc1_ms": 79.05,
+        "cand_tc1_work": 33507,
+        "cand_tc1_ms": 66.14,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-089",
+        "schedule": "1T",
+        "base_tc0_work": 253110,
+        "base_tc0_ms": 294.93,
+        "base_tc1_work": 266284,
+        "base_tc1_ms": 320.81,
+        "cand_tc1_work": 292131,
+        "cand_tc1_ms": 356.42,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-089",
+        "schedule": "4T eager",
+        "base_tc0_work": 253110,
+        "base_tc0_ms": 320.52,
+        "base_tc1_work": 266284,
+        "base_tc1_ms": 341.75,
+        "cand_tc1_work": 292131,
+        "cand_tc1_ms": 373.41,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-142",
+        "schedule": "1T",
+        "base_tc0_work": null,
+        "base_tc0_ms": 694.05,
+        "base_tc1_work": 366659,
+        "base_tc1_ms": 516.43,
+        "cand_tc1_work": 448540,
+        "cand_tc1_ms": 611.08,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-127",
+        "schedule": "1T",
+        "base_tc0_work": null,
+        "base_tc0_ms": 490.13,
+        "base_tc1_work": 351005,
+        "base_tc1_ms": 322.45,
+        "cand_tc1_work": 404789,
+        "cand_tc1_ms": 368.55,
+        "hermit_exact": true
+      },
+      {
+        "fixture": "s2-g2-275",
+        "schedule": "1T",
+        "base_tc0_work": null,
+        "base_tc0_ms": 882.27,
+        "base_tc1_work": 299264,
+        "base_tc1_ms": 310.23,
+        "cand_tc1_work": 417143,
+        "cand_tc1_ms": 426.98,
+        "hermit_exact": true
+      }
+    ],
+    "cohorts_unfiltered": {
+      "g36_1t": {
+        "total_files": 36,
+        "hermit_refs": 36,
+        "base_tc0_complete": 17,
+        "base_tc1_complete": 32,
+        "base_tc1_panics": 4,
+        "cand_tc1_complete": 36,
+        "cand_tc1_panics": 0,
+        "cand_tc1_hermit_exact": 36,
+        "cand_tc1_max_work": 448540,
+        "cand_tc1_max_work_file": "s2-g2-142.ofn",
+        "recovered_base_tc1_panics_all_hermit_exact": [
+          "s2-g2-020.ofn",
+          "s2-g2-030.ofn",
+          "s2-g2-121.ofn",
+          "s2-g2-187.ofn"
+        ]
+      },
+      "g36_4t": {
+        "total_files": 36,
+        "hermit_refs": 36,
+        "base_tc0_complete": 17,
+        "base_tc1_complete": 32,
+        "base_tc1_panics": 4,
+        "cand_tc1_complete": 36,
+        "cand_tc1_panics": 0,
+        "cand_tc1_hermit_exact": 36,
+        "cand_tc1_max_work": 431668,
+        "cand_tc1_max_work_file": "s2-g2-142.ofn",
+        "recovered_base_tc1_panics_all_hermit_exact": [
+          "s2-g2-020.ofn",
+          "s2-g2-030.ofn",
+          "s2-g2-121.ofn",
+          "s2-g2-187.ofn"
+        ]
+      },
+      "gen_1t": {
+        "total_files": 450,
+        "in_fragment_files": 447,
+        "out_of_fragment_files": ["s1-g1-016.ofn", "s1-g1-041.ofn", "s1-g1-080.ofn"],
+        "hermit_refs": 450,
+        "base_tc0_complete": 426,
+        "base_tc1_complete": 436,
+        "base_tc1_panics": 11,
+        "cand_tc1_complete": 447,
+        "cand_tc1_panics": 0,
+        "cand_tc1_hermit_exact": 446,
+        "cand_tc1_hermit_mismatch_files": ["s2-g2-150.ofn"],
+        "base_tc1_worse_vs_tc0_count": 11,
+        "cand_tc1_worse_vs_tc0_count": 1,
+        "cand_tc1_worse_vs_tc0_files": ["s2-g2-089.ofn"],
+        "recovered_base_tc1_panics_all_hermit_exact": [
+          "s1-g1-017.ofn",
+          "s1-g1-109.ofn",
+          "s1-g1-119.ofn",
+          "s2-g2-020.ofn",
+          "s2-g2-025.ofn",
+          "s2-g2-030.ofn",
+          "s2-g2-062.ofn",
+          "s2-g2-087.ofn",
+          "s2-g2-121.ofn",
+          "s2-g2-187.ofn",
+          "s2-g2-206.ofn"
+        ]
+      },
+      "gen_4t": {
+        "total_files": 450,
+        "in_fragment_files": 447,
+        "out_of_fragment_files": ["s1-g1-016.ofn", "s1-g1-041.ofn", "s1-g1-080.ofn"],
+        "hermit_refs": 450,
+        "base_tc0_complete": 426,
+        "base_tc1_complete": 436,
+        "base_tc1_panics": 11,
+        "cand_tc1_complete": 447,
+        "cand_tc1_panics": 0,
+        "cand_tc1_hermit_exact": 446,
+        "cand_tc1_hermit_mismatch_files": ["s2-g2-150.ofn"],
+        "base_tc1_worse_vs_tc0_count": 10,
+        "cand_tc1_worse_vs_tc0_count": 1,
+        "cand_tc1_worse_vs_tc0_files": ["s2-g2-089.ofn"],
+        "recovered_base_tc1_panics_all_hermit_exact": [
+          "s1-g1-017.ofn",
+          "s1-g1-109.ofn",
+          "s1-g1-119.ofn",
+          "s2-g2-020.ofn",
+          "s2-g2-025.ofn",
+          "s2-g2-030.ofn",
+          "s2-g2-062.ofn",
+          "s2-g2-087.ofn",
+          "s2-g2-121.ofn",
+          "s2-g2-187.ofn",
+          "s2-g2-206.ofn"
+        ]
+      },
+      "shoi_1t": {
+        "total_files": 50,
+        "hermit_refs": 50,
+        "cand_tc1_complete": 50,
+        "cand_tc1_hermit_exact": 50
+      },
+      "shoi_4t": {
+        "total_files": 50,
+        "hermit_refs": 50,
+        "cand_tc1_complete": 50,
+        "cand_tc1_hermit_exact": 50
+      },
+      "fam_dl1061_1t": {
+        "total_files": 76,
+        "hermit_refs": 76,
+        "cand_tc1_complete": 76,
+        "cand_tc1_hermit_exact": 76
+      },
+      "fam_dl1061_4t": {
+        "total_files": 76,
+        "hermit_refs": 76,
+        "cand_tc1_complete": 76,
+        "cand_tc1_hermit_exact": 76
+      }
+    },
+    "s2_g2_150_parity": {
+      "1t_tax_sha256_base_tc0": "2547d48c7bc2d51f216240f24014faa6b4fbcdb0c4333e2ee4bf1f0993b50aaf",
+      "1t_tax_sha256_cand_tc0": "2547d48c7bc2d51f216240f24014faa6b4fbcdb0c4333e2ee4bf1f0993b50aaf",
+      "1t_tax_sha256_cand_tc1": "2547d48c7bc2d51f216240f24014faa6b4fbcdb0c4333e2ee4bf1f0993b50aaf",
+      "4t_tax_sha256_base_tc0": "2547d48c7bc2d51f216240f24014faa6b4fbcdb0c4333e2ee4bf1f0993b50aaf",
+      "4t_tax_sha256_cand_tc0": "2547d48c7bc2d51f216240f24014faa6b4fbcdb0c4333e2ee4bf1f0993b50aaf",
+      "4t_tax_sha256_cand_tc1": "2547d48c7bc2d51f216240f24014faa6b4fbcdb0c4333e2ee4bf1f0993b50aaf",
+      "same_normalized_taxonomy": true,
+      "same_raw_taxonomy_bytes": true
+    }
+  }
+}

@@ -363,35 +363,42 @@ The case work includes the original probe, the terminal leaves and all merge and
 equality-split restarts.
 
 Item 1500 re-measured the universal-property route on Boat `bx_eedvgwb6` (8 vCPU,
-15 GiB RAM, Rust 1.99.1, Boxington 1.29.1) against base `99691a71` with the same
-rooted switches and 524,288 conclusion cap. Boat timings are approximate working
-medians over five interleaved runs per arm and do not replace quiet Intel measurements.
+15 GiB RAM, Rust 1.99.1, Boxington 1.29.1) comparing candidate `crates` tree `dd11a426`
+against base `99691a71` with the same rooted switches and 524,288 conclusion cap, as
+recorded in the [run record](runs/2026-11-29-universal-probes-boat/record.json) and its
+archived raw rows. Boat timings are approximate working medians over five interleaved runs
+per arm and do not replace quiet Intel measurements.
 
 | Fixture | Schedule | Existing path (`tc=0`) | Base `99691a71` (`tc=1`) | Item 1500 (`tc=1`) | HermiT parity |
 |---|---|---:|---:|---:|---|
-| `s1-g1-049` | 1T | 72,401 (135.64 ms) | 311,066 (369.88 ms) | 72,401 (149.91 ms) | Exact |
-| `s1-g1-049` | 4T eager | 76,149 (152.54 ms) | 322,000 (380.85 ms) | 76,149 (164.88 ms) | Exact |
-| `s2-g2-153` | 1T | 276,809 (399.33 ms) | 434,215 (564.70 ms) | 271,362 (395.47 ms) | Exact |
-| `s2-g2-153` | 4T eager | 277,470 (404.67 ms) | 435,324 (590.39 ms) | 272,112 (406.71 ms) | Exact |
-| `s2-g2-156` | 1T | 17,481 (44.06 ms) | 265,554 (354.28 ms) | 17,481 (30.77 ms) | Exact |
-| `s2-g2-156` | 4T eager | 18,153 (33.03 ms) | 278,562 (386.14 ms) | 18,153 (32.40 ms) | Exact |
-| `s2-g2-209` | 1T | 16,203 (38.56 ms) | 16,203 (52.92 ms) | 16,203 (51.91 ms) | Exact |
-| `s2-g2-209` | 4T eager | 16,359 (51.33 ms) | 16,359 (48.65 ms) | 16,359 (39.14 ms) | Exact |
-| `s2-g2-209` (`probe=8192`) | 1T | 18,459 (52.03 ms) | 90,243 (111.66 ms) | 18,459 (52.03 ms) | Exact |
-| `s2-g2-299` | 1T | 33,507 (68.48 ms) | 79,456 (84.28 ms) | 33,507 (66.51 ms) | Exact |
-| `s2-g2-299` | 4T eager | 33,507 (67.79 ms) | 79,541 (106.90 ms) | 33,507 (67.27 ms) | Exact |
+| `s1-g1-049` | 1T | 72,401 (148.35 ms) | 311,066 (357.33 ms) | 72,401 (133.25 ms) | Exact |
+| `s1-g1-049` | 4T eager | 76,149 (125.07 ms) | 322,000 (370.45 ms) | 76,149 (124.36 ms) | Exact |
+| `s2-g2-153` | 1T | 276,809 (396.36 ms) | 434,215 (574.92 ms) | 271,362 (373.66 ms) | Exact |
+| `s2-g2-153` | 4T eager | 277,470 (392.70 ms) | 435,324 (574.22 ms) | 272,112 (391.71 ms) | Exact |
+| `s2-g2-156` | 1T | 17,481 (42.00 ms) | 265,554 (371.09 ms) | 17,481 (46.73 ms) | Exact |
+| `s2-g2-156` | 4T eager | 18,153 (40.64 ms) | 278,562 (383.01 ms) | 18,153 (32.53 ms) | Exact |
+| `s2-g2-209` | 1T | 16,203 (43.08 ms) | 16,203 (36.01 ms) | 16,203 (37.35 ms) | Exact |
+| `s2-g2-209` | 4T eager | 16,359 (36.43 ms) | 16,359 (52.10 ms) | 16,359 (37.64 ms) | Exact |
+| `s2-g2-209` (`probe=8192`) | 1T | 18,459 (52.17 ms) | 90,243 (108.03 ms) | 18,459 (29.69 ms) | Exact |
+| `s2-g2-299` | 1T | 33,507 (52.89 ms) | 79,456 (78.53 ms) | 33,507 (53.94 ms) | Exact |
+| `s2-g2-299` | 4T eager | 33,507 (38.88 ms) | 79,541 (79.05 ms) | 33,507 (66.14 ms) | Exact |
 
-Across the full public suites on both one thread and four eager threads, item 1500
-completes all 36 work-bound targets with exact HermiT taxonomies (peak 448,540 conclusions
-on one thread and 431,668 on four, while fixing four restart-guard panics present in
-`99691a71` with `tc=1`), all 447 in-fragment generated files (446 exact HermiT matches plus
-the pre-existing `s2-g2-150` difference, matching `tc=0` bytes, while fixing 11 panics in
-`99691a71`), all 50 `shoi` fixtures and all 76 `dl1061` fixtures. Inputs exceeding `tc=0`
-conclusions drop from 11 on one thread and 10 on four to one (`s2-g2-089` at 292,131
-against 253,110). Inputs that still require universal-property splitting pay the deeper
-probe (`s2-g2-142` moves from 366,659 to 448,540 on one thread, `s2-g2-127` from 351,005
-to 404,789 and `s2-g2-275` from 299,264 to 417,143); roadmap item 1715 follows those
-remaining probe costs. The
+Tallied across every file in the full public suites on both one thread and four eager
+threads without filtering on baseline exit status, every file carries a HermiT 1.4.5.519
+reference (612 of 612). Candidate `dd11a426` completes all 36 work-bound targets with
+exact HermiT taxonomies (peak 448,540 conclusions on one thread and 431,668 on four,
+recovering all four baseline `tc=1` panics `s2-g2-020`, `s2-g2-030`, `s2-g2-121` and
+`s2-g2-187` with exact HermiT parity), all 447 in-fragment generated files out of 450
+(446 exact HermiT matches plus the pre-existing `s2-g2-150` difference, which matches
+`tc=0` in both normalized taxonomy and raw taxonomy file bytes `sha256:2547d48c`, while
+recovering all 11 baseline `tc=1` panics with exact HermiT parity and leaving only the
+three out-of-fragment files `s1-g1-016`, `s1-g1-041` and `s1-g1-080` incomplete), all 50
+`shoi` fixtures and all 76 `dl1061` fixtures with exact HermiT parity. Inputs exceeding
+`tc=0` conclusions drop from 11 on one thread and 10 on four to one (`s2-g2-089` at
+292,131 against 253,110). Inputs that still require universal-property splitting pay the
+deeper probe (`s2-g2-142` moves from 366,659 to 448,540 on one thread, `s2-g2-127` from
+351,005 to 404,789 and `s2-g2-275` from 299,264 to 417,143); roadmap item 1715 follows
+those remaining probe costs. The
 [classification spec](../../specs/F24-owl-classification/SPEC.md#item-1405-cases-over-the-universal-property)
 describes the ontology transformations, probe thresholds and shared cap.
 

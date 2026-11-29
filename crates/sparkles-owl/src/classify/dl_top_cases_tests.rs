@@ -415,6 +415,72 @@ fn tautological_top_axioms_fold_before_goal_collection() {
             .unwrap()
             .is_none()
     );
+
+    // Cardinality restrictions inside short-circuited ObjectUnionOf / ObjectIntersectionOf
+    // still decline the planner (Neon P2-2).
+    let card_union = parse(
+        "Declaration(NamedIndividual(:a0))
+         SubClassOf(:C0 ObjectUnionOf(ObjectHasValue(owl:topObjectProperty :a0)
+                                      ObjectMinCardinality(2 :r :C0)))",
+    );
+    let card_union_refs: Vec<&AxiomKind> = card_union.iter().collect();
+    assert!(
+        dl_top_cases::Plan::prepare(&card_union_refs, &limits)
+            .unwrap()
+            .is_none()
+    );
+    let card_inter = parse(
+        "Declaration(NamedIndividual(:a0))
+         SubClassOf(ObjectIntersectionOf(ObjectComplementOf(ObjectHasValue(owl:topObjectProperty :a0))
+                                         ObjectMinCardinality(2 :r :C0))
+                    :C0)",
+    );
+    let card_inter_refs: Vec<&AxiomKind> = card_inter.iter().collect();
+    assert!(
+        dl_top_cases::Plan::prepare(&card_inter_refs, &limits)
+            .unwrap()
+            .is_none()
+    );
+
+    // ObjectHasSelf(owl:topObjectProperty) (direct and inverse), ObjectAllValuesFrom(top, ¬{a0}),
+    // and tautological ObjectPropertyDomain / ObjectPropertyRange fold before goal collection.
+    let extra_taut = parse(
+        "Declaration(NamedIndividual(:a0))
+         Declaration(Class(:C0))
+         Declaration(Class(:C2))
+         Declaration(ObjectProperty(:r))
+         SubClassOf(:C0 ObjectHasSelf(owl:topObjectProperty))
+         SubClassOf(:C0 ObjectHasSelf(ObjectInverseOf(owl:topObjectProperty)))
+         SubClassOf(ObjectAllValuesFrom(owl:topObjectProperty ObjectComplementOf(ObjectOneOf(:a0))) :C0)
+         ObjectPropertyDomain(:r ObjectHasValue(owl:topObjectProperty :a0))
+         ObjectPropertyRange(:r ObjectHasSelf(owl:topObjectProperty))
+         ClassAssertion(:C2 :a0)
+         ClassAssertion(ObjectSomeValuesFrom(owl:topObjectProperty :C2) :a0)",
+    );
+    let extra_refs: Vec<&AxiomKind> = extra_taut.iter().collect();
+    let extra_plan = dl_top_cases::Plan::prepare(&extra_refs, &limits)
+        .unwrap()
+        .expect("tautological self/all/domain/range plan stays eligible");
+    assert_eq!(extra_plan.depth(), 0);
+    assert_eq!(extra_plan.leaves(), 1);
+    let extra_branch = extra_plan
+        .branch(
+            &extra_refs,
+            &[NamedIndividual::new("urn:test:a0")],
+            &[Class::new("urn:test:C0"), Class::new("urn:test:C2")],
+            0,
+            &limits,
+        )
+        .unwrap();
+    assert!(
+        !extra_branch.iter().any(|a| matches!(
+            a.as_ref(),
+            AxiomKind::SubClassOf(..)
+                | AxiomKind::ObjectPropertyDomain(..)
+                | AxiomKind::ObjectPropertyRange(..)
+        )),
+        "tautological self, negated-nominal universal, domain, and range axioms must drop cleanly"
+    );
 }
 
 /// On s2-g2-156, the deeper universal-property probe lets the existing rooted path finish
@@ -683,13 +749,55 @@ fn single_case_sharing_and_subbranch_top_fallback_preserve_exact_answers() {
     ];
     dl_rules::with_shared_facts_override(true, || {
         with_split_knobs(Some(0), None, None, None, || {
+            use super::Tier;
+            use super::admission_test::{MergePhase, with_merge_probe};
+            use parking_lot::Mutex;
+            use std::sync::Arc;
+
             let mut kb = Classifier::new();
             kb.add(subbranch_doc.axioms.iter());
             let base = with_switch(false, || kb.classify(&limits).unwrap());
 
+            let restarts_seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+            let fallbacks = Arc::new(Mutex::new(Vec::<(usize, usize, usize)>::new()));
+            let leaf_events = Arc::new(Mutex::new(Vec::<(
+                usize,
+                bool,
+                bool,
+                Tier,
+                usize,
+                usize,
+                usize,
+            )>::new()));
+            let r_ev = restarts_seen.clone();
+            let f_ev = fallbacks.clone();
+            let l_ev = leaf_events.clone();
+
             let mut kt = Classifier::new();
             kt.add(subbranch_doc.axioms.iter());
-            let top = with_switch(true, || kt.classify(&limits).unwrap());
+            let top = with_merge_probe(
+                move |phase| match phase {
+                    MergePhase::MergeRestart { restarts } => r_ev.lock().push(restarts),
+                    MergePhase::TopFallback {
+                        depth,
+                        cases,
+                        neq_len,
+                    } => f_ev.lock().push((depth, cases, neq_len)),
+                    MergePhase::SplitLeafDone {
+                        depth,
+                        top_case,
+                        consistent,
+                        tier,
+                        work,
+                        spent,
+                        neq_len,
+                    } => l_ev
+                        .lock()
+                        .push((depth, top_case, consistent, tier, work, spent, neq_len)),
+                    _ => {}
+                },
+                || with_switch(true, || kt.classify(&limits).unwrap()),
+            );
 
             assert!(base.complete && top.complete);
             assert_eq!(base.consistent, top.consistent);
@@ -697,6 +805,62 @@ fn single_case_sharing_and_subbranch_top_fallback_preserve_exact_answers() {
                 top.stats.dl_rooted_splits >= 2,
                 "expected equality split plus sub-branch top-case fallback, got {}",
                 top.stats.dl_rooted_splits
+            );
+            assert!(
+                top.stats.dl_rooted_restarts >= 1,
+                "expected sibling merge restart before sub-branch fallback, got {}",
+                top.stats.dl_rooted_restarts
+            );
+            assert!(
+                !restarts_seen.lock().is_empty(),
+                "expected MergeRestart event in first child"
+            );
+            let fbs = fallbacks.lock().clone();
+            assert!(
+                fbs.iter()
+                    .any(|&(depth, cases, neq_len)| depth >= 1 && cases >= 2 && neq_len >= 1),
+                "expected sub-branch TopFallback at depth>=1 with cases>=2 and non-empty neq, got {fbs:?}"
+            );
+            let leaves = leaf_events.lock().clone();
+            assert_eq!(
+                leaves.len(),
+                top.stats.dl_rooted_leaves,
+                "every completed leaf must emit SplitLeafDone"
+            );
+            let sub_top_leaves: Vec<_> = leaves
+                .iter()
+                .copied()
+                .filter(|&(depth, top_case, ..)| depth >= 1 && top_case)
+                .collect();
+            assert!(
+                sub_top_leaves.len() >= 2,
+                "expected at least two sub-branch top_case leaves, got {sub_top_leaves:?}"
+            );
+            assert!(
+                sub_top_leaves
+                    .iter()
+                    .any(|&(_, _, _, _, _, _, neq_len)| neq_len >= 1),
+                "projected non-empty neq must reach the sub-branch top_case children of B_ne: {sub_top_leaves:?}"
+            );
+            // Every leaf spawned by the sub-branch fallback with non-empty neq must carry it.
+            let b_ne_top_leaves: Vec<_> = sub_top_leaves
+                .iter()
+                .copied()
+                .filter(|&(_, _, _, _, _, _, neq_len)| neq_len >= 1)
+                .collect();
+            assert!(
+                b_ne_top_leaves.len() >= 2,
+                "expected all sibling cases under B_ne to inherit non-empty neq, got {sub_top_leaves:?}"
+            );
+            let leaf_work_sum: usize = leaves.iter().map(|&(_, _, _, _, work, _, _)| work).sum();
+            assert_eq!(
+                leaf_work_sum, top.stats.dl_work,
+                "recorded dl_work must equal the sum of completed leaf work"
+            );
+            let final_prefix = leaves.last().expect("at least one leaf").5;
+            assert_eq!(
+                final_prefix, top.stats.dl_rooted_spent,
+                "recorded dl_rooted_spent must match the final prefix after sibling completion"
             );
             assert_eq!(
                 closed_subsumptions(&base.taxonomy, &sub_classes),
@@ -709,6 +873,706 @@ fn single_case_sharing_and_subbranch_top_fallback_preserve_exact_answers() {
                     "instances mismatch for {c:?}"
                 );
             }
+        });
+    });
+
+    // Part C: a multi-case universal-property plan where the first leaf triggers a rooted
+    // merge restart (`restarts >= 1`) and a sibling top-case leaf simplifies to pure Horn/EL
+    // (`tier != Tier::Disjunctive`) and completes cleanly after the restart.
+    let horn_after_restart_doc = ofn_read::parse(
+        "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+        Ontology(
+          Declaration(Class(:A))
+          Declaration(Class(:B))
+          Declaration(Class(:C))
+          Declaration(Class(:G))
+          Declaration(NamedIndividual(:a))
+          Declaration(NamedIndividual(:b))
+          Declaration(NamedIndividual(:c))
+          SubClassOf(:A ObjectUnionOf(ObjectOneOf(:b) :C ObjectSomeValuesFrom(owl:topObjectProperty :B)))
+          ClassAssertion(:A :a)
+          ClassAssertion(ObjectComplementOf(:C) :a)
+          SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :B) :G)
+          DifferentIndividuals(:b :c)
+        )",
+    )
+    .unwrap();
+    let har_classes = [
+        Class::new("urn:test:A"),
+        Class::new("urn:test:B"),
+        Class::new("urn:test:C"),
+        Class::new("urn:test:G"),
+    ];
+    let har_limits = Limits {
+        rooted_eq_split: false,
+        ..limits
+    };
+    dl_rules::with_shared_facts_override(true, || {
+        with_split_knobs(Some(0), None, None, None, || {
+            use super::Tier;
+            use super::admission_test::{MergePhase, with_merge_probe};
+            use parking_lot::Mutex;
+            use std::sync::Arc;
+
+            let mut kb = Classifier::new();
+            kb.add(horn_after_restart_doc.axioms.iter());
+            let base = with_switch(false, || kb.classify(&har_limits).unwrap());
+
+            let leaves_c = Arc::new(Mutex::new(Vec::<(
+                usize,
+                bool,
+                bool,
+                Tier,
+                usize,
+                usize,
+                usize,
+            )>::new()));
+            let lc = leaves_c.clone();
+            let mut kt = Classifier::new();
+            kt.add(horn_after_restart_doc.axioms.iter());
+            let top = with_merge_probe(
+                move |phase| {
+                    if let MergePhase::SplitLeafDone {
+                        depth,
+                        top_case,
+                        consistent,
+                        tier,
+                        work,
+                        spent,
+                        neq_len,
+                    } = phase
+                    {
+                        lc.lock()
+                            .push((depth, top_case, consistent, tier, work, spent, neq_len));
+                    }
+                },
+                || with_switch(true, || kt.classify(&har_limits).unwrap()),
+            );
+            assert!(base.complete && top.complete);
+            assert_eq!(base.consistent, top.consistent);
+            assert!(
+                top.stats.dl_rooted_restarts >= 1,
+                "expected merge restart in the first top-case leaf, got {}",
+                top.stats.dl_rooted_restarts
+            );
+            let lc = leaves_c.lock().clone();
+            assert!(
+                lc.iter()
+                    .any(|&(_, top_case, _, tier, _, _, _)| top_case && tier != Tier::Disjunctive),
+                "expected a completed non-rooted (Horn/EL) top_case leaf after sibling merge restart, got {lc:?}"
+            );
+            assert_eq!(
+                closed_subsumptions(&base.taxonomy, &har_classes),
+                closed_subsumptions(&top.taxonomy, &har_classes)
+            );
+            for c in &har_classes {
+                assert_eq!(
+                    kb.describe(c).unwrap().instances,
+                    kt.describe(c).unwrap().instances,
+                    "instances mismatch for {c:?}"
+                );
+            }
+        });
+    });
+}
+
+/// Neon P1-1 fail-first regression: on a forked `B_eq` `top_case` leaf, a `dl_reduce`
+/// decline or non-retained `Plan::Ready` fallback must abort with `split_ineligible`
+/// instead of clearing `self.merge` / `self.canon_want`, setting `self.merge_disabled`,
+/// and answering Horn/EL without the branch equality.
+#[test]
+fn forked_top_case_dl_reduce_decline_and_non_retained_never_drop_branch_equality() {
+    use super::admission_test::{MergePhase, PlanKind, with_merge_probe};
+    use super::{AttemptProvenance, Saturation, SplitBranchCfg};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let a = NamedIndividual::new("urn:test:a");
+    let b = NamedIndividual::new("urn:test:b");
+
+    // Part A: pure Horn leaf with HasKey and a clash only under `a == b`. When `dl_reduce`
+    // declines under a tight budget, `run` must abort via `split_ineligible` rather than
+    // clearing `merge`/`canon_want` and reporting the leaf consistent.
+    let horn_key = parse(
+        "HasKey(:K (:r) ())
+         ClassAssertion(:P :a)
+         ClassAssertion(:Q :b)
+         DisjointClasses(:P :Q)",
+    );
+    let horn_refs: Vec<_> = horn_key.iter().collect();
+    let mut sat = Saturation::new();
+    sat.merge.union_named(&a, &b, 0, &mut |_| true).unwrap();
+    sat.merge
+        .build_canon(0, &Limits::default(), &mut |_| true)
+        .ok()
+        .expect("build_canon");
+    sat.split_cfg = Some(SplitBranchCfg {
+        mode: dl_rules::SplitMode::Disabled,
+        probe: 0,
+        top_probe: 0,
+        top_probe_total: false,
+        epoch: 1,
+        forked: true,
+        top_case: true,
+        orig_individuals: Arc::default(),
+        neq: Vec::new(),
+    });
+    let in_plan = Arc::new(AtomicBool::new(false));
+    let in_plan_charge = in_plan.clone();
+    let in_plan_probe = in_plan.clone();
+    let outcome = Arc::new(parking_lot::Mutex::new(None));
+    let outcome_probe = outcome.clone();
+    let limits = Limits {
+        rooted: true,
+        rooted_merge: true,
+        rooted_eq_split: true,
+        threads: 1,
+        charge: Some(Arc::new(move |_| !in_plan_charge.load(Ordering::Acquire))),
+        ..Limits::default()
+    };
+    let result = with_merge_probe(
+        move |phase| match phase {
+            MergePhase::PlanStart { .. } => in_plan_probe.store(true, Ordering::Release),
+            MergePhase::PlanDone { outcome, .. } => {
+                in_plan_probe.store(false, Ordering::Release);
+                *outcome_probe.lock() = Some(outcome);
+            }
+            _ => {}
+        },
+        || {
+            sat.run(
+                &horn_refs,
+                None,
+                0,
+                &limits,
+                &Arc::new(AtomicUsize::new(0)),
+                &mut 0,
+                false,
+                AttemptProvenance::Ineligible,
+            )
+        },
+    );
+    assert_eq!(*outcome.lock(), Some(PlanKind::Declined));
+    assert!(
+        matches!(result, Err(Error::Memory { .. })),
+        "forked top_case leaf must abort on dl_reduce decline instead of returning {result:?}"
+    );
+    assert!(sat.split_ineligible);
+    assert!(
+        !sat.merge_disabled,
+        "forked top_case decline must not leak merge_disabled across sibling branches"
+    );
+
+    // Part B: non-retained `Plan::Ready` fallback (`horn_share` when `counting == false`) on
+    // a forked `B_eq` `top_case` leaf must likewise abort via `split_ineligible` without
+    // clearing `merge`/`canon_want` or leaking `merge_disabled`.
+    let share_key = parse(
+        "HasKey(:K (:r) ())
+         FunctionalObjectProperty(:f)
+         SubClassOf(:A ObjectUnionOf(:B :C))
+         ClassAssertion(:A :a)
+         ClassAssertion(:P :a)
+         ClassAssertion(:Q :b)
+         DisjointClasses(:P :Q)",
+    );
+    let share_refs: Vec<_> = share_key.iter().collect();
+    let mut sat2 = Saturation::new();
+    sat2.merge.union_named(&a, &b, 0, &mut |_| true).unwrap();
+    sat2.merge
+        .build_canon(0, &Limits::default(), &mut |_| true)
+        .ok()
+        .expect("build_canon");
+    sat2.split_cfg = Some(SplitBranchCfg {
+        mode: dl_rules::SplitMode::Disabled,
+        probe: 0,
+        top_probe: 0,
+        top_probe_total: false,
+        epoch: 1,
+        forked: true,
+        top_case: true,
+        orig_individuals: Arc::default(),
+        neq: Vec::new(),
+    });
+    let outcome2 = Arc::new(parking_lot::Mutex::new(None));
+    let outcome2_probe = outcome2.clone();
+    let limits2 = Limits {
+        rooted: true,
+        rooted_merge: true,
+        rooted_eq_split: true,
+        counting: false,
+        threads: 1,
+        ..Limits::default()
+    };
+    let result2 = with_merge_probe(
+        move |phase| {
+            if let MergePhase::PlanDone { outcome, .. } = phase {
+                *outcome2_probe.lock() = Some(outcome);
+            }
+        },
+        || {
+            sat2.run(
+                &share_refs,
+                None,
+                0,
+                &limits2,
+                &Arc::new(AtomicUsize::new(0)),
+                &mut 0,
+                false,
+                AttemptProvenance::Ineligible,
+            )
+        },
+    );
+    assert_eq!(*outcome2.lock(), Some(PlanKind::Ready));
+    assert!(
+        matches!(result2, Err(Error::Memory { .. })),
+        "forked top_case leaf must abort on non-retained Plan::Ready instead of returning {result2:?}"
+    );
+    assert!(sat2.split_ineligible);
+    assert!(
+        !sat2.merge_disabled,
+        "forked top_case non-retained fallback must not leak merge_disabled"
+    );
+
+    // Part C: end-to-end classification through `Saturation::classify` where a root named
+    // equality split shares a single-case `top_case` onto `B_eq` containing `HasKey` and
+    // `dl_reduce` declines on `B_eq`. The driver must abort via `SplitExcludedAbort`
+    // rather than letting `B_eq` drop `a == b` and answer as consistent in EL/Horn.
+    let e2e = parse(
+        "Declaration(Class(:Z))
+         Declaration(Class(:G))
+         Declaration(Class(:K))
+         Declaration(Class(:P))
+         Declaration(Class(:Q))
+         Declaration(ObjectProperty(:r))
+         Declaration(NamedIndividual(:a))
+         Declaration(NamedIndividual(:b))
+         Declaration(NamedIndividual(:c))
+         Declaration(NamedIndividual(:z))
+         ClassAssertion(:Z :z)
+         ClassAssertion(ObjectSomeValuesFrom(owl:topObjectProperty :Z) :a)
+         SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :Z) :G)
+         ClassAssertion(ObjectOneOf(:b :c) :a)
+         HasKey(:K (:r) ())
+         ClassAssertion(:P :a)
+         ClassAssertion(:Q :b)
+         DisjointClasses(:P :Q)",
+    );
+    let e2e_refs: Vec<_> = e2e.iter().collect();
+    let saw_fork = Arc::new(AtomicBool::new(false));
+    let saw_fork_probe = saw_fork.clone();
+    let in_child_plan = Arc::new(AtomicBool::new(false));
+    let in_child_plan_probe = in_child_plan.clone();
+    let in_child_plan_charge = in_child_plan.clone();
+    let saw_excluded_abort = Arc::new(AtomicBool::new(false));
+    let saw_excluded_abort_probe = saw_excluded_abort.clone();
+    let e2e_lim = Limits {
+        rooted: true,
+        rooted_merge: true,
+        rooted_eq_split: true,
+        threads: 1,
+        charge: Some(Arc::new(move |_| {
+            !in_child_plan_charge.load(Ordering::Acquire)
+        })),
+        ..Limits::default()
+    };
+    let mut sat3 = Saturation::new();
+    let _e2e_res = with_merge_probe(
+        move |phase| match phase {
+            MergePhase::SplitFork { .. } => saw_fork_probe.store(true, Ordering::Release),
+            MergePhase::PlanStart { .. } if saw_fork_probe.load(Ordering::Acquire) => {
+                in_child_plan_probe.store(true, Ordering::Release);
+            }
+            MergePhase::PlanDone { .. } => {
+                in_child_plan_probe.store(false, Ordering::Release);
+            }
+            MergePhase::SplitExcludedAbort { .. } => {
+                saw_excluded_abort_probe.store(true, Ordering::Release);
+            }
+            _ => {}
+        },
+        || {
+            with_top_cases(|| {
+                with_split_knobs(Some(0), None, None, None, || {
+                    sat3.classify(&e2e_refs, None, &e2e_lim)
+                })
+            })
+        },
+    );
+    assert!(
+        saw_fork.load(Ordering::Acquire),
+        "e2e fixture must take a named equality split with single-case top sharing"
+    );
+    assert!(
+        saw_excluded_abort.load(Ordering::Acquire),
+        "e2e forked top_case dl_reduce decline must trigger SplitExcludedAbort"
+    );
+}
+
+/// Sol P2-1 / Neon P2-1 fail-first regression: `SplitChoice::TopProperty` must debit
+/// `excluded_copy_bytes(&self.excluded)` into the split ledger after `self.reset_empty()`,
+/// so a tight `max_memory` cap refuses the top-property fork before cloning child state.
+#[test]
+fn top_property_handoff_charges_retained_exclusions_before_cloning() {
+    use super::Saturation;
+    use super::admission_test::{MergePhase, SplitAllocSite, with_merge_probe};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let pad = "e".repeat(32 * 1024);
+    let body = format!(
+        "{HORN_LEAF}\nFunctionalObjectProperty(:r_{pad})\nSubObjectPropertyOf(ObjectPropertyChain(:s :s) :r_{pad})"
+    );
+    let axioms = parse(&body);
+    let refs: Vec<&AxiomKind> = axioms.iter().collect();
+    let base_lim = Limits {
+        threads: 1,
+        counting: false,
+        tierd_data: false,
+        rooted: true,
+        rooted_merge: true,
+        rooted_eq_split: false,
+        ..Limits::default()
+    };
+
+    // Confirm the planner accepts this fixture and compute its exact scratch allowance.
+    let scratch = dl_top_cases::Plan::prepare(&refs, &base_lim)
+        .unwrap()
+        .expect("plan must accept non-simple functional role with no_top_uses")
+        .scratch();
+
+    // First run unconstrained to confirm `self.excluded` (> 32 KiB) is debited at TopHandoff.
+    let handoff_prop = Arc::new(AtomicUsize::new(0));
+    let handoff_prop_probe = handoff_prop.clone();
+    let mut sat_meas = Saturation::new();
+    let out_meas = with_merge_probe(
+        move |phase| {
+            if let MergePhase::SplitAlloc {
+                site: SplitAllocSite::TopHandoff,
+                proposed,
+                admitted: true,
+            } = phase
+            {
+                handoff_prop_probe.fetch_max(proposed, Ordering::AcqRel);
+            }
+        },
+        || {
+            with_top_cases(|| {
+                with_split_knobs(Some(0), None, None, None, || {
+                    sat_meas.classify(&refs, None, &base_lim).unwrap()
+                })
+            })
+        },
+    );
+    assert!(!out_meas.complete);
+    assert!(!sat_meas.excluded().is_empty());
+    let excl_bytes = super::excluded_copy_bytes(&sat_meas.excluded);
+    assert!(
+        excl_bytes > 32 * 1024,
+        "expected > 32 KiB retained exclusion, got {excl_bytes}"
+    );
+    assert!(
+        handoff_prop.load(Ordering::Acquire) >= excl_bytes,
+        "TopProperty TopHandoff proposed ({}) must include live self.excluded ({excl_bytes})",
+        handoff_prop.load(Ordering::Acquire)
+    );
+
+    // Cap `max_memory` at `scratch + excl_bytes / 2`. During the root probe, peak memory is
+    // well below `scratch`, so the probe reaches `STOP_SPLIT`. At `TopProperty`, outer ledger
+    // bytes without `self.excluded` are only a few KiB, so omitting `self.excluded` admits
+    // `scratch` and clones child frames, whereas debiting `self.excluded` refuses BEFORE any
+    // child frame starts.
+    let cap = scratch + excl_bytes / 2;
+    let after_stop = Arc::new(AtomicBool::new(false));
+    let after_stop_probe = after_stop.clone();
+    let post_stop_plans = Arc::new(AtomicUsize::new(0));
+    let post_stop_plans_probe = post_stop_plans.clone();
+    let capped_lim = Limits {
+        max_memory: Some(cap),
+        ..base_lim
+    };
+    let mut sat_cap = Saturation::new();
+    let out_cap = with_merge_probe(
+        move |phase| match phase {
+            MergePhase::SatStop { stop, .. } if stop == super::saturate::STOP_SPLIT => {
+                after_stop_probe.store(true, Ordering::Release);
+            }
+            MergePhase::PlanStart { .. } if after_stop_probe.load(Ordering::Acquire) => {
+                post_stop_plans_probe.fetch_add(1, Ordering::AcqRel);
+            }
+            _ => {}
+        },
+        || {
+            with_top_cases(|| {
+                with_split_knobs(Some(0), None, None, None, || {
+                    sat_cap.classify(&refs, None, &capped_lim)
+                })
+            })
+        },
+    );
+    assert!(
+        after_stop.load(Ordering::Acquire),
+        "fixture must reach STOP_SPLIT (TopProperty)"
+    );
+    match out_cap {
+        Err(Error::Memory { .. }) => {}
+        Ok(out) => {
+            assert!(
+                out.stats.dl_over_budget && out.stats.outside_el.taken == 0 && !out.complete,
+                "tight max_memory during TopProperty handoff must refuse Tier D split (dl_over_budget=true), got {out:?}"
+            );
+        }
+        Err(other) => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(
+        post_stop_plans.load(Ordering::Acquire),
+        0,
+        "TopProperty must refuse BEFORE cloning children and starting any child run"
+    );
+}
+
+/// Neon P2-2 & P3-2 regressions: tight-budget `Error::Memory` refusal in `clone_split_neq`
+/// and single-case hub-free sharing, plus caching of single-case range-membership checks.
+#[test]
+fn tight_budget_refuses_clone_split_neq_and_single_case_sharing() {
+    use super::admission_test::{MergePhase, SplitAllocSite, with_merge_probe};
+    use super::{Saturation, SplitLedger, clone_split_neq};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Part A: `clone_split_neq` pre-admits exact byte cost and refuses cleanly under tight cap.
+    let pair = vec![(
+        NamedIndividual::new("urn:test:a"),
+        NamedIndividual::new("urn:test:b"),
+    )];
+    let exact_est = std::mem::size_of::<(NamedIndividual, NamedIndividual)>()
+        + pair[0].0.as_str().len()
+        + pair[0].1.as_str().len();
+    let tight_lim = Limits {
+        max_memory: Some(exact_est - 1),
+        ..Limits::default()
+    };
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let ledger = SplitLedger {
+        held_base: 0,
+        live: AtomicUsize::new(0),
+        canon: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        admitted: &admitted,
+        limits: &tight_lim,
+        lock: parking_lot::Mutex::new(()),
+    };
+    let saw_refused = Arc::new(AtomicBool::new(false));
+    let saw_refused_probe = saw_refused.clone();
+    let cloned = with_merge_probe(
+        move |phase| {
+            if matches!(
+                phase,
+                MergePhase::SplitAlloc {
+                    site: SplitAllocSite::TopCloneNeq,
+                    admitted: false,
+                    ..
+                }
+            ) {
+                saw_refused_probe.store(true, Ordering::Release);
+            }
+        },
+        || clone_split_neq(&pair, &ledger),
+    );
+    assert!(
+        cloned.is_err(),
+        "clone_split_neq must refuse when max_memory is below exact byte cost"
+    );
+    assert!(saw_refused.load(Ordering::Acquire));
+
+    // Also verify end-to-end sub-branch TopProperty fallback hits `TopCloneNeq` with non-empty neq.
+    let subbranch_axioms = parse(
+        "Declaration(Class(:A))
+         Declaration(Class(:B))
+         Declaration(Class(:G))
+         Declaration(Class(:M))
+         Declaration(NamedIndividual(:a))
+         Declaration(NamedIndividual(:b))
+         Declaration(NamedIndividual(:c))
+         Declaration(NamedIndividual(:d))
+         ClassAssertion(ObjectOneOf(:b :c) :a)
+         ClassAssertion(:M :a)
+         SubClassOf(ObjectIntersectionOf(:M ObjectOneOf(:b)) ObjectOneOf(:d))
+         SubClassOf(:A ObjectUnionOf(ObjectOneOf(:a) :B))
+         SubClassOf(:A ObjectSomeValuesFrom(owl:topObjectProperty :B))
+         SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :B) :G)
+         ClassAssertion(:A :a)",
+    );
+    let sub_refs: Vec<_> = subbranch_axioms.iter().collect();
+    let saw_clone_neq = Arc::new(AtomicUsize::new(0));
+    let saw_clone_neq_probe = saw_clone_neq.clone();
+    let sub_lim = Limits {
+        threads: 1,
+        rooted: true,
+        rooted_merge: true,
+        rooted_eq_split: true,
+        dl_work: Some(524_288),
+        ..Limits::default()
+    };
+    dl_rules::with_shared_facts_override(true, || {
+        with_split_knobs(Some(0), None, None, None, || {
+            let mut sat = Saturation::new();
+            let out = with_merge_probe(
+                move |phase| {
+                    if let MergePhase::SplitAlloc {
+                        site: SplitAllocSite::TopCloneNeq,
+                        proposed,
+                        admitted: true,
+                    } = phase
+                    {
+                        saw_clone_neq_probe.fetch_max(proposed, Ordering::AcqRel);
+                    }
+                },
+                || with_top_cases(|| sat.classify(&sub_refs, None, &sub_lim).unwrap()),
+            );
+            assert!(out.complete);
+            assert!(
+                saw_clone_neq.load(Ordering::Acquire) > 0,
+                "sub-branch TopProperty fallback must pre-admit non-empty neq via TopCloneNeq"
+            );
+        });
+    });
+
+    // Part B: tight-budget `Error::Memory` refusal in single-case hub-free sharing.
+    let single_axioms = parse(
+        "Declaration(Class(:A))
+         Declaration(Class(:B))
+         Declaration(Class(:C))
+         Declaration(Class(:G))
+         Declaration(NamedIndividual(:a))
+         Declaration(NamedIndividual(:b))
+         Declaration(NamedIndividual(:c))
+         ClassAssertion(:B :b)
+         ClassAssertion(ObjectOneOf(:b :c) :a)
+         ClassAssertion(ObjectSomeValuesFrom(owl:topObjectProperty :B) :a)
+         SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :B) :G)
+         SubClassOf(:A ObjectUnionOf(ObjectOneOf(:b) ObjectOneOf(:c)))
+         SubClassOf(ObjectIntersectionOf(:A :B) :C)",
+    );
+    let single_refs: Vec<_> = single_axioms.iter().collect();
+    let single_proposed = Arc::new(AtomicUsize::new(0));
+    let single_proposed_probe = single_proposed.clone();
+    dl_rules::with_shared_facts_override(true, || {
+        with_split_knobs(Some(0), None, None, None, || {
+            let mut sat = Saturation::new();
+            let out = with_merge_probe(
+                move |phase| {
+                    if let MergePhase::SplitAlloc {
+                        site: SplitAllocSite::TopSingleCaseScratch,
+                        proposed,
+                        admitted: true,
+                    } = phase
+                    {
+                        single_proposed_probe.fetch_max(proposed, Ordering::AcqRel);
+                    }
+                },
+                || with_top_cases(|| sat.classify(&single_refs, None, &sub_lim).unwrap()),
+            );
+            assert!(out.complete);
+            let prop = single_proposed.load(Ordering::Acquire);
+            assert!(prop > 0, "expected TopSingleCaseScratch admission");
+
+            let refused = Arc::new(AtomicBool::new(false));
+            let refused_probe = refused.clone();
+            let capped = Limits {
+                max_memory: Some(prop - 1),
+                ..sub_lim.clone()
+            };
+            let mut sat_cap = Saturation::new();
+            let res = with_merge_probe(
+                move |phase| {
+                    if matches!(
+                        phase,
+                        MergePhase::SplitAlloc {
+                            site: SplitAllocSite::TopSingleCaseScratch,
+                            admitted: false,
+                            ..
+                        }
+                    ) {
+                        refused_probe.store(true, Ordering::Release);
+                    }
+                },
+                || with_top_cases(|| sat_cap.classify(&single_refs, None, &capped)),
+            );
+            match res {
+                Err(Error::Memory { .. }) => {}
+                Ok(out) => {
+                    assert!(
+                        out.stats.dl_over_budget
+                            && out.stats.outside_el.taken == 0
+                            && !out.complete,
+                        "single-case sharing under max_memory={} must refuse Tier D split, got {out:?}",
+                        prop - 1
+                    );
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+            assert!(
+                refused.load(Ordering::Acquire),
+                "refusal must occur at TopSingleCaseScratch"
+            );
+        });
+    });
+
+    // Part C (Neon P3-2): when `plan.leaves() == 1` has range-membership splits (`members > 1`),
+    // single-case hub-free eligibility is cached so repeated equality splits do not recompute it.
+    let multi_member_axioms = parse(
+        "Declaration(Class(:C))
+         Declaration(Class(:S))
+         Declaration(Class(:D))
+         Declaration(Class(:B))
+         Declaration(ObjectProperty(:r0))
+         Declaration(NamedIndividual(:a))
+         Declaration(NamedIndividual(:b))
+         Declaration(NamedIndividual(:c))
+         Declaration(NamedIndividual(:d))
+         SubClassOf(owl:Thing ObjectAllValuesFrom(:r0 :C))
+         SubClassOf(:C ObjectOneOf(:a))
+         SubClassOf(ObjectAllValuesFrom(:r0 :S) :D)
+         ClassAssertion(:B :a)
+         ClassAssertion(ObjectSomeValuesFrom(owl:topObjectProperty :B) :a)
+         ClassAssertion(ObjectOneOf(:a :b) :c)
+         ClassAssertion(ObjectOneOf(:a :b) :d)",
+    );
+    let mm_refs: Vec<_> = multi_member_axioms.iter().collect();
+    let mm_plan = dl_top_cases::Plan::prepare(&mm_refs, &sub_lim)
+        .unwrap()
+        .expect("plan eligible");
+    assert_eq!(mm_plan.leaves(), 1);
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checks_probe = checks.clone();
+    dl_rules::with_shared_facts_override(true, || {
+        with_split_knobs(Some(0), None, Some(2), Some(8), || {
+            let mut sat = Saturation::new();
+            let out = with_merge_probe(
+                move |phase| {
+                    if matches!(
+                        phase,
+                        MergePhase::SplitAlloc {
+                            site: SplitAllocSite::TopSingleCaseScratch,
+                            ..
+                        }
+                    ) {
+                        checks_probe.fetch_add(1, Ordering::AcqRel);
+                    }
+                },
+                || with_top_cases(|| sat.classify(&mm_refs, None, &sub_lim).unwrap()),
+            );
+            assert!(out.complete);
+            assert!(
+                out.stats.dl_rooted_splits >= 2,
+                "fixture must perform multiple equality splits, got {}",
+                out.stats.dl_rooted_splits
+            );
+            assert_eq!(
+                checks.load(Ordering::Acquire),
+                1,
+                "single-case range-membership check must be cached after the first equality split"
+            );
         });
     });
 }

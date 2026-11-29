@@ -9004,19 +9004,25 @@ partition and one shared work, deadline and memory ledger.
 First, the planner folds constant universal-property subexpressions (`ObjectHasValue` and
 `ObjectHasSelf` over `owl:topObjectProperty` as `owl:Thing`, together with boolean and
 quantifier identities) without heap allocation before collecting case goals, and drops
-tautological inclusions, class assertions, domains and ranges while still rejecting
-cardinalities and excess nesting depth and preserving repeated operands of
-`DisjointClasses`. On `s2-g2-153`, the tautological inclusion whose union holds
-`ObjectHasValue(owl:topObjectProperty :a1)` no longer creates a spurious split goal, so the
-plan collapses to one hub-free case.
+tautological inclusions, class assertions, domains and ranges while still rejecting object
+cardinality restrictions in scanned class expressions and excess nesting depth and
+preserving repeated operands of `DisjointClasses`. On `s2-g2-153`, the tautological
+inclusion whose union holds `ObjectHasValue(owl:topObjectProperty :a1)` no longer creates
+a spurious split goal, so the plan collapses to one hub-free case.
 
-Second, before any universal-property case split, the root probe continues to discover
-named equality split candidates (`SplitMode::ProbeOrTop`). When a live named equality
-candidate exists at the equality-split probe (16,384 by default), the classifier forks on
-that equality first. When no live equality candidate exists, the root probe waits until a
-deeper universal-property threshold of five times the equality probe (two times when the
-plan has a single case), capped at a quarter of the work bound, so inputs such as
-`s2-g2-156` and `s1-g1-049` finish without branching.
+Second, before any universal-property case split, when both equality splitting and
+universal-property fallback remain within their depth and leaf caps, the root probe
+continues to discover named equality split candidates (`SplitMode::ProbeOrTop`). When a
+live named equality candidate exists at the equality-split probe (16,384 by default), the
+classifier forks on that equality first. When no live equality candidate exists, the root
+probe waits until a deeper universal-property threshold. When the configured equality
+probe is zero, both the root and child universal-property thresholds are zero. When the
+equality probe is positive, the root threshold is five times the equality probe (two times
+when the plan has a single case), capped at a quarter of the work bound with a floor of
+the configured equality probe so an explicit low work bound cannot drop the universal
+threshold below the equality probe. Inputs such as `s2-g2-156` and `s1-g1-049` therefore
+finish without branching. When equality splitting is disabled or capped while
+universal-property fallback remains eligible, the branch runs in `SplitMode::TopOnProbe`.
 
 Third, when a named equality split fires on an ontology whose universal-property plan
 collapses to one hub-free case with no range-membership split, both equality children
@@ -9024,28 +9030,40 @@ inherit that single hub-free case immediately after projecting away the generate
 avoiding a second probe. On `s2-g2-153`, `s2-g2-133`, `s2-g2-155` and `s1-g1-065`, this
 reuses the equality split directly over the hub-free ontology.
 
-Fourth, when a multi-case plan takes a named equality split first, each equality child runs
-in `SplitMode::EagerPureOrTop`, taking eager pure equality splits immediately and falling
-back to universal-property cases at twice the equality probe (capped at an eighth of the
-work bound) if the child does not finish cheaply. Sub-branch universal-property expansion
+Fourth, when a multi-case plan takes a named equality split first and both equality
+splitting and universal-property fallback remain within their depth and leaf caps, an
+equality child runs in `SplitMode::EagerPureOrTop` when child eagerness is enabled, taking
+eager pure equality splits immediately and falling back to universal-property cases at
+twice the equality probe (capped at an eighth of the work bound with a floor of the
+configured equality probe when positive) if the child does not finish cheaply. When child
+eagerness is disabled or equality splitting is capped while universal-property fallback
+remains eligible, the child runs in `SplitMode::TopOnProbe` at that same child threshold.
+Sub-branch universal-property expansion debits any retained exclusions before cloning,
 projects the branch partition, remaps and clones the branch disequalities against the
 shared memory ledger, and permits completed Horn or OWL 2 EL leaves even after a merge
-restart in a sibling branch. This also resolves a restart guard panic that previously
-affected 11 generated inputs (including four of the 36 work-bound targets) when a Horn or
-OWL 2 EL universal-property leaf ran after a sibling merge restart.
+restart in a sibling branch. Forked universal-property leaves still abort through the
+split-ineligible path if key reduction declines or cannot be retained, so branch
+equalities are never dropped silently. This also resolves a restart guard panic that
+previously affected 11 generated inputs (including four of the 36 work-bound targets) when
+a Horn or OWL 2 EL universal-property leaf ran after a sibling merge restart.
 
-On Boat `bx_eedvgwb6` against `99691a71` with shared facts, constant merging, named
-equality splitting and known-atom pruning enabled, all 36 work-bound inputs complete with
-exact HermiT taxonomies on one thread and four eager threads (maximum 448,540 conclusions
-on one thread and 431,668 on four), all 447 in-fragment generated inputs complete (446
-matching HermiT plus the pre-existing `s2-g2-150` difference, which keeps identical
-taxonomy bytes to the existing path), and all 50 `shoi` and 76 `dl1061` fixtures match
-HermiT. On one thread, `s1-g1-049` falls from 311,066 to 72,401 conclusions, `s2-g2-153`
-from 434,215 to 271,362, `s2-g2-156` from 265,554 to 17,481 (278,562 to 18,153 on four
-threads), and `s2-g2-209` stays at 16,203 at the default probe and falls from 90,243 to
-18,459 at an 8,192 probe. Only `s2-g2-089` still uses more conclusions than the existing
-path (292,131 against 253,110), and inputs that still require universal-property cases pay
-the deeper initial probe; roadmap item 1715 follows those remaining probe costs.
+On Boat `bx_eedvgwb6` comparing candidate `crates` tree `dd11a426` against base `99691a71`
+with shared facts, constant merging, named equality splitting and known-atom pruning
+enabled (recorded in the
+[run record](../../benchmarks/el-classification/runs/2026-11-29-universal-probes-boat/record.json)),
+all 36 work-bound inputs complete with exact HermiT taxonomies on one thread and four
+eager threads (maximum 448,540 conclusions on one thread and 431,668 on four, including
+all four recovered baseline panics), all 447 in-fragment generated inputs out of 450
+complete (446 exact HermiT matches, including all 11 recovered baseline panics, plus the
+pre-existing `s2-g2-150` difference, which matches the existing `tc=0` path in both
+normalized taxonomy and raw taxonomy file bytes `sha256:2547d48c`), and all 50 `shoi` and
+76 `dl1061` fixtures match HermiT. On one thread, `s1-g1-049` falls from 311,066 to 72,401
+conclusions, `s2-g2-153` from 434,215 to 271,362, `s2-g2-156` from 265,554 to 17,481
+(278,562 to 18,153 on four threads), and `s2-g2-209` stays at 16,203 at the default probe
+and falls from 90,243 to 18,459 at an 8,192 probe. Only `s2-g2-089` still uses more
+conclusions than the existing path (292,131 against 253,110), and inputs that still
+require universal-property cases pay the deeper initial probe; roadmap item 1715 follows
+those remaining probe costs.
 
 ### Anonymous individuals and top-property inclusions
 
