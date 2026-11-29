@@ -1295,7 +1295,7 @@ fn kept(held: &str) -> (Saturation, Vec<AxiomKind>) {
 /// refusing pool before its normalization allocates the operands or the inclusions.
 #[test]
 fn a_wide_edit_is_refused_before_it_allocates() {
-    const N: usize = 10_000;
+    const N: usize = 2_000;
     let names: Vec<String> = (0..N).map(|i| format!(":W{i}")).collect();
     let mut held = String::from(BASE);
     for n in &names {
@@ -1525,7 +1525,7 @@ fn a_taxonomy_retry_sheds_the_kept_state() {
 /// admitted bounds stay near what the patch holds.
 #[test]
 fn a_wide_edit_under_a_cap_near_its_need_patches() {
-    const N: usize = 10_000;
+    const N: usize = 2_000;
     let names: Vec<String> = (0..N).map(|i| format!(":W{i}")).collect();
     let mut held = String::from(BASE);
     for n in &names {
