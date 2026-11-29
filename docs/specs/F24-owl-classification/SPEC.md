@@ -3420,6 +3420,25 @@ rules and messages, and both builds fail on the same two DL files. The
 [EL classification results](../../benchmarks/el-classification/RESULTS.md#allocations-of-the-index-stage)
 give the rounds.
 
+Items 722, 1224 and 1288 stabilize the one-thread code layout of the EL and Horn
+classifier and recover the small-cost regressions recorded against items 956 and 1269.
+`Rules::run_worker` separates the EL and Horn saturation workers from the disjunctive
+worker so disjunctive changes stay in ordinary `.text`. On Linux, the hot EL and Horn
+saturation functions live in a 4 KiB page-aligned `.text.sparkles_sat` section and the hot
+index functions in `.text.sparkles_idx`, keeping their addresses modulo 4096 and modulo 64
+fixed against cold changes elsewhere in the crate. `has()` checks `Subs::List` four
+elements at a time (`as_chunks::<4>()`) to match `SUBS_LIST = 12`, avoiding the branchy
+scalar fallback on lists of four to seven members whose alignment drove GO's DSB misses.
+In nine-round `forge` runs, GO classifies 6.2% faster (288.6 against 307.7 ms, 9.4% fewer
+instructions) with cold perturbations staying within 0.11%, `ore_ont_3836` classifies 1.8%
+faster, `ore_ont_9855` 0.7% faster and `ore_ont_7914` 0.4% faster, with no cell slower
+under the Intel rule. Nine-round `forge` comparisons of the historical commits confirm
+that item 1224's costs on `ore_ont_9855` one thread and `ore_ont_13482` four threads and
+item 1288's cost on GO one thread came from code layout rather than composition or index
+work, and that both are recovered. The
+[EL classification results](../../benchmarks/el-classification/RESULTS.md#page-aligned-hot-sections-and-four-element-list-checks)
+give the measurements.
+
 The references disagree on two files of the set. On ore_ont_15516, Konclude's parsers all
 failed at the first SWRL rule and it classified an empty ontology. HermiT found the
 ontology inconsistent, which its rules cannot cause, since the properties in their heads

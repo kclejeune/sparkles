@@ -2687,6 +2687,67 @@ took 4 ms on `ore_ont_13482` on the laptop, so a reused stack can save less than
 and the sort and deduplication of the told subsumptions took 10 ms, of which per-key
 sorts could save only part.
 
+### Page-aligned hot sections and four-element list checks
+
+Cold-code perturbations in functions that one-thread EL and Horn runs never execute moved
+one-thread classification times on `forge` (Intel Core i5-13500, pinned P-cores, nine
+interleaved rounds, binaries built on Boat worker `bx_her43qgt` with rustc 1.99.1 and
+mbx 1.29.1) by up to 1.8% on GO (314.2 against 307.8 ms, user-mode instructions 0.9995,
+decoded-stream-buffer misses 1.35x) and 1.2% on `ore_ont_3836`. Aligning five hot
+saturation functions individually to 64 bytes (`77d7dbf5`, reverted in `66536e33`) did not
+hold stability: GO ran 2.2% slower than the base at `9390dcc5` (314.6 against 307.6 ms,
+DSB misses 1.42x) and drifted to 326.9 ms (+6.3%, DSB misses 2.03x) under cold lines added
+to `dl_rules::drain`. Profiling on `forge` traced the misses to two causes: unpinned
+`<Out as Sink>::send` shifted modulo 4096 onto the same 64-set DSB and L1I sets as
+`Run::worker::<Horn>`, and `Subs::contains` fell through `as_chunks::<8>()` into a 19-byte
+scalar loop on lists of one to seven members (out of `SUBS_LIST = 12`), taking about 40%
+of `worker::<Horn>` cycles on GO and crossing 32- or 64-byte DSB boundaries depending on
+entry phase.
+
+Commit `63885e86` resolves both causes. It separates the EL and Horn saturation workers
+from the disjunctive worker through `Rules::run_worker`, groups the hot EL and Horn
+saturation functions into a 4 KiB page-aligned `.text.sparkles_sat` section and the hot
+index functions into `.text.sparkles_idx` on Linux, and changes `has()` from
+`as_chunks::<8>()` to `as_chunks::<4>()` so lists of four to twelve members use 128-bit
+SIMD checks with at most a three-element tail. All 19 pinned saturation and index functions
+keep identical virtual addresses across cold perturbations in `worker_disj` (`p1`, `p3`)
+and `dl_rules::drain` (`q1`, `q3`). Every arm produced identical taxonomies across all
+483 processes of the nine-round `forge` confirmation against `9390dcc5`.
+
+| Ontology | Threads | Base, ms | Candidate, ms | Candidate / base | 95% interval | Saturation ratio | Perturbation range vs candidate |
+|---|---:|---:|---:|---:|---|---:|---|
+| GO | 1 | 307.7 | 288.6 | 0.9378 | 0.9352 to 0.9384 | 0.9218 | 0.9989 to 1.0006 |
+| ChEBI lite | 1 | 771.1 | 771.7 | 1.0003 | 0.9994 to 1.0020 | 0.9989 | 1.0001 to 1.0015 |
+| `ore_ont_3836` | 1 | 480.6 | 472.9 | 0.9822 | 0.9636 to 0.9906 | 0.9745 | 0.9999 to 1.0140 |
+| `ore_ont_13482` | 1 | 921.8 | 925.2 | 1.0057 | 0.9926 to 1.0091 | 1.0195 | 0.9875 to 1.0006 |
+| `ore_ont_7914` | 1 | 833.0 | 829.3 | 0.9960 | 0.9948 to 0.9963 | 0.9973 | 0.9973 to 0.9994 |
+| `ore_ont_9855` | 1 | 938.8 | 931.5 | 0.9930 | 0.9903 to 0.9941 | 0.9925 | 0.9984 to 1.0007 |
+| `ore_ont_13482` | 4 | 451.1 | 450.9 | 1.0017 | 0.9815 to 1.0110 | 0.9900 | 0.9820 to 0.9984 |
+
+No cell is slower than the base under the Intel rule. GO classifies 6.2% faster with 9.4%
+fewer user-mode instructions and 7.8% faster saturation, `ore_ont_3836` classifies 1.8%
+faster, `ore_ont_9855` 0.7% faster and `ore_ont_7914` 0.4% faster. Across all four
+perturbation builds, saturation times stay within 0.4% of the candidate on every cell
+(0.11% on GO, 0.16% on `ore_ont_9855`, 0.27% on `ore_ont_7914`, 0.15% on ChEBI lite, and
+0.1 ms on `ore_ont_3836`); `ore_ont_3836` still moves by 1.2 to 1.4% in its index stage
+under `q1` and `q3` from unpinned allocator and hash-table routines, while remaining faster
+than the base.
+
+A separate nine-round run on `forge` (300 processes, identical taxonomies) tested the
+historical pairs of items 1224 and 1288 alongside the candidate. For item 1224
+(`0134cd85` against `5f3f69c2`), disabling left-linear chains with
+`SPARKLES_LINEAR_CHAINS=0` on `0134cd85` produced identical cycles and instructions on
+`ore_ont_9855` on one thread (ratio 0.9990, cycles 1.0000, instructions 0.9999) and
+`ore_ont_13482` on four threads (ratio 1.0193, interval 0.9873 to 1.0297, cycles 0.9992),
+and pinning layout on both commits made `0134cd85` faster than `5f3f69c2` on both cells
+(0.9941 on `ore_ont_9855` one thread and 0.9810 on `ore_ont_13482` four threads), while
+the candidate ran `ore_ont_9855` on one thread at 931.5 against 939.7 ms (0.9914, interval
+0.9897 to 0.9927). For item 1288 (`89deb60f` against `b47b582b` on GO one thread), the
+unpinned pair reproduced the regression (306.8 against 302.9 ms, 1.0125, interval 1.0065
+to 1.0166, DSB misses 1.43x), pinning layout eliminated it (294.5 against 301.9 ms,
+0.9752, interval 0.9723 to 0.9767, saturation 1.0012), and the candidate ran at 288.7 ms
+(0.9525 against `b47b582b`, interval 0.9477 to 0.9547).
+
 ### Default marker repair and side-table state (items 1231 and 1247)
 
 Manual report from the generated-corpus runs on Boat worker `bx_azx7qhs7`, cataloged in the
