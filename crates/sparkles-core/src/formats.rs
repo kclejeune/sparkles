@@ -814,7 +814,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("quota.json", 1),
     ds("changelog.json", 1),
     ds("history.json", 3),
-    ds("branches.json", 4),
+    ds("branches.json", 5),
     ds("branch.json", 2),
     ds("queries.json", 1),
     ds("mappings.json", 1),
@@ -861,6 +861,8 @@ pub const SETTINGS: &[SettingsFile] = &[
     server("notifications-state.json", 1),
     // watches on entities and their matched commits (`sparkles-server`'s `watches`)
     server("watches.json", 1),
+    // governed vocabularies and change requests (`sparkles-server`'s `governance`)
+    server("governance.json", 1),
     server("connections.json", 1),
     server("tokens.json", 1),
     server("sessions.json", 1),

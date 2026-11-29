@@ -107,6 +107,8 @@ pub struct BranchInfo {
     pub ahead: u64,
     pub behind: u64,
     pub protected: bool,
+    /// merges into the branch need an approved change request (spec U12, item 627)
+    pub change_requests: bool,
     pub note: Option<String>,
     pub created_ms: i64,
     pub storage: BranchStorage,
@@ -297,6 +299,22 @@ pub struct MergeOptions {
     /// to some graphs sets it, since a gate judges the whole candidate and writes a
     /// record that caller cannot see.
     pub whole_access_required: bool,
+    /// The approved change request a merge into a branch that requires one carries
+    /// (spec U12, roadmap item 627). The caller authorizes it. The merge requires
+    /// `expect_source`, `expect_source_id` and `expect_target_id` with it, so the
+    /// approval applies to the reviewed source head of one incarnation of each branch,
+    /// and refuses resolutions, a conflict rule, squashing and replaying, so nothing that
+    /// was not reviewed on the source reaches the target.
+    pub approval: Option<MergeApproval>,
+}
+
+/// The approval of a change request that lets a merge into a branch that requires one
+/// through (see [`MergeOptions::approval`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeApproval {
+    /// the change request's id
+    pub request: String,
 }
 
 impl MergeOptions {
@@ -453,7 +471,8 @@ pub struct BranchError {
     /// `no-such-branch`, `branch-exists`, `branch-limit`, `unmerged`, `has-children`,
     /// `branch-protected`, `merge-conflict`, `not-fast-forward`, `head-moved`,
     /// `ambiguous-merge-base`, `merge-base-gone`, `invalid-branch`, `invalid-merge`,
-    /// `branches-unsupported` or `inherited-commit`
+    /// `branches-unsupported`, `inherited-commit`, `change-request-required` or
+    /// `change-requests-required`
     pub code: &'static str,
     pub message: String,
     /// the conflicts of a `merge-conflict`
@@ -514,6 +533,16 @@ pub(crate) fn invalid_merge(msg: impl Into<String>) -> Error {
 
 pub(crate) fn conflict(code: &'static str, msg: impl Into<String>) -> Error {
     BranchError::error(BranchErrorKind::Conflict, code, msg)
+}
+
+/// The refusal of a merge into a branch that takes merges only through approved change
+/// requests, when the merge carries no approval.
+pub(crate) fn change_request_required(name: &str) -> Error {
+    BranchError::error(
+        BranchErrorKind::Forbidden,
+        "change-request-required",
+        format!("branch {name} takes merges only through approved change requests"),
+    )
 }
 
 pub(crate) fn protected(name: &str) -> Error {

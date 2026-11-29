@@ -609,6 +609,9 @@ pub struct AppState {
     pub notifier: crate::notify::Notifier,
     /// watches on entities and the follower's record of their matches (spec U12)
     pub watches: crate::watches::Watches,
+    /// governed vocabularies and their change requests (spec U12, item 627,
+    /// `<dataDir>/governance.json`)
+    pub governance: crate::governance::Governance,
     /// ingestion tasks and the PDF workers (spec C18 Phase 4)
     #[cfg(feature = "mcp")]
     pub ingest: crate::ingest::Runtime,
@@ -908,6 +911,7 @@ impl AppState {
             phase: AtomicU8::new(crate::obs::Phase::Starting as u8),
             ready_ignore_failed: false,
             resources: crate::resources::Resources::in_dir(data_dir),
+            governance: crate::governance::Governance::in_dir(data_dir),
             license_policy: Default::default(),
             startup_pending: Default::default(),
             holding: AtomicBool::new(false),
@@ -995,6 +999,7 @@ impl AppState {
             phase: AtomicU8::new(crate::obs::Phase::Ready as u8),
             ready_ignore_failed: false,
             resources: crate::resources::Resources::in_dir(std::path::Path::new("")),
+            governance: Default::default(),
             license_policy: Default::default(),
             startup_pending: Default::default(),
             holding: AtomicBool::new(false),

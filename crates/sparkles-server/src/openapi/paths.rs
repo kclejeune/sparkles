@@ -3214,7 +3214,7 @@ fn branches(p: &mut Paths) {
     );
     p.add(
         op(POST, "/$/merge/{ds}", "merge", "Branches", "Merge a branch")
-            .doc("A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
+            .doc("A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /$/change-requests/{ds}/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
             .see("merges")
             .header("Prefer", s(), "`respond-async` runs it as a cancellable task: `202` with the task and `Location: /$/tasks/{id}`.")
             .resp("202", "Started as a task (`Prefer: respond-async`).", Some(json!({ "application/json": { "schema": sref("Task") } })))
@@ -5086,6 +5086,98 @@ fn assist(p: &mut Paths) {
             .see("notifications")
             .json("200", "The channel accepted the notification.", "NotificationTest")
             .errors(&[404, 502]),
+    );
+    p.add(
+        op(GET, "/$/vocabularies/{ds}", "listVocabularies", "Branches", "List governed vocabularies")
+            .doc("The governed vocabularies of the dataset whose release branch the caller can read, each with the roles the caller holds. A governance file that this server cannot read answers `503` with `governance-unavailable` and is left as it is.")
+            .see("change-requests")
+            .json("200", "The vocabularies.", "VocabularyList")
+            .errors(&[404, 503]),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/vocabularies/{ds}/{id}",
+            "getVocabulary",
+            "Branches",
+            "Get a governed vocabulary",
+        )
+        .doc("A governed vocabulary whose release branch the caller can read.")
+        .see("change-requests")
+        .json("200", "The vocabulary.", "Vocabulary")
+        .errors(&[404, 503]),
+    );
+    p.add(
+        op(PUT, "/$/vocabularies/{ds}/{id}", "putVocabulary", "Branches", "Govern a vocabulary")
+            .doc("Creates or changes a governed vocabulary: its protected release branch, its graphs, the members of its editor, reviewer and approver roles and the approvals a change request needs. Creating one makes the release branch take merges only through approved change requests, which every merge surface enforces (`403 change-request-required`), and the branch keeps its protection while it is governed. A branch has at most one vocabulary. A change of the roles or the required approvals raises the revision, so earlier reviews no longer count. Needs admin on the whole release branch.")
+            .see("change-requests")
+            .json_body(true, "VocabularyPut")
+            .json("200", "The changed vocabulary.", "Vocabulary")
+            .json("201", "The new vocabulary.", "Vocabulary")
+            .errors(&[400, 403, 404, 409, 503]),
+    );
+    p.add(
+        op(DELETE, "/$/vocabularies/{ds}/{id}", "deleteVocabulary", "Branches", "Stop governing a vocabulary")
+            .doc("Removes the vocabulary and the release branch's requirement of change requests. Refused with `409 vocabulary-in-use` while the vocabulary has open change requests. Needs admin on the whole release branch.")
+            .see("change-requests")
+            .no_content("Removed.")
+            .errors(&[403, 404, 409, 503]),
+    );
+    p.add(
+        op(GET, "/$/change-requests/{ds}", "listChangeRequests", "Branches", "List change requests")
+            .doc("The change requests of the dataset whose source and release branches the caller can read, newest first and without their events.")
+            .see("change-requests")
+            .query("vocabulary", s(), "Only the requests of this vocabulary.")
+            .query("state", json!({ "type": "string", "enum": ["draft", "review", "approved", "merged", "rejected", "open"] }), "Only the requests in this state. `open` is draft, review and approved.")
+            .query("limit", json!({ "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }), "The most requests listed.")
+            .query("after", s(), "The `next` of the previous page.")
+            .json("200", "The requests.", "ChangeRequestList")
+            .errors(&[400, 404, 503]),
+    );
+    p.add(
+        op(POST, "/$/change-requests/{ds}", "createChangeRequest", "Branches", "Open a change request")
+            .doc("Proposes the edits of a source branch to a vocabulary's release branch. Needs the editor role, write on the whole source branch and read on the release branch. A source branch has at most one open request per vocabulary (`409 change-request-exists`).")
+            .see("change-requests")
+            .json_body(true, "ChangeRequestCreate")
+            .json("201", "The new request.", "ChangeRequest")
+            .errors(&[400, 403, 404, 409, 503]),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/change-requests/{ds}/{id}",
+            "getChangeRequest",
+            "Branches",
+            "Get a change request",
+        )
+        .doc("A change request with its history and its approvals at the source's current head.")
+        .see("change-requests")
+        .json("200", "The request.", "ChangeRequest")
+        .errors(&[404, 503]),
+    );
+    p.add(
+        op(PATCH, "/$/change-requests/{ds}/{id}", "updateChangeRequest", "Branches", "Edit or move a change request")
+            .doc("The author, while an editor, changes the title and description and moves the request between `draft` and `review`. The author withdraws a request and an approver rejects one with `rejected`, which closes it. A request merges only through its merge route.")
+            .see("change-requests")
+            .json_body(true, "ChangeRequestPatch")
+            .json("200", "The request.", "ChangeRequest")
+            .errors(&[400, 403, 404, 409, 503]),
+    );
+    p.add(
+        op(POST, "/$/change-requests/{ds}/{id}/reviews", "reviewChangeRequest", "Branches", "Review a change request")
+            .doc("Records a comment, an approval or a request for changes at the source's current head. An approval or a request for changes needs the reviewer or approver role and a request in review, and an approval names the head it approves. Only an approver's approval counts, and never the author's. A request for changes blocks the merge until the same reviewer approves. A new source commit dismisses earlier approvals.")
+            .see("change-requests")
+            .json_body(true, "ChangeRequestReview")
+            .json("200", "The request.", "ChangeRequest")
+            .errors(&[400, 403, 404, 409, 503]),
+    );
+    p.add(
+        op(POST, "/$/change-requests/{ds}/{id}/merge", "mergeChangeRequest", "Branches", "Merge an approved change request")
+            .doc("Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. The answer is the merge's.")
+            .see("change-requests")
+            .json_body(false, "ChangeRequestMerge")
+            .json("200", "The merge.", "MergeResult")
+            .errors(&[400, 403, 404, 409, 412, 422, 503]),
     );
     p.add(
         op(GET, "/$/watches", "listWatches", "Server", "List your watches")

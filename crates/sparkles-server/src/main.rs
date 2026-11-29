@@ -38,6 +38,7 @@ mod fuseki_config;
 mod geo;
 mod geo_index_cmd;
 mod git_cmd;
+mod governance;
 #[cfg(feature = "graphql")]
 mod graphql;
 mod graphrag;

@@ -18,6 +18,8 @@ mod branch_ops_tests;
 mod branch_tests;
 mod branching;
 pub mod caches;
+#[cfg(test)]
+mod change_request_tests;
 mod changelog;
 #[cfg(test)]
 mod gate_tests;

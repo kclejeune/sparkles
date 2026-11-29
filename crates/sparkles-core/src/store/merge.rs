@@ -575,6 +575,15 @@ impl Store {
             }
             report.fast_forward = ff;
             if o.replay {
+                if set.change_requests_by_id(tid) {
+                    return Err(branch::conflict(
+                        "cannot-replay",
+                        format!(
+                            "{target} takes merges through change requests, which merge one \
+                             reviewed source head; merge without replay"
+                        ),
+                    ));
+                }
                 if !set.required_suites_by_id(tid).is_empty() {
                     return Err(branch::conflict(
                         "cannot-replay",
@@ -765,6 +774,15 @@ impl Store {
         // refuses here, before the candidate is built.
         if o.whole_access_required && !set.required_suites_by_id(tgt.dataset_id).is_empty() {
             return Err(gate_needs_whole_access(
+                report.target.branch.as_deref().unwrap_or("the target"),
+            ));
+        }
+        // Change requests (U12, item 627): the requirement is read under the target's
+        // writer, which a change of it also takes, so a merge without an approval never
+        // lands on a branch that requires one. The approval's bindings were checked
+        // against the heads this merge read.
+        if o.approval.is_none() && set.change_requests_by_id(tgt.dataset_id) {
+            return Err(branch::change_request_required(
                 report.target.branch.as_deref().unwrap_or("the target"),
             ));
         }
@@ -1079,6 +1097,32 @@ pub(crate) fn check_options(o: &MergeOptions) -> Result<()> {
         return Err(branch::invalid_merge(
             "onConflict takes ours, theirs, union or fail",
         ));
+    }
+    if let Some(a) = &o.approval {
+        if o.expect_source.is_none() || o.expect_source_id.is_none() || o.expect_target_id.is_none()
+        {
+            return Err(branch::invalid_merge(
+                "a change-request merge names the reviewed source head and the source and \
+                 target branches (expect.source, expect.sourceId and expect.targetId)",
+            ));
+        }
+        if !o.resolutions.is_empty() || o.on_conflict.is_some() {
+            return Err(branch::invalid_merge(
+                "a change-request merge takes no resolutions or conflict rule: resolve \
+                 conflicts on the source branch, where they are reviewed",
+            ));
+        }
+        if o.squash || o.replay {
+            return Err(branch::invalid_merge(
+                "a change-request merge records the reviewed head as its second parent: it \
+                 neither squashes nor replays",
+            ));
+        }
+        if a.request.trim().is_empty() || a.request.len() > 256 {
+            return Err(branch::invalid_merge(
+                "a change-request merge names its request in 1 to 256 bytes",
+            ));
+        }
     }
     if let Some(g) = &o.gate_override {
         if o.expect_source.is_none()

@@ -173,6 +173,9 @@ pub(crate) struct Entry {
     pub scratch: Option<branch::Scratch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_suites: Vec<RequiredSuite>,
+    /// merges into the branch need an approved change request (spec U12, item 627)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub change_requests: bool,
 }
 
 /// A deleted branch: kept so that the commits other branches merged from it still have
@@ -195,6 +198,8 @@ pub(crate) struct MainEntry {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_suites: Vec<RequiredSuite>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub change_requests: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -202,8 +207,10 @@ pub(crate) struct MainEntry {
 pub(crate) struct TableFile {
     /// 1, 2 while the table lists retired branches, which an older build that reads
     /// format 1 would remove, and 3 while a scratch branch is kept from expiry, which an
-    /// older build that reads format 2 would expire, and 4 while a branch requires gate
-    /// suites, which an older build would not enforce (see [`TableFile::stamped_format`])
+    /// older build that reads format 2 would expire, 4 while a branch requires gate
+    /// suites, which an older build would not enforce, and 5 while a branch takes merges
+    /// only through approved change requests, which an older build would not enforce
+    /// either (see [`TableFile::stamped_format`])
     pub format: u32,
     pub dataset_id: uuid::Uuid,
     pub next_ordinal: u32,
@@ -231,7 +238,11 @@ impl TableFile {
     pub(crate) fn stamped_format(&self) -> u32 {
         let has_suites = !self.main.required_suites.is_empty()
             || self.branches.iter().any(|e| !e.required_suites.is_empty());
-        if has_suites {
+        let has_requests =
+            self.main.change_requests || self.branches.iter().any(|e| e.change_requests);
+        if has_requests {
+            5
+        } else if has_suites {
             4
         } else {
             let kept = self
@@ -905,6 +916,17 @@ impl BranchSet {
             t.by_id(id)
                 .map(|e| e.required_suites.clone())
                 .unwrap_or_default()
+        }
+    }
+
+    /// Whether merges into the branch with id `id` (the dataset id for `main`) need an
+    /// approved change request. A branch the table no longer lists needs none.
+    pub(crate) fn change_requests_by_id(&self, id: uuid::Uuid) -> bool {
+        let t = self.table.lock();
+        if id == self.dataset_id {
+            t.main.change_requests
+        } else {
+            t.by_id(id).is_some_and(|e| e.change_requests)
         }
     }
 
@@ -2073,9 +2095,13 @@ impl Store {
             // Copy the table's fields and release it before the writer, catalog and
             // disk reads below: the history collector takes the writer and then the
             // table, so waiting for the writer under the table can deadlock with it.
-            let (protected, note) = {
+            let (protected, note, change_requests) = {
                 let t = set.table.lock();
-                (t.main.protected, t.main.note.clone())
+                (
+                    t.main.protected,
+                    t.main.note.clone(),
+                    t.main.change_requests,
+                )
             };
             self.failpoint("branch-info-main-captured");
             let created_ms = commit::read_dataset_created(self.root.as_deref())
@@ -2091,6 +2117,7 @@ impl Store {
                 ahead: 0,
                 behind: 0,
                 protected,
+                change_requests,
                 note,
                 created_ms,
                 storage: BranchStorage {
@@ -2120,6 +2147,7 @@ impl Store {
             ahead: 0,
             behind: 0,
             protected: e.protected,
+            change_requests: e.change_requests,
             note: e.note.clone(),
             created_ms,
             storage: BranchStorage {
@@ -2235,10 +2263,19 @@ impl Store {
     /// gate checks merges only.
     pub fn set_branch_protected(&self, name: &str, on: bool) -> Result<BranchInfo> {
         self.try_update_entry(name, |m, e| {
-            let (protected, suites) = match e {
-                Some(e) => (&mut e.protected, &e.required_suites),
-                None => (&mut m.protected, &m.required_suites),
+            let (protected, suites, requests) = match e {
+                Some(e) => (&mut e.protected, &e.required_suites, e.change_requests),
+                None => (&mut m.protected, &m.required_suites, m.change_requests),
             };
+            if !on && requests {
+                return Err(branch::conflict(
+                    "change-requests-required",
+                    format!(
+                        "branch {name} takes merges through change requests; remove the \
+                         requirement before removing its protection"
+                    ),
+                ));
+            }
             if !on && !suites.is_empty() {
                 return Err(branch::conflict(
                     "gate-suites-required",
@@ -2324,6 +2361,80 @@ impl Store {
         })?;
         drop(held);
         Ok(suites)
+    }
+
+    /// The name of the listed branch whose id is `id` (the dataset id for `main`).
+    pub fn branch_name_of(&self, id: uuid::Uuid) -> Result<Option<String>> {
+        if id == self.dataset_id {
+            return Ok(Some(MAIN.to_string()));
+        }
+        let set = self.owned_set()?;
+        Ok(set.table.lock().by_id(id).map(|e| e.name.clone()))
+    }
+
+    /// Whether merges into branch `name` need an approved change request (spec U12,
+    /// roadmap item 627).
+    pub fn change_requests(&self, name: &str) -> Result<bool> {
+        let set = self.owned_set()?;
+        if name == MAIN {
+            return Ok(set.table.lock().main.change_requests);
+        }
+        Ok(set.entry(name)?.change_requests)
+    }
+
+    /// Require, or stop requiring, an approved change request on every merge into
+    /// branch `name` (spec U12, roadmap item 627). A merge into such a branch refuses
+    /// with `change-request-required` unless its options carry a
+    /// [`MergeApproval`](crate::branch::MergeApproval) bound to the source and target
+    /// it merges, so every surface that merges (HTTP, MCP, the CLI and the bindings)
+    /// fails closed. The branch must be protected, so that every change reaches it
+    /// through a merge, and it stays protected while the requirement holds. The
+    /// branch's writer lock is held while the table changes, so a merge that read the
+    /// old requirement under that lock publishes before this returns. `id`, when given,
+    /// is the branch incarnation the caller saw: a branch deleted and listed again under
+    /// the name refuses with `precondition-failed`. The caller authorizes the change.
+    pub fn set_change_requests(
+        &self,
+        name: &str,
+        on: bool,
+        id: Option<uuid::Uuid>,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<bool> {
+        let set = self.owned_set()?;
+        self.check_branch_info_writers(set, name)?;
+        let tgt = self.branch(name)?;
+        let held = tgt.lock_writer(o)?;
+        let incarnation = tgt.dataset_id;
+        if id.is_some_and(|i| i != incarnation) {
+            return Err(Error::PreconditionFailed(format!(
+                "branch {name} is not the branch that was read; read it and retry"
+            )));
+        }
+        self.update_entry_in(set, name, |m, e| {
+            if e.as_ref().is_some_and(|e| e.id != incarnation) {
+                return Err(Error::PreconditionFailed(format!(
+                    "branch {name} was replaced while its change-request requirement was \
+                     set; read it and retry"
+                )));
+            }
+            let (protected, flag) = match e {
+                Some(e) => (e.protected, &mut e.change_requests),
+                None => (m.protected, &mut m.change_requests),
+            };
+            if on && !protected {
+                return Err(branch::conflict(
+                    "branch-not-protected",
+                    format!(
+                        "branch {name} is not protected; protect it before requiring change \
+                         requests, so that every change reaches it through a merge"
+                    ),
+                ));
+            }
+            *flag = on;
+            Ok(())
+        })?;
+        drop(held);
+        Ok(on)
     }
 
     /// The predicates whose cells never conflict in this dataset's merges: both sides'
@@ -2562,6 +2673,7 @@ impl Store {
                 }),
                 scratch: None,
                 required_suites: Vec::new(),
+                change_requests: false,
             };
             t.next_ordinal += 1;
             t.branches.push(e.clone());
@@ -2761,6 +2873,7 @@ impl Store {
             base_hold: Some(from),
             scratch: None,
             required_suites: Vec::new(),
+            change_requests: false,
         });
         let mut bases = set.memory_bases.lock();
         bases.insert((owner_id, root.seq), (resolved.commit, snap));

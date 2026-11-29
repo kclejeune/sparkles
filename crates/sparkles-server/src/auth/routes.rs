@@ -240,6 +240,14 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/branches/{ds}/{name}/relink", &["POST"]),
     ("/$/gate/{ds}/{name}", &["GET", "PUT"]),
     ("/$/gate/{ds}/{name}/runs", &["GET"]),
+    // governed vocabularies and change requests (U12, item 627): the handlers check
+    // the branches and the vocabulary roles
+    ("/$/vocabularies/{ds}", &["GET"]),
+    ("/$/vocabularies/{ds}/{id}", &["GET", "PUT", "DELETE"]),
+    ("/$/change-requests/{ds}", &["GET", "POST"]),
+    ("/$/change-requests/{ds}/{id}", &["GET", "PATCH"]),
+    ("/$/change-requests/{ds}/{id}/reviews", &["POST"]),
+    ("/$/change-requests/{ds}/{id}/merge", &["POST"]),
     ("/$/merge/{ds}", &["GET", "POST"]),
     ("/$/revert/{ds}", &["GET", "POST"]),
     ("/$/cherry-pick/{ds}", &["GET", "POST"]),
@@ -539,6 +547,12 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/branches/{ds}/{name}/relink"
         | "/$/gate/{ds}/{name}"
         | "/$/gate/{ds}/{name}/runs"
+        | "/$/vocabularies/{ds}"
+        | "/$/vocabularies/{ds}/{id}"
+        | "/$/change-requests/{ds}"
+        | "/$/change-requests/{ds}/{id}"
+        | "/$/change-requests/{ds}/{id}/reviews"
+        | "/$/change-requests/{ds}/{id}/merge"
         | "/$/merge/{ds}"
         | "/$/revert/{ds}"
         | "/$/cherry-pick/{ds}"
