@@ -10492,8 +10492,7 @@ mod horn_delivery_tests {
 
     /// Roadmap item 1025: a singular context tells a predecessor that it is singular
     /// exactly when an at-most restriction counts it, in every order of the context
-    /// becoming singular, the restriction, the links and the filler of the predecessor,
-    /// whether the new link tells only its own source (level 5) or every predecessor.
+    /// becoming singular, the restriction, the links and the filler of the predecessor.
     #[test]
     fn a_singular_context_tells_each_counted_predecessor_once_in_every_order() {
         let f = Fixture::new(
