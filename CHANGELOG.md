@@ -12,8 +12,9 @@ AArch64 under `sparkles-owl`'s single codegen unit, and checks small subsumer li
 elements at a time in 128-bit SIMD registers instead of eight. On `forge`, GO classifies
 6.2% faster on one thread with 9.4% fewer user-mode instructions and stays within 0.30%
 across cold-code perturbations in the disjunctive worker, `dl_rules::drain` and
-`WorldSink`, closing items 722, 1224 and 1288 while tracking `ore_ont_13482`'s one-thread
-layout cost and intervening four-thread drift in item 1695.
+`WorldSink`, closing items 722 and 1288, keeping item 1224 open for its four-thread
+`ore_ont_13482` closure criterion and matched historical build comparison, and tracking
+`ore_ont_13482`'s one-thread layout cost in item 1695.
 
 ### Universal restriction lookup on ordinary edges
 

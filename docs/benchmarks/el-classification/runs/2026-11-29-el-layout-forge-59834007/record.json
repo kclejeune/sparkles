@@ -16,7 +16,7 @@
   "round1_code_commit": "63885e86",
   "round1_crates_tree": "69f46e69503582bc6f79cdba9e47867291f3d690",
   "exact_crates_tree": "598340077e15d7aea5dbd8cb07faa0f84b98efd5",
-  "exact_cargo_toml_blob": "8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f",
+  "build_cargo_toml_blob": "8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f",
   "historical_commits": {
    "item_1224_base": "5f3f69c2",
    "item_1224_tip": "0134cd85",
@@ -27,13 +27,14 @@
    "host": "boat:bx_her43qgt",
    "command_phase4": "MBX_LEARNED_INCREMENTAL=false mbx build --release -p sparkles-owl --example el_classify (rustc 1.99.1 (58cf8f9c3 2026-10-13), mbx 1.29.1)",
    "command_earlier_phases": "mbx build --release -p sparkles-owl --example el_classify (rustc 1.99.1 (58cf8f9c3 2026-10-13), mbx 1.29.1; default MBX_LEARNED_INCREMENTAL)",
-   "provenance_note": "phase4 and phase4-hist measure r2-cand built with MBX_LEARNED_INCREMENTAL=false from the exact final crates tree 598340077e15d7aea5dbd8cb07faa0f84b98efd5 (with Cargo.toml blob 8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f), isolating WorldSink from .text.sparkles_sat, alongside clean 9390dcc5 (r2-base) and five exact unified perturbation patches (only-{p1,p3,q1,q3,w1}.patch.txt). Earlier phases phase1, phase2, phase2b and phase3 used binaries built on the same Boat worker before commit 63885e86 was signed: sec-c4 was built from 9390dcc5 plus the section/as_chunks::<4>() prototype matching 63885e86's production code up to comments, formatting and #[cfg(test)] tests.",
+   "provenance_note": "phase4 measures r2-cand and its five perturbation variants built with MBX_LEARNED_INCREMENTAL=false on Boat worker bx_her43qgt from the pre-commit working tree over 045c10db intended to match crates tree 598340077e15d7aea5dbd8cb07faa0f84b98efd5 and Cargo.toml blob 8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f (the later documentation commit edits only a comment in Cargo.toml and leaves crates unchanged), alongside clean 9390dcc5 (r2-base). The retained release build logs bind each binary to its SHA-256 digest, MBX_LEARNED_INCREMENTAL=false, base commit 045c10db and working-tree diffstat, but do not record a source-tree hash or full build-input diff; the post-commit Boat verification log independently binds format, Clippy and sparkles-owl tests to signed commit e0872439 (crates tree 598340077e15d7aea5dbd8cb07faa0f84b98efd5). The five archived only-{p1,p3,q1,q3,w1}.patch.txt files are regenerated -p1 (-U2) unified diffs that apply cleanly with git apply --check against crates tree 598340077e15d7aea5dbd8cb07faa0f84b98efd5 and produce byte-for-byte identical patched source files to the original -p5 Boat build diffs (digests in perturbation_patches_original_p5_sha256). Earlier phases phase1, phase2, phase2b and phase3 used binaries built on the same Boat worker under default MBX_LEARNED_INCREMENTAL rather than MBX_LEARNED_INCREMENTAL=false; phase4-hist reused the byte-identical 5f3f69c2-o and b47b582b-o binaries from phase3 alongside r2-cand. Matching ELF .comment sections verify identical compiler and linker versions, not MBX_LEARNED_INCREMENTAL=false for those reused historical baselines. sec-c4 in phase2b and phase3 was built from 9390dcc5 plus the section/as_chunks::<4>() prototype matching 63885e86's production code up to comments, formatting and #[cfg(test)] tests.",
    "elf_comment_verified_identical": [
     "GCC: (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
     "clang version 23.1.0git",
     "rustc version 1.99.1 (58cf8f9c3 2026-10-13)",
     "Linker: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145)"
-   ]
+   ],
+   "command_phase4_hist": "r2-cand built with MBX_LEARNED_INCREMENTAL=false (same binary as phase4); 5f3f69c2-o and b47b582b-o reused byte-identically from phase3 (built under default MBX_LEARNED_INCREMENTAL)"
   },
   "binaries_sha256": {
    "phase1": {
@@ -93,11 +94,18 @@
    }
   },
   "perturbation_patches_sha256": {
-   "only-p1.patch.txt": "cad09ef3c5a9c7de8af24e83a0219ec40d2e64760ac485e79d8530067d889974",
-   "only-p3.patch.txt": "c6d03e4c7a11e378219bf95edb1de0711a713561334e580cdbf1f833a887b527",
-   "only-q1.patch.txt": "0d065183bc3f43811f5725caa2c4b243fb68af813ec99e6ffed9866d7bd927b3",
-   "only-q3.patch.txt": "c5ef22f6da9410bda379ecde2a4250c5190b8a2ec82102a58b45b5151de862d6",
-   "only-w1.patch.txt": "e3374a7776c71f7ff964001b52e29f8d249072d96a7a68ef8b1361d6aa366edd"
+   "only-p1.patch.txt": "bad96c77e975503323fc61911db700e461100e0d6b31d7f61677c86a7453afe4",
+   "only-p3.patch.txt": "eb36ab3214e7395992cef85ce2f3a9da60cab2f4e60a248d259d9b85470ceb98",
+   "only-q1.patch.txt": "d5e793f5dcfa78cd69481b2950bdcc7fe18a60464efbf6f84c049035ad8ef127",
+   "only-q3.patch.txt": "787d451cb1bc355376d0cb958abd6256198fcf3214f16763ade7fcbe0dc985f3",
+   "only-w1.patch.txt": "18437b3f027352788e85da512f536a57e9267f5b0c8b38b4062df1693280e171"
+  },
+  "perturbation_patches_original_p5_sha256": {
+   "only-p1.patch": "7c70cd4565521de8c9220c518e6d3bc52be4ebf441c00d887d9b21f9aa85ea63",
+   "only-p3.patch": "9728ee861df0c0bdfdf0364ddf990c0e459d03ffc35667efc659bafb8fe1acaf",
+   "only-q1.patch": "51ae3d8bf2b9c8619c26c6110aeb9718d797f7941dc2c58cab07455a41f0cda6",
+   "only-q3.patch": "b543d3998bbb4deea128c42f8ec67085c2e62b06e847358faa06895f014d3e65",
+   "only-w1.patch": "930cf25be49ae1490c7ec35defe65f514f73c07c243934bb7ec7d10ed995d642"
   },
   "perturbation_definitions": {
    "p1": "1 cold eprintln! behind unset env var SPARKLES_WC722_PERTURB in Run::worker_disj (only-p1.patch.txt)",
@@ -151,11 +159,11 @@
   },
   "retained_files_sha256": {
    "analyze.py.txt": "eb4c3437e5ac741be6d4d4764ecf824949356352d601100cd38e651345ffacc6",
-   "only-p1.patch.txt": "cad09ef3c5a9c7de8af24e83a0219ec40d2e64760ac485e79d8530067d889974",
-   "only-p3.patch.txt": "c6d03e4c7a11e378219bf95edb1de0711a713561334e580cdbf1f833a887b527",
-   "only-q1.patch.txt": "0d065183bc3f43811f5725caa2c4b243fb68af813ec99e6ffed9866d7bd927b3",
-   "only-q3.patch.txt": "c5ef22f6da9410bda379ecde2a4250c5190b8a2ec82102a58b45b5151de862d6",
-   "only-w1.patch.txt": "e3374a7776c71f7ff964001b52e29f8d249072d96a7a68ef8b1361d6aa366edd",
+   "only-p1.patch.txt": "bad96c77e975503323fc61911db700e461100e0d6b31d7f61677c86a7453afe4",
+   "only-p3.patch.txt": "eb36ab3214e7395992cef85ce2f3a9da60cab2f4e60a248d259d9b85470ceb98",
+   "only-q1.patch.txt": "d5e793f5dcfa78cd69481b2950bdcc7fe18a60464efbf6f84c049035ad8ef127",
+   "only-q3.patch.txt": "787d451cb1bc355376d0cb958abd6256198fcf3214f16763ade7fcbe0dc985f3",
+   "only-w1.patch.txt": "18437b3f027352788e85da512f536a57e9267f5b0c8b38b4062df1693280e171",
    "phase1-RULES.md.txt": "ca82e9f1936907b6b7ff8d7ab9fed84f6c3f615a6c29a90f4716a479b1c27675",
    "phase1-plan.json": "a2c156f8b528aedba736e1b00b3057a76a58c0f4b9edfa2368542546c542135f",
    "phase1-rows.jsonl": "1a3d49236347622ed27361c62936125bf91c06c98ff79b5041ba61482c72472f",
@@ -214,7 +222,7 @@
   "locks": "~/lanes/.bench.lock then ~/lanes/.heavy.lock inside named systemd user units (wc-722-phase1, wc-722-phase2, wc-722-phase2b, wc-722-phase3, wc-722-phase4, wc-722-phase4-hist)",
   "bootstrap": "median of per-round ratios with 4,000 bootstrap resamples, seed 722"
  },
- "method": "Each phase runs nine interleaved rounds on quiet forge under ~/lanes/.bench.lock and ~/lanes/.heavy.lock, rotating arm order by round. Each timed process runs one arm on one cell under perf stat and a 12 GiB no-swap systemd scope pinned to P-cores. After the nine timed rounds, one untimed --repeat 1 --taxonomy process runs per file and arm at the cell's first thread count (all six files at 1T in phases 1, 2, 2B and 4; go and ore_ont_9855 at 1T and ore_ont_13482 at 4T in phases 3 and 4-hist) and every arm's sorted taxonomy SHA-256 must match. Sibling <phase>-rows.jsonl files retain every timed and taxonomy process row with all timing, stage, memory, conclusion and perf counter fields while replacing the repeated 147 KB ore_ont_7914 incomplete-axiom list with incompleteCount; unmodified runs.jsonl digests are recorded in manifest.raw_runs_jsonl_sha256.",
+ "method": "Each phase runs nine interleaved rounds on quiet forge under ~/lanes/.bench.lock and ~/lanes/.heavy.lock, rotating arm order by round. Each timed process runs one arm on one cell under perf stat and a 12 GiB no-swap systemd scope pinned to P-cores. After the nine timed rounds, one untimed --repeat 1 --taxonomy process runs per file and arm at the cell's first thread count (all six files at 1T in phases 1, 2, 2B and 4; go and ore_ont_9855 at 1T and ore_ont_13482 at 4T in phases 3 and 4-hist), and the harness verifies agreement on the first 16 hex digits (64-bit prefix) of each arm's sorted taxonomy SHA-256 digest (timing.py.txt line 96). Sibling <phase>-rows.jsonl files retain all 2,598 timed and taxonomy process rows projected to the published comparison inputs: top-level kind, round, file, threads, repeat, arm, status, wallS (rounded to six decimal places), perf (all eight user-mode perf stat counters on timed rows, {} on untimed taxonomy rows), and out fields classifyMs, classifyMedianMs, indexMs, saturationMs, taxonomyMs, readMs, addMs, tier, outside, conclusions, contexts, classes, axioms, estimatedBytes, peakEstimatedBytes, peakRssKib, peakRssKibAfterRead, threads, consistency, unsatisfiable, complete, completeForTaken and incompleteCount (replacing the repeated 147 KB ore_ont_7914 incomplete class list). Top-level args and out fields input, nodes, consistent, rules, conjunctions, clauses, coverageMs, coverageOver, coverageStopped, peakHeapBytes, partial, incomplete and the outside*, horn* and dl* breakdown counters are omitted. The unmodified Forge runs.jsonl files (~52 MiB total) are not committed to the repository and are archived out-of-repo under local .artifacts/lanes/wc-722-el-layout/forge-raw/<phase>/out/runs.jsonl (copied from forge ~/lanes/wc-722-el-layout/<phase>/out/runs.jsonl); their SHA-256 digests are recorded in manifest.raw_runs_jsonl_sha256, while the committed <phase>-rows.jsonl files are the repository-retained audit inputs for all published tables and ratios.",
  "phases": {
   "phase1": {
    "before": "host=forge start=2026-11-29T01:08:15-05:00\n 01:08:15  up 7 days 10:55,  0 users,  load average: 0.00, 0.10, 0.12\n               total        used        free      shared  buff/cache   available\nMem:           15614        1664        4346          10        9947       13950\nSwap:           8191         140        8051\n  atuin-daemon.service                 loaded active running Atuin daemon\n  codex-remote-control.service         loaded active running Codex app server with remote control\n  dbus-broker.service                  loaded active running D-Bus User Message Bus\n  hc-hold-4338c759.service             loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core hold --socket /run/user/1000/herdr-core/default.holder.6de5938a.sock\n  hc-serve-15b8d21e.service            loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core serve\n  hc-shutdown-2a3ca9e7a5128a32.service loaded active exited  [systemd-run] /bin/sh -c :\n  herdr-remote-control.service         loaded active running Herdr remote control\n  nixos-activation.service             loaded active exited  Run user-specific NixOS activation\n  systemd-tmpfiles-setup.service       loaded active exited  Create User Files and Directories\n  t3code-worker.service                loaded active running T3 Code headless server\n  wc-722-phase1.service                loaded active running [systemd-run] /home/kclejeune/lanes/wc-722-el-layout/phase1/run.sh",
